@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { EvolutionSystem, type MotionReviewContext } from '../../../src/core/evolution-system/system.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import * as path from 'path';
@@ -63,6 +64,7 @@ describe('EvolutionSystem — clawFsFactory 注入路径（caller DIP enforce）
       motionAudit: motionAudit as any,
       clawsBaseDir,
       clawFsFactory: factory,
+      clawContractManagerFactory: (clawDir, targetClaw, fs) => new ContractSystem(clawDir, targetClaw, fs, { write: vi.fn() } as any),
     };
 
     const evolutionSystem = new EvolutionSystem({
@@ -95,6 +97,7 @@ describe('EvolutionSystem — clawFsFactory 注入路径（caller DIP enforce）
       motionAudit: motionAudit as any,
       clawsBaseDir,
       clawFsFactory: factory,
+      clawContractManagerFactory: (clawDir, targetClaw, fs) => new ContractSystem(clawDir, targetClaw, fs, { write: vi.fn() } as any),
     };
 
     const evolutionSystem = new EvolutionSystem({
@@ -134,6 +137,7 @@ describe('EvolutionSystem — clawFsFactory 注入路径（caller DIP enforce）
       motionAudit: motionAudit as any,
       clawsBaseDir,
       clawFsFactory: factory,
+      clawContractManagerFactory: (clawDir, targetClaw, fs) => new ContractSystem(clawDir, targetClaw, fs, { write: vi.fn() } as any),
     };
 
     const evolutionSystem = new EvolutionSystem({
