@@ -137,26 +137,23 @@ describe('transport nullness single source-of-truth (phase 877 / r113 E fork)', 
   });
 
   describe('online mode: stop sequence broadcast', () => {
-    it('dropConnection during stop broadcasts connection_dropped before transport.close', async () => {
+    it('dropConnection during stop does NOT broadcast connection_dropped (started guard, phase 956)', async () => {
       gateway = createGateway(createOnlineInput());
       await gateway.start();
       const conn: Connection = { id: 'c1', remoteAddr: '127.0.0.1' };
       transport._connect(conn);
       expect(transport.getConnections().length).toBe(1);
+
+      // phase 956: clear pre-stop broadcasts then verify 0 broadcast during stop
+      transport.broadcast.mockClear();
       await gateway.stop();
 
-      const broadcastCalls = transport.broadcast.mock.calls;
-      const connDroppedCall = broadcastCalls.find(([data]) => {
-        const msg = JSON.parse(data as string);
-        return msg.type === 'connection_dropped' && msg.connectionId === 'c1';
-      });
-      expect(connDroppedCall).toBeDefined();
+      expect(transport.broadcast).not.toHaveBeenCalled();
       expect(transport.close).toHaveBeenCalledOnce();
 
-      const dropOrder = broadcastCalls.findIndex(([data]) => JSON.parse(data as string).type === 'connection_dropped');
-      const closeOrder = transport.close.mock.invocationCallOrder[0];
-      const broadcastOrder = transport.broadcast.mock.invocationCallOrder[dropOrder];
-      expect(broadcastOrder).toBeLessThan(closeOrder);
+      // audit CONNECTION_DROPPED 仍 emit per drop（observability 完整）
+      const droppedEvents = audit.write.mock.calls.filter(([type]) => type === GATEWAY_AUDIT_EVENTS.CONNECTION_DROPPED);
+      expect(droppedEvents.length).toBe(1);
     });
   });
 
