@@ -99,7 +99,7 @@ describe('isReady / markReady / markNotReady', () => {
     expect(isReady(ctx, clawId)).toBe(false);
   });
 
-  it('反向 3：stale marker (PID mismatch) → isReady false + READY_MARK_STALE audit', async () => {
+  it('反向 3：stale marker (PID mismatch) → isReady false + READY_MARK_STALE audit + self-cleanup', async () => {
     const { audit, events } = makeAudit();
     const clawId = 'test-claw';
     const nodeFsLocal = new NodeFileSystem({ baseDir: tempDir });
@@ -131,5 +131,9 @@ describe('isReady / markReady / markNotReady', () => {
         expect.stringContaining(`pid_file_pid=${process.pid}`),
       ]),
     );
+
+    // r127 C.1: stale marker self-cleanup — file should be gone after isReady stale check
+    const markerStillExists = await fs.access(readyFile).then(() => true).catch(() => false);
+    expect(markerStillExists).toBe(false);
   });
 });
