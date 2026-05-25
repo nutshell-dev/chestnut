@@ -37,7 +37,7 @@ vi.mock('../../src/foundation/config/index.js', async (importOriginal) => {
     ...actual,
     loadGlobalConfig: vi.fn(),
     getGlobalConfigPath: vi.fn(() => '/tmp/test/.clawforum/config.yaml'),
-    getMotionDir: vi.fn(() => '/tmp/test/.clawforum/motion'),
+    getNamedSubrootDir: vi.fn(() => '/tmp/test/.clawforum/motion'),
   };
 });
 
@@ -68,6 +68,7 @@ vi.mock('../../src/cli/utils/factories.js', () => ({
 vi.mock('../../src/foundation/fs/node-fs.js', () => ({
   NodeFileSystem: vi.fn().mockImplementation(function (this: any, opts: any) {
     this.baseDir = opts.baseDir;
+    this.existsSync = vi.fn().mockReturnValue(true);
   }),
 }));
 
