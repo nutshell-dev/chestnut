@@ -173,7 +173,7 @@ describe('hedge B-wins primaryIter generator cleanup (phase 1169 α-3)', () => {
     expect(returnSpy).toHaveBeenCalledTimes(1);
   });
 
-  it('reverse 3: A wins → primaryIter drained naturally (return not explicitly called)', async () => {
+  it('reverse 3: A wins → primaryIter explicitly returned in finally (phase 1374 sub-2)', async () => {
     const primaryRaw = createMockProvider('primary', {
       streamChunks: [
         { type: 'text_delta', delta: 'hello' },
@@ -199,6 +199,6 @@ describe('hedge B-wins primaryIter generator cleanup (phase 1169 α-3)', () => {
     }
 
     expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'hello')).toBe(true);
-    expect(returnSpy).not.toHaveBeenCalled();
+    expect(returnSpy).toHaveBeenCalledTimes(1);
   });
 });
