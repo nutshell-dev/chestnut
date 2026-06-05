@@ -48,6 +48,32 @@ describe('phase 1152 G.5: cancelContract saveProgress before abort order', () =>
     await cleanupTempDir(tempDir);
   });
 
+  it('phase 63: cancelContract triggers safeNotify("contract_cancelled")', async () => {
+    const notifyCalls: Array<{ type: string; data: Record<string, unknown> }> = [];
+    manager.setOnNotify((type, data) => {
+      notifyCalls.push({ type, data });
+    });
+
+    const contractId = await manager.create(makeContractYaml({
+      title: 'Cancel Notify Test',
+      goal: 'Test',
+      deliverables: [],
+      subtasks: [{ id: 't1', description: 'T1' }],
+      verification: [],
+    }));
+    // create triggers contract_created notify, clear to only verify cancel
+    notifyCalls.length = 0;
+
+    await manager.cancel(contractId, 'user cancelled');
+
+    expect(notifyCalls).toHaveLength(1);
+    expect(notifyCalls[0].type).toBe('contract_cancelled');
+    expect(notifyCalls[0].data).toMatchObject({
+      contractId,
+      reason: 'user cancelled',
+    });
+  });
+
   // 反向 1: happy path — cancelContract 后 progress.json status='cancelled' + contract 在 archive dir
   it('happy path: cancel saves progress as cancelled then moves to archive', async () => {
     const contractId = await manager.create(makeContractYaml({
