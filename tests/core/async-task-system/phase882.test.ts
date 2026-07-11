@@ -100,7 +100,7 @@ describe('phase 882: sent marker write failure preserves resultRef', () => {
   });
 });
 
-describe('phase 882: schedule index write failure returns shortId', () => {
+describe('phase 882: schedule index save failure returns shortId', () => {
   let system: AsyncTaskSystem;
 
   afterEach(async () => {
@@ -110,9 +110,6 @@ describe('phase 882: schedule index write failure returns shortId', () => {
   it('returns shortId and keeps task file when shortIdIndex save fails', async () => {
     const { audit, events } = makeMockAudit();
     const shortIdIndex = new InMemoryShortIdIndex();
-    vi.spyOn(shortIdIndex, 'add').mockImplementation(() => {
-      throw new Error('index persist failed');
-    });
 
     const files = new Map<string, string>();
     const mockFs: FileSystem = {
@@ -137,6 +134,11 @@ describe('phase 882: schedule index write failure returns shortId', () => {
     });
     await system.initialize();
 
+    // Spy on save AFTER initialize so startup migration can persist the index.
+    vi.spyOn(shortIdIndex, 'save').mockImplementation(() => {
+      throw new Error('index save failed');
+    });
+
     const shortId = await system.schedule('subagent', {
       parentClawId: 'claw-1',
       parentClawDir: '/tmp/claw',
@@ -152,13 +154,14 @@ describe('phase 882: schedule index write failure returns shortId', () => {
     const taskFiles = Array.from(files.keys()).filter(p => p.startsWith('tasks/queues/pending/') && p.endsWith('.json'));
     expect(taskFiles.length).toBe(1);
 
-    // No task_scheduled audit should be emitted because index write failed.
+    // TASK_SCHEDULED must be emitted with indexPersisted=false (Phase 883 refinement).
     const scheduledEvents = events.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_SCHEDULED);
-    expect(scheduledEvents.length).toBe(0);
+    expect(scheduledEvents.length).toBe(1);
+    expect(scheduledEvents[0]).toContain('indexPersisted=false');
 
     // Index failure must be audited.
     const indexFailedEvents = events.filter(
-      e => e[0] === TASK_AUDIT_EVENTS.SHORT_ID_INDEX_LOAD_FAILED && e.some(c => typeof c === 'string' && c.includes('context=schedule_index_write')),
+      e => e[0] === TASK_AUDIT_EVENTS.SHORT_ID_INDEX_LOAD_FAILED && e.some(c => typeof c === 'string' && c.includes('context=schedule_index_save')),
     );
     expect(indexFailedEvents.length).toBe(1);
   });
