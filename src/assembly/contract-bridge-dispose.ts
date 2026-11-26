@@ -28,26 +28,27 @@ export type ContractBridgeDisposeResult =
 
 /** 可关闭资源的最小 capability（ContractSystem 结构子集）。 */
 export interface ContractBridgeCloseable {
-  // phase 1860 (RT-D5)：ContractSystem.close 返回 typed ContractCloseOutcome；
-  // 本桥接只关心 settle 状态、用 unknown 保持最小面（不引入 contract 类型依赖）。
-  close(): Promise<unknown>;
+  // 最小结构消费，不导入 Contract 业务模型；真实 ContractCloseOutcome 自然兼容。
+  close(): Promise<{ readonly failures: readonly string[] }>;
 }
 
 /**
  * 并发 close 全部缓存条目并返回 typed outcome：
- * 全部 fulfilled → complete；任一 rejected → partial_failure 携逐条证据。
+ * fulfilled failures 与 rejected 原因都投影为 partial_failure；只有全部为空才 complete。
  * 失败归因按 entries 下标（cache identity），不依赖 Promise settle 顺序。
  */
 export async function closeBridgeContractSystems(
   entries: readonly { clawId: string; cs: ContractBridgeCloseable }[],
 ): Promise<ContractBridgeDisposeResult> {
-  // phase 517 B8: allSettled 兜底、单个 close 失败不阻其他
-  const settled = await Promise.allSettled(entries.map(e => e.cs.close()));
-  const failures: ContractBridgeDisposeFailure[] = settled.flatMap((r, i) =>
-    r.status === 'rejected'
-      ? [{ clawId: entries[i].clawId, error: formatErr(r.reason) }]
-      : [],
+  // Defer every invocation so a synchronous throw cannot starve later owners.
+  const settled = await Promise.allSettled(
+    entries.map(e => Promise.resolve().then(() => e.cs.close())),
   );
+  const failures: ContractBridgeDisposeFailure[] = settled.flatMap((r, i) => {
+    const clawId = entries[i].clawId;
+    if (r.status === 'rejected') return [{ clawId, error: formatErr(r.reason) }];
+    return r.value.failures.map(error => ({ clawId, error }));
+  });
   return failures.length > 0
     ? { kind: 'partial_failure', failures }
     : { kind: 'complete' };
