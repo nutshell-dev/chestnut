@@ -1008,8 +1008,25 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       isActiveContract: (id) => this.isActiveContract(id),
       getContractRoot: (id) => this.getContractRoot(id),
       transitionVerificationAttempt: (id, stId, t) => this.transitionVerificationAttempt(id, stId, t),
-      // phase 438: lazy thunk、同 _lifecycleCtx
-      onNotify: (event) => this.onNotify?.(event),
+      // Consume the internal delivery result; external sinks retain their void API.
+      onNotify: event => {
+        if (!this.notificationDelivery) {
+          this.onNotify?.(event);
+          return;
+        }
+        const delivered = this.notificationDelivery.emit(event);
+        for (const error of delivered.failures) {
+          if (work) {
+            work.failures.push(this._formatVerificationWorkFailure(work, {
+              contractId: event.contractId,
+              stage: `notify:${event.type}`,
+              error,
+            }));
+          } else {
+            process.stderr.write(`[verification] unowned notification failure: ${error}\n`);
+          }
+        }
+      },
       // Phase 965: propagate cancellation signal to verification execution
       signal,
       holdVerificationBackground: start => {

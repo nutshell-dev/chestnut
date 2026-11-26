@@ -644,8 +644,10 @@ describe('applyVerificationOutcome reject transition audit ordering (Phase 1142)
     });
 
     const notifyClaw = vi.fn();
+    const reportVerificationFailure = vi.fn();
     const ctx = makeCtx({
       audit,
+      reportVerificationFailure,
       transitionVerificationAttempt,
       getProgress: vi.fn().mockResolvedValue(startProgress),
       loadContractYaml: vi.fn().mockResolvedValue({
@@ -664,8 +666,8 @@ describe('applyVerificationOutcome reject transition audit ordering (Phase 1142)
     } as any;
     const verificationConfig = { subtask_id: 'st1', type: 'script' as const, script_file: 'check.sh' };
 
-    // Public promise resolves because runVerificationInBackground catches non-abort errors
-    // and routes them through writeVerificationError; the original error is preserved in the inbox.
+    // The real rejected verdict and apply failure stay in the operation report; no
+    // second error disposition or interrupted outcome is attempted.
     await expect(
       runVerificationInBackground(
         ctx,
@@ -682,13 +684,13 @@ describe('applyVerificationOutcome reject transition audit ordering (Phase 1142)
       'st1',
       expect.objectContaining({ kind: 'reject' }),
     );
-    expect(notifyClaw).toHaveBeenCalledWith(
-      ctx.clawId,
-      expect.objectContaining({
-        type: 'verification_error',
-        body: expect.stringContaining('ENOSPC'),
-      }),
-    );
+    expect(notifyClaw).not.toHaveBeenCalled();
+    expect(rejectCalls).toBe(1);
+    expect(reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      attemptId: 'a1',
+      stage: 'outcome_processing',
+      error: expect.stringContaining('knownVerdict=not_passed'),
+    }));
   });
 });
 
@@ -702,12 +704,14 @@ describe('runVerificationInBackground stage isolation (phase 1829)', () => {
   } as any;
   const verificationConfig = { subtask_id: 'st1', type: 'script' as const, script_file: 'check.sh' };
 
-  it('persist stage failure after passed → notification keeps "验收计算通过，但结果提交未确认"', async () => {
+  it('persist AbortError after a real pass is reported without an interrupted/reject rewrite', async () => {
     const notifyClaw = vi.fn();
+    const reportVerificationFailure = vi.fn();
     const ctx = makeCtx({
       notifyClaw,
+      reportVerificationFailure,
       runScriptVerification: vi.fn().mockResolvedValue({ passed: true, feedback: 'lgtm' }),
-      persistVerificationOutcome: vi.fn().mockRejectedValue(new Error('persist boom')),
+      persistVerificationOutcome: vi.fn().mockRejectedValue(new DOMException('persist aborted', 'AbortError')),
     });
 
     await runVerificationInBackground(
@@ -717,16 +721,21 @@ describe('runVerificationInBackground stage isolation (phase 1829)', () => {
       verificationConfig,
     );
 
-    const errorCalls = notifyClaw.mock.calls.filter(([, m]: any) => m.type === 'verification_error');
-    expect(errorCalls).toHaveLength(1);
-    const body = errorCalls[0][1].body;
-    expect(body).toContain('验收计算通过，但结果提交未确认');
-    expect(body).toContain('persist boom');
-    expect(body).not.toContain('本次验收未通过');
-    // 未提交成功，不得写 reject transition
+    expect(notifyClaw).not.toHaveBeenCalled();
     expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalledWith(
       'c1', 'st1', expect.objectContaining({ kind: 'reject' }),
     );
+    expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalledWith(
+      'c1', 'st1', expect.objectContaining({ kind: 'interrupt' }),
+    );
+    expect(reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      contractId: 'c1',
+      subtaskId: 'st1',
+      attemptId: 'a1',
+      stage: 'outcome_processing',
+      error: expect.stringContaining('knownVerdict=passed'),
+    }));
+    expect(reportVerificationFailure.mock.calls[0][0].error).toContain('durableReceipt=unconfirmed');
   });
 
   it('post-commit notify failure after committed pass → no second reject / no errored outcome', async () => {

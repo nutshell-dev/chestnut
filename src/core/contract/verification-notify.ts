@@ -55,8 +55,16 @@ import {
  */
 export function recordVerificationSideEffectFailure(
   ctx: VerificationContext,
-  detail: { notifyType?: string; context?: string; error: string },
+  detail: {
+    notifyType?: string;
+    context?: string;
+    error: string;
+    contractId?: ContractId;
+    subtaskId?: SubtaskId;
+    attemptId?: string;
+  },
 ): void {
+  let auditError: string | undefined;
   try {
     if (detail.context !== undefined) {
       emitContractVerificationResetFailed(ctx.audit, { context: detail.context, error: detail.error });
@@ -64,11 +72,21 @@ export function recordVerificationSideEffectFailure(
       emitContractNotifyFailed(ctx.audit, { notifyType: detail.notifyType, error: detail.error });
     }
   } catch (auditErr) {
-    // phase 1829 第二轮补修：审计写入再失败时，单条 JSON 同时保留原事实（detail）
-    // 与审计异常及其归属——不让第二个错误覆盖第一个；JSON 转义保证换行/引号不
-    // 糊成无法分辨的上下文。不递归调用失败的 audit，不向外抛。
+    auditError = formatErr(auditErr);
+  }
+  try {
+    ctx.reportVerificationFailure({
+      contractId: detail.contractId,
+      subtaskId: detail.subtaskId,
+      attemptId: detail.attemptId,
+      stage: detail.context ?? `notify:${detail.notifyType ?? 'unknown'}`,
+      error: auditError
+        ? `${detail.error}; sideEffectAudit=${auditError}`
+        : detail.error,
+    });
+  } catch (reportErr) {
     process.stderr.write(
-      `[verification] side-effect failure audit error: ${JSON.stringify({ detail, auditError: formatErr(auditErr) })}\n`,
+      `[verification] side-effect failure report error: ${JSON.stringify({ detail, auditError, reportError: formatErr(reportErr) })}\n`,
     );
   }
 }
@@ -83,7 +101,11 @@ export function safeNotify(
     // phase 1829 Z 补修：失败审计自身失败时降级 stderr，safeNotify 不向外抛
     recordVerificationSideEffectFailure(
       ctx,
-      { notifyType: event.type, error: formatErr(err) },
+      {
+        notifyType: event.type,
+        contractId: event.contractId,
+        error: formatErr(err),
+      },
     );
   }
 }

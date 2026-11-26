@@ -61,6 +61,11 @@ export async function archiveAndEmit(
         error: formatErr(err),
       },
     );
+    ctx.reportVerificationFailure({
+      contractId,
+      stage: `${contextLabel}.progress`,
+      error: formatErr(err),
+    });
     return { archived: false };
   }
   if (!progress) {
@@ -96,6 +101,11 @@ export async function archiveAndEmit(
         error: outcome.cause,
       },
     );
+    ctx.reportVerificationFailure({
+      contractId,
+      stage: `${contextLabel}.terminalCommit`,
+      error: outcome.cause,
+    });
     return { archived: false };
   }
 
@@ -115,14 +125,21 @@ export async function archiveAndEmit(
     try {
       ctx.abortContractVerifiers(contractId, 'contract completed');
     } catch (abortErr) {
-      // phase 1867 (Step A): abort failure is an independent execution-failure
-      // fact (CT-D5 form); it never rides the completed payload.
       emitVerifierAbortFailed(ctx.audit, { contractId, reason: 'contract completed', error: formatErr(abortErr) });
+      ctx.reportVerificationFailure({
+        contractId,
+        stage: `${contextLabel}.abort`,
+        error: formatErr(abortErr),
+      });
     }
     try {
       await ctx.emitContractCompleted(contractId);
-    } catch {
-      // silent: handler failures are audited inside _emitContractCompleted; outcome stands.
+    } catch (callbackErr) {
+      ctx.reportVerificationFailure({
+        contractId,
+        stage: `${contextLabel}.completedCallback`,
+        error: formatErr(callbackErr),
+      });
     }
 
     try {
@@ -130,8 +147,12 @@ export async function archiveAndEmit(
         ctx.audit,
         { contractId, title: contractYaml.title, claw: ctx.clawId },
       );
-    } catch {
-      // silent: audit failure should not affect downstream side effects
+    } catch (auditErr) {
+      ctx.reportVerificationFailure({
+        contractId,
+        stage: `${contextLabel}.completedAudit`,
+        error: formatErr(auditErr),
+      });
     }
 
     const subtasksSummary = Object.entries(progress.subtasks)

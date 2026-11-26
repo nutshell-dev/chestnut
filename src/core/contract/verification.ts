@@ -489,6 +489,7 @@ export async function runVerificationInBackground(
   let missingSubtaskId: string | undefined;
   // phase 1829 Z3 补修：结果提交后置位，外围 catch 据此禁止重入错误处置链。
   let outcomeCommitted = false;
+  let knownVerdict: VerificationFailureContext['knownVerdict'] = 'unavailable';
 
   const isAbort = (err: unknown): boolean =>
     signal.aborted || (err instanceof Error && err.name === 'AbortError');
@@ -590,7 +591,7 @@ export async function runVerificationInBackground(
     }
 
     // ── 结果持久化/提交阶段：已获得 verifier 结果，后续失败不声称 verifier 没有结论 ──
-    const knownVerdict: VerificationFailureContext['knownVerdict'] = result.passed ? 'passed' : 'not_passed';
+    knownVerdict = result.passed ? 'passed' : 'not_passed';
     let outcome: ApplyOutcome;
     try {
       // Phase 1201 Step C: durable-first —— verifier 计算结果先持久化为 immutable
@@ -623,6 +624,13 @@ export async function runVerificationInBackground(
           break;
         case 'conflict': {
           outcomeKind = 'error';
+          ctx.reportVerificationFailure({
+            contractId,
+            subtaskId,
+            attemptId,
+            stage: 'outcome_processing',
+            error: `durable outcome conflict; knownVerdict=${knownVerdict}; progress apply skipped`,
+          });
           return;
         }
       }
@@ -639,8 +647,16 @@ export async function runVerificationInBackground(
         outcomeCompletedAt,
       );
     } catch (err) {
-      if (isAbort(err)) throw err;
-      await handleFailure(err, { stage: 'outcome_processing', knownVerdict, feedback: result.feedback });
+      // A persist/apply AbortError after a verdict is processing failure, never a
+      // reason to replace the real verdict with interrupted or consume retry budget.
+      outcomeKind = 'error';
+      ctx.reportVerificationFailure({
+        contractId,
+        subtaskId,
+        attemptId,
+        stage: 'outcome_processing',
+        error: `${formatErr(err)}; knownVerdict=${knownVerdict}; durableReceipt=unconfirmed; progressApply=skipped`,
+      });
       return;
     }
 
@@ -699,7 +715,17 @@ export async function runVerificationInBackground(
       }
     }
   } catch (err) {
-    // Phase 965: abort is not a verification failure — don't consume retry or write inbox.
+    if (knownVerdict !== 'unavailable' || outcomeCommitted) {
+      ctx.reportVerificationFailure({
+        contractId,
+        subtaskId,
+        attemptId,
+        stage: 'post_commit',
+        error: `${formatErr(err)}; knownVerdict=${knownVerdict}`,
+      });
+      return;
+    }
+    // Only an execution with no verdict may become durable interrupted.
     if (isAbort(err)) {
       // Phase 1136 Step D: persist abort as an interrupted attempt when the contract is still active.
       try {
@@ -731,20 +757,18 @@ export async function runVerificationInBackground(
           }
         }
       } catch (cleanupErr) {
-        // best-effort: audit but don't block
-        process.stderr.write(`[verification] abort cleanup failed for ${contractId}/${subtaskId}: ${formatErr(cleanupErr)}\n`);
+        ctx.reportVerificationFailure({
+          contractId,
+          subtaskId,
+          attemptId,
+          stage: 'interrupt_cleanup',
+          error: formatErr(cleanupErr),
+        });
       }
       throw err;
     }
     // 意外逸出（正常路径已按阶段在 inner catch 处理）：已提交结果的 post-commit
     // 异常绝不重入错误处置链（Z3）；未提交阶段的异常按未知阶段进入错误处置。
-    if (outcomeCommitted) {
-      recordVerificationSideEffectFailure(ctx, {
-        context: 'ContractSystem.backgroundVerification.postCommit',
-        error: formatErr(err),
-      });
-      return;
-    }
     await handleFailure(err, { stage: 'unspecified', knownVerdict: 'unavailable' });
   } finally {
     try {
@@ -753,8 +777,13 @@ export async function runVerificationInBackground(
         { contractId, subtaskId, result: outcomeKind, cancelReason, missingSubtaskId },
       );
     } catch (auditErr) {
-      // Audit failure must not reverse committed business outcome
-      process.stderr.write(`[verification] background done audit failed: ${formatErr(auditErr)}\n`);
+      ctx.reportVerificationFailure({
+        contractId,
+        subtaskId,
+        attemptId,
+        stage: 'background_done_audit',
+        error: formatErr(auditErr),
+      });
     }
   }
 }

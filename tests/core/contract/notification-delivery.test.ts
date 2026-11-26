@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
+import { createContractNotificationDelivery } from '../../../src/core/contract/notification-delivery.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
 import { makeContractId, makeSubtaskId } from '../../../src/core/contract/types.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -89,7 +90,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
     });
     const event = cancelled();
 
-    expect(() => manager.onNotify!(event)).toThrow('SINK_EIO');
+    expect(() => manager.onNotify!(event)).not.toThrow();
     vi.setSystemTime('2026-11-18T01:00:00.000Z');
     fail = false;
     manager.onNotify!(event);
@@ -135,7 +136,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
 
   it('replays pending exactly from its durable record on restart', async () => {
     const first = makeManager(() => { throw new Error('CRASH_AFTER_PENDING'); });
-    expect(() => first.onNotify!(cancelled())).toThrow('CRASH_AFTER_PENDING');
+    expect(() => first.onNotify!(cancelled())).not.toThrow();
     expect(await outboxFiles('pending')).toHaveLength(1);
 
     const recovered = vi.fn();
@@ -218,13 +219,34 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
     const sink = vi.fn();
     const manager = makeManager(sink, fsImpl);
 
-    expect(() => manager.onNotify!(cancelled())).toThrow('OUTBOX_WRITE_EIO');
+    expect(() => manager.onNotify!(cancelled())).not.toThrow();
     expect(sink).not.toHaveBeenCalled();
 
     fail = false;
     manager.onNotify!(cancelled());
     expect(sink).toHaveBeenCalledTimes(1);
     expect(sink.mock.calls[0][0].stateRevision).toBe(1);
+  });
+
+  it('returns sink and non-durable write failures without claiming a durable pending receipt', async () => {
+    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    vi.spyOn(fsImpl, 'writeAtomicSync').mockReturnValue({
+      kind: 'committed_platform_limited',
+      error: new Error('SYNC_NOT_DURABLE'),
+    });
+    const delivery = createContractNotificationDelivery({
+      fs: fsImpl,
+      audit,
+      sink: () => { throw new Error('SINK_RESULT_EIO'); },
+    });
+
+    const outcome = delivery.emit(cancelled());
+
+    expect(outcome.failures).toHaveLength(2);
+    expect(outcome.failures[0]).toContain('SYNC_NOT_DURABLE');
+    expect(outcome.failures[0]).toContain('durableReceipt=false');
+    expect(outcome.failures[1]).toContain('SINK_RESULT_EIO');
+    expect(await outboxFiles('pending')).toHaveLength(0);
   });
 
   it('does not create an outbox when no sink is configured', async () => {

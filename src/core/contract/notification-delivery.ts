@@ -35,8 +35,13 @@ interface ScannedRecord {
   readonly record: NotificationOutboxRecord;
 }
 
+export interface ContractNotificationDeliveryOutcome {
+  readonly failures: readonly string[];
+}
+
 export interface ContractNotificationDelivery {
-  readonly emit: ContractNotificationSink;
+  /** Internal result projection; the external ContractNotificationSink remains void. */
+  readonly emit: (event: ContractNotification) => ContractNotificationDeliveryOutcome;
   recover(): void;
 }
 
@@ -201,14 +206,22 @@ export function createContractNotificationDelivery(deps: {
     return (revisions.get(contractId) ?? 0) + 1;
   };
 
-  const persistPending = (record: NotificationOutboxRecord): void => {
-    const result = fs.writeAtomicSync(recordPath('pending', record.event.messageId), JSON.stringify(record, null, 2));
-    if (result.kind !== 'durable') {
-      emitContractNotifyFailed(audit, {
-        notifyType: record.event.type,
-        error: `notification_outbox_durability=${result.kind}: ${formatErr(result.error)}`,
-      });
+  const projectFailure = (notifyType: string, error: string): string => {
+    try {
+      emitContractNotifyFailed(audit, { notifyType, error });
+      return error;
+    } catch (auditErr) {
+      return `${error}; notificationAudit=${formatErr(auditErr)}`;
     }
+  };
+
+  const persistPending = (record: NotificationOutboxRecord): string | null => {
+    const result = fs.writeAtomicSync(recordPath('pending', record.event.messageId), JSON.stringify(record, null, 2));
+    if (result.kind === 'durable') return null;
+    return projectFailure(
+      record.event.type,
+      `notification_outbox_durability=${result.kind}: ${formatErr(result.error)}; durableReceipt=false`,
+    );
   };
 
   const deliver = (record: NotificationOutboxRecord, pendingPath: string): void => {
@@ -216,31 +229,35 @@ export function createContractNotificationDelivery(deps: {
     fs.moveSync(pendingPath, recordPath('done', record.event.messageId));
   };
 
-  const emit: ContractNotificationSink = event => {
-    const identity = eventIdentity(event);
-    const donePath = recordPath('done', identity.messageId);
-    if (readRecord(donePath)) return;
+  const emit = (event: ContractNotification): ContractNotificationDeliveryOutcome => {
+    const failures: string[] = [];
+    try {
+      const identity = eventIdentity(event);
+      const donePath = recordPath('done', identity.messageId);
+      if (readRecord(donePath)) return { failures };
 
-    const pendingPath = recordPath('pending', identity.messageId);
-    const pending = readRecord(pendingPath);
-    if (pending) {
-      deliver(pending, pendingPath);
-      return;
+      const pendingPath = recordPath('pending', identity.messageId);
+      const pending = readRecord(pendingPath);
+      if (pending) {
+        deliver(pending, pendingPath);
+        return { failures };
+      }
+
+      const standardized = {
+        ...event,
+        ...identity,
+        stateRevision: nextRevision(event.contractId),
+        occurredAt: new Date().toISOString(),
+      } as StandardizedContractNotification;
+      const record: NotificationOutboxRecord = { schema_version: 1, event: standardized };
+      const durabilityFailure = persistPending(record);
+      if (durabilityFailure) failures.push(durabilityFailure);
+      revisions?.set(event.contractId, standardized.stateRevision);
+      deliver(record, pendingPath);
+    } catch (error) {
+      failures.push(projectFailure(event.type, formatErr(error)));
     }
-
-    const standardized = {
-      ...event,
-      ...identity,
-      stateRevision: nextRevision(event.contractId),
-      occurredAt: new Date().toISOString(),
-    } as StandardizedContractNotification;
-    const record: NotificationOutboxRecord = { schema_version: 1, event: standardized };
-    // Write-ahead is intentionally synchronous: ContractNotificationSink keeps
-    // its existing synchronous signature and the sink never runs without a
-    // recoverable standardized event.
-    persistPending(record);
-    revisions?.set(event.contractId, standardized.stateRevision);
-    deliver(record, pendingPath);
+    return { failures };
   };
 
   return {
