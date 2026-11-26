@@ -14,6 +14,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   closeBridgeContractSystems,
   type ContractBridgeDisposeResult,
+  type ContractBridgeCloseable,
 } from '../../src/assembly/contract-bridge-dispose.js';
 import { disassemble } from '../../src/assembly/disassemble.js';
 import { ASSEMBLY_AUDIT_EVENTS } from '../../src/assembly/audit-events.js';
@@ -21,14 +22,16 @@ import type { Runtime } from '../../src/core/runtime/index.js';
 import type { StreamWriter } from '../../src/foundation/stream/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 
-function closeable(close: () => Promise<void>) {
+type CloseOutcome = Awaited<ReturnType<ContractBridgeCloseable['close']>>;
+
+function closeable(close: () => Promise<CloseOutcome>) {
   return { close: vi.fn(close) };
 }
 
-function deferred() {
-  let resolve!: () => void;
+function deferred<T = CloseOutcome>() {
+  let resolve!: (value: T) => void;
   let reject!: (reason: unknown) => void;
-  const promise = new Promise<void>((res, rej) => {
+  const promise = new Promise<T>((res, rej) => {
     resolve = res;
     reject = rej;
   });
@@ -52,8 +55,8 @@ function reduceResult(result: ContractBridgeDisposeResult): string {
 describe('phase 1808: closeBridgeContractSystems typed outcome', () => {
   it('全部 close 成功 → {kind:complete}，每个条目 close 恰一次', async () => {
     const entries = [
-      { clawId: 'claw-a', cs: closeable(async () => {}) },
-      { clawId: 'claw-b', cs: closeable(async () => {}) },
+      { clawId: 'claw-a', cs: closeable(async () => ({ failures: [] })) },
+      { clawId: 'claw-b', cs: closeable(async () => ({ failures: [] })) },
     ];
     const result = await closeBridgeContractSystems(entries);
     expect(result).toEqual({ kind: 'complete' });
@@ -64,7 +67,7 @@ describe('phase 1808: closeBridgeContractSystems typed outcome', () => {
 
   it('单个 close rejected → partial_failure 携带 clawId 与原始 error', async () => {
     const result = await closeBridgeContractSystems([
-      { clawId: 'claw-a', cs: closeable(async () => {}) },
+      { clawId: 'claw-a', cs: closeable(async () => ({ failures: [] })) },
       { clawId: 'claw-b', cs: closeable(async () => { throw new Error('disk gone'); }) },
     ]);
     expect(result).toEqual({
@@ -76,9 +79,9 @@ describe('phase 1808: closeBridgeContractSystems typed outcome', () => {
 
   it('mixed：一个失败不阻其他 close，failures 只含 rejected 项', async () => {
     const entries = [
-      { clawId: 'claw-a', cs: closeable(async () => {}) },
+      { clawId: 'claw-a', cs: closeable(async () => ({ failures: [] })) },
       { clawId: 'claw-b', cs: closeable(async () => { throw new Error('lock busy'); }) },
-      { clawId: 'claw-c', cs: closeable(async () => {}) },
+      { clawId: 'claw-c', cs: closeable(async () => ({ failures: [] })) },
     ];
     const result = await closeBridgeContractSystems(entries);
     expect(entries.every(e => e.cs.close.mock.calls.length === 1)).toBe(true);
@@ -104,13 +107,60 @@ describe('phase 1808: closeBridgeContractSystems typed outcome', () => {
     const slow = deferred();
     const pending = closeBridgeContractSystems([
       { clawId: 'claw-a', cs: closeable(() => slow.promise) },
-      { clawId: 'claw-b', cs: closeable(async () => {}) },
+      { clawId: 'claw-b', cs: closeable(async () => ({ failures: [] })) },
     ]);
     slow.reject(new Error('late failure'));
     const result = await pending;
     expect(result).toEqual({
       kind: 'partial_failure',
       failures: [{ clawId: 'claw-a', error: 'late failure' }],
+    });
+  });
+
+  it('fulfilled failures 全量保留，并与 rejected/sync throw 共同汇总', async () => {
+    const entries = [
+      {
+        clawId: 'claw-a',
+        cs: closeable(async () => ({ failures: ['auditor boom', 'termination boom'] })),
+      },
+      {
+        clawId: 'claw-b',
+        cs: closeable(() => { throw new Error('sync close boom'); }),
+      },
+      { clawId: 'claw-c', cs: closeable(async () => ({ failures: [] })) },
+    ];
+
+    const result = await closeBridgeContractSystems(entries);
+
+    expect(entries.every(e => e.cs.close.mock.calls.length === 1)).toBe(true);
+    expect(result).toEqual({
+      kind: 'partial_failure',
+      failures: [
+        { clawId: 'claw-a', error: 'auditor boom' },
+        { clawId: 'claw-a', error: 'termination boom' },
+        { clawId: 'claw-b', error: 'sync close boom' },
+      ],
+    });
+  });
+
+  it('延迟 fulfilled failure 未结束前汇总保持 pending', async () => {
+    const slow = deferred();
+    let settled = false;
+    const pending = closeBridgeContractSystems([
+      { clawId: 'claw-a', cs: closeable(() => slow.promise) },
+      { clawId: 'claw-b', cs: closeable(async () => ({ failures: [] })) },
+    ]).then(result => {
+      settled = true;
+      return result;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+
+    slow.resolve({ failures: ['late fulfilled failure'] });
+    expect(await pending).toEqual({
+      kind: 'partial_failure',
+      failures: [{ clawId: 'claw-a', error: 'late fulfilled failure' }],
     });
   });
 
@@ -123,7 +173,7 @@ describe('phase 1808: disassemble Step 0 消费 typed outcome', () => {
   function makeInstances(disposeContractSystems?: () => Promise<ContractBridgeDisposeResult>) {
     return {
       auditWriter: { write: vi.fn() } as unknown as AuditLog,
-      runtime: { stop: vi.fn(async () => {}) } as unknown as Runtime,
+      runtime: { stop: vi.fn(async () => ({ failures: [] })) } as unknown as Runtime,
       streamWriter: { close: vi.fn() } as unknown as StreamWriter,
       disposeContractSystems,
     };
