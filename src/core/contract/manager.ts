@@ -247,6 +247,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
 
   /** Complete submit/background processing owned independently of execution completion. */
   private readonly _verificationWork = new Set<VerificationWorkEntry>();
+  /** Failures remain observable even when their work settles before close begins. */
+  private _verificationCompletedWorkFailures: string[] = [];
 
   // Phase 2253 B: close 同步封闭准入，并让所有 caller 观察同一次关闭事实。
   // `_closed` 保留给既有执行/取消路径；完成槽必须先于任何可重入 cleanup 发布。
@@ -303,6 +305,9 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       failures: [],
       finish: () => {
         this._verificationWork.delete(entry);
+        if (entry.failures.length > 0) {
+          this._verificationCompletedWorkFailures.push(...entry.failures);
+        }
         resolveCompletion();
       },
     };
@@ -360,7 +365,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     }
     // Never discard a real execution reference if an internal registration invariant
     // is violated. Observe its rejection before surfacing the programming error.
-    execution.completion.catch(() => { /* retained for diagnosis by the runner */ });
+    execution.completion.catch(() => { // silent: rejection remains observed by runner/close
+    });
     throw new Error(`verifier execution attach failed for ${contractId}: missing controller entry`);
   }
 
@@ -2162,7 +2168,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     });
     this._closePromise = closePromise;
     // 立即安装 rejection observer；返回值仍保留原 rejection 给每个 caller。
-    closePromise.catch(() => { /* observed by close callers as well */ });
+    closePromise.catch(() => { // silent: the original promise still rejects for every caller
+    });
 
     void this._performClose().then(
       outcome => {
@@ -2233,7 +2240,6 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         if (settlements[index].status === 'rejected') {
           failures.push(formatErr((settlements[index] as PromiseRejectedResult).reason));
         }
-        failures.push(...entry.failures);
         this._verificationWork.delete(entry);
       });
       executions.forEach(({ contractId, entry }, index) => {
@@ -2248,6 +2254,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         if (current?.size === 0) this._activeContractControllers.delete(contractId);
       });
     }
+    failures.push(...this._verificationCompletedWorkFailures);
+    this._verificationCompletedWorkFailures = [];
     this.contractCompletedCallbacks.clear();
     try {
       this.audit?.write(CONTRACT_AUDIT_EVENTS.CONTRACT_SYSTEM_CLOSED, `clawId=${this.clawId}`);

@@ -126,6 +126,11 @@ describe('ContractSystem complete verification settlement', () => {
     await Promise.resolve();
     await Promise.resolve();
     expect(closeSettled).toBe(false);
+    const outerStop = deferred<'outer_wait_stopped'>();
+    const outerObservation = Promise.race([closing, outerStop.promise]);
+    outerStop.resolve('outer_wait_stopped');
+    expect(await outerObservation).toBe('outer_wait_stopped');
+    expect(closeSettled).toBe(false);
 
     releasePersist.resolve();
     const outcome = await closing;

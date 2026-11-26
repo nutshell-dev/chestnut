@@ -16,7 +16,6 @@ import {
   emitContractVerifierSkipped,
   emitContractVerifierFailed,
   emitContractVerifierStarted,
-  emitContractVerifierPassed,
   emitContractVerifierResultParseFailed,
 } from './audit-emit.js';
 import { CONTRACT_ACTIVE_DIR, PROGRESS_FILE } from './dirs.js';
@@ -170,9 +169,6 @@ export async function runContractVerifier(
             // fall through to legacy format check (line ~152) per phase 1133 intent
           } else {
             const r = parsed;
-            if (r.passed && config.audit) {
-              emitContractVerifierPassed(config.audit, { contractId: config.contractId, agentId: config.agentId });
-            }
             return {
               passed: r.passed,
               feedback: doneResult.result,
@@ -200,9 +196,6 @@ export async function runContractVerifier(
       // Phase 962: unified validation — all result entry points use the same schema check
       if (isValidVerifierResult(capturedResult)) {
         const r = capturedResult;
-        if (r.passed && config.audit) {
-          emitContractVerifierPassed(config.audit, { contractId: config.contractId, agentId: config.agentId });
-        }
         return {
           passed: r.passed,
           feedback: JSON.stringify(r),
@@ -235,9 +228,6 @@ export async function runContractVerifier(
       return { passed: false, feedback: `verifier result schema invalid: ${jsonStr}` };
     }
     const result = parsedText;
-    if (result.passed && config.audit) {
-      emitContractVerifierPassed(config.audit, { contractId: config.contractId, agentId: config.agentId });
-    }
     return { passed: result.passed, feedback: jsonStr, structured: result };
 
   } catch (err) {

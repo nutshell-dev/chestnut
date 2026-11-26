@@ -10,7 +10,7 @@
  * 下游 caller（disassemble Step 0）对 partial_failure 写
  * DISASSEMBLE_STEP_FAILED audit（逐条 clawId:error），complete 不写。
  */
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   closeBridgeContractSystems,
   type ContractBridgeDisposeResult,
@@ -21,6 +21,21 @@ import { ASSEMBLY_AUDIT_EVENTS } from '../../src/assembly/audit-events.js';
 import type { Runtime } from '../../src/core/runtime/index.js';
 import type { StreamWriter } from '../../src/foundation/stream/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
+import * as fsp from 'node:fs/promises';
+import * as path from 'node:path';
+import { ContractSystem } from '../../src/core/contract/manager.js';
+import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
+import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createToolRegistry } from '../../src/foundation/tools/index.js';
+import type {
+  LLMCallOptions,
+  LLMOrchestrator,
+  LLMStreamChunk,
+} from '../../src/foundation/llm-orchestrator/index.js';
+import { makeAudit, waitForNextAuditEvent } from '../helpers/audit.js';
+import { makeContractYaml } from '../helpers/contract-yaml.js';
+import { makeExecContext } from '../helpers/exec-context.js';
+import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 type CloseOutcome = Awaited<ReturnType<ContractBridgeCloseable['close']>>;
 
@@ -217,5 +232,103 @@ describe('phase 1808: disassemble Step 0 消费 typed outcome', () => {
     await disassemble(instances, 'SIGTERM');
     expect(step0AuditCalls(instances.auditWriter)).toEqual([]);
     expect(instances.runtime.stop).toHaveBeenCalled();
+  });
+});
+
+
+const realTempDirs: string[] = [];
+const realManagers: ContractSystem[] = [];
+const realReleases: Array<() => void> = [];
+
+afterEach(async () => {
+  realReleases.splice(0).forEach(release => release());
+  await Promise.all(realManagers.splice(0).map(manager => manager.close()));
+  await Promise.all(realTempDirs.splice(0).map(cleanupTempDir));
+});
+
+function controlledLlm(): LLMOrchestrator {
+  const chunks: LLMStreamChunk[] = [
+    { type: 'text_delta', delta: JSON.stringify({ passed: true, reason: 'real default pass' }) },
+    { type: 'done', stopReason: 'end_turn', usage: { inputTokens: 1, outputTokens: 1 } },
+  ];
+  return {
+    stream: vi.fn((_options: LLMCallOptions): AsyncIterableIterator<LLMStreamChunk> =>
+      (async function* () { for (const chunk of chunks) yield chunk; })()),
+    call: vi.fn(),
+    healthCheck: vi.fn(async () => true),
+    getProviderInfo: vi.fn(() => ({ name: 'controlled', model: 'controlled', isFallback: false })),
+    getFailureDisposition: vi.fn(() => 'unknown' as const),
+    close: vi.fn(async () => {}),
+    reloadConfig: vi.fn(),
+  } as unknown as LLMOrchestrator;
+}
+
+describe('Phase 2253 G: real owner result consumed by Assembly', () => {
+  it('public submit → default execution → verdict processing failure → close → bridge', async () => {
+    const root = await createTrackedTempDir('chestnut-phase2253-real-bridge-');
+    realTempDirs.push(root);
+    const clawDir = path.join(root, 'claws', 'bridge-owner');
+    await fsp.mkdir(clawDir, { recursive: true });
+    const fs = new NodeFileSystem({ baseDir: clawDir });
+    const registry = createToolRegistry();
+    const llm = controlledLlm();
+    const audit = makeAudit();
+    const manager = new ContractSystem({
+      clawDir,
+      clawId: 'bridge-owner',
+      fs,
+      audit: audit.audit,
+      llm,
+      toolRegistry: registry,
+      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      deliverCancellation: async () => {},
+      notifyClaw: vi.fn(),
+      // No runner injection: this exercises the real default SubAgent chain.
+    });
+    realManagers.push(manager);
+    const contractId = await manager.create(makeContractYaml({
+      title: 'Real close bridge',
+      goal: 'Consume owner failures without interpreting business facts',
+      subtasks: [
+        { id: 't1', description: 'verified' },
+        { id: 't2', description: 'keeps active' },
+      ],
+      verification: [{ subtask_id: 't1', type: 'llm', prompt_file: 'verification/t1.prompt.txt' }],
+    }));
+    await fs.writeAtomic(
+      `contract/active/${contractId}/verification/t1.prompt.txt`,
+      'Verify {{evidence}}',
+    );
+    const internals = manager as unknown as {
+      _persistVerificationOutcome(outcome: unknown): Promise<'persisted' | 'idempotent' | 'conflict'>;
+    };
+    internals._persistVerificationOutcome = async () => {
+      throw new Error('real owner persist failure');
+    };
+    const ctx = makeExecContext({
+      clawDir,
+      workspaceDir: path.join(clawDir, 'clawspace'),
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
+      fs,
+      llm,
+      registry,
+    });
+    const backgroundDone = waitForNextAuditEvent(
+      audit.emitter,
+      CONTRACT_AUDIT_EVENTS.VERIFICATION_BACKGROUND_DONE,
+    );
+    await manager.createSubmitSubtaskTool().execute({ subtask: 't1', evidence: 'evidence' }, ctx);
+    await backgroundDone;
+    expect(llm.stream).toHaveBeenCalledTimes(1);
+
+    // The failed work has already left the active registry; close must still retain it.
+    const result = await closeBridgeContractSystems([{ clawId: 'bridge-owner', cs: manager }]);
+    expect(result.kind).toBe('partial_failure');
+    if (result.kind !== 'partial_failure') throw new Error('expected owner failure projection');
+    expect(result.failures).toHaveLength(1);
+    expect(result.failures[0].clawId).toBe('bridge-owner');
+    expect(result.failures[0].error).toContain('knownVerdict=passed');
+    expect(result.failures[0].error).toContain('real owner persist failure');
+    expect((await manager.getProgress(contractId))?.subtasks.t1.status).toBe('in_progress');
   });
 });
