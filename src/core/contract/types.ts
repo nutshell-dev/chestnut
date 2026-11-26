@@ -632,11 +632,11 @@ export interface ExecutionFailureSink {
   report(input: ExecutionFailureReportInput): Promise<ExecutionFailureReportOutcome>;
 }
 
-/** phase 1860 (RT-D5)：close 失败证据（不吞）——auditor/abort/termination 三类失败经 outcome 交付。 */
+/** close 的共享事实：进行中的 caller join 首次关闭，完成后的 caller 读取保留结果。 */
 export interface ContractCloseOutcome {
-  /** true = 幂等 guard 命中（首调已完成）；failures 为空。 */
+  /** true = 首次关闭已经完成后的重复观察；进行中的 join 与首调均为 false。 */
   readonly alreadyClosed: boolean;
-  /** 失败证据（formatErr 格式；空数组 = 全成功）。 */
+  /** 首次关闭保留的全部失败证据（formatErr 格式；空数组 = 全成功）。 */
   readonly failures: readonly string[];
 }
 

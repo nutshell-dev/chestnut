@@ -302,6 +302,51 @@ describe('phase 1860 (RT-D5) — close() returns typed ContractCloseOutcome', ()
     expect((manager as any)._activeContractControllers.size).toBe(0);
   });
 
+  it('并发 close join 同一次进行中的关闭，结束后的重复观察保留 failures', async () => {
+    let releaseAuditor!: () => void;
+    const auditorClose = vi.fn(() => new Promise<void>(resolve => {
+      releaseAuditor = resolve;
+    }));
+    (manager as any).auditor = { close: auditorClose };
+
+    const firstPromise = manager.close();
+    const joinedPromise = manager.close();
+    let joinedSettled = false;
+    joinedPromise.then(() => { joinedSettled = true; });
+    await Promise.resolve();
+    expect(joinedSettled).toBe(false);
+    expect(auditorClose).toHaveBeenCalledTimes(1);
+
+    releaseAuditor();
+    const [first, joined] = await Promise.all([firstPromise, joinedPromise]);
+    expect(first.alreadyClosed).toBe(false);
+    expect(joined).toEqual(first);
+    expect(events.filter(e => e[0] === CONTRACT_AUDIT_EVENTS.CONTRACT_SYSTEM_CLOSED)).toHaveLength(1);
+
+    const repeated = await manager.close();
+    expect(repeated).toEqual({ alreadyClosed: true, failures: [] });
+  });
+
+  it('首次关闭 failures 在并发 join 与完成后重复调用中均不丢失', async () => {
+    let rejectAuditor!: (error: Error) => void;
+    (manager as any).auditor = {
+      close: vi.fn(() => new Promise<void>((_resolve, reject) => {
+        rejectAuditor = reject;
+      })),
+    };
+    const firstPromise = manager.close();
+    const joinedPromise = manager.close();
+    rejectAuditor(new Error('auditor retained boom'));
+    const [first, joined] = await Promise.all([firstPromise, joinedPromise]);
+    expect(first.failures[0]).toContain('auditor retained boom');
+    expect(joined.failures).toEqual(first.failures);
+
+    const repeated = await manager.close();
+    expect(repeated.alreadyClosed).toBe(true);
+    expect(repeated.failures).toEqual(first.failures);
+    expect(repeated.failures).not.toBe(first.failures);
+  });
+
   it('幂等二次调用返回 alreadyClosed=true、failures 为空', async () => {
     const first = await manager.close();
     expect(first.alreadyClosed).toBe(false);
