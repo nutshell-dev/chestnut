@@ -230,9 +230,12 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     identity?: VerifierExecutionIdentity;
   }>>();
 
-  // phase 687 (audit T2.4): _closed 幂等 guard、与 Runtime._stopped / AsyncTaskSystem._shuttingDown / CronRunner._stopped 同模式
-  // 防 close() 双调时 duplicate CONTRACT_SYSTEM_CLOSED audit emit
+  // Phase 2253 B: close 同步封闭准入，并让所有 caller 观察同一次关闭事实。
+  // `_closed` 保留给既有执行/取消路径；完成槽必须先于任何可重入 cleanup 发布。
   private _closed = false;
+  private _closeState: 'open' | 'closing' | 'closed' = 'open';
+  private _closePromise?: Promise<ContractCloseOutcome>;
+  private _closeOutcome?: ContractCloseOutcome;
 
   /**
    * Phase 1201 Step A: per-contract FIFO progress mutation queue.
@@ -2004,10 +2007,48 @@ export class ContractSystem implements ContractRuntimeLifecycle {
    * phase 1217 (r131 C fork): true disposable / abort all active verifier controllers
    * phase 1335 (r138 F fork): async close / await verifier termination promises
    */
-  async close(): Promise<ContractCloseOutcome> {
-    // phase 687 (audit T2.4): 幂等 guard、防双调 duplicate CONTRACT_SYSTEM_CLOSED audit emit
-    if (this._closed) return { alreadyClosed: true, failures: [] };
+  close(): Promise<ContractCloseOutcome> {
+    if (this._closed) {
+      if (this._closeState === 'closing') return this._closePromise!;
+      // 意外 rejection 没有可投影 outcome：继续共享原 rejection，不能伪造空成功。
+      if (!this._closeOutcome) return this._closePromise!;
+      return Promise.resolve({
+        alreadyClosed: true,
+        failures: [...this._closeOutcome.failures],
+      });
+    }
+
     this._closed = true;
+    this._closeState = 'closing';
+    let resolveClose!: (outcome: ContractCloseOutcome) => void;
+    let rejectClose!: (reason: unknown) => void;
+    const closePromise = new Promise<ContractCloseOutcome>((resolve, reject) => {
+      resolveClose = resolve;
+      rejectClose = reject;
+    });
+    this._closePromise = closePromise;
+    // 立即安装 rejection observer；返回值仍保留原 rejection 给每个 caller。
+    closePromise.catch(() => { /* observed by close callers as well */ });
+
+    void this._performClose().then(
+      outcome => {
+        const frozen = Object.freeze({
+          alreadyClosed: false,
+          failures: Object.freeze([...outcome.failures]),
+        });
+        this._closeOutcome = frozen;
+        this._closeState = 'closed';
+        resolveClose(frozen);
+      },
+      error => {
+        this._closeState = 'closed';
+        rejectClose(error);
+      },
+    );
+    return closePromise;
+  }
+
+  private async _performClose(): Promise<ContractCloseOutcome> {
     // phase 1860 (RT-D5)：close 失败证据经 typed outcome 返回、不再静默吞。
     const failures: string[] = [];
     // phase 517 B3: auditor 先 close（防 dispose 期间 fire-and-forget maybeAudit 又产生新 LLM call）
@@ -2015,7 +2056,6 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       try {
         await this.auditor.close();
       } catch (e) {
-        // phase 1860 (RT-D5)：auditor close 失败收证据、best-effort cleanup 语义不变（不阻其他 dispose）
         failures.push(formatErr(e));
       }
     }
@@ -2026,20 +2066,21 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         try {
           controller.abort();
         } catch (e) {
-          // phase 1860 (RT-D5)：abort 失败收证据、不阻 dispose 流程
           failures.push(formatErr(e));
         }
         terminationPromises.push(promise);
       }
     }
-    // phase 1860 (RT-D5)：termination promise rejection 不再静默——证据进 outcome。
     for (const result of await Promise.allSettled(terminationPromises)) {
       if (result.status === 'rejected') failures.push(formatErr(result.reason));
     }
     this._activeContractControllers.clear();
     this.contractCompletedCallbacks.clear();
-    // audit emit close event (additive const)
-    this.audit?.write(CONTRACT_AUDIT_EVENTS.CONTRACT_SYSTEM_CLOSED, `clawId=${this.clawId}`);
+    try {
+      this.audit?.write(CONTRACT_AUDIT_EVENTS.CONTRACT_SYSTEM_CLOSED, `clawId=${this.clawId}`);
+    } catch (e) {
+      failures.push(formatErr(e));
+    }
     return { alreadyClosed: false, failures };
   }
 }
