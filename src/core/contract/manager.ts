@@ -102,7 +102,12 @@ import {
   type TerminalTransitionOutcome,
 } from './lifecycle.js';
 import { failActiveContractsForExecutor } from './execution-failure.js';
-import type { NotifyClawFn, VerificationGatewayResult, SyncCompletionGatewayResult } from './verification-types.js';
+import type {
+  NotifyClawFn,
+  VerificationGatewayResult,
+  SyncCompletionGatewayResult,
+  VerificationWorkFailureInput,
+} from './verification-types.js';
 import type { VerificationAttemptTransition } from './verification-transition-types.js';
 import type { ContractCorruptionEvidence } from './types.js';
 import type { ContractFailure, ContractExecutionFailure, ExecutionFailureReportOutcome } from './types.js';
@@ -193,6 +198,15 @@ export interface ContractSystemDeps {
   bootReconcile?: boolean;
 }
 
+interface VerificationWorkEntry {
+  readonly contractId: ContractId;
+  readonly subtaskId?: SubtaskId;
+  readonly controller: AbortController;
+  readonly completion: Promise<void>;
+  readonly failures: string[];
+  readonly finish: () => void;
+}
+
 export class ContractSystem implements ContractRuntimeLifecycle {
   private fs: FileSystem;
   private clawDir: string;
@@ -230,6 +244,9 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     identity?: VerifierExecutionIdentity;
   }>>();
 
+  /** Complete submit/background processing owned independently of execution completion. */
+  private readonly _verificationWork = new Set<VerificationWorkEntry>();
+
   // Phase 2253 B: close 同步封闭准入，并让所有 caller 观察同一次关闭事实。
   // `_closed` 保留给既有执行/取消路径；完成槽必须先于任何可重入 cleanup 发布。
   private _closed = false;
@@ -247,6 +264,66 @@ export class ContractSystem implements ContractRuntimeLifecycle {
 
   // Phase 230: contract create policy plug-in registry
   private createPolicies = new Map<string, ContractCreatePolicy>();
+
+  private _formatVerificationWorkFailure(
+    entry: VerificationWorkEntry,
+    failure: VerificationWorkFailureInput,
+  ): string {
+    const identity = [
+      `stage=${failure.stage}`,
+      `contract=${failure.contractId ?? entry.contractId}`,
+      `subtask=${failure.subtaskId ?? entry.subtaskId ?? 'unknown'}`,
+      `attempt=${failure.attemptId ?? 'unknown'}`,
+    ].join(' ');
+    return `${identity} error=${failure.error}`;
+  }
+
+  private _holdVerificationWork<T>(
+    contractId: ContractId,
+    subtaskId: SubtaskId | undefined,
+    start: (ctx: VerificationContext) => Promise<T>,
+    parentSignal?: AbortSignal,
+  ): Promise<T> {
+    const controller = new AbortController();
+    const signal = parentSignal
+      ? AbortSignal.any([controller.signal, parentSignal])
+      : controller.signal;
+    let resolveCompletion!: () => void;
+    const completion = new Promise<void>(resolve => { resolveCompletion = resolve; });
+    const entry: VerificationWorkEntry = {
+      contractId,
+      subtaskId,
+      controller,
+      completion,
+      failures: [],
+      finish: () => {
+        this._verificationWork.delete(entry);
+        resolveCompletion();
+      },
+    };
+    // Publish the completion slot before invoking any pipeline or synchronous callback.
+    this._verificationWork.add(entry);
+    const ctx = this._verificationCtx(signal, entry);
+    let operation: Promise<T>;
+    try {
+      operation = start(ctx);
+    } catch (error) {
+      operation = Promise.reject(error);
+    }
+    operation.then(
+      () => entry.finish(),
+      error => {
+        if (!(this._closed && error instanceof Error && error.name === 'AbortError')) {
+          entry.failures.push(this._formatVerificationWorkFailure(entry, {
+            stage: 'operation',
+            error: formatErr(error),
+          }));
+        }
+        entry.finish();
+      },
+    );
+    return operation;
+  }
 
   private _registerVerifierController(contractId: ContractId, ctrl: AbortController, promise: Promise<unknown>): void {
     // Phase 968: audit FIRST so tracking never commits if audit fails
@@ -893,7 +970,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     };
   }
 
-  private _verificationCtx(signal?: AbortSignal): VerificationContext {
+  private _verificationCtx(signal?: AbortSignal, work?: VerificationWorkEntry): VerificationContext {
     const self = this;
     return {
       fs: this.fs,
@@ -921,6 +998,23 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       onNotify: (event) => this.onNotify?.(event),
       // Phase 965: propagate cancellation signal to verification execution
       signal,
+      holdVerificationBackground: start => {
+        if (!work) throw new Error('verification background requires a Contract work owner');
+        void this._holdVerificationWork(
+          work.contractId,
+          work.subtaskId,
+          start,
+          work.controller.signal,
+        );
+      },
+      reportVerificationFailure: failure => {
+        if (work) {
+          work.failures.push(this._formatVerificationWorkFailure(work, failure));
+          return;
+        }
+        // Resource-only boot/archive contexts have no active work slot; preserve the fact.
+        process.stderr.write(`[verification] unowned work failure: ${JSON.stringify(failure)}\n`);
+      },
       runScriptVerification: function(scriptFile: string, contractAbsDir: string) {
         return self.runScriptVerification(scriptFile, contractAbsDir, this.signal);
       },
@@ -1216,7 +1310,11 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   }
 
   private submitSubtaskInternal(params: SubmitSubtaskParams): Promise<VerificationResult> {
-    return runVerificationPipeline(this._verificationCtx(), params);
+    return this._holdVerificationWork(
+      params.contractId,
+      params.subtaskId,
+      ctx => runVerificationPipeline(ctx, params),
+    );
   }
 
   // Lifecycle
@@ -2049,9 +2147,26 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   }
 
   private async _performClose(): Promise<ContractCloseOutcome> {
-    // phase 1860 (RT-D5)：close 失败证据经 typed outcome 返回、不再静默吞。
     const failures: string[] = [];
-    // phase 517 B3: auditor 先 close（防 dispose 期间 fire-and-forget maybeAudit 又产生新 LLM call）
+    // Stop is requested before a slow auditor or any completion wait. Child work
+    // inherits the already-aborted parent signal during the handoff.
+    for (const entry of this._verificationWork) {
+      try {
+        entry.controller.abort();
+      } catch (e) {
+        failures.push(formatErr(e));
+      }
+    }
+    for (const [, entries] of this._activeContractControllers) {
+      for (const { controller } of entries) {
+        try {
+          controller.abort();
+        } catch (e) {
+          failures.push(formatErr(e));
+        }
+      }
+    }
+
     if (this.auditor) {
       try {
         await this.auditor.close();
@@ -2060,21 +2175,43 @@ export class ContractSystem implements ContractRuntimeLifecycle {
       }
     }
 
-    const terminationPromises: Promise<unknown>[] = [];
-    for (const [, entries] of this._activeContractControllers) {
-      for (const { controller, promise } of entries) {
-        try {
-          controller.abort();
-        } catch (e) {
-          failures.push(formatErr(e));
+    const observedWork = new Set<VerificationWorkEntry>();
+    const observedExecutions = new Set<{
+      controller: AbortController;
+      promise: Promise<unknown>;
+      identity?: VerifierExecutionIdentity;
+    }>();
+    // Drain until every handed-off child has settled. Never clear an unobserved entry.
+    while (this._verificationWork.size > 0 || this._activeContractControllers.size > 0) {
+      const work = [...this._verificationWork];
+      const executions = [...this._activeContractControllers].flatMap(([contractId, entries]) =>
+        [...entries].map(entry => ({ contractId, entry })),
+      );
+      const settlements = await Promise.allSettled([
+        ...work.map(entry => entry.completion),
+        ...executions.map(({ entry }) => entry.promise),
+      ]);
+      work.forEach((entry, index) => {
+        if (observedWork.has(entry)) return;
+        observedWork.add(entry);
+        if (settlements[index].status === 'rejected') {
+          failures.push(formatErr((settlements[index] as PromiseRejectedResult).reason));
         }
-        terminationPromises.push(promise);
-      }
+        failures.push(...entry.failures);
+        this._verificationWork.delete(entry);
+      });
+      executions.forEach(({ contractId, entry }, index) => {
+        const result = settlements[work.length + index];
+        if (!observedExecutions.has(entry)) {
+          observedExecutions.add(entry);
+          if (result.status === 'rejected') failures.push(formatErr(result.reason));
+        }
+        // The execution has really settled and its rejection/result has been observed.
+        const current = this._activeContractControllers.get(contractId);
+        current?.delete(entry);
+        if (current?.size === 0) this._activeContractControllers.delete(contractId);
+      });
     }
-    for (const result of await Promise.allSettled(terminationPromises)) {
-      if (result.status === 'rejected') failures.push(formatErr(result.reason));
-    }
-    this._activeContractControllers.clear();
     this.contractCompletedCallbacks.clear();
     try {
       this.audit?.write(CONTRACT_AUDIT_EVENTS.CONTRACT_SYSTEM_CLOSED, `clawId=${this.clawId}`);
