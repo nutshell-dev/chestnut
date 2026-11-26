@@ -83,7 +83,7 @@ function fakeLlm(scripts: readonly (readonly LLMStreamChunk[] | Error)[]) {
     healthCheck: vi.fn(async () => true),
     getProviderInfo: vi.fn(() => ({ name: 'controlled', model: 'controlled', isFallback: false })),
     getFailureDisposition: vi.fn(() => 'unknown' as const),
-    close: vi.fn(async () => {}),
+    close: vi.fn(async () => ({ alreadyClosed: false, failures: [] })),
     reloadConfig: vi.fn(),
   } as unknown as LLMOrchestrator;
   return { llm, stream, calls: () => calls };

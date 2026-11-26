@@ -322,7 +322,7 @@ vi.mock('../../src/foundation/tools/executor.js', () => {
 
 vi.mock('../../src/core/contract/manager.js', () => {
   const ContractSystem = trackCtor('ContractSystem', (deps: Record<string, unknown>) => {
-    const instance = { loadPaused: vi.fn(), resume: vi.fn(), onContractCompleted: vi.fn(function () { return () => {}; }), init: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue(undefined), registerCreatePolicy: vi.fn(), createSubmitSubtaskTool: vi.fn(function () { return { name: 'submit_subtask', profiles: ['full'] }; }) };
+    const instance = { loadPaused: vi.fn(), resume: vi.fn(), onContractCompleted: vi.fn(function () { return () => {}; }), init: vi.fn().mockResolvedValue(undefined), close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }), registerCreatePolicy: vi.fn(), createSubmitSubtaskTool: vi.fn(function () { return { name: 'submit_subtask', profiles: ['full'] }; }) };
     capturedContractManagers.push({ instance, deps });
     return instance;
   });

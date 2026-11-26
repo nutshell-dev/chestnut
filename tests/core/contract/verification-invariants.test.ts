@@ -157,6 +157,9 @@ describe('archiveAndEmit (phase 951)', () => {
         summary: (s: string) => s,
       } as unknown as VerificationContext['audit'],
       notifyClaw: vi.fn(),
+      assertVerificationOpen: vi.fn(),
+      reportVerificationFailure: vi.fn(),
+      holdVerificationBackground: vi.fn(),
       onNotify: vi.fn(),
       emitContractCompleted: vi.fn(),
       getProgress: vi.fn().mockResolvedValue(null),
@@ -653,6 +656,9 @@ describe('handleVerificationErrorRetry (Phase 968)', () => {
       clawId: 'claw-test',
       audit: makeMockAudit() as unknown as VerificationContext['audit'],
       notifyClaw: vi.fn(),
+      assertVerificationOpen: vi.fn(),
+      reportVerificationFailure: vi.fn(),
+      holdVerificationBackground: vi.fn(),
       fs: {} as unknown as FileSystem,
       contractDir: vi.fn().mockResolvedValue('contract/active'),
       getProgress: vi.fn().mockResolvedValue(null),
@@ -922,6 +928,9 @@ describe('phase 1829 Z 补修：提交后副作用隔离（故障矩阵）', () 
       clawId: 'claw-test',
       audit: makeMockAudit() as unknown as VerificationContext['audit'],
       notifyClaw: vi.fn(),
+      assertVerificationOpen: vi.fn(),
+      reportVerificationFailure: vi.fn(),
+      holdVerificationBackground: vi.fn(),
       fs: {} as unknown as FileSystem,
       contractDir: vi.fn().mockResolvedValue('contract/active'),
       getProgress: vi.fn().mockResolvedValue({
@@ -975,7 +984,7 @@ describe('phase 1829 Z 补修：提交后副作用隔离（故障矩阵）', () 
     expect(vi.mocked(ctx.transitionVerificationAttempt).mock.calls[0][2].kind).toBe('pass');
   });
 
-  it('Z5: 已知 passed 的结果持久化失败 → 阈值放行通知保留「验收计算通过」结论', async () => {
+  it('Z5: 已知 passed 的结果持久化失败 → owner 保留结论且不二次放行/否决', async () => {
     const ctx = makePipelineCtx({
       persistVerificationOutcome: vi.fn()
         .mockRejectedValueOnce(new Error('PERSIST_RESULT_EIO'))
@@ -995,14 +1004,16 @@ describe('phase 1829 Z 补修：提交后副作用隔离（故障矩阵）', () 
 
     await runBackground(ctx);
 
-    const notifyCalls = vi.mocked(ctx.notifyClaw).mock.calls;
-    expect(notifyCalls).toHaveLength(1);
-    const body = notifyCalls[0][1].body;
-    expect(body).toContain('验收计算通过');
-    expect(body).not.toContain('未得到正常通过结论');
-    // 第二轮：引用反馈（crashed feedback）也不得与主段结论相互否定
-    expect(body).not.toContain('未得到验收结论');
-    expect(body).toContain('按现行规则将该子任务记为完成');
+    expect(vi.mocked(ctx.notifyClaw)).not.toHaveBeenCalled();
+    expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+    expect(ctx.persistVerificationOutcome).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0]).toMatchObject({
+      attemptId: 'a',
+      stage: 'outcome_processing',
+      error: expect.stringContaining('PERSIST_RESULT_EIO'),
+    });
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0].error)
+      .toContain('knownVerdict=passed');
   });
 
   it('Z4(错误路径): force-accept 后完成度读取失败 → 显式 unknown，不以 false 冒充、不归档', async () => {
@@ -1060,11 +1071,13 @@ describe('phase 1829 Z 补修：提交后副作用隔离（故障矩阵）', () 
     expect(vi.mocked(audit.write).mock.calls.some(c => c[0] === CONTRACT_AUDIT_EVENTS.NOTIFY_FAILED)).toBe(true);
   });
 
-  // phase 1829 第二轮补修回归（R2-2）：audit 写入自身失败时，stderr 兜底同时保留
-  // 原始副作用错误、审计错误与归属上下文；不递归调用失败的 audit、不重入状态处理。
-  it('R2-2: 双重失败兜底 stderr 同时保留原错误/审计错误/归属，且无第二次状态迁移', async () => {
+  // phase 2253：audit 写入自身失败时，owner failure report 同时保留原始
+  // 副作用错误、审计错误与归属上下文；不递归调用失败的 audit、不重入状态处理。
+  it('R2-2: 双重失败由 owner report 同时保留原错误/审计错误/归属，且无第二次状态迁移', async () => {
     const audit = makeMockAudit();
-    vi.mocked(audit.write).mockImplementation(() => { throw new Error('AUDIT_DISK_FAILED'); });
+    vi.mocked(audit.write).mockImplementation((type: string) => {
+      if (type === CONTRACT_AUDIT_EVENTS.NOTIFY_FAILED) throw new Error('AUDIT_DISK_FAILED');
+    });
     const ctx = makePipelineCtx({
       audit: audit as unknown as VerificationContext['audit'],
       notifyClaw: vi.fn(() => { throw new Error('INBOX_DISK_FAILED'); }),
@@ -1085,11 +1098,13 @@ describe('phase 1829 Z 补修：提交后副作用隔离（故障矩阵）', () 
       spy.mockRestore();
     }
 
-    const stderr = writes.join('');
-    // 原错误、审计错误、归属上下文同存于兜底记录
-    expect(stderr).toContain('INBOX_DISK_FAILED');
-    expect(stderr).toContain('AUDIT_DISK_FAILED');
-    expect(stderr).toContain('verification_result');
+    const reported = vi.mocked(ctx.reportVerificationFailure).mock.calls
+      .map(([failure]) => `${failure.stage} ${failure.error}`)
+      .join('\n');
+    // 原错误、审计错误、归属上下文同存于 owner 记录
+    expect(reported).toContain('INBOX_DISK_FAILED');
+    expect(reported).toContain('AUDIT_DISK_FAILED');
+    expect(reported).toContain('notify:verification_');
     // 兜底不重入验收状态处理：只有已提交 pass 的一次 transition
     expect(ctx.transitionVerificationAttempt).toHaveBeenCalledTimes(1);
     expect(vi.mocked(ctx.transitionVerificationAttempt).mock.calls[0][2].kind).toBe('pass');
