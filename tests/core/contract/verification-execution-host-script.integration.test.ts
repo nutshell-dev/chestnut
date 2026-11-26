@@ -28,6 +28,9 @@ function makeContext(overrides: Partial<VerificationContext> = {}): Verification
     clawId: 'claw-host-script',
     audit: makeMockAudit() as unknown as VerificationContext['audit'],
     notifyClaw: vi.fn(),
+    assertVerificationOpen: vi.fn(),
+    reportVerificationFailure: vi.fn(),
+    holdVerificationBackground: vi.fn(),
     fs: new NodeFileSystem({ baseDir: tempDir }),
     ...overrides,
   } as VerificationContext;

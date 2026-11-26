@@ -102,6 +102,7 @@ import {
   type TerminalTransitionOutcome,
 } from './lifecycle.js';
 import { failActiveContractsForExecutor } from './execution-failure.js';
+import { VerificationAdmissionClosedError } from './verification-types.js';
 import type {
   NotifyClawFn,
   VerificationGatewayResult,
@@ -265,6 +266,10 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   // Phase 230: contract create policy plug-in registry
   private createPolicies = new Map<string, ContractCreatePolicy>();
 
+  private _assertVerificationOpen(): void {
+    if (this._closed) throw new VerificationAdmissionClosedError();
+  }
+
   private _formatVerificationWorkFailure(
     entry: VerificationWorkEntry,
     failure: VerificationWorkFailureInput,
@@ -313,7 +318,11 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     operation.then(
       () => entry.finish(),
       error => {
-        if (!(this._closed && error instanceof Error && error.name === 'AbortError')) {
+        if (!(
+          this._closed
+          && (error instanceof VerificationAdmissionClosedError
+            || (error instanceof Error && error.name === 'AbortError'))
+        )) {
           entry.failures.push(this._formatVerificationWorkFailure(entry, {
             stage: 'operation',
             error: formatErr(error),
@@ -343,13 +352,16 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     execution: VerifierExecutionRef,
   ): void {
     const entries = this._activeContractControllers.get(contractId);
-    if (!entries) return;
-    for (const entry of entries) {
+    for (const entry of entries ?? []) {
       if (entry.controller !== ctrl) continue;
       entry.identity = execution.identity;
       entry.promise = execution.completion;
       return;
     }
+    // Never discard a real execution reference if an internal registration invariant
+    // is violated. Observe its rejection before surfacing the programming error.
+    execution.completion.catch(() => { /* retained for diagnosis by the runner */ });
+    throw new Error(`verifier execution attach failed for ${contractId}: missing controller entry`);
   }
 
   private _unregisterVerifierController(
@@ -839,6 +851,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     if (!stillActive) {
       return { kind: 'skipped', reason: `contract ${contractId} is not active` };
     }
+    if (transition.kind === 'start') this._assertVerificationOpen();
     try {
       await this.saveActiveProgressExisting(contractId, progress);
     } catch (err) {
@@ -917,6 +930,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         if (!stillActive) {
           return { kind: 'not_active' };
         }
+        this._assertVerificationOpen();
         try {
           await this.saveActiveProgressExisting(contractId, progress);
         } catch (err) {
@@ -1015,6 +1029,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         // Resource-only boot/archive contexts have no active work slot; preserve the fact.
         process.stderr.write(`[verification] unowned work failure: ${JSON.stringify(failure)}\n`);
       },
+      assertVerificationOpen: () => this._assertVerificationOpen(),
       runScriptVerification: function(scriptFile: string, contractAbsDir: string) {
         return self.runScriptVerification(scriptFile, contractAbsDir, this.signal);
       },
@@ -1031,27 +1046,28 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         this._unregisterVerifierController(contractId, controller);
       },
       runVerifierWithCancel: async function(contractId, config) {
-        // Phase 967: always create and register our own AbortController so the
-        // verifier is visible to cancel/close even when an outer signal exists.
         const controller = new AbortController();
         const signal = this.signal;
         const effectiveSignal = signal
           ? AbortSignal.any([controller.signal, signal])
           : controller.signal;
         let identity: VerifierExecutionIdentity | undefined;
-        const promise = self.runContractVerifier(
-          { ...config, signal: effectiveSignal, contractId, fsFactory: self.fsFactory, runVerifier: self.runVerifier },
-          {
-            attach: execution => {
-              identity = execution.identity;
-              self._attachVerifierExecution(contractId, controller, execution);
+        // Register first, then perform the final admission check in the same job that
+        // invokes the factory. A synchronous close from the factory still sees the ref.
+        const promise = Promise.resolve().then(() => {
+          self._assertVerificationOpen();
+          return self.runContractVerifier(
+            { ...config, signal: effectiveSignal, contractId, fsFactory: self.fsFactory, runVerifier: self.runVerifier },
+            {
+              attach: execution => {
+                identity = execution.identity;
+                self._attachVerifierExecution(contractId, controller, execution);
+              },
             },
-          },
-        );
+          );
+        });
         self._registerVerifierController(contractId, controller, promise);
         try {
-          // The runner awaits the attached reference's real completion. Stop receipts
-          // only abort the signal; neither cancel nor this finally can settle it early.
           return await promise;
         } finally {
           self._unregisterVerifierController(contractId, controller, identity);
@@ -1310,6 +1326,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   }
 
   private submitSubtaskInternal(params: SubmitSubtaskParams): Promise<VerificationResult> {
+    this._assertVerificationOpen();
     return this._holdVerificationWork(
       params.contractId,
       params.subtaskId,
@@ -2084,6 +2101,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   }
 
   private async runScriptVerification(scriptFile: string, contractAbsDir: string, signal?: AbortSignal): Promise<VerificationResult> {
+    this._assertVerificationOpen();
     return runScriptVerificationFn(this._verificationCtx(signal), scriptFile, contractAbsDir);
   }
 
@@ -2098,6 +2116,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     verificationAttemptId: string,
     signal?: AbortSignal,
   ): Promise<VerificationResult> {
+    this._assertVerificationOpen();
     return runLLMVerificationFn(this._verificationCtx(signal), promptFile, contractAbsDir, contractId, subtaskId, subtaskDesc, evidence, artifacts, verificationAttemptId);
   }
 

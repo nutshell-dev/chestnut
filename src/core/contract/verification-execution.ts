@@ -72,6 +72,8 @@ export async function runScriptVerification(
     ctx.audit,
     { script: scriptFile, cwd: ctx.clawDir },
   );
+  // Audit sinks can synchronously re-enter close; exec is the final side-effect boundary.
+  ctx.assertVerificationOpen();
   try {
     await (ctx.exec ?? defaultExec)(hostScript.executable, hostScript.args, {
       cwd: ctx.clawDir,
@@ -147,6 +149,7 @@ export async function runLLMVerification(
     .replace(/\{\{subtask_description\}\}/g, subtaskDesc);
 
   const compactAttemptId = verificationAttemptId.replaceAll('-', '');
+  ctx.assertVerificationOpen();
   return ctx.runVerifierWithCancel(contractId, {
     agentId: `verifier-${contractId}-${compactAttemptId}`,
     contractId,

@@ -46,6 +46,16 @@ export type HoldVerificationBackground = (
   start: (childCtx: VerificationContext) => Promise<void>,
 ) => void;
 
+/** Stable admission rejection; callers must not infer closure from an error message. */
+export class VerificationAdmissionClosedError extends Error {
+  readonly code = 'VERIFICATION_ADMISSION_CLOSED' as const;
+
+  constructor() {
+    super('Contract is closing or closed; new verification admission is forbidden');
+    this.name = 'VerificationAdmissionClosedError';
+  }
+}
+
 
 /**
  * phase 19 Step A: VerificationContext split into 3 role interfaces (ISP).
@@ -120,6 +130,8 @@ interface VerificationExecutionContext {
   holdVerificationBackground: HoldVerificationBackground;
   /** Report an operation-local failure without changing an already known verdict. */
   reportVerificationFailure: (failure: VerificationWorkFailureInput) => void;
+  /** Final synchronous guard immediately before a new start/execution side effect. */
+  assertVerificationOpen: () => void;
   llm?: LLMOrchestrator;
   toolRegistry: ToolRegistry;
   toolTimeoutMs?: number;
