@@ -214,8 +214,8 @@ describe('runLLMVerification (phase 963)', () => {
 });
 
 describe('runVerificationInBackground (Phase 965)', () => {
-  it('does not start verification when controller registration fails (Phase 967)', async () => {
-    const registerController = vi.fn().mockImplementation(() => { throw new Error('audit fail'); });
+  it('does not register a verdict deferred as the complete background operation', async () => {
+    const registerController = vi.fn();
     const runScriptVerification = vi.fn().mockResolvedValue({ passed: true, feedback: '' });
     const ctx = makeCtx({
       registerController,
@@ -233,9 +233,10 @@ describe('runVerificationInBackground (Phase 965)', () => {
         contractYaml,
         verificationConfig,
       ),
-    ).rejects.toThrow('audit fail');
+    ).resolves.toBeUndefined();
 
-    expect(runScriptVerification).not.toHaveBeenCalled();
+    expect(registerController).not.toHaveBeenCalled();
+    expect(runScriptVerification).toHaveBeenCalledTimes(1);
   });
 
   it('re-throws abort instead of writing verification error', async () => {
@@ -260,8 +261,8 @@ describe('runVerificationInBackground (Phase 965)', () => {
       ),
     ).rejects.toThrow('aborted');
 
-    expect(registerController).toHaveBeenCalledTimes(1);
-    expect(unregisterController).toHaveBeenCalledTimes(1);
+    expect(registerController).not.toHaveBeenCalled();
+    expect(unregisterController).not.toHaveBeenCalled();
   });
 
   it('writes verification error for non-abort background failures', async () => {
@@ -284,8 +285,8 @@ describe('runVerificationInBackground (Phase 965)', () => {
       verificationConfig,
     );
 
-    expect(registerController).toHaveBeenCalledTimes(1);
-    expect(unregisterController).toHaveBeenCalledTimes(1);
+    expect(registerController).not.toHaveBeenCalled();
+    expect(unregisterController).not.toHaveBeenCalled();
   });
 
   it('resets subtask to todo on abort via interrupt transition (Phase 1136 Step D)', async () => {

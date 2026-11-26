@@ -1,0 +1,137 @@
+/** Phase 2253 C/E: close owns complete post-verdict processing, not just execution. */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fsp from 'node:fs/promises';
+import * as path from 'node:path';
+import { ContractSystem } from '../../../src/core/contract/manager.js';
+import type { VerifierExecutionRef } from '../../../src/core/contract/types.js';
+import type { SubagentFinalOutcome } from '../../../src/core/subagent/index.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { createToolRegistry } from '../../../src/foundation/tools/index.js';
+import { makeAudit } from '../../helpers/audit.js';
+import { makeContractYaml } from '../../helpers/contract-yaml.js';
+import { makeExecContext } from '../../helpers/exec-context.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+
+function deferred<T = void>() {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+const tempDirs: string[] = [];
+const managers: ContractSystem[] = [];
+
+afterEach(async () => {
+  await Promise.all(managers.splice(0).map(manager => manager.close()));
+  await Promise.all(tempDirs.splice(0).map(cleanupTempDir));
+});
+
+function passedExecution(): VerifierExecutionRef {
+  const identity = {
+    runId: 'verifier-close-settlement',
+    attemptId: 'attempt-close-settlement',
+    resultDir: 'tasks/sync/subagent/verifier-close-settlement',
+  };
+  const outcome: SubagentFinalOutcome = {
+    identity,
+    kind: 'completed',
+    content: 'passed',
+    recovery: 'none',
+    artifacts: [],
+    degraded: [],
+    persistence: {
+      executionDir: `${identity.resultDir}/execution`,
+      outcome: {
+        path: `${identity.resultDir}/execution/attempts/1/outcome.json`,
+        kind: 'durable',
+        persisted: true,
+        durable: true,
+      },
+      events: [],
+      stops: [],
+    },
+    rawResult: { text: '', capturedResult: { passed: true, reason: 'ok' } },
+  };
+  return { identity, completion: Promise.resolve(outcome) };
+}
+
+describe('ContractSystem complete verification settlement', () => {
+  it('keeps close pending after a real verdict until durable processing finishes', async () => {
+    const root = await createTrackedTempDir('chestnut-phase2253-settlement-');
+    tempDirs.push(root);
+    const clawDir = path.join(root, 'claws', 'settlement-claw');
+    await fsp.mkdir(clawDir, { recursive: true });
+    const fs = new NodeFileSystem({ baseDir: clawDir });
+    const registry = createToolRegistry();
+    const audit = makeAudit();
+    const runVerifier = vi.fn(async (): Promise<VerifierExecutionRef> => passedExecution());
+    const manager = new ContractSystem({
+      clawDir,
+      clawId: 'settlement-claw',
+      fs,
+      audit: audit.audit,
+      llm: {} as never,
+      toolRegistry: registry,
+      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      runVerifier,
+      deliverCancellation: async () => {},
+      notifyClaw: vi.fn(),
+    });
+    managers.push(manager);
+    const contractId = await manager.create(makeContractYaml({
+      title: 'Close settlement',
+      goal: 'Wait for the complete business operation',
+      subtasks: [
+        { id: 't1', description: 'verified' },
+        { id: 't2', description: 'keeps active' },
+      ],
+      verification: [{ subtask_id: 't1', type: 'llm', prompt_file: 'verification/t1.prompt.txt' }],
+    }));
+    await fs.writeAtomic(
+      `contract/active/${contractId}/verification/t1.prompt.txt`,
+      'Verify {{evidence}}',
+    );
+
+    const persistEntered = deferred();
+    const releasePersist = deferred();
+    const internals = manager as unknown as {
+      _persistVerificationOutcome(outcome: unknown): Promise<'persisted' | 'idempotent' | 'conflict'>;
+    };
+    const originalPersist = internals._persistVerificationOutcome.bind(manager);
+    internals._persistVerificationOutcome = async outcome => {
+      persistEntered.resolve();
+      await releasePersist.promise;
+      return originalPersist(outcome);
+    };
+
+    const ctx = makeExecContext({
+      clawDir,
+      workspaceDir: path.join(clawDir, 'clawspace'),
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
+      fs,
+      llm: {} as never,
+      registry,
+    });
+    await expect(manager.createSubmitSubtaskTool().execute({
+      subtask: 't1', evidence: 'evidence',
+    }, ctx)).resolves.toMatchObject({ success: true, metadata: { async: true } });
+    await persistEntered.promise;
+    await expect(runVerifier).toHaveBeenCalledTimes(1);
+
+    let closeSettled = false;
+    const closing = manager.close().then(outcome => {
+      closeSettled = true;
+      return outcome;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(closeSettled).toBe(false);
+
+    releasePersist.resolve();
+    const outcome = await closing;
+    expect(outcome.failures).toEqual([]);
+    const progress = await manager.getProgress(contractId);
+    expect(progress?.subtasks.t1.status).toBe('completed');
+    expect(progress?.subtasks.t1.retry_count ?? 0).toBe(0);
+  });
+});

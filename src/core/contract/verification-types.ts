@@ -30,6 +30,21 @@ export type NotifyClawFn = (
   message: InboxMessageOptionsBase,
 ) => void;
 
+/** Contract-owned complete verification work, distinct from a verifier verdict. */
+export interface VerificationWorkFailure {
+  readonly contractId: ContractId;
+  readonly subtaskId?: SubtaskId;
+  readonly attemptId?: string;
+  readonly stage: string;
+  readonly error: string;
+}
+
+export type VerificationWorkFailureInput = Omit<VerificationWorkFailure, 'contractId'>
+  & { readonly contractId?: ContractId };
+
+export type HoldVerificationBackground = (
+  start: (childCtx: VerificationContext) => Promise<void>,
+) => void;
 
 
 /**
@@ -101,6 +116,10 @@ interface VerificationContractContext {
 }
 
 interface VerificationExecutionContext {
+  /** Synchronously transfer a complete background operation to the Contract owner. */
+  holdVerificationBackground: HoldVerificationBackground;
+  /** Report an operation-local failure without changing an already known verdict. */
+  reportVerificationFailure: (failure: VerificationWorkFailureInput) => void;
   llm?: LLMOrchestrator;
   toolRegistry: ToolRegistry;
   toolTimeoutMs?: number;

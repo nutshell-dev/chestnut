@@ -461,20 +461,12 @@ export async function runVerificationPipeline(
         : `Cannot start verification for subtask "${subtaskId}": attempt id mismatch`,
     );
   }
-  emitContractVerificationStarted(ctx.audit, { contractId, subtaskId });
-
-  // Phase 1201 Step D: background work 的并发安全由 durable outcome persist +
-  // attempt guard + per-contract queue 保证，无需进程内闸门。
-  runVerificationInBackground(ctx, { ...params, attemptId }, contractYaml, verificationConfig)
-    .catch(async (err) => {
-      // Phase 965: abort is handled inside runVerificationInBackground and re-thrown so it does not
-      // consume a retry. Swallow it here to avoid unhandled rejection; non-abort errors are handled inside.
-      if (err instanceof Error && err.name === 'AbortError') {
-        return;
-      }
-      // Fallback for unexpected errors that escaped runVerificationInBackground.
-      process.stderr.write(`[verification] unexpected background error: ${formatErr(err)}\n`);
-    });
+  // The owner registers the complete operation before started audit or execution can
+  // synchronously re-enter close. The async receipt is returned only after handoff.
+  ctx.holdVerificationBackground(async childCtx => {
+    emitContractVerificationStarted(childCtx.audit, { contractId, subtaskId });
+    await runVerificationInBackground(childCtx, { ...params, attemptId }, contractYaml, verificationConfig);
+  });
 
   return { passed: false, feedback: '', async: true };
 }
@@ -488,27 +480,18 @@ export async function runVerificationInBackground(
   const { contractId, subtaskId, evidence, artifacts = [], attemptId } = params;
 
   const controller = new AbortController();
+  const signal = ctx.signal
+    ? AbortSignal.any([controller.signal, ctx.signal])
+    : controller.signal;
+  ctx = { ...ctx, signal };
   let outcomeKind: 'passed' | 'failed' | 'error' | 'cancelled' | 'missing_subtask' | 'skipped' | 'late' = 'error';
   let cancelReason: string | undefined;
   let missingSubtaskId: string | undefined;
   // phase 1829 Z3 补修：结果提交后置位，外围 catch 据此禁止重入错误处置链。
   let outcomeCommitted = false;
 
-  // Phase 967: register controller BEFORE starting the promise so registration
-  // failures do not leak a running verification. We use a deferred promise so
-  // registerController receives a real Promise immediately. Registration errors
-  // are intentionally thrown outside the main try block so they reject the
-  // background call instead of being swallowed as a verification error.
-  let resolveVerification!: (value: VerificationResult) => void;
-  let rejectVerification!: (reason: unknown) => void;
-  const promise = new Promise<VerificationResult>((resolve, reject) => {
-    resolveVerification = resolve;
-    rejectVerification = reject;
-  });
-  ctx.registerController?.(contractId, controller, promise);
-
   const isAbort = (err: unknown): boolean =>
-    controller.signal.aborted || (err instanceof Error && err.name === 'AbortError');
+    signal.aborted || (err instanceof Error && err.name === 'AbortError');
 
   // phase 1829: 统一异常处置入口。仅「未提交」阶段的异常进入错误 disposition 链；
   // 携带阶段与已知 verifier 结论，持久化/提交失败不覆盖已取得的验收结论。
@@ -550,7 +533,6 @@ export async function runVerificationInBackground(
           },
         );
       }
-      resolveVerification({ passed: false, feedback: '' });
       return;
     }
     try {
@@ -573,7 +555,6 @@ export async function runVerificationInBackground(
         },
       );
     }
-    resolveVerification({ passed: false, feedback: '' });
   };
 
   try {
@@ -582,7 +563,6 @@ export async function runVerificationInBackground(
     if (!(await ctx.isActiveContract(contractId))) {
       outcomeKind = 'cancelled';
       cancelReason = 'contract_not_active_before_verifier_start';
-      resolveVerification({ passed: false, feedback: '' });
       return;
     }
     const subtaskDef = contractYaml.subtasks.find(st => st.id === subtaskId);
@@ -592,9 +572,8 @@ export async function runVerificationInBackground(
     // ── 执行阶段（phase 1829: 阶段隔离，捕获异常不等于 verifier 本身失败） ──
     let result: VerificationResult;
     try {
-      const ctxWithSignal = { ...ctx, signal: controller.signal };
-      runVerificationByType(
-        ctxWithSignal,
+      result = await runVerificationByType(
+        ctx,
         verificationConfig,
         contractAbsDir,
         contractId,
@@ -603,9 +582,7 @@ export async function runVerificationInBackground(
         evidence,
         artifacts,
         attemptId,
-      ).then(resolveVerification, rejectVerification);
-
-      result = await promise;
+      );
     } catch (err) {
       if (isAbort(err)) throw err;
       await handleFailure(err, { stage: 'execution', knownVerdict: 'unavailable' });
@@ -646,7 +623,6 @@ export async function runVerificationInBackground(
           break;
         case 'conflict': {
           outcomeKind = 'error';
-          resolveVerification({ passed: false, feedback: '' });
           return;
         }
       }
@@ -725,7 +701,6 @@ export async function runVerificationInBackground(
   } catch (err) {
     // Phase 965: abort is not a verification failure — don't consume retry or write inbox.
     if (isAbort(err)) {
-      rejectVerification(err);
       // Phase 1136 Step D: persist abort as an interrupted attempt when the contract is still active.
       try {
         if (await isContractActive(ctx, contractId)) {
@@ -768,12 +743,10 @@ export async function runVerificationInBackground(
         context: 'ContractSystem.backgroundVerification.postCommit',
         error: formatErr(err),
       });
-      resolveVerification({ passed: false, feedback: '' });
       return;
     }
     await handleFailure(err, { stage: 'unspecified', knownVerdict: 'unavailable' });
   } finally {
-    ctx.unregisterController?.(contractId, controller);
     try {
       emitContractVerificationBackgroundDone(
         ctx.audit,
