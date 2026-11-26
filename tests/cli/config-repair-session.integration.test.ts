@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import * as http from 'node:http';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { createHash } from 'node:crypto';
 import {
   ConfigRepairSessionError,
   createConfigRepairWorkspace,
@@ -20,8 +21,8 @@ import {
   terminateExecutionTarget,
   type ExecutionTargetCapture,
 } from '../../src/foundation/process-exec/index.js';
-import { inspectRetention } from '../utils/resource-retention.js';
-import { cleanupTempDir, createTrackedTempDirSync, untrackTempDir } from '../utils/temp.js';
+import { inspectRetention, type RetentionScope } from '../utils/resource-retention.js';
+import { cleanupTempDir, createScopedTempDirSync, untrackTempDir } from '../utils/temp.js';
 
 const EXIT_WAIT_TIMEOUT_MS = 5_000;
 const SESSION_TIMEOUT_TEST_MS = 1_000;
@@ -35,16 +36,151 @@ const RECLAIM_STALE_AGE_MS = 11 * 60 * 1000;
 const DETACHED_CHILD_LIFETIME_MS = 30_000;
 const LATE_PROMPT_GUARD_TIMEOUT_MS = 5_000;
 const CONTROLLED_INPUT_GUARD_TIMEOUT_MS = 5_000;
-const isolatedHosts: Array<{ host: string; runRoot: string }> = [];
+type IsolatedHost = {
+  host: string;
+  runRoot: string;
+  outerRoot: string;
+  retention: RetentionScope;
+  disposals: Array<() => void>;
+  cleanupErrors: unknown[];
+};
+
+type IsolatedHostOutcome = {
+  passed: boolean;
+  errors: readonly unknown[];
+  setupFailed?: boolean;
+};
+
+const isolatedHosts: IsolatedHost[] = [];
 const originalRunRoot = process.env.CHESTNUT_RUN_ROOT;
 
-function useIsolatedRunRoot(): string {
-  const host = createTrackedTempDirSync('config-repair-session-isolated-');
-  const runRoot = path.join(host, 'run-root');
-  isolatedHosts.push({ host, runRoot });
-  fs.mkdirSync(runRoot);
-  process.env.CHESTNUT_RUN_ROOT = runRoot;
-  return runRoot;
+beforeEach(context => {
+  context.onTestFinished(() => finishIsolatedHosts({
+    passed: context.task.result?.state === 'pass',
+    errors: context.task.result?.errors ?? [],
+    setupFailed: context.task.result === undefined,
+  }));
+});
+
+function createIsolatedHost(
+  childName = 'run-root',
+  afterRegister?: (host: IsolatedHost) => void,
+): IsolatedHost {
+  const scoped = createScopedTempDirSync('config-repair-session-isolated-');
+  const owned: IsolatedHost = {
+    host: scoped.dir,
+    runRoot: path.join(scoped.dir, childName),
+    outerRoot: scoped.retention.runRoot,
+    retention: scoped.retention,
+    disposals: [],
+    cleanupErrors: [],
+  };
+  isolatedHosts.push(owned);
+  afterRegister?.(owned);
+  fs.mkdirSync(owned.runRoot);
+  return owned;
+}
+
+function useIsolatedRunRoot(childName = 'run-root'): string {
+  const owned = createIsolatedHost(childName);
+  process.env.CHESTNUT_RUN_ROOT = owned.runRoot;
+  return owned.runRoot;
+}
+
+function isolatedHostForRunRoot(runRoot: string): IsolatedHost {
+  const owned = isolatedHosts.find(candidate => path.resolve(candidate.runRoot) === path.resolve(runRoot));
+  if (!owned) throw new Error(`Cannot dispose resources for an unowned isolated run root: ${runRoot}`);
+  return owned;
+}
+
+function isolatedHostForPath(resourcePath: string): IsolatedHost {
+  const candidates = isolatedHosts.filter(candidate => {
+    const relative = path.relative(candidate.runRoot, resourcePath);
+    return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  }).sort((left, right) => right.runRoot.length - left.runRoot.length);
+  const owned = candidates[0];
+  if (!owned) throw new Error(`Cannot dispose a resource without an isolated host owner: ${resourcePath}`);
+  return owned;
+}
+
+function registerDisposal(owned: IsolatedHost, dir: string): void {
+  owned.disposals.push(() => {
+    fs.rmSync(dir, { recursive: true, force: true });
+    untrackTempDir(dir);
+  });
+}
+
+function retainIsolatedHost(owned: IsolatedHost, code: string, errors: readonly unknown[]): void {
+  try {
+    owned.retention.retain({
+      code,
+      error: errors[0],
+      evidence: { host: owned.host, runRoot: owned.runRoot, errors },
+    });
+  } catch (recording) {
+    throw new AggregateError(
+      [...errors, recording],
+      `Isolated host failure and retention recording failed: ${owned.host}`,
+      { cause: errors[0] ?? recording },
+    );
+  }
+}
+
+function settleIsolatedHost(owned: IsolatedHost, outcome: IsolatedHostOutcome): void {
+  if (!outcome.passed || owned.cleanupErrors.length > 0) {
+    const errors = [...outcome.errors, ...owned.cleanupErrors];
+    const code = outcome.passed ? 'cleanup_failed' : outcome.setupFailed ? 'setup_failed' : 'test_failed';
+    retainIsolatedHost(owned, code, errors);
+    if (outcome.passed) {
+      throw new AggregateError(errors, `Isolated host cleanup failed: ${owned.host}`, { cause: errors[0] });
+    }
+    return;
+  }
+
+  try {
+    for (const dispose of owned.disposals) dispose();
+    owned.disposals = [];
+    const residual = fs.existsSync(owned.runRoot) && fs.readdirSync(owned.runRoot)
+      .some(name => name.startsWith('chestnut-config-repair-integration-')
+        || name.startsWith('config-repair-http-'));
+    if (residual) {
+      throw new Error(`Isolated host still has controlled workspace or HTTP resources: ${owned.host}`);
+    }
+  } catch (error) {
+    retainIsolatedHost(owned, 'cleanup_failed', [error]);
+    throw error;
+  }
+
+  fs.rmSync(owned.host, { recursive: true, force: true });
+  if (fs.existsSync(owned.host)) throw new Error(`Failed to consume isolated host: ${owned.host}`);
+  untrackTempDir(owned.host);
+  owned.retention.complete();
+}
+
+function finishIsolatedHosts(outcome: IsolatedHostOutcome): void {
+  const errors: unknown[] = [];
+  const failures: Array<{ owned: IsolatedHost; error: unknown }> = [];
+  while (isolatedHosts.length > 0) {
+    const owned = isolatedHosts.pop()!;
+    for (const failure of failures) {
+      const relative = path.relative(owned.host, failure.owned.host);
+      if (relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+        owned.cleanupErrors.push(new Error(
+          `Nested isolated host was not released; refusing to delete its parent: ${failure.owned.host}`,
+          { cause: failure.error },
+        ));
+      }
+    }
+    try {
+      settleIsolatedHost(owned, outcome);
+    } catch (error) {
+      errors.push(error);
+      failures.push({ owned, error });
+    }
+  }
+  if (errors.length > 0) {
+    throw new AggregateError(errors, 'One or more isolated hosts could not be settled', { cause: errors[0] });
+  }
 }
 
 function externalGlobalSetupModuleUrl(runRoot: string): string {
@@ -63,6 +199,134 @@ function externalGlobalSetupModuleUrl(runRoot: string): string {
   return pathToFileURL(path.join(configDir, 'vitest-global-setup.ts')).href;
 }
 
+type ExternalRetentionFixture = {
+  outerRoot: string;
+  retention: RetentionScope;
+  manifestPath: string;
+};
+
+type ByteSnapshot = Array<{
+  file: string;
+  bytes: Buffer;
+  sha256: string;
+}>;
+
+function createExternalRetentionFixture(): ExternalRetentionFixture {
+  const scoped = createScopedTempDirSync('chestnut-run-');
+  const owner = spawnSync(process.execPath, ['-e', ''], { encoding: 'utf8' });
+  expect(owner.status).toBe(0);
+  const manifestPath = path.join(scoped.dir, 'manifest.json');
+  fs.writeFileSync(manifestPath, JSON.stringify({
+    invocationId: `controlled-D-${path.basename(scoped.dir)}`,
+    pid: owner.pid,
+    worktree: path.join(scoped.dir, 'removed-worktree'),
+    startedAt: new Date().toISOString(),
+    runRoot: scoped.dir,
+  }));
+  return { outerRoot: scoped.dir, retention: scoped.retention, manifestPath };
+}
+
+function createExternalIsolatedHost(
+  fixture: ExternalRetentionFixture,
+  childName = 'run-root',
+): IsolatedHost {
+  const previous = process.env.CHESTNUT_RUN_ROOT;
+  process.env.CHESTNUT_RUN_ROOT = fixture.outerRoot;
+  try {
+    return createIsolatedHost(childName);
+  } finally {
+    if (previous === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+    else process.env.CHESTNUT_RUN_ROOT = previous;
+  }
+}
+
+function consumeExternalFixture(fixture: ExternalRetentionFixture): void {
+  fs.rmSync(fixture.outerRoot, { recursive: true, force: true });
+  untrackTempDir(fixture.outerRoot);
+  fixture.retention.complete();
+}
+
+function snapshotFiles(files: readonly string[]): ByteSnapshot {
+  return files.map(file => {
+    const bytes = fs.readFileSync(file);
+    return { file, bytes, sha256: createHash('sha256').update(bytes).digest('hex') };
+  });
+}
+
+function expectSnapshotUnchanged(snapshot: ByteSnapshot): void {
+  for (const entry of snapshot) {
+    const bytes = fs.readFileSync(entry.file);
+    expect(createHash('sha256').update(bytes).digest('hex')).toBe(entry.sha256);
+    expect(bytes).toEqual(entry.bytes);
+  }
+}
+
+function createSessionEvidence(owned: IsolatedHost, label: string): ByteSnapshot {
+  const root = path.join(owned.runRoot, 'session-root');
+  const home = path.join(root, '.test-home');
+  fs.mkdirSync(home, { recursive: true });
+  const files = [
+    path.join(root, 'config.yaml'),
+    path.join(home, 'home-sentinel.txt'),
+    path.join(root, 'session-evidence.json'),
+    path.join(home, 'binary-sentinel.bin'),
+  ];
+  fs.writeFileSync(files[0], `${label}: original root bytes\n`);
+  fs.writeFileSync(files[1], `${label}: original home bytes\n`);
+  fs.writeFileSync(files[2], JSON.stringify({ label, state: 'original' }));
+  fs.writeFileSync(files[3], Buffer.from([0, 1, 2, 255]));
+  return snapshotFiles(files);
+}
+
+function runOuterTeardown(fixture: ExternalRetentionFixture) {
+  const source = `
+    import fs from 'node:fs';
+    import { createRunRootTeardown } from ${JSON.stringify(externalGlobalSetupModuleUrl(fixture.outerRoot))};
+    const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
+    await createRunRootTeardown(manifest)();
+  `;
+  return spawnSync(process.execPath, [
+    '--experimental-transform-types', '--input-type=module', '-e', source, fixture.manifestPath,
+  ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
+}
+
+function expectOuterPreserved(fixture: ExternalRetentionFixture, expectedReason?: string): void {
+  const teardown = runOuterTeardown(fixture);
+  expect(teardown.status, `${teardown.stdout}\n${teardown.stderr}`).toBe(1);
+  if (expectedReason) expect(teardown.stderr).toContain(expectedReason);
+  expect(fs.existsSync(fixture.outerRoot)).toBe(true);
+
+  const stale = new Date(Date.now() - RECLAIM_STALE_AGE_MS);
+  fs.utimesSync(fixture.outerRoot, stale, stale);
+  const source = `
+    import { reclaimStaleRunRoots } from ${JSON.stringify(externalGlobalSetupModuleUrl(fixture.outerRoot))};
+    reclaimStaleRunRoots(process.argv[1], 'next-invocation');
+  `;
+  const reclaim = spawnSync(process.execPath, [
+    '--experimental-transform-types', '--input-type=module', '-e', source, path.dirname(fixture.outerRoot),
+  ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
+  expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
+  expect(fs.existsSync(fixture.outerRoot)).toBe(true);
+}
+
+function captureWithFailingRetentionAppend(outerRoot: string, operation: () => void): unknown {
+  const record = path.join(outerRoot, 'test-resource-failures.jsonl');
+  const fault = Object.assign(new Error('controlled outer retain append ENOSPC'), { code: 'ENOSPC' });
+  const actualOpen = fs.openSync;
+  const openSpy = vi.spyOn(fs, 'openSync').mockImplementation((file: any, ...args: any[]) => {
+    if (file === record && args[0] === 'a') throw fault;
+    return actualOpen(file, ...args);
+  });
+  try {
+    operation();
+  } catch (error) {
+    return error;
+  } finally {
+    openSpy.mockRestore();
+  }
+  throw new Error('Retention append unexpectedly succeeded');
+}
+
 function httpFixtureDirs(runRoot: string): string[] {
   return fs.readdirSync(runRoot)
     .filter(name => name.startsWith('config-repair-http-'))
@@ -70,10 +334,8 @@ function httpFixtureDirs(runRoot: string): string[] {
 }
 
 function discardHttpFixtures(runRoot: string): void {
-  for (const dir of httpFixtureDirs(runRoot)) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    untrackTempDir(dir);
-  }
+  const owned = isolatedHostForRunRoot(runRoot);
+  for (const dir of httpFixtureDirs(runRoot)) registerDisposal(owned, dir);
 }
 
 async function postJson(baseUrl: string, model: string): Promise<string> {
@@ -222,11 +484,9 @@ async function reapControlledSession(
   for (const identity of identities) await reapIdentity(identity);
 }
 
-function discardControlledWorkspace(workspace: ConfigRepairWorkspace): void {
-  for (const dir of [workspace.root, workspace.home]) {
-    fs.rmSync(dir, { recursive: true, force: true });
-    untrackTempDir(dir);
-  }
+function discardControlledWorkspace(workspace: Pick<ConfigRepairWorkspace, 'root' | 'home'>): void {
+  const owned = isolatedHostForPath(workspace.root);
+  for (const dir of [workspace.root, workspace.home]) registerDisposal(owned, dir);
 }
 
 async function waitForExitFile(filePath: string): Promise<void> {
@@ -297,22 +557,9 @@ function createSessionTimerController(logPath: string) {
   };
 }
 
-afterEach(async () => {
+afterEach(() => {
   if (originalRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
   else process.env.CHESTNUT_RUN_ROOT = originalRunRoot;
-  while (isolatedHosts.length > 0) {
-    const { host, runRoot } = isolatedHosts.pop()!;
-    untrackTempDir(host);
-    const hasUnconfirmedWorkspace = fs.existsSync(runRoot) && fs.readdirSync(runRoot)
-      .some(name => name.startsWith('chestnut-config-repair-integration-')
-        || name.startsWith('config-repair-http-'));
-    if (hasUnconfirmedWorkspace) {
-      console.warn(`[test cleanup] Preserved controlled session host for independent reaping: ${host}`);
-    } else {
-      fs.rmSync(host, { recursive: true, force: true });
-    }
-  }
-  await Promise.resolve();
 });
 
 describe('config repair HTTP fixture lifecycle', () => {
@@ -481,11 +728,7 @@ describe('config repair session process lifecycle', () => {
   });
 
   it('finite session supports spaces and quotes in its owned cwd', async context => {
-    const host = createTrackedTempDirSync('config-repair-session-path-');
-    const runRoot = path.join(host, "run root's nested");
-    isolatedHosts.push({ host, runRoot });
-    fs.mkdirSync(runRoot);
-    process.env.CHESTNUT_RUN_ROOT = runRoot;
+    const runRoot = useIsolatedRunRoot("run root's nested");
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     await finishConfigRepairCase(workspace, async () => {
       const result = await runConfigRepairSession(workspace, [], [], context.signal, false, {
@@ -577,7 +820,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -624,7 +866,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -676,7 +917,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -709,7 +949,6 @@ describe('config repair session process lifecycle', () => {
       killSpy?.mockRestore();
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -736,7 +975,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -764,7 +1002,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -812,7 +1049,6 @@ describe('config repair session process lifecycle', () => {
       killSpy?.mockRestore();
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -846,7 +1082,6 @@ describe('config repair session process lifecycle', () => {
       workspace.retention.retain = originalRetain;
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -933,7 +1168,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -957,7 +1191,6 @@ describe('config repair session process lifecycle', () => {
     } finally {
       await reapControlledSession(workspace, result);
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -991,8 +1224,7 @@ describe('config repair session process lifecycle', () => {
       } finally {
         await reapControlledSession(workspace, result);
         discardControlledWorkspace(workspace);
-        await cleanupTempDir(path.dirname(runRoot));
-      }
+        }
     },
   );
 
@@ -1018,7 +1250,6 @@ describe('config repair session process lifecycle', () => {
       });
     } finally {
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1050,10 +1281,7 @@ describe('config repair session process lifecycle', () => {
         kind: 'preserve', reasons: ['fixture_setup_failed'],
       });
     } finally {
-      if (root) {
-        fs.rmSync(root, { recursive: true, force: true });
-        untrackTempDir(root);
-      }
+      if (root) discardControlledWorkspace({ root, home: home! });
     }
   });
 
@@ -1085,10 +1313,7 @@ describe('config repair session process lifecycle', () => {
       });
       expect(fs.existsSync(path.join(root!, '.test-home'))).toBe(true);
     } finally {
-      if (root) {
-        fs.rmSync(root, { recursive: true, force: true });
-        untrackTempDir(root);
-      }
+      if (root) discardControlledWorkspace({ root, home: path.join(root, '.test-home') });
     }
   });
 
@@ -1133,7 +1358,6 @@ describe('config repair session process lifecycle', () => {
       openSpy.mockRestore();
       fsyncSpy.mockRestore();
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1155,7 +1379,6 @@ describe('config repair session process lifecycle', () => {
       });
     } finally {
       discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 });
@@ -1350,7 +1573,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         await reapIdentity(result.wrapper.capture.target);
       }
       if (result?.wrapper.close.kind === 'closed') discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1381,7 +1603,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         await reapIdentity(result.wrapper.capture.target);
       }
       if (result?.wrapper.close.kind === 'closed') discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1412,7 +1633,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       expect(fs.readFileSync(result.evidencePath, 'utf8')).toContain('ENOENT');
     } finally {
       if (result?.wrapper.close.kind === 'closed') discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1439,7 +1659,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         await reapIdentity(result.wrapper.capture.target);
       }
       if (result?.wrapper.close.kind === 'closed') discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1463,7 +1682,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1492,7 +1710,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1531,7 +1748,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1560,7 +1776,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1609,7 +1824,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1736,7 +1950,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       await reapControlledSession(workspace, result);
       if (caseFinished) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1816,7 +2029,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       await reapControlledSession(workspace, result);
       if (caseFinished) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   }
 
@@ -1857,7 +2069,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       await reapControlledSession(workspace, result);
       if (caseFinished) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -1929,7 +2140,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       await reapControlledSession(workspace, result);
       if (caseFinished) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2055,7 +2265,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       await reapControlledSession(workspace, result);
       if (caseFinished) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2120,7 +2329,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2154,7 +2362,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       reaped = true;
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2190,7 +2397,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     } finally {
       rmSpy.mockRestore();
       if (!discarded && !fs.existsSync(workspace.root)) untrackTempDir(workspace.root);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2281,7 +2487,6 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       });
     } finally {
       if (reaped) discardControlledWorkspace(workspace);
-      await cleanupTempDir(path.dirname(runRoot));
     }
   });
 
@@ -2329,7 +2534,267 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       killSpy?.mockRestore();
       if (reaped) discardControlledWorkspace(workspace);
       else console.warn(`[test cleanup] Preserved workspace after unrecovered independent reaper: ${workspace.root}`);
-      await cleanupTempDir(path.dirname(runRoot));
     }
+  });
+});
+
+
+describe('Phase 2250 D isolated host outer retention regressions', () => {
+  async function runUnknownSession(workspace: ConfigRepairWorkspace, label: string) {
+    const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
+      mode: 'finite', lifetimeMs: 30_000,
+      captureTarget: identity => {
+        const captured = captureExecutionTarget(identity);
+        if (captured.kind !== 'captured') throw new Error(`unexpected ${label} capture: ${captured.kind}`);
+        return { ...captured, kind: 'unknown', reason: `controlled_${label}_unknown` };
+      },
+    }).catch(error => error);
+    expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+    const result = (failure as ConfigRepairSessionError).result;
+    expect(result.execution.capture?.kind).toBe('unknown');
+    expect(result.execution.kind).toBe('unconfirmed');
+    return { failure, result };
+  }
+
+  it('2250 D01 retains an ordinary assertion failure through real outer teardown and reclaim', () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    const snapshot = createSessionEvidence(owned, 'D01');
+    const primary = new Error('controlled D01 ordinary assertion failure');
+
+    finishIsolatedHosts({ passed: false, errors: [primary] });
+    expectOuterPreserved(fixture, 'test_failed');
+    expectSnapshotUnchanged(snapshot);
+    expect(inspectRetention(fixture.outerRoot, owned.host)).toMatchObject({
+      kind: 'preserve', reasons: ['test_failed'],
+    });
+    consumeExternalFixture(fixture);
+  });
+
+  it('2250 D02 retains a real unknown group and preserves bytes across independent reaping', async () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    process.env.CHESTNUT_RUN_ROOT = owned.runRoot;
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const binary = path.join(workspace.home, 'D02-binary-sentinel');
+    fs.writeFileSync(binary, Buffer.from([0, 1, 2, 255]));
+    let result: ConfigRepairSessionResult | undefined;
+    let reaped = false;
+    let primary: unknown;
+    try {
+      const session = await runUnknownSession(workspace, 'D02');
+      result = session.result;
+      const readyFile = fs.readdirSync(workspace.root).find(name => name.startsWith('.session-ready-'));
+      expect(readyFile).toBeDefined();
+      const snapshot = snapshotFiles([
+        path.join(workspace.root, readyFile!),
+        result.evidencePath,
+        path.join(workspace.root, '.chestnut', 'config.yaml'),
+        binary,
+      ]);
+
+      finishIsolatedHosts({ passed: false, errors: [session.failure] });
+      expectOuterPreserved(fixture, 'test_failed');
+      expectSnapshotUnchanged(snapshot);
+
+      await reapControlledSession(workspace, result);
+      reaped = true;
+      expect(captureExecutionTarget({
+        leaderPid: result.ready!.pid,
+        processGroupId: result.ready!.processGroupId,
+      }).kind).toBe('gone');
+      expectSnapshotUnchanged(snapshot);
+      consumeExternalFixture(fixture);
+    } catch (error) {
+      primary = error;
+      throw error;
+    } finally {
+      if (result && !reaped) {
+        try {
+          await reapControlledSession(workspace, result);
+        } catch (cleanup) {
+          if (primary !== undefined) {
+            throw new AggregateError([primary, cleanup], 'D02 assertion and independent reaping failed', { cause: primary });
+          }
+          throw cleanup;
+        }
+      }
+    }
+  });
+
+  it('2250 D03 retains the original result and reaper failure before an independent successful reap', async () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    process.env.CHESTNUT_RUN_ROOT = owned.runRoot;
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const binary = path.join(workspace.home, 'D03-binary-sentinel');
+    fs.writeFileSync(binary, Buffer.from([255, 2, 1, 0]));
+    const reaperFault = Object.assign(new Error('controlled D03 independent reaper EPERM'), { code: 'EPERM' });
+    const actualKill = process.kill.bind(process);
+    let killSpy: ReturnType<typeof vi.spyOn> | undefined;
+    let result: ConfigRepairSessionResult | undefined;
+    let reaped = false;
+    let primary: unknown;
+    try {
+      const session = await runUnknownSession(workspace, 'D03');
+      result = session.result;
+      const snapshot = snapshotFiles([result.evidencePath, binary]);
+      const workerPid = result.ready!.pid;
+      killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
+        if ((pid === workerPid && signal === 0)
+          || (pid === -workerPid && (signal === 'SIGTERM' || signal === 'SIGKILL'))) throw reaperFault;
+        return actualKill(pid, signal);
+      });
+      const failedReap = await reapControlledSession(workspace, result).catch(error => error);
+      expect(failedReap).toBeInstanceOf(AggregateError);
+      expect(fs.existsSync(workspace.root)).toBe(true);
+      killSpy.mockRestore();
+      killSpy = undefined;
+
+      finishIsolatedHosts({ passed: false, errors: [session.failure, failedReap] });
+      expectOuterPreserved(fixture, 'test_failed');
+      expectSnapshotUnchanged(snapshot);
+
+      await reapControlledSession(workspace, result);
+      reaped = true;
+      expectSnapshotUnchanged(snapshot);
+      consumeExternalFixture(fixture);
+    } catch (error) {
+      primary = error;
+      throw error;
+    } finally {
+      killSpy?.mockRestore();
+      if (result && !reaped) {
+        try {
+          await reapControlledSession(workspace, result);
+        } catch (cleanup) {
+          if (primary !== undefined) {
+            throw new AggregateError([primary, cleanup], 'D03 assertion and independent reaping failed', { cause: primary });
+          }
+          throw cleanup;
+        }
+      }
+    }
+  });
+
+  it('2250 D04 retains a registered owner when inner setup fails', () => {
+    const fixture = createExternalRetentionFixture();
+    const previous = process.env.CHESTNUT_RUN_ROOT;
+    const primary = new Error('controlled D04 setup failure');
+    let sentinel = '';
+    try {
+      process.env.CHESTNUT_RUN_ROOT = fixture.outerRoot;
+      const failure = (() => {
+        try {
+          createIsolatedHost('run-root', owned => {
+            sentinel = path.join(owned.host, 'setup-sentinel.bin');
+            fs.writeFileSync(sentinel, Buffer.from([0, 4, 255]));
+            throw primary;
+          });
+        } catch (error) {
+          return error;
+        }
+      })();
+      expect(failure).toBe(primary);
+    } finally {
+      if (previous === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+      else process.env.CHESTNUT_RUN_ROOT = previous;
+    }
+    expect(isolatedHosts).toHaveLength(1);
+    const snapshot = snapshotFiles([sentinel]);
+    finishIsolatedHosts({ passed: false, errors: [primary], setupFailed: true });
+    expectOuterPreserved(fixture, 'setup_failed');
+    expectSnapshotUnchanged(snapshot);
+    consumeExternalFixture(fixture);
+  });
+
+  it('2250 D05 keeps pending protection and aggregates a retain append failure', () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    const snapshot = createSessionEvidence(owned, 'D05');
+    const primary = new Error('controlled D05 task failure');
+    const failure = captureWithFailingRetentionAppend(
+      fixture.outerRoot,
+      () => finishIsolatedHosts({ passed: false, errors: [primary] }),
+    );
+    expect(failure).toBeInstanceOf(AggregateError);
+    const hostFailure = (failure as AggregateError).errors[0] as AggregateError;
+    expect(hostFailure.errors[0]).toBe(primary);
+    expect(hostFailure.errors[1]).toMatchObject({ name: 'RetentionWriteError' });
+    expectOuterPreserved(fixture, 'scope_pending');
+    expectSnapshotUnchanged(snapshot);
+    consumeExternalFixture(fixture);
+  });
+
+  it('2250 D06 explicitly releases every controlled resource and completes the outer scope', () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    const root = path.join(owned.runRoot, 'chestnut-config-repair-integration-D06');
+    const home = path.join(root, '.test-home');
+    const httpFixture = path.join(owned.runRoot, 'config-repair-http-D06');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(httpFixture);
+    fs.writeFileSync(path.join(home, 'sentinel'), 'safe to consume after confirmation');
+    discardControlledWorkspace({ root, home });
+    discardHttpFixtures(owned.runRoot);
+
+    finishIsolatedHosts({ passed: true, errors: [] });
+    expect(fs.existsSync(owned.host)).toBe(false);
+    expect(fs.existsSync(root)).toBe(false);
+    expect(fs.existsSync(httpFixture)).toBe(false);
+    expect(inspectRetention(fixture.outerRoot, owned.host)).toEqual({ kind: 'allow' });
+    const teardown = runOuterTeardown(fixture);
+    expect(teardown.status, `${teardown.stdout}\n${teardown.stderr}`).toBe(0);
+    expect(fs.existsSync(fixture.outerRoot)).toBe(false);
+    consumeExternalFixture(fixture);
+    expect(inspectRetention(path.dirname(fixture.outerRoot), fixture.outerRoot)).toEqual({ kind: 'allow' });
+  });
+
+  it('2250 D07 retains nested hosts in reverse order including spaces and quotes', () => {
+    const fixture = createExternalRetentionFixture();
+    const first = createExternalIsolatedHost(fixture, "run root's nested");
+    const previous = process.env.CHESTNUT_RUN_ROOT;
+    let second: IsolatedHost;
+    try {
+      process.env.CHESTNUT_RUN_ROOT = first.runRoot;
+      second = createIsolatedHost('nested-run-root');
+    } finally {
+      if (previous === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+      else process.env.CHESTNUT_RUN_ROOT = previous;
+    }
+    const firstSnapshot = createSessionEvidence(first, 'D07-first');
+    const secondSnapshot = createSessionEvidence(second!, 'D07-second');
+    const order: string[] = [];
+    const firstRetain = first.retention.retain;
+    const secondRetain = second!.retention.retain;
+    first.retention.retain = reason => { order.push(first.host); firstRetain(reason); };
+    second!.retention.retain = reason => { order.push(second!.host); secondRetain(reason); };
+
+    finishIsolatedHosts({ passed: false, errors: [new Error('controlled D07 failure')] });
+    expect(order).toEqual([second!.host, first.host]);
+    expectOuterPreserved(fixture, 'test_failed');
+    expectSnapshotUnchanged(firstSnapshot);
+    expectSnapshotUnchanged(secondSnapshot);
+    consumeExternalFixture(fixture);
+  });
+
+  it('2250 D08 aggregates late hook failure and retention failure without deleting bytes', () => {
+    const fixture = createExternalRetentionFixture();
+    const owned = createExternalIsolatedHost(fixture);
+    const snapshot = createSessionEvidence(owned, 'D08');
+    const assertion = new Error('controlled D08 body assertion');
+    const lateHook = new Error('controlled D08 late afterEach failure');
+    const failure = captureWithFailingRetentionAppend(
+      fixture.outerRoot,
+      () => finishIsolatedHosts({ passed: false, errors: [assertion, lateHook] }),
+    );
+    expect(failure).toBeInstanceOf(AggregateError);
+    const hostFailure = (failure as AggregateError).errors[0] as AggregateError;
+    expect(hostFailure.errors[0]).toBe(assertion);
+    expect(hostFailure.errors[1]).toBe(lateHook);
+    expect(hostFailure.errors[2]).toMatchObject({ name: 'RetentionWriteError' });
+    expectOuterPreserved(fixture, 'scope_pending');
+    expectSnapshotUnchanged(snapshot);
+    consumeExternalFixture(fixture);
   });
 });
