@@ -157,6 +157,9 @@ function makeAcceptanceCtx(
     abortContractVerifiers: vi.fn(),
     audit,
     notifyClaw: vi.fn(),
+    assertVerificationOpen: vi.fn(),
+    reportVerificationFailure: vi.fn(),
+    holdVerificationBackground: vi.fn(),
     contractDir: vi.fn(async (_id: string) => `contract/active`),
     loadContractYaml: vi.fn(async (id: string) => ({
       title: 'Test',
