@@ -90,7 +90,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
     });
     const event = cancelled();
 
-    expect(() => manager.onNotify!(event)).not.toThrow();
+    expect(() => manager.onNotify!(event)).toThrow('SINK_EIO');
     vi.setSystemTime('2026-11-18T01:00:00.000Z');
     fail = false;
     manager.onNotify!(event);
@@ -136,7 +136,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
 
   it('replays pending exactly from its durable record on restart', async () => {
     const first = makeManager(() => { throw new Error('CRASH_AFTER_PENDING'); });
-    expect(() => first.onNotify!(cancelled())).not.toThrow();
+    expect(() => first.onNotify!(cancelled())).toThrow('CRASH_AFTER_PENDING');
     expect(await outboxFiles('pending')).toHaveLength(1);
 
     const recovered = vi.fn();
@@ -219,7 +219,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
     const sink = vi.fn();
     const manager = makeManager(sink, fsImpl);
 
-    expect(() => manager.onNotify!(cancelled())).not.toThrow();
+    expect(() => manager.onNotify!(cancelled())).toThrow('OUTBOX_WRITE_EIO');
     expect(sink).not.toHaveBeenCalled();
 
     fail = false;
