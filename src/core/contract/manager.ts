@@ -456,7 +456,9 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     this.notificationDelivery = deps.onNotify
       ? createContractNotificationDelivery({ fs: this.fs, audit: this.audit, sink: deps.onNotify })
       : undefined;
-    this.onNotify = this.notificationDelivery?.emit;
+    // Public observers retain the legacy raw-throw projection; verification consumes
+    // the richer internal outcome directly from notificationDelivery.
+    this.onNotify = this.notificationDelivery?.emitExternal;
     this.auditor = deps.auditor;
   }
 

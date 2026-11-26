@@ -42,6 +42,8 @@ export interface ContractNotificationDeliveryOutcome {
 export interface ContractNotificationDelivery {
   /** Internal result projection; the external ContractNotificationSink remains void. */
   readonly emit: (event: ContractNotification) => ContractNotificationDeliveryOutcome;
+  /** Legacy public observer projection: raw failures throw, non-durability is audited. */
+  readonly emitExternal: ContractNotificationSink;
   recover(): void;
 }
 
@@ -229,7 +231,10 @@ export function createContractNotificationDelivery(deps: {
     fs.moveSync(pendingPath, recordPath('done', record.event.messageId));
   };
 
-  const emit = (event: ContractNotification): ContractNotificationDeliveryOutcome => {
+  const emitResult = (
+    event: ContractNotification,
+    external: boolean,
+  ): ContractNotificationDeliveryOutcome => {
     const failures: string[] = [];
     try {
       const identity = eventIdentity(event);
@@ -251,17 +256,20 @@ export function createContractNotificationDelivery(deps: {
       } as StandardizedContractNotification;
       const record: NotificationOutboxRecord = { schema_version: 1, event: standardized };
       const durabilityFailure = persistPending(record);
-      if (durabilityFailure) failures.push(durabilityFailure);
+      if (durabilityFailure && !external) failures.push(durabilityFailure);
       revisions?.set(event.contractId, standardized.stateRevision);
       deliver(record, pendingPath);
     } catch (error) {
-      failures.push(projectFailure(event.type, formatErr(error)));
+      const projected = projectFailure(event.type, formatErr(error));
+      if (external) throw error;
+      failures.push(projected);
     }
     return { failures };
   };
 
   return {
-    emit,
+    emit: event => emitResult(event, false),
+    emitExternal: event => { emitResult(event, true); },
     recover(): void {
       const scanned = scan();
       if (!revisions && scanned.complete) revisions = indexRevisions(scanned.records);
