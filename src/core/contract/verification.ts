@@ -22,6 +22,7 @@ import {
   emitContractVerificationFailed,
   emitContractVerificationResetFailed,
   emitContractVerificationStarted,
+  emitContractVerifierPassed,
   emitSubtaskForceAccepted,
   emitVerificationOutcomeLate,
 } from './audit-emit.js';
@@ -463,10 +464,9 @@ export async function runVerificationPipeline(
   }
   // The owner registers the complete operation before started audit or execution can
   // synchronously re-enter close. The async receipt is returned only after handoff.
-  ctx.holdVerificationBackground(async childCtx => {
-    emitContractVerificationStarted(childCtx.audit, { contractId, subtaskId });
-    await runVerificationInBackground(childCtx, { ...params, attemptId }, contractYaml, verificationConfig);
-  });
+  ctx.holdVerificationBackground(childCtx =>
+    runVerificationInBackground(childCtx, { ...params, attemptId }, contractYaml, verificationConfig),
+  );
 
   return { passed: false, feedback: '', async: true };
 }
@@ -559,6 +559,9 @@ export async function runVerificationInBackground(
   };
 
   try {
+    // Started audit belongs to the accepted background operation: if it throws or
+    // re-enters close, the normal unavailable/interrupted settlement still runs.
+    emitContractVerificationStarted(ctx.audit, { contractId, subtaskId });
     // Close the transition→background window: terminal lifecycle may commit
     // after the start transition but before this background turn begins.
     if (!(await ctx.isActiveContract(contractId))) {
@@ -594,6 +597,14 @@ export async function runVerificationInBackground(
     knownVerdict = result.passed ? 'passed' : 'not_passed';
     let outcome: ApplyOutcome;
     try {
+      // Passed audit is result processing, not execution. A failure here is reported
+      // with the frozen verdict and can never reclassify it as interrupted/rejected.
+      if (result.passed) {
+        emitContractVerifierPassed(ctx.audit, {
+          contractId,
+          agentId: `verifier-${contractId}-${attemptId.replaceAll('-', '')}`,
+        });
+      }
       // Phase 1201 Step C: durable-first —— verifier 计算结果先持久化为 immutable
       // outcome，再 queued apply；persist→apply 窗口崩溃由 boot replay 恢复（DP1/DP4）。
       const outcomeCompletedAt = new Date().toISOString();

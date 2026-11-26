@@ -86,6 +86,36 @@ describe('ContractSystem verification close admission', () => {
     expect(await f.manager.getProgress(f.contractId)).toEqual(before);
   });
 
+  it('holds a config-read submission through close and rejects before any start write', async () => {
+    const f = await fixture('config-gate');
+    const configEntered = deferred();
+    const releaseConfig = deferred();
+    releases.push(releaseConfig.resolve);
+    const internals = f.manager as unknown as {
+      loadContractYaml(contractId: string): Promise<unknown>;
+    };
+    const originalLoad = internals.loadContractYaml.bind(f.manager);
+    internals.loadContractYaml = async contractId => {
+      configEntered.resolve();
+      await releaseConfig.promise;
+      return originalLoad(contractId);
+    };
+
+    const submitting = f.manager.createSubmitSubtaskTool().execute({
+      subtask: 't1', evidence: 'pending config',
+    }, f.ctx);
+    await configEntered.promise;
+    const closing = f.manager.close();
+    releaseConfig.resolve();
+
+    await expect(submitting).rejects.toMatchObject({ code: 'VERIFICATION_ADMISSION_CLOSED' });
+    await closing;
+    expect(f.runVerifier).not.toHaveBeenCalled();
+    const progress = await f.manager.getProgress(f.contractId);
+    expect(progress?.subtasks.t1.status).toBe('todo');
+    expect(progress?.subtasks.t1.verification_attempt_id).toBeUndefined();
+  });
+
   it('settles an accepted but unauthorized execution as the same durable interrupted attempt', async () => {
     const f = await fixture('prompt-gate');
     const promptEntered = deferred();
