@@ -15,9 +15,11 @@ import {
   type ConfigRepairServer,
   type ConfigRepairSessionResult,
   type ConfigRepairWorkspace,
+  type SessionOptions,
 } from '../helpers/config-repair-session.js';
 import {
   captureExecutionTarget,
+  observeExecutionTarget,
   terminateExecutionTarget,
   type ExecutionTargetCapture,
 } from '../../src/foundation/process-exec/index.js';
@@ -3204,3 +3206,248 @@ describe('Phase 2250 E late prompt gate ownership regressions', () => {
 function fakeGateTarget(leaderPid: number): Parameters<typeof terminateExecutionTarget>[0] {
   return { version: 1, leaderPid, processGroupId: leaderPid, leaderStartTime: 'controlled-E-gate' };
 }
+
+
+describe('Phase 2250 F final execution observation regressions', () => {
+  async function runObservedSession(
+    overrides: Partial<SessionOptions>,
+    confirm: (failure: ConfigRepairSessionError, primary: Error) => void | Promise<void>,
+  ): Promise<void> {
+    useIsolatedRunRoot();
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const controller = new AbortController();
+    const primary = new Error('controlled F final observation stop');
+    let result: ConfigRepairSessionResult | undefined;
+    let confirmed = false;
+    let original: unknown;
+    try {
+      const failure = await runConfigRepairSession(workspace, [], [], controller.signal, false, {
+        mode: 'finite', lifetimeMs: 30_000,
+        onReady: () => controller.abort(primary),
+        ...overrides,
+      }).catch(error => error);
+      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+      result = (failure as ConfigRepairSessionError).result;
+      await confirm(failure as ConfigRepairSessionError, primary);
+      confirmed = true;
+    } catch (error) {
+      original = error;
+      throw error;
+    } finally {
+      if (result) {
+        try {
+          await reapControlledSession(workspace, result);
+          if (confirmed) discardControlledWorkspace(workspace);
+        } catch (cleanup) {
+          if (original !== undefined) {
+            throw new AggregateError([original, cleanup], 'F case and independent reaping failed', { cause: original });
+          }
+          throw cleanup;
+        }
+      }
+    }
+  }
+
+  it('2250 F01 refreshes an early alive wrapper observation after real late termination', async () => {
+    let realTermination!: Promise<Awaited<ReturnType<typeof terminateExecutionTarget>>>;
+    let realTerminationError: unknown;
+    let earlyKind: string | undefined;
+    await runObservedSession({
+      terminateWrapper: async target => {
+        earlyKind = observeExecutionTarget(target).kind;
+        realTermination = new Promise<void>(resolve => setImmediate(resolve))
+          .then(() => terminateExecutionTarget(target, 'caller_requested'));
+        realTermination.catch(error => { realTerminationError = error; });
+        return indeterminateTermination(target, 'controlled_F01_early_return');
+      },
+    }, async (failure, primary) => {
+      expect(failure.cause).toBe(primary);
+      await realTermination;
+      expect(realTerminationError).toBeUndefined();
+      const result = failure.result;
+      expect(earlyKind).toBe('alive');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      expect(result.wrapper.close.kind).toBe('closed');
+      expect(result.execution.observation?.kind).toBe('gone');
+      const observations = result.attempts.filter(attempt =>
+        attempt.resource === 'wrapper' && ['observe', 'final_observe'].includes(attempt.operation));
+      expect(observations.some(attempt =>
+        attempt.operation === 'observe' && (attempt.outcome as { kind?: string }).kind === 'alive')).toBe(true);
+      expect(observations.at(-1)).toMatchObject({ operation: 'final_observe', outcome: { kind: 'gone' } });
+      const target = result.wrapper.capture && 'target' in result.wrapper.capture
+        ? result.wrapper.capture.target : undefined;
+      expect(target).toBeDefined();
+      expect(observeExecutionTarget(target!).kind).toBe('gone');
+      expect(fs.readFileSync(result.evidencePath, 'utf8')).toContain('final_observe');
+    });
+  });
+
+  it('2250 F02 does not replace a final alive wrapper group with closed handle evidence', async () => {
+    await runObservedSession({
+      observeWrapper: target => {
+        const actual = observeExecutionTarget(target);
+        return actual.kind === 'gone'
+          ? { kind: 'alive', target, evidence: actual.evidence }
+          : actual;
+      },
+    }, failure => {
+      const result = failure.result;
+      expect(result.wrapper.close.kind).toBe('closed');
+      expect(result.wrapper.observation?.kind).toBe('alive');
+      expect(result.execution.observation?.kind).toBe('gone');
+      expect(failure.message).toContain('wrapper execution group is not confirmed gone');
+      const target = result.wrapper.capture && 'target' in result.wrapper.capture
+        ? result.wrapper.capture.target : undefined;
+      expect(observeExecutionTarget(target!).kind).toBe('gone');
+    });
+  });
+
+  it('2250 F03 drops an early gone wrapper observation when final observation throws', async () => {
+    const fault = new Error('controlled F03 final wrapper observation EIO');
+    let goneCalls = 0;
+    await runObservedSession({
+      observeWrapper: target => {
+        const actual = observeExecutionTarget(target);
+        if (actual.kind === 'gone') {
+          goneCalls += 1;
+          if (goneCalls > 1) throw fault;
+        }
+        return actual;
+      },
+    }, failure => {
+      const result = failure.result;
+      expect(goneCalls).toBeGreaterThan(1);
+      expect(result.wrapper.observation).toBeUndefined();
+      expect(result.errors).toContainEqual({ operation: 'wrapper.final_observe', error: fault });
+      expect(result.attempts.some(attempt => attempt.resource === 'wrapper'
+        && attempt.operation === 'observe' && (attempt.outcome as { kind?: string }).kind === 'gone')).toBe(true);
+      expect(failure.message).toContain('wrapper execution group is not confirmed gone');
+      const target = result.wrapper.capture && 'target' in result.wrapper.capture
+        ? result.wrapper.capture.target : undefined;
+      expect(observeExecutionTarget(target!).kind).toBe('gone');
+    });
+  });
+
+  it('2250 F04 preserves a final unknown wrapper observation and its reason', async () => {
+    let goneCalls = 0;
+    await runObservedSession({
+      observeWrapper: target => {
+        const actual = observeExecutionTarget(target);
+        if (actual.kind === 'gone') {
+          goneCalls += 1;
+          if (goneCalls > 1) {
+            return { kind: 'unknown', reason: 'controlled_F04_final_unknown', target, evidence: actual.evidence };
+          }
+        }
+        return actual;
+      },
+    }, failure => {
+      expect(goneCalls).toBeGreaterThan(1);
+      expect(failure.result.wrapper.observation).toMatchObject({
+        kind: 'unknown', reason: 'controlled_F04_final_unknown',
+      });
+      expect(failure.message).toContain('wrapper execution group is not confirmed gone');
+      const target = failure.result.wrapper.capture && 'target' in failure.result.wrapper.capture
+        ? failure.result.wrapper.capture.target : undefined;
+      expect(observeExecutionTarget(target!).kind).toBe('gone');
+    });
+  });
+
+  it.each(['unknown', 'throw'] as const)('2250 F05 does not reuse early worker gone for final %s', async outcome => {
+    const fault = new Error('controlled F05 final worker observation EIO');
+    let goneCalls = 0;
+    await runObservedSession({
+      observeTarget: target => {
+        const actual = observeExecutionTarget(target);
+        if (actual.kind === 'gone') {
+          goneCalls += 1;
+          if (goneCalls > 1) {
+            if (outcome === 'throw') throw fault;
+            return { kind: 'unknown', reason: 'controlled_F05_final_unknown', target, evidence: actual.evidence };
+          }
+        }
+        return actual;
+      },
+    }, failure => {
+      expect(goneCalls).toBeGreaterThan(1);
+      expect(failure.result.execution.kind).toBe('unconfirmed');
+      if (outcome === 'unknown') {
+        expect(failure.result.execution.observation).toMatchObject({
+          kind: 'unknown', reason: 'controlled_F05_final_unknown',
+        });
+      } else {
+        expect(failure.result.execution.observation).toBeUndefined();
+        expect(failure.result.errors).toContainEqual({ operation: 'worker_group.final_observe', error: fault });
+      }
+      expect(failure.message).toContain('execution group is not confirmed gone');
+      const target = failure.result.execution.capture && 'target' in failure.result.execution.capture
+        ? failure.result.execution.capture.target : undefined;
+      expect(observeExecutionTarget(target!).kind).toBe('gone');
+    });
+  });
+
+  it('2250 F06 retains wrapper close timeout even when final group observation is gone', async () => {
+    await runObservedSession({
+      mode: 'hold-wrapper',
+      terminateWrapper: async target => indeterminateTermination(target, 'controlled_F06_close_timeout'),
+      observeWrapper: target => {
+        const actual = observeExecutionTarget(target);
+        return { kind: 'gone', reason: 'absent', target, evidence: actual.evidence };
+      },
+    }, failure => {
+      const result = failure.result;
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      expect(result.wrapper.close).toMatchObject({ kind: 'unconfirmed', reason: 'deadline' });
+      expect(Object.values(result.streams).every(stream => stream.close.kind === 'closed')).toBe(true);
+      expect(failure.message).toContain('wrapper close is not confirmed');
+    });
+  });
+
+  it('2250 F07 preserves stop ordering termination counts and final output', async () => {
+    const later = new Error('controlled F07 later wrapper error');
+    let child: ReturnType<typeof spawn> | undefined;
+    let workerTerminations = 0;
+    let wrapperTerminations = 0;
+    await runObservedSession({
+      mode: 'final-output',
+      spawnPty: (command, env, cwd) => {
+        child = spawn(command[0], command.slice(1), { cwd, env, detached: true, stdio: 'pipe' });
+        child.stdout.prependOnceListener('data', () => child?.emit('error', later));
+        return child;
+      },
+      terminateTarget: async (...args) => {
+        workerTerminations += 1;
+        return terminateExecutionTarget(...args);
+      },
+      terminateWrapper: async (...args) => {
+        wrapperTerminations += 1;
+        return terminateExecutionTarget(...args);
+      },
+    }, (failure, primary) => {
+      expect(failure.result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
+      expect(failure.result.laterStops).toContainEqual({ reason: 'PTY wrapper emitted error', cause: later });
+      expect(failure.result.stdout).toContain('FINAL_STDOUT_SENTINEL');
+      expect(failure.result.stderr).toContain('FINAL_STDERR_SENTINEL');
+      expect(failure.result.execution.observation?.kind).toBe('gone');
+      expect(failure.result.wrapper.observation?.kind).toBe('gone');
+      expect(workerTerminations).toBe(1);
+      expect(wrapperTerminations).toBe(1);
+      expect(fs.readFileSync(failure.result.evidencePath, 'utf8')).toContain('FINAL_STDOUT_SENTINEL');
+    });
+  });
+
+  it('2250 F08 records fresh gone observations through the default real L1 path', async () => {
+    await runObservedSession({}, (failure, primary) => {
+      expect(failure.cause).toBe(primary);
+      expect(failure.result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
+      expect(failure.result.execution.observation?.kind).toBe('gone');
+      expect(failure.result.wrapper.observation?.kind).toBe('gone');
+      expect(failure.result.attempts.some(attempt =>
+        attempt.resource === 'worker_group' && attempt.operation === 'final_observe'
+        && (attempt.outcome as { kind?: string }).kind === 'gone')).toBe(true);
+      expect(failure.result.attempts.some(attempt =>
+        attempt.resource === 'wrapper' && attempt.operation === 'final_observe'
+        && (attempt.outcome as { kind?: string }).kind === 'gone')).toBe(true);
+    });
+  });
+});
