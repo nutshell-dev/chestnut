@@ -36,6 +36,8 @@ const RECLAIM_STALE_AGE_MS = 11 * 60 * 1000;
 const DETACHED_CHILD_LIFETIME_MS = 30_000;
 const LATE_PROMPT_GUARD_TIMEOUT_MS = 5_000;
 const CONTROLLED_INPUT_GUARD_TIMEOUT_MS = 5_000;
+const CONTROLLED_GATE_TEST_TIMEOUT_MS = 20;
+const CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS = 20;
 type IsolatedHost = {
   host: string;
   runRoot: string;
@@ -555,6 +557,111 @@ function createSessionTimerController(logPath: string) {
       return true;
     },
   };
+}
+
+type LatePromptGateResult =
+  | { readonly kind: 'observed' }
+  | { readonly kind: 'failed'; readonly error: unknown }
+  | { readonly kind: 'not_entered'; readonly reason: string };
+
+type LatePromptTerminationFact = Readonly<{
+  role: 'worker' | 'wrapper';
+  target: Parameters<typeof terminateExecutionTarget>[0];
+  outcome?: Awaited<ReturnType<typeof terminateExecutionTarget>>;
+  error?: unknown;
+}>;
+
+function createLatePromptGate(timeoutMs = LATE_PROMPT_GUARD_TIMEOUT_MS) {
+  let finish!: (value: LatePromptGateResult) => void;
+  const promise = new Promise<LatePromptGateResult>(resolve => { finish = resolve; });
+  const facts: LatePromptGateResult[] = [];
+  let settled: LatePromptGateResult | undefined;
+  let guard: ReturnType<typeof setTimeout> | undefined;
+  let guardStarts = 0;
+  let entries = 0;
+  const settle = (value: LatePromptGateResult): void => {
+    facts.push(value);
+    if (settled) return;
+    settled = value;
+    if (guard) clearTimeout(guard);
+    guard = undefined;
+    finish(value);
+  };
+  return {
+    promise,
+    facts,
+    get settled() { return settled; },
+    get guardActive() { return guard !== undefined; },
+    get guardStarts() { return guardStarts; },
+    get entries() { return entries; },
+    settle,
+    enter(): void {
+      entries += 1;
+      if (settled || guard) return;
+      guardStarts += 1;
+      guard = setTimeout(() => settle({
+        kind: 'failed', error: new Error('late prompt guard expired'),
+      }), timeoutMs);
+    },
+    finish(reason = 'session settled before late prompt observation'): void {
+      if (!settled) settle({ kind: 'not_entered', reason });
+      if (guard) clearTimeout(guard);
+      guard = undefined;
+    },
+  };
+}
+
+type LatePromptGate = ReturnType<typeof createLatePromptGate>;
+
+async function terminateAfterLatePromptGate(
+  gate: LatePromptGate,
+  role: LatePromptTerminationFact['role'],
+  target: Parameters<typeof terminateExecutionTarget>[0],
+  facts: LatePromptTerminationFact[],
+  terminate: typeof terminateExecutionTarget = terminateExecutionTarget,
+  alreadyEntered = false,
+): Promise<Awaited<ReturnType<typeof terminateExecutionTarget>>> {
+  if (!alreadyEntered) gate.enter();
+  const gateResult = await gate.promise;
+  let outcome: Awaited<ReturnType<typeof terminateExecutionTarget>> | undefined;
+  let terminationError: unknown;
+  try {
+    outcome = await terminate(target, 'caller_requested');
+  } catch (error) {
+    terminationError = error;
+    if (typeof error === 'object' && error !== null && 'outcome' in error) {
+      outcome = (error as { outcome: Awaited<ReturnType<typeof terminateExecutionTarget>> }).outcome;
+    }
+  }
+  facts.push({ role, target, ...(outcome ? { outcome } : {}), ...(terminationError !== undefined ? { error: terminationError } : {}) });
+  const gateError = gateResult.kind === 'failed'
+    ? gateResult.error
+    : gateResult.kind === 'not_entered' ? new Error(gateResult.reason) : undefined;
+  if (gateError !== undefined && terminationError !== undefined) {
+    throw new AggregateError([gateError, terminationError], 'Late prompt gate and real termination failed');
+  }
+  if (gateError !== undefined) throw gateError;
+  if (terminationError !== undefined) throw terminationError;
+  return outcome!;
+}
+
+function writeLatePromptGateEvidence(
+  filePath: string,
+  gate: LatePromptGate,
+  terminations: readonly LatePromptTerminationFact[],
+): void {
+  const replacer = (_key: string, value: unknown): unknown => {
+    if (!(value instanceof Error)) return value;
+    return {
+      name: value.name,
+      message: value.message,
+      stack: value.stack,
+      ...('code' in value ? { code: value.code } : {}),
+      ...('cause' in value ? { cause: value.cause } : {}),
+      ...(value instanceof AggregateError ? { errors: value.errors } : {}),
+    };
+  };
+  fs.writeFileSync(filePath, `${JSON.stringify({ gate: gate.facts, terminations }, replacer, 2)}\n`);
 }
 
 afterEach(() => {
@@ -2085,8 +2192,12 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         let child: ReturnType<typeof spawn> | undefined;
         let writes = 0;
         const watchdogCause = new Error('controlled prompt did not register an answer before the guard deadline');
-        const watchdog = setTimeout(() => controller.abort(watchdogCause), CONTROLLED_INPUT_GUARD_TIMEOUT_MS);
-        const failure = await runConfigRepairSession(workspace, [], [
+        let watchdog: ReturnType<typeof setTimeout> | undefined = setTimeout(
+          () => controller.abort(watchdogCause), CONTROLLED_INPUT_GUARD_TIMEOUT_MS,
+        );
+        const failure = await (async () => {
+          try {
+            return await runConfigRepairSession(workspace, [], [
           { prompt: /PROMPT>/, value: 'must-not-be-written' },
         ], controller.signal, false, {
           mode: 'controlled-input', lifetimeMs: 30_000,
@@ -2116,12 +2227,17 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
             const cancel = timers.schedule(kind, callback, delayMs);
             if (kind === 'answer') {
               clearTimeout(watchdog);
+              watchdog = undefined;
               controller.abort(primary);
             }
             return cancel;
           },
         }).catch(error => error);
-        clearTimeout(watchdog);
+          } finally {
+            if (watchdog) clearTimeout(watchdog);
+            watchdog = undefined;
+          }
+        })();
         expect(failure).toBeInstanceOf(ConfigRepairSessionError);
         result = (failure as ConfigRepairSessionError).result;
         expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
@@ -2148,6 +2264,9 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     let result: ConfigRepairSessionResult | undefined;
     let caseFinished = false;
+    let gate: LatePromptGate | undefined;
+    let terminationFacts: LatePromptTerminationFact[] = [];
+    let removeGateListeners: () => void = () => {};
     try {
       await finishConfigRepairCase(workspace, async () => {
         const controller = new AbortController();
@@ -2157,47 +2276,34 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         let writes = 0;
         let workerTerminations = 0;
         let wrapperTerminations = 0;
-        let gateSettled = false;
-        let observedGateError: Error | undefined;
         let observedStdout = '';
-        let resolveGate!: () => void;
-        let rejectGate!: (error: Error) => void;
-        const gate = new Promise<void>((resolve, reject) => {
-          resolveGate = resolve;
-          rejectGate = reject;
-        });
-        const guard = setTimeout(() => {
-          releaseGate(new Error('late prompt was not observed on real parent stdout'));
-        }, LATE_PROMPT_GUARD_TIMEOUT_MS);
-        function releaseGate(error?: Error): void {
-          if (gateSettled) return;
-          gateSettled = true;
-          if (error) observedGateError = error;
-          clearTimeout(guard);
-          if (error) rejectGate(error);
-          else resolveGate();
-        }
-        const terminateAfterGate = async (
-          target: Parameters<typeof terminateExecutionTarget>[0],
-          reason: 'caller_requested',
-        ) => {
-          let gateError: unknown;
-          try {
-            await gate;
-          } catch (error) {
-            gateError = error;
-          }
-          try {
-            const terminal = await terminateExecutionTarget(target, reason);
-            if (gateError !== undefined) throw gateError;
-            return terminal;
-          } catch (error) {
-            if (gateError !== undefined && error !== gateError) {
-              throw new AggregateError([gateError, error], 'Late prompt gate and real termination failed');
-            }
-            throw error;
+        gate = createLatePromptGate();
+        const ownedGate = gate;
+        terminationFacts = [];
+        const onStdout = (chunk: Buffer | string): void => {
+          observedStdout += String(chunk);
+          if (observedStdout.includes('LATE_PROMPT>')) ownedGate.settle({ kind: 'observed' });
+        };
+        const onMessage = (message: { type?: string; message?: string }): void => {
+          if (message?.type === 'controlled-input-error') {
+            ownedGate.settle({
+              kind: 'failed', error: new Error(`controlled IPC forwarding failed: ${message.message}`),
+            });
           }
         };
+        const onClose = (): void => {
+          if (ownedGate.settled?.kind !== 'observed') {
+            ownedGate.settle({ kind: 'failed', error: new Error('wrapper closed before late prompt observation') });
+          }
+        };
+        removeGateListeners = () => {
+          child?.stdout.off('data', onStdout);
+          child?.off('message', onMessage);
+          child?.off('close', onClose);
+        };
+        let innerFailure: unknown;
+        let innerCleanupFailure: unknown;
+        try {
         const failure = await runConfigRepairSession(workspace, [], [
           { prompt: /LATE_PROMPT>/, value: 'late-answer-must-not-be-written' },
         ], controller.signal, false, {
@@ -2212,41 +2318,42 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
               writes += 1;
               return originalWrite.apply(child!.stdin, args);
             }) as typeof child.stdin.write;
-            child.stdout.on('data', (chunk: Buffer | string) => {
-              observedStdout += String(chunk);
-              if (observedStdout.includes('LATE_PROMPT>')) releaseGate();
-            });
-            child.on('message', (message: { type?: string; message?: string }) => {
-              if (message?.type === 'controlled-input-error') {
-                releaseGate(new Error(`controlled IPC forwarding failed: ${message.message}`));
-              }
-            });
+            child.stdout.on('data', onStdout);
+            child.on('message', onMessage);
+            child.once('close', onClose);
             return child;
           },
           onReady: () => controller.abort(primary),
           terminateTarget: async target => {
             workerTerminations += 1;
-            if (!child?.send) releaseGate(new Error('controlled-input wrapper has no IPC channel'));
-            else {
+            ownedGate.enter();
+            if (!child?.send) {
+              ownedGate.settle({ kind: 'failed', error: new Error('controlled-input wrapper has no IPC channel') });
+            } else {
               try {
                 child.send({ type: 'prompt', value: 'LATE_PROMPT>' }, error => {
-                  if (error) releaseGate(error);
+                  if (error) ownedGate.settle({ kind: 'failed', error });
                 });
               } catch (error) {
-                releaseGate(error instanceof Error ? error : new Error(String(error)));
+                ownedGate.settle({ kind: 'failed', error });
               }
             }
-            return terminateAfterGate(target, 'caller_requested');
+            return terminateAfterLatePromptGate(
+              ownedGate, 'worker', target, terminationFacts, terminateExecutionTarget, true,
+            );
           },
           terminateWrapper: async target => {
             wrapperTerminations += 1;
-            return terminateAfterGate(target, 'caller_requested');
+            return terminateAfterLatePromptGate(ownedGate, 'wrapper', target, terminationFacts);
           },
         }).catch(error => error);
-        releaseGate();
         expect(failure).toBeInstanceOf(ConfigRepairSessionError);
         result = (failure as ConfigRepairSessionError).result;
-        expect(observedGateError).toBeUndefined();
+        expect(ownedGate.settled).toEqual({ kind: 'observed' });
+        expect(ownedGate.facts).toEqual([{ kind: 'observed' }]);
+        expect(ownedGate.guardStarts).toBe(1);
+        expect(ownedGate.entries).toBe(2);
+        expect(ownedGate.guardActive).toBe(false);
         expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
         expect(result.stdout).toContain('LATE_PROMPT>');
         expect(fs.readFileSync(result.evidencePath, 'utf8')).toContain('LATE_PROMPT>');
@@ -2260,6 +2367,25 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         expect(wrapperTerminations).toBe(1);
         expect(result.execution.kind).toBe('gone');
         expect(result.wrapper.observation?.kind).toBe('gone');
+        expect(terminationFacts).toHaveLength(2);
+        expect(terminationFacts.every(fact => fact.outcome?.status === 'gone')).toBe(true);
+        } catch (error) {
+          innerFailure = error;
+        } finally {
+          ownedGate.finish();
+          removeGateListeners();
+          try {
+            writeLatePromptGateEvidence(
+              path.join(workspace.root, 'late-prompt-gate-evidence.json'), ownedGate, terminationFacts,
+            );
+          } catch (error) {
+            innerCleanupFailure = error;
+          }
+        }
+        const innerErrors = [innerFailure, innerCleanupFailure].filter(error => error !== undefined);
+        if (innerErrors.length > 0) {
+          throw new AggregateError(innerErrors, 'Late prompt case or gate cleanup failed', { cause: innerFailure });
+        }
       });
       caseFinished = true;
     } finally {
@@ -2798,3 +2924,283 @@ describe('Phase 2250 D isolated host outer retention regressions', () => {
     consumeExternalFixture(fixture);
   });
 });
+
+
+describe('Phase 2250 E late prompt gate ownership regressions', () => {
+  it('2250 E01 settles a never-entered gate without starting a guard', async () => {
+    const gate = createLatePromptGate();
+    gate.finish('controlled startup ended before terminate');
+    expect(await gate.promise).toEqual({
+      kind: 'not_entered', reason: 'controlled startup ended before terminate',
+    });
+    expect(gate.facts).toHaveLength(1);
+    expect(gate.guardStarts).toBe(0);
+    expect(gate.guardActive).toBe(false);
+  });
+
+  it('2250 E02 preserves ready failure without a rejecting gate or active guard', async () => {
+    const runRoot = useIsolatedRunRoot();
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const gate = createLatePromptGate();
+    let result: ConfigRepairSessionResult | undefined;
+    let reaped = false;
+    let primary: unknown;
+    try {
+      const failure = await runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false,
+        { mode: 'no-ready', lifetimeMs: 30_000 },
+      ).catch(error => error);
+      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+      result = (failure as ConfigRepairSessionError).result;
+      expect((failure.cause as Error).message).toContain('ready handshake timed out');
+      expect(gate.settled).toBeUndefined();
+      expect(gate.guardStarts).toBe(0);
+      await reapControlledSession(workspace, result);
+      reaped = true;
+      discardControlledWorkspace(workspace);
+    } catch (error) {
+      primary = error;
+      throw error;
+    } finally {
+      gate.finish('ready wait settled before terminate');
+      expect(gate.guardActive).toBe(false);
+      if (result && !reaped) {
+        try {
+          await reapControlledSession(workspace, result);
+        } catch (cleanup) {
+          if (primary !== undefined) {
+            throw new AggregateError([primary, cleanup], 'E02 ready failure and reaping failed', { cause: primary });
+          }
+          throw cleanup;
+        }
+      }
+    }
+    expect(await gate.promise).toMatchObject({ kind: 'not_entered' });
+  });
+
+  async function exerciseRealGateOrder(wrapperFirst: boolean): Promise<void> {
+    const runRoot = useIsolatedRunRoot();
+    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+    const controller = new AbortController();
+    const primary = new Error(`controlled E03 ${wrapperFirst ? 'wrapper' : 'worker'} first`);
+    const gate = createLatePromptGate();
+    const terminations: LatePromptTerminationFact[] = [];
+    let child: ReturnType<typeof spawn> | undefined;
+    let result: ConfigRepairSessionResult | undefined;
+    let stdout = '';
+    const onStdout = (chunk: Buffer | string): void => {
+      stdout += String(chunk);
+      if (stdout.includes('LATE_PROMPT>')) gate.settle({ kind: 'observed' });
+    };
+    const onMessage = (message: { type?: string; message?: string }): void => {
+      if (message?.type === 'controlled-input-error') {
+        gate.settle({ kind: 'failed', error: new Error(message.message) });
+      }
+    };
+    const onClose = (): void => {
+      if (gate.settled?.kind !== 'observed') {
+        gate.settle({ kind: 'failed', error: new Error('E03 wrapper closed before prompt') });
+      }
+    };
+    let caseFinished = false;
+    try {
+      await finishConfigRepairCase(workspace, async () => {
+        const failure = await runConfigRepairSession(workspace, [], [
+          { prompt: /LATE_PROMPT>/, value: 'must-not-write' },
+        ], controller.signal, false, {
+          mode: 'controlled-input', lifetimeMs: 30_000,
+          spawnPty: (command, env, cwd) => {
+            child = spawn(command[0], command.slice(1), {
+              cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+            });
+            child.stdout.on('data', onStdout);
+            child.on('message', onMessage);
+            child.once('close', onClose);
+            return child;
+          },
+          onReady: () => controller.abort(primary),
+          terminateTarget: async target => {
+            if (wrapperFirst) await new Promise<void>(resolve => setImmediate(resolve));
+            gate.enter();
+            try {
+              child!.send!({ type: 'prompt', value: 'LATE_PROMPT>' }, error => {
+                if (error) gate.settle({ kind: 'failed', error });
+              });
+            } catch (error) {
+              gate.settle({ kind: 'failed', error });
+            }
+            return terminateAfterLatePromptGate(
+              gate, 'worker', target, terminations, terminateExecutionTarget, true,
+            );
+          },
+          terminateWrapper: async target => terminateAfterLatePromptGate(
+            gate, 'wrapper', target, terminations,
+          ),
+        }).catch(error => error);
+        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+        result = (failure as ConfigRepairSessionError).result;
+        expect(gate.settled).toEqual({ kind: 'observed' });
+        expect(gate.entries).toBe(2);
+        expect(gate.guardStarts).toBe(1);
+        expect(result.execution.kind).toBe('gone');
+        expect(result.wrapper.observation?.kind).toBe('gone');
+        expect(terminations).toHaveLength(2);
+        expect(terminations.every(fact => fact.outcome?.status === 'gone')).toBe(true);
+        expect(result.stdout).toContain('LATE_PROMPT>');
+      });
+      caseFinished = true;
+    } finally {
+      gate.finish();
+      child?.stdout.off('data', onStdout);
+      child?.off('message', onMessage);
+      child?.off('close', onClose);
+      expect(gate.guardActive).toBe(false);
+      await reapControlledSession(workspace, result);
+      if (caseFinished) discardControlledWorkspace(workspace);
+    }
+  }
+
+  it('2250 E03 shares one guard across worker-first and wrapper-first real sessions', async () => {
+    await exerciseRealGateOrder(false);
+    await exerciseRealGateOrder(true);
+  });
+
+  it('2250 E04 preserves sync async and forwarding faults while both branches terminate', async () => {
+    for (const kind of ['sync', 'async', 'forward'] as const) {
+      const original = new Error(`controlled E04 ${kind} send failure`);
+      const gate = createLatePromptGate();
+      gate.enter();
+      gate.enter();
+      gate.settle({ kind: 'failed', error: original });
+      const facts: LatePromptTerminationFact[] = [];
+      const terminate: typeof terminateExecutionTarget = async target =>
+        indeterminateTermination(target, `controlled_${kind}_termination`);
+      const settlements = await Promise.allSettled([
+        terminateAfterLatePromptGate(gate, 'worker', fakeGateTarget(11), facts, terminate),
+        terminateAfterLatePromptGate(gate, 'wrapper', fakeGateTarget(12), facts, terminate),
+      ]);
+      expect(settlements.map(item => item.status)).toEqual(['rejected', 'rejected']);
+      for (const settlement of settlements) {
+        if (settlement.status !== 'rejected') throw new Error('E04 branch unexpectedly fulfilled');
+        expect(settlement.reason).toBe(original);
+      }
+      expect(facts).toHaveLength(2);
+      expect(facts.every(fact => fact.outcome?.status === 'indeterminate')).toBe(true);
+      expect(gate.guardStarts).toBe(1);
+      gate.finish();
+    }
+  });
+
+  it('2250 E05 makes guard expiry and early close finite failed outcomes', async () => {
+    const expired = createLatePromptGate(CONTROLLED_GATE_TEST_TIMEOUT_MS);
+    expired.enter();
+    expect(await expired.promise).toMatchObject({ kind: 'failed' });
+    expect(expired.guardActive).toBe(false);
+
+    const closed = createLatePromptGate();
+    closed.enter();
+    const closeFault = new Error('controlled E05 early close');
+    closed.settle({ kind: 'failed', error: closeFault });
+    expect(await closed.promise).toEqual({ kind: 'failed', error: closeFault });
+    expect(closed.guardActive).toBe(false);
+  });
+
+  it('2250 E06 aggregates gate and real L1 failures after both targets are gone', async () => {
+    useIsolatedRunRoot();
+    const children = [0, 1].map(() => spawn(process.execPath, [
+      '-e', `setTimeout(() => {}, ${DETACHED_CHILD_LIFETIME_MS})`,
+    ], { detached: true, stdio: 'ignore' }));
+    const identities = children.map(child => {
+      if (child.pid === undefined) throw new Error('E06 child has no PID');
+      return { leaderPid: child.pid, processGroupId: child.pid };
+    });
+    const captures = identities.map(identity => {
+      const capture = captureExecutionTarget(identity);
+      if (capture.kind !== 'captured') throw new Error(`E06 capture failed: ${capture.kind}`);
+      return capture;
+    });
+    const gateFault = new Error('controlled E06 gate failure');
+    const terminationFaults = [new Error('controlled E06 worker L1 failure'), new Error('controlled E06 wrapper L1 failure')];
+    const gate = createLatePromptGate();
+    gate.settle({ kind: 'failed', error: gateFault });
+    const facts: LatePromptTerminationFact[] = [];
+    try {
+      const settlements = await Promise.allSettled(captures.map((capture, index) =>
+        terminateAfterLatePromptGate(
+          gate, index === 0 ? 'worker' : 'wrapper', capture.target, facts,
+          async (...args) => {
+            const outcome = await terminateExecutionTarget(...args);
+            throw Object.assign(terminationFaults[index], { outcome });
+          },
+        )));
+      expect(settlements.map(item => item.status)).toEqual(['rejected', 'rejected']);
+      for (const [index, settlement] of settlements.entries()) {
+        if (settlement.status !== 'rejected') throw new Error('E06 termination unexpectedly fulfilled');
+        expect(settlement.reason).toBeInstanceOf(AggregateError);
+        expect(settlement.reason.errors).toContain(gateFault);
+        expect(settlement.reason.errors).toContain(terminationFaults[index]);
+      }
+      expect(facts).toHaveLength(2);
+      for (const fact of facts) {
+        expect(fact.outcome?.status).toBe('gone');
+        expect(terminationFaults).toContain(fact.error);
+      }
+      for (const identity of identities) expect(captureExecutionTarget(identity).kind).toBe('gone');
+    } finally {
+      gate.finish();
+      for (const identity of identities) await reapIdentity(identity);
+    }
+  });
+
+  it('2250 E07 retains late IPC and duplicate output facts without reentry', async () => {
+    const gate = createLatePromptGate();
+    gate.enter();
+    gate.settle({ kind: 'observed' });
+    const lateFault = new Error('controlled E07 late IPC failure');
+    gate.settle({ kind: 'failed', error: lateFault });
+    gate.settle({ kind: 'observed' });
+    gate.enter();
+    gate.finish();
+    expect(await gate.promise).toEqual({ kind: 'observed' });
+    expect(gate.facts).toEqual([
+      { kind: 'observed' }, { kind: 'failed', error: lateFault }, { kind: 'observed' },
+    ]);
+    expect(gate.entries).toBe(2);
+    expect(gate.guardStarts).toBe(1);
+    expect(gate.guardActive).toBe(false);
+  });
+
+  it('2250 E08 cancels V05 watchdog on startup failure and answer registration', async () => {
+    for (const outcome of ['startup', 'answer'] as const) {
+      const controller = new AbortController();
+      const primary = new Error(`controlled E08 ${outcome} outcome`);
+      let watchdog: ReturnType<typeof setTimeout> | undefined;
+      let failure: unknown;
+      try {
+        watchdog = setTimeout(() => controller.abort(new Error('E08 watchdog expired')),
+          CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS);
+        if (outcome === 'startup') {
+          controller.abort(primary);
+          throw primary;
+        }
+        clearTimeout(watchdog);
+        watchdog = undefined;
+        controller.abort(primary);
+      } catch (error) {
+        failure = error;
+      } finally {
+        if (watchdog) clearTimeout(watchdog);
+        watchdog = undefined;
+      }
+      expect(outcome === 'startup' ? failure : undefined).toBe(outcome === 'startup' ? primary : undefined);
+      expect(controller.signal.reason).toBe(primary);
+      await new Promise<void>(resolve => setTimeout(resolve, CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS * 2));
+      expect(controller.signal.reason).toBe(primary);
+      expect(watchdog).toBeUndefined();
+    }
+  });
+});
+
+function fakeGateTarget(leaderPid: number): Parameters<typeof terminateExecutionTarget>[0] {
+  return { version: 1, leaderPid, processGroupId: leaderPid, leaderStartTime: 'controlled-E-gate' };
+}
