@@ -40,6 +40,7 @@ const LATE_PROMPT_GUARD_TIMEOUT_MS = 5_000;
 const CONTROLLED_INPUT_GUARD_TIMEOUT_MS = 5_000;
 const CONTROLLED_GATE_TEST_TIMEOUT_MS = 20;
 const CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS = 20;
+const CONTROLLED_ANSWER_WATCHDOG_TEST_TIMEOUT_MS = 1_000;
 type IsolatedHost = {
   host: string;
   runRoot: string;
@@ -664,6 +665,132 @@ function writeLatePromptGateEvidence(
     };
   };
   fs.writeFileSync(filePath, `${JSON.stringify({ gate: gate.facts, terminations }, replacer, 2)}\n`);
+}
+
+type V05WatchdogEvent = Readonly<{
+  action: 'registered' | 'cancelled' | 'delivered';
+  reason: 'create' | 'answer' | 'finally' | 'deadline';
+}>;
+
+async function runPendingAnswerSession(options: {
+  readonly scenario: 'startup' | 'answer';
+  readonly watchdogTimeoutMs?: number;
+  readonly observationDelayMs?: number;
+}) {
+  const runRoot = useIsolatedRunRoot();
+  const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
+  const controller = new AbortController();
+  const primary = new Error(`controlled pending-answer ${options.scenario} cancellation`);
+  const startupFault = new Error('controlled V05 startup failure before answer registration');
+  const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
+  const watchdogEvents: V05WatchdogEvent[] = [];
+  const watchdogLog = path.join(workspace.root, 'v05-watchdog-events.jsonl');
+  fs.writeFileSync(watchdogLog, '');
+  const recordWatchdog = (event: V05WatchdogEvent): void => {
+    watchdogEvents.push(event);
+    fs.appendFileSync(watchdogLog, `${JSON.stringify(event)}\n`);
+  };
+  let child: ReturnType<typeof spawn> | undefined;
+  let writes = 0;
+  let result: ConfigRepairSessionResult | undefined;
+  let caseFinished = false;
+  let summary: {
+    result: ConfigRepairSessionResult;
+    writes: number;
+    watchdogEvents: V05WatchdogEvent[];
+    watchdogActive: boolean;
+  } | undefined;
+  let watchdog: ReturnType<typeof setTimeout> | undefined;
+  const cancelWatchdog = (reason: 'answer' | 'finally'): void => {
+    if (!watchdog) return;
+    clearTimeout(watchdog);
+    watchdog = undefined;
+    recordWatchdog({ action: 'cancelled', reason });
+  };
+  try {
+    await finishConfigRepairCase(workspace, async () => {
+      const watchdogCause = new Error('controlled prompt did not register an answer before the guard deadline');
+      watchdog = setTimeout(() => {
+        recordWatchdog({ action: 'delivered', reason: 'deadline' });
+        controller.abort(watchdogCause);
+      }, options.watchdogTimeoutMs ?? CONTROLLED_INPUT_GUARD_TIMEOUT_MS);
+      recordWatchdog({ action: 'registered', reason: 'create' });
+      const failure = await (async () => {
+        try {
+          return await runConfigRepairSession(workspace, [], [
+            { prompt: /PROMPT>/, value: 'must-not-be-written' },
+          ], controller.signal, false, {
+            mode: 'controlled-input', lifetimeMs: 30_000,
+            spawnPty: (command, env, cwd) => {
+              if (options.scenario === 'startup') throw startupFault;
+              child = spawn(command[0], command.slice(1), {
+                cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+              });
+              const originalWrite = child.stdin.write;
+              child.stdin.write = ((...args: any[]) => {
+                writes += 1;
+                return originalWrite.apply(child!.stdin, args);
+              }) as typeof child.stdin.write;
+              child.on('message', (message: { type?: string; message?: string }) => {
+                if (message?.type === 'controlled-input-error') {
+                  controller.abort(new Error(`controlled IPC forwarding failed: ${message.message}`));
+                }
+              });
+              return child;
+            },
+            onReady: () => {
+              if (!child?.send) throw new Error('controlled-input wrapper has no IPC channel');
+              child.send({ type: 'prompt', value: 'PROMPT>' }, error => {
+                if (error) controller.abort(error);
+              });
+            },
+            scheduleSessionTimer: (kind, callback, delayMs) => {
+              const cancel = timers.schedule(kind, callback, delayMs);
+              if (kind === 'answer') {
+                cancelWatchdog('answer');
+                controller.abort(primary);
+              }
+              return cancel;
+            },
+          }).catch(error => error);
+        } finally {
+          cancelWatchdog('finally');
+        }
+      })();
+      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+      result = (failure as ConfigRepairSessionError).result;
+      if (options.scenario === 'startup') {
+        expect(failure.cause).toBe(startupFault);
+        expect(result.execution.kind).toBe('not_started');
+        expect(timers.registrations('answer')).toBe(0);
+      } else {
+        expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
+        expect(result.stdout).toContain('PROMPT>');
+        expect(timers.registrations('answer')).toBe(1);
+        expect(timers.entry('answer')).toMatchObject({ cancelled: true, fired: 0 });
+        expect(timers.fire('answer')).toBe(false);
+        expect(JSON.parse(fs.readFileSync(
+          path.join(workspace.root, 'input-observed.json'), 'utf8',
+        ))).toEqual([]);
+        expect(result.execution.kind).toBe('gone');
+        expect(result.wrapper.observation?.kind).toBe('gone');
+      }
+      expect(writes).toBe(0);
+      if (options.observationDelayMs) {
+        await new Promise<void>(resolve => setTimeout(resolve, options.observationDelayMs));
+      }
+      expect(watchdogEvents.filter(event => event.action === 'registered')).toHaveLength(1);
+      expect(watchdogEvents.filter(event => event.action === 'cancelled')).toHaveLength(1);
+      expect(watchdogEvents.filter(event => event.action === 'delivered')).toHaveLength(0);
+      expect(watchdog).toBeUndefined();
+      summary = { result, writes, watchdogEvents: [...watchdogEvents], watchdogActive: watchdog !== undefined };
+    });
+    caseFinished = true;
+  } finally {
+    if (options.scenario === 'answer') await reapControlledSession(workspace, result);
+    if (caseFinished) discardControlledWorkspace(workspace);
+  }
+  return summary!;
 }
 
 afterEach(() => {
@@ -2182,83 +2309,10 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   });
 
   it('2250 C14 V05 cancels a pending answer before any real input write', async () => {
-    const runRoot = useIsolatedRunRoot();
-    const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    let caseFinished = false;
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        const controller = new AbortController();
-        const primary = new Error('controlled pending-answer cancellation');
-        const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
-        let child: ReturnType<typeof spawn> | undefined;
-        let writes = 0;
-        const watchdogCause = new Error('controlled prompt did not register an answer before the guard deadline');
-        let watchdog: ReturnType<typeof setTimeout> | undefined = setTimeout(
-          () => controller.abort(watchdogCause), CONTROLLED_INPUT_GUARD_TIMEOUT_MS,
-        );
-        const failure = await (async () => {
-          try {
-            return await runConfigRepairSession(workspace, [], [
-          { prompt: /PROMPT>/, value: 'must-not-be-written' },
-        ], controller.signal, false, {
-          mode: 'controlled-input', lifetimeMs: 30_000,
-          spawnPty: (command, env, cwd) => {
-            child = spawn(command[0], command.slice(1), {
-              cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-            });
-            const originalWrite = child.stdin.write;
-            child.stdin.write = ((...args: any[]) => {
-              writes += 1;
-              return originalWrite.apply(child!.stdin, args);
-            }) as typeof child.stdin.write;
-            child.on('message', (message: { type?: string; message?: string }) => {
-              if (message?.type === 'controlled-input-error') {
-                controller.abort(new Error(`controlled IPC forwarding failed: ${message.message}`));
-              }
-            });
-            return child;
-          },
-          onReady: () => {
-            if (!child?.send) throw new Error('controlled-input wrapper has no IPC channel');
-            child.send({ type: 'prompt', value: 'PROMPT>' }, error => {
-              if (error) controller.abort(error);
-            });
-          },
-          scheduleSessionTimer: (kind, callback, delayMs) => {
-            const cancel = timers.schedule(kind, callback, delayMs);
-            if (kind === 'answer') {
-              clearTimeout(watchdog);
-              watchdog = undefined;
-              controller.abort(primary);
-            }
-            return cancel;
-          },
-        }).catch(error => error);
-          } finally {
-            if (watchdog) clearTimeout(watchdog);
-            watchdog = undefined;
-          }
-        })();
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
-        expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
-        expect(result.stdout).toContain('PROMPT>');
-        expect(timers.registrations('answer')).toBe(1);
-        expect(timers.entry('answer')).toMatchObject({ cancelled: true, fired: 0 });
-        expect(timers.fire('answer')).toBe(false);
-        expect(writes).toBe(0);
-        expect(JSON.parse(fs.readFileSync(
-          path.join(workspace.root, 'input-observed.json'), 'utf8',
-        ))).toEqual([]);
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-      });
-      caseFinished = true;
-    } finally {
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+    const completed = await runPendingAnswerSession({ scenario: 'answer' });
+    expect(completed.writes).toBe(0);
+    expect(completed.watchdogActive).toBe(false);
+    expect(completed.watchdogEvents.map(event => event.action)).toEqual(['registered', 'cancelled']);
   });
 
   it('2250 C14 V06 freezes late prompt input but preserves actual output', async () => {
@@ -3172,34 +3226,20 @@ describe('Phase 2250 E late prompt gate ownership regressions', () => {
     expect(gate.guardActive).toBe(false);
   });
 
-  it('2250 E08 cancels V05 watchdog on startup failure and answer registration', async () => {
-    for (const outcome of ['startup', 'answer'] as const) {
-      const controller = new AbortController();
-      const primary = new Error(`controlled E08 ${outcome} outcome`);
-      let watchdog: ReturnType<typeof setTimeout> | undefined;
-      let failure: unknown;
-      try {
-        watchdog = setTimeout(() => controller.abort(new Error('E08 watchdog expired')),
-          CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS);
-        if (outcome === 'startup') {
-          controller.abort(primary);
-          throw primary;
-        }
-        clearTimeout(watchdog);
-        watchdog = undefined;
-        controller.abort(primary);
-      } catch (error) {
-        failure = error;
-      } finally {
-        if (watchdog) clearTimeout(watchdog);
-        watchdog = undefined;
-      }
-      expect(outcome === 'startup' ? failure : undefined).toBe(outcome === 'startup' ? primary : undefined);
-      expect(controller.signal.reason).toBe(primary);
-      await new Promise<void>(resolve => setTimeout(resolve, CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS * 2));
-      expect(controller.signal.reason).toBe(primary);
-      expect(watchdog).toBeUndefined();
-    }
+  it.each(['startup', 'answer'] as const)('2250 E08 cancels the actual V05 watchdog on %s path', async scenario => {
+    const completed = await runPendingAnswerSession({
+      scenario,
+      watchdogTimeoutMs: scenario === 'startup'
+        ? CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS : CONTROLLED_ANSWER_WATCHDOG_TEST_TIMEOUT_MS,
+      observationDelayMs: scenario === 'startup'
+        ? CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS * 2 : CONTROLLED_ANSWER_WATCHDOG_TEST_TIMEOUT_MS * 2,
+    });
+    expect(completed.result.execution.kind).toBe(scenario === 'startup' ? 'not_started' : 'gone');
+    expect(completed.writes).toBe(0);
+    expect(completed.watchdogActive).toBe(false);
+    expect(completed.watchdogEvents.filter(event => event.action === 'registered')).toHaveLength(1);
+    expect(completed.watchdogEvents.filter(event => event.action === 'cancelled')).toHaveLength(1);
+    expect(completed.watchdogEvents.filter(event => event.action === 'delivered')).toHaveLength(0);
   });
 });
 
