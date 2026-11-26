@@ -246,6 +246,7 @@ export interface SessionOptions {
   /** Test-only finite L1 boundaries for receiver-side union/throw coverage. */
   readonly captureTarget?: typeof captureExecutionTarget;
   readonly observeTarget?: typeof observeExecutionTarget;
+  readonly observeWrapper?: typeof observeExecutionTarget;
   readonly terminateTarget?: typeof terminateExecutionTarget;
   /** Test-only wrapper boundary; worker termination remains independently injectable. */
   readonly terminateWrapper?: typeof terminateExecutionTarget;
@@ -465,6 +466,7 @@ export async function runConfigRepairSession(
   const deadline = Date.now() + (options.timeoutMs ?? CLI_CHILD_TIMEOUT_MS);
   const captureTarget = options.captureTarget ?? captureExecutionTarget;
   const observeTarget = options.observeTarget ?? observeExecutionTarget;
+  const observeWrapperTarget = options.observeWrapper ?? observeExecutionTarget;
   const terminateTarget = options.terminateTarget ?? terminateExecutionTarget;
   const terminateWrapper = options.terminateWrapper ?? terminateExecutionTarget;
   const scheduleSessionTimer = options.scheduleSessionTimer ?? scheduleNative;
@@ -782,13 +784,19 @@ export async function runConfigRepairSession(
   cancelAnswer = undefined;
   pendingAnswer = undefined;
 
-  const observeWorker = (): void => {
-    if (capture === undefined || !('target' in capture)) return;
+  const observeWorker = (operation = 'observe'): void => {
+    if (capture === undefined || !('target' in capture)) {
+      if (operation === 'final_observe') {
+        recordAttempt('worker_group', operation, { kind: 'unavailable', reason: 'no_owned_target' });
+      }
+      return;
+    }
     try {
       observation = observeTarget(capture.target);
-      recordAttempt('worker_group', 'observe', observation);
+      recordAttempt('worker_group', operation, observation);
     } catch (error) {
-      recordError('worker_group.observe', error);
+      recordAttempt('worker_group', operation, { kind: 'error', error });
+      recordError(`worker_group.${operation}`, error);
     }
   };
   const disposeWorker = async (): Promise<void> => {
@@ -811,13 +819,19 @@ export async function runConfigRepairSession(
     observeWorker();
   };
 
-  const observeWrapper = (): void => {
-    if (wrapperCapture === undefined || !('target' in wrapperCapture)) return;
+  const observeWrapper = (operation = 'observe'): void => {
+    if (wrapperCapture === undefined || !('target' in wrapperCapture)) {
+      if (operation === 'final_observe') {
+        recordAttempt('wrapper', operation, { kind: 'unavailable', reason: 'no_owned_target' });
+      }
+      return;
+    }
     try {
-      wrapperObservation = observeExecutionTarget(wrapperCapture.target);
-      recordAttempt('wrapper', 'observe', wrapperObservation);
+      wrapperObservation = observeWrapperTarget(wrapperCapture.target);
+      recordAttempt('wrapper', operation, wrapperObservation);
     } catch (error) {
-      recordError('wrapper.observe', error);
+      recordAttempt('wrapper', operation, { kind: 'error', error });
+      recordError(`wrapper.${operation}`, error);
     }
   };
   const disposeWrapper = async (): Promise<void> => {
@@ -914,14 +928,22 @@ export async function runConfigRepairSession(
     }
   }
 
-  const workerGone = observation?.kind === 'gone';
+  observation = undefined;
+  wrapperObservation = undefined;
+  observeWorker('final_observe');
+  observeWrapper('final_observe');
+
+  const finalWorkerObservation = observation as ExecutionTargetObservation | undefined;
+  const finalWrapperObservation = wrapperObservation as ExecutionTargetObservation | undefined;
+  const workerGone = finalWorkerObservation?.kind === 'gone';
+  const wrapperGone = finalWrapperObservation?.kind === 'gone';
   const streamsClosed = Object.values(streamState).every(stream => stream.close.kind === 'closed');
-  const allConfirmed = workerGone && isClosed(wrapperClose) && streamsClosed;
+  const allConfirmed = workerGone && wrapperGone && isClosed(wrapperClose) && streamsClosed;
   if (!allConfirmed) {
     observationStoppedAt = new Date().toISOString();
     retentionCode = !workerGone
       ? 'unconfirmed_process_group'
-      : !isClosed(wrapperClose) ? 'unconfirmed_wrapper' : 'unconfirmed_streams';
+      : !wrapperGone || !isClosed(wrapperClose) ? 'unconfirmed_wrapper' : 'unconfirmed_streams';
     if (!isClosed(wrapperClose)) retainedListeners.push('wrapper:error', 'wrapper:close');
     else {
       child.off('error', onChildError);
@@ -965,9 +987,13 @@ export async function runConfigRepairSession(
   const primary = new ConfigRepairSessionError(
     allConfirmed
       ? `${firstStop?.reason ?? 'interactive CLI exited'} at answer ${answerIndex}/${answers.length}`
-      : workerGone
-        ? 'PTY wrapper or streams are not confirmed closed'
-        : 'PTY execution group is not confirmed gone',
+      : !workerGone
+        ? 'PTY execution group is not confirmed gone'
+        : !wrapperGone
+          ? 'PTY wrapper execution group is not confirmed gone'
+          : !isClosed(wrapperClose)
+            ? 'PTY wrapper close is not confirmed'
+            : 'PTY streams are not confirmed closed',
     result,
     { cause: primaryCause },
   );
