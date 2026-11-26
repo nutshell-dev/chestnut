@@ -366,7 +366,7 @@ vi.mock('../../src/core/contract/manager.js', () => {
         return () => {};
       }),
       init: vi.fn().mockResolvedValue(undefined),
-      close: vi.fn().mockResolvedValue(undefined),
+      close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }),
       registerCreatePolicy: vi.fn(),
       createSubmitSubtaskTool: vi.fn(function () {
         return { name: 'submit_subtask', profiles: ['full'] };

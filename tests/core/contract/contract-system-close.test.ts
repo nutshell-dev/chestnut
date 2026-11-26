@@ -180,8 +180,8 @@ describe('phase 1217 (r131 C fork) B.1 — ContractSystem.close() true disposabl
     notifyClaw: vi.fn(),});
 
     // 用 vi.spyOn 包装 close
-    const spy1 = vi.spyOn(cs1, 'close').mockImplementation(async () => {});
-    const spy2 = vi.spyOn(cs2, 'close').mockImplementation(async () => {});
+    const spy1 = vi.spyOn(cs1, 'close').mockImplementation(async () => ({ alreadyClosed: false, failures: [] }));
+    const spy2 = vi.spyOn(cs2, 'close').mockImplementation(async () => ({ alreadyClosed: false, failures: [] }));
 
     cache.set('claw-1', cs1);
     cache.set('claw-2', cs2);
