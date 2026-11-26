@@ -134,4 +134,80 @@ describe('ContractSystem complete verification settlement', () => {
     expect(progress?.subtasks.t1.status).toBe('completed');
     expect(progress?.subtasks.t1.retry_count ?? 0).toBe(0);
   });
+
+  it('returns post-verdict persist AbortError in close failures without writing interrupted', async () => {
+    const root = await createTrackedTempDir('chestnut-phase2253-verdict-failure-');
+    tempDirs.push(root);
+    const clawDir = path.join(root, 'claws', 'settlement-claw');
+    await fsp.mkdir(clawDir, { recursive: true });
+    const fs = new NodeFileSystem({ baseDir: clawDir });
+    const registry = createToolRegistry();
+    const manager = new ContractSystem({
+      clawDir,
+      clawId: 'settlement-claw',
+      fs,
+      audit: makeAudit().audit,
+      llm: {} as never,
+      toolRegistry: registry,
+      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      runVerifier: async () => passedExecution(),
+      deliverCancellation: async () => {},
+      notifyClaw: vi.fn(),
+    });
+    managers.push(manager);
+    const contractId = await manager.create(makeContractYaml({
+      title: 'Known verdict settlement',
+      goal: 'Preserve a real pass when processing fails',
+      subtasks: [
+        { id: 't1', description: 'verified' },
+        { id: 't2', description: 'keeps active' },
+      ],
+      verification: [{ subtask_id: 't1', type: 'llm', prompt_file: 'verification/t1.prompt.txt' }],
+    }));
+    await fs.writeAtomic(
+      `contract/active/${contractId}/verification/t1.prompt.txt`,
+      'Verify {{evidence}}',
+    );
+    const persistEntered = deferred();
+    const releasePersist = deferred();
+    const internals = manager as unknown as {
+      _persistVerificationOutcome(outcome: unknown): Promise<'persisted' | 'idempotent' | 'conflict'>;
+    };
+    internals._persistVerificationOutcome = async () => {
+      persistEntered.resolve();
+      await releasePersist.promise;
+      throw new DOMException('verdict persist aborted', 'AbortError');
+    };
+    const ctx = makeExecContext({
+      clawDir,
+      workspaceDir: path.join(clawDir, 'clawspace'),
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
+      fs,
+      llm: {} as never,
+      registry,
+    });
+    await manager.createSubmitSubtaskTool().execute({ subtask: 't1', evidence: 'evidence' }, ctx);
+    await persistEntered.promise;
+    const accepted = await manager.getProgress(contractId);
+    const attemptId = accepted?.subtasks.t1.verification_attempt_id;
+
+    const closing = manager.close();
+    releasePersist.resolve();
+    const first = await closing;
+    const repeated = await manager.close();
+
+    expect(first.failures).toHaveLength(1);
+    expect(first.failures[0]).toContain('stage=outcome_processing');
+    expect(first.failures[0]).toContain(`attempt=${attemptId}`);
+    expect(first.failures[0]).toContain('knownVerdict=passed');
+    expect(first.failures[0]).toContain('durableReceipt=unconfirmed');
+    expect(repeated.failures).toEqual(first.failures);
+    const progress = await manager.getProgress(contractId);
+    expect(progress?.subtasks.t1.status).toBe('in_progress');
+    expect(progress?.subtasks.t1.retry_count ?? 0).toBe(0);
+    expect(progress?.subtasks.t1.verification_attempt_id).toBe(attemptId);
+    await expect(fsp.access(path.join(
+      clawDir, 'contract', 'verification-outcomes', contractId, `${attemptId}.json`,
+    ))).rejects.toMatchObject({ code: 'ENOENT' });
+  });
 });
