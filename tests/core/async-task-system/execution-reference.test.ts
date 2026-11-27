@@ -112,6 +112,9 @@ describe('Phase 2248 F execution references', () => {
     await scheduleExisting(system, item);
     await system.startDispatch();
     await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(1));
+    // The physical slot is registered before start() returns and installs the reference.
+    // The link is persisted after that installation, so cancellation here targets an active reference.
+    await vi.waitFor(async () => expect(await fs.exists(`${identity.resultDir}/${EXECUTION_LINK_FILE}`)).toBe(true));
 
     const cancelling = system.cancelDetailed(item.id);
     await vi.advanceTimersByTimeAsync(5_000);
