@@ -1,0 +1,566 @@
+import fs from 'node:fs';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { TestContext } from 'vitest';
+import type {
+  ExecHandle,
+  ExecutionIdentity,
+} from '../../../src/foundation/process-exec/index.js';
+import type { ExecResult } from '../../../src/foundation/process-exec/types.js';
+import { execWithHandle } from '../../../src/foundation/process-exec/index.js';
+import type { PublishResult } from '../../../src/foundation/snapshot/index.js';
+import {
+  RETENTION_RECORD_FILENAME,
+  RetentionWriteError,
+  type RetentionReason,
+  type RetentionScope,
+} from '../../utils/resource-retention.js';
+import {
+  createScopedTempDirSync,
+  getTrackedDirs,
+  untrackTempDir,
+} from '../../utils/temp.js';
+import { runPublishCase, type CaseOptions, type OwnedDirectory } from './publish-case.js';
+
+const LATE_RECORD_WAIT_MS = 1_000;
+const LATE_RECORD_POLL_MS = 10; // Poll only the deterministic late-record append, not an OS SLO.
+const RESULT = { kind: 'published', version: 'version-1' } as PublishResult;
+const IDENTITY: ExecutionIdentity = { leaderPid: 12345, processGroupId: 12345 };
+const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
+
+type Context = Pick<TestContext, 'signal' | 'onTestFinished'>;
+type Hook = () => void | Promise<void>;
+
+interface Host {
+  readonly dir: string;
+  readonly runRoot: string;
+  readonly retention: RetentionScope;
+}
+
+function makeContext(signal = new AbortController().signal): { context: Context; hooks: Hook[] } {
+  const hooks: Hook[] = [];
+  return {
+    context: {
+      signal,
+      onTestFinished(hook: Hook) { hooks.push(hook); },
+    },
+    hooks,
+  };
+}
+
+function deferred<T>(): {
+  promise: Promise<T>;
+  resolve: (value: T) => void;
+  reject: (error: unknown) => void;
+} {
+  let resolve!: (value: T) => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<T>((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function records(runRoot: string): Array<Record<string, unknown>> {
+  return fs.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function waitFor(check: () => boolean, message: string): Promise<void> {
+  const deadline = Date.now() + LATE_RECORD_WAIT_MS;
+  while (!check()) {
+    if (Date.now() >= deadline) throw new Error(message);
+    await new Promise(resolve => setTimeout(resolve, LATE_RECORD_POLL_MS));
+  }
+}
+
+async function withHost<T>(run: (host: Host) => Promise<T>): Promise<T> {
+  const outer = createScopedTempDirSync('publish-case-contract-host-');
+  const runRoot = path.join(outer.dir, 'run-root');
+  fs.mkdirSync(runRoot);
+  process.env.CHESTNUT_RUN_ROOT = runRoot;
+  let value: T;
+  try {
+    value = await run({ dir: outer.dir, runRoot, retention: outer.retention });
+  } catch (primary) {
+    try { outer.retention.retain({ code: 'contract_test_failed', error: primary }); }
+    catch (recording) { throw new AggregateError([primary, recording], 'Contract and host retention failed'); }
+    throw primary;
+  } finally {
+    if (parentRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+    else process.env.CHESTNUT_RUN_ROOT = parentRunRoot;
+  }
+
+  try {
+    for (const tracked of [...getTrackedDirs()]) {
+      if (tracked === outer.dir || tracked.startsWith(`${outer.dir}${path.sep}`)) untrackTempDir(tracked);
+    }
+    fs.rmSync(outer.dir, { recursive: true, force: true });
+    untrackTempDir(outer.dir);
+    outer.retention.complete();
+  } catch (cleanup) {
+    outer.retention.retain({ code: 'contract_host_cleanup_failed', error: cleanup });
+    throw cleanup;
+  }
+  return value;
+}
+
+function fakeStartExec(
+  promise: Promise<ExecResult>,
+  detach: () => void = () => {},
+): typeof execWithHandle {
+  return () => {
+    const handle: ExecHandle = {
+      promise,
+      identity: IDENTITY,
+      detach,
+      subscribeOutput: () => () => {},
+      terminate: async () => {
+        throw new Error('Fake exec termination must be driven by its controlled promise');
+      },
+    };
+    return handle;
+  };
+}
+
+function scopedResource(): OwnedDirectory {
+  return createScopedTempDirSync('publish-case-contract-');
+}
+
+function wrapRetention(
+  resource: OwnedDirectory,
+  overrides: {
+    retain?: (reason: RetentionReason) => void;
+    complete?: () => void;
+  },
+): OwnedDirectory {
+  return {
+    dir: resource.dir,
+    retention: {
+      id: resource.retention.id,
+      runRoot: resource.retention.runRoot,
+      protectedPaths: resource.retention.protectedPaths,
+      retain: overrides.retain ?? resource.retention.retain,
+      complete: overrides.complete ?? resource.retention.complete,
+    },
+  };
+}
+
+async function expectCaseError(
+  context: Context,
+  resource: OwnedDirectory,
+  body: Parameters<typeof runPublishCase<void>>[2],
+  options?: CaseOptions,
+): Promise<unknown> {
+  let error: unknown;
+  try { await runPublishCase(context, resource, body, options); }
+  catch (caught) { error = caught; }
+  expect(error, 'publish case should reject').toBeDefined();
+  expect(fs.existsSync(resource.dir), 'failed cases must retain their directory').toBe(true);
+  return error;
+}
+
+async function expectPendingCaseError(
+  context: Context,
+  hooks: Hook[],
+  resource: OwnedDirectory,
+  body: Parameters<typeof runPublishCase<void>>[2],
+  options?: CaseOptions,
+): Promise<unknown> {
+  const running = runPublishCase(context, resource, body, options);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  expect(hooks).toHaveLength(1);
+  const observedRun = running.then(() => undefined, error => error);
+  const observedHook = hooks[0]().then(() => undefined, error => error);
+  const [error, hookError] = await Promise.all([observedRun, observedHook]);
+  expect(error, 'pending publish case should reject through its finalizer').toBeDefined();
+  expect(hookError).toBe(error);
+  expect(fs.existsSync(resource.dir), 'pending cases must retain their directory').toBe(true);
+  return error;
+}
+
+describe('Snapshot publish-case lifecycle', () => {
+  it('L01 returns the body value and removes the owned directory before one completion', async () => {
+    await withHost(async ({ runRoot }) => {
+      const original = scopedResource();
+      const events: string[] = [];
+      let completionCount = 0;
+      const resource = wrapRetention(original, {
+        complete() {
+          events.push(`complete:directory=${fs.existsSync(original.dir)}`);
+          completionCount += 1;
+          original.retention.complete();
+        },
+      });
+      const { context, hooks } = makeContext();
+      const value = await runPublishCase(context, resource, async owned => {
+        owned.startB(async () => {
+          await owned.pauseB();
+          events.push('B settled');
+          return RESULT;
+        });
+        await owned.waitForBArrival();
+        events.push('body work settled');
+        owned.releaseB();
+        expect(await owned.resultB()).toBe(RESULT);
+        return 'body-value';
+      });
+      expect(value).toBe('body-value');
+      expect(completionCount).toBe(1);
+      expect(fs.existsSync(original.dir)).toBe(false);
+      expect(events).toEqual(['body work settled', 'B settled', 'complete:directory=false']);
+      expect(records(runRoot).filter(event => event.type === 'scope_completed')).toHaveLength(1);
+      for (const hook of hooks) await hook();
+      expect(completionCount).toBe(1);
+    });
+  });
+
+  it('L02 observes rejection and synchronous throw before B arrival without hanging', async () => {
+    await withHost(async () => {
+      for (const mode of ['rejection', 'throw'] as const) {
+        const primary = new Error(`B ${mode}`);
+        const resource = scopedResource();
+        const { context } = makeContext();
+        const error = await expectCaseError(context, resource, async owned => {
+          owned.startB(mode === 'rejection'
+            ? () => Promise.reject(primary)
+            : async () => { throw primary; });
+          await owned.waitForBArrival();
+        }, { drainMs: 20 });
+        expect(error).toBe(primary);
+      }
+    });
+  });
+
+  it('L03 rejects a successful B that never reached the barrier', async () => {
+    await withHost(async () => {
+      const resource = scopedResource();
+      const { context } = makeContext();
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => RESULT);
+        await owned.waitForBArrival();
+      });
+      expect(error).toMatchObject({ message: 'B settled successfully before reaching the publish barrier' });
+    });
+  });
+
+  it('L04 releases the one-shot latch on publish and assertion failures', async () => {
+    await withHost(async () => {
+      for (const mode of ['publish', 'assertion'] as const) {
+        const primary = new Error(`A ${mode} failed`);
+        const resource = scopedResource();
+        const { context } = makeContext();
+        let bSettled = false;
+        let releaseCalls = 0;
+        const error = await expectCaseError(context, resource, async owned => {
+          owned.startB(async () => {
+            await owned.pauseB();
+            bSettled = true;
+            return RESULT;
+          });
+          await owned.waitForBArrival();
+          try {
+            if (mode === 'publish') throw primary;
+            expect('A result').toBe('wrong result');
+          } finally {
+            releaseCalls += 1;
+            owned.releaseB();
+            owned.releaseB();
+          }
+          await owned.resultB();
+        }, { drainMs: 20 });
+        expect(error).toBeDefined();
+        if (mode === 'publish') expect(error).toBe(primary);
+        expect(releaseCalls).toBe(1);
+        expect(bSettled).toBe(true);
+      }
+    });
+  });
+
+  it('L05 preserves both A and B errors with A as the first cause', async () => {
+    await withHost(async ({ runRoot }) => {
+      const primary = new Error('A failed');
+      const secondary = new Error('B failed');
+      const original = scopedResource();
+      let completionCount = 0;
+      const resource = wrapRetention(original, {
+        complete() { completionCount += 1; original.retention.complete(); },
+      });
+      const { context } = makeContext();
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => {
+          await owned.pauseB();
+          throw secondary;
+        });
+        await owned.waitForBArrival();
+        try { throw primary; } finally { owned.releaseB(); }
+      });
+      expect(error).toBeInstanceOf(AggregateError);
+      const errors = (error as AggregateError).errors;
+      expect(errors).toContain(primary);
+      expect(errors).toContain(secondary);
+      expect(errors[0]).toBe(primary);
+      expect((error as AggregateError).cause).toBe(primary);
+      expect(completionCount).toBe(0);
+      const retained = records(runRoot).find(event => event.type === 'scope_retained');
+      expect(retained).toMatchObject({ code: 'test_failed' });
+    });
+  });
+
+  it('L06 pre-cancellation starts no body and setup cancellation seals later Git work', async () => {
+    await withHost(async ({ runRoot }) => {
+      const cancelled = new Error('cancelled before setup');
+      const controller = new AbortController();
+      controller.abort(cancelled);
+      const pre = makeContext(controller.signal);
+      let bodyCalls = 0;
+      const preResource = scopedResource();
+      await expectCaseError(pre.context, preResource, async () => { bodyCalls += 1; });
+      expect(bodyCalls).toBe(0);
+
+      const active = new AbortController();
+      const setup = deferred<void>();
+      const activeContext = makeContext(active.signal);
+      const resource = scopedResource();
+      let execCalls = 0;
+      const startExec: typeof execWithHandle = () => {
+        execCalls += 1;
+        return fakeStartExec(Promise.resolve({ output: '', stdout: '', exitCode: 0 }))('', [], { cwd: resource.dir });
+      };
+      const running = runPublishCase(activeContext.context, resource, async owned => {
+        bodyCalls += 1;
+        queueMicrotask(() => active.abort(new Error('cancel during setup')));
+        await setup.promise;
+        await owned.exec('git', ['status'], { cwd: owned.dir });
+      }, { startExec, drainMs: 20 });
+      await expect(running).rejects.toBeDefined();
+      expect(fs.existsSync(resource.dir)).toBe(true);
+      setup.resolve();
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'), 'late setup missing');
+      expect(execCalls).toBe(0);
+    });
+  });
+
+  it('L07 pause refuses cancellation before arrival and after latch wakeup', async () => {
+    await withHost(async () => {
+      const resource = scopedResource();
+      const controller = new AbortController();
+      const { context } = makeContext(controller.signal);
+      let paused = false;
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => {
+          await owned.pauseB();
+          return RESULT;
+        });
+        await owned.waitForBArrival();
+        paused = true;
+        controller.abort(new Error('cancel at B barrier'));
+        await owned.resultB();
+      });
+      expect(error).toBeDefined();
+      expect(paused).toBe(true);
+    });
+  });
+
+  it('L08 bounds pending exec, body and B drains and persists their late outcomes', async () => {
+    await withHost(async ({ runRoot }) => {
+      const execGate = deferred<ExecResult>();
+      const execResource = scopedResource();
+      const execContext = makeContext();
+      await expectPendingCaseError(execContext.context, execContext.hooks, execResource, async owned => {
+        await owned.exec('git', ['status'], { cwd: owned.dir });
+      }, { startExec: fakeStartExec(execGate.promise), drainMs: 20 });
+      execGate.resolve({ output: '', stdout: '', exitCode: 0 });
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
+        && JSON.stringify(event).includes('"actor":"exec"')), 'late exec was not recorded');
+
+      const bodyGate = deferred<void>();
+      const bodyResource = scopedResource();
+      const bodyContext = makeContext();
+      const bodyError = await expectPendingCaseError(bodyContext.context, bodyContext.hooks, bodyResource, async () => {
+        await bodyGate.promise;
+      }, { drainMs: 20 });
+      expect(bodyError).toBeInstanceOf(AggregateError);
+      expect((bodyError as AggregateError).errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
+      ]));
+      bodyGate.resolve();
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
+        && JSON.stringify(event).includes('"actor":"body"')), 'late body was not recorded');
+
+      const bGate = deferred<PublishResult>();
+      const bResource = scopedResource();
+      const bContext = makeContext();
+      await expectPendingCaseError(bContext.context, bContext.hooks, bResource, async owned => {
+        owned.startB(() => bGate.promise);
+        await owned.resultB();
+      }, { drainMs: 20 });
+      bGate.resolve(RESULT);
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
+        && JSON.stringify(event).includes('"actor":"B"')), 'late B was not recorded');
+    });
+  });
+
+  it('L09 preserves numeric-exit errors with still_alive or indeterminate termination', async () => {
+    await withHost(async ({ runRoot }) => {
+      for (const status of ['still_alive', 'indeterminate'] as const) {
+        const primary = Object.assign(new Error(`raw ${status}`), {
+          killed: true,
+          exitCode: 128,
+          termination: {
+            status,
+            trigger: 'abort',
+            termSent: true,
+            killSent: true,
+            identity: IDENTITY,
+            ...(status === 'indeterminate' ? { reason: 'probe failed' } : {}),
+          },
+        });
+        const gate = deferred<ExecResult>();
+        const resource = scopedResource();
+        const { context, hooks } = makeContext();
+        let rawError: unknown;
+        const error = await expectPendingCaseError(context, hooks, resource, async owned => {
+          try { await owned.exec('git', ['update-ref'], { cwd: owned.dir }); }
+          catch (caught) { rawError = caught; }
+        }, { startExec: fakeStartExec(gate.promise), drainMs: 20 });
+        expect(rawError).toBeUndefined();
+        const lateBefore = records(runRoot).filter(event => event.code === 'late_settlement').length;
+        gate.reject(primary);
+        await waitFor(() => records(runRoot).filter(event => event.code === 'late_settlement').length >= lateBefore + 2,
+          'late exec and body rejection were not recorded');
+        expect(rawError).toBe(primary);
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
+        ]));
+      }
+    });
+  });
+
+  it('L09 fails an otherwise handled raw exec rejection when termination is unconfirmed', async () => {
+    await withHost(async () => {
+      for (const status of ['still_alive', 'indeterminate'] as const) {
+        const primary = Object.assign(new Error(`handled ${status}`), {
+          killed: true,
+          exitCode: 128,
+          termination: {
+            status,
+            trigger: 'abort',
+            termSent: true,
+            killSent: true,
+            identity: IDENTITY,
+            ...(status === 'indeterminate' ? { reason: 'unknown group' } : {}),
+          },
+        });
+        const resource = scopedResource();
+        const { context } = makeContext();
+        let rawError: unknown;
+        const error = await expectCaseError(context, resource, async owned => {
+          try { await owned.exec('git', ['update-ref'], { cwd: owned.dir }); }
+          catch (caught) { rawError = caught; }
+        }, { startExec: fakeStartExec(Promise.reject(primary)), drainMs: 20 });
+        expect(rawError).toBe(primary);
+        expect(error).toMatchObject({ message: 'Exec termination is not confirmed gone' });
+        expect((error as Error).cause).toBe(primary);
+      }
+    });
+  });
+
+  it('L10 combines primary and retention-write failures without deleting evidence', async () => {
+    await withHost(async () => {
+      const primary = new Error('body failed');
+      const recording = new RetentionWriteError('/retention', 'indeterminate', new Error('EIO'));
+      const original = scopedResource();
+      const resource = wrapRetention(original, { retain() { throw recording; } });
+      const { context } = makeContext();
+      const error = await expectCaseError(context, resource, async () => { throw primary; });
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toEqual([primary, recording]);
+      expect((error as AggregateError).cause).toBe(primary);
+      expect(fs.existsSync(original.dir)).toBe(true);
+    });
+  });
+
+  it('L10 retains cleanup failures and never publishes completion', async () => {
+    await withHost(async ({ runRoot }) => {
+      const cleanup = new Error('rm EIO');
+      const resource = scopedResource();
+      const { context } = makeContext();
+      const rm = vi.spyOn(fs, 'rmSync').mockImplementationOnce(() => { throw cleanup; });
+      try {
+        const error = await expectCaseError(context, resource, async () => 'success');
+        expect(error).toBe(cleanup);
+      } finally {
+        rm.mockRestore();
+      }
+      expect(records(runRoot).some(event => event.code === 'cleanup_failed')).toBe(true);
+      expect(records(runRoot).some(event => event.type === 'scope_completed')).toBe(false);
+    });
+  });
+
+  it('L10 reports complete publication errors after real directory removal without recreating it', async () => {
+    await withHost(async ({ runRoot }) => {
+      for (const publication of ['not_published', 'published'] as const) {
+        const completion = new RetentionWriteError('/retention', publication, new Error('fsync EIO'));
+        const original = scopedResource();
+        const resource = wrapRetention(original, { complete() { throw completion; } });
+        const { context } = makeContext();
+        let error: unknown;
+        try { await runPublishCase(context, resource, async () => 'value'); }
+        catch (caught) { error = caught; }
+        expect(error).toBe(completion);
+        expect(fs.existsSync(original.dir)).toBe(false);
+      }
+      const completionRecords = records(runRoot).filter(event => event.code === 'completion_failed');
+      expect(completionRecords).toHaveLength(2);
+      expect(completionRecords.every(event => JSON.stringify(event).includes('"directoryRemoved":true'))).toBe(true);
+    });
+  });
+
+  it('L11 memoizes normal finalization and clears the only drain timer on deadline', async () => {
+    await withHost(async ({ runRoot }) => {
+      const gate = deferred<void>();
+      const resource = scopedResource();
+      const { context, hooks } = makeContext();
+      const setTimer = vi.spyOn(globalThis, 'setTimeout');
+      const clearTimer = vi.spyOn(globalThis, 'clearTimeout');
+      try {
+        const error = await expectPendingCaseError(
+          context, hooks, resource, async () => { await gate.promise; }, { drainMs: 20 },
+        );
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
+        ]));
+        const timerCalls = setTimer.mock.calls.map((call, index) => ({ call, index }))
+          .filter(({ call }) => call[1] === 20);
+        expect(timerCalls).toHaveLength(1);
+        const timer = setTimer.mock.results[timerCalls[0].index].value as NodeJS.Timeout;
+        expect(clearTimer.mock.calls.some(([cleared]) => cleared === timer)).toBe(true);
+        for (const hook of hooks) await hook();
+        gate.resolve();
+        await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'), 'late body missing');
+      } finally {
+        setTimer.mockRestore();
+        clearTimer.mockRestore();
+      }
+    });
+  });
+
+  it('rejects a resource that names the run root instead of an exclusive child', async () => {
+    await withHost(async ({ runRoot }) => {
+      const original = scopedResource();
+      const resource: OwnedDirectory = {
+        dir: runRoot,
+        retention: original.retention,
+      };
+      const { context } = makeContext();
+      let bodyCalled = false;
+      const error = await expectCaseError(context, resource, async () => { bodyCalled = true; });
+      expect(error).toMatchObject({ message: /exclusively own/ });
+      expect(bodyCalled).toBe(false);
+      expect(fs.existsSync(runRoot)).toBe(true);
+      fs.rmSync(original.dir, { recursive: true, force: true });
+      untrackTempDir(original.dir);
+    });
+  });
+});
