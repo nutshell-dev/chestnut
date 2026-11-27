@@ -93,6 +93,8 @@ import { ASSEMBLY_AUDIT_EVENTS } from './audit-events.js';
 import type { CoreInfraOutput } from './core-infrastructure.js';
 import type { ToolRegistry } from '../foundation/tools/index.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
+import type { AssemblyRollback } from './rollback.js';
+import { AssemblyConstructionError } from './construction-failure.js';
 
 interface BusinessSysInput {
   core: CoreInfraOutput;
@@ -100,6 +102,8 @@ interface BusinessSysInput {
   contributions?: AssemblyContributions;
   /** Phase 1919 Step B：dispatch 版本服务工厂覆盖（测试注入；生产缺省真实工厂） */
   createSkillVersions?: typeof defaultCreateSkillVersions;
+  /** The single construction-time resource table shared by the whole assembly. */
+  rollback: AssemblyRollback;
 }
 
 export interface BusinessSysOutput {
@@ -143,8 +147,9 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
     toolTimeoutMs, maxConcurrent, outboxWriter, maxSteps, messagingLimits,
     streamWriter,
   } = core;
-  const { contributions } = input;
+  const { contributions, rollback } = input;
 
+  try {
   // A.6 selfClawRoot 提前到 taskSystem / callback 定义前（双链路保险 / cron job 注册块同步引用）
   const permissionChecker = createClawPermissionChecker({
     clawDir,
@@ -214,6 +219,13 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   }
   // Phase 1933 Step F：探针成功 → 唤醒本进程 waiting 任务（ATS 重新读取、校验
   // 等待事实，gate 判定后原子清理并回 pending；探针不直接执行任务）。
+  // Register before any later factory/callback can throw or start accepted work.
+  rollback.register('task_system', {
+    created: true,
+    requestWorkStop: () => taskSystem.requestShutdown(),
+    release: { kind: 'owner', resource: 'task_system' },
+    dependsOn: [],
+  });
   // listener 不抛错——resumeWaitingTasks 内部已逐任务吸收异常并 audit，外层
   // catch 为防御性留证。退订不显式接线：清理经 runtime.stop()→llm.close()
   // 取消探针 timer 并停止投递（不破坏现有清理流程）。
@@ -461,4 +473,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
     guidanceCompose,
     motionReviewContext,
   };
+  } catch (e) {
+    throw new AssemblyConstructionError(e, rollback.run());
+  }
 }
