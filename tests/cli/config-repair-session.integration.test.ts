@@ -450,6 +450,9 @@ function indeterminateTermination(
   };
 }
 
+const spawnControlledWrapper: NonNullable<SessionOptions['spawnPty']> = (command, env, cwd) =>
+  spawn(command[0], command.slice(1), { cwd, env, detached: true, stdio: 'pipe' });
+
 async function reapControlledSession(
   workspace: ConfigRepairWorkspace,
   result: ConfigRepairSessionResult | undefined,
@@ -2038,11 +2041,17 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const primary = new Error('controlled worker-gone wrapper-hold stop');
+    let child: ReturnType<typeof spawn> | undefined;
     let result: ConfigRepairSessionResult | undefined;
-    let reaped = false;
+    let confirmed = false;
+    let original: unknown;
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'hold-wrapper', lifetimeMs: 30_000,
+        spawnPty: (command, env, cwd) => {
+          child = spawnControlledWrapper(command, env, cwd);
+          return child;
+        },
         onReady: () => { throw primary; },
         terminateWrapper: async target => indeterminateTermination(target, 'controlled_wrapper_hold'),
       }).catch(error => error);
@@ -2050,16 +2059,40 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       result = (failure as ConfigRepairSessionError).result;
       expect(result.execution.kind).toBe('gone');
       expect(result.execution.termination?.status).toBe('gone');
+      const wrapperTarget = result.wrapper.capture && 'target' in result.wrapper.capture
+        ? result.wrapper.capture.target : undefined;
+      const workerTarget = result.execution.capture && 'target' in result.execution.capture
+        ? result.execution.capture.target : undefined;
+      expect(wrapperTarget).toBeDefined();
+      expect(workerTarget).toBeDefined();
+      expect(wrapperTarget?.leaderPid).toBe(child?.pid);
+      expect(result.ready?.pid).not.toBe(wrapperTarget?.leaderPid);
+      expect(observeExecutionTarget(wrapperTarget!).kind).toBe('alive');
+      expect(observeExecutionTarget(workerTarget!).kind).toBe('gone');
       expect(result.wrapper.close).toMatchObject({ kind: 'unconfirmed', reason: 'deadline' });
       expect(result.wrapper.termination?.status).toBe('indeterminate');
       expect(Object.values(result.streams).every(stream => stream.close.kind === 'closed')).toBe(true);
       expect(inspectRetention(runRoot, workspace.root)).toMatchObject({
         kind: 'preserve', reasons: ['unconfirmed_wrapper'],
       });
-      await reapControlledSession(workspace, result);
-      reaped = true;
+      const evidenceSnapshot = fs.readFileSync(result.evidencePath, 'utf8');
+      expect(evidenceSnapshot).toContain(primary.message);
+      confirmed = true;
+    } catch (error) {
+      original = error;
+      throw error;
     } finally {
-      if (reaped) discardControlledWorkspace(workspace);
+      if (result) {
+        try {
+          await reapControlledSession(workspace, result);
+          if (confirmed) discardControlledWorkspace(workspace);
+        } catch (cleanup) {
+          if (original !== undefined) {
+            throw new AggregateError([original, cleanup], 'C12 case and independent reaping failed', { cause: original });
+          }
+          throw cleanup;
+        }
+      }
     }
   });
 
@@ -2489,7 +2522,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'hold-wrapper', lifetimeMs: 30_000,
         spawnPty: (command, env, cwd) => {
-          child = spawn(command[0], command.slice(1), { cwd, env, detached: true, stdio: 'pipe' });
+          child = spawnControlledWrapper(command, env, cwd);
           return child;
         },
         onReady: () => { throw primary; },
@@ -3429,6 +3462,7 @@ describe('Phase 2250 F final execution observation regressions', () => {
   it('2250 F06 retains wrapper close timeout even when final group observation is gone', async () => {
     await runObservedSession({
       mode: 'hold-wrapper',
+      spawnPty: spawnControlledWrapper,
       terminateWrapper: async target => indeterminateTermination(target, 'controlled_F06_close_timeout'),
       observeWrapper: target => {
         const actual = observeExecutionTarget(target);
