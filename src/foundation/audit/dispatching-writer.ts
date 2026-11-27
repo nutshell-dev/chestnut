@@ -16,7 +16,15 @@
 
 import * as path from 'path';
 import type { FileSystem } from '../fs/index.js';
-import type { AuditArtifactRef, AuditFilePolicy, AuditLog, AuditLossRecord, AuditWriteOutcome } from './types.js';
+import type {
+  AuditArtifactRef,
+  AuditDisposeObservation,
+  AuditDisposeOutcome,
+  AuditFilePolicy,
+  AuditLog,
+  AuditLossRecord,
+  AuditWriteOutcome,
+} from './types.js';
 import { AuditWriter, TICK_RETENTION_DAYS } from './writer.js';
 import { clipPreview, clipMessage, clipSummary } from './_helpers.js';
 import { encodeAuditArtifact, encodeAuditLoss } from './artifact.js';
@@ -81,6 +89,20 @@ export class DispatchingAuditWriter implements AuditLog {
     for (const writer of this.writers.values()) {
       writer.dispose?.();
     }
+  }
+
+  disposeWithOutcome(): AuditDisposeOutcome {
+    const observations: AuditDisposeObservation[] = [];
+    for (const writer of this.writers.values()) {
+      try {
+        observations.push({ kind: 'completed', result: writer.dispose() });
+      } catch (error) {
+        // silent: each writer failure is retained as a typed disposal observation.
+        // 一个 writer 的同步失败不阻断其他 writer；原异常按子项保留。
+        observations.push({ kind: 'threw', error });
+      }
+    }
+    return { observations };
   }
 
   preview(s: string): string { return clipPreview(s); }

@@ -30,7 +30,14 @@
 import * as path from 'node:path';
 import { newShortUuid } from  '../node-utils/index.js';
 import { formatErr } from "../node-utils/index.js";
-import type { AuditLog, AuditRetentionFailure, AuditWriteOutcome, TraceId } from './types.js';
+import type {
+  AuditDisposeOutcome,
+  AuditLog,
+  AuditRetentionFailure,
+  AuditWriteOutcome,
+  FallbackDumpResult,
+  TraceId,
+} from './types.js';
 import type { AuditArtifactRef, AuditLossRecord } from './types.js';
 import { encodeAuditArtifact, encodeAuditLoss } from './artifact.js';
 import * as nodeFs from 'node:fs';
@@ -39,6 +46,8 @@ import { tmpdir } from 'node:os';
 import { FileNotFoundError } from '../fs/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { esc, clipPreview, clipMessage, clipSummary } from './_helpers.js';
+
+export type { FallbackDumpResult } from './types.js';
 
 export const FALLBACK_BUFFER_CAP = 1000;
 
@@ -69,20 +78,6 @@ function ensureExitHandler(): void {
   exitHandlerInstalled = true;
   process.on('exit', dumpFallback);
 }
-
-/**
- * Phase 1785: fallback dump typed outcome。
- * - `durable`：write + fsync 均确认，允许清空内存副本与 drop counters。
- * - `pending_retry`：文件已写出（page-cache 可见）但 fsync 未确认——batch 内存副本
- *   保留在 retention slot、path/error 留证，bounded retry 同 path fsync（绝不重复 dump，
- *   reconcile 回放会致双份、与 phase 1765 主文件 sync 失败同边界语义）。
- * - `failed_retained`：write 失败（batch 已回 buffer）或 fsync bounded retry 耗尽——
- *   batch 证据保留（buffer / slot），不再自动重试防风暴。
- */
-export type FallbackDumpResult =
-  | { kind: 'durable'; path: string }
-  | { kind: 'pending_retry'; path: string; error: unknown; entries: number }
-  | { kind: 'failed_retained'; error: unknown; entries: number };
 
 /**
  * phase 1785: 单 batch retention 状态机（内存有界：slot 仅 1 个 batch，
@@ -587,6 +582,15 @@ export class AuditWriter implements AuditLog {
 
   dispose(): FallbackDumpResult | null {
     return dumpFallback();
+  }
+
+  disposeWithOutcome(): AuditDisposeOutcome {
+    try {
+      return { observations: [{ kind: 'completed', result: this.dispose() }] };
+    } catch (error) {
+      // silent: disposal failure is returned as a typed audit observation.
+      return { observations: [{ kind: 'threw', error }] };
+    }
   }
 
   preview(s: string): string { return clipPreview(s); }

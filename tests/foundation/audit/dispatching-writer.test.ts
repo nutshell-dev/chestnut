@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
 import { mkdtempSync, readFileSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -7,6 +7,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import {
   createSystemAudit,
   type AuditLog,
+  type FallbackDumpResult,
 } from '../../../src/foundation/audit/index.js';
 import { DispatchingAuditWriter } from '../../../src/foundation/audit/dispatching-writer.js';
 import { AuditWriter } from '../../../src/foundation/audit/writer.js';
@@ -22,6 +23,7 @@ describe('DispatchingAuditWriter (phase 159)', () => {
   });
 
   afterEach(() => {
+    vi.restoreAllMocks();
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
@@ -88,6 +90,54 @@ describe('DispatchingAuditWriter (phase 159)', () => {
     const dw = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
     dw.write('daemon_liveness_heartbeat', 'job=x');
     expect(() => dw.dispose()).not.toThrow();
+  });
+
+  it('I3: single writer disposeWithOutcome preserves the original fallback result', () => {
+    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const writer = new AuditWriter(fs, join(tmpDir, 'audit.tsv'));
+    const fallback: FallbackDumpResult = {
+      kind: 'pending_retry',
+      path: join(tmpDir, 'fallback.tsv'),
+      error: new Error('fallback fsync failed'),
+      entries: 2,
+    };
+    const dispose = vi.spyOn(writer, 'dispose').mockReturnValue(fallback);
+
+    expect(writer.disposeWithOutcome()).toEqual({
+      observations: [{ kind: 'completed', result: fallback }],
+    });
+    expect(dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it('I3: routing disposeWithOutcome retains null, throws and failures while visiting every writer', () => {
+    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const dw = new DispatchingAuditWriter(fs, tmpDir, makeTypeToFile());
+    const audit = dw._getWriterForFile('audit');
+    const tick = dw._getWriterForFile('tick');
+    const viewport = dw._getWriterForFile('viewport');
+    if (!audit || !tick || !viewport) throw new Error('expected all routed writers');
+    const disposeError = new Error('tick dispose failed');
+    const fallback: FallbackDumpResult = {
+      kind: 'failed_retained',
+      error: new Error('viewport fallback failed'),
+      entries: 3,
+    };
+    const auditDispose = vi.spyOn(audit, 'dispose').mockReturnValue(null);
+    const tickDispose = vi.spyOn(tick, 'dispose').mockImplementation(() => { throw disposeError; });
+    const viewportDispose = vi.spyOn(viewport, 'dispose').mockReturnValue(fallback);
+
+    const outcome = dw.disposeWithOutcome();
+
+    expect(outcome).toEqual({
+      observations: [
+        { kind: 'completed', result: null },
+        { kind: 'threw', error: disposeError },
+        { kind: 'completed', result: fallback },
+      ],
+    });
+    expect(auditDispose).toHaveBeenCalledTimes(1);
+    expect(tickDispose).toHaveBeenCalledTimes(1);
+    expect(viewportDispose).toHaveBeenCalledTimes(1);
   });
 
   it('createSystemAudit without options returns single AuditWriter (backward compat)', () => {

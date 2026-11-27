@@ -29,8 +29,12 @@ export {
 
 export type {
   AuditLog,
+  ConfirmedAuditLog,
   AuditWriteOutcome,
   AuditRetentionFailure,
+  FallbackDumpResult,
+  AuditDisposeObservation,
+  AuditDisposeOutcome,
   IdNamingEntry,
   ColSchemaEntry,
   TraceId,

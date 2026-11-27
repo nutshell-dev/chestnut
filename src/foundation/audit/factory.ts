@@ -2,7 +2,7 @@ import * as path from 'path';
 import type { FileSystem } from '../fs/index.js';
 import { AuditWriter, AUDIT_FILE } from './writer.js';
 import { DispatchingAuditWriter } from './dispatching-writer.js';
-import type { AuditFileName, AuditFilePolicy, AuditLog } from './types.js';
+import type { AuditFileName, AuditFilePolicy, ConfirmedAuditLog } from './types.js';
 
 export function createSystemAudit(
   fs: FileSystem,
@@ -13,7 +13,7 @@ export function createSystemAudit(
     tickRetentionDays?: number | null;
     filePolicies?: ReadonlyMap<string, AuditFilePolicy>;
   },
-): AuditLog {
+): ConfirmedAuditLog {
   if (options?.typeToFile && options.typeToFile.size > 0) {
     return new DispatchingAuditWriter(fs, baseDir, options.typeToFile, {
       maxSizeMb: options.maxSizeMb,
@@ -29,6 +29,6 @@ export function createAuditWriter(
   fs: FileSystem,
   filePath: string,
   maxSizeMb?: number | null,
-): AuditLog {
+): ConfirmedAuditLog {
   return new AuditWriter(fs, filePath, maxSizeMb);
 }

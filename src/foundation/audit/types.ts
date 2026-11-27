@@ -43,6 +43,40 @@ export type AuditWriteOutcome =
   | { kind: 'committed_with_retention_failure'; path: string; row: string; error: unknown; failures: AuditRetentionFailure[] }
   | { kind: 'pending_fallback'; path: string; row: string; error: unknown };
 
+/**
+ * phase 1785: fallback dump typed outcome。
+ * - `durable`：write + fsync 均确认，允许清空内存副本与 drop counters。
+ * - `pending_retry`：文件已写出（page-cache 可见）但 fsync 未确认——batch 内存副本
+ *   保留在 retention slot、path/error 留证，bounded retry 同 path fsync（绝不重复 dump，
+ *   reconcile 回放会致双份、与 phase 1765 主文件 sync 失败同边界语义）。
+ * - `failed_retained`：write 失败（batch 已回 buffer）或 fsync bounded retry 耗尽——
+ *   batch 证据保留（buffer / slot），不再自动重试防风暴。
+ */
+export type FallbackDumpResult =
+  | { kind: 'durable'; path: string }
+  | { kind: 'pending_retry'; path: string; error: unknown; entries: number }
+  | { kind: 'failed_retained'; error: unknown; entries: number };
+
+/**
+ * One writer's synchronous dispose observation. `result: null` only means that
+ * this call observed no fallback dump result; it is not proof that any audit row
+ * is durable. A synchronous throw is kept distinct from a returned null.
+ */
+export type AuditDisposeObservation =
+  | { readonly kind: 'completed'; readonly result: FallbackDumpResult | null }
+  | { readonly kind: 'threw'; readonly error: unknown };
+
+/** All writer dispose observations, in writer order, including failures. */
+export interface AuditDisposeOutcome {
+  readonly observations: readonly AuditDisposeObservation[];
+}
+
+/** Audit owner capability for callers that must consume persistence receipts. */
+export interface ConfirmedAuditLog extends AuditLog {
+  write(type: string, ...cols: (string | number)[]): AuditWriteOutcome;
+  disposeWithOutcome(): AuditDisposeOutcome;
+}
+
 export interface AuditArtifactRef {
   owner: string;
   ref: string;
