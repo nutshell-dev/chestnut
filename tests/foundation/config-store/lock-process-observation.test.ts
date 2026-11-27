@@ -20,6 +20,16 @@ import type {
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 // Epoch fixture + staleMs: 0 makes the holder immediately eligible for inspection.
+
+// Virtual time only: two rounds exercise repeated observations and raw-fact deduplication.
+const LOCK_POLL_MS = 1;
+const LOCK_OBSERVATION_ROUNDS = 2;
+const LOCK_OPTIONS = {
+  staleMs: 0,
+  pollMs: LOCK_POLL_MS,
+  acquireTimeoutMs: LOCK_POLL_MS * LOCK_OBSERVATION_ROUNDS,
+} as const;
+
 const OLD = new Date(0).toISOString();
 const EVIDENCE: ProcessEvidence = { version: 1, atMs: 0, facts: [] };
 const SELF_CAPTURE = {
@@ -119,8 +129,8 @@ function mockOutcome(outcome: ProcessRefObservation) {
 
 function runLock(fn: () => void, asyncEntry = false): Promise<unknown> {
   return asyncEntry
-    ? withYamlConfigLockAsync(deps, configPath, async () => { fn(); }, { staleMs: 0 })
-    : withYamlConfigLock(deps, configPath, fn, { staleMs: 0 });
+    ? withYamlConfigLockAsync(deps, configPath, async () => { fn(); }, LOCK_OPTIONS)
+    : withYamlConfigLock(deps, configPath, fn, LOCK_OPTIONS);
 }
 
 type StoredRecord = {
@@ -196,7 +206,7 @@ describe('ConfigStore persisted holder observations', () => {
   ) => {
     const raw = v2Raw();
     writeLock(raw);
-    mockOutcome(outcome);
+    const { inspect } = mockOutcome(outcome);
     let calls = 0;
 
     const error = await catchStoreError(runLock(() => { calls += 1; }, asyncEntry), 'lock_timeout');
@@ -205,7 +215,11 @@ describe('ConfigStore persisted holder observations', () => {
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
     expect(error.message).toContain('config.yaml.lock-observations/');
     const records = readRecords();
-    expect(records.length).toBeGreaterThan(0);
+    expect(inspect).toHaveBeenCalledTimes(LOCK_OBSERVATION_ROUNDS);
+    expect(records).toHaveLength(LOCK_OBSERVATION_ROUNDS);
+    expect(records.map(record => record.atMs)).toEqual([0, LOCK_POLL_MS]);
+    expect(records.every(record => record.lockRaw === raw && record.decision === 'wait')).toBe(true);
+    for (const record of records) expect(record.outcome).toEqual(outcome);
     expect(records[0].outcome).toEqual(outcome);
     expect(records[0].decision).toBe('wait');
     expect(records.map(record => record.sequence)).toEqual(
@@ -234,7 +248,7 @@ describe('ConfigStore persisted holder observations', () => {
   ])('persists decode %s as wait without calling inspect', async (_label, decoded) => {
     const raw = v2Raw();
     writeLock(raw);
-    vi.spyOn(processExec, 'decodeProcessRef').mockReturnValue(decoded);
+    const decode = vi.spyOn(processExec, 'decodeProcessRef').mockReturnValue(decoded);
     const inspect = vi.spyOn(processExec, 'inspectProcessRef');
     let calls = 0;
 
@@ -243,6 +257,7 @@ describe('ConfigStore persisted holder observations', () => {
     expect(calls).toBe(0);
     expect(inspect).not.toHaveBeenCalled();
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
+    expect(decode).toHaveBeenCalledTimes(LOCK_OBSERVATION_ROUNDS);
     // Decode failures do not query the OS, so identical raw facts are deduplicated.
     expect(readRecords()).toHaveLength(1);
     expect(readRecords()[0]).toMatchObject({ decoded, outcome: decoded, decision: 'wait' });
@@ -469,7 +484,7 @@ describe('ConfigStore persisted holder observations', () => {
 
     const error = await catchStoreError(withYamlConfigLock(deps, configPath, () => {
       calls += 1;
-    }, { staleMs: 0 }), 'lock_timeout');
+    }, LOCK_OPTIONS), 'lock_timeout');
 
     expect(calls).toBe(0);
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(raw);
@@ -518,9 +533,9 @@ describe('ConfigStore persisted holder observations', () => {
     const syncError = new Error('sync business failure');
     const asyncError = new Error('async business failure');
 
-    await expect(withYamlConfigLock(deps, configPath, () => { throw syncError; }, { staleMs: 0 }))
+    await expect(withYamlConfigLock(deps, configPath, () => { throw syncError; }, LOCK_OPTIONS))
       .rejects.toBe(syncError);
-    await expect(withYamlConfigLockAsync(deps, configPath, async () => { throw asyncError; }, { staleMs: 0 }))
+    await expect(withYamlConfigLockAsync(deps, configPath, async () => { throw asyncError; }, LOCK_OPTIONS))
       .rejects.toBe(asyncError);
     expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
   });
