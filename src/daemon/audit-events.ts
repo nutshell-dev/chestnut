@@ -49,7 +49,11 @@ export const DAEMON_AUDIT_EVENTS = {
   // Phase 2145: L1 host identity / exit delivery degradation stays observable.
   PROCESS_IDENTITY_UNKNOWN: 'daemon_process_identity_unknown',
   HOST_EXIT_NOTIFICATION_FAILED: 'daemon_host_exit_notification_failed',
-  // phase 1124: shutdown 重入 guard 留痕
+  // Phase 2257 Step J: one coordinator, owner observations and lossless exit summary.
+  SHUTDOWN_STARTED: 'daemon_shutdown_started',
+  SHUTDOWN_OWNER_OBSERVED: 'daemon_shutdown_owner_observed',
+  SHUTDOWN_FINAL_OBSERVATION: 'daemon_shutdown_final_observation',
+  // Reentrant callers join the same completion; the first request retains its budget.
   SHUTDOWN_REENTRY_SUPPRESSED: 'daemon_shutdown_reentry_suppressed',
 } as const;
 

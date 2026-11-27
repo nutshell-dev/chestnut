@@ -23,7 +23,8 @@ import {
   MOTION_CLAW_ID,
 } from '../core/claw-topology/index.js';
 
-import { startDaemonLoop } from './daemon-loop.js';
+import { startDaemonLoop, type DriverHandle } from './daemon-loop.js';
+import { createShutdownCoordinator, type ShutdownBudget } from './shutdown.js';
 import { createSystemAudit, type AuditLog, AUDIT_FILE } from '../foundation/audit/index.js';
 import { summarizeLastExit } from './last-exit-summary.js';
 import { makeClawId } from '../foundation/claw-identity/index.js';
@@ -38,6 +39,7 @@ import { createDaemonSpawnOptions } from './spawn-options.js';
 import { readDaemonHeartbeat } from './heartbeat-fact.js';
 import { createDaemonTurnStateStore } from './turn-state.js';
 import { CLAW_SPEC_FILE } from '../foundation/claw-identity/index.js';
+import { AssemblyConstructionError } from '../assembly/index.js';
 import type { AssembleConfig, Instances } from '../assembly/index.js';
 import { PROCESS_GENERATION_ENV } from '../foundation/process-manager/index.js';
 import type { DaemonDir, ProcessManager, ProcessGenerationRecord } from '../foundation/process-manager/index.js';
@@ -48,9 +50,6 @@ let uncaughtHandler: ((err: Error) => void | Promise<void>) | null = null;
 let unhandledRejectionHandler: ((reason: unknown) => void | Promise<void>) | null = null;
 let unsubscribeHostExit: (() => void) | null = null;
 
-// phase 1124: shutdown 重入 guard（mirror watchdog.ts:87-111）
-let shutdownStarted: string | null = null;
-
 /** Test-only: reset all 4 daemon signal handlers between tests (mirror watchdog `_resetShutdownGuard`) */
 export function _resetDaemonSignalHandlers(): void {
   if (process.env.NODE_ENV !== 'test') {
@@ -59,7 +58,6 @@ export function _resetDaemonSignalHandlers(): void {
   if (uncaughtHandler) { process.removeListener('uncaughtException', uncaughtHandler); uncaughtHandler = null; }
   if (unhandledRejectionHandler) { process.removeListener('unhandledRejection', unhandledRejectionHandler); unhandledRejectionHandler = null; }
   if (unsubscribeHostExit) { unsubscribeHostExit(); unsubscribeHostExit = null; }
-  shutdownStarted = null;
 }
 
 interface DaemonCommandDeps {
@@ -225,12 +223,33 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       instances = await deps.assemble(assembleConfig);
     } catch (e) {
       const reason = formatErr(e);
-      preAssembleAudit.write(deps.auditEvents.assembleFailed, 'module=pre_assemble', 'phase=preconstruct', `reason=${reason}`);
+      const columns: (string | number)[] = [
+        'module=pre_assemble',
+        'phase=preconstruct',
+        `reason=${reason}`,
+      ];
+      if (e instanceof AssemblyConstructionError) {
+        columns.push(`cause=${formatErr(e.cause)}`);
+        try {
+          // Do not await active cleanup: preserve a lossless snapshot before exit.
+          columns.push(`cleanup=${JSON.stringify(e.cleanup.snapshot())}`);
+        } catch (cleanupError) {
+          console.error(`[daemon] assembly cleanup snapshot failed: ${formatErr(cleanupError)}`); // console: stderr preserves cleanup diagnostics on the terminal assembly-failure path.
+          columns.push(`cleanup_snapshot_error=${formatErr(cleanupError)}`);
+        }
+      }
+      try {
+        preAssembleAudit.write(deps.auditEvents.assembleFailed, ...columns);
+      } catch (auditError) {
+        console.error(`[daemon] assemble failure audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel after the assemble-failure audit fails.
+      }
       preAssembleAudit.dispose?.();  // phase 467 (review N3-L)
       process.exit(1);
     }
 
     const { runtime, snapshot, auditWriter, heartbeat, eventLoop } = instances;
+    let driver: DriverHandle | null = null;
+    let shutdownExitClaimed = false;
 
     // Phase 1204 Step C（phase 1873 Step B：协议归 PM capability）：child 激活
     // generation——inspect/比对/stop-intent/ready/activate 由 PM 完成，Daemon 只消费 outcome。
@@ -241,13 +260,36 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
      * 收束 generation（retire）→ flush audit → exit(1)。不再裸 exit 弃置已装配资源。
      * 与 1872 C 装配期 rollback 不重叠：此处处理的是装配成功后（Instances 已提交）的失败。
      */
-    // Phase 1952 Step B：退出前 audit flush 失败不得阻断退出（次失败不簒改进程终态；
-    // stderr 留证——audit 通道自身可能已损坏）。定义先于全部使用点（failAfterAssemble 可提前调用）。
-    const flushAuditBeforeExit = (): void => {
+    const shutdownCoordinator = createShutdownCoordinator({
+      instances,
+      driver: () => driver,
+      generation: processGenerationId ?? null,
+      retire: () => generationRecord
+        ? instances.processManager.retireGeneration(
+            daemonDir,
+            { generationId: generationRecord.generation_id },
+            'shutdown',
+            'active',
+          )
+        : undefined,
+    });
+
+    const shutdownAndExit = async (
+      cause: string,
+      budget: ShutdownBudget,
+      exitCode: number,
+    ): Promise<void> => {
+      // Reentrant callers join and observe the same result; only the first retains
+      // its pre-existing process exit policy.
+      const ownsExit = !shutdownExitClaimed;
+      if (ownsExit) shutdownExitClaimed = true;
+      const shutdown = shutdownCoordinator.request(cause, budget);
       try {
-        auditWriter.dispose?.();
-      } catch (flushErr) {
-        console.error(`[daemon] audit flush failed before exit: ${formatErr(flushErr)}`);  // console: audit 通道自身可能已损坏（flush 失败），stderr 是最后留证面
+        await shutdown.completion;
+      } catch (error) {
+        console.error(`[daemon] shutdown observation failed: ${formatErr(error)}`); // console: stderr is the last-resort channel when shutdown observation fails.
+      } finally {
+        if (ownsExit) process.exit(exitCode);
       }
     };
 
@@ -255,21 +297,18 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       where: { module: string; phase: string },
       e: unknown,
     ): Promise<void> => {
-      auditWriter.write(deps.auditEvents.preRuntimeFailed, `stage=${where.module}`, `phase=${where.phase}`, `reason=${formatErr(e)}`);
+      shutdownCoordinator.recordFailure(`post_assemble:${where.module}`, e);
       try {
-        await instances.dispose(`post_assemble_failure:${where.module}`);
-      } catch (secondary) {
-        auditWriter.write(deps.auditEvents.preRuntimeFailed, 'stage=post_assemble_dispose', 'phase=teardown', `reason=${formatErr(secondary)}`);
+        auditWriter.write(deps.auditEvents.preRuntimeFailed, `stage=${where.module}`, `phase=${where.phase}`, `reason=${formatErr(e)}`);
+      } catch (auditError) {
+        shutdownCoordinator.recordFailure(`post_assemble_audit:${where.module}`, auditError);
+        console.error(`[daemon] post-assemble failure audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel after the post-assemble audit fails.
       }
-      try {
-        if (generationRecord) {
-          instances.processManager.retireGeneration(daemonDir, { generationId: generationRecord.generation_id }, 'shutdown', 'active');
-        }
-      } catch (retireErr) {
-        auditWriter.write(deps.auditEvents.preRuntimeFailed, 'stage=post_assemble_retire', 'phase=teardown', `reason=${formatErr(retireErr)}`);
-      }
-      flushAuditBeforeExit();
-      process.exit(1);
+      await shutdownAndExit(
+        `post_assemble_failure:${where.module}`,
+        { kind: 'existing_unbounded' },
+        1,
+      );
     };
 
     // Phase 1927 Step C：motion 随 activation 发布 LLM 身份业务事实——本进程实际
@@ -322,20 +361,6 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       await failAfterAssemble({ module: 'generation_activation', phase: 'post_assemble' }, e);
       return;
     }
-
-    // phase 1124: 4 个 shutdown 入口统一重入 guard（mirror watchdog.ts:87-111）
-    const beginShutdown = (cause: string): boolean => {
-      if (shutdownStarted !== null) {
-        auditWriter.write(
-          DAEMON_AUDIT_EVENTS.SHUTDOWN_REENTRY_SUPPRESSED,
-          `cause=${cause}`,
-          `in_progress=${shutdownStarted}`,
-        );
-        return false;
-      }
-      shutdownStarted = cause;
-      return true;
-    };
 
     // phase 1873 Step C: EventLoop 构造/初始化归 Assembly（instances.eventLoop 已就绪）；
     // daemon 只驱动（run/abort）。
@@ -431,7 +456,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       auditWriter.write(deps.auditEvents.daemonCrash, `error=${msg}`);
     };
 
-    const { promise, stop } = startDaemonLoop({
+    driver = startDaemonLoop({
       fsFactory: deps.fsFactory,
       eventLoop,
       agentDir: dir,
@@ -444,50 +469,9 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       // phase 1873 Step I: fatal 恢复预算耗尽 → 走既有 teardown 语义（gracefulShutdown
       // 的 dispose→retire 链）后退出，交 Watchdog 重启接管。
       onFatalExhausted: async () => {
-        await gracefulShutdown('loop_fatal_exhausted', 5_000);
-        auditWriter.dispose?.();
-        process.exit(1);
+        await shutdownAndExit('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: 5_000 }, 1);
       },
     });
-
-    /**
-     * phase 517 B2: shared graceful shutdown between SIGTERM/SIGINT and uncaught/unhandledRejection.
-     * normal: 30s timeout / crash: 5s timeout (avoid hang on dispose 内死锁).
-     * 原 uncaught/unhandledRejection 仅 flush audit、不调 session dispose → runtime/task/cron/contract
-     * 资源强杀（verifier LLM stream 泄漏、cron handler 强杀、pid 残留等）。
-     */
-    const gracefulShutdown = async (reason: string, timeoutMs: number): Promise<void> => {
-      stop();
-      const dispose = (async () => {
-        await instances.dispose(reason);
-        // Phase 1204 Step C：shutdown 时将本 generation 从 active retire（late retire
-        // 由 identity match 保证不动 fresh generation）。
-        if (generationRecord !== undefined) {
-          try {
-            instances.processManager.retireGeneration(daemonDir, { generationId: generationRecord.generation_id }, 'shutdown', 'active');
-          } catch (e) {
-            instances.auditWriter.write(DAEMON_AUDIT_EVENTS.CLEANUP_PID_FAILED, `context=retire_generation`, `reason=${(e as Error).message}`);
-          }
-        }
-      })().catch((e) => {
-        // phase 720: 加 context col 区分 caller 路径、改 raw 'dispose_failed=' 为统一 'reason=' key
-        instances.auditWriter.write(DAEMON_AUDIT_EVENTS.CLEANUP_PID_FAILED, `context=dispose_failed_async`, `reason=${formatErr(e)}`);
-      });
-      const DISPOSE_TIMED_OUT = Symbol('dispose_timeout');
-      const winner = await Promise.race([
-        dispose.then(() => undefined),
-        new Promise<typeof DISPOSE_TIMED_OUT>(resolve => setTimeout(() => resolve(DISPOSE_TIMED_OUT), timeoutMs)),
-      ]);
-      if (winner === DISPOSE_TIMED_OUT) {
-        // Phase 1952 Step B：cleanup 超时本身是次失败事实——进程仍按入口语义退出，
-        // 但超时必须先行留证（超时才 reject 的 dispose 失败 audit 可能因进程已退出而不落盘）。
-        instances.auditWriter.write(
-          DAEMON_AUDIT_EVENTS.CLEANUP_PID_FAILED,
-          `context=dispose_timeout`,
-          `reason=${timeoutMs}ms elapsed`,
-        );
-      }
-    };
 
     // phase 175: idempotent install
     if (uncaughtHandler) process.removeListener('uncaughtException', uncaughtHandler);
@@ -495,22 +479,12 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     uncaughtHandler = (err) => {
       writeCrash(err);
       // phase 1124: crash 记录优先于 guard（独立 crash 均需留痕）
-      if (!beginShutdown('uncaughtException')) return Promise.resolve();
-      // phase 517 B2: crash 路径也走 graceful shutdown（5s timeout 兜底防 dispose 死锁）
-      // return Promise → Node 实际忽略、但测试可 await 验 exit + audit；类型由 listener void-return 兼容
-      return gracefulShutdown('uncaughtException', 5_000).finally(() => {
-        flushAuditBeforeExit();  // phase 477: flush batched audit 前 exit
-        process.exit(1);
-      });
+      return shutdownAndExit('uncaughtException', { kind: 'deadline', timeoutMs: 5_000 }, 1);
     };
     unhandledRejectionHandler = (reason) => {
       writeCrash(reason);
       // phase 1124: crash 记录优先于 guard
-      if (!beginShutdown('unhandledRejection')) return Promise.resolve();
-      return gracefulShutdown('unhandledRejection', 5_000).finally(() => {
-        flushAuditBeforeExit();
-        process.exit(1);
-      });
+      return shutdownAndExit('unhandledRejection', { kind: 'deadline', timeoutMs: 5_000 }, 1);
     };
     process.on('uncaughtException', uncaughtHandler);
     process.on('unhandledRejection', unhandledRejectionHandler);
@@ -520,11 +494,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     // shutdown (SIGTERM/SIGINT) — host signal ownership belongs to ProcessExec.
     const shutdown = async (signal: string): Promise<void> => {
-      if (!beginShutdown(signal)) return;  // phase 1124: 重入抑制、首个继续
-      await gracefulShutdown(signal, 30_000);
-      // phase 1873 Step E: 主 auditWriter 在 exit(0) 前 dispose（flush；与 crash 路径同型）。
-      flushAuditBeforeExit();
-      process.exit(0);
+      await shutdownAndExit(signal, { kind: 'deadline', timeoutMs: 30_000 }, 0);
     };
     unsubscribeHostExit?.();
     try {
@@ -540,12 +510,11 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
         },
       );
     } catch (error) {
-      stop();
       await failAfterAssemble({ module: 'host_exit_subscription', phase: 'post_assemble_init' }, error);
       return;
     }
 
-    await promise;
+    await driver.promise;
   };
 }
 
