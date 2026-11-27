@@ -275,6 +275,101 @@ describe('Snapshot publish-case lifecycle', () => {
     });
   });
 
+  it('D01 stops B from starting another exec after an internal body failure', async () => {
+    await withHost(async () => {
+      const primary = new Error('A failed before B exec');
+      const resource = scopedResource();
+      const { context } = makeContext();
+      let starts = 0;
+      const startExec: typeof execWithHandle = (...args) => {
+        starts += 1;
+        return fakeStartExec(Promise.resolve({ output: '', stdout: '', exitCode: 0 }))(...args);
+      };
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => {
+          await owned.pauseB();
+          await new Promise<void>(resolve => setImmediate(resolve));
+          await owned.exec('git', ['status'], { cwd: owned.dir });
+          return RESULT;
+        });
+        await owned.waitForBArrival();
+        throw primary;
+      }, { startExec, drainMs: 20 });
+      expect(error).toBe(primary);
+      expect(starts).toBe(0);
+    });
+  });
+
+  it('D02 cancels a registered exec with the original internal failure and keeps its late outcome', async () => {
+    await withHost(async ({ runRoot }) => {
+      const primary = new Error('body internal failure');
+      const resource = scopedResource();
+      const { context } = makeContext();
+      const gate = deferred<ExecResult>();
+      let signal: AbortSignal | undefined;
+      let observedExec: Promise<unknown> | undefined;
+      const startExec: typeof execWithHandle = (...args) => {
+        signal = args[2].signal;
+        return fakeStartExec(gate.promise)(...args);
+      };
+      try {
+        const error = await expectCaseError(context, resource, async owned => {
+          observedExec = owned.exec('git', ['status'], { cwd: owned.dir })
+            .then(value => ({ value }), error => ({ error }));
+          throw primary;
+        }, { startExec, drainMs: 20 });
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors[0]).toBe(primary);
+        expect(signal?.aborted).toBe(true);
+        expect(signal?.reason).toBe(primary);
+        const retained = records(runRoot).find(event => event.id === resource.retention.id
+          && event.type === 'scope_retained');
+        expect(JSON.stringify(retained)).toContain('"actor":"exec"');
+      } finally {
+        gate.reject(primary);
+        await observedExec;
+      }
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
+        && JSON.stringify(event).includes('"actor":"exec"')), 'cancelled exec late outcome missing');
+    });
+  });
+
+  it('D03 registers a handle when its identity callback synchronously cancels the case', async () => {
+    await withHost(async ({ runRoot }) => {
+      const primary = new Error('identity callback cancellation');
+      const controller = new AbortController();
+      const { context } = makeContext(controller.signal);
+      const resource = scopedResource();
+      const gate = deferred<ExecResult>();
+      const detach = vi.fn();
+      const startExec: typeof execWithHandle = (_file, _args, execOptions) => {
+        execOptions.onExecutionIdentity?.(IDENTITY);
+        return fakeStartExec(gate.promise, detach)('', [], { cwd: resource.dir });
+      };
+      let error: unknown;
+      try {
+        await runPublishCase(context, resource, async owned => {
+          await owned.exec('git', ['status'], {
+            cwd: owned.dir,
+            onExecutionIdentity() { controller.abort(primary); },
+          });
+        }, { startExec, drainMs: 20 });
+      } catch (caught) {
+        error = caught;
+      } finally {
+        gate.resolve({ output: '', stdout: '', exitCode: 0 });
+      }
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toContain(primary);
+      expect(detach).toHaveBeenCalledOnce();
+      const retained = records(runRoot).find(event => event.id === resource.retention.id
+        && event.type === 'scope_retained');
+      expect(JSON.stringify(retained)).toContain(`"leaderPid":${IDENTITY.leaderPid}`);
+      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
+        && JSON.stringify(event).includes('"actor":"exec"')), 'synchronously cancelled exec was not observed');
+    });
+  });
+
   it('L05 preserves both A and B errors with A as the first cause', async () => {
     await withHost(async ({ runRoot }) => {
       const primary = new Error('A failed');
