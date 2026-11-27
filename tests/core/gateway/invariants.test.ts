@@ -12,6 +12,14 @@ import type { Transport, Connection } from '../../../src/foundation/transport/in
 import type { StreamReader, StreamEvent } from '../../../src/foundation/stream/index.js';
 import { GATEWAY_AUDIT_EVENTS } from '../../../src/core/gateway/audit-events.js';
 
+function registerCallback<T>(callbacks: T[], callback: T): () => void {
+  callbacks.push(callback);
+  return () => {
+    const index = callbacks.indexOf(callback);
+    if (index >= 0) callbacks.splice(index, 1);
+  };
+}
+
 describe('broadcast-after-stop', () => {
   function mockAudit() {
     return { write: vi.fn() };
@@ -35,10 +43,10 @@ describe('broadcast-after-stop', () => {
       send: vi.fn(),
       broadcast: vi.fn().mockReturnValue({ failed: [] }),
       getConnections: () => Array.from(connections.values()),
-      onConnect: (cb) => connectCbs.push(cb),
-      onDisconnect: (cb) => disconnectCbs.push(cb),
-      onMessage: (cb) => messageCbs.push(cb),
-      onTransportError: (cb) => transportErrorCbs.push(cb),
+      onConnect: (cb) => registerCallback(connectCbs, cb),
+      onDisconnect: (cb) => registerCallback(disconnectCbs, cb),
+      onMessage: (cb) => registerCallback(messageCbs, cb),
+      onTransportError: (cb) => registerCallback(transportErrorCbs, cb),
       _connect: (conn) => {
         connections.set(conn.id, conn);
         for (const cb of connectCbs) {
@@ -172,10 +180,10 @@ describe('gateway-stop-broadcast-cascade', () => {
       send: vi.fn(),
       broadcast: vi.fn().mockReturnValue({ failed: [] }),
       getConnections: () => Array.from(connections.values()),
-      onConnect: (cb) => connectCbs.push(cb),
-      onDisconnect: (cb) => disconnectCbs.push(cb),
-      onMessage: (cb) => messageCbs.push(cb),
-      onTransportError: (cb) => transportErrorCbs.push(cb),
+      onConnect: (cb) => registerCallback(connectCbs, cb),
+      onDisconnect: (cb) => registerCallback(disconnectCbs, cb),
+      onMessage: (cb) => registerCallback(messageCbs, cb),
+      onTransportError: (cb) => registerCallback(transportErrorCbs, cb),
       _connect: (conn) => {
         connections.set(conn.id, conn);
         for (const cb of connectCbs) {

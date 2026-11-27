@@ -3039,6 +3039,31 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     };
     this.shutdownOperation = operation;
 
+    // Legacy/direct owners may have published an executingTasks entry without a
+    // HeldWork slot. Bridge that existing owner state instead of reporting an
+    // empty drain; normal reference-mode executions already have a slot.
+    for (const [fullId, state] of this.executingTasks) {
+      const alreadyHeld = [...this.heldWork.values()].some(slot =>
+        slot.stage === 'execution' && slot.workRef === fullId
+      );
+      if (alreadyHeld) continue;
+      try {
+        const tracked = this._runHeldWork(
+          'execution',
+          fullId,
+          async () => { await state.promise; },
+          { allowWhenStopping: true },
+        );
+        void tracked.catch(() => {
+          // silent: the held-work boundary retains the execution rejection.
+        });
+      } catch (error) {
+        // silent: registration failure is retained and marked unknown below.
+        this._recordFailure('execution_tracking_registration', error, fullId);
+        operation.unknownPending.add(fullId);
+      }
+    }
+
     this._signalWork();
     if (this._dispatchRetryTimer) {
       clearTimeout(this._dispatchRetryTimer);
@@ -3074,7 +3099,21 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       );
       void closing.then(
         () => { if (this.pendingWatcherHandle === watcher) this.pendingWatcherHandle = undefined; },
-        () => { if (this.pendingWatcherHandle === watcher) this.pendingWatcherHandle = undefined; },
+        (error: unknown) => {
+          if (this.pendingWatcherHandle === watcher) this.pendingWatcherHandle = undefined;
+          // Preserve the pre-existing watcher-close audit channel in addition to
+          // the new typed failure held by the shutdown observation.
+          try {
+            this.auditWriter.write(
+              TASK_AUDIT_EVENTS.SHUTDOWN_TIMEOUT,
+              'context=watcher_close_failed',
+              `error=${formatErr(error)}`,
+            );
+          } catch (auditError) {
+            // silent: watcher-close audit failure is retained as an independent failure.
+            this._recordFailure('watcher_close_audit', auditError, 'pending_watcher');
+          }
+        },
       );
     }
     void this._driveShutdown(operation);

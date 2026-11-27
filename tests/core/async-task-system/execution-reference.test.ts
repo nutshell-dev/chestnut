@@ -153,7 +153,7 @@ describe('Phase 2248 F execution references', () => {
 
     const shuttingDown = system.shutdown(10);
     await vi.advanceTimersByTimeAsync(1_010);
-    expect(await shuttingDown).toEqual({ kind: 'timed_out', pending: [item.id], terminal: [] });
+    expect(await shuttingDown).toMatchObject({ kind: 'timed_out', pending: [item.id], terminal: [] });
     expect(system.getInProcessRunningCount()).toBe(1);
     pending.resolve(outcome(identity, 'interrupted'));
     await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));

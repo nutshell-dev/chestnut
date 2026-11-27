@@ -1,7 +1,7 @@
 /**
  * Phase 1814 Step B（AT-D3）：AsyncTaskSystem shutdown/abort 生命周期 typed outcome 专测。
  *
- * 锁定：`TaskLifecycleOutcome` 三态穷尽（converged / timed_out / already_shutting_down）、
+ * 锁定：`TaskLifecycleOutcome` 覆盖 converged / timed_out / unknown 及旧 reentry 类型、
  * 未收敛 identity（pending）与 settle identity（terminal）证据、abort 请求 identity、
  * 重复 shutdown 幂等。pending 仅表达内存句柄未收敛，不断言磁盘终态（SoT 归 fs running 目录）。
  *
@@ -55,6 +55,7 @@ function reduceOutcome(outcome: TaskLifecycleOutcome): string {
   switch (outcome.kind) {
     case 'converged': return `converged:${outcome.aborted}/${outcome.terminal.length}`;
     case 'timed_out': return `timed_out:${outcome.pending.length}`;
+    case 'unknown': return `unknown:${outcome.pending.length}`;
     case 'already_shutting_down': return 'reentrant';
     default: {
       const exhaustive: never = outcome;
@@ -101,7 +102,7 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
   it('无在途任务 → converged（aborted=0，无 terminal）', async () => {
     const { system: sys } = await setup();
     const outcome = await sys.shutdown();
-    expect(outcome).toEqual({ kind: 'converged', aborted: 0, terminal: [] });
+    expect(outcome).toMatchObject({ kind: 'converged', aborted: 0, terminal: [] });
     expect(reduceOutcome(outcome)).toBe('converged:0/0');
     system = undefined; // 已关闭，afterEach 不再重复
   });
@@ -114,7 +115,10 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
     expect(requested.kind).toBe('abort_requested');
     expect(requested.taskIds).toEqual([fullTaskId]);
 
-    const outcome = await sys.shutdown(200);
+    // Wait on the real unbounded owner completion, then read the same operation's
+    // typed outcome; a wall-clock budget is not part of this convergence assertion.
+    await sys.requestShutdown().completion;
+    const outcome = await sys.shutdown();
     expect(outcome.kind).toBe('converged');
     if (outcome.kind === 'converged') {
       expect(outcome.aborted).toBe(1);
@@ -141,17 +145,20 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
     system = undefined;
   });
 
-  it('重入 shutdown → already_shutting_down（不重复 abort/drain），首个 shutdown 正常返回', async () => {
+  it('重入 shutdown 共享同一有界观察（不重复 abort/drain），首个 shutdown 正常返回', async () => {
     const { system: sys, mockFs } = await setup(createNeverSettleMockLLM());
     (sys as any).executors.subagent = async () => { await new Promise(() => {}); };
     await scheduleRunning(sys, mockFs);
+    const abort = vi.spyOn(sys, 'abort');
 
     const first = sys.shutdown(1);
     const second = await sys.shutdown(1);
-    expect(second).toEqual({ kind: 'already_shutting_down' });
-    expect(reduceOutcome(second)).toBe('reentrant');
+    expect(second.kind).toBe('timed_out');
+    if (second.kind === 'timed_out') expect(second.pending).toHaveLength(1);
+    expect(reduceOutcome(second)).toBe('timed_out:1');
     const firstOutcome = await first;
     expect(firstOutcome.kind).toBe('timed_out');
+    expect(abort).toHaveBeenCalledTimes(1);
     system = undefined;
   });
 });

@@ -65,7 +65,7 @@ describe('startDaemonLoop - EventLoop delegation', () => {
     stop();
 
     expect(run).toHaveBeenCalledTimes(1);
-    expect(abort).not.toHaveBeenCalled();
+    expect(abort).toHaveBeenCalledTimes(1);
   });
 });
 
