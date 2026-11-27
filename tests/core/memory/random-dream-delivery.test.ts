@@ -201,7 +201,12 @@ describe('random-dream durable delivery (phase 1159 Step D)', () => {
     });
 
     await writeTaskCompletion(motionDir, taskId, `[DREAM_OUTPUT contract_id="contract-001"]insight[/DREAM_OUTPUT]`);
-    await expect(runRandomDream({ ...makeOpts(chestnutRoot, motionDir, notifyMotion), fs: fileSystem, subagentTimeoutMs: 1000, pulseIntervalMs: 10 })).rejects.toThrow('EIO');
+    await expect(runRandomDream({
+      ...makeOpts(chestnutRoot, motionDir, notifyMotion),
+      fs: fileSystem,
+      subagentTimeoutMs: 1000,
+      pulseIntervalMs: 10,
+    })).rejects.toThrow(/owner=Memory.*stage=state_write.*EIO/);
 
     expect(notifyMotion).not.toHaveBeenCalled();
   });

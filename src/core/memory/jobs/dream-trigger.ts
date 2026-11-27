@@ -24,8 +24,9 @@ export function createDreamTriggerJob(
     enabled: globalConfig.cron.jobs.dream_trigger.enabled,
     schedule: parseSchedule(globalConfig.cron.jobs.dream_trigger.schedule),
     handler: async (signal) => {
-      if (!deps.memorySystem) return;
+      if (!deps.memorySystem || signal?.aborted) return;
       await deps.memorySystem.runDeepDream(undefined, { signal });
+      if (signal?.aborted) return;
       await deps.memorySystem.runRandomDream({ signal });
     },
     timeoutMs: DREAM_TRIGGER_CRON_TIMEOUT_MS,
