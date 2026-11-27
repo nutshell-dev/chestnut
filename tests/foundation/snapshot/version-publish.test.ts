@@ -10,22 +10,42 @@
  * - busy：lock 竞争不归为语义冲突，记录保持 prepared，恢复后可续作成功
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, type TestContext } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
+import { createRequire } from 'node:module';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { createVersionStore } from '../../../src/foundation/snapshot/index.js';
 import type { PublishResult, VersionId, VersionStore } from '../../../src/foundation/snapshot/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
-import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import {
+  createTrackedTempDir,
+  cleanupTempDir,
+  createScopedTempDirSync,
+  getTrackedDirs,
+  untrackTempDir,
+} from '../../utils/temp.js';
+import { RETENTION_RECORD_FILENAME, type RetentionScope } from '../../utils/resource-retention.js';
+import { runChildProcess } from '../../utils/child-process.js';
+import { reclaimStaleRunRoots } from '../../../.config/vitest-global-setup.js';
+import type { ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import { runPublishCase, type PublishCase } from './publish-case.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+const INNER_RUNNER_TIMEOUT_MS = 8_000; // 100ms deliberate timeout plus Node/Vite startup and bounded disposition.
+const INNER_TEST_TIMEOUT_MS = 100;
+const INNER_DRAIN_MS = 50;
+const STALE_RUN_ROOT_AGE_MS = 11 * 60 * 1_000;
+const INNER_TIMEOUT_TITLE = 'Phase2260 deliberate runner timeout retains the publish case';
+const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
+let innerAbortObserved = false;
+let innerAfterEachObserved = false;
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
@@ -44,6 +64,47 @@ interface Fixture {
   beginEdit(base: VersionId, opTag: string, files: Record<string, string>, exec?: Exec): Promise<{ workspaceId: string; candidate: VersionId }>;
 }
 
+interface InjectedFaultHost {
+  readonly runRoot: string;
+  readonly retention: RetentionScope;
+}
+
+function retentionRecords(runRoot: string): Array<Record<string, unknown>> {
+  return fsSync.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8')
+    .split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+async function captureError(action: Promise<unknown>): Promise<unknown> {
+  try { await action; } catch (error) { return error; }
+  throw new Error('Expected the managed publish case to reject');
+}
+
+/** Only an asserted injected-fault host may be consumed; unexpected failures stay protected. */
+async function withInjectedFaultHost<T>(run: (host: InjectedFaultHost) => Promise<T>): Promise<T> {
+  const outer = createScopedTempDirSync('snapshot-publish-fault-host-');
+  const runRoot = path.join(outer.dir, 'run-root');
+  fsSync.mkdirSync(runRoot);
+  process.env.CHESTNUT_RUN_ROOT = runRoot;
+  let value: T;
+  try {
+    value = await run({ runRoot, retention: outer.retention });
+  } catch (primary) {
+    try { outer.retention.retain({ code: 'unexpected_test_failure', error: primary }); }
+    catch (recording) { throw new AggregateError([primary, recording], 'Publish fault and host retention failed'); }
+    throw primary;
+  } finally {
+    if (parentRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+    else process.env.CHESTNUT_RUN_ROOT = parentRunRoot;
+  }
+  for (const tracked of [...getTrackedDirs()]) {
+    if (tracked === outer.dir || tracked.startsWith(`${outer.dir}${path.sep}`)) untrackTempDir(tracked);
+  }
+  fsSync.rmSync(outer.dir, { recursive: true, force: true });
+  untrackTempDir(outer.dir);
+  outer.retention.complete();
+  return value;
+}
+
 describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918 Step C）', () => {
   let tmpDir: string;
   let storeCounter = 0;
@@ -54,16 +115,17 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
   });
 
   afterEach(async () => {
+    if (process.env.CHESTNUT_PUBLISH_CASE_INNER_TIMEOUT === '1') innerAfterEachObserved = true;
     await cleanupTempDir(tmpDir);
   });
 
-  async function makeFixture(): Promise<Fixture> {
-    const repositoryDir = path.join(tmpDir, 'repo');
-    const workspaceParent = path.join(tmpDir, 'ws-parent');
+  async function makeFixture(options: { root?: string; exec?: Exec } = {}): Promise<Fixture> {
+    const repositoryDir = path.join(options.root ?? tmpDir, 'repo');
+    const workspaceParent = path.join(options.root ?? tmpDir, 'ws-parent');
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     const { audit, events } = makeAudit();
 
-    async function makeStore(exec?: Exec): Promise<VersionStore> {
+    async function makeStore(exec: Exec | undefined = options.exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
       return createVersionStore({ repositoryDir, workspaceParent, fs, audit, exec });
     }
@@ -108,6 +170,68 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
       },
     };
     return fixture;
+  }
+
+  interface ManagedRaceOptions {
+    makeAExec?: () => Exec;
+    beforeBBarrier?: () => void | Promise<void>;
+    afterBBarrier?: () => void | Promise<void>;
+    afterArrival?: () => void | Promise<void>;
+    afterA?: () => void | Promise<void>;
+    observeExec?: (file: string, args: readonly string[]) => void;
+    onExecIdentity?: (identity: ExecutionIdentity) => void;
+  }
+
+  async function runManagedRace(owned: PublishCase, options: ManagedRaceOptions = {}): Promise<void> {
+    const managedExec: Exec = async (file, args, execOptions) => {
+      options.observeExec?.(file, args);
+      return owned.exec(file, args, {
+        ...execOptions,
+        onExecutionIdentity(identity) {
+          options.onExecIdentity?.(identity);
+          execOptions.onExecutionIdentity?.(identity);
+        },
+      });
+    };
+    const f = await makeFixture({ root: owned.dir, exec: managedExec });
+    const { pathRev } = await f.seed('skills/a', { 'skills/a/SKILL.md': 'v1\n' }, 'seed-bar');
+    const base = f.published();
+    const barrierExec: Exec = async (file, args, execOptions) => {
+      const m = args.indexOf('-m');
+      if (args.includes('commit-tree') && m >= 0 && String(args[m + 1]).startsWith('publish ')) {
+        await options.beforeBBarrier?.();
+        await owned.pauseB();
+        await options.afterBBarrier?.();
+      }
+      return managedExec(file, args, execOptions);
+    };
+    const storeA = await f.makeStore(options.makeAExec?.());
+    const storeB = await f.makeStore(barrierExec);
+    const { candidate: candA } = await f.beginEdit(base as VersionId, 'barA', { 'skills/a/SKILL.md': 'A\n' });
+    const { candidate: candB } = await f.beginEdit(base as VersionId, 'barB', { 'skills/a/SKILL.md': 'B\n' });
+    const inputA = {
+      operationId: 'pub-barA', candidate: candA, prefix: 'skills/a',
+      expectedPathRevision: pathRev as VersionId, metadata: 'A',
+    };
+    const inputB = {
+      operationId: 'pub-barB', candidate: candB, prefix: 'skills/a',
+      expectedPathRevision: pathRev as VersionId, metadata: 'B',
+    };
+    owned.startB(() => storeB.publish(inputB));
+    try {
+      await owned.waitForBArrival();
+      await options.afterArrival?.();
+      const rA = await storeA.publish(inputA);
+      expect(rA.kind).toBe('published');
+      await options.afterA?.();
+    } finally {
+      owned.releaseB();
+    }
+    const resultB = await owned.resultB();
+    expect(resultB).toEqual({ kind: 'conflict', current: f.published() as VersionId, retainedCandidate: candB });
+    expect(git(f.repositoryDir, 'show', `${f.published()}:skills/a/SKILL.md`)).toBe('A');
+    const replay = await storeB.publish(inputB);
+    expect(replay).toEqual(resultB);
   }
 
   it('首发发布成功：ref 原子推进、parent=旧 published、候选子树进入、operation-id 入提交信息', async () => {
@@ -172,44 +296,132 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     expect(f.events.some(([t]) => t === 'snapshot_version_publish_conflict')).toBe(true);
   });
 
-  it('屏障确定性并发：B 在 CAS 前被 A 抢先 → B conflict；同 operationId 重放同一冲突结果', async () => {
-    const f = await makeFixture();
-    const { pathRev } = await f.seed('skills/a', { 'skills/a/SKILL.md': 'v1\n' }, 'seed-bar');
-    const base = f.published();
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
+  it('屏障确定性并发：B 在 CAS 前被 A 抢先 → B conflict；同 operationId 重放同一冲突结果', async context => {
+    const resource = createScopedTempDirSync('snapshot-publish-case-');
+    const value = await runPublishCase(context, resource, async owned => {
+      await runManagedRace(owned);
+      return 'managed-race';
+    });
+    expect(value).toBe('managed-race');
+    expect(fsSync.existsSync(resource.dir)).toBe(false);
+  });
 
-    let bArrived!: () => void;
-    const bArrivedPromise = new Promise<void>(resolve => { bArrived = resolve; });
-    let releaseB!: () => void;
-    const releaseBPromise = new Promise<void>(resolve => { releaseB = resolve; });
-    const barrierExec = (async (file: string, args: string[], opts: unknown) => {
-      const mIndex = args.indexOf('-m');
-      if (args.includes('commit-tree') && mIndex >= 0 && String(args[mIndex + 1]).startsWith('publish ')) {
-        bArrived();
-        await releaseBPromise;
-      }
-      return realExec(file as 'git', args, opts as never);
-    }) as typeof realExec;
+  it('真实发布边界：B 提前失败立即传播，不等待 runner 超时', async context => {
+    await withInjectedFaultHost(async ({ runRoot }) => {
+      const primary = new Error('B Git failed before arrival');
+      const resource = createScopedTempDirSync('snapshot-publish-early-b-');
+      const error = await captureError(runPublishCase(context, resource, async owned => {
+        await runManagedRace(owned, { beforeBBarrier() { throw primary; } });
+      }));
+      expect(error).toBe(primary);
+      expect(fsSync.existsSync(resource.dir)).toBe(true);
+      expect(retentionRecords(runRoot).some(event => event.code === 'test_failed')).toBe(true);
+    });
+  });
 
-    const storeA = await f.makeStore();
-    const storeB = await f.makeStore(barrierExec);
-    const { candidate: candA } = await f.beginEdit(base as VersionId, 'barA', { 'skills/a/SKILL.md': 'A\n' });
-    const { candidate: candB } = await f.beginEdit(base as VersionId, 'barB', { 'skills/a/SKILL.md': 'B\n' });
+  it('真实发布边界：A 抛错与断言失败都释放并收束 B', async context => {
+    for (const mode of ['publish', 'assertion'] as const) {
+      await withInjectedFaultHost(async () => {
+        const primary = new Error(`A ${mode} failed`);
+        const resource = createScopedTempDirSync(`snapshot-publish-a-${mode}-`);
+        let bSettled = false;
+        const error = await captureError(runPublishCase(context, resource, async owned => {
+          await runManagedRace(owned, {
+            makeAExec: () => async (file, args, execOptions) => {
+              const m = args.indexOf('-m');
+              if (mode === 'publish' && args.includes('commit-tree') && m >= 0
+                && String(args[m + 1]).startsWith('publish ')) throw primary;
+              return owned.exec(file, args, execOptions);
+            },
+            afterBBarrier() { bSettled = true; },
+            async afterA() { if (mode === 'assertion') throw primary; },
+          });
+        }));
+        expect(error).toBe(primary);
+        expect(bSettled).toBe(true);
+        expect(fsSync.existsSync(resource.dir)).toBe(true);
+      });
+    }
+  });
 
-    let resultB: PublishResult | undefined;
-    const pB = storeB.publish({ operationId: 'pub-barB', candidate: candB, prefix: 'skills/a', expectedPathRevision: pathRev as VersionId, metadata: 'B' })
-      .then(r => { resultB = r; });
-    await bArrivedPromise; // B 已组合完毕、悬在 CAS 前
-    const rA = await storeA.publish({ operationId: 'pub-barA', candidate: candA, prefix: 'skills/a', expectedPathRevision: pathRev as VersionId, metadata: 'A' });
-    expect(rA.kind).toBe('published');
-    releaseB();
-    await pB;
+  it('真实发布边界：A/B 双错保留两个原始 cause', async context => {
+    await withInjectedFaultHost(async ({ runRoot }) => {
+      const primary = new Error('A real Git injection failed');
+      const secondary = new Error('B real Git injection failed');
+      const resource = createScopedTempDirSync('snapshot-publish-double-fault-');
+      const error = await captureError(runPublishCase(context, resource, async owned => {
+        await runManagedRace(owned, {
+          makeAExec: () => async (file, args, execOptions) => {
+            const m = args.indexOf('-m');
+            if (args.includes('commit-tree') && m >= 0 && String(args[m + 1]).startsWith('publish ')) throw primary;
+            return owned.exec(file, args, execOptions);
+          },
+          afterBBarrier() { throw secondary; },
+        });
+      }));
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toContain(primary);
+      expect((error as AggregateError).errors).toContain(secondary);
+      expect((error as AggregateError).errors[0]).toBe(primary);
+      expect(retentionRecords(runRoot).some(event => event.code === 'test_failed')).toBe(true);
+    });
+  });
 
-    expect(resultB).toEqual({ kind: 'conflict', current: f.published() as VersionId, retainedCandidate: candB });
-    expect(git(f.repositoryDir, 'show', `${f.published()}:skills/a/SKILL.md`)).toBe('A');
-    // 同 operationId 重放同一冲突结果
-    const replay = await storeB.publish({ operationId: 'pub-barB', candidate: candB, prefix: 'skills/a', expectedPathRevision: pathRev as VersionId, metadata: 'B' });
-    expect(replay).toEqual(resultB);
+  it('真实取消：B 屏障、A 在途 Git、释放后 B 在途 Git 均有界终态且拒绝新进程', async context => {
+    for (const stage of ['barrier', 'A', 'B'] as const) {
+      await withInjectedFaultHost(async ({ runRoot }) => {
+        const controller = new AbortController();
+        const cancellation = new Error(`cancel at ${stage}`);
+        const identities: ExecutionIdentity[] = [];
+        let probeIdentity: ExecutionIdentity | undefined;
+        let identityCountAtCancel = 0;
+        const resource = createScopedTempDirSync(`snapshot-publish-cancel-${stage}-`);
+        const managedContext: Pick<TestContext, 'signal' | 'onTestFinished'> = {
+          signal: controller.signal,
+          onTestFinished: context.onTestFinished,
+        };
+        const error = await captureError(runPublishCase(managedContext, resource, async owned => {
+          const startProbe = (): ReturnType<typeof owned.exec> => owned.exec(
+            'git', ['hash-object', '--stdin'],
+            {
+              cwd: owned.dir,
+              onExecutionIdentity(identity) {
+                probeIdentity = identity;
+                identityCountAtCancel = identities.length + 1;
+                controller.abort(cancellation);
+              },
+            },
+          );
+          await runManagedRace(owned, {
+            onExecIdentity: identity => { identities.push(identity); },
+            async afterArrival() {
+              if (stage === 'barrier') {
+                identityCountAtCancel = identities.length;
+                controller.abort(cancellation);
+              }
+            },
+            makeAExec: () => async (file, args, execOptions) => {
+              const m = args.indexOf('-m');
+              if (stage === 'A' && args.includes('commit-tree') && m >= 0
+                && String(args[m + 1]).startsWith('publish ')) return startProbe();
+              return owned.exec(file, args, execOptions);
+            },
+            async afterBBarrier() { if (stage === 'B') await startProbe(); },
+          });
+        }));
+        expect(error).toBeDefined();
+        expect(fsSync.existsSync(resource.dir)).toBe(true);
+        if (stage === 'barrier') expect(probeIdentity).toBeUndefined();
+        else {
+          expect(probeIdentity).toBeDefined();
+          const raw = fsSync.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8');
+          expect(raw).toContain('"status":"gone"');
+          expect(raw).toContain(`"leaderPid":${probeIdentity!.leaderPid}`);
+          expect(raw).not.toContain('unconfirmed_process_group');
+        }
+        expect(identities.length + (probeIdentity === undefined ? 0 : 1)).toBe(identityCountAtCancel);
+      });
+    }
   });
 
   it('反向：不同路径 winner 不被整树覆盖——双方均发布，另一方子树原样保留', async () => {
@@ -355,6 +567,88 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
       ).rejects.toMatchObject({ kind: 'invalid_argument' });
     }
   });
+
+  it('真实 inner Vitest 超时：pending scope 依次阻止 cleanup、global teardown 与 stale reclaim', async context => {
+    await withInjectedFaultHost(async ({ runRoot }) => {
+      const runnerHost = path.join(runRoot, 'inner-runner-host');
+      fsSync.mkdirSync(runnerHost);
+      const repoRoot = path.resolve(__dirname, '../../..');
+      const require = createRequire(import.meta.url);
+      const cli = path.join(path.dirname(require.resolve('vitest/package.json')), 'vitest.mjs');
+      const child = await runChildProcess(
+        process.execPath,
+        [
+          cli, 'run', '--config', path.join(repoRoot, '.config/vitest.config.ts'),
+          'tests/foundation/snapshot/version-publish.test.ts', '-t', INNER_TIMEOUT_TITLE,
+        ],
+        {
+          cwd: repoRoot,
+          env: {
+            ...process.env,
+            CHESTNUT_HOST_TMPDIR: runnerHost,
+            CHESTNUT_PUBLISH_CASE_INNER_TIMEOUT: '1',
+          },
+          timeoutMs: INNER_RUNNER_TIMEOUT_MS,
+          signal: context.signal,
+        },
+      );
+      const output = `${child.stdout}\n${child.stderr}`;
+      expect(child.status, output).toBe(1);
+      expect(child.directChild).toMatchObject({ state: 'exited', status: 1 });
+      expect(child.stdio).toBe('closed');
+      expect(child.outputTruncated).toBe(false);
+      expect(output).toContain('Test timed out in 100ms');
+      const failed = output.split('\n').filter(line => line.includes('×'));
+      expect(failed, output).toHaveLength(1);
+      expect(failed[0]).toContain(INNER_TIMEOUT_TITLE);
+
+      const runRoots = fsSync.readdirSync(runnerHost).filter(name => name.startsWith('chestnut-run-'));
+      expect(runRoots).toHaveLength(1);
+      const innerRunRoot = path.join(runnerHost, runRoots[0]);
+      const caseDirs = fsSync.readdirSync(innerRunRoot).filter(name => name.startsWith('snapshot-publish-runner-'));
+      expect(caseDirs).toHaveLength(1);
+      const sentinel = path.join(innerRunRoot, caseDirs[0], 'sentinel.txt');
+      expect(fsSync.readFileSync(sentinel, 'utf8')).toBe('pending body evidence');
+      const observation = JSON.parse(fsSync.readFileSync(
+        path.join(innerRunRoot, 'publish-case-consumer.json'), 'utf8',
+      )) as Record<string, unknown>;
+      expect(observation).toMatchObject({
+        aborted: true,
+        afterEach: true,
+        cleanupPreserved: true,
+        sentinel: true,
+      });
+      expect(fsSync.readFileSync(path.join(innerRunRoot, RETENTION_RECORD_FILENAME), 'utf8'))
+        .toContain('unconfirmed_process_group');
+
+      const stale = new Date(Date.now() - STALE_RUN_ROOT_AGE_MS);
+      fsSync.utimesSync(innerRunRoot, stale, stale);
+      reclaimStaleRunRoots(runnerHost, 'phase2260-next-invocation');
+      expect(fsSync.readFileSync(sentinel, 'utf8')).toBe('pending body evidence');
+    });
+  });
+
+  it.runIf(process.env.CHESTNUT_PUBLISH_CASE_INNER_TIMEOUT === '1')(INNER_TIMEOUT_TITLE, async context => {
+    const resource = createScopedTempDirSync('snapshot-publish-runner-');
+    context.signal.addEventListener('abort', () => { innerAbortObserved = true; }, { once: true });
+    await runPublishCase(context, resource, async owned => {
+      fsSync.writeFileSync(path.join(owned.dir, 'sentinel.txt'), 'pending body evidence');
+      context.onTestFinished(async () => {
+        await cleanupTempDir(owned.dir);
+        const observation = {
+          aborted: innerAbortObserved,
+          afterEach: innerAfterEachObserved,
+          cleanupPreserved: fsSync.existsSync(owned.dir),
+          sentinel: fsSync.existsSync(path.join(owned.dir, 'sentinel.txt')),
+        };
+        fsSync.writeFileSync(
+          path.join(process.env.CHESTNUT_RUN_ROOT!, 'publish-case-consumer.json'),
+          JSON.stringify(observation),
+        );
+      });
+      await new Promise<void>(() => {});
+    }, { drainMs: INNER_DRAIN_MS });
+  }, INNER_TEST_TIMEOUT_MS);
 
   it('metadata 原文随 prepare 持久化：记录原文与 hash 自洽，发布提交携带 metadata-sha256（phase 1920）', async () => {
     const f = await makeFixture();
