@@ -122,7 +122,6 @@ export async function runPublishCase<T>(
   let finalized = false;
   let reported = false;
   let sealed = false;
-  let allowBDrain = false;
   let externalAbort: unknown;
   let finalizerPromise: Promise<Outcome<T>> | undefined;
   let resolveCompletion!: (outcome: Outcome<T>) => void;
@@ -207,7 +206,8 @@ export async function runPublishCase<T>(
 
   const throwIfStopped = (): void => {
     if (externalAbort !== undefined) throw externalAbort;
-    if (sealed && !allowBDrain) throw new Error('Publish case is sealed; no new work may start');
+    controller.signal.throwIfAborted();
+    if (sealed) throw new Error('Publish case is sealed; no new work may start');
   };
 
   const releaseB = (): void => {
@@ -333,15 +333,11 @@ export async function runPublishCase<T>(
       }
     }
 
-    const mustCancel = initialBody === undefined || externalAbort !== undefined
-      || (initialBody.ok && errors.length > 0);
-    allowBDrain = initialBody !== undefined && !initialBody.ok && externalAbort === undefined;
     seal();
-    if (mustCancel) {
-      if (!controller.signal.aborted) controller.abort(externalAbort ?? combine(errors));
+    if (errors.length > 0 && !controller.signal.aborted) {
+      controller.abort(externalAbort ?? combine(errors));
     }
     await drain(errors);
-    allowBDrain = false;
 
     const finalBody = bodyTask?.outcome;
     if (finalBody !== undefined && !finalBody.ok) addError(errors, finalBody.error);
@@ -408,7 +404,9 @@ export async function runPublishCase<T>(
     if (externalAbort === undefined) externalAbort = abortReason(context.signal);
     seal();
     if (!controller.signal.aborted) controller.abort(externalAbort);
-    void finalizer();
+    // A synchronous identity callback may abort while startExec is returning.
+    // Let controlledExec register that already-created handle before draining.
+    queueMicrotask(() => { void finalizer(); });
   };
 
   context.onTestFinished(async () => {

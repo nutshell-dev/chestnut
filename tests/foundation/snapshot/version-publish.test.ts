@@ -74,6 +74,58 @@ function retentionRecords(runRoot: string): Array<Record<string, unknown>> {
     .split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
 }
 
+interface ScopeTaskEvidence {
+  id: number;
+  actor: 'body' | 'B' | 'exec';
+  status: 'pending' | 'fulfilled' | 'rejected';
+  identity?: ExecutionIdentity;
+  termination?: { status: 'gone' | 'still_alive' | 'indeterminate' };
+  error?: unknown;
+}
+
+function retainedScope(runRoot: string, scopeId: string): Record<string, unknown> {
+  const retained = retentionRecords(runRoot).find(event => event.id === scopeId
+    && event.type === 'scope_retained');
+  if (retained === undefined) throw new Error(`Missing retained scope ${scopeId}`);
+  return retained;
+}
+
+function resolveRetentionRef(value: unknown, root: Record<string, unknown>): unknown {
+  if (typeof value !== 'object' || value === null || !('$ref' in value)) return value;
+  const reference = (value as { $ref?: unknown }).$ref;
+  if (typeof reference !== 'string' || !reference.startsWith('$.')) throw new Error('Malformed retention reference');
+  let target: unknown = root;
+  for (const key of reference.slice(2).split('.')) {
+    if (typeof target !== 'object' || target === null) throw new Error(`Broken retention reference ${reference}`);
+    target = Array.isArray(target)
+      ? target[Number(key)]
+      : (target as Record<string, unknown>)[key];
+  }
+  return target;
+}
+
+function retainedTasks(runRoot: string, scopeId: string): ScopeTaskEvidence[] {
+  const retained = retainedScope(runRoot, scopeId);
+  const evidence = retained.evidence;
+  if (typeof evidence !== 'object' || evidence === null || !Array.isArray(
+    (evidence as Record<string, unknown>).tasks,
+  )) throw new Error(`Retained scope ${scopeId} has no task evidence`);
+  const tasks = (evidence as { tasks: unknown[] }).tasks;
+  for (const task of tasks) {
+    if (typeof task !== 'object' || task === null || !('id' in task) || !('actor' in task) || !('status' in task)) {
+      throw new Error('Malformed task evidence');
+    }
+  }
+  return tasks.map(value => {
+    const task = value as Record<string, unknown>;
+    return {
+      ...task,
+      identity: resolveRetentionRef(task.identity, retained),
+      termination: resolveRetentionRef(task.termination, retained),
+    } as ScopeTaskEvidence;
+  });
+}
+
 async function captureError(action: Promise<unknown>): Promise<unknown> {
   try { await action; } catch (error) { return error; }
   throw new Error('Expected the managed publish case to reject');
@@ -319,12 +371,11 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     });
   });
 
-  it('真实发布边界：A 抛错与断言失败都释放并收束 B', async context => {
+  it('真实发布边界：A 抛错与断言失败都停止并收束 B', async context => {
     for (const mode of ['publish', 'assertion'] as const) {
-      await withInjectedFaultHost(async () => {
+      await withInjectedFaultHost(async ({ runRoot }) => {
         const primary = new Error(`A ${mode} failed`);
         const resource = createScopedTempDirSync(`snapshot-publish-a-${mode}-`);
-        let bSettled = false;
         const error = await captureError(runPublishCase(context, resource, async owned => {
           await runManagedRace(owned, {
             makeAExec: () => async (file, args, execOptions) => {
@@ -333,12 +384,18 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
                 && String(args[m + 1]).startsWith('publish ')) throw primary;
               return owned.exec(file, args, execOptions);
             },
-            afterBBarrier() { bSettled = true; },
             async afterA() { if (mode === 'assertion') throw primary; },
           });
         }));
-        expect(error).toBe(primary);
-        expect(bSettled).toBe(true);
+        const causes = error instanceof AggregateError ? error.errors : [error];
+        expect(causes[0]).toBe(primary);
+        if (error instanceof AggregateError) expect(error.cause).toBe(primary);
+        const tasks = retainedTasks(runRoot, resource.retention.id);
+        expect(tasks.filter(task => task.status === 'pending')).toEqual([]);
+        expect(['fulfilled', 'rejected']).toContain(tasks.find(task => task.actor === 'B')?.status);
+        for (const task of tasks.filter(task => task.termination !== undefined)) {
+          expect(task.termination?.status).toBe('gone');
+        }
         expect(fsSync.existsSync(resource.dir)).toBe(true);
       });
     }
@@ -349,21 +406,62 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
       const primary = new Error('A real Git injection failed');
       const secondary = new Error('B real Git injection failed');
       const resource = createScopedTempDirSync('snapshot-publish-double-fault-');
+      let markBFaulted!: () => void;
+      const bFaulted = new Promise<void>(resolve => { markBFaulted = resolve; });
       const error = await captureError(runPublishCase(context, resource, async owned => {
         await runManagedRace(owned, {
           makeAExec: () => async (file, args, execOptions) => {
             const m = args.indexOf('-m');
-            if (args.includes('commit-tree') && m >= 0 && String(args[m + 1]).startsWith('publish ')) throw primary;
+            if (args.includes('commit-tree') && m >= 0 && String(args[m + 1]).startsWith('publish ')) {
+              owned.releaseB();
+              await bFaulted;
+              throw primary;
+            }
             return owned.exec(file, args, execOptions);
           },
-          afterBBarrier() { throw secondary; },
+          afterBBarrier() { markBFaulted(); throw secondary; },
         });
       }));
       expect(error).toBeInstanceOf(AggregateError);
       expect((error as AggregateError).errors).toContain(primary);
       expect((error as AggregateError).errors).toContain(secondary);
       expect((error as AggregateError).errors[0]).toBe(primary);
+      expect((error as AggregateError).cause).toBe(primary);
+      const tasks = retainedTasks(runRoot, resource.retention.id);
+      expect(tasks.filter(task => task.status === 'pending')).toEqual([]);
+      expect(tasks.find(task => task.actor === 'B')?.status).toBe('rejected');
       expect(retentionRecords(runRoot).some(event => event.code === 'test_failed')).toBe(true);
+    });
+  });
+
+  it('真实内部失败：已登记 Git 收到主因取消，停止后拒绝新进程', async context => {
+    await withInjectedFaultHost(async ({ runRoot }) => {
+      const primary = new Error('internal failure must cancel real Git');
+      const resource = createScopedTempDirSync('snapshot-publish-internal-cancel-');
+      const identities: ExecutionIdentity[] = [];
+      let ownedCase: PublishCase | undefined;
+      let observedProbe: Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }> | undefined;
+      const error = await captureError(runPublishCase(context, resource, async owned => {
+        ownedCase = owned;
+        observedProbe = owned.exec('git', ['hash-object', '--stdin'], {
+          cwd: owned.dir,
+          onExecutionIdentity(identity) { identities.push(identity); },
+        }).then(value => ({ ok: true as const, value }), error => ({ ok: false as const, error }));
+        throw primary;
+      }));
+      expect(error).toBe(primary);
+      expect(identities).toHaveLength(1);
+      const probe = await observedProbe;
+      expect(probe?.ok).toBe(false);
+      if (probe?.ok === false) {
+        expect(probe.error).toMatchObject({ termination: { status: 'gone', trigger: 'abort' } });
+      }
+      const tasks = retainedTasks(runRoot, resource.retention.id);
+      const exec = tasks.find(task => task.actor === 'exec');
+      expect(exec).toMatchObject({ status: 'rejected', identity: identities[0], termination: { status: 'gone' } });
+      const refused = await captureError(ownedCase!.exec('git', ['status'], { cwd: resource.dir }));
+      expect(refused).toBe(primary);
+      expect(identities).toHaveLength(1);
     });
   });
 
