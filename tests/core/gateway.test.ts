@@ -326,14 +326,20 @@ describe('Gateway', () => {
     expect(interruptFn).toHaveBeenCalledTimes(2);
   });
 
-  it('can be called again after failed stop due to reader error', async () => {
+  it('returns typed reader failure and joins repeated stop without redoing transport close', async () => {
     gateway = await createGateway(createOnlineInput());
 
     streamStub.lastReader!.stop = vi.fn().mockRejectedValueOnce(new Error('EIO'));
 
-    await expect(gateway.stop()).rejects.toThrow();
-    await gateway.stop();
-    expect(transport.close).toHaveBeenCalled();
+    const first = await gateway.stop();
+    const repeated = await gateway.stop();
+    expect(first.work).toBe('unknown');
+    expect(first.failures).toEqual([
+      expect.objectContaining({ stage: 'reader.stop', error: 'EIO', workRef: 'streamReader' }),
+    ]);
+    expect(repeated).toBe(first);
+    expect(transport.close).toHaveBeenCalledTimes(1);
+    expect(streamStub.lastReader!.stop).toHaveBeenCalledTimes(1);
   });
 
   it('drops connection on null JSON message', async () => {

@@ -44,16 +44,40 @@ export interface GatewayInput {
   getInitialOffset?: () => number;
 }
 
+/** A single cleanup failure, retained without turning expected shutdown errors into rejections. */
+export interface GatewayStopFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
+/** A point-in-time or final observation of the one Gateway stop operation. */
+export interface GatewayStopObservation {
+  readonly observedAt: string;
+  readonly work: 'active' | 'quiesced' | 'unknown';
+  readonly pending: readonly string[];
+  readonly failures: readonly GatewayStopFailure[];
+  readonly recoveryRefs: readonly string[];
+}
+
+/** The shared completion and non-I/O snapshot for one Gateway stop operation. */
+export interface GatewayStopHandle {
+  snapshot(): GatewayStopObservation;
+  readonly completion: Promise<GatewayStopObservation>;
+}
+
 /**
  * Gateway interface — 外部客户端 ↔ 内部系统 的实时交互门面。
  *
  * 派生状态不持久化：connections、lastInterruptTs 重启后从事件流自然重建。
  */
 export interface Gateway {
-  /** Start：绑 transport 回调、构造并启动 StreamReader。重复调用 throw。offline 下 no-op。 */
+  /** Start：绑 transport 回调、构造并启动 StreamReader。关闭开始后不可重启。 */
   start(): Promise<void>;
-  /** Stop：先停 reader，再 drop 连接，最后 close transport。idempotent。 */
-  stop(): Promise<void>;
+  /** 同步封闭业务准入并启动唯一一次清理；重复调用返回同一 handle。 */
+  requestStop(): GatewayStopHandle;
+  /** 加入 requestStop 的同一 completion，清理失败通过 observation 交付。 */
+  stop(): Promise<GatewayStopObservation>;
 }
 
 // ---------------------------------------------------------------------------
