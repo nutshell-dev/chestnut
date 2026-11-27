@@ -35,6 +35,10 @@ function isAlivePid(pid: number): boolean {
   }
 }
 
+function quotePosixPath(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
 describe('exec tool real timeout', () => {
   let tempDir: string;
   let mockFs: NodeFileSystem;
@@ -42,7 +46,7 @@ describe('exec tool real timeout', () => {
   let auditEvents: Array<[string, ...(string | number)[]]>;
 
   beforeEach(async () => {
-    tempDir = await createTempDir();
+    tempDir = await createTempDir("exec-timeout '");
     await fs.mkdir(path.join(tempDir, 'clawspace'), { recursive: true });
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     const outboxWriter: OutboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
@@ -85,7 +89,7 @@ describe('exec tool real timeout', () => {
     const pidFile = path.join(tempDir, 'clawspace', 'sleep.pid');
     const tool = createExecTool();
     const result = await tool.execute({
-      command: `sleep 30 & echo $! > ${pidFile}; wait`,
+      command: `sleep 30 & echo $! > ${quotePosixPath(pidFile)}; wait`,
       timeoutMs: REAL_EXEC_TIMEOUT_MS,
     }, ctx);
 
@@ -116,7 +120,7 @@ describe('exec tool real timeout', () => {
 
     const result = await executor.execute({
       toolName: 'exec',
-      args: { command: `sleep 30 & echo $! > ${pidFile}; wait` },
+      args: { command: `sleep 30 & echo $! > ${quotePosixPath(pidFile)}; wait` },
       ctx,
       timeoutMs: REAL_EXEC_TIMEOUT_MS,
     });
