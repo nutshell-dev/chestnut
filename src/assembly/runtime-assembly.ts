@@ -46,6 +46,8 @@ import { createExecWithHandle, EXEC_TOOL_NAME, EXEC_ASYNC_MIGRATION } from '../f
 import { createToolExecutor } from '../foundation/tools/index.js';
 import { ASYNC_EXEC_SOFT_TIMEOUT_MS } from '../core/async-task-system/index.js';
 import { createAntiSelfKillGuard } from './anti-self-kill.js';
+import type { AssemblyRollback } from './rollback.js';
+import { AssemblyConstructionError } from './construction-failure.js';
 // Phase 1396 Step E: EventLoop 执行停滞恢复的 probe/sink 组装（事实源 + Step D narrow sink）
 import { listActiveContracts, getActiveContractTimestamp, makeContractId, readContractTerminalFact } from '../core/contract/index.js';
 import { EventLoop, readStreamExecutionActivityMs, readStreamToolCallActivityMs } from '../core/event-loop/index.js';
@@ -56,6 +58,7 @@ interface RuntimeAssemblyInput {
   core: CoreInfraOutput;
   business: BusinessSysOutput;
   config: AssembleConfig;
+  rollback: AssemblyRollback;
 }
 
 interface RuntimeAssemblyOutput {
@@ -70,7 +73,7 @@ interface RuntimeAssemblyOutput {
 export async function createRuntimeAssembly(
   input: RuntimeAssemblyInput,
 ): Promise<RuntimeAssemblyOutput> {
-  const { core, business, config } = input;
+  const { core, business, config, rollback } = input;
   const { clawDir, identity, clawId } = config;
   const isMotion = identity === 'motion';
   const {
@@ -83,6 +86,7 @@ export async function createRuntimeAssembly(
     inboxReader, formatterRegistry, guidanceRegistry,
   } = business;
 
+  try {
   // --- Snapshot（phase155B 已搬，但需保证在 Runtime 之前） ---
   // phase 1445 Step D（裁定②）：init 内化进 createSnapshot 工厂；init 失败由工厂抛错
   // （message 含 `Snapshot.init failed` 标记），并入本 catch（phase=construct、reason 含 init 字样）。
@@ -290,6 +294,24 @@ export async function createRuntimeAssembly(
     throw new Error(`Assembly: Runtime construct failed: ${formatErr(e)}`, { cause: e });
   }
 
+  // Runtime now exclusively owns ATS/Contract/LLM stop and final LLM release.
+  rollback.register('runtime', {
+    created: true,
+    requestWorkStop: () => runtime.requestStop(),
+    release: {
+      kind: 'close',
+      resource: 'llm',
+      close: async () => {
+        const outcome = await runtime.stop();
+        return { resource: { ...outcome.llm }, failures: outcome.failures };
+      },
+    },
+    dependsOn: ['cron_runner', 'gateway', 'contract_bridge'],
+  });
+  rollback.handoff('task_system', 'runtime');
+  rollback.handoff('contract_manager', 'runtime');
+  rollback.handoff('llm', 'runtime');
+
   // shadow tool — 依赖 Runtime.getCallerSnapshot（L4 turn state 快照）
   // 必须在 runtime 创建后注册，不能提前（runtime 尚未存在）
   mainRegistry.register(createShadowTool({
@@ -350,4 +372,7 @@ export async function createRuntimeAssembly(
   await eventLoop.initialize();
 
   return { snapshot, streamWriter, runtime, executionRecovery, eventLoop };
+  } catch (e) {
+    throw new AssemblyConstructionError(e, rollback.run());
+  }
 }
