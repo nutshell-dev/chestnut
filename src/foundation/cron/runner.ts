@@ -93,6 +93,27 @@ export interface CronJobGlobalConfig<JobName extends string> {
   };
 }
 
+export interface CronStopFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
+export interface CronStopObservation {
+  readonly observedAt: string;
+  readonly work: 'active' | 'quiesced' | 'unknown';
+  readonly pending: readonly string[];
+  readonly failures: readonly CronStopFailure[];
+  /** Cron 不伪造业务持久任务；业务恢复仍由 handler 自有 artifact 负责。 */
+  readonly recoveryRefs: readonly string[];
+}
+
+export interface CronStopHandle {
+  snapshot(): CronStopObservation;
+  /** 只在真实 handler、错误记录和 runner 收尾结束后完成，不受 stop() 的观察期限影响。 */
+  readonly completion: Promise<CronStopObservation>;
+}
+
 /**
  * Cron handler timeout 后视为 stuck 的 tick 阈值.
  * Derivation: timeout 后 10 ticks（≈ 10s @ 1s cron tick）仍 cancelling 视为 handler 永挂;
@@ -101,11 +122,36 @@ export interface CronJobGlobalConfig<JobName extends string> {
  */
 const CANCELLING_STUCK_TICKS = 10;
 
+interface CronWork {
+  readonly job: string;
+  readonly runKey: string;
+  readonly ref: string;
+  readonly startTs: number;
+  readonly failures: CronStopFailure[];
+  handlerPromise: Promise<void> | null;
+  controller: AbortController | null;
+  timeoutTimer: ReturnType<typeof setTimeout> | undefined;
+  timeoutFiredAt: number;
+  timedOut: boolean;
+  stopObservationExpired: boolean;
+  done: boolean;
+  unknown: boolean;
+}
+
+interface CronStopState {
+  readonly works: readonly CronWork[];
+  readonly failures: CronStopFailure[];
+  readonly handle: CronStopHandle;
+  readonly resolveCompletion: (observation: CronStopObservation) => void;
+  remaining: number;
+  finalObservation: CronStopObservation | null;
+}
+
 /**
  * Cron 调度器、**stateless** 设计（D4 显式豁免、详 `design/modules/l2a_cron.md §4`）。
  *
  * 所有运行时状态（`lastRunKey`、`running`、`cancelling`、`cancellingTicks`、
- * `inflightPromises`、`_initialScanDone` 等）在**进程内存**、**0 磁盘 artifact**。
+ * `inflightWork`、`_initialScanDone` 等）在**进程内存**、**0 磁盘 artifact**。
  *
  * Daemon 重启行为：
  * - `lastRunKey` 重置 → 重启时刻跨 daily 目标的 job 会重新触发（去重靠新累积 lastRunKey）
@@ -126,10 +172,11 @@ export class CronRunner {
   private running = new Set<string>();            // 防止同一 job 重叠执行
   private cancelling = new Set<string>();         // timeout 已发但 handler 真 settle 前的二态
   private cancellingTicks = new Map<string, number>(); // job → tick 计数（cancelling 期间）
-  // phase 793 (audit-2026-05-14 P0.22): inflight Promise tracking 加 stop 时 drain
-  // 防 cronRunner.stop 后 dream-trigger 30min handler 撞 runtime.stop 的 llm.close
-  // phase 1210: Map 替 Set 带 job tag（post-mortem 可分 job）
-  private inflightPromises = new Map<Promise<unknown>, { job: string; runKey: string; startTs: number }>();
+  // 先登记 CronWork，再调用 handler；raw Promise 与 runner 收尾共用同一槽。
+  private inflightWork = new Map<string, CronWork>();
+  private stopState: CronStopState | null = null;
+  // 登记失败时 handler 尚未启动，槽无法进入 inflightWork；失败仍须由后续 stop 观察。
+  private unaffiliatedFailures: CronStopFailure[] = [];
   // phase 946 (audit-2026-05-15 gap.7): AbortController for handler cooperative cancellation
   private abortController = new AbortController();
   // phase 1232 r132 C: per-job AbortController for真 abort on timeout / stuck
@@ -145,78 +192,107 @@ export class CronRunner {
     private readonly sink: CronEventSink,
   ) {}
 
-  /** 启动调度器，tickIntervalMs 决定检查粒度（默认 1 秒） */
+  /** 启动调度器，tickIntervalMs 决定检查粒度（默认 1 秒）；关闭请求后永久封闭。 */
   start(tickIntervalMs = CRON_TICK_INTERVAL_MS): void {
-    if (this.timer) return;
+    if (this._stopped || this.timer) return;
     this.timer = setInterval(() => this.tick(), tickIntervalMs);
     this.sink.write(CRON_AUDIT_EVENTS.RUNNER_STARTED, `jobs=${this.jobs.length}`);
   }
 
-  // phase 793: sync → async + drain inflight handlers with cap timeout 30s
-  // mirror runtime.stop 的 taskSystem.shutdown(30_000) cap 一致
-  async stop(drainTimeoutMs = 30_000): Promise<void> {
-    // phase 545: 幂等 guard、防 stop 二次调用重 drain
-    if (this._stopped) return;
+  /** 同步封闭准入并公布唯一完成句柄；这里不等待任何 handler。 */
+  requestStop(): CronStopHandle {
+    if (this.stopState) return this.stopState.handle;
     this._stopped = true;
+
+    const requestFailures: CronStopFailure[] = [];
     if (this.timer) {
-      clearInterval(this.timer);
+      try {
+        clearInterval(this.timer);
+      } catch (error) {
+        requestFailures.push({ stage: 'timer_clear', error: formatErr(error) });
+      }
       this.timer = null;
     }
 
-    // phase 946: signal handler cooperative abort (LLM call → fetch early reject)
-    // 在 drain 之前 abort、让 inflight handler 尽快 settle / drain 实际 < cap timeout
-    this.abortController.abort();
-    // phase 1232 r132 C: abort all per-job controllers on stop (shared 不替代 per-job)
-    for (const [, ctrl] of this._activeAbortControllers) {
-      ctrl.abort();
-    }
-    this._activeAbortControllers.clear();
+    const works = [...this.inflightWork.values()];
+    let resolveCompletion!: (observation: CronStopObservation) => void;
+    const completion = new Promise<CronStopObservation>(resolve => {
+      resolveCompletion = resolve;
+    });
+    let state!: CronStopState;
+    const handle: CronStopHandle = {
+      snapshot: () => this.snapshotStop(state),
+      completion,
+    };
+    state = {
+      works,
+      failures: requestFailures,
+      handle,
+      resolveCompletion,
+      remaining: works.filter(work => !work.done).length,
+      finalObservation: null,
+    };
+    // 必须在 abort 触发任何同步重入前发布同一 handle。
+    this.stopState = state;
 
-    // drain inflight handlers
-    if (this.inflightPromises.size > 0) {
-      const drainPromise = Promise.allSettled([...this.inflightPromises.keys()]);
-      let drainTimer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<'timeout'>(resolve =>
-        drainTimer = setTimeout(() => resolve('timeout'), drainTimeoutMs)
-      );
-      const winner = await Promise.race([drainPromise, timeoutPromise]);
-      if (drainTimer !== undefined) clearTimeout(drainTimer);
-      if (winner === 'timeout') {
-        this.sink.write(
-          CRON_AUDIT_EVENTS.RUNNER_DRAIN_TIMEOUT,
-          `running=${[...this.running].join(',')}`,
-          `timeout_ms=${drainTimeoutMs}`,
-        );
-        // Attach per-Promise late-settle audit on each remaining inflight
-        // (phase 867 r111 E fork: Sc.1 post-drain late-settle observability)
-        // Snapshot once — avoid concurrent delete from existing .then(_, _) cleanup
-        const stuckSnapshot = new Map(this.inflightPromises);
-        for (const [p, meta] of stuckSnapshot) {
-          p.then(
-            () => {
-              this.sink.write(
-                CRON_AUDIT_EVENTS.RUNNER_DRAIN_LATE_SETTLE,
-                `job=${meta.job}`,
-                `run_key=${meta.runKey}`,
-                `outcome=settled`,
-                `elapsed_ms=${Date.now() - meta.startTs}`,
-              );
-            },
-            err => {
-              this.sink.write(
-                CRON_AUDIT_EVENTS.RUNNER_DRAIN_LATE_SETTLE,
-                `job=${meta.job}`,
-                `run_key=${meta.runKey}`,
-                `outcome=err`,
-                `error=${formatErr(err)}`,
-              );
-            },
-          );
-        }
+    try {
+      this.abortController.abort();
+    } catch (error) {
+      // silent: shared abort failure is retained in the stop observation.
+      this.recordFailure('shared_abort', error);
+    }
+    for (const [jobName, controller] of this._activeAbortControllers) {
+      const work = works.find(candidate => candidate.job === jobName && !candidate.done);
+      try {
+        controller.abort();
+      } catch (error) {
+        // silent: handler abort failure is retained with its work reference.
+        this.recordFailure('handler_abort', error, work);
       }
     }
 
-    this.sink.write(CRON_AUDIT_EVENTS.RUNNER_STOPPED, `jobs=${this.jobs.length}`);
+    if (state.remaining === 0) this.completeStop(state);
+    return handle;
+  }
+
+  /** 有界观察同一次 requestStop；到期只返回快照，不解除真实 handler 的持有。 */
+  async stop(drainTimeoutMs = 30_000): Promise<CronStopObservation> {
+    const handle = this.requestStop();
+    const current = handle.snapshot();
+    if (current.work !== 'active') return current;
+
+    let drainTimer: ReturnType<typeof setTimeout> | undefined;
+    const timeoutPromise = new Promise<'timeout'>(resolve => {
+      drainTimer = setTimeout(() => resolve('timeout'), drainTimeoutMs);
+    });
+    let winner: CronStopObservation | 'timeout';
+    try {
+      winner = await Promise.race([handle.completion, timeoutPromise]);
+    } finally {
+      if (drainTimer !== undefined) clearTimeout(drainTimer);
+    }
+    if (winner !== 'timeout') return winner;
+
+    const state = this.stopState;
+    if (state) {
+      for (const work of state.works) {
+        if (!work.done) work.stopObservationExpired = true;
+      }
+    }
+    this.writeAudit(
+      CRON_AUDIT_EVENTS.RUNNER_DRAIN_TIMEOUT,
+      [`running=${[...this.running].join(',')}`, `timeout_ms=${drainTimeoutMs}`],
+      undefined,
+      'drain_timeout_audit',
+    );
+    this.writeAudit(
+      CRON_AUDIT_EVENTS.RUNNER_STOP_OBSERVATION,
+      this.observationColumns(handle.snapshot(), 'drain_timeout'),
+      undefined,
+      'stop_observation_audit',
+    );
+    // 若观察事件自身失败，返回结果也必须包含该失败。
+    return handle.snapshot();
   }
 
   /**
@@ -224,6 +300,7 @@ export class CronRunner {
    * 供测试用：手动触发一次检查（test 模拟 setInterval tick）
    */
   tick(): void {
+    if (this._stopped) return;
     const now = new Date();
     // Phase 1073: cancelling 中 job tick 计数仅用于 stuck 检测 + audit。
     // 关键：cancelling 不再因 tick 计数被删除；只有 handler Promise 真实 settle
@@ -259,140 +336,301 @@ export class CronRunner {
       this.lastRunKey.set(job.name, key);
       this.running.add(job.name);
 
-      let handlerPromise: Promise<void>;
+      const work: CronWork = {
+        job: job.name,
+        runKey: key,
+        ref: `job=${job.name};run_key=${key}`,
+        startTs: Date.now(),
+        failures: [],
+        handlerPromise: null,
+        controller: null,
+        timeoutTimer: undefined,
+        timeoutFiredAt: 0,
+        timedOut: false,
+        stopObservationExpired: false,
+        done: false,
+        unknown: false,
+      };
       try {
-        const jobController = new AbortController();
-        this._activeAbortControllers.set(job.name, jobController);
-        handlerPromise = job.handler(jobController.signal);
-      } catch (syncErr) {
-        handlerPromise = Promise.reject(syncErr);
-      }
-
-      // phase 793 (P0.22): track inflight for stop drain
-      this.inflightPromises.set(handlerPromise, { job: job.name, runKey: key, startTs: Date.now() });
-      handlerPromise.then(
-        () => { this.inflightPromises.delete(handlerPromise); },
-        () => { this.inflightPromises.delete(handlerPromise); },
-      );
-
-      if (job.timeoutMs === undefined) {
-        // 无 timeout 配置：保持原行为（兼容旧 job）
-        handlerPromise
-          .catch(err => {
-            this.sink.write(CRON_AUDIT_EVENTS.JOB_ERROR,
-              `job=${job.name}`,
-              `run_key=${key}`,
-              `error=${formatErr(err)}`,
-            );
-          })
-          .finally(() => {
-            this.running.delete(job.name);
-            this._activeAbortControllers.delete(job.name);
-          });
+        // 强制顺序：槽先对 requestStop 可见，再创建 controller / 调用 handler。
+        this.inflightWork.set(work.ref, work);
+      } catch (registrationError) {
+        this.recordFailure('handler_registration', registrationError, work);
+        this.writeAudit(
+          CRON_AUDIT_EVENTS.JOB_ERROR,
+          [`job=${job.name}`, `run_key=${key}`, `error=${formatErr(registrationError)}`, 'context=registration'],
+          work,
+          'job_error_audit',
+        );
+        this.attemptWork(work, 'handler_registration_cleanup', () => {
+          this.running.delete(job.name);
+        });
+        work.done = true;
+        this.unaffiliatedFailures.push(...work.failures);
         continue;
       }
 
-      // 有 timeout 配置：Promise.race + 强制清 running
-      let timedOut = false;
-      let timeoutFiredAt = 0;  // NEW phase 758
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const timeoutPromise = new Promise<void>((resolve) => {
-        timer = setTimeout(() => {
-          timedOut = true;
-          timeoutFiredAt = Date.now();  // NEW phase 758
-          this.sink.write(CRON_AUDIT_EVENTS.HANDLER_TIMEOUT,
-            `job=${job.name}`,
-            `run_key=${key}`,
-            `timeout_ms=${job.timeoutMs}`,
-          );
-          // timeout 时强制清 running + 置 cancelling / 让下 tick 自然重试（D1c 中断可恢复 + handler 幂等假设）
-          this.running.delete(job.name);
-          this.cancelling.add(job.name);
-          this.cancellingTicks.set(job.name, 0);
-          // phase 1232 r132 C: 真 abort handler signal (handler 若 cooperative respect 真 stop)
-          const ctrl = this._activeAbortControllers.get(job.name);
-          if (ctrl) {
-            ctrl.abort();
-            this.sink.write(
-              CRON_AUDIT_EVENTS.HANDLER_ABORTED,
-              `job=${job.name}`,
-              `run_key=${key}`,
-              'context=timeout',
-            );
-          }
-          resolve();
-        }, job.timeoutMs);
-      });
+      let handlerPromise: Promise<void>;
+      try {
+        const jobController = new AbortController();
+        work.controller = jobController;
+        this._activeAbortControllers.set(job.name, jobController);
+        handlerPromise = job.handler(jobController.signal);
+        work.handlerPromise = handlerPromise;
+      } catch (syncErr) {
+        // 同步 throw 与异步 reject 进入同一真实完成槽，且立即挂 rejection handler。
+        handlerPromise = Promise.reject(syncErr);
+        work.handlerPromise = handlerPromise;
+      }
 
-      // 独立钩子：late settle 清 cancelling / late error 必 audit（context=late_after_timeout / ζ 复用 JOB_ERROR）
-      handlerPromise.then(
-        () => {
-          if (timedOut) {
-            this.sink.write(  // NEW phase 758
-              CRON_AUDIT_EVENTS.JOB_LATE_SETTLED,
-              `job=${job.name}`,
-              `run_key=${key}`,
-              `late_settle_ms=${Date.now() - timeoutFiredAt}`,
-            );
-            this.cancelling.delete(job.name);
-            this.cancellingTicks.delete(job.name);
-            this._activeAbortControllers.delete(job.name);
-            // Phase 1080: handler 真实 settle 后从 stuckJobs 恢复，避免永久禁用
-            if (this.stuckJobs.has(job.name)) {
-              this.stuckJobs.delete(job.name);
-              this.sink.write(
-                CRON_AUDIT_EVENTS.HANDLER_RECOVERED_AFTER_STUCK,
-                `job=${job.name}`,
-                `run_key=${key}`,
-              );
-            }
-          }
-        },
-        err => {
-          if (timedOut) {
-            this.sink.write(CRON_AUDIT_EVENTS.JOB_ERROR,
-              `job=${job.name}`,
-              `run_key=${key}`,
-              `error=${formatErr(err)}`,
-              'context=late_after_timeout',
-            );
-            this.cancelling.delete(job.name);
-            this.cancellingTicks.delete(job.name);
-            this._activeAbortControllers.delete(job.name);
-            // Phase 1080: handler 真实 settle 后从 stuckJobs 恢复，避免永久禁用
-            if (this.stuckJobs.has(job.name)) {
-              this.stuckJobs.delete(job.name);
-              this.sink.write(
-                CRON_AUDIT_EVENTS.HANDLER_RECOVERED_AFTER_STUCK,
-                `job=${job.name}`,
-                `run_key=${key}`,
-              );
-            }
-          }
-          // 非 timedOut 时 race chain 路径已 audit JOB_ERROR / 此处不重 audit
+      if (job.timeoutMs !== undefined) {
+        const timeoutMs = job.timeoutMs;
+        try {
+          work.timeoutTimer = setTimeout(() => this.onJobTimeout(work, timeoutMs), timeoutMs);
+        } catch (timerError) {
+          // silent: timer setup failure is retained with the handler work observation.
+          this.recordFailure('handler_timeout_timer', timerError, work);
         }
-      );
+      }
 
-      Promise.race([
-        handlerPromise.then(() => 'settled' as const, err => ({ err })),
-        timeoutPromise.then(() => 'timeout' as const),
-      ])
-        .then(result => {
-          if (timer !== undefined) clearTimeout(timer);
-          if (result === 'timeout') return; // running 已在 timeout 内清 / handler 仍跑（异步泄漏可接受 / 见 R2）
-          if (typeof result === 'object' && 'err' in result) {
-            this.sink.write(CRON_AUDIT_EVENTS.JOB_ERROR,
-              `job=${job.name}`,
-              `run_key=${key}`,
-              `error=${formatErr(result.err)}`,
-            );
-          }
-          // settled 或 err 路径：仅在未 timeout 时清 running
-          if (!timedOut) {
-            this.running.delete(job.name);
-            this._activeAbortControllers.delete(job.name);
-          }
-        });
+      // 不用 catch().finally() 制造无人观察的新 rejected Promise；完成由 settleWork 统一交付。
+      handlerPromise.then(
+        () => this.settleWork(work, false),
+        error => this.settleWork(work, true, error),
+      );
+    }
+  }
+
+  private onJobTimeout(work: CronWork, timeoutMs: number): void {
+    if (work.done || work.timedOut) return;
+    work.timedOut = true;
+    work.timeoutFiredAt = Date.now();
+    this.writeAudit(
+      CRON_AUDIT_EVENTS.HANDLER_TIMEOUT,
+      [`job=${work.job}`, `run_key=${work.runKey}`, `timeout_ms=${timeoutMs}`],
+      work,
+      'handler_timeout_audit',
+    );
+    // 保留既有 timeout/cancelling 策略；这里的每个失败都不能阻断其余清理。
+    this.attemptWork(work, 'timeout_running_cleanup', () => {
+      this.running.delete(work.job);
+    });
+    this.attemptWork(work, 'timeout_cancelling_mark', () => {
+      this.cancelling.add(work.job);
+    });
+    this.attemptWork(work, 'timeout_cancelling_ticks_mark', () => {
+      this.cancellingTicks.set(work.job, 0);
+    });
+    const controller = this._activeAbortControllers.get(work.job);
+    if (!controller) return;
+    try {
+      controller.abort();
+      this.writeAudit(
+        CRON_AUDIT_EVENTS.HANDLER_ABORTED,
+        [`job=${work.job}`, `run_key=${work.runKey}`, 'context=timeout'],
+        work,
+        'handler_abort_audit',
+      );
+    } catch (error) {
+      // silent: timeout abort failure is retained with the handler work observation.
+      this.recordFailure('timeout_abort', error, work);
+    }
+  }
+
+  /** raw handler settle 只是输入；完成槽还覆盖错误记录、controller 与状态清理。 */
+  private settleWork(work: CronWork, failed: boolean, error?: unknown): void {
+    if (work.done) return;
+    if (work.timeoutTimer !== undefined) {
+      this.attemptWork(work, 'handler_timeout_timer_cleanup', () => {
+        if (work.timeoutTimer !== undefined) clearTimeout(work.timeoutTimer);
+      });
+      work.timeoutTimer = undefined;
+    }
+
+    if (failed) {
+      this.recordFailure('handler', error, work);
+      const columns = [
+        `job=${work.job}`,
+        `run_key=${work.runKey}`,
+        `error=${formatErr(error)}`,
+      ];
+      if (work.timedOut) columns.push('context=late_after_timeout');
+      this.writeAudit(CRON_AUDIT_EVENTS.JOB_ERROR, columns, work, 'job_error_audit');
+    } else if (work.timedOut) {
+      this.writeAudit(
+        CRON_AUDIT_EVENTS.JOB_LATE_SETTLED,
+        [`job=${work.job}`, `run_key=${work.runKey}`, `late_settle_ms=${Date.now() - work.timeoutFiredAt}`],
+        work,
+        'job_late_settled_audit',
+      );
+    }
+
+    this.attemptWork(work, 'running_cleanup', () => {
+      this.running.delete(work.job);
+    });
+    this.attemptWork(work, 'controller_cleanup', () => {
+      this._activeAbortControllers.delete(work.job);
+    });
+    if (work.timedOut) {
+      this.attemptWork(work, 'cancelling_cleanup', () => {
+        this.cancelling.delete(work.job);
+      });
+      this.attemptWork(work, 'cancelling_ticks_cleanup', () => {
+        this.cancellingTicks.delete(work.job);
+      });
+      let recovered = false;
+      this.attemptWork(work, 'stuck_cleanup', () => {
+        if (this.stuckJobs.has(work.job)) {
+          this.stuckJobs.delete(work.job);
+          recovered = true;
+        }
+      });
+      if (recovered) {
+        this.writeAudit(
+          CRON_AUDIT_EVENTS.HANDLER_RECOVERED_AFTER_STUCK,
+          [`job=${work.job}`, `run_key=${work.runKey}`],
+          work,
+          'handler_recovered_audit',
+        );
+      }
+    }
+
+    // 只有上述 runner 收尾全部结束后才从活动持有中注销。
+    work.done = true;
+    try {
+      this.inflightWork.delete(work.ref);
+    } catch (cleanupError) {
+      // silent: inflight cleanup failure is retained and marks the work unknown.
+      work.unknown = true;
+      this.recordFailure('inflight_cleanup', cleanupError, work);
+    }
+
+    if (work.stopObservationExpired) {
+      const lateColumns = [
+        `job=${work.job}`,
+        `run_key=${work.runKey}`,
+        `outcome=${failed ? 'err' : 'settled'}`,
+      ];
+      if (failed) lateColumns.push(`error=${formatErr(error)}`);
+      else lateColumns.push(`elapsed_ms=${Date.now() - work.startTs}`);
+      this.writeAudit(
+        CRON_AUDIT_EVENTS.RUNNER_DRAIN_LATE_SETTLE,
+        lateColumns,
+        work,
+        'drain_late_settle_audit',
+      );
+      const state = this.stopState;
+      if (state) {
+        this.writeAudit(
+          CRON_AUDIT_EVENTS.RUNNER_STOP_LATE_STATE,
+          this.observationColumns(this.buildObservation(state), 'late_settle'),
+          work,
+          'stop_late_state_audit',
+        );
+      }
+    }
+    this.onWorkDone(work);
+  }
+
+  private onWorkDone(work: CronWork): void {
+    const state = this.stopState;
+    if (!state || state.finalObservation || !state.works.includes(work)) return;
+    state.remaining -= 1;
+    if (state.remaining === 0) this.completeStop(state);
+  }
+
+  private completeStop(state: CronStopState): void {
+    if (state.finalObservation || state.remaining !== 0) return;
+    this.writeAudit(CRON_AUDIT_EVENTS.RUNNER_STOPPED, [`jobs=${this.jobs.length}`], undefined, 'stop_audit');
+    this.writeAudit(
+      CRON_AUDIT_EVENTS.RUNNER_STOP_OBSERVATION,
+      this.observationColumns(this.buildObservation(state), 'completion'),
+      undefined,
+      'stop_observation_audit',
+    );
+    // 完成观察自身的 sink 失败也进入最终交付。
+    state.finalObservation = this.buildObservation(state);
+    state.resolveCompletion(state.finalObservation);
+  }
+
+  private snapshotStop(state: CronStopState): CronStopObservation {
+    return state.finalObservation
+      ? this.cloneObservation(state.finalObservation)
+      : this.buildObservation(state);
+  }
+
+  private buildObservation(state: CronStopState): CronStopObservation {
+    const pending = state.works
+      .filter(work => !work.done || work.unknown)
+      .map(work => work.ref);
+    const failures = [
+      ...this.unaffiliatedFailures,
+      ...state.failures,
+      ...state.works.flatMap(work => work.failures),
+    ];
+    const hasActive = state.works.some(work => !work.done);
+    const hasUnknown = state.works.some(work => work.unknown);
+    return {
+      observedAt: new Date().toISOString(),
+      work: hasActive ? 'active' : hasUnknown ? 'unknown' : 'quiesced',
+      pending,
+      failures: failures.map(failure => ({ ...failure })),
+      recoveryRefs: [],
+    };
+  }
+
+  private cloneObservation(observation: CronStopObservation): CronStopObservation {
+    return {
+      ...observation,
+      pending: [...observation.pending],
+      failures: observation.failures.map(failure => ({ ...failure })),
+      recoveryRefs: [...observation.recoveryRefs],
+    };
+  }
+
+  private observationColumns(observation: CronStopObservation, reason: string): string[] {
+    return [
+      `observed_at=${observation.observedAt}`,
+      `work=${observation.work}`,
+      `pending=${observation.pending.join(',')}`,
+      `reason=${reason}`,
+      ...observation.failures.map(failure =>
+        `failure=${failure.stage}:${failure.error}${failure.workRef ? `:${failure.workRef}` : ''}`
+      ),
+    ];
+  }
+
+  private writeAudit(
+    event: CronAuditEvent,
+    columns: string[],
+    work: CronWork | undefined,
+    failureStage: string,
+  ): void {
+    try {
+      this.sink.write(event, ...columns);
+    } catch (error) {
+      // silent: audit sink failure is retained in the cron stop observation.
+      this.recordFailure(failureStage, error, work);
+    }
+  }
+
+  private recordFailure(stage: string, error: unknown, work?: CronWork): void {
+    const failure: CronStopFailure = {
+      stage,
+      error: formatErr(error),
+      ...(work ? { workRef: work.ref } : {}),
+    };
+    if (work) work.failures.push(failure);
+    else if (this.stopState) this.stopState.failures.push(failure);
+    else this.unaffiliatedFailures.push(failure);
+  }
+
+  private attemptWork(work: CronWork, stage: string, action: () => void): void {
+    try {
+      action();
+    } catch (error) {
+      // silent: cleanup failure is retained with the handler work observation.
+      this.recordFailure(stage, error, work);
     }
   }
 
@@ -428,7 +666,7 @@ export class CronRunner {
 /**
  * 构造并启动 CronRunner（phase 1445 Step D 裁定②：start 内化进工厂）。
  * `tickMs` 经工厂参数传入（默认 `CRON_TICK_INTERVAL_MS`）、工厂内自动 `start(tickMs)`；
- * `start()` 幂等（重复调用不建第二个 timer）、`stop()` 语义不变（生命周期 §7.2）。
+ * `start()` 幂等（重复调用不建第二个 timer）；`stop()` 是有界观察，`requestStop()` 交付真实完成。
  */
 export function createCronRunner(jobs: CronJob[], sink: CronEventSink, tickMs = CRON_TICK_INTERVAL_MS): CronRunner {
   const runner = new CronRunner(jobs, sink);
