@@ -169,6 +169,33 @@ export function createStartupCheckDelivery(deps: StartupCheckDeliveryDeps): {
   return { deliver };
 }
 
+export interface DriverStopFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
+/** A non-I/O snapshot of work owned by the daemon driver, excluding its fatal control callback. */
+export interface DriverStopObservation {
+  readonly observedAt: string;
+  readonly work: 'active' | 'quiesced' | 'unknown';
+  readonly pending: readonly string[];
+  readonly failures: readonly DriverStopFailure[];
+  readonly recoveryRefs: readonly string[];
+}
+
+export interface DriverStopHandle {
+  snapshot(): DriverStopObservation;
+  /** Resolves only after accepted driver calls and their finally/error handling have finished. */
+  readonly completion: Promise<DriverStopObservation>;
+}
+
+export interface DriverHandle {
+  readonly promise: Promise<void>;
+  stop(): void;
+  requestStop(): DriverStopHandle;
+}
+
 interface DaemonLoopOptions {
   // 核心驱动
   fsFactory: (baseDir: string) => FileSystem;
@@ -198,10 +225,7 @@ interface DaemonLoopOptions {
  * Run the daemon event loop.
  * Returns a promise and a stop function.
  */
-export function startDaemonLoop(options: DaemonLoopOptions): {
-  promise: Promise<void>;
-  stop: () => void;
-} {
+export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
   const { fsFactory, eventLoop, agentDir, audit, motion, createWatcher, onFatalExhausted } = options;
   const heartbeat = motion?.heartbeat;
   const agentFs = fsFactory(agentDir);
@@ -221,6 +245,82 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
   // phase 1873 Step I: fatal 恢复退避 timer/resolver（stop 可中断等待）
   let fatalBackoffTimer: ReturnType<typeof setTimeout> | null = null;
   let fatalBackoffResolve: (() => void) | null = null;
+
+  // Phase 2257 Step G: register every accepted owner call before invoking it. The
+  // fatal control callback deliberately runs outside these slots so it can join
+  // this completion without waiting for the loop promise that contains itself.
+  const activeWork = new Map<string, string>();
+  const unknownWork = new Set<string>();
+  const workFailures: DriverStopFailure[] = [];
+  let workSequence = 0;
+  let stopState: {
+    readonly handle: DriverStopHandle;
+    readonly resolveCompletion: (observation: DriverStopObservation) => void;
+    finalObservation: DriverStopObservation | null;
+  } | null = null;
+
+  const snapshot = (): DriverStopObservation => ({
+    observedAt: new Date().toISOString(),
+    work: activeWork.size > 0 ? 'active' : unknownWork.size > 0 ? 'unknown' : 'quiesced',
+    pending: [...activeWork.keys(), ...unknownWork],
+    failures: workFailures.map(failure => ({ ...failure })),
+    recoveryRefs: [],
+  });
+
+  const maybeComplete = (): void => {
+    if (!stopState || stopState.finalObservation || activeWork.size > 0) return;
+    stopState.finalObservation = snapshot();
+    stopState.resolveCompletion(stopState.finalObservation);
+  };
+
+  const recordFailure = (
+    stage: string,
+    error: unknown,
+    workRef?: string,
+    unknownRef?: string,
+  ): void => {
+    workFailures.push({ stage, error: formatErr(error), ...(workRef ? { workRef } : {}) });
+    if (unknownRef) unknownWork.add(unknownRef);
+  };
+
+  const writeAuditObserved = (
+    stage: string,
+    workRef: string | undefined,
+    type: string,
+    ...cols: (string | number)[]
+  ): void => {
+    try {
+      audit.write(type, ...cols);
+    } catch (error) {
+      // silent: audit failure is retained in the driver stop observation.
+      recordFailure(stage, error, workRef);
+    }
+  };
+
+  const trackWork = async <T>(
+    stage: string,
+    operation: (workRef: string) => Promise<T>,
+  ): Promise<T> => {
+    const workRef = `${stage}:${++workSequence}`;
+    try {
+      // Registration is intentionally before operation(), including synchronous starts.
+      activeWork.set(workRef, stage);
+    } catch (error) {
+      recordFailure(`${stage}_registration`, error, workRef, workRef);
+      throw error;
+    }
+    try {
+      return await operation(workRef);
+    } catch (error) {
+      // An escaping owner error leaves dependency use uncertain. Handled EventLoop
+      // fatals are recorded inside their slot and do not take this unknown path.
+      recordFailure(stage, error, workRef, workRef);
+      throw error;
+    } finally {
+      activeWork.delete(workRef);
+      maybeComplete();
+    }
+  };
 
   // phase 1154 r+ derive: 60s liveness 心跳（B + 心跳混合方案）
   const LIVENESS_HEARTBEAT_MS = 60_000;
@@ -254,13 +354,17 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
       );
     }
   };
-  const livenessTimer = setInterval(() => {
+  let livenessTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
+    // Even if clearInterval itself fails, a stopped/closed driver must not write audit.
+    if (stopping) return;
     audit.write(
       DAEMON_AUDIT_EVENTS.LIVENESS_HEARTBEAT,
       `pid=${process.pid}`,
       `uptime_s=${Math.round(process.uptime())}`,
     );
+    if (stopping) return;
     writeHeartbeatFact();
+    if (stopping) return;
     hourlyHeartbeat.tick();
   }, LIVENESS_HEARTBEAT_MS);
   livenessTimer.unref(); // 不阻 event loop 退出
@@ -268,33 +372,72 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
   // Watchdog 在 daemon 新启动后立即看到 fresh 心跳（不依赖首个 tick 窗口）。
   writeHeartbeatFact();
 
-  const stop = () => {
-    stopping = true;
-    stopped = true;
-    if (recoveryTimer) {
-      clearTimeout(recoveryTimer);
-      recoveryTimer = null;
-    }
-    // phase 1873 Step I: 中断 fatal 退避等待（停止不被退避拖延）
-    if (fatalBackoffTimer) {
-      clearTimeout(fatalBackoffTimer);
-      fatalBackoffTimer = null;
-    }
-    if (fatalBackoffResolve) {
-      const resolve = fatalBackoffResolve;
-      fatalBackoffResolve = null;
-      resolve();
+  const attemptStopAction = (stage: string, action: () => void): void => {
+    try {
+      action();
+    } catch (error) {
+      // silent: stop-action failure is retained and marks its stage unknown.
+      // A failed synchronous request cannot prove that its target stopped.
+      recordFailure(stage, error, undefined, stage);
     }
   };
 
-  const waitFatalBackoff = (ms: number): Promise<void> => new Promise<void>((resolve) => {
-    fatalBackoffResolve = resolve;
-    fatalBackoffTimer = setTimeout(() => {
-      fatalBackoffTimer = null;
-      fatalBackoffResolve = null;
-      resolve();
-    }, ms);
-  });
+  const clearLiveness = (stage: string): void => {
+    const timer = livenessTimer;
+    livenessTimer = null;
+    if (timer) attemptStopAction(stage, () => clearInterval(timer));
+  };
+
+  const clearRecoveryTimer = (stage: string): void => {
+    const timer = recoveryTimer;
+    recoveryTimer = null;
+    if (timer) attemptStopAction(stage, () => clearTimeout(timer));
+  };
+
+  const requestStop = (): DriverStopHandle => {
+    if (stopState) return stopState.handle;
+    stopping = true;
+    stopped = true;
+
+    let resolveCompletion!: (observation: DriverStopObservation) => void;
+    const completion = new Promise<DriverStopObservation>(resolve => {
+      resolveCompletion = resolve;
+    });
+    const handle: DriverStopHandle = { snapshot, completion };
+    // Publish before abort/cleanup so every synchronous reentrant caller joins it.
+    stopState = { handle, resolveCompletion, finalObservation: null };
+
+    attemptStopAction('eventloop_abort', () => eventLoop.abort());
+    clearLiveness('liveness_clear');
+    clearRecoveryTimer('recovery_timer_clear');
+    const backoffTimer = fatalBackoffTimer;
+    fatalBackoffTimer = null;
+    if (backoffTimer) {
+      attemptStopAction('fatal_backoff_timer_clear', () => clearTimeout(backoffTimer));
+    }
+    const resolveBackoff = fatalBackoffResolve;
+    fatalBackoffResolve = null;
+    if (resolveBackoff) attemptStopAction('fatal_backoff_resolve', resolveBackoff);
+
+    maybeComplete();
+    return handle;
+  };
+
+  const stop = (): void => {
+    requestStop();
+  };
+
+  const waitFatalBackoff = (ms: number): Promise<void> => {
+    if (stopped) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      fatalBackoffResolve = resolve;
+      fatalBackoffTimer = setTimeout(() => {
+        fatalBackoffTimer = null;
+        fatalBackoffResolve = null;
+        resolve();
+      }, ms);
+    });
+  };
 
   // phase 1873 Step I: 连续 fatal 计数（成功 run 归零）；达上限 → 显式退出交 Watchdog。
   let consecutiveFatal = 0;
@@ -304,7 +447,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
       // phase 1794: Startup 两阶段投递——typed outcome；失败阶段留证据、下 tick 重试
       // phase 1838: deliver 异步——以真实消息记录确认 fired；查询未知 = pending_retry
       if (!startupFired && !startupChecked) {
-        const delivery = await startupDelivery.deliver();
+        const delivery = await trackWork('startup_delivery', () => startupDelivery.deliver());
         if (delivery.kind === 'fired') {
           startupFired = true;
         } else if (delivery.kind === 'not_eligible') {
@@ -323,9 +466,11 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
       if (stopped) break;
 
       // Heartbeat check (moved into daemon loop to avoid setInterval race conditions)
+      if (stopped) break;
       if (heartbeat?.isDue()) {
-        await heartbeat.fire();
+        await trackWork('heartbeat', () => heartbeat.fire());
       }
+      if (stopped) break;
 
       let interruptWatcher: Watcher | null = null;
 
@@ -334,6 +479,8 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
         recoveryTimer = null;
       }
 
+      let fatalExhausted = false;
+      await trackWork('eventloop_iteration', async workRef => {
       try {
         // Event-driven interrupt watcher (phase 361: 替原 setInterval polling)
         let interruptErrCount = 0;
@@ -355,7 +502,9 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
             audit.write(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_DISABLED, `error_count=${interruptErrCount}`, `last_error=${formatErr(err)}`);
             // close 失败不阻塞 recovery setTimeout 路径，但次失败必须留证（phase 1952 Step B：不静默丢弃）
             interruptWatcher?.close().catch((closeErr: unknown) => {
-              audit.write(
+              writeAuditObserved(
+                'interrupt_watcher_disable_audit',
+                workRef,
                 DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
                 `context=disable`,
                 `reason=${formatErr(closeErr)}`,
@@ -411,7 +560,9 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
           if (interruptWatcher) {
             // cleanup path; close 失败不影响 finally 后续，但次失败必须留证（phase 1952 Step B）
             await interruptWatcher.close().catch((closeErr: unknown) => {
-              audit.write(
+              writeAuditObserved(
+                'interrupt_watcher_cleanup_audit',
+                workRef,
                 DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
                 `context=cleanup`,
                 `reason=${formatErr(closeErr)}`,
@@ -426,7 +577,9 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
         if (interruptWatcher) {
           // error path; close 失败不影响 dispatchError，但次失败必须留证（phase 1952 Step B）
           await interruptWatcher.close().catch((closeErr: unknown) => {
-            audit.write(
+            writeAuditObserved(
+              'interrupt_watcher_error_audit',
+              workRef,
               DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
               `context=error`,
               `reason=${formatErr(closeErr)}`,
@@ -442,7 +595,9 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
           LOOP_FATAL_BACKOFF_INITIAL_MS * 2 ** (consecutiveFatal - 1),
           LOOP_FATAL_BACKOFF_MAX_MS,
         );
-        audit.write(
+        writeAuditObserved(
+          'eventloop_fatal_audit',
+          workRef,
           DAEMON_AUDIT_EVENTS.LOOP_FATAL,
           `reason=eventloop_crash`,
           `consecutive=${consecutiveFatal}`,
@@ -450,22 +605,31 @@ export function startDaemonLoop(options: DaemonLoopOptions): {
           `error=${formatErr(err)}`,
         );
         if (consecutiveFatal >= MAX_LOOP_FATAL_RESTARTS) {
-          audit.write(
+          writeAuditObserved(
+            'eventloop_fatal_budget_audit',
+            workRef,
             DAEMON_AUDIT_EVENTS.LOOP_FATAL,
             `reason=restart_budget_exhausted`,
             `consecutive=${consecutiveFatal}`,
           );
-          if (onFatalExhausted) {
-            await onFatalExhausted({ consecutive: consecutiveFatal });
-            return;  // 收束方负责退出（teardown 后 exit）
-          }
-          process.exit(1);  // 无收束回调（测试/独立使用）：显式退出
+          fatalExhausted = true;
+          return;
         }
         await waitFatalBackoff(delayMs);
       }
+      });
+      if (fatalExhausted) {
+        // The owner work slot has fully closed before this control callback starts,
+        // so a callback that awaits requestStop().completion cannot self-wait.
+        if (onFatalExhausted) {
+          await onFatalExhausted({ consecutive: consecutiveFatal });
+          return;
+        }
+        process.exit(1);
+      }
     }
-    clearInterval(livenessTimer);
+    clearLiveness('loop_final_liveness_clear');
   })();
 
-  return { promise, stop };
+  return { promise, stop, requestStop };
 }

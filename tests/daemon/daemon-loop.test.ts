@@ -176,7 +176,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
       await promise;
 
       expect(run).toHaveBeenCalledTimes(1);
-      expect(abort).not.toHaveBeenCalled();
+      expect(abort).toHaveBeenCalledTimes(1);
       expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
     });
 
