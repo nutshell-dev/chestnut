@@ -210,3 +210,56 @@ describe('CronRunner timeout escalation', () => {
     errSpy.mockRestore();
   });
 });
+
+
+describe('CronRunner stop timeout keeps job timeout state', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ now: new Date(2026, 3, 21, 10, 30, 0) });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('stop 观察先到期不解除工作，后续 job timeout 仍进入 cancelling 并可迟到收尾', async () => {
+    let resolveHandler!: () => void;
+    const handlerPromise = new Promise<void>(resolve => {
+      resolveHandler = resolve;
+    });
+    const JOB_TIMEOUT_MS = 10; // Short fake-timer job budget; stop observation expires first.
+    const job: CronJob = {
+      name: 'bounded-stop',
+      enabled: true,
+      schedule: { type: 'hourly' },
+      handler: () => handlerPromise,
+      timeoutMs: JOB_TIMEOUT_MS,
+    };
+    const runner = new CronRunner([job], makeMockSink());
+
+    runner.tick();
+    const stopPromise = runner.stop(5);
+    const handle = runner.requestStop();
+    await vi.advanceTimersByTimeAsync(5);
+    expect(await stopPromise).toMatchObject({
+      work: 'active',
+      pending: [expect.stringContaining('job=bounded-stop;run_key=')],
+    });
+
+    await vi.advanceTimersByTimeAsync(5);
+    const state = runner as unknown as {
+      running: Set<string>;
+      cancelling: Set<string>;
+      _activeAbortControllers: Map<string, AbortController>;
+    };
+    expect(state.running.has('bounded-stop')).toBe(false);
+    expect(state.cancelling.has('bounded-stop')).toBe(true);
+    expect(state._activeAbortControllers.has('bounded-stop')).toBe(true);
+    expect(handle.snapshot().work).toBe('active');
+
+    resolveHandler();
+    expect(await handle.completion).toMatchObject({ work: 'quiesced', pending: [] });
+    expect(state.cancelling.has('bounded-stop')).toBe(false);
+    expect(state._activeAbortControllers.has('bounded-stop')).toBe(false);
+  });
+});

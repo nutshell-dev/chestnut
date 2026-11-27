@@ -12,7 +12,13 @@
  */
 
 export { CronRunner, parseSchedule } from './runner.js';
-export type { CronJob, CronJobGlobalConfig } from './runner.js';
+export type {
+  CronJob,
+  CronJobGlobalConfig,
+  CronStopFailure,
+  CronStopHandle,
+  CronStopObservation,
+} from './runner.js';
 
 export { createCronRunner } from './runner.js';
 export { CRON_TICK_INTERVAL_MS } from './constants.js';

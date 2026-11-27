@@ -9,6 +9,8 @@
 export const CRON_AUDIT_EVENTS = {
   RUNNER_STARTED: 'cron_runner_started',
   RUNNER_STOPPED: 'cron_runner_stopped',
+  RUNNER_STOP_OBSERVATION: 'cron_runner_stop_observation',
+  RUNNER_STOP_LATE_STATE: 'cron_runner_stop_late_state',
   PARSE_INVALID: 'cron_parse_invalid',
   PARSE_FALLBACK: 'cron_parse_fallback',
   JOB_ERROR: 'cron_job_error',
@@ -43,4 +45,6 @@ export const CRON_FILE_ROUTING: Readonly<Record<string, 'audit' | 'tick'>> = {
   cron_handler_recovered_after_stuck: 'audit',
   cron_job_error: 'audit',
   cron_job_late_settled: 'audit',
+  cron_runner_stop_observation: 'audit',
+  cron_runner_stop_late_state: 'audit',
 } as const;
