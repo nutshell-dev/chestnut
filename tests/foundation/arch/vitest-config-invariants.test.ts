@@ -501,6 +501,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/foundation/snapshot/version-export.test.ts',
     'tests/foundation/snapshot/version-operation-query-failure.test.ts',
     'tests/foundation/snapshot/version-recovery.test.ts',
+    'tests/foundation/snapshot/version-publish.test.ts',
   ];
   const DEFAULT_PROJECT_NAMES = new Set([
     'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',
