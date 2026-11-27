@@ -115,6 +115,9 @@ function expectResolvedConfiguration(observation: Observation, workerCase: Worke
     expect(project.maxWorkers, project.name).toBeGreaterThan(0);
   }
 
+  const publishFile = path.resolve(__dirname, '../foundation/snapshot/version-publish.test.ts');
+  expect(observation.files.filter(([, moduleId]) => path.resolve(moduleId) === publishFile)
+    .map(([project]) => project)).toEqual(['resource']);
   expect(observation.files.length).toBeGreaterThan(0);
   const fileKeys = observation.files.map(([project, moduleId]) => `${project}\0${moduleId}`);
   expect(new Set(fileKeys).size).toBe(fileKeys.length);

@@ -341,6 +341,7 @@ const RESOURCE_FILES = [
   'tests/foundation/snapshot/version-export.test.ts',
   'tests/foundation/snapshot/version-operation-query-failure.test.ts',
   'tests/foundation/snapshot/version-recovery.test.ts',
+  'tests/foundation/snapshot/version-publish.test.ts',
 ];
 
 /**
