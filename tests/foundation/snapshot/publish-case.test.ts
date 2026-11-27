@@ -26,7 +26,6 @@ const LATE_RECORD_WAIT_MS = 1_000;
 const LATE_RECORD_POLL_MS = 10; // Poll only the deterministic late-record append, not an OS SLO.
 const RESULT = { kind: 'published', version: 'version-1' } as PublishResult;
 const IDENTITY: ExecutionIdentity = { leaderPid: 12345, processGroupId: 12345 };
-const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
 
 type Context = Pick<TestContext, 'signal' | 'onTestFinished'>;
 type Hook = () => void | Promise<void>;
@@ -73,6 +72,7 @@ async function waitFor(check: () => boolean, message: string): Promise<void> {
 }
 
 async function withHost<T>(run: (host: Host) => Promise<T>): Promise<T> {
+  const previousRunRoot = process.env.CHESTNUT_RUN_ROOT;
   const outer = createScopedTempDirSync('publish-case-contract-host-');
   const runRoot = path.join(outer.dir, 'run-root');
   fs.mkdirSync(runRoot);
@@ -82,22 +82,34 @@ async function withHost<T>(run: (host: Host) => Promise<T>): Promise<T> {
     value = await run({ dir: outer.dir, runRoot, retention: outer.retention });
   } catch (primary) {
     try { outer.retention.retain({ code: 'contract_test_failed', error: primary }); }
-    catch (recording) { throw new AggregateError([primary, recording], 'Contract and host retention failed'); }
+    catch (recording) {
+      throw new AggregateError([primary, recording], 'Contract and host retention failed', { cause: primary });
+    }
     throw primary;
   } finally {
-    if (parentRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
-    else process.env.CHESTNUT_RUN_ROOT = parentRunRoot;
+    if (previousRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+    else process.env.CHESTNUT_RUN_ROOT = previousRunRoot;
   }
 
+  let directoryRemoved = false;
   try {
+    fs.rmSync(outer.dir, { recursive: true, force: true });
+    if (fs.existsSync(outer.dir)) throw new Error(`Contract host directory still exists: ${outer.dir}`);
+    directoryRemoved = true;
     for (const tracked of [...getTrackedDirs()]) {
       if (tracked === outer.dir || tracked.startsWith(`${outer.dir}${path.sep}`)) untrackTempDir(tracked);
     }
-    fs.rmSync(outer.dir, { recursive: true, force: true });
-    untrackTempDir(outer.dir);
     outer.retention.complete();
   } catch (cleanup) {
-    outer.retention.retain({ code: 'contract_host_cleanup_failed', error: cleanup });
+    try {
+      outer.retention.retain({
+        code: 'contract_host_cleanup_failed',
+        error: cleanup,
+        evidence: { directoryRemoved },
+      });
+    } catch (recording) {
+      throw new AggregateError([cleanup, recording], 'Host cleanup and retention failed', { cause: cleanup });
+    }
     throw cleanup;
   }
   return value;
@@ -694,6 +706,107 @@ describe('Snapshot publish-case lifecycle', () => {
       const completionRecords = records(runRoot).filter(event => event.code === 'completion_failed');
       expect(completionRecords).toHaveLength(2);
       expect(completionRecords.every(event => JSON.stringify(event).includes('"directoryRemoved":true'))).toBe(true);
+    });
+  });
+
+  it('F01 preserves actual host rm and retention failures in order', async () => {
+    await withHost(async () => {
+      const callerRunRoot = process.env.CHESTNUT_RUN_ROOT;
+      const cleanup = new Error('host rm EIO');
+      const recording = new Error('host retain EIO');
+      let innerDir = '';
+      let caught: unknown;
+      const rm = vi.spyOn(fs, 'rmSync');
+      try {
+        try {
+          await withHost(async host => {
+            innerDir = host.dir;
+            host.retention.retain = () => { throw recording; };
+            rm.mockImplementationOnce(() => { throw cleanup; });
+          });
+        } catch (error) { caught = error; }
+      } finally { rm.mockRestore(); }
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([cleanup, recording]);
+      expect((caught as AggregateError).cause).toBe(cleanup);
+      expect(fs.existsSync(innerDir)).toBe(true);
+      expect(getTrackedDirs().has(innerDir)).toBe(true);
+      expect(process.env.CHESTNUT_RUN_ROOT).toBe(callerRunRoot);
+    });
+  });
+
+  it('F02 preserves callback and retention failures through the actual nested host', async () => {
+    await withHost(async () => {
+      const callerRunRoot = process.env.CHESTNUT_RUN_ROOT;
+      const primary = new Error('host callback failed');
+      const recording = new Error('host failure record failed');
+      let innerDir = '';
+      let caught: unknown;
+      try {
+        await withHost(async host => {
+          innerDir = host.dir;
+          host.retention.retain = () => { throw recording; };
+          throw primary;
+        });
+      } catch (error) { caught = error; }
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([primary, recording]);
+      expect((caught as AggregateError).cause).toBe(primary);
+      expect(fs.existsSync(innerDir)).toBe(true);
+      expect(process.env.CHESTNUT_RUN_ROOT).toBe(callerRunRoot);
+    });
+  });
+
+  it('F03 reports complete and retain failures after the host directory was really removed', async () => {
+    await withHost(async () => {
+      const completion = new Error('host complete EIO');
+      const recording = new Error('host completion evidence EIO');
+      let innerDir = '';
+      let completions = 0;
+      let reason: RetentionReason | undefined;
+      let caught: unknown;
+      try {
+        await withHost(async host => {
+          innerDir = host.dir;
+          host.retention.complete = () => { completions += 1; throw completion; };
+          host.retention.retain = value => { reason = value; throw recording; };
+        });
+      } catch (error) { caught = error; }
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([completion, recording]);
+      expect((caught as AggregateError).cause).toBe(completion);
+      expect(completions).toBe(1);
+      expect(fs.existsSync(innerDir)).toBe(false);
+      expect(reason?.evidence).toMatchObject({ directoryRemoved: true });
+    });
+  });
+
+  it('F04 restores nested runRoot by call stack and protects an expected inner failure until asserted', async () => {
+    await withHost(async () => {
+      const callerRunRoot = process.env.CHESTNUT_RUN_ROOT;
+      const value = await withHost(async inner => {
+        expect(process.env.CHESTNUT_RUN_ROOT).toBe(inner.runRoot);
+        delete process.env.CHESTNUT_RUN_ROOT;
+        return 'nested success';
+      });
+      expect(value).toBe('nested success');
+      expect(process.env.CHESTNUT_RUN_ROOT).toBe(callerRunRoot);
+
+      const primary = new Error('expected inner host failure');
+      let innerHost: Host | undefined;
+      let caught: unknown;
+      try {
+        await withHost(async inner => {
+          innerHost = inner;
+          throw primary;
+        });
+      } catch (error) { caught = error; }
+      expect(caught).toBe(primary);
+      expect(process.env.CHESTNUT_RUN_ROOT).toBe(callerRunRoot);
+      expect(innerHost).toBeDefined();
+      expect(fs.existsSync(innerHost!.dir)).toBe(true);
+      expect(records(callerRunRoot!).some(event => event.id === innerHost!.retention.id
+        && event.code === 'contract_test_failed')).toBe(true);
     });
   });
 
