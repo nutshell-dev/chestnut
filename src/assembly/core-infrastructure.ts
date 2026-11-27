@@ -6,7 +6,7 @@ import { resolveChestnutRoot } from '../foundation/claw-identity/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import { NodeFileSystem } from '../foundation/fs/index.js';
 
-import { createSystemAudit, readWorkspaceAuditRetentionMaxSizeMb, type AuditLog } from '../foundation/audit/index.js';
+import { createSystemAudit, readWorkspaceAuditRetentionMaxSizeMb, type ConfirmedAuditLog } from '../foundation/audit/index.js';
 import { reconcileFallbackDumps } from '../foundation/audit/index.js';
 import type { ProcessManager } from '../foundation/process-manager/index.js';
 import { createAgentProcessManager } from '../foundation/process-manager/index.js';
@@ -47,7 +47,13 @@ import { ASSEMBLY_AUDIT_EVENTS } from './audit-events.js';
 import { createAggregatedFileRouting } from './file-routing-aggregator.js';
 import { initializeClawLayout } from './claw-subdirs.js';
 import { STATUS_SUBDIR } from './claw-subdirs.js';
-import { createAssemblyRollback } from './rollback.js';
+import {
+  createAssemblyRollback,
+  quiescedAssemblyRollbackWork,
+  requestAssemblyRollbackClose,
+  type AssemblyRollbackReleaseOutcome,
+} from './rollback.js';
+import { AssemblyConstructionError } from './construction-failure.js';
 import { ensureClawPrimaryEntryId, loadClawConfig } from './config/config-load.js';
 import type { AssembleConfig, AssemblyContributions } from './types.js';
 
@@ -63,7 +69,7 @@ export interface CoreInfraOutput {
   systemFs: FileSystem;
   clawFs: FileSystem;
   parentFs: FileSystem;
-  auditWriter: AuditLog;
+  auditWriter: ConfirmedAuditLog;
   processManager: ProcessManager;
   llmConfig: LLMOrchestratorConfig & { lifecycle: NonNullable<LLMOrchestratorConfig['lifecycle']> };
   llmIdentities?: { stable: string; operational: string; reload: string };
@@ -119,7 +125,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
   const parentFs = fsFactory(path.join(clawDir, '..'));
 
   let processManager: ProcessManager | undefined;
-  let auditWriter: AuditLog | undefined;
+  let auditWriter: ConfirmedAuditLog | undefined;
   let topology: ClawTopology | undefined;
 
   // phase 1872 Step C: 内部自清注册表——「部分子资源已构造、后续失败」时反序 teardown，
@@ -127,17 +133,13 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
   // （最早期的失败）时降级 stderr。
   const rollback = createAssemblyRollback((step, error) => {
     if (auditWriter) {
-      try {
-        auditWriter.write(
-          ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED,
-          `module=rollback`,
-          `step=${step}`,
-          `reason=${formatErr(error)}`,
-        );
-        return;
-      } catch {
-        // silent: audit 写入失败 → 降级 stderr 兜底（次生失败信息不丢，见下一行）。
-      }
+      auditWriter.write(
+        ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED,
+        `module=rollback`,
+        `step=${step}`,
+        `reason=${formatErr(error)}`,
+      );
+      return;
     }
     process.stderr.write(`[assembly] rollback teardown failed step=${step}: ${formatErr(error)}\n`);
   });
@@ -152,7 +154,17 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
     } catch (e) {
       throw new Error(`Assembly: audit writer construct failed: ${formatErr(e)}`, { cause: e });
     }
-    rollback.register('audit_writer', () => auditWriter?.dispose?.());
+    const constructedAuditWriter = auditWriter;
+    rollback.register('audit_writer', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'audit_writer',
+        close: () => disposeAuditWriterForRollback(constructedAuditWriter),
+      },
+      dependsOn: ['stream_writer', 'llm', 'contract_manager'],
+    });
 
     // Summon 恢复事实核对（pending-retrospective 列举 + creation claim 核对）
     const summonClaimStore = createSummonCreationClaimStore({
@@ -276,7 +288,19 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=stream_writer`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: StreamWriter construct failed: ${formatErr(e)}`, { cause: e });
     }
-    rollback.register('stream_writer', () => streamWriter.close());
+    rollback.register('stream_writer', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'stream_writer',
+        close: () => {
+          streamWriter.close();
+          return { resource: { resource: 'stream_writer', state: 'closed' }, failures: [] };
+        },
+      },
+      dependsOn: ['llm'],
+    });
     try {
       streamWriter.open();
     } catch (e) {
@@ -307,7 +331,19 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=llm`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: LLMOrchestrator construct failed: ${formatErr(e)}`, { cause: e });
     }
-    rollback.register('llm', () => llm.close());
+    rollback.register('llm', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'llm',
+        close: async () => {
+          await llm.close();
+          return { resource: { resource: 'llm', state: 'closed' }, failures: [] };
+        },
+      },
+      dependsOn: ['contract_manager'],
+    });
 
     // phase 1406: 单一 truth source（提前到 toolRegistry 装配前供 wireClawTopology 使用）
     const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
@@ -427,7 +463,12 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=contract_manager`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: ContractSystem construct failed: ${formatErr(e)}`, { cause: e });
     }
-    rollback.register('contract_manager', () => contractManager.close());
+    rollback.register('contract_manager', {
+      created: true,
+      requestWorkStop: () => requestAssemblyRollbackClose('contract_manager', () => contractManager.close()),
+      release: { kind: 'owner', resource: 'contract_manager' },
+      dependsOn: [],
+    });
 
     // Phase 230 / phase 281 Step B: SummonVerifyPolicy 改在 business-systems.ts
     // 注册（依赖 AsyncTaskSystem 构造完成后才能提供 loadTask）。
@@ -469,9 +510,27 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       topology,
     };
   } catch (e) {
-    // phase 1872 Step C: 内部自清——已构造子资源反序 teardown（次生失败 audit/stderr
-    // 留证），本工厂不返回半成品；原 error 原样重抛（cause 链不丢）。
-    await rollback.run();
-    throw e;
+    // Cleanup remains observable without delaying the primary construction error.
+    throw new AssemblyConstructionError(e, rollback.run());
   }
+}
+
+function disposeAuditWriterForRollback(auditWriter: ConfirmedAuditLog): AssemblyRollbackReleaseOutcome {
+  const outcome = auditWriter.disposeWithOutcome();
+  const failures = outcome.observations.flatMap((observation, index) => {
+    if (observation.kind === 'threw') {
+      return [{ stage: `audit_dispose[${index}]`, error: formatErr(observation.error) }];
+    }
+    const result = observation.result;
+    if (result === null || result.kind === 'durable') return [];
+    return [{ stage: `audit_dispose[${index}]`, error: formatErr(result.error) }];
+  });
+  return {
+    resource: {
+      resource: 'audit_writer',
+      state: failures.length > 0 ? 'failed' : 'closed',
+      ...(failures[0] ? { error: failures[0].error } : {}),
+    },
+    failures,
+  };
 }
