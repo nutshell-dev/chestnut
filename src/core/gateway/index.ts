@@ -8,6 +8,10 @@
 
 export type {
   Gateway,
+  GatewayInput,
+  GatewayStopFailure,
+  GatewayStopHandle,
+  GatewayStopObservation,
 } from './types.js';
 
 export { createGateway } from './gateway.js';
