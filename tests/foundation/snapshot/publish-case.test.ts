@@ -370,6 +370,92 @@ describe('Snapshot publish-case lifecycle', () => {
     });
   });
 
+  it('E01 rejects a settled B whose result was never consumed', async () => {
+    await withHost(async ({ runRoot }) => {
+      const original = scopedResource();
+      let completions = 0;
+      const resource = wrapRetention(original, {
+        complete() { completions += 1; original.retention.complete(); },
+      });
+      const { context } = makeContext();
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => { await owned.pauseB(); return RESULT; });
+        await owned.waitForBArrival();
+        owned.releaseB();
+        await new Promise<void>(resolve => setImmediate(resolve));
+        return 'unconsumed';
+      }, { drainMs: 20 });
+      expect(error).toMatchObject({ message: 'B result was not consumed' });
+      expect(completions).toBe(0);
+      const retained = records(runRoot).find(event => event.id === original.retention.id
+        && event.type === 'scope_retained');
+      expect(JSON.stringify(retained)).toContain('"actor":"B"');
+      expect(JSON.stringify(retained)).toContain('"status":"fulfilled"');
+    });
+  });
+
+  it('E02 delivers repeated resultB reads with one successful completion', async () => {
+    await withHost(async () => {
+      const original = scopedResource();
+      let completions = 0;
+      const resource = wrapRetention(original, {
+        complete() { completions += 1; expect(fs.existsSync(original.dir)).toBe(false); original.retention.complete(); },
+      });
+      const { context } = makeContext();
+      const value = await runPublishCase(context, resource, async owned => {
+        owned.startB(async () => { await owned.pauseB(); return RESULT; });
+        await owned.waitForBArrival();
+        owned.releaseB();
+        expect(await owned.resultB()).toBe(RESULT);
+        expect(await owned.resultB()).toBe(RESULT);
+        return 'consumed';
+      });
+      expect(value).toBe('consumed');
+      expect(completions).toBe(1);
+    });
+  });
+
+  it('E03 resultB delivers a rejected outcome by its original error identity', async () => {
+    await withHost(async () => {
+      const primary = new Error('B rejected result');
+      const resource = scopedResource();
+      const { context } = makeContext();
+      let delivered: unknown;
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(async () => { throw primary; });
+        try { await owned.resultB(); }
+        catch (caught) { delivered = caught; throw caught; }
+        expect(delivered).toBe(primary);
+      });
+      expect(delivered).toBe(primary);
+      expect(error).toBe(primary);
+    });
+  });
+
+  it('E04 calling resultB without a delivered Outcome still fails and records the late result', async () => {
+    await withHost(async ({ runRoot }) => {
+      const resource = scopedResource();
+      const { context } = makeContext();
+      const gate = deferred<PublishResult>();
+      let read: Promise<unknown> | undefined;
+      const error = await expectCaseError(context, resource, async owned => {
+        owned.startB(() => gate.promise);
+        read = owned.resultB();
+        return 'returned before delivery';
+      }, { drainMs: 20 });
+      expect(error).toBeInstanceOf(AggregateError);
+      expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
+        expect.objectContaining({ message: 'B result was not consumed' }),
+        expect.objectContaining({ message: 'Publish case body returned with pending tasks' }),
+      ]));
+      gate.resolve(RESULT);
+      expect(await read).toBe(RESULT);
+      await waitFor(() => records(runRoot).some(event => event.id === resource.retention.id
+        && event.code === 'late_settlement' && JSON.stringify(event).includes('"actor":"B"')),
+      'late B result was not persisted');
+    });
+  });
+
   it('L05 preserves both A and B errors with A as the first cause', async () => {
     await withHost(async ({ runRoot }) => {
       const primary = new Error('A failed');
