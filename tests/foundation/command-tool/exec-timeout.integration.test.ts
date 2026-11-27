@@ -26,6 +26,14 @@ const REAL_EXEC_TIMEOUT_MS = 1000; // L1 clamps short explicit timeouts to 1s.
 const EXEC_INTEGRATION_TEST_TIMEOUT_MS = 15_000; // Allows real process cleanup plus loaded-host scheduling slack.
 const EXECUTOR_OUTER_TIMEOUT_MS = 60_000; // Outer budget stays well beyond the 1s exec timeout.
 
+function parseOwnedSleepPid(raw: string): number {
+  const pid = Number(raw.trim());
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new Error(`Expected positive integer sleep PID: ${JSON.stringify(raw)}`);
+  }
+  return pid;
+}
+
 function isAlivePid(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -38,6 +46,26 @@ function isAlivePid(pid: number): boolean {
 function quotePosixPath(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
+
+describe('owned sleep PID parsing contract', () => {
+  it('accepts a positive integer with a trailing newline', () => {
+    expect(parseOwnedSleepPid('123\n')).toBe(123);
+  });
+
+  it.each([
+    ['empty', ''],
+    ['whitespace', ' \r\n'],
+    ['non-numeric', 'not-a-pid\n'],
+    ['zero', '0\n'],
+    ['negative', '-1\n'],
+    ['fractional', '1.5\n'],
+    ['infinite', 'Infinity\n'],
+    ['above the safe integer range', `${Number.MAX_SAFE_INTEGER + 1}\n`],
+  ])('rejects %s PIDs and preserves the raw value in the error', (_name, raw) => {
+    expect(() => parseOwnedSleepPid(raw))
+      .toThrow(`Expected positive integer sleep PID: ${JSON.stringify(raw)}`);
+  });
+});
 
 describe('exec tool real timeout', () => {
   let tempDir: string;
@@ -97,7 +125,7 @@ describe('exec tool real timeout', () => {
     expect(result.content).toContain('[cleanup]: gone after SIGTERM');
 
     // After the tool returns, the same-group descendant must not survive.
-    const sleepPid = Number((await fs.readFile(pidFile, 'utf8')).trim());
+    const sleepPid = parseOwnedSleepPid(await fs.readFile(pidFile, 'utf8'));
     expect(sleepPid).toBeGreaterThan(0);
     expect(isAlivePid(sleepPid)).toBe(false);
 
@@ -129,7 +157,7 @@ describe('exec tool real timeout', () => {
     expect(result.success).toBe(false);
     expect(result.content).toContain('execution limit');
 
-    const sleepPid = Number((await fs.readFile(pidFile, 'utf8')).trim());
+    const sleepPid = parseOwnedSleepPid(await fs.readFile(pidFile, 'utf8'));
     expect(isAlivePid(sleepPid)).toBe(false);
 
     const toolExec = auditEvents.filter(([t]) => t === 'tool_exec');
