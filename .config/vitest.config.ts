@@ -403,6 +403,9 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  // Phase 2257 Step L: real owner/coordinator chains, disk artifacts and daemon watcher.
+  'tests/assembly/shutdown-composition.integration.test.ts',
+  'tests/daemon/shutdown-composition.integration.test.ts',
   // phase 1011: real watcher files
   'tests/daemon/daemon-loop.test.ts',
   'tests/foundation/file-watcher/fallback-escalation.test.ts',
