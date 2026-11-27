@@ -1,10 +1,7 @@
 /**
- * stop shutdown invariants — mechanical merge of the following source files
- * (no assertion logic changed):
- *  - stop-flush-barrier.test.ts
- *  - drain-inbox-metadata.test.ts
- *  - shutdown-timeout.test.ts
- *  - regime-switch-archive-fail.test.ts
+ * stop shutdown invariants — active-work barriers, typed final outcomes,
+ * inbox metadata, and regime-switch failure preservation.
+ * Phase 2257 Step F removes the legacy timeout-as-completion and close-error-as-success cases.
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -14,13 +11,35 @@ import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
 import * as path from 'path';
 import { promises as fs } from 'fs';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { createTestRuntime, createMockLLMConfig, createMockLLM } from '../_runtime-test-helpers.js';
+import {
+  createTestRuntime,
+  createMockLLMConfig,
+  createMockLLM,
+  createCompletedTaskShutdownHandle,
+} from '../_runtime-test-helpers.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
-import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { DIALOG_AUDIT_EVENTS } from '../../../src/foundation/dialog-store/index.js';
 import type { RuntimeOptions } from '../../../src/core/runtime/types.js';
 
 type RuntimeDependencies = RuntimeOptions['dependencies'];
+
+function makeTaskSystem(
+  handle = createCompletedTaskShutdownHandle(),
+): RuntimeDependencies['taskSystem'] {
+  return {
+    initialize: vi.fn(async () => {}),
+    startDispatch: vi.fn(async () => {}),
+    requestShutdown: vi.fn(() => handle),
+    shutdown: vi.fn(async () => ({
+      kind: 'converged' as const,
+      aborted: 0,
+      terminal: [],
+      failures: [],
+      recoveryRefs: [],
+    })),
+    abort: vi.fn(() => ({ kind: 'abort_requested' as const, taskIds: [] })),
+  };
+}
 
 /** Type-checked access to the Runtime fields required by the stop scenarios. */
 class StopTestRuntime extends Runtime {
@@ -59,16 +78,12 @@ class StopTestRuntime extends Runtime {
   testSetSessionManager(sessionManager: RuntimeDependencies['sessionManager']): void {
     this.sessionManager = sessionManager;
   }
-
-  testSetAuditWriter(auditWriter: RuntimeDependencies['auditWriter']): void {
-    this.auditWriter = auditWriter;
-  }
 }
 
 describe('stop-flush-barrier', () => {
   /**
-   * runtime.stop() awaits active dialog mutation operation before closing dependencies
-   * (Phase 1218 Step A).
+   * runtime.stop() awaits active dialog mutation before final LLM release;
+   * ATS and Contract stop requests are independent and immediate.
    */
 
   /**
@@ -111,9 +126,7 @@ describe('stop-flush-barrier', () => {
           toolRegistry: {} as any,
           toolExecutor: {} as any,
           contractManager: { loadPaused: vi.fn().mockResolvedValue(null), close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }) } as any,
-          taskSystem: {
-            shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-          } as any,
+          taskSystem: makeTaskSystem(),
           contextInjector: {} as any,
           execContext: {} as any,
           dialogStoreFactory: vi.fn().mockReturnValue(mockDialogStore),
@@ -121,9 +134,7 @@ describe('stop-flush-barrier', () => {
       });
 
       // Inject internal fields that initialize() would normally set.
-      runtime.testSetTaskSystem({
-        shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-      } as RuntimeDependencies['taskSystem']);
+      runtime.testSetTaskSystem(makeTaskSystem());
       runtime.testSetLLM({
         close: vi.fn().mockImplementation(async () => {
           llmCloseCalled = true;
@@ -138,7 +149,7 @@ describe('stop-flush-barrier', () => {
       return runtime;
     }
 
-    it('awaits active dialog operation before closing all dependencies (Phase 1218 Step D)', async () => {
+    it('awaits active dialog operation before final LLM close', async () => {
       const mockDialogStore = {
         load: vi.fn().mockResolvedValue({ session: { version: 2, messages: [], toolsForLLM: [] }, source: 'empty' }),
         save: vi.fn().mockResolvedValue(undefined),
@@ -148,7 +159,7 @@ describe('stop-flush-barrier', () => {
       const runtime = makeRuntime(mockDialogStore);
       runtime.testSetInitialized();
 
-      const taskSystemShutdown = vi.spyOn(runtime.testGetTaskSystem(), 'shutdown');
+      const taskSystemShutdown = vi.spyOn(runtime.testGetTaskSystem(), 'requestShutdown');
       const contractClose = vi.spyOn(runtime.testGetContractManager(), 'close');
       const llmClose = vi.spyOn(runtime.testGetLLM(), 'close');
 
@@ -163,7 +174,7 @@ describe('stop-flush-barrier', () => {
       expect(taskSystemShutdown).toHaveBeenCalled();
       expect(contractClose).toHaveBeenCalled();
       expect(llmClose).toHaveBeenCalled();
-      // Phase 1218 Step D: active operation settle → taskSystem shutdown → contract close → llm close.
+      // Stop requests are immediate and independent; only final LLM release waits for dialog settle.
       expect(taskSystemShutdown.mock.invocationCallOrder[0]).toBeLessThan(contractClose.mock.invocationCallOrder[0]);
       expect(contractClose.mock.invocationCallOrder[0]).toBeLessThan(llmClose.mock.invocationCallOrder[0]);
     });
@@ -184,9 +195,12 @@ describe('stop-flush-barrier', () => {
       const outcome = await runtime.stop();
       expect(llmCloseCalled).toBe(true);
       // phase 1860 (RT-D4)：typed stop outcome——join 失败证据经 outcome 交付（audit 保持原样）。
-      expect(outcome.kind).toBe('converged');
+      expect(outcome.kind).toBe('partial_failure');
       expect(outcome.dialogJoin).toBe('failed');
-      expect(outcome.tasks).toEqual({ kind: 'converged', aborted: 0, terminal: [] });
+      expect(outcome.tasks).toMatchObject({ work: 'quiesced', pending: [] });
+      expect(outcome.failures).toEqual([
+        expect.objectContaining({ stage: 'dialog_join', error: expect.stringContaining('disk full') }),
+      ]);
       expect(outcome.contractClose).toEqual({ alreadyClosed: false, failures: [] });
     });
 
@@ -203,11 +217,11 @@ describe('stop-flush-barrier', () => {
       const first = await runtime.stop();
       const second = await runtime.stop();
       expect(second).toBe(first);
-      expect(second.kind).toBe('converged');
+      expect(second.kind).toBe('complete');
       expect(second.dialogJoin).toBe('none');
     });
 
-    it('timed_out 场景 outcome.kind=timed_out 且 tasks.pending 保留 identity 证据 (phase 1860 RT-D4)', async () => {
+    it('ATS unknown 保留 pending identity，最终 blocked 且 LLM held', async () => {
       const mockDialogStore = {
         load: vi.fn().mockResolvedValue({ session: { version: 2, messages: [], toolsForLLM: [] }, source: 'empty' }),
         save: vi.fn().mockResolvedValue(undefined),
@@ -216,16 +230,18 @@ describe('stop-flush-barrier', () => {
 
       const runtime = makeRuntime(mockDialogStore);
       runtime.testSetInitialized();
-      runtime.testSetTaskSystem({
-        shutdown: vi.fn().mockResolvedValue({ kind: 'timed_out', pending: ['claw:task-1'], terminal: [] }),
-        abort: vi.fn(),
-      } as RuntimeDependencies['taskSystem']);
+      runtime.testSetTaskSystem(makeTaskSystem(createCompletedTaskShutdownHandle({
+        phase: 'unknown',
+        work: 'unknown',
+        pending: ['claw:task-1'],
+      })));
 
       const outcome = await runtime.stop();
-      expect(outcome.kind).toBe('timed_out');
-      expect(outcome.tasks).toEqual({ kind: 'timed_out', pending: ['claw:task-1'], terminal: [] });
-      expect(outcome.tasks.kind === 'timed_out' && outcome.tasks.pending).toContain('claw:task-1');
-      expect(llmCloseCalled).toBe(true);
+      expect(outcome.kind).toBe('blocked');
+      expect(outcome.tasks).toMatchObject({ work: 'unknown', pending: ['claw:task-1'] });
+      expect('work' in outcome.tasks && outcome.tasks.pending).toContain('claw:task-1');
+      expect(outcome.llm).toEqual({ resource: 'llm', state: 'held' });
+      expect(llmCloseCalled).toBe(false);
     });
 
     it('contract close 失败证据经 outcome.contractClose.failures 交付（不吞）', async () => {
@@ -242,10 +258,14 @@ describe('stop-flush-barrier', () => {
       } as RuntimeDependencies['contractManager']);
 
       const outcome = await runtime.stop();
-      expect(outcome.contractClose.failures).toContain('auditor boom');
+      expect(outcome.kind).toBe('partial_failure');
+      expect(outcome.contractClose).toEqual({ alreadyClosed: false, failures: ['auditor boom'] });
+      expect(outcome.failures).toEqual([
+        expect.objectContaining({ stage: 'contract_close', error: 'auditor boom' }),
+      ]);
     });
 
-    it('contract close 抛出时 catch 转为 outcome（failures 承载），stop 不 reject', async () => {
+    it('contract close 抛出时保留显式 unknown，并阻断 LLM 释放', async () => {
       const mockDialogStore = {
         load: vi.fn().mockResolvedValue({ session: { version: 2, messages: [], toolsForLLM: [] }, source: 'empty' }),
         save: vi.fn().mockResolvedValue(undefined),
@@ -259,11 +279,18 @@ describe('stop-flush-barrier', () => {
       } as RuntimeDependencies['contractManager']);
 
       const outcome = await runtime.stop();
-      expect(outcome.contractClose.alreadyClosed).toBe(false);
-      expect(outcome.contractClose.failures[0]).toContain('close crashed');
+      expect(outcome.kind).toBe('blocked');
+      expect(outcome.contractClose).toEqual({
+        kind: 'unknown',
+        error: expect.stringContaining('close crashed'),
+      });
+      expect(outcome.failures).toEqual([
+        expect.objectContaining({ stage: 'contract_close', error: expect.stringContaining('close crashed') }),
+      ]);
+      expect(llmCloseCalled).toBe(false);
     });
 
-    it('llm.close 失败仍使 stop reject（现行为），重入幂等返回已缓存 typed outcome', async () => {
+    it('llm.close 失败交付 partial_failure，重入保留同一失败且不重复关闭', async () => {
       const mockDialogStore = {
         load: vi.fn().mockResolvedValue({ session: { version: 2, messages: [], toolsForLLM: [] }, source: 'empty' }),
         save: vi.fn().mockResolvedValue(undefined),
@@ -276,10 +303,21 @@ describe('stop-flush-barrier', () => {
         close: vi.fn().mockRejectedValue(new Error('llm boom')),
       } as RuntimeDependencies['llm']);
 
-      await expect(runtime.stop()).rejects.toThrow('llm boom');
+      const close = runtime.testGetLLM().close;
+      const first = await runtime.stop();
       const outcome = await runtime.stop();
-      expect(outcome.kind).toBe('converged');
+      expect(outcome).toBe(first);
+      expect(outcome.kind).toBe('partial_failure');
       expect(outcome.dialogJoin).toBe('none');
+      expect(outcome.llm).toEqual({
+        resource: 'llm',
+        state: 'failed',
+        error: expect.stringContaining('llm boom'),
+      });
+      expect(outcome.failures).toEqual([
+        expect.objectContaining({ stage: 'llm_close', error: expect.stringContaining('llm boom') }),
+      ]);
+      expect(close).toHaveBeenCalledTimes(1);
     });
   });
 });
@@ -401,134 +439,6 @@ ${body}
   });
 });
 
-describe('shutdown-timeout', () => {
-  const RUNTIME_SHUTDOWN_TEST_TIMEOUT_MS = 120_000; // 120s 与生产 shutdown 预算一致，同时驱动审计断言。
-  /**
-   * runtime.stop() shutdown timeout + abort path (phase 1332 N4)
-   *
-   * Coverage:
-   * - 120s timeout allows long tasks to complete (phase 1286 100M cascade)
-   * - timeout hit triggers taskSystem.abort() before llm.close
-   * - TASK_SHUTDOWN_TIMEOUT_HIT audit emitted on timeout
-   * - llm.close always called after shutdown (order invariant)
-   */
-
-  describe('runtime.stop shutdown timeout (phase 1332 N4)', () => {
-    beforeEach(() => {
-      vi.useFakeTimers();
-    });
-
-    afterEach(() => {
-      vi.useRealTimers();
-      vi.restoreAllMocks();
-    });
-
-    function makeRuntime(deps: {
-      shutdownImpl?: () => Promise<void>;
-      abortImpl?: () => void;
-    } = {}): { runtime: StopTestRuntime; auditEvents: Array<{ type: string; args: string[] }> } {
-      const auditEvents: Array<{ type: string; args: string[] }> = [];
-      const auditWriter = {
-        write: (type: string, ...args: string[]) => {
-          auditEvents.push({ type, args });
-        },
-        preview: (s: string) => s,
-        message: (s: string) => s,
-        summary: (s: string) => s,
-      };
-
-      const mockDialogStore = {
-        load: vi.fn().mockResolvedValue({ session: { version: 2, messages: [], toolsForLLM: [] }, source: 'empty' }),
-        save: vi.fn().mockResolvedValue(undefined),
-        archive: vi.fn().mockResolvedValue(undefined),
-      } as unknown as DialogStore;
-
-      const runtime = new StopTestRuntime({
-        clawId: 'test-claw',
-        clawDir: '/tmp/test',
-        llmConfig: {} as any,
-        idleTimeoutMs: 0,
-        dependencies: {
-          systemFs: {} as any,
-          auditWriter: auditWriter as any,
-          snapshot: { commit: vi.fn().mockResolvedValue({ ok: true }) } as any,
-          sessionManager: mockDialogStore,
-          inboxReader: {} as any,
-          llm: { close: vi.fn().mockResolvedValue(undefined) } as any,
-          toolRegistry: {} as any,
-          toolExecutor: {} as any,
-          contractManager: { loadPaused: vi.fn().mockResolvedValue(null), close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }) } as any,
-          taskSystem: {
-            shutdown: deps.shutdownImpl ?? vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-            abort: deps.abortImpl ?? vi.fn(),
-          } as any,
-          contextInjector: {} as any,
-          execContext: {} as any,
-          dialogStoreFactory: vi.fn().mockReturnValue(mockDialogStore),
-        },
-      });
-
-      // Inject internal fields that initialize() would normally set.
-      runtime.testSetTaskSystem({
-        shutdown: deps.shutdownImpl ?? vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-        abort: deps.abortImpl ?? vi.fn(),
-      } as RuntimeDependencies['taskSystem']);
-      runtime.testSetLLM({ close: vi.fn().mockResolvedValue(undefined) } as RuntimeDependencies['llm']);
-      runtime.testSetSessionManager(mockDialogStore);
-      runtime.testSetAuditWriter(auditWriter as RuntimeDependencies['auditWriter']);
-      // phase 324 H5: Runtime.stop 现 await contractManager.close()，测试需注入 mock
-      runtime.testSetContractManager({
-        close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }),
-      } as RuntimeDependencies['contractManager']);
-
-      return { runtime, auditEvents };
-    }
-
-    it('shutdown 120s timeout — normal completion does not abort', async () => {
-      const { runtime } = makeRuntime();
-
-      await runtime.stop();
-
-      const taskSystem = runtime.testGetTaskSystem();
-      expect(taskSystem.shutdown).toHaveBeenCalledWith(RUNTIME_SHUTDOWN_TEST_TIMEOUT_MS);
-      expect(taskSystem.abort).not.toHaveBeenCalled();
-      expect(runtime.testGetLLM().close).toHaveBeenCalled();
-    });
-
-    it('shutdown timeout hit — abort path + TASK_SHUTDOWN_TIMEOUT_HIT audit', async () => {
-      const abortImpl = vi.fn();
-      const shutdownImpl = vi.fn().mockResolvedValue({ kind: 'timed_out', pending: ['task-pending-1'], terminal: [] });
-
-      const { runtime, auditEvents } = makeRuntime({ shutdownImpl, abortImpl });
-
-      await runtime.stop();
-
-      expect(shutdownImpl).toHaveBeenCalledWith(RUNTIME_SHUTDOWN_TEST_TIMEOUT_MS);
-      expect(abortImpl).toHaveBeenCalled();
-      expect(auditEvents).toContainEqual({
-        type: TASK_AUDIT_EVENTS.TASK_SHUTDOWN_TIMEOUT_HIT,
-        args: expect.arrayContaining([expect.stringContaining(`timeout_ms=${RUNTIME_SHUTDOWN_TEST_TIMEOUT_MS}`)]),
-      });
-      expect(runtime.testGetLLM().close).toHaveBeenCalled();
-    });
-
-    it('llm.close is called after shutdown even when timeout occurs', async () => {
-      const shutdownImpl = vi.fn().mockResolvedValue({ kind: 'timed_out', pending: ['task-pending-1'], terminal: [] });
-      const { runtime } = makeRuntime({ shutdownImpl });
-
-      await runtime.stop();
-
-      const taskSystem = runtime.testGetTaskSystem();
-      const llmClose = runtime.testGetLLM().close;
-
-      const shutdownCallOrder = vi.mocked(taskSystem.shutdown).mock.invocationCallOrder[0];
-      const llmCloseCallOrder = llmClose.mock.invocationCallOrder[0];
-      expect(llmCloseCallOrder).toBeGreaterThan(shutdownCallOrder);
-      expect(llmClose).toHaveBeenCalled();
-    });
-  });
-});
-
 describe('regime-switch-archive-fail', () => {
   /**
    * regime switch archive fail-fast (phase 1373 sub-2)
@@ -600,9 +510,7 @@ describe('regime-switch-archive-fail', () => {
       runtime.testSetSessionManager(mockDialogStore);
       (runtime as any).toolRegistry = (runtime as any).options.dependencies.toolRegistry;
       runtime.testSetLLM({ close: vi.fn().mockResolvedValue(undefined) } as RuntimeDependencies['llm']);
-      runtime.testSetTaskSystem({
-        shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-      } as RuntimeDependencies['taskSystem']);
+      runtime.testSetTaskSystem(makeTaskSystem());
 
       mockDialogStore.archive.mockRejectedValue(new Error('disk full'));
 
@@ -627,9 +535,7 @@ describe('regime-switch-archive-fail', () => {
       runtime.testSetSessionManager(mockDialogStore);
       (runtime as any).toolRegistry = (runtime as any).options.dependencies.toolRegistry;
       runtime.testSetLLM({ close: vi.fn().mockResolvedValue(undefined) } as RuntimeDependencies['llm']);
-      runtime.testSetTaskSystem({
-        shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
-      } as RuntimeDependencies['taskSystem']);
+      runtime.testSetTaskSystem(makeTaskSystem());
       (runtime as any).lastIdentityHash = 'old-hash';
 
       mockDialogStore.archive.mockResolvedValue(undefined);

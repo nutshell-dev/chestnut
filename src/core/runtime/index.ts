@@ -5,7 +5,22 @@
  */
 
 export { Runtime } from './runtime.js';
-export type { RuntimeOptions, RuntimeDependencies, TurnResult, GuidanceCompose, GuidanceEnvelope, AppliedLLMIdentityPublishOutcome } from './types.js';
+export type {
+  RuntimeOptions,
+  RuntimeDependencies,
+  TurnResult,
+  GuidanceCompose,
+  GuidanceEnvelope,
+  AppliedLLMIdentityPublishOutcome,
+  RuntimeStopFailure,
+  RuntimeStopUnknown,
+  RuntimeResourceObservation,
+  RuntimeStopObservation,
+  RuntimeStopHandle,
+  RuntimeFinalKind,
+  RuntimeStopOutcome,
+  RuntimeStopPort,
+} from './types.js';
 // phase 1856 (AE-D5): turn/provider 生命周期回调归 Runtime（invoke owner）；stream 段协议不转发
 export type { TurnLifecycleCallbacks, ProviderLifecycleCallbacks, RuntimeTurnCallbacks } from './turn-callbacks.js';
 // phase 1847: 原始批次交接 / 可失败格式化边界类型
