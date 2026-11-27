@@ -5,6 +5,14 @@ import type { Transport, Connection } from '../../../src/foundation/transport/in
 import type { StreamReader, StreamEvent } from '../../../src/foundation/stream/index.js';
 import { GATEWAY_AUDIT_EVENTS } from '../../../src/core/gateway/audit-events.js';
 
+function registerCallback<T>(callbacks: T[], callback: T): () => void {
+  callbacks.push(callback);
+  return () => {
+    const index = callbacks.indexOf(callback);
+    if (index >= 0) callbacks.splice(index, 1);
+  };
+}
+
 function mockAudit() {
   return { write: vi.fn() };
 }
@@ -27,10 +35,10 @@ function createStubTransport(): Transport & {
     send: vi.fn(),
     broadcast: vi.fn().mockReturnValue({ failed: [] }),
     getConnections: () => Array.from(connections.values()),
-    onConnect: (cb) => connectCbs.push(cb),
-    onDisconnect: (cb) => disconnectCbs.push(cb),
-    onMessage: (cb) => messageCbs.push(cb),
-    onTransportError: (cb) => transportErrorCbs.push(cb),
+    onConnect: (cb) => registerCallback(connectCbs, cb),
+    onDisconnect: (cb) => registerCallback(disconnectCbs, cb),
+    onMessage: (cb) => registerCallback(messageCbs, cb),
+    onTransportError: (cb) => registerCallback(transportErrorCbs, cb),
     _connect: (conn) => {
       connections.set(conn.id, conn);
       for (const cb of connectCbs) {
@@ -159,34 +167,40 @@ describe('transport nullness single source-of-truth (phase 877 / r113 E fork)', 
   });
 
   describe('online mode: transport.close throw', () => {
-    it('close error is aggregated and second stop is STOP_NOOP', async () => {
+    it('close error is observed and reentry returns the same result without closing again', async () => {
       const closeError = new Error('mock close failure');
       transport.close.mockRejectedValueOnce(closeError);
       gateway = await createGateway(createOnlineInput());
 
-      // phase 971: close error is aggregated into AggregateError instead of re-thrown raw
-      const err = await gateway.stop().catch((e: unknown) => e);
-      expect(err).toBeInstanceOf(AggregateError);
-      expect((err as AggregateError).message).toBe('Gateway stop completed with errors');
-      expect((err as AggregateError).errors[0]).toBe(closeError);
+      const result = await gateway.stop();
+      expect(result.work).toBe('unknown');
+      expect(result.pending).toContain('transport');
+      expect(result.failures).toContainEqual({
+        stage: 'transport.close',
+        error: closeError.message,
+        workRef: 'transport',
+      });
+      expect(transport.close).toHaveBeenCalledOnce();
 
-      // After a failed stop the gateway remains started; a second stop can recover.
-      await gateway.stop();
-      expect(audit.write).toHaveBeenCalledWith(GATEWAY_AUDIT_EVENTS.STOP_NOOP);
+      const repeated = await gateway.stop();
+      expect(repeated).toBe(result);
+      expect(transport.close).toHaveBeenCalledOnce();
+      expect(audit.write).not.toHaveBeenCalledWith(GATEWAY_AUDIT_EVENTS.STOP_NOOP);
     });
   });
 
   describe('online mode: stop() idempotent', () => {
-    it('second stop is STOP_NOOP + transport.close not called twice', async () => {
+    it('second stop returns the same result without closing again or emitting STOP_NOOP', async () => {
       gateway = await createGateway(createOnlineInput());
-      await gateway.stop();
+      const result = await gateway.stop();
       expect(transport.close).toHaveBeenCalledOnce();
 
-      await gateway.stop();
+      const repeated = await gateway.stop();
+      expect(repeated).toBe(result);
       expect(transport.close).toHaveBeenCalledOnce();
 
       const stopNoopCalls = audit.write.mock.calls.filter(([type]) => type === GATEWAY_AUDIT_EVENTS.STOP_NOOP);
-      expect(stopNoopCalls.length).toBe(1);
+      expect(stopNoopCalls.length).toBe(0);
     });
   });
 

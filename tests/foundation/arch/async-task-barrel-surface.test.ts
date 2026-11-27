@@ -45,6 +45,7 @@ const ALLOWED_EXPORTS: readonly string[] = [
   'TaskExecutionIdentity', 'TaskExecutionQuery', 'TaskExecutionLocation', 'TaskExecutionStartRequest',
   'TaskExecutionResumeRequest', 'TaskExecutionLink', 'TaskExecutionState', 'TaskSourceOutcome',
   'TaskSourceOutcomeKind', 'TaskRecoveryFact', 'TaskStopReceipt', 'TaskSharedRecovery',
+  'TaskShutdownFailure', 'TaskShutdownObservation', 'TaskShutdownHandle',
   'TaskSharedRecoveryDecision', 'TaskExecutionInputEnvelope', 'TaskExecutionInputStore',
   'LegacyExecutionInputDeclaration', 'LegacyExecutionInputPreparation', 'UnpreparedExecutionInput',
   'CommitPreparedExecutionInput', 'PreparedExecutionInputRecord', 'EXECUTION_INPUT_FILE',

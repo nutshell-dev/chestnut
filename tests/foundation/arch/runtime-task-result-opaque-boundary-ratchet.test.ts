@@ -34,7 +34,7 @@ describe('Phase 2150 B4: Runtime treats task results as opaque inbox content', (
 
   it('formatPreparedInbox neither parses task bodies nor settles inbox handles', () => {
     const runtime = read('src/core/runtime/runtime.ts');
-    const method = runtime.match(/  async formatPreparedInbox\([\s\S]*?\n  \}/)?.[0];
+    const method = runtime.match(/  private async _formatPreparedInboxImpl\([\s\S]*?\n  \}/)?.[0];
     expect(method).toBeDefined();
     expect(method).toContain('message.content');
     expect(method).not.toContain('task_result');
