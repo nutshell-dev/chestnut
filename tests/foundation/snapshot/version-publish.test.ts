@@ -68,6 +68,9 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
       return createVersionStore({ repositoryDir, workspaceParent, fs, audit, exec });
     }
 
+    // 每个fixture只初始化一个准备实例；显式makeStore仍创建独立发布者。
+    const preparationStore = await makeStore();
+
     const fixture: Fixture = {
       repositoryDir,
       workspaceParent,
@@ -79,7 +82,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         return out === '' ? null : out;
       },
       seed: async (prefix, files, opTag) => {
-        const store = await makeStore();
+        const store = preparationStore;
         const base = fixture.published() as VersionId;
         const { candidate } = await fixture.beginEdit(base, opTag, files);
         const result = await store.publish({
@@ -93,7 +96,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         return { published: fixture.published(), pathRev: fixture.pathRev(prefix) as string };
       },
       beginEdit: async (base, opTag, files, exec) => {
-        const s = await makeStore(exec);
+        const s = exec === undefined ? preparationStore : await makeStore(exec);
         const ws = await s.begin({ operationId: `${opTag}-begin-${storeCounter++}`, base });
         for (const [rel, content] of Object.entries(files)) {
           const abs = path.join(ws.path, rel);
@@ -104,8 +107,6 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         return { workspaceId: ws.id, candidate };
       },
     };
-    // 初始化库
-    await makeStore();
     return fixture;
   }
 
@@ -220,6 +221,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
 
     const storeA = await f.makeStore();
     const storeB = await f.makeStore();
+    expect(storeA).not.toBe(storeB);
     const { candidate: candA } = await f.beginEdit(base as VersionId, 'dpA', { 'skills/a/SKILL.md': 'a1\n' });
     const { candidate: candB } = await f.beginEdit(base as VersionId, 'dpB', { 'skills/b/SKILL.md': 'b1\n' });
 
