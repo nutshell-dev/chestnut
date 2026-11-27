@@ -297,6 +297,17 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
     }
   };
 
+  const observeWatcherCloseFailure = (
+    stage: 'interrupt_watcher_disable' | 'interrupt_watcher_cleanup' | 'interrupt_watcher_error',
+    workRef: string,
+    closeError: unknown,
+  ): void => {
+    // close() rejecting does not prove that the underlying resource was released.
+    // Keep the original close error and the uncertain owner state; a subsequent
+    // audit failure is recorded independently by writeAuditObserved.
+    recordFailure(stage, closeError, workRef, workRef);
+  };
+
   const trackWork = async <T>(
     stage: string,
     operation: (workRef: string) => Promise<T>,
@@ -500,16 +511,25 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
           }
           if (interruptErrCount >= INTERRUPT_POLL_MAX_ERRORS) {
             audit.write(DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_DISABLED, `error_count=${interruptErrCount}`, `last_error=${formatErr(err)}`);
-            // close 失败不阻塞 recovery setTimeout 路径，但次失败必须留证（phase 1952 Step B：不静默丢弃）
-            interruptWatcher?.close().catch((closeErr: unknown) => {
-              writeAuditObserved(
-                'interrupt_watcher_disable_audit',
-                workRef,
-                DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
-                `context=disable`,
-                `reason=${formatErr(closeErr)}`,
-              );
-            });
+            const closingWatcher = interruptWatcher;
+            if (closingWatcher) {
+              void trackWork('interrupt_watcher_disable', async disableWorkRef => {
+                try {
+                  await closingWatcher.close();
+                } catch (closeErr) {
+                  observeWatcherCloseFailure('interrupt_watcher_disable', disableWorkRef, closeErr);
+                  writeAuditObserved(
+                    'interrupt_watcher_disable_audit',
+                    disableWorkRef,
+                    DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+                    `context=disable`,
+                    `reason=${formatErr(closeErr)}`,
+                  );
+                }
+              }).catch(() => {
+                // silent: trackWork retains registration and unexpected adapter failures.
+              });
+            }
             interruptWatcher = null;
             // phase 229: DP「中断可恢复」+ DP「系统能自己做的就自己做好」delayed retry recovery
             // phase 1072: wrap recovery in try/catch + bounded exponential backoff + cancel on stop.
@@ -560,6 +580,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
           if (interruptWatcher) {
             // cleanup path; close 失败不影响 finally 后续，但次失败必须留证（phase 1952 Step B）
             await interruptWatcher.close().catch((closeErr: unknown) => {
+              observeWatcherCloseFailure('interrupt_watcher_cleanup', workRef, closeErr);
               writeAuditObserved(
                 'interrupt_watcher_cleanup_audit',
                 workRef,
@@ -577,6 +598,7 @@ export function startDaemonLoop(options: DaemonLoopOptions): DriverHandle {
         if (interruptWatcher) {
           // error path; close 失败不影响 dispatchError，但次失败必须留证（phase 1952 Step B）
           await interruptWatcher.close().catch((closeErr: unknown) => {
+            observeWatcherCloseFailure('interrupt_watcher_error', workRef, closeErr);
             writeAuditObserved(
               'interrupt_watcher_error_audit',
               workRef,

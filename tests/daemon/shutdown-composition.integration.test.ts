@@ -192,6 +192,7 @@ async function createRealDriver(options: {
   readonly holdRun?: boolean;
   readonly failOnRelease?: boolean;
   readonly holdClose?: boolean;
+  readonly closeFailure?: Error;
 } = {}) {
   const agentDir = await createTrackedTempDir('phase2257-daemon-driver-');
   roots.push(agentDir);
@@ -227,6 +228,7 @@ async function createRealDriver(options: {
   const close = vi.fn(async () => {
     closeStarted.resolve();
     if (options.holdClose) await closeGate.promise;
+    if (options.closeFailure) throw options.closeFailure;
   });
   let active = true;
   const watcher: Watcher = {
@@ -339,6 +341,35 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
     expect(session.runtime.stop).toHaveBeenCalledTimes(1);
     expect(session.streamWriter.close).toHaveBeenCalledTimes(1);
     expect(driver.run).toHaveBeenCalledTimes(1);
+  });
+
+  it('PM02: real coordinator summary retains the original watcher close failure', async () => {
+    const closeFailure = new Error('PM02 coordinator watcher close failed');
+    const driver = await createRealDriver({ holdRun: true, closeFailure });
+    await driver.runStarted;
+    const session = controlledSession();
+    const audit = confirmedAudit();
+    const coordinator = coordinatorFor({
+      session: session.session, audit: audit.audit, driver: driver.driver, reportError: audit.reportError,
+    });
+
+    const handle = coordinator.request('PM02', { kind: 'existing_unbounded' });
+    driver.runGate.resolve();
+    const result = await handle.completion;
+
+    const workRef = expect.stringMatching(/^eventloop_iteration:\d+$/);
+    const originalFailure = {
+      stage: 'interrupt_watcher_cleanup', error: closeFailure.message, workRef,
+    };
+    expect(result.summary.driver).toMatchObject({
+      phase: 'completed',
+      work: 'unknown',
+      pending: [workRef],
+      failures: [originalFailure],
+    });
+    expect(result.summary.failures).toContainEqual(originalFailure);
+    expect(driver.close).toHaveBeenCalledTimes(1);
+    expect(session.runtime.stop).not.toHaveBeenCalled();
   });
 
   it('S12: fatal callback awaits the same coordinator without self-wait or exhausting the process deadline', async () => {

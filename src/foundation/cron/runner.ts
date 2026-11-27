@@ -320,6 +320,9 @@ export class CronRunner {
       }
     }
     for (const job of this.jobs) {
+      // A handler can synchronously request session shutdown. Recheck admission
+      // for every job so the next job cannot escape the already-published handle.
+      if (this._stopped) break;
       if (!job.enabled) continue;
       if (job.schedule === null) continue; // invalid schedule — skip registration (G3)
       if (this.running.has(job.name) || this.cancelling.has(job.name) || this.stuckJobs.has(job.name)) continue; // 上次还没跑完 / cancelling 中 / 已 degraded，跳过

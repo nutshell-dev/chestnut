@@ -344,4 +344,79 @@ describe('Phase 2257 Step G: daemon driver stop work', () => {
     await vi.advanceTimersByTimeAsync(120_000);
     expect(auditWrite).toHaveBeenCalledTimes(writesAtCompletion);
   });
+
+  it.each([
+    { entry: 'cleanup' as const, auditThrows: false },
+    { entry: 'cleanup' as const, auditThrows: true },
+    { entry: 'error' as const, auditThrows: false },
+    { entry: 'error' as const, auditThrows: true },
+  ])('PM02: $entry close rejection retains close/audit failures (auditThrows=$auditThrows)', async ({ entry, auditThrows }) => {
+    const runGate = deferred();
+    const runStarted = deferred();
+    const runFailure = new Error(`PM02 ${entry} run failed`);
+    const closeFailure = new Error(`PM02 ${entry} watcher close failed`);
+    const auditFailure = new Error(`PM02 ${entry} close audit failed`);
+    const loop = controlledEventLoop(() => {
+      runStarted.resolve();
+      return runGate.promise;
+    });
+    let closeCalls = 0;
+    const watcher = controlledWatcher(() => {
+      closeCalls += 1;
+      if (entry === 'error' && closeCalls === 1) {
+        // A run rejection normally closes in finally. Reach the legacy error
+        // fallback with the watcher still installed, then reject its close.
+        throw new Error('PM02 cleanup adapter failed');
+      }
+      return Promise.reject(closeFailure);
+    });
+    const auditContext = makeAudit();
+    const originalWrite = auditContext.audit.write;
+    const auditWrite = vi.spyOn(auditContext.audit, 'write').mockImplementation((type, ...cols) => {
+      if (
+        auditThrows
+        && type === DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED
+        && cols.includes(`context=${entry}`)
+      ) {
+        throw auditFailure;
+      }
+      originalWrite(type, ...cols);
+    });
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const driver = startWith(loop.eventLoop, watcher.watcher, auditContext.audit);
+    await runStarted.promise;
+
+    const stop = driver.requestStop();
+    if (entry === 'cleanup') runGate.resolve();
+    else runGate.reject(runFailure);
+    const observation = await stop.completion;
+    await driver.promise;
+
+    const stage = `interrupt_watcher_${entry}` as const;
+    const workRef = expect.stringMatching(/^eventloop_iteration:\d+$/);
+    expect(observation).toMatchObject({
+      work: 'unknown',
+      pending: [workRef],
+    });
+    expect(observation.failures).toEqual([
+      { stage, error: closeFailure.message, workRef },
+      ...(auditThrows
+        ? [{ stage: `${stage}_audit`, error: auditFailure.message, workRef }]
+        : []),
+    ]);
+    expect(auditWrite).toHaveBeenCalledWith(
+      DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_WATCHER_CLOSE_FAILED,
+      `context=${entry}`,
+      `reason=${closeFailure.message}`,
+    );
+    expect(watcher.close).toHaveBeenCalledTimes(entry === 'error' ? 2 : 1);
+    expect(loop.run).toHaveBeenCalledTimes(1);
+    expect(clearIntervalSpy).toHaveBeenCalledTimes(1);
+    if (entry === 'error') {
+      // A close-audit secondary failure does not skip the remaining fatal path.
+      expect(auditWrite.mock.calls.some(([type, ...cols]) =>
+        type === DAEMON_AUDIT_EVENTS.LOOP_FATAL
+        && cols.includes('reason=eventloop_crash'))).toBe(true);
+    }
+  });
 });
