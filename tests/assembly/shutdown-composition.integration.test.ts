@@ -193,6 +193,7 @@ interface AssemblyFixtureOptions {
   readonly cache?: boolean;
   readonly watcherCloseGate?: boolean;
   readonly activeVerifier?: boolean;
+  readonly extraCronJobs?: readonly CronJob[];
 }
 
 const roots: string[] = [];
@@ -293,9 +294,10 @@ async function createAssemblyFixture(options: AssemblyFixtureOptions = {}) {
     await cronHandler.promise;
   });
   const cronRunner = options.motion
-    ? new CronRunner([{
-        name: 'phase2257', enabled: true, schedule: { type: 'hourly' }, handler,
-      } satisfies CronJob], audit.audit)
+    ? new CronRunner([
+        { name: 'phase2257', enabled: true, schedule: { type: 'hourly' }, handler },
+        ...(options.extraCronJobs ?? []),
+      ], audit.audit)
     : undefined;
   const gatewayFixture = options.motion ? await controlledGateway(audit.audit) : undefined;
   const cache = options.cache || options.motion
@@ -640,6 +642,44 @@ describe('Phase 2257 Step L assembly shutdown acceptance (S01-S10)', () => {
     const outcome = await final;
     expect(outcome).toMatchObject({ kind: 'complete', work: 'quiesced', pending: [] });
     expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it('PM01: synchronous session disposal in the first Cron handler blocks the next job and final resource close', async () => {
+    const secondHandler = vi.fn(async () => {});
+    const fixture = await createAssemblyFixture({
+      motion: true,
+      extraCronJobs: [{
+        name: 'phase2257-second', enabled: true, schedule: { type: 'hourly' }, handler: secondHandler,
+      }],
+    });
+    const runtimeStop = vi.spyOn(fixture.runtime, 'stop');
+    let final!: ReturnType<typeof fixture.session.dispose>;
+    fixture.handler.mockImplementationOnce(() => {
+      final = fixture.session.dispose('PM01');
+      return fixture.cronHandler.promise;
+    });
+    // Keep Gateway from becoming an independent reason for finalization to remain pending.
+    fixture.gatewayFixture!.release();
+
+    fixture.cronRunner!.tick();
+
+    const work = fixture.session.requestDispose('PM01');
+    const cron = work.snapshot().owners.find(owner => owner.owner === 'cron');
+    expect(cron).toMatchObject({ work: 'active' });
+    expect(cron?.pending).toHaveLength(1);
+    expect(cron?.pending[0]).toContain('job=phase2257;run_key=');
+    expect(fixture.handler).toHaveBeenCalledTimes(1);
+    expect(secondHandler).not.toHaveBeenCalled();
+    await expectPending(final);
+    expect(runtimeStop).not.toHaveBeenCalled();
+    expect(fixture.streamWriter.close).not.toHaveBeenCalled();
+
+    fixture.cronHandler.resolve();
+    const outcome = await final;
+    expect(outcome).toMatchObject({ kind: 'complete', work: 'quiesced', pending: [] });
+    expect(runtimeStop).toHaveBeenCalledTimes(1);
+    expect(fixture.streamWriter.close).toHaveBeenCalledTimes(1);
+    expect(secondHandler).not.toHaveBeenCalled();
   });
 
   it('S08: connect/message/interrupt during Gateway reader.stop cause no new business and reentry closes once', async () => {

@@ -63,6 +63,43 @@ describe('CronRunner stop lifecycle', () => {
     expect(await reentrantStop).toEqual(final);
   });
 
+  it('PM01: 同 tick 首个 handler 同步 requestStop 后，后续到期 job 不启动', async () => {
+    const gate = deferred();
+    let runner!: CronRunner;
+    let handle!: ReturnType<CronRunner['requestStop']>;
+    const first = vi.fn(() => {
+      handle = runner.requestStop();
+      return gate.promise;
+    });
+    const second = vi.fn(() => Promise.resolve());
+    runner = new CronRunner([
+      hourlyJob('stop-first', first),
+      hourlyJob('skip-second', second),
+    ], { write: vi.fn() });
+
+    runner.tick();
+
+    expect(handle).toBeDefined();
+    expect(first).toHaveBeenCalledTimes(1);
+    expect(second).not.toHaveBeenCalled();
+    expect(handle.snapshot().work).toBe('active');
+    expect(handle.snapshot().pending).toHaveLength(1);
+    expect(handle.snapshot().pending[0]).toContain('job=stop-first;run_key=');
+    let completionSettled = false;
+    void handle.completion.then(() => {
+      completionSettled = true;
+    });
+    await Promise.resolve();
+    expect(completionSettled).toBe(false);
+    expect(handle.snapshot().work).toBe('active');
+
+    gate.resolve();
+    const final = await handle.completion;
+    expect(final).toMatchObject({ work: 'quiesced', pending: [], failures: [] });
+    expect(completionSettled).toBe(true);
+    expect(second).not.toHaveBeenCalled();
+  });
+
   it('登记槽失败时 handler 启动次数为 0，原失败仍由公共 stop 观察交付', async () => {
     const registrationError = new Error('registration exploded');
     const handler = vi.fn(() => Promise.resolve());
