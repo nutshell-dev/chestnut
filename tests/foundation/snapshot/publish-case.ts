@@ -122,6 +122,7 @@ export async function runPublishCase<T>(
   let finalized = false;
   let reported = false;
   let sealed = false;
+  let bResultRead = false;
   let externalAbort: unknown;
   let finalizerPromise: Promise<Outcome<T>> | undefined;
   let resolveCompletion!: (outcome: Outcome<T>) => void;
@@ -270,7 +271,9 @@ export async function runPublishCase<T>(
     releaseB,
     async resultB() {
       if (bTask === undefined) throw new Error('B has not been started');
-      return unwrap(await bTask.promise);
+      const outcome = await bTask.promise;
+      bResultRead = true;
+      return unwrap(outcome);
     },
   };
 
@@ -325,6 +328,7 @@ export async function runPublishCase<T>(
     if (initialBody === undefined) {
       addError(errors, new Error('Publish case finalized before its body settled'));
     } else if (initialBody.ok) {
+      if (bTask !== undefined && !bResultRead) addError(errors, new Error('B result was not consumed'));
       const pending = [...tasks].filter(task => task !== bodyTask && task.outcome === undefined);
       if (pending.length > 0) {
         addError(errors, new Error('Publish case body returned with pending tasks', {
