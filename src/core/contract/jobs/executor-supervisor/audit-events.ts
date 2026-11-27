@@ -9,9 +9,9 @@ export const EXECUTOR_SUPERVISOR_AUDIT_EVENTS = {
   ENSURED: 'executor_supervisor_ensured',
   /** ensureDaemon 抛错（trigger=dead|absent 保留）。 */
   START_FAILED: 'executor_supervisor_start_failed',
-  /** alive + heartbeat stale 经 restartDaemon 收敛（stop_outcome 显式记录）。 */
+  /** alive + heartbeat stale 经 Contract stop→ensure 收敛（stop_outcome 显式记录）。 */
   RESTARTED: 'executor_supervisor_restarted',
-  /** restartDaemon 抛错。 */
+  /** stopDaemon / 后续 ensureDaemon 抛错；ensure 失败仍保留 stop outcome。 */
   RESTART_FAILED: 'executor_supervisor_restart_failed',
   /** alive 但心跳超过 stale 阈值（restart 前事实记录）。 */
   HEARTBEAT_STALE: 'executor_supervisor_heartbeat_stale',

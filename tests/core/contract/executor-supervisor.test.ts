@@ -1,7 +1,7 @@
 /**
  * Phase 1974 Step B: ContractSystem executor-supervisor job 单测。
  *
- * 注入面完全 fake（clawTopology/liveness/ensureDaemon/restartDaemon/readHeartbeat），
+ * 注入面完全 fake（clawTopology/liveness/ensureDaemon/stopDaemon/readHeartbeat），
  * contract 扫描走真实 temp workspace + NodeFileSystem（不读 ambient CHESTNUT_ROOT）。
  * 矩阵见 `coding plan/phase1974/Phase 1974 Step D` §4（单元部分）。
  */
@@ -26,12 +26,15 @@ import {
 import type {
   ExecutorSupervisorDeps,
   ExecutorHeartbeatRead,
-  RestartDaemonResult,
 } from '../../../src/core/contract/jobs/executor-supervisor/types.js';
 import { CONTRACT_ACTIVE_DIR } from '../../../src/core/contract/dirs.js';
 import { makeClawId, type ClawId } from '../../../src/foundation/claw-identity/index.js';
 import type { ClawTopology, Location } from '../../../src/core/claw-topology/index.js';
-import type { LivenessResult, EnsureRunningOutcome } from '../../../src/foundation/process-manager/index.js';
+import type {
+  LivenessResult,
+  EnsureRunningOutcome,
+  StopProcessOutcome,
+} from '../../../src/foundation/process-manager/index.js';
 import {
   aliveLiveness,
   deadLiveness,
@@ -106,7 +109,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     liveness?: (rawClawId: string) => LivenessResult;
     heartbeat?: (rawClawId: string) => ExecutorHeartbeatRead;
     ensureDaemon?: (rawClawId: string) => Promise<EnsureRunningOutcome>;
-    restartDaemon?: (rawClawId: string) => Promise<RestartDaemonResult>;
+    stopDaemon?: (rawClawId: string) => Promise<StopProcessOutcome>;
     resolve?: (clawId: ClawId) => Location;
     enumerate?: () => ClawId[];
     fsFactory?: (baseDir: string) => NodeFileSystem;
@@ -117,7 +120,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
   function makeHarness(opts: HarnessOptions = {}) {
     const audits: AuditRecord[] = [];
     const ensureCalls: string[] = [];
-    const restartCalls: string[] = [];
+    const stopCalls: string[] = [];
     const clawIds = opts.clawIds ?? ['clawA'];
     const topology: Pick<ClawTopology, 'enumerate' | 'resolve'> = {
       enumerate: opts.enumerate ?? (() => clawIds.map(makeClawId)),
@@ -134,18 +137,15 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
         ensureCalls.push(rawClawId);
         return { kind: 'spawned', pid: 4242 };
       }),
-      restartDaemon: opts.restartDaemon ?? (async (rawClawId) => {
-        restartCalls.push(rawClawId);
-        return {
-          stop: { kind: 'stopped', pid: 4242, via: 'sigterm' },
-          ensured: { kind: 'spawned', pid: 4343 },
-        };
+      stopDaemon: opts.stopDaemon ?? (async (rawClawId) => {
+        stopCalls.push(rawClawId);
+        return { kind: 'stopped', pid: 4242, via: 'sigterm' };
       }),
       readHeartbeat: opts.heartbeat ?? (() => currentHeartbeat(NOW)),
       heartbeatStaleTimeoutMs: STALE_TIMEOUT_MS,
       now: opts.now ?? (() => NOW),
     };
-    return { deps, audits, ensureCalls, restartCalls };
+    return { deps, audits, ensureCalls, stopCalls };
   }
 
   function recoveryStatePath(rawClawId: string): string {
@@ -163,10 +163,10 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
   // #1 无 active contract → ensure/restart 不调用、不写 audit
   it('无 active contract 的 claw 不 ensure / 不 restart / 无 audit', async () => {
     fs.mkdirSync(clawDirOf('clawA'), { recursive: true });
-    const { deps, audits, ensureCalls, restartCalls } = makeHarness();
+    const { deps, audits, ensureCalls, stopCalls } = makeHarness();
     await runExecutorSupervisorTick(deps);
     expect(ensureCalls).toEqual([]);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(audits).toEqual([]);
   });
 
@@ -194,30 +194,30 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
   // #4 active + alive + 心跳 fresh → 不 ensure / 不 restart / 无 audit
   it('active + alive + 心跳 fresh → 无任何动作', async () => {
     publishActiveContract('clawA');
-    const { deps, audits, ensureCalls, restartCalls } = makeHarness({
+    const { deps, audits, ensureCalls, stopCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => currentHeartbeat(NOW - 60_000),
     });
     await runExecutorSupervisorTick(deps);
     expect(ensureCalls).toEqual([]);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(audits).toEqual([]);
   });
 
   // #6 active + alive + heartbeat stale → restart 1 次；stop outcome + ensured audit
   it('active + alive + heartbeat stale → restart 一次并 audit stale + restarted(stop_outcome)', async () => {
     publishActiveContract('clawA');
-    const { deps, audits, restartCalls } = makeHarness({
+    const { deps, audits, stopCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => currentHeartbeat(NOW - STALE_TIMEOUT_MS - 1),
     });
     await runExecutorSupervisorTick(deps);
-    expect(restartCalls).toEqual(['clawA']);
+    expect(stopCalls).toEqual(['clawA']);
     expect(findAudit(audits, EV.HEARTBEAT_STALE)?.cols).toEqual(
       expect.arrayContaining(['claw=clawA', `heartbeat_ts=${NOW - STALE_TIMEOUT_MS - 1}`, `now=${NOW}`, `stale_timeout_ms=${STALE_TIMEOUT_MS}`]),
     );
     expect(findAudit(audits, EV.RESTARTED)?.cols).toEqual(
-      expect.arrayContaining(['claw=clawA', 'stop_outcome=stopped', 'outcome=spawned', 'pid=4343']),
+      expect.arrayContaining(['claw=clawA', 'stop_outcome=stopped', 'outcome=spawned', 'pid=4242']),
     );
   });
 
@@ -226,10 +226,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     const { deps, audits } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => currentHeartbeat(NOW - STALE_TIMEOUT_MS - 1),
-      restartDaemon: async () => ({
-        stop: { kind: 'failed', stage: 'signal', reason: 'kill EPERM' },
-        ensured: { kind: 'spawned', pid: 4343 },
-      }),
+      stopDaemon: async () => ({ kind: 'failed', stage: 'signal', reason: 'kill EPERM' }),
     });
     await runExecutorSupervisorTick(deps);
     expect(findAudit(audits, EV.RESTARTED)?.cols).toContain('stop_outcome=failed');
@@ -238,12 +235,12 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
   // #7 active + alive + heartbeat missing/corrupt → 不 restart；audit unknown
   it.each(['missing', 'corrupt'] as const)('active + alive + heartbeat %s → 不 restart、audit unknown', async (kind) => {
     publishActiveContract('clawA');
-    const { deps, audits, restartCalls, ensureCalls } = makeHarness({
+    const { deps, audits, stopCalls, ensureCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => ({ kind }),
     });
     await runExecutorSupervisorTick(deps);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(ensureCalls).toEqual([]);
     expect(findAudit(audits, EV.HEARTBEAT_UNKNOWN)?.cols).toEqual(
       expect.arrayContaining(['claw=clawA', `reason=${kind}`]),
@@ -257,12 +254,12 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
   ])('stale 但 heartbeat %s mismatch → identity unknown，不 restart', async (_field, heartbeat) => {
     publishActiveContract('clawA');
     const now = vi.fn(() => NOW);
-    const { deps, audits, restartCalls, ensureCalls } = makeHarness({
+    const { deps, audits, stopCalls, ensureCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => heartbeat,
     });
     await runExecutorSupervisorTick({ ...deps, now });
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(ensureCalls).toEqual([]);
     expect(now).toHaveBeenCalledTimes(1);
     expect(findAudit(audits, EV.HEARTBEAT_UNKNOWN)?.cols).toEqual(
@@ -283,24 +280,24 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     ['start_time', aliveLiveness(LIVE_PID, undefined, GENERATION_ID)],
   ])('liveness 缺失 %s identity → unknown，不 restart', async (_field, liveness) => {
     publishActiveContract('clawA');
-    const { deps, audits, restartCalls } = makeHarness({
+    const { deps, audits, stopCalls } = makeHarness({
       liveness: () => liveness,
       heartbeat: () => currentHeartbeat(NOW - STALE_TIMEOUT_MS - 1),
     });
     await runExecutorSupervisorTick(deps);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(findAudit(audits, EV.HEARTBEAT_UNKNOWN)?.cols).toContain('reason=identity_mismatch_or_missing');
   });
 
   it('identity 匹配但 heartbeat.ts 在未来 → unknown，不 restart，now 只取一次', async () => {
     publishActiveContract('clawA');
     const now = vi.fn(() => NOW);
-    const { deps, audits, restartCalls } = makeHarness({
+    const { deps, audits, stopCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => currentHeartbeat(NOW + 1),
     });
     await runExecutorSupervisorTick({ ...deps, now });
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(now).toHaveBeenCalledTimes(1);
     expect(findAudit(audits, EV.HEARTBEAT_UNKNOWN)?.cols).toEqual(
       expect.arrayContaining(['reason=future_timestamp', `heartbeat_ts=${NOW + 1}`, `observed_at=${NOW}`]),
@@ -309,12 +306,12 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
 
   it('legacy schema 经 adapter 投影为 corrupt unknown，保留原因且不 restart', async () => {
     publishActiveContract('clawA');
-    const { deps, audits, restartCalls } = makeHarness({
+    const { deps, audits, stopCalls } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => ({ kind: 'corrupt', reason: 'legacy schema_version=1' }),
     });
     await runExecutorSupervisorTick(deps);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(findAudit(audits, EV.HEARTBEAT_UNKNOWN)?.cols).toEqual(
       expect.arrayContaining(['reason=corrupt', 'error=legacy schema_version=1']),
     );
@@ -326,10 +323,10 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     ['probe_unavailable', () => probeUnavailableLiveness()],
   ] as const)('active + %s → 不 spawn、audit skipped(reason=%s)', async (kind, liveness) => {
     publishActiveContract('clawA');
-    const { deps, audits, ensureCalls, restartCalls } = makeHarness({ liveness });
+    const { deps, audits, ensureCalls, stopCalls } = makeHarness({ liveness });
     await runExecutorSupervisorTick(deps);
     expect(ensureCalls).toEqual([]);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(findAudit(audits, EV.SKIPPED)?.cols).toEqual(
       expect.arrayContaining(['claw=clawA', `reason=${kind}`]),
     );
@@ -353,7 +350,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     const { deps, audits } = makeHarness({
       liveness: () => currentLiveness(),
       heartbeat: () => currentHeartbeat(NOW - STALE_TIMEOUT_MS - 1),
-      restartDaemon: async () => { throw new Error('restart boom'); },
+      stopDaemon: async () => { throw new Error('restart boom'); },
     });
     await expect(runExecutorSupervisorTick(deps)).resolves.toBeUndefined();
     expect(findAudit(audits, EV.RESTART_FAILED)?.cols).toContain('claw=clawA');
@@ -452,7 +449,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     await runExecutorSupervisorTick(unknown.deps);
 
     expect(unknown.ensureCalls).toEqual([]);
-    expect(unknown.restartCalls).toEqual([]);
+    expect(unknown.stopCalls).toEqual([]);
     expect(findAudit(unknown.audits, EV.HEARTBEAT_UNKNOWN)?.cols).toContain(`reason=${kind}`);
     expect(fs.readFileSync(recoveryStatePath('clawA'), 'utf8')).toBe(before);
   });
@@ -485,7 +482,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     expect(findAudit(audits, EV.RECOVERY_STATE_UNREADABLE)?.cols).toContain('error=read denied');
   });
 
-  it('recovery state 写失败保留原始错误并审计，tick 不整体失败', async () => {
+  it('recovery state 写失败保留原始错误并审计，经 tick 聚合交付', async () => {
     publishActiveContract('clawA');
     const { deps, audits } = makeHarness({
       ensureDaemon: async () => { throw new Error('spawn boom'); },
@@ -495,7 +492,9 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
       }),
     });
 
-    await expect(runExecutorSupervisorTick(deps)).resolves.toBeUndefined();
+    await expect(runExecutorSupervisorTick(deps)).rejects.toMatchObject({
+      message: expect.stringContaining('disk full'),
+    });
 
     expect(findAudit(audits, EV.RECOVERY_STATE_WRITE_FAILED)?.cols).toEqual(
       expect.arrayContaining(['action_succeeded=false', 'error=disk full']),
@@ -541,7 +540,9 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
         clear: async () => { throw new Error('clear denied'); },
       }),
     });
-    await runExecutorSupervisorTick(clearing.deps);
+    await expect(runExecutorSupervisorTick(clearing.deps)).rejects.toMatchObject({
+      message: expect.stringContaining('clear denied'),
+    });
     expect(clearing.ensureCalls).toEqual(['clawA']);
     expect(findAudit(clearing.audits, EV.ENSURED)).toBeDefined();
     expect(findAudit(clearing.audits, EV.RECOVERY_CLEAR_FAILED)?.cols).toEqual(
@@ -554,7 +555,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     });
     await runExecutorSupervisorTick(review.deps);
     expect(review.ensureCalls).toEqual([]);
-    expect(review.restartCalls).toEqual([]);
+    expect(review.stopCalls).toEqual([]);
     expect(fs.existsSync(recoveryStatePath('clawA'))).toBe(false);
     expect(findAudit(review.audits, EV.RECOVERY_CLEARED)?.cols).toContain('reason=pending_clear');
   });

@@ -2,7 +2,7 @@
  * Phase 1974 Step D: executor-supervisor 集成测试。
  *
  * 真实 temp workspace + 真实 ClawTopology + 真实 NodeFileSystem + 真实
- * listActiveContracts；进程能力（liveness/ensure/restart/heartbeat）注入 fake。
+ * listActiveContracts；进程能力（liveness/stop/ensure/heartbeat）注入 fake。
  * 不读 ambient CHESTNUT_ROOT、不跑真实 cron 等 30s（直调 job handler）。
  *
  * 覆盖（coding plan/phase1974 Step D §4 集成矩阵）：
@@ -81,7 +81,7 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
   function makeHarness(opts: HarnessOptions = {}) {
     const audits: AuditRecord[] = [];
     const ensureCalls: string[] = [];
-    const restartCalls: string[] = [];
+    const stopCalls: string[] = [];
     const rootFs = new NodeFileSystem({ baseDir: chestnutRoot });
     const topology = createClawTopology({
       fs: rootFs,
@@ -99,18 +99,15 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
         ensureCalls.push(rawClawId);
         return { kind: 'spawned', pid: 5150 };
       }),
-      restartDaemon: async (rawClawId) => {
-        restartCalls.push(rawClawId);
-        return {
-          stop: { kind: 'stopped', pid: 5150, via: 'sigterm' },
-          ensured: { kind: 'spawned', pid: 5151 },
-        };
+      stopDaemon: async (rawClawId) => {
+        stopCalls.push(rawClawId);
+        return { kind: 'stopped', pid: 5150, via: 'sigterm' };
       },
       readHeartbeat: opts.heartbeat ?? (() => ({ kind: 'missing' })),
       heartbeatStaleTimeoutMs: 180_000,
       now: opts.now,
     };
-    return { deps, audits, ensureCalls, restartCalls };
+    return { deps, audits, ensureCalls, stopCalls };
   }
 
   it('集成 1：clean-stop marker 不阻止 active contract 的 ensure（active contract 优先）', async () => {
@@ -150,7 +147,7 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
   it('集成 2c：当前 generation/PID/start_time 完全匹配且 stale 才 restart', async () => {
     publishActiveContract('clawA');
     const now = 1_800_000_000_000;
-    const { deps, restartCalls } = makeHarness({
+    const { deps, stopCalls } = makeHarness({
       liveness: () => aliveLiveness(5150, 'start-current', 'generation-b'),
       heartbeat: () => ({
         kind: 'ok',
@@ -163,13 +160,13 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
 
     await runExecutorSupervisorTick({ ...deps, now: () => now });
 
-    expect(restartCalls).toEqual(['clawA']);
+    expect(stopCalls).toEqual(['clawA']);
   });
 
   it('集成 2d：注入上一代旧 heartbeat，即使 stale 也 unknown、不 restart 当前 generation', async () => {
     publishActiveContract('clawA');
     const now = 1_800_000_000_000;
-    const { deps, audits, restartCalls } = makeHarness({
+    const { deps, audits, stopCalls } = makeHarness({
       liveness: () => aliveLiveness(5150, 'start-current', 'generation-b'),
       heartbeat: () => ({
         kind: 'ok',
@@ -182,7 +179,7 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
 
     await runExecutorSupervisorTick({ ...deps, now: () => now });
 
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(audits.find(a => a.event === 'executor_supervisor_heartbeat_unknown')?.cols).toEqual(
       expect.arrayContaining([
         'reason=identity_mismatch_or_missing',
@@ -223,13 +220,13 @@ describe('Phase 1974 Step D: executor-supervisor 集成（真实 temp workspace 
   });
 
   it('集成 3：空 workspace（无 claws/ 目录）——handler 不 throw、不 spawn、0 audit', async () => {
-    const { deps, audits, ensureCalls, restartCalls } = makeHarness();
+    const { deps, audits, ensureCalls, stopCalls } = makeHarness();
     const job = createExecutorSupervisorJob(deps, JOB_CONFIG);
 
     await expect(job.handler()).resolves.toBeUndefined();
 
     expect(ensureCalls).toEqual([]);
-    expect(restartCalls).toEqual([]);
+    expect(stopCalls).toEqual([]);
     expect(audits).toEqual([]);
   });
 

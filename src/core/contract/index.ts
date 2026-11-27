@@ -45,7 +45,6 @@ export { EXECUTOR_SUPERVISOR_AUDIT_EVENTS } from './jobs/executor-supervisor/aud
 export type {
   ExecutorSupervisorDeps,
   ExecutorHeartbeatRead,
-  RestartDaemonResult,
 } from './jobs/executor-supervisor/types.js';
 // phase 484: verification-types barrel re-export
 export type { NotifyClawFn } from './verification-types.js';

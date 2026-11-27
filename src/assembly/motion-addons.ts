@@ -424,20 +424,9 @@ export async function createMotionAddons(
                   chestnutRoot: makeChestnutRoot(core.chestnutRoot),
                 }),
               ),
-              restartDaemon: async (rawId) => {
-                const daemonDir = resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read'));
-                // stop outcome 不吞：failed 也仍尝试 ensureRunning 收敛，结果由 job audit。
-                const stop = await core.processManager.stop(daemonDir);
-                const ensured = await core.processManager.ensureRunning(
-                  daemonDir,
-                  executorProtocol.createSpawnOptions({
-                    clawId: makeClawId(rawId),
-                    agentDir: getClawDir(rawId),
-                    chestnutRoot: makeChestnutRoot(core.chestnutRoot),
-                  }),
-                );
-                return { stop, ensured };
-              },
+              stopDaemon: (rawId) => core.processManager.stop(
+                resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read')),
+              ),
               readHeartbeat: (rawId) =>
                 executorProtocol.readHeartbeat(fsFactory(getClawDir(rawId))),
               heartbeatStaleTimeoutMs: globalConfig.cron.jobs.executor_supervisor.heartbeat_stale_timeout_ms,
