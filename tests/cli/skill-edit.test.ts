@@ -44,6 +44,7 @@ import {
 import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../src/core/evolution-system/index.js';
 import { makeAudit } from '../helpers/audit.js';
+import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 const gitAvailable = (() => {
@@ -61,6 +62,30 @@ const WORKFLOW_TEST_TIMEOUT_MS = 60_000;
 // The real CLI spawns several workflows, so allow twice the single-workflow budget.
 const REAL_CLI_WORKFLOW_TEST_TIMEOUT_MS = 2 * WORKFLOW_TEST_TIMEOUT_MS;
 
+describe('技能编辑 Workspace 输出解析契约（phase 2254 Step C）', () => {
+  it('LF：完整保留绝对路径中的空格、单引号、非 ASCII 与尾部空白', () => {
+    const workspace = "/tmp/skill edit's/技能工作区 ";
+    const output = `Edit began: edit-123\nWorkspace: ${workspace}\nBase: ${'0'.repeat(40)}\n`;
+    expect(readSkillEditWorkspace(output)).toBe(workspace);
+  });
+
+  it('CRLF：只移除行结束符并返回完整路径', () => {
+    const workspace = "/tmp/retry workspace's/技能";
+    const output = `Retry edit began: edit-456\r\nWorkspace: ${workspace}\r\nBase: ${'0'.repeat(40)}\r\n`;
+    expect(readSkillEditWorkspace(output)).toBe(workspace);
+  });
+
+  it.each([
+    ['缺失', 'Edit began: edit-123\n'],
+    ['重复', 'Workspace: /tmp/one\nWorkspace: /tmp/two\n'],
+    ['空值', 'Workspace: \n'],
+    ['相对路径', 'Workspace: relative/workspace\n'],
+  ])('拒绝%s并附原输出', (_name, output) => {
+    expect(() => readSkillEditWorkspace(output))
+      .toThrow(`Expected one absolute Workspace line:\n${output}`);
+  });
+});
+
 describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
@@ -73,7 +98,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
   const motionDir = () => path.join(tmpDir, '.chestnut', 'motion');
 
   beforeEach(async () => {
-    tmpDir = await createTrackedTempDir('skill-edit-cli-');
+    tmpDir = await createTrackedTempDir('skill edit \'cli-');
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
     process.env.CHESTNUT_ROOT = tmpDir;
@@ -115,8 +140,8 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     }
     const out = cap.stdout.join('');
     const editId = /Edit began: (\S+)/.exec(out)?.[1];
-    const workspace = /Workspace: (\S+)/.exec(out)?.[1];
-    if (!editId || !workspace) throw new Error(`begin output not parseable:\n${out}`);
+    if (!editId) throw new Error(`begin output not parseable:\n${out}`);
+    const workspace = readSkillEditWorkspace(out);
     return { editId, workspace, out };
   }
 
@@ -321,7 +346,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       expect(out).toContain(`(parent: ${b.editId})`);
       retryEditId = /Retry edit began: (\S+)/.exec(out)?.[1] ?? '';
       expect(retryEditId).not.toBe('');
-      const ws = /Workspace: (\S+)/.exec(out)?.[1] ?? '';
+      const ws = readSkillEditWorkspace(out);
       // 新工作区含最新已发布内容（A 的版本），重新应用修改后发布成功
       expect(fsSync.readFileSync(path.join(ws, 'SKILL.md'), 'utf8')).toContain('# Alpha by A');
       writeWs(ws, 'SKILL.md', SKILL_MD('alpha', '# Alpha by B retry\n'));
@@ -441,9 +466,10 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     expect(begin.exitCode).toBe(0);
     expect(begin.stderr).not.toContain('unattributed');
     const editId = /Edit began: (\S+)/.exec(begin.stdout)?.[1] ?? '';
-    const workspace = /Workspace: (\S+)/.exec(begin.stdout)?.[1] ?? '';
+    const workspace = readSkillEditWorkspace(begin.stdout);
     expect(editId).toMatch(/^edit-[0-9a-f]{24}$/);
     expect(workspace.startsWith(workspacesDir())).toBe(true);
+    expect(fsSync.existsSync(workspace)).toBe(true);
     expect(begin.stdout).toMatch(/Base: [0-9a-f]{40}/);
 
     writeWs(workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha real chain\n'));
