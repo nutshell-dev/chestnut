@@ -5,6 +5,10 @@ import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../helpers/runtime-dep
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
 import type { AuditLog } from '../../src/foundation/audit/types.js';
+import type {
+  TaskShutdownHandle,
+  TaskShutdownObservation,
+} from '../../src/core/async-task-system/index.js';
 import { TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 /**
@@ -49,6 +53,28 @@ export async function createTestRuntime(options: {
     ...options,
     dependencies: deps,
   });
+}
+
+/** Default required ATS shutdown capability for focused Runtime fixtures. */
+export function createCompletedTaskShutdownHandle(
+  overrides: Partial<TaskShutdownObservation> = {},
+): TaskShutdownHandle {
+  const observation: TaskShutdownObservation = {
+    observedAt: new Date().toISOString(),
+    phase: 'quiesced',
+    work: 'quiesced',
+    pending: [],
+    failures: [],
+    recoveryRefs: [],
+    ...overrides,
+  };
+  const snapshot = (): TaskShutdownObservation => ({
+    ...observation,
+    pending: [...observation.pending],
+    failures: observation.failures.map(failure => ({ ...failure })),
+    recoveryRefs: [...observation.recoveryRefs],
+  });
+  return { snapshot, completion: Promise.resolve(snapshot()) };
 }
 
 export function createMockLLMConfig(): LLMOrchestratorConfig {

@@ -12,7 +12,7 @@ import * as path from 'path';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 
-import { CANCEL_SETTLE_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT_TASKS, SHUTDOWN_DRAIN_GRACE_MS, SHUTDOWN_DEFAULT_TIMEOUT_MS, DEFAULT_RETRY_BASE_DELAY_MS, PENDING_QUEUE_MAX, PREPARED_IDENTITY_SCAN_ATTEMPTS, PREPARED_CLAIM_STAGING_PREFIX } from './constants.js';
+import { CANCEL_SETTLE_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT_TASKS, SHUTDOWN_DEFAULT_TIMEOUT_MS, DEFAULT_RETRY_BASE_DELAY_MS, PENDING_QUEUE_MAX, PREPARED_IDENTITY_SCAN_ATTEMPTS, PREPARED_CLAIM_STAGING_PREFIX } from './constants.js';
 import type { ToolRegistry } from '../../foundation/tools/index.js';
 import type { InboxWriter } from '../../foundation/messaging/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -59,7 +59,6 @@ import {
   emitTaskCancelRaceLostToDispatch,
   emitParseFailed,
   emitShutdownTimeout,
-  emitShutdownPendingCleanupsDrained,
   emitPreparedTaskReplayConfirmed,
   emitPreparedTaskIdentityConflict,
   emitPreparedTaskClaimBackfilled,
@@ -69,7 +68,7 @@ import { applyWaitDisposition } from './wait-disposition.js';
 import type { PostProcessor } from './post-processors/types.js';
 import { SubAgentTaskSchema } from './task-schemas.js';
 import { taskQueueOverflowBody } from '../../templates/messages/index.js';
-import type { AsyncTaskSystemOptions, SubAgentTask, ToolTask, TaskKind, FullTaskId, ShortTaskId, ShortIdIndex, PreparedSubagentSchedule, PreparedScheduleResult, SubAgentTaskScheduler, PreparedSubAgentTaskScheduler, AsyncTaskRuntimeLifecycle, TaskLifecycleOutcome, AbortRequestOutcome } from './types.js';
+import type { AsyncTaskSystemOptions, SubAgentTask, ToolTask, TaskKind, FullTaskId, ShortTaskId, ShortIdIndex, PreparedSubagentSchedule, PreparedScheduleResult, SubAgentTaskScheduler, PreparedSubAgentTaskScheduler, AsyncTaskRuntimeLifecycle, TaskLifecycleOutcome, TaskShutdownFailure, TaskShutdownHandle, TaskShutdownObservation, AbortRequestOutcome } from './types.js';
 import type { DeliverySink, TaskDispatchFn, RunningTaskView, TaskExecutionPort, TaskExecutionRef, UnpreparedExecutionInput, CommitPreparedExecutionInput, PreparedExecutionInputRecord } from './types.js';
 import { type TaskId, makeFullTaskId, readShortTaskId, adoptLegacyShortTaskId, deriveShortIdFromTaskId, taskShortId, adoptLegacyFullTaskId } from './types.js';
 
@@ -81,6 +80,29 @@ interface TaskState {
   promise: Promise<void>;
   /** Real owner completion remains in promise; stop receipts never remove this slot. */
   execution?: TaskExecutionRef;
+}
+
+interface HeldWork {
+  readonly key: string;
+  readonly stage: string;
+  readonly workRef: string;
+  readonly completion: Promise<void>;
+  readonly finish: () => void;
+  readonly reportedFailures: Set<unknown>;
+  commitPermitted: boolean;
+  finished: boolean;
+}
+
+interface ShutdownOperation {
+  readonly handle: TaskShutdownHandle;
+  readonly completion: Promise<TaskShutdownObservation>;
+  readonly complete: () => void;
+  readonly initialIds: FullTaskId[];
+  readonly failures: TaskShutdownFailure[];
+  readonly recoveryRefs: Set<string>;
+  readonly unknownPending: Set<string>;
+  aborted: number;
+  finalState: 'quiesced' | 'unknown' | null;
 }
 
 /**
@@ -151,7 +173,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private readonly writeInboxAsync?: WriteInboxAsync;
   private _shuttingDown = false;
   private _dispatchRunning = false;
+  private _dispatchRetryTimer?: ReturnType<typeof setTimeout>;
+  private _dispatchRetryResolve: (() => void) | null = null;
   private _startPromise: Promise<void> | null = null;
+  /** Phase 2257 Step B: every admitted async operation, not just executingTasks. */
+  private readonly heldWork: Map<string, HeldWork> = new Map();
+  private heldWorkSequence = 0;
+  private workDrainResolve: (() => void) | null = null;
+  private shutdownOperation?: ShutdownOperation;
   /**
    * phase 1863 (AT-D4)：initialize 前为装配窗口；之后依赖面冻结
    * （M#4 依赖稳定——构造期注入、运行期不再变）。
@@ -164,6 +193,181 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       throw new Error(
         `AsyncTaskSystem.${op} rejected: dependency surface frozen after initialize (phase 1863 AT-D4)`,
       );
+    }
+  }
+
+  private _stoppingError(stage: string): Error {
+    return new Error(`AsyncTaskSystem is stopping; ${stage} admission rejected`);
+  }
+
+  /**
+   * Register before invoking the operation. The internal completion always
+   * fulfills after failure collection and unregistration; the caller still sees
+   * the operation's original result or rejection.
+   */
+  private _runHeldWork<T>(
+    stage: string,
+    workRef: string,
+    operation: (slot: HeldWork) => Promise<T>,
+    options: { allowWhenStopping?: boolean; commit?: boolean; unknownOnFailure?: boolean } = {},
+  ): Promise<T> {
+    if (this._shuttingDown && !options.allowWhenStopping) {
+      return Promise.reject(this._stoppingError(stage));
+    }
+
+    const sequence = ++this.heldWorkSequence;
+    const key = `${stage}:${workRef}#${sequence}`;
+    let finish!: () => void;
+    const completion = new Promise<void>(resolve => { finish = resolve; });
+    const slot: HeldWork = {
+      key,
+      stage,
+      workRef,
+      completion,
+      finish,
+      reportedFailures: new Set(),
+      commitPermitted: options.commit === true,
+      finished: false,
+    };
+    // A registration failure rejects the public async entry before operation()
+    // can start an executor or perform a persistent mutation.
+    this.heldWork.set(key, slot);
+
+    let result: Promise<T>;
+    try {
+      result = Promise.resolve(operation(slot));
+    } catch (error) {
+      result = Promise.reject(error);
+    }
+    return result.then(
+      value => {
+        this._finishWork(slot);
+        return value;
+      },
+      error => {
+        this._recordFailure(stage, error, workRef, slot);
+        if (options.unknownOnFailure) this.shutdownOperation?.unknownPending.add(workRef);
+        this._finishWork(slot);
+        throw error;
+      },
+    );
+  }
+
+  /** Commit permission is synchronous and obtained before the first mutation. */
+  private _permitCommit(slot: HeldWork): void {
+    if (!slot.commitPermitted) {
+      if (this._shuttingDown) throw this._stoppingError(slot.stage);
+      slot.commitPermitted = true;
+    }
+  }
+
+  private _finishWork(slot: HeldWork): void {
+    if (slot.finished) return;
+    slot.finished = true;
+    if (this.heldWork.get(slot.key) === slot) this.heldWork.delete(slot.key);
+    slot.finish();
+    if (this.heldWork.size === 0 && this.workDrainResolve) {
+      const resolve = this.workDrainResolve;
+      this.workDrainResolve = null;
+      resolve();
+    }
+  }
+
+  private _recordFailure(
+    stage: string,
+    error: unknown,
+    workRef?: string,
+    slot?: HeldWork,
+  ): void {
+    if (slot?.reportedFailures.has(error)) return;
+    slot?.reportedFailures.add(error);
+    const operation = this.shutdownOperation;
+    if (!operation) return;
+    const failure: TaskShutdownFailure = {
+      stage,
+      error: formatErr(error),
+      ...(workRef !== undefined ? { workRef } : {}),
+    };
+    operation.failures.push(failure);
+    try {
+      this.auditWriter.write(
+        TASK_AUDIT_EVENTS.SHUTDOWN_FAILED,
+        `stage=${stage}`,
+        `work_ref=${workRef ?? ''}`,
+        `error=${failure.error}`,
+      );
+    } catch (auditError) {
+      // Logging failure is independent evidence; never recurse through the same
+      // failing writer or prevent other stop requests from running.
+      operation.failures.push({
+        stage: 'shutdown_failure_audit',
+        error: formatErr(auditError),
+        ...(workRef !== undefined ? { workRef } : {}),
+      });
+    }
+  }
+
+  private _snapshotShutdown(operation: ShutdownOperation): TaskShutdownObservation {
+    const pending = new Set<string>(operation.unknownPending);
+    for (const slot of this.heldWork.values()) pending.add(slot.workRef);
+    return {
+      observedAt: new Date().toISOString(),
+      phase: operation.finalState ?? (operation.finalState === null && this.heldWork.size > 0 ? 'draining' : 'requested'),
+      work: operation.finalState ?? 'active',
+      pending: [...pending],
+      failures: operation.failures.map(failure => ({ ...failure })),
+      recoveryRefs: [...operation.recoveryRefs],
+    };
+  }
+
+  private _waitForWorkDrain(): Promise<void> {
+    if (this.heldWork.size === 0) return Promise.resolve();
+    return new Promise(resolve => {
+      this.workDrainResolve = resolve;
+      // Registration and finalization are synchronous. Recheck after installing
+      // the waiter so a same-stack finalization cannot strand the drain.
+      if (this.heldWork.size === 0 && this.workDrainResolve === resolve) {
+        this.workDrainResolve = null;
+        resolve();
+      }
+    });
+  }
+
+  private async _driveShutdown(operation: ShutdownOperation): Promise<void> {
+    // Event-driven only: no disk polling and no grace timer that can release or
+    // clear real work. Late failures are recorded before their slots unregister.
+    while (this.heldWork.size > 0) await this._waitForWorkDrain();
+    operation.finalState = operation.unknownPending.size > 0 ? 'unknown' : 'quiesced';
+    try {
+      const snapshot = this._snapshotShutdown(operation);
+      this.auditWriter.write(
+        TASK_AUDIT_EVENTS.SHUTDOWN_COMPLETED,
+        `phase=${snapshot.phase}`,
+        `work=${snapshot.work}`,
+        `pending=${snapshot.pending.join(',')}`,
+        `failures=${snapshot.failures.length}`,
+        `recovery_refs=${snapshot.recoveryRefs.join(',')}`,
+      );
+    } catch (error) {
+      operation.failures.push({ stage: 'shutdown_completion_audit', error: formatErr(error) });
+    }
+    operation.complete();
+  }
+
+  private _noteExecutionNotStarted(fullId: FullTaskId): void {
+    const operation = this.shutdownOperation;
+    operation?.recoveryRefs.add(fullId);
+    try {
+      this.auditWriter.write(
+        TASK_AUDIT_EVENTS.SHUTDOWN_PENDING,
+        'phase=execution_admission_blocked',
+        `pending=${fullId}`,
+        `recovery_ref=${fullId}`,
+        'reason=executor_not_started_shutdown_recovery_required',
+      );
+    } catch (error) {
+      // silent: admission audit failure is retained in the shutdown observation.
+      this._recordFailure('execution_admission_audit', error, fullId);
     }
   }
 
@@ -219,7 +423,19 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     this.executionInputStore = createExecutionInputStore(fs, {
       hasActiveExecution: taskId => this.executingTasks.has(taskId),
     });
-    this.deliverySink = options.deliverySink ?? createStandardDeliverySink({ writeInboxAsync: options.writeInboxAsync });
+    const deliverySink = options.deliverySink ?? createStandardDeliverySink({ writeInboxAsync: options.writeInboxAsync });
+    this.deliverySink = {
+      deliver: async (task, envelope, runtime) => {
+        try {
+          return await deliverySink.deliver(task, envelope, runtime);
+        } catch (error) {
+          // The executor preserves the durable result and returns normally here;
+          // retain the original delivery failure in the shutdown result as well.
+          this._recordFailure('result_delivery', error, String(task.id));
+          throw error;
+        }
+      },
+    };
     this.selfInbox = options.selfInbox;
     this.registry = options.registry;
     this.fsFactory = options.fsFactory;
@@ -296,8 +512,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           inputStore: this.executionInputStore,
           sharedRecovery: this.options.sharedRecovery,
           onExecutionReference: ref => {
-            const state = this.executingTasks.get(task.id as FullTaskId);
+            const fullId = task.id as FullTaskId;
+            const state = this.executingTasks.get(fullId);
             if (state) state.execution = ref;
+            // The reference may arrive after requestShutdown took its snapshot.
+            // Register and stop that late reference without waiting for watcher.close.
+            if (this._shuttingDown) this._requestExecutionStop(fullId, ref);
           },
           deliverySink: this.deliverySink,
           // Phase 1933 Step F：等待事实落盘后的进程内通知钩子（装配注入探针调度）
@@ -326,6 +546,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   async initialize(): Promise<void> {
+    return this._runHeldWork('initialize', 'initialize', () => this._initializeHeld());
+  }
+
+  private async _initializeHeld(): Promise<void> {
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
     await this.fs.ensureDir(TASKS_QUEUES_RUNNING_DIR);
@@ -414,7 +638,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   async commitPreparedInput(request: CommitPreparedExecutionInput): Promise<PreparedExecutionInputRecord> {
-    return this.executionInputStore.commitPreparedInput(request);
+    return this._runHeldWork(
+      'commit_prepared_input',
+      request.taskId,
+      () => this.executionInputStore.commitPreparedInput(request),
+      { commit: true },
+    );
   }
 
   /**
@@ -538,7 +767,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     if (this._dispatchRunning) return;
     if (this._startPromise) return this._startPromise;
 
-    this._startPromise = (async () => {
+    const start = this._runHeldWork('start_dispatch', 'watcher_start', async slot => {
       try {
         if (!this.pendingWatcherHandle) {
           this.pendingWatcherHandle = createPendingWatcher({
@@ -549,23 +778,38 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             createWatcher: this.options.createWatcher,
           });
         }
-        await this.pendingWatcherHandle.start();
+        const watcher = this.pendingWatcherHandle;
+        await watcher.start();
+        // watcher.start() may resume after requestShutdown(); never admit the
+        // dispatch loop or executor from that continuation.
+        if (this._shuttingDown) return;
         this._dispatchRunning = true;
-        void this._runDispatchLoop();
+        void this._runDispatchLoop().catch(() => {
+          // silent: _runHeldWork retained the dispatch failure; this handler only consumes the rejection.
+        });
         // 首次触发：扫 pending 目录中已有任务
         this._signalWork();
       } catch (e) {
-        // Watcher start failed — clean up so the next call can retry
+        // Watcher start failed — preserve both the start error and any separate
+        // cleanup failure, without allowing cleanup to mask the original throw.
         if (this.pendingWatcherHandle) {
-          await this.pendingWatcherHandle.close().catch(() => { /* silent: best-effort shutdown cleanup */ });
+          try {
+            await this.pendingWatcherHandle.close();
+          } catch (cleanupError) {
+            // silent: watcher cleanup failure is retained in the held-work observation.
+            this._recordFailure('watcher_start_cleanup', cleanupError, 'watcher_start', slot);
+          }
           this.pendingWatcherHandle = undefined;
         }
         throw e;
-      } finally {
-        this._startPromise = null;
       }
-    })();
-    return this._startPromise;
+    });
+    this._startPromise = start;
+    try {
+      await start;
+    } finally {
+      if (this._startPromise === start) this._startPromise = null;
+    }
   }
 
   /**
@@ -579,9 +823,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * 单任务失败 audit 留证后继续其余任务，整体不向调用方抛错（listener 场景）。
    */
   async resumeWaitingTasks(): Promise<number> {
-    const resumed = await this._scanWaitingTasks();
-    if (resumed > 0) this._signalWork();
-    return resumed;
+    return this._runHeldWork('resume_waiting', 'resume_waiting', async () => {
+      const resumed = await this._scanWaitingTasks();
+      if (resumed > 0 && !this._shuttingDown) this._signalWork();
+      return resumed;
+    });
   }
 
   /**
@@ -702,7 +948,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     if (this._waitDeadlineTimer) clearTimeout(this._waitDeadlineTimer);
     this._waitDeadlineAt = expiresAt;
     const timer = setTimeout(() => {
-      void this._onWaitDeadline();
+      void this._runHeldWork('wait_deadline', 'wait_deadline', () => this._onWaitDeadline()).catch(() => {
+        // silent: the held-work boundary retained the deadline failure for shutdown observation.
+      });
     }, Math.max(0, expiresAt - Date.now()));
     timer.unref?.();
     this._waitDeadlineTimer = timer;
@@ -781,6 +1029,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     taskKind: 'subagent',
     payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
   ): Promise<ShortTaskId> {
+    return this._runHeldWork('schedule', 'schedule', slot => this._scheduleHeld(taskKind, payload, slot));
+  }
+
+  private async _scheduleHeld(
+    taskKind: 'subagent',
+    payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
+    slot: HeldWork,
+  ): Promise<ShortTaskId> {
     // New non-prepared writers may still use the legacy public API. Bind their
     // execution input before the first task write; prepared replay never passes
     // through here and therefore retains its original payload/hash unchanged.
@@ -803,6 +1059,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       });
       effectivePayload = { ...payload, executionInput: { schema_version: 1, input } };
     }
+    // Preparation may finish after shutdown. Only a call that synchronously gets
+    // this permit before the first persistent mutation may publish its task.
+    this._permitCommit(slot);
+
     // Phase 849: dual-key task IDs. fullId for persistence, shortId for agents/CLI.
     let fullId: FullTaskId;
     let shortId: ShortTaskId;
@@ -850,6 +1110,18 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    *   不可解析 → fail-closed 保留证据，绝不覆盖。
    */
   async schedulePrepared(
+    taskKind: 'subagent',
+    prepared: PreparedSubagentSchedule,
+  ): Promise<PreparedScheduleResult> {
+    return this._runHeldWork(
+      'schedule_prepared',
+      prepared.id,
+      () => this._schedulePreparedHeld(taskKind, prepared),
+      { commit: true },
+    );
+  }
+
+  private async _schedulePreparedHeld(
     taskKind: 'subagent',
     prepared: PreparedSubagentSchedule,
   ): Promise<PreparedScheduleResult> {
@@ -1752,6 +2024,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * Shared by watcher callback and _initialScanPending.
    */
   private async _ingestPendingFile(filePath: string): Promise<void> {
+    return this._runHeldWork('pending_ingest', filePath, () => this._ingestPendingFileHeld(filePath));
+  }
+
+  private async _ingestPendingFileHeld(filePath: string): Promise<void> {
     let taskId: FullTaskId | undefined;
     try {
       const task = await this._loadTaskFromFile(filePath);
@@ -1789,7 +2065,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     if (this._wakeupResolve) {
       this._wakeupResolve();
       this._wakeupResolve = null;
-    } else {
+    } else if (!this._shuttingDown) {
       this._wakeupRequested = true;
     }
   }
@@ -1847,16 +2123,21 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * guard.
    */
   private async _runDispatchLoop(): Promise<void> {
+    return this._runHeldWork('dispatch_loop', 'dispatch_loop', () => this._runDispatchLoopHeld());
+  }
+
+  private async _runDispatchLoopHeld(): Promise<void> {
     while (this._dispatchRunning && !this._shuttingDown) {
       try {
         await this._checkMigratedDeadlines();
         while (this.executingTasks.size < this.maxConcurrent && !this._shuttingDown) {
           const pendingTasks = await this._getPendingTasks();
+          // _getPendingTasks includes reads and owner-input checks; its
+          // continuation must not admit execution after a shutdown request.
+          if (this._shuttingDown) break;
           const task = pendingTasks.find(t => !this.executingTasks.has(t.id as FullTaskId));
           if (!task) break;
-          const abortController = new AbortController();
-          const promise = this._startTask(task, abortController.signal);
-          this.executingTasks.set(task.id as FullTaskId, { abortController, promise });
+          this._launchTask(task);
         }
         if (this._shuttingDown) return;
         // 原子化睡眠：注册 waiter + 检查 pending flag 在 Promise constructor 内同步完成
@@ -1876,7 +2157,18 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           `kind=dispatch_loop_error`,
           `error=${formatErr(err)}`,
         );
-        await new Promise(r => setTimeout(r, 1000));
+        await new Promise<void>(resolve => {
+          if (this._shuttingDown) {
+            resolve();
+            return;
+          }
+          this._dispatchRetryResolve = resolve;
+          this._dispatchRetryTimer = setTimeout(() => {
+            this._dispatchRetryTimer = undefined;
+            this._dispatchRetryResolve = null;
+            resolve();
+          }, 1000);
+        });
       }
     }
   }
@@ -1884,13 +2176,52 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   /**
    * Start a task: move from pending to running, then execute
    */
+  private _launchTask(task: SubAgentTask | ToolTask): void {
+    const fullId = task.id as FullTaskId;
+    const abortController = new AbortController();
+    let resolvePromise!: () => void;
+    let rejectPromise!: (error: unknown) => void;
+    const promise = new Promise<void>((resolve, reject) => {
+      resolvePromise = resolve;
+      rejectPromise = reject;
+    });
+    // The deferred task-state promise is observed by cancellation/shutdown. The
+    // noop branch prevents a late rejection from becoming unhandled; it does not
+    // alter the original failure retained by the held execution slot.
+    void promise.catch(() => {
+      // silent: the held execution slot retains the rejection; this observer prevents an unhandled rejection.
+    });
+    this.executingTasks.set(fullId, { abortController, promise });
+    let execution: Promise<void>;
+    try {
+      execution = this._runHeldWork(
+        'execution',
+        fullId,
+        slot => this._startTask(task, abortController.signal, slot),
+      );
+    } catch (error) {
+      // Registration failed before _startTask: executor start count remains zero.
+      this.executingTasks.delete(fullId);
+      rejectPromise(error);
+      throw error;
+    }
+    execution.then(resolvePromise, rejectPromise);
+  }
+
   private async _startTask(
     task: SubAgentTask | ToolTask,
-    signal: AbortSignal
+    signal: AbortSignal,
+    slot: HeldWork,
   ): Promise<void> {
     let executionAttempted = false;
     try {
       await this.movePendingToRunning(task.id as FullTaskId);
+      if (this._shuttingDown) {
+        // The queue move is durable, but no executor has started. Keep the real
+        // running artifact and expose its identity for restart recovery.
+        this._noteExecutionNotStarted(task.id as FullTaskId);
+        return;
+      }
 
       // phase 284: QC-4 only (cancellingIds subset of active) after move
       void auditQueueCrossSource(
@@ -1919,6 +2250,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       const errorMsg = formatErr(error);
       const fullId = task.id as FullTaskId;
       const shortId = taskShortId(task);
+      // Save the original failure before audit/fallback/finally can unregister.
+      this._recordFailure('execution', error, fullId, slot);
       emitStartFailed(this.auditWriter, {
         fullTaskId: fullId,
         shortTaskId: shortId,
@@ -2242,26 +2575,28 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * typed 观察（含 pending_notification_failure）走 cancelDetailed()。
    */
   async cancel(taskId: TaskId): Promise<void> {
-    const outcome = await this.cancelDetailed(taskId);
-    switch (outcome.kind) {
-      case 'running_cancelled':
-        // legacy 语义投影：fulfilled/rejected → void（rejection forensics 在 outcome.settle
-        // 与 CANCEL_PROMISE_REJECTED audit）；timeout → 维持原 throw 行为
-        if (outcome.settle.kind === 'timeout') {
-          const shortId = this.shortIdIndex.canonicalShortId(outcome.taskId) ?? this.shortIdIndex.deriveShortId(outcome.taskId);
-          throw new Error(`Task cancellation timed out after ${outcome.settle.timeoutMs}ms: ${shortId}`);
-        }
-        return;
-      case 'cancelled':
-        return;
-      case 'pending_notification_failure':
-        // legacy 语义：通知失败曾静默 void（任务留 pending 可重试）；typed evidence 见 outcome
-        return;
-      case 'race_lost_to_dispatch':
-        throw new Error(`Cancel race lost: task ${this.shortIdIndex.canonicalShortId(outcome.taskId) ?? this.shortIdIndex.deriveShortId(outcome.taskId)} already dispatched to running`);
-      case 'not_found':
-        throw new Error(`[INVARIANT VIOLATION] async-task-system: Task ${outcome.taskId} not found (race / caller bug)`);
-    }
+    return this._runHeldWork('cancel', taskId, async () => {
+      const outcome = await this._cancelDetailedHeld(taskId);
+      switch (outcome.kind) {
+        case 'running_cancelled':
+          // legacy 语义投影：fulfilled/rejected → void（rejection forensics 在 outcome.settle
+          // 与 CANCEL_PROMISE_REJECTED audit）；timeout → 维持原 throw 行为
+          if (outcome.settle.kind === 'timeout') {
+            const shortId = this.shortIdIndex.canonicalShortId(outcome.taskId) ?? this.shortIdIndex.deriveShortId(outcome.taskId);
+            throw new Error(`Task cancellation timed out after ${outcome.settle.timeoutMs}ms: ${shortId}`);
+          }
+          return;
+        case 'cancelled':
+          return;
+        case 'pending_notification_failure':
+          // legacy 语义：通知失败曾静默 void（任务留 pending 可重试）；typed evidence 见 outcome
+          return;
+        case 'race_lost_to_dispatch':
+          throw new Error(`Cancel race lost: task ${this.shortIdIndex.canonicalShortId(outcome.taskId) ?? this.shortIdIndex.deriveShortId(outcome.taskId)} already dispatched to running`);
+        case 'not_found':
+          throw new Error(`[INVARIANT VIOLATION] async-task-system: Task ${outcome.taskId} not found (race / caller bug)`);
+      }
+    });
   }
 
   /**
@@ -2276,6 +2611,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * throw 投影只保留在 legacy cancel() wrapper。
    */
   async cancelDetailed(taskId: TaskId): Promise<CancelOutcome> {
+    return this._runHeldWork('cancel_detailed', taskId, () => this._cancelDetailedHeld(taskId));
+  }
+
+  private async _cancelDetailedHeld(taskId: TaskId): Promise<CancelOutcome> {
     const fullId = this._resolveFullTaskId(taskId);
     if (!fullId) {
       const violationMsg = `Task ${taskId} not found in ShortIdIndex (race / caller bug)`;
@@ -2300,6 +2639,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           // state.promise below remains the sole cancel convergence authority.
           await state.execution.requestStop('caller_requested');
         } catch (error) {
+          this._recordFailure('execution_stop_request', error, fullId);
           emitRecoveryFailed(this.auditWriter, {
             taskId: fullId,
             context: 'execution_stop_request_failed',
@@ -2629,96 +2969,172 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * Phase 1814 Step B（AT-D3）：返回 abort 请求证据（收到信号的句柄 identity），
    * 不再 void——调用者可观察 abort 实际触及哪些任务。
    */
+  private _requestExecutionStop(fullId: FullTaskId, execution: TaskExecutionRef): void {
+    let request: Promise<unknown>;
+    try {
+      request = this._runHeldWork(
+        'execution_stop_request',
+        fullId,
+        () => execution.requestStop('shutdown'),
+        { allowWhenStopping: true },
+      );
+    } catch (error) {
+      this._recordFailure('execution_stop_registration', error, fullId);
+      return;
+    }
+    void request.catch(error => {
+      // The held slot has retained the rejection. Keep the legacy audit fact too,
+      // and retain a logging failure independently if that writer also fails.
+      try {
+        emitRecoveryFailed(this.auditWriter, {
+          context: 'execution_shutdown_stop_failed',
+          error: formatErr(error),
+        });
+      } catch (auditError) {
+        this._recordFailure('execution_stop_audit', auditError, fullId);
+      }
+    });
+  }
+
   abort(): AbortRequestOutcome {
     const taskIds = Array.from(this.executingTasks.keys());
-    for (const state of this.executingTasks.values()) {
-      state.abortController.abort();
-      if (state.execution) {
-        void state.execution.requestStop('shutdown').catch(error => {
-          emitRecoveryFailed(this.auditWriter, {
-            context: 'execution_shutdown_stop_failed',
-            error: formatErr(error),
-          });
-        });
+    for (const [fullId, state] of this.executingTasks) {
+      try {
+        state.abortController.abort();
+      } catch (error) {
+        // silent: abort failure is retained in the shutdown observation.
+        this._recordFailure('execution_abort', error, fullId);
       }
+      if (state.execution) this._requestExecutionStop(fullId, state.execution);
     }
     return { kind: 'abort_requested', taskIds };
   }
 
-  async shutdown(timeoutMs: number = SHUTDOWN_DEFAULT_TIMEOUT_MS): Promise<TaskLifecycleOutcome> {
-    // phase 546: 幂等 guard — disassemble 链 / 异常路径可能重入、防 abort 二次 + drain 重跑
-    // phase 1814 Step B：重入以 typed kind 表达（原 boolean false 与 timeout 不可区分）。
-    if (this._shuttingDown) return { kind: 'already_shutting_down' };
+  requestShutdown(): TaskShutdownHandle {
+    if (this.shutdownOperation) return this.shutdownOperation.handle;
+
+    // Gate and operation identity are established synchronously, before watcher
+    // cleanup or any other await. Every reentrant caller receives this handle.
     this._shuttingDown = true;
+    this._dispatchRunning = false;
+    this._wakeupRequested = false;
+    const initialIds = Array.from(this.executingTasks.keys());
+    let completeObservation!: (observation: TaskShutdownObservation) => void;
+    const completion = new Promise<TaskShutdownObservation>(resolve => { completeObservation = resolve; });
+    let operation!: ShutdownOperation;
+    const handle: TaskShutdownHandle = {
+      snapshot: () => this._snapshotShutdown(operation),
+      completion,
+    };
+    operation = {
+      handle,
+      completion,
+      complete: () => completeObservation(this._snapshotShutdown(operation)),
+      initialIds,
+      failures: [],
+      recoveryRefs: new Set(),
+      unknownPending: new Set(),
+      aborted: 0,
+      finalState: null,
+    };
+    this.shutdownOperation = operation;
+
     this._signalWork();
-    // Phase 1934 Step D：shutdown 取消等待处置句柄（到期检查不再触发；
-    // 在途处置经 mayProceed 检查保证 shutdown 后不入 pending）。
+    if (this._dispatchRetryTimer) {
+      clearTimeout(this._dispatchRetryTimer);
+      this._dispatchRetryTimer = undefined;
+    }
+    if (this._dispatchRetryResolve) {
+      const resolve = this._dispatchRetryResolve;
+      this._dispatchRetryResolve = null;
+      resolve();
+    }
     if (this._waitDeadlineTimer) {
       clearTimeout(this._waitDeadlineTimer);
       this._waitDeadlineTimer = undefined;
       this._waitDeadlineAt = undefined;
     }
-    // 顺序：先关 watcher（避免 shutdown 期间新事件进队）→ 旧 shutdown 流程
-    // Phase 905: watcher close 必须 best-effort；即使抛错也要继续 abort，避免死锁。
     try {
-      await this.pendingWatcherHandle?.close();
-    } catch (e) {
-      this.auditWriter?.write(TASK_AUDIT_EVENTS.SHUTDOWN_TIMEOUT,
-        `context=watcher_close_failed`,
-        `error=${formatErr(e)}`,
+      this.auditWriter.write(TASK_AUDIT_EVENTS.SHUTDOWN_REQUESTED, 'phase=requested');
+    } catch (error) {
+      // silent: shutdown request audit failure is retained in the shutdown observation.
+      this._recordFailure('shutdown_request_audit', error);
+    }
+
+    // Stop requests are issued before awaiting watcher.close. A blocked watcher
+    // therefore cannot delay abort/requestStop delivery to existing executions.
+    operation.aborted = this.abort().taskIds.length;
+    const watcher = this.pendingWatcherHandle;
+    if (watcher) {
+      const closing = this._runHeldWork(
+        'watcher_close',
+        'pending_watcher',
+        () => watcher.close(),
+        { allowWhenStopping: true, unknownOnFailure: true },
+      );
+      void closing.then(
+        () => { if (this.pendingWatcherHandle === watcher) this.pendingWatcherHandle = undefined; },
+        () => { if (this.pendingWatcherHandle === watcher) this.pendingWatcherHandle = undefined; },
       );
     }
-    this.pendingWatcherHandle = undefined;
+    void this._driveShutdown(operation);
+    return handle;
+  }
 
-    // Signal all running tasks to stop
-    const requested = this.abort();
-    // phase 1814 Step B：shutdown 起点在途 identity——abort 后 _shuttingDown 阻止
-    // dispatch 新任务，map 只减不增；drain 后仍残留的 key = 未收敛 pending 证据，
-    // 消失的 key = 本次 shutdown 期间 settle 的 terminal 证据。
-    const initialIds = requested.taskIds;
+  private _outcomeForObservation(
+    operation: ShutdownOperation,
+    observation: TaskShutdownObservation,
+  ): TaskLifecycleOutcome {
+    const facts = {
+      terminal: operation.initialIds.filter(id => !this.executingTasks.has(id)),
+      failures: observation.failures,
+      recoveryRefs: observation.recoveryRefs,
+    };
+    if (observation.work === 'quiesced') {
+      return { kind: 'converged', aborted: operation.aborted, ...facts };
+    }
+    const pending = Array.from(this.executingTasks.keys());
+    if (observation.work === 'unknown') return { kind: 'unknown', pending, ...facts };
+    return { kind: 'timed_out', pending, ...facts };
+  }
 
-    // Wait for all tasks with timeout
-    if (this.executingTasks.size > 0) {
-      const promises = Array.from(this.executingTasks.values()).map(s => s.promise);
-      let timer: ReturnType<typeof setTimeout> | undefined;
+  async shutdown(timeoutMs: number = SHUTDOWN_DEFAULT_TIMEOUT_MS): Promise<TaskLifecycleOutcome> {
+    const handle = this.requestShutdown();
+    const operation = this.shutdownOperation!;
+    let snapshot = handle.snapshot();
+    if (snapshot.work !== 'active') return this._outcomeForObservation(operation, snapshot);
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        handle.completion,
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, timeoutMs);
+        }),
+      ]);
+    } finally {
+      // Whichever side wins, the observer timer is cleaned without aborting or
+      // releasing any owner work. Later callers observe the same handle.
+      if (timer !== undefined) clearTimeout(timer);
+    }
+    snapshot = handle.snapshot();
+    if (snapshot.work === 'active') {
       try {
-        await Promise.race([
-          Promise.allSettled(promises),
-          new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error('Shutdown timeout')), timeoutMs);
-          }),
-        ]).catch(() => {
-          // phase 1814 Step B：timeout 仅留 audit 证据，是否未收敛由 drain 后
-          // 的 pending identity 决定（timedOut boolean 不再承载结果语义）。
-          emitShutdownTimeout(this.auditWriter);
-        });
-      } finally {
-        if (timer !== undefined) clearTimeout(timer);
+        emitShutdownTimeout(this.auditWriter);
+        this.auditWriter.write(
+          TASK_AUDIT_EVENTS.SHUTDOWN_PENDING,
+          'phase=observation_timeout',
+          `pending=${snapshot.pending.join(',')}`,
+          `failures=${snapshot.failures.length}`,
+          `recovery_refs=${snapshot.recoveryRefs.join(',')}`,
+        );
+      } catch (error) {
+        // silent: timeout audit failure is retained before refreshing the shutdown snapshot.
+        this._recordFailure('shutdown_timeout_audit', error);
+        snapshot = handle.snapshot();
       }
     }
-
-    // NEW: drain any remaining task promises (file moves in finally blocks) outside the timeout budget.
-    // Use SHUTDOWN_DRAIN_GRACE_MS grace cap to avoid indefinite hangs on misbehaving tasks (phase 779 Step B / phase 863 const promote).
-    const remainingPromises = Array.from(this.executingTasks.values()).map(s => s.promise);
-    if (remainingPromises.length > 0) {
-      await Promise.race([
-        Promise.allSettled(remainingPromises),
-        new Promise(resolve => setTimeout(resolve, SHUTDOWN_DRAIN_GRACE_MS)),
-      ]);
-    }
-    emitShutdownPendingCleanupsDrained(this.auditWriter);
-
-    // Phase 905: drain 超时后仍可能有未 settle 的后台任务在运行。
-    // 不再无条件 clear，保留未 settle 任务的句柄，让其完成时通过 finally 自清理。
-    // executingTasks map 会随实例 GC 回收，无副作用。
-
-    // phase 1814 Step B（AT-D3）：pending = drain 后仍未 settle 的内存句柄 identity
-    //（map key 即 FullTaskId、settle 后 finally 自删）；不得由此推断磁盘终态。
-    const pending = Array.from(this.executingTasks.keys());
-    const terminal = initialIds.filter(id => !this.executingTasks.has(id));
-    return pending.length === 0
-      ? { kind: 'converged', aborted: requested.taskIds.length, terminal }
-      : { kind: 'timed_out', pending, terminal };
+    return this._outcomeForObservation(operation, snapshot);
   }
 }
 
