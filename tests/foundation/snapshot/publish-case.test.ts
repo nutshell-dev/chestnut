@@ -24,6 +24,8 @@ import { runPublishCase, type CaseOptions, type OwnedDirectory } from './publish
 
 const LATE_RECORD_WAIT_MS = 1_000;
 const LATE_RECORD_POLL_MS = 10; // Poll only the deterministic late-record append, not an OS SLO.
+const PROTOCOL_PROGRESS_MS = 1_000; // Only bounded pure-Promise propagation and rescue, never real Git.
+const CONTROLLED_PROMISE_DRAIN_MS = 20; // Controlled in-memory gates; no OS timing claim.
 const RESULT = { kind: 'published', version: 'version-1' } as PublishResult;
 const IDENTITY: ExecutionIdentity = { leaderPid: 12345, processGroupId: 12345 };
 
@@ -61,6 +63,52 @@ function deferred<T>(): {
 function records(runRoot: string): Array<Record<string, unknown>> {
   return fs.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8')
     .split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, unknown>);
+}
+
+function lateRecord(
+  runRoot: string,
+  scopeId: string,
+  actor: 'body' | 'B' | 'exec',
+  taskId: number,
+): Record<string, unknown> | undefined {
+  return records(runRoot).find(event => {
+    if (event.id !== scopeId || event.code !== 'late_settlement') return false;
+    const evidence = event.evidence;
+    if (typeof evidence !== 'object' || evidence === null) return false;
+    const late = (evidence as Record<string, unknown>).late;
+    const task = (evidence as Record<string, unknown>).task;
+    return late === true && typeof task === 'object' && task !== null
+      && (task as Record<string, unknown>).id === taskId
+      && (task as Record<string, unknown>).actor === actor;
+  });
+}
+
+type ProtocolOutcome<T> =
+  | { expired: false; outcome: { ok: true; value: T } | { ok: false; error: unknown } }
+  | { expired: true; outcome: { ok: true; value: T } | { ok: false; error: unknown } };
+
+async function protocolProgress<T>(
+  action: Promise<T>,
+  controller: AbortController,
+): Promise<ProtocolOutcome<T>> {
+  const observed = action.then(
+    value => ({ ok: true as const, value }),
+    error => ({ ok: false as const, error }),
+  );
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const result = await Promise.race([
+      observed.then(outcome => ({ expired: false as const, outcome })),
+      new Promise<{ expired: true }>(resolve => {
+        timer = setTimeout(() => resolve({ expired: true }), PROTOCOL_PROGRESS_MS);
+      }),
+    ]);
+    if (!result.expired) return result;
+    controller.abort(new Error('Protocol progress guard expired'));
+    return { expired: true as const, outcome: await observed };
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
 }
 
 async function waitFor(check: () => boolean, message: string): Promise<void> {
@@ -225,19 +273,44 @@ describe('Snapshot publish-case lifecycle', () => {
     });
   });
 
+  it('G01 normal release delivers B before the pure-Promise progress guard expires', async () => {
+    await withHost(async () => {
+      const original = scopedResource();
+      let completions = 0;
+      const resource = wrapRetention(original, {
+        complete() { completions += 1; original.retention.complete(); },
+      });
+      const controller = new AbortController();
+      const { context } = makeContext(controller.signal);
+      const result = await protocolProgress(runPublishCase(context, resource, async owned => {
+        owned.startB(async () => { await owned.pauseB(); return RESULT; });
+        await owned.waitForBArrival();
+        owned.releaseB();
+        owned.releaseB();
+        return owned.resultB();
+      }, { drainMs: CONTROLLED_PROMISE_DRAIN_MS }), controller);
+      expect(result.expired, 'normal release must not need guard rescue').toBe(false);
+      expect(result.outcome).toEqual({ ok: true, value: RESULT });
+      expect(completions).toBe(1);
+    });
+  });
+
   it('L02 observes rejection and synchronous throw before B arrival without hanging', async () => {
     await withHost(async () => {
       for (const mode of ['rejection', 'throw'] as const) {
         const primary = new Error(`B ${mode}`);
         const resource = scopedResource();
-        const { context } = makeContext();
-        const error = await expectCaseError(context, resource, async owned => {
+        const controller = new AbortController();
+        const { context } = makeContext(controller.signal);
+        const result = await protocolProgress(runPublishCase(context, resource, async owned => {
           owned.startB(mode === 'rejection'
             ? () => Promise.reject(primary)
             : async () => { throw primary; });
           await owned.waitForBArrival();
-        }, { drainMs: 20 });
-        expect(error).toBe(primary);
+        }, { drainMs: CONTROLLED_PROMISE_DRAIN_MS }), controller);
+        expect(result.expired, 'early B outcome must not need guard rescue').toBe(false);
+        expect(result.outcome).toEqual({ ok: false, error: primary });
+        expect(fs.existsSync(resource.dir)).toBe(true);
       }
     });
   });
@@ -245,12 +318,20 @@ describe('Snapshot publish-case lifecycle', () => {
   it('L03 rejects a successful B that never reached the barrier', async () => {
     await withHost(async () => {
       const resource = scopedResource();
-      const { context } = makeContext();
-      const error = await expectCaseError(context, resource, async owned => {
+      const controller = new AbortController();
+      const { context } = makeContext(controller.signal);
+      const result = await protocolProgress(runPublishCase(context, resource, async owned => {
         owned.startB(async () => RESULT);
         await owned.waitForBArrival();
-      });
-      expect(error).toMatchObject({ message: 'B settled successfully before reaching the publish barrier' });
+      }, { drainMs: CONTROLLED_PROMISE_DRAIN_MS }), controller);
+      expect(result.expired, 'early successful B must not need guard rescue').toBe(false);
+      expect(result.outcome.ok).toBe(false);
+      if (!result.outcome.ok) {
+        expect(result.outcome.error).toMatchObject({
+          message: 'B settled successfully before reaching the publish barrier',
+        });
+      }
+      expect(fs.existsSync(resource.dir)).toBe(true);
     });
   });
 
@@ -562,8 +643,8 @@ describe('Snapshot publish-case lifecycle', () => {
         await owned.exec('git', ['status'], { cwd: owned.dir });
       }, { startExec: fakeStartExec(execGate.promise), drainMs: 20 });
       execGate.resolve({ output: '', stdout: '', exitCode: 0 });
-      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
-        && JSON.stringify(event).includes('"actor":"exec"')), 'late exec was not recorded');
+      await waitFor(() => lateRecord(runRoot, execResource.retention.id, 'exec', 2) !== undefined,
+        'late exec was not recorded for its scope/task');
 
       const bodyGate = deferred<void>();
       const bodyResource = scopedResource();
@@ -576,8 +657,8 @@ describe('Snapshot publish-case lifecycle', () => {
         expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
       ]));
       bodyGate.resolve();
-      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
-        && JSON.stringify(event).includes('"actor":"body"')), 'late body was not recorded');
+      await waitFor(() => lateRecord(runRoot, bodyResource.retention.id, 'body', 1) !== undefined,
+        'late body was not recorded for its scope/task');
 
       const bGate = deferred<PublishResult>();
       const bResource = scopedResource();
@@ -587,8 +668,51 @@ describe('Snapshot publish-case lifecycle', () => {
         await owned.resultB();
       }, { drainMs: 20 });
       bGate.resolve(RESULT);
-      await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'
-        && JSON.stringify(event).includes('"actor":"B"')), 'late B was not recorded');
+      await waitFor(() => lateRecord(runRoot, bResource.retention.id, 'B', 2) !== undefined,
+        'late B was not recorded for its scope/task');
+    });
+  });
+
+  it('G03 reports late settlement recording failures with scope, task and identity evidence', async () => {
+    await withHost(async () => {
+      const original = scopedResource();
+      const recording = new Error('late retain EIO');
+      const lateError = new Error('late exec rejection');
+      const resource = wrapRetention(original, {
+        retain(reason) {
+          if (reason.code === 'late_settlement') throw recording;
+          original.retention.retain(reason);
+        },
+      });
+      const gate = deferred<ExecResult>();
+      const { context, hooks } = makeContext();
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      try {
+        await expectPendingCaseError(context, hooks, resource, async owned => {
+          await owned.exec('git', ['status'], { cwd: owned.dir });
+        }, { startExec: fakeStartExec(gate.promise), drainMs: CONTROLLED_PROMISE_DRAIN_MS });
+        gate.reject(lateError);
+        await waitFor(() => consoleError.mock.calls.some(call => {
+          const evidence = call[1] as { recording?: unknown; task?: { id?: number; actor?: string; identity?: unknown } };
+          return evidence?.recording === recording && evidence.task?.actor === 'exec' && evidence.task?.id === 2;
+        }), 'structured late recording failure was not logged');
+        const call = consoleError.mock.calls.find(entry => {
+          const evidence = entry[1] as { recording?: unknown; task?: { actor?: string } };
+          return evidence?.recording === recording && evidence.task?.actor === 'exec';
+        });
+        expect(call?.[0]).toBe('Failed to persist late publish-case settlement');
+        const evidence = call?.[1] as {
+          recording: unknown;
+          task: { id: number; actor: string; identity: ExecutionIdentity };
+          previous: { scopeId: string };
+        };
+        expect(evidence.recording).toBe(recording);
+        expect(evidence.task).toMatchObject({ id: 2, actor: 'exec', identity: IDENTITY });
+        expect(evidence.previous.scopeId).toBe(original.retention.id);
+      } finally {
+        gate.resolve({ output: '', stdout: '', exitCode: 0 });
+        consoleError.mockRestore();
+      }
     });
   });
 
@@ -810,29 +934,85 @@ describe('Snapshot publish-case lifecycle', () => {
     });
   });
 
+  it('G04 clears the registered drain timer without delivering it when pending work settles early', async () => {
+    await withHost(async () => {
+      const gate = deferred<void>();
+      const resource = scopedResource();
+      const { context, hooks } = makeContext();
+      const originalSetTimeout = globalThis.setTimeout;
+      const originalClearTimeout = globalThis.clearTimeout;
+      const registered = deferred<void>();
+      let timer: NodeJS.Timeout | undefined;
+      let delivered = 0;
+      const setTimer = vi.spyOn(globalThis, 'setTimeout');
+      const clearTimer = vi.spyOn(globalThis, 'clearTimeout');
+      setTimer.mockImplementation(((callback: () => void, ms?: number) => {
+        const handle = originalSetTimeout(() => {
+          if (ms === CONTROLLED_PROMISE_DRAIN_MS) delivered += 1;
+          callback();
+        }, ms);
+        if (ms === CONTROLLED_PROMISE_DRAIN_MS) {
+          timer = handle;
+          registered.resolve();
+        }
+        return handle;
+      }) as typeof setTimeout);
+      try {
+        const running = runPublishCase(context, resource, async () => { await gate.promise; }, {
+          drainMs: CONTROLLED_PROMISE_DRAIN_MS,
+        });
+        const observedRun = running.then(() => undefined, error => error);
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const observedHook = hooks[0]().then(() => undefined, error => error);
+        await registered.promise;
+        gate.resolve();
+        const [error, hookError] = await Promise.all([observedRun, observedHook]);
+        expect(error).toMatchObject({ message: 'Publish case finalized before its body settled' });
+        expect(hookError).toBe(error);
+        expect(timer).toBeDefined();
+        expect(clearTimer.mock.calls.some(([cleared]) => cleared === timer)).toBe(true);
+        expect(delivered).toBe(0);
+      } finally {
+        gate.resolve();
+        if (timer !== undefined) originalClearTimeout(timer);
+        setTimer.mockRestore();
+        clearTimer.mockRestore();
+      }
+    });
+  });
+
   it('L11 memoizes normal finalization and clears the only drain timer on deadline', async () => {
     await withHost(async ({ runRoot }) => {
       const gate = deferred<void>();
       const resource = scopedResource();
       const { context, hooks } = makeContext();
+      const originalSetTimeout = globalThis.setTimeout;
+      let delivered = 0;
       const setTimer = vi.spyOn(globalThis, 'setTimeout');
       const clearTimer = vi.spyOn(globalThis, 'clearTimeout');
+      setTimer.mockImplementation(((callback: () => void, ms?: number) => originalSetTimeout(() => {
+        if (ms === CONTROLLED_PROMISE_DRAIN_MS) delivered += 1;
+        callback();
+      }, ms)) as typeof setTimeout);
       try {
         const error = await expectPendingCaseError(
-          context, hooks, resource, async () => { await gate.promise; }, { drainMs: 20 },
+          context, hooks, resource, async () => { await gate.promise; },
+          { drainMs: CONTROLLED_PROMISE_DRAIN_MS },
         );
         expect(error).toBeInstanceOf(AggregateError);
         expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
           expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
         ]));
         const timerCalls = setTimer.mock.calls.map((call, index) => ({ call, index }))
-          .filter(({ call }) => call[1] === 20);
+          .filter(({ call }) => call[1] === CONTROLLED_PROMISE_DRAIN_MS);
         expect(timerCalls).toHaveLength(1);
         const timer = setTimer.mock.results[timerCalls[0].index].value as NodeJS.Timeout;
+        expect(delivered).toBe(1);
         expect(clearTimer.mock.calls.some(([cleared]) => cleared === timer)).toBe(true);
         for (const hook of hooks) await hook();
         gate.resolve();
-        await waitFor(() => records(runRoot).some(event => event.code === 'late_settlement'), 'late body missing');
+        await waitFor(() => lateRecord(runRoot, resource.retention.id, 'body', 1) !== undefined,
+          'late body missing');
       } finally {
         setTimer.mockRestore();
         clearTimer.mockRestore();

@@ -30,7 +30,11 @@ import {
 import { RETENTION_RECORD_FILENAME, type RetentionScope } from '../../utils/resource-retention.js';
 import { runChildProcess } from '../../utils/child-process.js';
 import { reclaimStaleRunRoots } from '../../../.config/vitest-global-setup.js';
-import type { ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import {
+  execWithHandle,
+  type ExecHandle,
+  type ExecutionIdentity,
+} from '../../../src/foundation/process-exec/index.js';
 import { runPublishCase, type PublishCase } from './publish-case.js';
 
 const gitAvailable = (() => {
@@ -286,6 +290,66 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     expect(replay).toEqual(resultB);
   }
 
+  for (const status of ['still_alive', 'indeterminate'] as const) {
+    it(`G05 real VersionStore history preserves raw numeric ${status} termination`, async context => {
+      await withInjectedFaultHost(async ({ runRoot }) => {
+        const identity = { leaderPid: 12345, processGroupId: 12345 };
+        const raw = Object.assign(new Error(`controlled ${status}`), {
+          exitCode: 128,
+          killed: true,
+          output: 'controlled failure',
+          termination: {
+            status,
+            trigger: 'abort',
+            termSent: true,
+            killSent: true,
+            identity,
+            ...(status === 'indeterminate' ? { reason: 'injected observation uncertainty' } : {}),
+          },
+        });
+        const resource = createScopedTempDirSync(`snapshot-numeric-${status}-`);
+        let armed = false;
+        let converted: unknown;
+        const error = await captureError(runPublishCase(context, resource, async owned => {
+          const f = await makeFixture({ root: owned.dir, exec: owned.exec });
+          const store = await f.makeStore();
+          armed = true;
+          try { await store.history('skills/a'); }
+          catch (caught) { converted = caught; }
+          expect(converted).not.toBe(raw);
+          expect(converted).toMatchObject({ kind: 'git_error' });
+        }, {
+          startExec(file, args, execOptions) {
+            if (armed && args.includes('log')) {
+              const handle: ExecHandle = {
+                identity,
+                promise: Promise.reject(raw),
+                detach() {},
+                subscribeOutput() { return () => {}; },
+                async terminate() { throw new Error('injected handle has no OS process'); },
+              };
+              return handle;
+            }
+            return execWithHandle(file, args, execOptions);
+          },
+          drainMs: 20,
+        }));
+        expect(error).toMatchObject({ message: 'Exec termination is not confirmed gone' });
+        expect((error as Error).cause).toBe(raw);
+        expect(fsSync.existsSync(resource.dir)).toBe(true);
+        const tasks = retainedTasks(runRoot, resource.retention.id);
+        const exec = tasks.find(task => task.identity?.leaderPid === identity.leaderPid);
+        expect(exec).toMatchObject({
+          status: 'rejected',
+          identity,
+          termination: { status },
+        });
+        expect(retentionRecords(runRoot).some(event => event.id === resource.retention.id
+          && event.type === 'scope_completed')).toBe(false);
+      });
+    });
+  }
+
   it('首发发布成功：ref 原子推进、parent=旧 published、候选子树进入、operation-id 入提交信息', async () => {
     const f = await makeFixture();
     const store = await f.makeStore();
@@ -371,8 +435,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     });
   });
 
-  it('真实发布边界：A 抛错与断言失败都停止并收束 B', async context => {
-    for (const mode of ['publish', 'assertion'] as const) {
+  for (const mode of ['publish', 'assertion'] as const) {
+    it(`真实发布边界：A ${mode} 失败停止并收束 B`, async context => {
       await withInjectedFaultHost(async ({ runRoot }) => {
         const primary = new Error(`A ${mode} failed`);
         const resource = createScopedTempDirSync(`snapshot-publish-a-${mode}-`);
@@ -398,8 +462,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         }
         expect(fsSync.existsSync(resource.dir)).toBe(true);
       });
-    }
   });
+  }
 
   it('真实发布边界：A/B 双错保留两个原始 cause', async context => {
     await withInjectedFaultHost(async ({ runRoot }) => {
@@ -465,8 +529,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     });
   });
 
-  it('真实取消：B 屏障、A 在途 Git、释放后 B 在途 Git 均有界终态且拒绝新进程', async context => {
-    for (const stage of ['barrier', 'A', 'B'] as const) {
+  for (const stage of ['barrier', 'A', 'B'] as const) {
+    it(`真实取消 ${stage}：有界终态且拒绝新进程`, async context => {
       await withInjectedFaultHost(async ({ runRoot }) => {
         const controller = new AbortController();
         const cancellation = new Error(`cancel at ${stage}`);
@@ -512,15 +576,15 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         if (stage === 'barrier') expect(probeIdentity).toBeUndefined();
         else {
           expect(probeIdentity).toBeDefined();
-          const raw = fsSync.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8');
-          expect(raw).toContain('"status":"gone"');
-          expect(raw).toContain(`"leaderPid":${probeIdentity!.leaderPid}`);
-          expect(raw).not.toContain('unconfirmed_process_group');
+          const tasks = retainedTasks(runRoot, resource.retention.id);
+          const probe = tasks.find(task => task.identity?.leaderPid === probeIdentity!.leaderPid);
+          expect(probe).toMatchObject({ status: 'rejected', termination: { status: 'gone', trigger: 'abort' } });
+          expect(retainedScope(runRoot, resource.retention.id).code).not.toBe('unconfirmed_process_group');
         }
         expect(identities.length + (probeIdentity === undefined ? 0 : 1)).toBe(identityCountAtCancel);
       });
-    }
   });
+  }
 
   it('反向：不同路径 winner 不被整树覆盖——双方均发布，另一方子树原样保留', async () => {
     const f = await makeFixture();
