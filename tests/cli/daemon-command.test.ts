@@ -29,7 +29,19 @@ const mockState = vi.hoisted(() => {
   const mockStreamWriter = { open: vi.fn(), write: vi.fn(), close: vi.fn() };
   const mockHeartbeat = { isDue: vi.fn(() => false), fire: vi.fn() };
   const mockAssemble = vi.fn();
-  const mockDispose = vi.fn().mockResolvedValue(undefined);
+  const mockSessionObservation = {
+    observedAt: '2026-11-27T00:00:00.000Z',
+    work: 'quiesced' as const,
+    pending: [],
+    owners: [],
+    resources: [],
+    failures: [],
+  };
+  const mockDispose = vi.fn().mockResolvedValue({ ...mockSessionObservation, kind: 'complete' as const });
+  const mockRequestDispose = vi.fn(() => ({
+    snapshot: () => mockSessionObservation,
+    completion: Promise.resolve(mockSessionObservation),
+  }));
   const mockCaptureCurrentProcessIdentity = vi.fn(() => ({
     kind: 'captured',
     target: { pid: process.pid, startTime: 'Tue Nov 10 13:27:59 2026' },
@@ -37,7 +49,7 @@ const mockState = vi.hoisted(() => {
   }));
   // phase 1873 Step E: 三句柄 dispose 断言面（preAssemble createSystemAudit / 主 auditWriter）
   const mockPreAssembleDispose = vi.fn();
-  const mockMainAuditDispose = vi.fn();
+  const mockMainAuditDispose = vi.fn(() => ({ observations: [] }));
   // phase 1873 Step D: 共享 PM mock（装配交付实例默认引用；断言 dispose/retire 收束面）。
   const mockProcessManager = {
     activateChildGeneration: vi.fn().mockResolvedValue({ kind: 'activated', record: { generation_id: TEST_GENERATION_ID } }),
@@ -49,7 +61,21 @@ const mockState = vi.hoisted(() => {
     let resolve: () => void;
     const promise = new Promise<void>((r) => { resolve = r; });
     stopFn = () => resolve();
-    return { promise, stop: stopFn };
+    const observation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced' as const,
+      pending: [],
+      failures: [],
+      recoveryRefs: [],
+    };
+    return {
+      promise,
+      stop: stopFn,
+      requestStop: vi.fn(() => {
+        stopFn?.();
+        return { snapshot: () => observation, completion: Promise.resolve(observation) };
+      }),
+    };
   });
 
   const processHandlers: Record<string, Function[]> = {};
@@ -63,6 +89,7 @@ const mockState = vi.hoisted(() => {
     mockHeartbeat,
     mockAssemble,
     mockDispose,
+    mockRequestDispose,
     mockCaptureCurrentProcessIdentity,
     mockPreAssembleDispose,
     mockMainAuditDispose,
@@ -197,12 +224,27 @@ function installProcessSpies(): void {
     const promise = new Promise<void>((r) => { resolve = r; });
     mockState.stopFn = () => resolve();
     mockStartDaemonLoopCallEvent.emit('call', options);
-    return { promise, stop: mockState.stopFn };
+    const observation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced' as const,
+      pending: [],
+      failures: [],
+      recoveryRefs: [],
+    };
+    return {
+      promise,
+      stop: mockState.stopFn,
+      requestStop: vi.fn(() => {
+        mockState.stopFn?.();
+        return { snapshot: () => observation, completion: Promise.resolve(observation) };
+      }),
+    };
   });
 
   // NEW (phase 790): mockAuditWrite emit 副 channel
   mockState.mockAuditWrite.mockImplementation((firstArg: string, ...rest: unknown[]) => {
     mockAuditEvent.emit('write', firstArg, ...rest);
+    return { kind: 'durable' };
   });
 }
 
@@ -220,10 +262,11 @@ function makeMockInstances(overrides?: Partial<any>) {
     eventLoop: mockEventLoop,
     streamWriter: mockState.mockStreamWriter,
     snapshot: { commit: mockState.mockSnapshotCommit },
-    auditWriter: { write: mockState.mockAuditWrite, dispose: mockState.mockMainAuditDispose },
+    auditWriter: { write: mockState.mockAuditWrite, disposeWithOutcome: mockState.mockMainAuditDispose },
     heartbeat: mockState.mockHeartbeat,
     // phase 1873 Step B/D: 协议归 PM capability；Step D 收束断言用共享 mock。
     processManager: mockState.mockProcessManager,
+    requestDispose: mockState.mockRequestDispose,
     dispose: mockState.mockDispose,
     ...overrides,
   };
@@ -280,6 +323,7 @@ async function waitForAuditCall(eventName: string, timeoutMs = AUDIT_CALL_WAIT_B
 // Tests
 // ============================================================================
 import { createDaemonCommand, _resetDaemonSignalHandlers } from '../../src/daemon/daemon.js';
+import { AssemblyConstructionError } from '../../src/assembly/index.js';
 
 const mockShimStandDown = vi.hoisted(() => vi.fn());
 const daemonCommand = createDaemonCommand({
@@ -519,6 +563,42 @@ describe('daemonCommand - A4a startup failure', () => {
     );
   });
 
+  it('Phase 2257 K: assemble 构造失败在退出前留存 cleanup 快照且不等待 active work', async () => {
+    const cause = new Error('partial assembly boom');
+    const cleanupObservation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'active' as const,
+      pending: ['cron:job-1'],
+      owners: [{
+        owner: 'cron',
+        phase: 'request',
+        observedAt: '2026-11-27T00:00:00.000Z',
+        work: 'active' as const,
+        pending: ['cron:job-1'],
+        failures: [],
+        recoveryRefs: [],
+      }],
+      resources: [{ resource: 'llm', state: 'held' as const }],
+      failures: [],
+    };
+    const cleanup = {
+      snapshot: vi.fn(() => cleanupObservation),
+      // Deliberately never settles: daemon must not wait for it before exit.
+      completion: new Promise<never>(() => {}),
+    };
+    mockState.mockAssemble.mockRejectedValue(new AssemblyConstructionError(cause, cleanup));
+
+    await expect(daemonCommand('test-claw')).rejects.toThrow('process.exit(1)');
+
+    expect(cleanup.snapshot).toHaveBeenCalledTimes(1);
+    const call = mockState.mockAuditWrite.mock.calls.find(columns => columns[0] === 'assemble_failed');
+    expect(call).toBeDefined();
+    expect(call).toContain('cause=partial assembly boom');
+    const cleanupColumn = call?.find(column => typeof column === 'string' && column.startsWith('cleanup='));
+    expect(JSON.parse(String(cleanupColumn).slice('cleanup='.length))).toEqual(cleanupObservation);
+    expect(mockState.mockPreAssembleDispose).toHaveBeenCalled();
+  });
+
   it('it #4b: activation capability 失败（stop_intent 类）→ audit + exit 1（phase 1873 Step B：协议归 PM）', async () => {
     // 协议细节（stop intent → retire）归 PM 面测试（tests/foundation/process-manager/activation.test.ts）；
     // daemon 侧断言 = 消费 failed outcome → 同一审计列 + 退出。
@@ -585,19 +665,23 @@ describe('daemonCommand - A4a startup failure', () => {
     expect(mockState.mockProcessManager.retireGeneration).not.toHaveBeenCalled();
   });
 
-  it('phase 1873 Step D: dispose 次生失败 → audit 留证 + 退出不被阻断', async () => {
+  it('Phase 2257 J: post-assemble dispose 次生失败进入关闭摘要 + 退出不被阻断', async () => {
     mockState.mockAssemble.mockResolvedValue(makeMockInstances({ clawId: 'test-claw' }));
     mockState.mockRuntime.initialize.mockRejectedValue(new Error('init failed'));
     mockState.mockDispose.mockRejectedValueOnce(new Error('dispose boom'));
 
     await expect(daemonCommand('test-claw')).rejects.toThrow('process.exit(1)');
 
-    expect(mockState.mockAuditWrite).toHaveBeenCalledWith(
-      'daemon_pre_runtime_failed',
-      'stage=post_assemble_dispose',
-      'phase=teardown',
-      expect.stringContaining('reason=dispose boom'),
-    );
+    const finalCall = mockState.mockAuditWrite.mock.calls.find(call => call[0] === 'daemon_shutdown_final_observation');
+    expect(finalCall).toBeDefined();
+    const summaryColumn = finalCall?.find(col => typeof col === 'string' && col.startsWith('summary='));
+    const summary = JSON.parse(String(summaryColumn).slice('summary='.length));
+    expect(summary.firstCause).toBe('post_assemble_failure:runtime');
+    expect(summary.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: 'post_assemble:runtime', error: 'init failed' }),
+      expect.objectContaining({ stage: 'session:dispose', error: 'dispose boom' }),
+    ]));
+    expect(summary.session.kind).toBe('blocked');
   });
 
   it('Phase 2145：host-exit 安装失败走 post-assemble dispose/retire/audit 收束', async () => {
@@ -676,7 +760,15 @@ describe('daemonCommand - A4d shutdown signal', () => {
     mockState.mockRuntime.initialize.mockResolvedValue(undefined);
     mockState.mockRuntime.resumeContractIfPaused.mockResolvedValue(undefined);
     mockState.mockAssemble.mockResolvedValue(makeMockInstances({ clawId: 'test-claw' }));
-    mockState.mockDispose.mockResolvedValue(undefined);
+    mockState.mockDispose.mockResolvedValue({
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced',
+      pending: [],
+      owners: [],
+      resources: [],
+      failures: [],
+      kind: 'complete',
+    });
   });
 
   afterEach(() => {

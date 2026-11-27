@@ -30,8 +30,14 @@ import { createCoreInfrastructure } from './core-infrastructure.js';
 import { createBusinessSystems } from './business-systems.js';
 import { createRuntimeAssembly } from './runtime-assembly.js';
 import { createMotionAddons } from './motion-addons.js';
-import { createAssemblyRollback } from './rollback.js';
-import { disassemble } from './disassemble.js';
+import {
+  createAssemblyRollback,
+  quiescedAssemblyRollbackWork,
+  requestAssemblyRollbackClose,
+  type AssemblyRollbackReleaseOutcome,
+} from './rollback.js';
+import { AssemblyConstructionError } from './construction-failure.js';
+import { createDisassemblySession } from './disassemble.js';
 
 
 
@@ -90,26 +96,21 @@ export async function assemble(
   let core: CoreInfraOutput | undefined;
 
   let streamWriter: StreamWriter | undefined;
-  // Phase 1200: contractSystemCache dispose hook (motion lifecycle end-of-life)
-  // phase 1808 Step B: typed dispose outcome（partial_failure 携 clawId/error 证据）
-  let disposeContractSystems: (() => Promise<import('./contract-bridge-dispose.js').ContractBridgeDisposeResult>) | undefined;
+  // Phase 1200: contractSystemCache close owner (motion lifecycle end-of-life)
+  let contractSystemCache: import('./contract-system-cache-lifecycle.js').CacheCloseRequestPort | undefined;
 
   // phase 1872 Step C: 未提交装配 rollback 注册表——按构造序登记、失败时反序
   // best-effort teardown；次生失败经 audit 留证（core 未就绪的早期失败降级 stderr），
   // 原 error 由下方 rethrow 不丢。成功路径不执行（teardown 走 disassemble）。
   const rollback = createAssemblyRollback((step, error) => {
     if (core) {
-      try {
-        core.auditWriter.write(
-          ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED,
-          `module=rollback`,
-          `step=${step}`,
-          `reason=${formatErr(error)}`,
-        );
-        return;
-      } catch {
-        // silent: audit 写入失败 → 降级 stderr 兜底（次生失败信息不丢，见下一行）。
-      }
+      core.auditWriter.write(
+        ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED,
+        `module=rollback`,
+        `step=${step}`,
+        `reason=${formatErr(error)}`,
+      );
+      return;
     }
     process.stderr.write(`[assembly] rollback teardown failed step=${step}: ${formatErr(error)}\n`);
   });
@@ -121,12 +122,56 @@ export async function assemble(
       contributions,
     });
     core = coreInfra;
-    // 登记顺序 = 构造序（audit_writer 先登记 → 反序 teardown 最后释放，供其余次生失败留证）。
-    // 注：createCoreInfrastructure 内部失败由其内部注册表自清（不返回半成品）。
-    rollback.register('audit_writer', () => coreInfra.auditWriter.dispose?.());
-    rollback.register('stream_writer', () => coreInfra.streamWriter.close());
-    rollback.register('llm', () => coreInfra.llm.close());
-    rollback.register('contract_manager', () => coreInfra.contractManager.close());
+    // Core self-cleans its own failures. After handoff, every constructed resource
+    // enters the shared table before the next factory can start work.
+    rollback.register('audit_writer', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'audit_writer',
+        close: () => disposeAuditWriterForRollback(coreInfra.auditWriter),
+      },
+      dependsOn: [
+        'stream_writer', 'contract_manager', 'llm', 'task_system', 'runtime',
+        'gateway', 'cron_runner', 'contract_bridge',
+      ],
+    });
+    rollback.register('stream_writer', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'stream_writer',
+        close: () => {
+          coreInfra.streamWriter.close();
+          return { resource: { resource: 'stream_writer', state: 'closed' }, failures: [] };
+        },
+      },
+      dependsOn: ['runtime', 'llm', 'gateway', 'cron_runner', 'contract_bridge'],
+    });
+    rollback.register('llm', {
+      created: true,
+      requestWorkStop: quiescedAssemblyRollbackWork,
+      release: {
+        kind: 'close',
+        resource: 'llm',
+        close: async () => {
+          await coreInfra.llm.close();
+          return { resource: { resource: 'llm', state: 'closed' }, failures: [] };
+        },
+      },
+      dependsOn: ['task_system', 'contract_manager'],
+    });
+    rollback.register('contract_manager', {
+      created: true,
+      requestWorkStop: () => requestAssemblyRollbackClose(
+        'contract_manager',
+        () => coreInfra.contractManager.close(),
+      ),
+      release: { kind: 'owner', resource: 'contract_manager' },
+      dependsOn: [],
+    });
     const {
       systemFs,
       auditWriter, processManager,
@@ -138,12 +183,16 @@ export async function assemble(
       core: coreInfra,
       contributions,
       createSkillVersions: overrides?.createSkillVersions,
+      rollback,
     });
-    rollback.register('task_system', () => business.taskSystem.shutdown());
 
-    const { snapshot, streamWriter: sw, runtime, executionRecovery, eventLoop } = await createRuntimeAssembly({ core: coreInfra, business, config });
+    const { snapshot, streamWriter: sw, runtime, executionRecovery, eventLoop } = await createRuntimeAssembly({
+      core: coreInfra,
+      business,
+      config,
+      rollback,
+    });
     streamWriter = sw;
-    rollback.register('runtime', () => runtime.stop());
 
     // 孤儿临时文件清理（从 Runtime.initialize 搬来；Assembly 负责一次性的启动清理）
     await cleanupOrphanedTemp(systemFs, clawDir, startTime).catch((err: unknown) => {
@@ -161,19 +210,14 @@ export async function assemble(
         config,
         streamWriter: streamWriter!,
         snapshot,
+        rollback,
       });
       gateway = motionAddons.gateway;
       heartbeat = motionAddons.heartbeat;
       cronRunner = motionAddons.cronRunner;
-      disposeContractSystems = motionAddons.disposeContractSystems;
-      // phase 1872 Step C: motion 面已构造资源纳入反序 teardown（heartbeat 无 teardown API，
-      // 不外泄 timer 句柄、不注册；gateway/cron/bridge 按构造序登记）。
-      const gw = motionAddons.gateway;
-      const cr = motionAddons.cronRunner;
-      const bridgeDispose = motionAddons.disposeContractSystems;
-      if (gw) rollback.register('gateway', () => gw.stop());
-      if (cr) rollback.register('cron_runner', () => cr.stop());
-      if (bridgeDispose) rollback.register('contract_bridge', () => bridgeDispose());
+      contractSystemCache = motionAddons.contractSystemCache;
+      // Motion factories reserve/register their owners in the same rollback table.
+      // Heartbeat has no teardown API and does not leak a private timer handle.
     }
 
     // Freeze only after every parent/shadow/subagent descriptor (including motion
@@ -197,6 +241,14 @@ export async function assemble(
     auditWriter.write(ASSEMBLY_AUDIT_EVENTS.DAEMON_STARTED, `clawId=${clawId}`, `pid=${process.pid}`);
     streamWriter!.write({ ts: Date.now(), type: ASSEMBLY_STREAM_EVENTS.DAEMON_STARTED, clawId, pid: process.pid });
 
+    const lifecycle = createDisassemblySession({
+      gateway,
+      runtime,
+      streamWriter: streamWriter!,
+      auditWriter,
+      cronRunner,
+      contractSystemCache,
+    });
     return {
       runtime,
       eventLoop,
@@ -206,19 +258,34 @@ export async function assemble(
       auditWriter,
       heartbeat,
       executionRecovery,
-      dispose: (signal: string) => disassemble({
-        gateway,
-        runtime,
-        streamWriter: streamWriter!,
-        auditWriter,
-        cronRunner,
-        disposeContractSystems,
-      }, signal),
+      requestDispose: lifecycle.requestDispose,
+      dispose: lifecycle.dispose,
     };
   } catch (e) {
-    // phase 1872 Step C: 未提交装配反序 teardown（含 llm/streamWriter 的旧空 catch 路径；
-    // 次生失败 audit/stderr 留证）。原 error 原样重抛（cause 链不丢）。
-    await rollback.run();
-    throw e;
+    // A nested factory has already started the same cleanup and retained its cause.
+    if (e instanceof AssemblyConstructionError) throw e;
+    throw new AssemblyConstructionError(e, rollback.run());
   }
+}
+
+function disposeAuditWriterForRollback(
+  auditWriter: import('../foundation/audit/index.js').ConfirmedAuditLog,
+): AssemblyRollbackReleaseOutcome {
+  const outcome = auditWriter.disposeWithOutcome();
+  const failures = outcome.observations.flatMap((observation, index) => {
+    if (observation.kind === 'threw') {
+      return [{ stage: `audit_dispose[${index}]`, error: formatErr(observation.error) }];
+    }
+    const result = observation.result;
+    if (result === null || result.kind === 'durable') return [];
+    return [{ stage: `audit_dispose[${index}]`, error: formatErr(result.error) }];
+  });
+  return {
+    resource: {
+      resource: 'audit_writer',
+      state: failures.length > 0 ? 'failed' : 'closed',
+      ...(failures[0] ? { error: failures[0].error } : {}),
+    },
+    failures,
+  };
 }

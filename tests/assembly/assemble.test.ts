@@ -4,6 +4,11 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { assemble } from '../../src/assembly/assemble.js';
+import { AssemblyConstructionError } from '../../src/assembly/construction-failure.js';
+import type {
+  AssemblyRollbackWorkHandle,
+  AssemblyRollbackWorkObservation,
+} from '../../src/assembly/rollback.js';
 import { cleanupOrphanedTemp } from '../../src/assembly/cleanup.js';
 import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { makeMockCreateSkillVersions } from '../helpers/skill-versions.js';
@@ -13,8 +18,34 @@ import { makeMockCreateSkillVersions } from '../helpers/skill-versions.js';
 // ============================================================================
 const mockAuditWrite = vi.fn();
 const mockAuditDispose = vi.fn();
+const mockAuditDisposeWithOutcome = vi.fn(() => {
+  mockAuditDispose();
+  return { observations: [{ kind: 'completed' as const, result: null }] };
+});
+const mockRuntimeStopObservation = {
+  observedAt: '2026-11-27T00:00:00.000Z',
+  work: 'quiesced' as const,
+  pending: [],
+  failures: [],
+  recoveryRefs: [],
+  llm: { resource: 'llm' as const, state: 'held' as const },
+};
 const mockRuntime = {
-  stop: vi.fn().mockResolvedValue(undefined),
+  requestStop: vi.fn(() => {
+    capturedTaskSystems.at(-1)?.requestShutdown();
+    return {
+      snapshot: () => mockRuntimeStopObservation,
+      completion: Promise.resolve(mockRuntimeStopObservation),
+    };
+  }),
+  stop: vi.fn(async () => {
+    await capturedLlmInstances.at(-1)?.close();
+    return {
+      ...mockRuntimeStopObservation,
+      kind: 'complete' as const,
+      llm: { resource: 'llm' as const, state: 'closed' as const },
+    };
+  }),
 };
 const mockStreamWriter = {
   open: vi.fn(),
@@ -30,6 +61,16 @@ const mockProcessManager = {};
 const mockCronRunner = {
   start: vi.fn(),
   stop: vi.fn(),
+  requestStop: vi.fn(() => {
+    const observation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced' as const,
+      pending: [],
+      failures: [],
+      recoveryRefs: [],
+    };
+    return { snapshot: () => observation, completion: Promise.resolve(observation) };
+  }),
 };
 // phase 1791: mock 补显式恢复点（装配期 initialize() 恢复 due 基线；缺省 absent=首次启动）
 const mockHeartbeat = { initialize: vi.fn(async function () { return { kind: 'absent' as const }; }) };
@@ -39,9 +80,13 @@ const mockHeartbeat = { initialize: vi.fn(async function () { return { kind: 'ab
 const capturedContractManagers: Array<{ instance: Record<string, unknown>; deps: Record<string, unknown> }> = [];
 // phase 1872 Step C: rollback teardown 断言面（llm close / task shutdown 实例捕获）
 const capturedLlmInstances: Array<{ close: ReturnType<typeof vi.fn> }> = [];
-const capturedTaskSystems: Array<{ shutdown: ReturnType<typeof vi.fn> }> = [];
+const capturedTaskSystems: Array<{
+  shutdown: ReturnType<typeof vi.fn>;
+  requestShutdown: ReturnType<typeof vi.fn>;
+}> = [];
 /** phase 1872 Step C: 次生失败注入（下一次 llm.close 拒绝）。 */
 let failNextLlmClose = false;
+let mockTaskShutdownHandle: AssemblyRollbackWorkHandle | undefined;
 /** Phase 2187: 在 orchestrator 构造点注入 early event，验证 writer 已 open。 */
 let emitEarlyLlmEvent = false;
 /** phase 1872 Step F: 交付时点 tool registry 快照（createRuntime 调用瞬间的工具名）。 */
@@ -88,6 +133,7 @@ vi.mock('../../src/foundation/audit/writer.js', () => ({
       summary: vi.fn(function (s: string) { return s; }),
       // phase 1872 Step C: rollback teardown 断言面（AuditLog.dispose? 可选方法）。
       dispose: mockAuditDispose,
+      disposeWithOutcome: mockAuditDisposeWithOutcome,
     };
   }),
   AUDIT_FILE: 'audit.tsv',
@@ -343,6 +389,18 @@ vi.mock('../../src/core/async-task-system/system.js', () => {
       initialize: vi.fn().mockResolvedValue(undefined),
       startDispatch: vi.fn(),
       shutdown: vi.fn(),
+      requestShutdown: vi.fn(() => {
+        if (mockTaskShutdownHandle) return mockTaskShutdownHandle;
+        const observation = {
+          observedAt: '2026-11-27T00:00:00.000Z',
+          phase: 'quiesced' as const,
+          work: 'quiesced' as const,
+          pending: [],
+          failures: [],
+          recoveryRefs: [],
+        };
+        return { snapshot: () => observation, completion: Promise.resolve(observation) };
+      }),
       addPostProcessor: vi.fn(),
       setMainDialogStore: vi.fn(),
       // phase 1872 Step F: mock 保真——真实 ATS 提供 async exec 包装（装配面据此注册 exec）
@@ -461,6 +519,28 @@ import { STATUS_SUBDIR } from '../../src/assembly/claw-subdirs.js';
 // ============================================================================
 // Tests
 // ============================================================================
+async function expectConstructionFailure(
+  promise: Promise<unknown>,
+  expected?: string | Record<string, unknown>,
+  joinCleanup = true,
+): Promise<AssemblyConstructionError> {
+  try {
+    await promise;
+  } catch (error) {
+    expect(error).toBeInstanceOf(AssemblyConstructionError);
+    if (!(error instanceof AssemblyConstructionError)) throw error;
+    if (typeof expected === 'string') {
+      expect(error.cause).toMatchObject({ message: expected });
+    } else if (expected) {
+      expect(error.cause).toMatchObject(expected);
+    }
+    expect(error.cleanup.snapshot).toEqual(expect.any(Function));
+    if (joinCleanup) await error.cleanup.completion;
+    return error;
+  }
+  throw new Error('Expected assembly construction to fail');
+}
+
 describe('assemble', () => {
   const baseConfig = {
     identity: 'motion' as const,
@@ -488,6 +568,7 @@ describe('assemble', () => {
     capturedTaskSystems.length = 0;
     mockAuditWrite.mockClear();
     emitEarlyLlmEvent = false;
+    mockTaskShutdownHandle = undefined;
     mockStreamWriter.open.mockImplementation(function () { callOrder.push('StreamWriter.open'); });
     mockStreamWriter.write.mockImplementation(function () { callOrder.push('StreamWriter.write'); });
     mockSnapshot.init.mockResolvedValue({ ok: true });
@@ -506,10 +587,16 @@ describe('assemble', () => {
     expect(result).not.toHaveProperty('gateway');
     expect(result).not.toHaveProperty('clawId');
     expect(mockCronRunner.start).toHaveBeenCalled();
-    await result.dispose('SIGTERM');
-    expect(mockCronRunner.stop).toHaveBeenCalled();
-    expect(mockRuntime.stop).toHaveBeenCalled();
-    expect(mockStreamWriter.close).toHaveBeenCalled();
+    const request = result.requestDispose('SIGTERM');
+    expect(result.requestDispose('other')).toBe(request);
+    const disposing = result.dispose('SIGTERM');
+    expect(result.dispose('other')).toBe(disposing);
+    await disposing;
+    expect(mockCronRunner.requestStop).toHaveBeenCalledTimes(1);
+    expect(mockCronRunner.stop).not.toHaveBeenCalled();
+    expect(mockRuntime.requestStop).toHaveBeenCalledTimes(1);
+    expect(mockRuntime.stop).toHaveBeenCalledTimes(1);
+    expect(mockStreamWriter.close).toHaveBeenCalledTimes(1);
   });
 
   it('生产 owner 使用 Assembly 的 status stateDir，并直接注入 Runtime', async () => {
@@ -581,6 +668,7 @@ describe('assemble', () => {
     expect(result).not.toHaveProperty('cronRunner');
     expect(result).not.toHaveProperty('gateway');
     expect(result).not.toHaveProperty('clawId');
+    expect(result.requestDispose).toEqual(expect.any(Function));
     expect(result.dispose).toEqual(expect.any(Function));
   });
 
@@ -638,7 +726,7 @@ describe('assemble', () => {
       new Error('Snapshot.init failed: git_error')
     );
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: Snapshot construct failed: Snapshot.init failed: git_error'
     );
 
@@ -673,7 +761,7 @@ describe('assemble', () => {
       throw new Error('stream fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: StreamWriter construct failed: stream fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -691,11 +779,11 @@ describe('assemble', () => {
       throw openError;
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }))
-      .rejects.toMatchObject({
-        message: 'Assembly: StreamWriter open failed: open boom',
-        cause: openError,
-      });
+    const failure = await expectConstructionFailure(
+      assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
+      { message: 'Assembly: StreamWriter open failed: open boom', cause: openError },
+    );
+    await failure.cleanup.completion;
 
     expect(mockAuditWrite).toHaveBeenCalledWith(
       'assemble_failed',
@@ -714,7 +802,7 @@ describe('assemble', () => {
       throw new Error('cron fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: CronRunner construct failed: cron fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -734,9 +822,10 @@ describe('assemble', () => {
         new Error('contract boom')
       );
 
-      await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+      const failure = await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
         'Assembly: ContractSystem construct failed: contract boom'
       );
+      await failure.cleanup.completion;
 
       const llm = capturedLlmInstances.at(-1)!;
       expect(llm.close).toHaveBeenCalledTimes(1);
@@ -752,26 +841,67 @@ describe('assemble', () => {
     it('runtime 阶段失败（snapshot 构造失败）→ assemble 级反序 teardown（task → contract → llm → streamWriter → audit）', async () => {
       (createSnapshot as unknown as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('snap boom'));
 
-      await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+      const failure = await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
         'Assembly: Snapshot construct failed: snap boom'
       );
+      await failure.cleanup.completion;
 
       const contract = capturedContractManagers.at(-1)!.instance as { close: ReturnType<typeof vi.fn> };
       const task = capturedTaskSystems.at(-1)!;
       const llm = capturedLlmInstances.at(-1)!;
-      expect(task.shutdown).toHaveBeenCalledTimes(1);
+      expect(task.requestShutdown).toHaveBeenCalledTimes(1);
       expect(contract.close).toHaveBeenCalledTimes(1);
       expect(llm.close).toHaveBeenCalledTimes(1);
       expect(mockStreamWriter.close).toHaveBeenCalledTimes(1);
       expect(mockAuditDispose).toHaveBeenCalled();
-      const order = [
-        task.shutdown.mock.invocationCallOrder[0],
-        contract.close.mock.invocationCallOrder[0],
-        llm.close.mock.invocationCallOrder[0],
-        mockStreamWriter.close.mock.invocationCallOrder[0],
-        mockAuditDispose.mock.invocationCallOrder[0],
-      ];
-      expect(order).toEqual([...order].sort((a, b) => a - b));
+      // Independent work requests may interleave; both finish before LLM release.
+      expect(task.requestShutdown.mock.invocationCallOrder[0])
+        .toBeLessThan(llm.close.mock.invocationCallOrder[0]);
+      expect(contract.close.mock.invocationCallOrder[0])
+        .toBeLessThan(llm.close.mock.invocationCallOrder[0]);
+      expect(llm.close.mock.invocationCallOrder[0])
+        .toBeLessThan(mockStreamWriter.close.mock.invocationCallOrder[0]);
+      expect(mockStreamWriter.close.mock.invocationCallOrder[0])
+        .toBeLessThan(mockAuditDispose.mock.invocationCallOrder[0]);
+    });
+
+    it('Phase 2257 K2: 业务装配后失败且 ATS active → 主错误立即可达，LLM 等真实工作结束后才关闭', async () => {
+      let current: AssemblyRollbackWorkObservation = {
+        observedAt: '2026-11-27T00:00:00.000Z',
+        work: 'active',
+        pending: ['task:1'],
+        failures: [],
+        recoveryRefs: [],
+      };
+      let finish!: (value: AssemblyRollbackWorkObservation) => void;
+      const completion = new Promise<AssemblyRollbackWorkObservation>(resolve => { finish = resolve; });
+      mockTaskShutdownHandle = {
+        snapshot: () => current,
+        completion: completion.then(value => {
+          current = value;
+          return value;
+        }),
+      };
+      (createSnapshot as unknown as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('snap active boom'));
+
+      const failure = await expectConstructionFailure(
+        assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
+        'Assembly: Snapshot construct failed: snap active boom',
+        false,
+      );
+      expect(failure.cleanup.snapshot().work).toBe('active');
+      expect(failure.cleanup.snapshot().resources).toContainEqual({ resource: 'llm', state: 'held' });
+      expect(capturedLlmInstances.at(-1)!.close).not.toHaveBeenCalled();
+
+      finish({
+        observedAt: '2026-11-27T00:00:01.000Z',
+        work: 'quiesced',
+        pending: [],
+        failures: [],
+        recoveryRefs: [],
+      });
+      await failure.cleanup.completion;
+      expect(capturedLlmInstances.at(-1)!.close).toHaveBeenCalledTimes(1);
     });
 
     it('motion 阶段失败（CronRunner 构造失败）→ runtime/core 资源同样反序 teardown', async () => {
@@ -779,26 +909,28 @@ describe('assemble', () => {
         throw new Error('cron boom');
       });
 
-      await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+      const failure = await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
         'Assembly: CronRunner construct failed: cron boom'
       );
+      await failure.cleanup.completion;
 
       const task = capturedTaskSystems.at(-1)!;
       expect(mockRuntime.stop).toHaveBeenCalledTimes(1);
-      expect(task.shutdown).toHaveBeenCalledTimes(1);
+      expect(task.requestShutdown).toHaveBeenCalledTimes(1);
       expect(mockAuditDispose).toHaveBeenCalled();
-      // 反序：runtime（后构造）先于 task_system
+      expect(capturedLlmInstances.at(-1)!.close).toHaveBeenCalledTimes(1);
       expect(mockRuntime.stop.mock.invocationCallOrder[0])
-        .toBeLessThan(task.shutdown.mock.invocationCallOrder[0]);
+        .toBeLessThan(mockStreamWriter.close.mock.invocationCallOrder[0]);
     });
 
     it('次生失败留证：llm.close 回滚失败 → assemble_failed module=rollback step=llm（无空 catch）、原 error 不丢', async () => {
       failNextLlmClose = true;
       (createSnapshot as unknown as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('snap boom'));
       try {
-        await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+        const failure = await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
           'Assembly: Snapshot construct failed: snap boom'  // 原 error 未被次生失败遮蔽
         );
+        await failure.cleanup.completion;
       } finally {
         failNextLlmClose = false;
       }
@@ -832,7 +964,7 @@ describe('assemble', () => {
       expect(mockAuditDispose).not.toHaveBeenCalled();
       expect(mockStreamWriter.close).not.toHaveBeenCalled();
       expect(capturedLlmInstances.at(-1)!.close).not.toHaveBeenCalled();
-      expect(capturedTaskSystems.at(-1)!.shutdown).not.toHaveBeenCalled();
+      expect(capturedTaskSystems.at(-1)!.requestShutdown).not.toHaveBeenCalled();
       expect(mockRuntime.stop).not.toHaveBeenCalled();
     });
   });
@@ -842,7 +974,7 @@ describe('assemble', () => {
       throw new Error('start boom');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow();
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }));
     expect(mockStreamWriter.write).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: 'daemon_started' }),
     );
@@ -853,7 +985,7 @@ describe('assemble', () => {
       throw new Error('start boom');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: CronRunner construct failed: start boom'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -869,7 +1001,7 @@ describe('assemble', () => {
       throw new Error('llm cfg boom');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: resolveLLMConfig failed: llm cfg boom'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -929,7 +1061,7 @@ describe('assemble', () => {
       throw new Error('pm fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: ProcessManager construct failed: pm fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -945,7 +1077,7 @@ describe('assemble', () => {
       throw new Error('snapshot fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: Snapshot construct failed: snapshot fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -961,7 +1093,7 @@ describe('assemble', () => {
       throw new Error('runtime fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: Runtime construct failed: runtime fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -977,7 +1109,7 @@ describe('assemble', () => {
       throw new Error('heartbeat fail');
     });
 
-    await expect(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions })).rejects.toThrow(
+    await expectConstructionFailure(assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions }),
       'Assembly: Heartbeat construct failed: heartbeat fail'
     );
     expect(mockAuditWrite).toHaveBeenCalledWith(
@@ -1178,7 +1310,7 @@ describe('assemble', () => {
         '../../src/foundation/llm-orchestrator/orchestrator.js', 'LLMOrchestratorImpl', 'ctor',
       );
       expect(events.some(e => /^assemble_failed\tmodule=llm\tphase=construct\treason=injected/.test(e))).toBe(true);
-      expect(thrown.message).toMatch(/LLMOrchestrator construct failed/);
+      expect(((thrown as AssemblyConstructionError).cause as Error).message).toMatch(/LLMOrchestrator construct failed/);
     });
 
     it('tool_registry construct failure → audit module=tool_registry phase=construct + throw', async () => {
@@ -1186,7 +1318,7 @@ describe('assemble', () => {
         '../../src/foundation/tools/registry.js', 'ToolRegistryImpl', 'ctor',
       );
       expect(events.some(e => /^assemble_failed\tmodule=tool_registry\tphase=construct\treason=injected/.test(e))).toBe(true);
-      expect(thrown.message).toMatch(/ToolRegistry construct failed/);
+      expect(((thrown as AssemblyConstructionError).cause as Error).message).toMatch(/ToolRegistry construct failed/);
     });
 
     it('skill_system 工厂失败（非首载错误）→ audit module=skill_system phase=construct + 原 error 原样上抛', async () => {
@@ -1211,8 +1343,9 @@ describe('assemble', () => {
 
       expect(thrown).toBeDefined();
       expect(events.some(e => /^assemble_failed\tmodule=skill_system\tphase=construct\treason=injected/.test(e))).toBe(true);
-      // phase 1872 Step G: owner 错误原样上抛（不 re-wrap、类型可辨）
-      expect(thrown!.message).toBe('injected SkillSystem');
+      // The owner error remains the exact construction cause.
+      expect(thrown).toBeInstanceOf(AssemblyConstructionError);
+      expect((thrown as AssemblyConstructionError).cause).toMatchObject({ message: 'injected SkillSystem' });
     });
 
     it('phase 1872 Step G: 首载失败（owner 类型化）→ audit module=skill_system phase=initialize', async () => {
@@ -1235,7 +1368,8 @@ describe('assemble', () => {
         mockAuditWrite.mockImplementation(prevImpl || function () {});
       }
 
-      expect(thrown).toBeInstanceOf(SkillSystemInitialLoadError);
+      expect(thrown).toBeInstanceOf(AssemblyConstructionError);
+      expect((thrown as AssemblyConstructionError).cause).toBeInstanceOf(SkillSystemInitialLoadError);
       expect(events.some(e => /^assemble_failed\tmodule=skill_system\tphase=initialize\treason=SkillSystem initial load failed/.test(e))).toBe(true);
     });
 
@@ -1244,7 +1378,7 @@ describe('assemble', () => {
         '../../src/core/contract/manager.js', 'ContractSystem', 'ctor',
       );
       expect(events.some(e => /^assemble_failed\tmodule=contract_manager\tphase=construct\treason=injected/.test(e))).toBe(true);
-      expect(thrown.message).toMatch(/ContractSystem construct failed/);
+      expect(((thrown as AssemblyConstructionError).cause as Error).message).toMatch(/ContractSystem construct failed/);
     });
 
     it('task_system construct failure → audit module=task_system phase=construct + throw', async () => {
@@ -1252,7 +1386,7 @@ describe('assemble', () => {
         '../../src/core/async-task-system/system.js', 'AsyncTaskSystem', 'ctor',
       );
       expect(events.some(e => /^assemble_failed\tmodule=task_system\tphase=construct\treason=injected/.test(e))).toBe(true);
-      expect(thrown.message).toMatch(/AsyncTaskSystem construct failed/);
+      expect(((thrown as AssemblyConstructionError).cause as Error).message).toMatch(/AsyncTaskSystem construct failed/);
     });
 
     it('tool_executor construct failure → audit module=tool_executor phase=construct + throw', async () => {
@@ -1260,7 +1394,7 @@ describe('assemble', () => {
         '../../src/foundation/tools/executor.js', 'ToolExecutorImpl', 'ctor',
       );
       expect(events.some(e => /^assemble_failed\tmodule=tool_executor\tphase=construct\treason=injected/.test(e))).toBe(true);
-      expect(thrown.message).toMatch(/IToolExecutor construct failed/);
+      expect(((thrown as AssemblyConstructionError).cause as Error).message).toMatch(/IToolExecutor construct failed/);
     });
 
     it('audit write happens BEFORE throw (时机契约)', async () => {

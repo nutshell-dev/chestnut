@@ -12,6 +12,8 @@ export const ASSEMBLY_AUDIT_EVENTS = {
   DAEMON_STOP: 'daemon_stop',
   DAEMON_UNCLEAN_EXIT: 'daemon_unclean_exit',
   CLEANUP_TEMP_FILES_FAILED: 'cleanup_temp_files_failed',
+  DISASSEMBLE_OWNER_REQUESTED: 'disassemble_owner_requested',
+  DISASSEMBLE_OWNER_COMPLETED: 'disassemble_owner_completed',
   DISASSEMBLE_STEP_FAILED: 'disassemble_step_failed',
   FALLBACK_RECONCILE_FAILED: 'assembly_fallback_reconcile_failed',
 } as const;
@@ -28,6 +30,8 @@ export const ASSEMBLY_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
   daemon_stop: 'audit',
   daemon_unclean_exit: 'audit',
   cleanup_temp_files_failed: 'audit',
+  disassemble_owner_requested: 'audit',
+  disassemble_owner_completed: 'audit',
   disassemble_step_failed: 'audit',
   assembly_fallback_reconcile_failed: 'audit',
 } as const;
