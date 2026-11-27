@@ -19,6 +19,16 @@ import type {
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 // Epoch fixture + staleMs: 0 makes the holder immediately eligible for inspection.
+
+// Virtual time only: two rounds exercise repeated observations and raw-fact deduplication.
+const LOCK_POLL_MS = 1;
+const LOCK_OBSERVATION_ROUNDS = 2;
+const LOCK_OPTIONS = {
+  staleMs: 0,
+  pollMs: LOCK_POLL_MS,
+  acquireTimeoutMs: LOCK_POLL_MS * LOCK_OBSERVATION_ROUNDS,
+} as const;
+
 const OLD = new Date(0).toISOString();
 const EVIDENCE: ProcessEvidence = {
   version: 1,
@@ -64,8 +74,8 @@ function runLock(
   fn: () => void,
 ): Promise<unknown> {
   return asyncEntry
-    ? withYamlConfigLockAsync(deps, configPath, async () => { fn(); }, { staleMs: 0 })
-    : withYamlConfigLock(deps, configPath, fn, { staleMs: 0 });
+    ? withYamlConfigLockAsync(deps, configPath, async () => { fn(); }, LOCK_OPTIONS)
+    : withYamlConfigLock(deps, configPath, fn, LOCK_OPTIONS);
 }
 
 async function catchStoreError(
@@ -226,6 +236,10 @@ describe('ConfigStore v2 lock records', () => {
     expect(decode).not.toHaveBeenCalled();
     expect(inspect).not.toHaveBeenCalled();
     expectRereadableCapture(UNKNOWN);
+    expect(Date.now()).toBe(LOCK_OPTIONS.acquireTimeoutMs);
+    const observations = readJsonRecords().filter(record => record.event === 'holder_observation');
+    expect(observations).toHaveLength(1);
+    expect(observations[0]).toMatchObject({ lockRaw: raw, decision: 'wait' });
   });
 
   it.each(LOCK_ENTRIES)('fails before lock publication when capture throws (async=%s)', async asyncEntry => {
