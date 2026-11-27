@@ -593,59 +593,81 @@ export async function runVerificationInBackground(
       return;
     }
 
-    // ── 结果持久化/提交阶段：已获得 verifier 结果，后续失败不声称 verifier 没有结论 ──
+    // ── 结果持久化/提交阶段：先冻结完整 verdict，再分别观察审计、persist、apply ──
     knownVerdict = result.passed ? 'passed' : 'not_passed';
-    let outcome: ApplyOutcome;
-    try {
-      // Passed audit is result processing, not execution. A failure here is reported
-      // with the frozen verdict and can never reclassify it as interrupted/rejected.
-      if (result.passed) {
+    const outcomeCompletedAt = new Date().toISOString();
+    const resultFact = {
+      passed: result.passed,
+      feedback: result.feedback,
+      ...(result.structured ? { structured: result.structured } : {}),
+    };
+    const serializedVerdict = JSON.stringify(resultFact);
+    const outcomeIntent = buildVerificationOutcome(
+      { contractId, subtaskId, attemptId, completedAt: outcomeCompletedAt },
+      result.passed
+        ? { kind: 'passed', result: resultFact }
+        : {
+            kind: 'rejected',
+            result: resultFact,
+            cause: verificationConfig.type === 'script' ? 'script_failed' : 'llm_rejected',
+            maxAttempts: contractYaml.verification_attempts ?? DEFAULT_VERIFICATION_ATTEMPTS,
+          },
+    );
+    let durableReceipt: 'not_attempted' | 'persisted' | 'idempotent' | 'unconfirmed' | 'conflict' = 'not_attempted';
+
+    if (result.passed) {
+      try {
         emitContractVerifierPassed(ctx.audit, {
           contractId,
           agentId: `verifier-${contractId}-${attemptId.replaceAll('-', '')}`,
         });
+      } catch (auditErr) {
+        // Audit failure is independently visible and must not prevent outcome persist.
+        ctx.reportVerificationFailure({
+          contractId,
+          subtaskId,
+          attemptId,
+          stage: 'verdict_audit',
+          error: `${formatErr(auditErr)}; knownVerdict=${knownVerdict}; verdict=${serializedVerdict}`,
+        });
       }
-      // Phase 1201 Step C: durable-first —— verifier 计算结果先持久化为 immutable
-      // outcome，再 queued apply；persist→apply 窗口崩溃由 boot replay 恢复（DP1/DP4）。
-      const outcomeCompletedAt = new Date().toISOString();
-      const resultFact = {
-        passed: result.passed,
-        feedback: result.feedback,
-        ...(result.structured ? { structured: result.structured } : {}),
-      };
-      const maxAttempts = contractYaml.verification_attempts ?? DEFAULT_VERIFICATION_ATTEMPTS;
-      const persistResult = await ctx.persistVerificationOutcome(buildVerificationOutcome(
-        { contractId, subtaskId, attemptId, completedAt: outcomeCompletedAt },
-        result.passed
-          ? { kind: 'passed', result: resultFact }
-          : {
-              kind: 'rejected',
-              result: resultFact,
-              cause: verificationConfig.type === 'script' ? 'script_failed' : 'llm_rejected',
-              maxAttempts,
-            },
-      ));
-      // Phase 1201 Step E: conflict fail-closed —— durable fact 冲突时不得 apply
-      // （不 transition、不 archive、不 retry side effect）。以 error 分类 settle
-      // background promise 并直接 return：不进 catch（避免被当成新 errored outcome
-      // 形成冲突循环）；audit 已含 immutable conflict fact。
-      switch (persistResult) {
-        case 'persisted':
-        case 'idempotent':
-          break;
-        case 'conflict': {
-          outcomeKind = 'error';
-          ctx.reportVerificationFailure({
-            contractId,
-            subtaskId,
-            attemptId,
-            stage: 'outcome_processing',
-            error: `durable outcome conflict; knownVerdict=${knownVerdict}; progress apply skipped`,
-          });
-          return;
-        }
-      }
+    }
 
+    let persistResult: Awaited<ReturnType<VerificationContext['persistVerificationOutcome']>>;
+    try {
+      persistResult = await ctx.persistVerificationOutcome(outcomeIntent);
+    } catch (err) {
+      durableReceipt = 'unconfirmed';
+      outcomeKind = 'error';
+      ctx.reportVerificationFailure({
+        contractId,
+        subtaskId,
+        attemptId,
+        stage: 'outcome_processing',
+        error: `${formatErr(err)}; knownVerdict=${knownVerdict}; verdict=${serializedVerdict}; durableReceipt=${durableReceipt}; progressApply=not_attempted`,
+      });
+      return;
+    }
+    switch (persistResult) {
+      case 'persisted':
+      case 'idempotent':
+        durableReceipt = persistResult;
+        break;
+      case 'conflict':
+        durableReceipt = 'conflict';
+        outcomeKind = 'error';
+        ctx.reportVerificationFailure({
+          contractId,
+          subtaskId,
+          attemptId,
+          stage: 'outcome_processing',
+          error: `durable outcome conflict; knownVerdict=${knownVerdict}; verdict=${serializedVerdict}; durableReceipt=conflict; progressApply=not_attempted`,
+        });
+        return;
+    }
+
+    let outcome: ApplyOutcome;
+    try {
       outcome = await applyVerificationOutcome(
         ctx,
         contractId,
@@ -658,15 +680,13 @@ export async function runVerificationInBackground(
         outcomeCompletedAt,
       );
     } catch (err) {
-      // A persist/apply AbortError after a verdict is processing failure, never a
-      // reason to replace the real verdict with interrupted or consume retry budget.
       outcomeKind = 'error';
       ctx.reportVerificationFailure({
         contractId,
         subtaskId,
         attemptId,
         stage: 'outcome_processing',
-        error: `${formatErr(err)}; knownVerdict=${knownVerdict}; durableReceipt=unconfirmed; progressApply=skipped`,
+        error: `${formatErr(err)}; knownVerdict=${knownVerdict}; verdict=${serializedVerdict}; durableReceipt=${durableReceipt}; progressApply=attempted_failed_or_unknown`,
       });
       return;
     }
@@ -746,14 +766,14 @@ export async function runVerificationInBackground(
             { contractId, subtaskId, attemptId, completedAt: new Date().toISOString() },
             {
               kind: 'interrupted',
-              reason: controller.signal.aborted ? formatErr(controller.signal.reason) : 'AbortError',
+              reason: signal.aborted ? formatErr(signal.reason) : 'AbortError',
             },
           ));
           // Phase 1201 Step E: conflict fail-closed —— 不做 interrupt transition。
           switch (persistResult) {
             case 'persisted':
-            case 'idempotent':
-              await ctx.transitionVerificationAttempt(
+            case 'idempotent': {
+              const transitionResult = await ctx.transitionVerificationAttempt(
                 contractId,
                 subtaskId,
                 {
@@ -762,8 +782,26 @@ export async function runVerificationInBackground(
                   at: new Date().toISOString(),
                 },
               );
+              if (transitionResult.kind === 'skipped') {
+                ctx.reportVerificationFailure({
+                  contractId,
+                  subtaskId,
+                  attemptId,
+                  stage: 'interrupt_cleanup',
+                  error: `interrupt progress apply skipped: ${transitionResult.reason}; durableReceipt=${persistResult}`,
+                });
+              }
+              // late is a valid superseded-attempt outcome and must not overwrite it.
               break;
+            }
             case 'conflict':
+              ctx.reportVerificationFailure({
+                contractId,
+                subtaskId,
+                attemptId,
+                stage: 'interrupt_cleanup',
+                error: 'interrupted outcome conflict; durableReceipt=conflict; progressApply=not_attempted',
+              });
               break;
           }
         }

@@ -26,7 +26,7 @@ afterEach(async () => {
   await Promise.all(tempDirs.splice(0).map(cleanupTempDir));
 });
 
-function passedExecution(): VerifierExecutionRef {
+function passedExecution(completion?: Promise<SubagentFinalOutcome>): VerifierExecutionRef {
   const identity = {
     runId: 'verifier-close-settlement',
     attemptId: 'attempt-close-settlement',
@@ -52,7 +52,7 @@ function passedExecution(): VerifierExecutionRef {
     },
     rawResult: { text: '', capturedResult: { passed: true, reason: 'ok' } },
   };
-  return { identity, completion: Promise.resolve(outcome) };
+  return { identity, completion: completion ?? Promise.resolve(outcome) };
 }
 
 describe('ContractSystem complete verification settlement', () => {
@@ -138,6 +138,78 @@ describe('ContractSystem complete verification settlement', () => {
     const progress = await manager.getProgress(contractId);
     expect(progress?.subtasks.t1.status).toBe('completed');
     expect(progress?.subtasks.t1.retry_count ?? 0).toBe(0);
+  });
+
+  it('D-FACTORY: synchronous close inside factory still waits for the returned real completion', async () => {
+    const root = await createTrackedTempDir('chestnut-phase2253-factory-reentry-');
+    tempDirs.push(root);
+    const clawDir = path.join(root, 'claws', 'settlement-claw');
+    await fsp.mkdir(clawDir, { recursive: true });
+    const fs = new NodeFileSystem({ baseDir: clawDir });
+    const registry = createToolRegistry();
+    const completion = deferred<SubagentFinalOutcome>();
+    const template = passedExecution();
+    const gatedExecution = passedExecution(completion.promise);
+    const factoryEntered = deferred();
+    let manager!: ContractSystem;
+    let closing: ReturnType<ContractSystem['close']> | undefined;
+    const runVerifier = vi.fn(() => {
+      closing = manager.close();
+      factoryEntered.resolve();
+      return Promise.resolve(gatedExecution);
+    });
+    manager = new ContractSystem({
+      clawDir,
+      clawId: 'settlement-claw',
+      fs,
+      audit: makeAudit().audit,
+      llm: {} as never,
+      toolRegistry: registry,
+      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      runVerifier,
+      deliverCancellation: async () => {},
+      notifyClaw: vi.fn(),
+    });
+    managers.push(manager);
+    const contractId = await manager.create(makeContractYaml({
+      title: 'Factory close reentry',
+      goal: 'Attach and await the real returned execution',
+      subtasks: [
+        { id: 't1', description: 'verified' },
+        { id: 't2', description: 'keeps active' },
+      ],
+      verification: [{ subtask_id: 't1', type: 'llm', prompt_file: 'verification/t1.prompt.txt' }],
+    }));
+    await fs.writeAtomic(
+      `contract/active/${contractId}/verification/t1.prompt.txt`,
+      'Verify {{evidence}}',
+    );
+    const ctx = makeExecContext({
+      clawDir,
+      workspaceDir: path.join(clawDir, 'clawspace'),
+      syncDir: path.join(clawDir, 'tasks', 'sync'),
+      fs,
+      llm: {} as never,
+      registry,
+    });
+
+    await manager.createSubmitSubtaskTool().execute({ subtask: 't1', evidence: 'evidence' }, ctx);
+    await factoryEntered.promise;
+    expect(closing).toBeDefined();
+    let closeSettled = false;
+    const observedClose = closing!.then(outcome => {
+      closeSettled = true;
+      return outcome;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(closeSettled).toBe(false);
+
+    completion.resolve(await template.completion);
+    expect((await observedClose).failures).toEqual([]);
+    expect(runVerifier).toHaveBeenCalledTimes(1);
+    expect(manager.getActiveVerifierCount()).toBe(0);
+    expect((await manager.getProgress(contractId))?.subtasks.t1.status).toBe('completed');
   });
 
   it('returns post-verdict persist AbortError in close failures without writing interrupted', async () => {

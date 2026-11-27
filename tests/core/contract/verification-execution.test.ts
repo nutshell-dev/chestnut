@@ -127,6 +127,26 @@ describe('runScriptVerification (Phase 965)', () => {
     expect(startedOrder).toBeLessThan(mockExec.mock.invocationCallOrder[0]);
   });
 
+  it('D-SCRIPT: started-audit close reentry prevents exec at the final admission boundary', async () => {
+    const audit = makeMockAudit();
+    let closing = false;
+    vi.mocked(audit.write).mockImplementation((type: string) => {
+      if (type === CONTRACT_AUDIT_EVENTS.VERIFICATION_SCRIPT_STARTED) closing = true;
+    });
+    const ctx = makeCtx({
+      audit,
+      assertVerificationOpen: vi.fn(() => {
+        if (closing) {
+          throw Object.assign(new Error('Contract closing'), { code: 'VERIFICATION_ADMISSION_CLOSED' });
+        }
+      }),
+    });
+
+    await expect(runScriptVerification(ctx, HOST_SCRIPT, '/tmp/contract'))
+      .rejects.toMatchObject({ code: 'VERIFICATION_ADMISSION_CLOSED' });
+    expect(mockExec).not.toHaveBeenCalled();
+  });
+
   it('rejects .ps1 as unsupported without started audit or exec', async () => {
     const audit = makeMockAudit();
     const ctx = makeCtx({ audit });

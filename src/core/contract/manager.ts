@@ -199,6 +199,12 @@ export interface ContractSystemDeps {
   bootReconcile?: boolean;
 }
 
+interface ActiveVerifierEntry {
+  controller: AbortController;
+  promise: Promise<unknown>;
+  identity?: VerifierExecutionIdentity;
+}
+
 interface VerificationWorkEntry {
   readonly contractId: ContractId;
   readonly subtaskId?: SubtaskId;
@@ -239,11 +245,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
    * cancelContract 触发后 abort 所有 controller / 真 propagate verifier subagent abort
    * 反 phase 993 D.1 dead field
    */
-  private _activeContractControllers = new Map<string, Set<{
-    controller: AbortController;
-    promise: Promise<unknown>;
-    identity?: VerifierExecutionIdentity;
-  }>>();
+  private _activeContractControllers = new Map<string, Set<ActiveVerifierEntry>>();
 
   /** Complete submit/background processing owned independently of execution completion. */
   private readonly _verificationWork = new Set<VerificationWorkEntry>();
@@ -339,34 +341,43 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     return operation;
   }
 
-  private _registerVerifierController(contractId: ContractId, ctrl: AbortController, promise: Promise<unknown>): void {
-    // Phase 968: audit FIRST so tracking never commits if audit fails
+  private _registerVerifierController(
+    contractId: ContractId,
+    ctrl: AbortController,
+    promise: Promise<unknown>,
+  ): ActiveVerifierEntry {
+    // The already-created slot is observed even when registration audit fails.
+    promise.catch(() => { // silent: original promise remains available to the caller
+    });
     emitContractVerifierRegistered(this.audit, { contractId });
     let s = this._activeContractControllers.get(contractId);
     if (!s) {
       s = new Set();
       this._activeContractControllers.set(contractId, s);
     }
-    s.add({ controller: ctrl, promise });
+    const entry: ActiveVerifierEntry = { controller: ctrl, promise };
+    s.add(entry);
+    return entry;
   }
 
   /** Phase 2248 H3: attach the already-registered control entry to the real execution. */
   private _attachVerifierExecution(
     contractId: ContractId,
-    ctrl: AbortController,
+    entry: ActiveVerifierEntry,
     execution: VerifierExecutionRef,
   ): void {
-    const entries = this._activeContractControllers.get(contractId);
-    for (const entry of entries ?? []) {
-      if (entry.controller !== ctrl) continue;
-      entry.identity = execution.identity;
-      entry.promise = execution.completion;
-      return;
-    }
-    // Never discard a real execution reference if an internal registration invariant
-    // is violated. Observe its rejection before surfacing the programming error.
-    execution.completion.catch(() => { // silent: rejection remains observed by runner/close
+    execution.completion.catch(() => { // silent: execution slot/caller retains the rejection
     });
+    entry.identity = execution.identity;
+    entry.promise = execution.completion;
+    let entries = this._activeContractControllers.get(contractId);
+    if (!entries) {
+      entries = new Set();
+      this._activeContractControllers.set(contractId, entries);
+    }
+    if (entries.has(entry)) return;
+    // Restore owner responsibility before exposing the invariant failure.
+    entries.add(entry);
     throw new Error(`verifier execution attach failed for ${contractId}: missing controller entry`);
   }
 
@@ -1076,25 +1087,62 @@ export class ContractSystem implements ContractRuntimeLifecycle {
         const effectiveSignal = signal
           ? AbortSignal.any([controller.signal, signal])
           : controller.signal;
+        let resolveSlot!: (value: unknown | PromiseLike<unknown>) => void;
+        let rejectSlot!: (reason: unknown) => void;
+        const slot = new Promise<unknown>((resolve, reject) => {
+          resolveSlot = resolve;
+          rejectSlot = reject;
+        });
+        slot.catch(() => { // silent: close and the operation retain the original outcome
+        });
+
+        let entry: ActiveVerifierEntry;
+        try {
+          entry = self._registerVerifierController(contractId, controller, slot);
+        } catch (error) {
+          // No factory has been created or scheduled yet. Settle the observed slot and
+          // preserve registration/audit failure independently of unavailable handling.
+          rejectSlot(error);
+          const formatted = work
+            ? self._formatVerificationWorkFailure(work, {
+              stage: 'verifier_registration',
+              error: formatErr(error),
+            })
+            : `stage=verifier_registration contract=${contractId} subtask=unknown attempt=unknown error=${formatErr(error)}`;
+          if (work) work.failures.push(formatted);
+          else self._verificationCompletedWorkFailures.push(formatted);
+          throw error;
+        }
+
         let identity: VerifierExecutionIdentity | undefined;
-        // Register first, then perform the final admission check in the same job that
-        // invokes the factory. A synchronous close from the factory still sees the ref.
-        const promise = Promise.resolve().then(() => {
+        let sawExecution = false;
+        // Factory scheduling is authorized only after registration and its audit succeed.
+        const operation = Promise.resolve().then(() => {
           self._assertVerificationOpen();
           return self.runContractVerifier(
             { ...config, signal: effectiveSignal, contractId, fsFactory: self.fsFactory, runVerifier: self.runVerifier },
             {
               attach: execution => {
+                sawExecution = true;
                 identity = execution.identity;
-                self._attachVerifierExecution(contractId, controller, execution);
+                // A close that captured the original slot still waits for the real ref.
+                resolveSlot(execution.completion);
+                self._attachVerifierExecution(contractId, entry, execution);
               },
             },
           );
         });
-        self._registerVerifierController(contractId, controller, promise);
+        operation.catch(() => { // silent: awaited below and mirrored into the execution slot
+        });
         try {
-          return await promise;
+          return await operation;
         } finally {
+          if (!sawExecution) resolveSlot(operation);
+          try {
+            await slot;
+          } catch {
+            // silent: the operation/caller and close observe the original rejection
+          }
           self._unregisterVerifierController(contractId, controller, identity);
         }
       },
@@ -2195,9 +2243,10 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     const failures: string[] = [];
     // Stop is requested before a slow auditor or any completion wait. Child work
     // inherits the already-aborted parent signal during the handoff.
+    const closeReason = new Error('Contract closing');
     for (const entry of this._verificationWork) {
       try {
-        entry.controller.abort();
+        entry.controller.abort(closeReason);
       } catch (e) {
         failures.push(formatErr(e));
       }
@@ -2205,7 +2254,7 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     for (const [, entries] of this._activeContractControllers) {
       for (const { controller } of entries) {
         try {
-          controller.abort();
+          controller.abort(closeReason);
         } catch (e) {
           failures.push(formatErr(e));
         }
