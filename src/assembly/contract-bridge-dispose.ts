@@ -14,6 +14,13 @@
 
 import { formatErr } from '../foundation/node-utils/index.js';
 
+/** Structural cache port keeps this bridge independent from the lifecycle implementation. */
+interface CacheCloseRequestPort {
+  requestClose(): {
+    readonly completion: Promise<{ readonly result: ContractBridgeDisposeResult }>;
+  };
+}
+
 /** 单个缓存 ContractSystem 的 close 失败证据。 */
 export interface ContractBridgeDisposeFailure {
   /** 被关闭 ContractSystem 归属的 claw identity（缓存 key） */
@@ -36,10 +43,23 @@ export interface ContractBridgeCloseable {
  * 并发 close 全部缓存条目并返回 typed outcome：
  * fulfilled failures 与 rejected 原因都投影为 partial_failure；只有全部为空才 complete。
  * 失败归因按 entries 下标（cache identity），不依赖 Promise settle 顺序。
+ *
+ * Phase 2257 Step E: lifecycle 入参是旧 disposeContractSystems 的兼容适配，
+ * 重入同一 requestClose/completion，不另拍实例集合或发起第二次关闭。
  */
-export async function closeBridgeContractSystems(
+export function closeBridgeContractSystems(
   entries: readonly { clawId: string; cs: ContractBridgeCloseable }[],
+): Promise<ContractBridgeDisposeResult>;
+export function closeBridgeContractSystems(
+  cache: CacheCloseRequestPort,
+): Promise<ContractBridgeDisposeResult>;
+export async function closeBridgeContractSystems(
+  input: readonly { clawId: string; cs: ContractBridgeCloseable }[] | CacheCloseRequestPort,
 ): Promise<ContractBridgeDisposeResult> {
+  if ('requestClose' in input) {
+    return (await input.requestClose().completion).result;
+  }
+  const entries = input;
   // Defer every invocation so a synchronous throw cannot starve later owners.
   const settled = await Promise.allSettled(
     entries.map(e => Promise.resolve().then(() => e.cs.close())),
