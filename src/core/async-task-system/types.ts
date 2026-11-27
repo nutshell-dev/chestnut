@@ -483,19 +483,52 @@ export interface PreparedSubAgentTaskScheduler {
   ): Promise<PreparedScheduleResult>;
 }
 
+/** Phase 2257 Step B: one failure retained by the ATS shutdown observation. */
+export interface TaskShutdownFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
 /**
- * Phase 1814 Step B（AT-D3）：shutdown/abort 生命周期 typed outcome。
+ * A synchronous, I/O-free view of the single ATS shutdown operation.
+ * `pending` contains only work owned by this process; durable recovery facts are
+ * listed separately and are not misrepresented as active executions.
+ */
+export interface TaskShutdownObservation {
+  readonly observedAt: string;
+  readonly phase: 'requested' | 'draining' | 'quiesced' | 'unknown';
+  readonly work: 'active' | 'quiesced' | 'unknown';
+  readonly pending: readonly string[];
+  readonly failures: readonly TaskShutdownFailure[];
+  readonly recoveryRefs: readonly string[];
+}
+
+/** All callers join this same operation; a bounded wait never completes it. */
+export interface TaskShutdownHandle {
+  snapshot(): TaskShutdownObservation;
+  readonly completion: Promise<TaskShutdownObservation>;
+}
+
+interface TaskLifecycleResultFacts {
+  readonly terminal: readonly FullTaskId[];
+  readonly failures: readonly TaskShutdownFailure[];
+  readonly recoveryRefs: readonly string[];
+}
+
+/**
+ * Phase 1814 Step B（AT-D3）/ Phase 2257 Step B：shutdown/abort typed outcome。
  *
- * - `converged`：drain 后无未 settle 的内存执行句柄；`aborted` 为本次发出的
- *   abort 信号数，`terminal` 为 shutdown 开始时在途、现已 settle 的句柄 identity。
- * - `timed_out`：drain（含 grace）后仍有未 settle 句柄——`pending` 是未收敛
- *   identity 证据。注意：pending 仅表示内存句柄未观察 settle，**不得**由
- *   此推断磁盘终态（fs running 目录才是 running 权威状态）。
- * - `already_shutting_down`：重入幂等（phase 546 guard），不重复 abort/drain。
+ * `converged` means the complete owned work drain finished, not that every task
+ * succeeded. `timed_out` is only a bounded observation; the handle remains active.
+ * `unknown` retains unresolved dependency-use facts and must block resource release.
+ * The legacy `already_shutting_down` member remains only for source compatibility
+ * with old exhaustive consumers; Phase 2257 no longer produces it.
  */
 export type TaskLifecycleOutcome =
-  | { kind: 'converged'; aborted: number; terminal: readonly FullTaskId[] }
-  | { kind: 'timed_out'; pending: readonly FullTaskId[]; terminal: readonly FullTaskId[] }
+  | (TaskLifecycleResultFacts & { kind: 'converged'; aborted: number })
+  | (TaskLifecycleResultFacts & { kind: 'timed_out'; pending: readonly FullTaskId[] })
+  | (TaskLifecycleResultFacts & { kind: 'unknown'; pending: readonly FullTaskId[] })
   | { kind: 'already_shutting_down' };
 
 /** Phase 1814 Step B（AT-D3）：abort 请求证据——发出信号的句柄 identity。 */
@@ -508,6 +541,7 @@ export interface AbortRequestOutcome {
 export interface AsyncTaskRuntimeLifecycle {
   initialize(): Promise<void>;
   startDispatch(): Promise<void>;
+  requestShutdown(): TaskShutdownHandle;
   shutdown(timeoutMs?: number): Promise<TaskLifecycleOutcome>;
   abort(): AbortRequestOutcome;
 }
