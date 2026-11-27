@@ -17,7 +17,7 @@ import type { StreamWriter } from '../foundation/stream/index.js';
 import type { Snapshot, SnapshotMaintenanceConfig } from '../foundation/snapshot/index.js';
 import { createHeartbeat, createHeartbeatCursorStore, type Heartbeat } from '../core/heartbeat/index.js';
 import type { Runtime } from '../core/runtime/index.js';
-import { createCronRunner, parseSchedule, type CronJob, type CronRunner } from '../foundation/cron/index.js';
+import { CronRunner, parseSchedule, type CronJob } from '../foundation/cron/index.js';
 // phase 1242 Step A: AuditLog 只暴露 monitor capability；Assembly 负责 CronJob descriptor 组合
 import { runAuditSizeMonitor, AUDIT_SIZE_MONITOR_CRON_TIMEOUT_MS } from '../foundation/audit/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
@@ -48,12 +48,18 @@ import { makeClawId, makeChestnutRoot, getClawDir } from '../foundation/claw-ide
 import type { CoreInfraOutput } from './core-infrastructure.js';
 import type { BusinessSysOutput } from './business-systems.js';
 import { closeBridgeContractSystems, type ContractBridgeDisposeResult } from './contract-bridge-dispose.js';
+import {
+  createContractSystemCacheLifecycle,
+  type CacheCloseRequestPort,
+} from './contract-system-cache-lifecycle.js';
 import { ASSEMBLY_AUDIT_EVENTS } from './audit-events.js';
 import { RETRO_AUDIT_EVENTS } from '../core/evolution-system/index.js';
 import { CONTRACT_AUDIT_EVENTS } from '../core/contract/index.js';
 import type { AssembleConfig } from './types.js';
 import type { ContractId } from '../core/contract/index.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
+import type { AssemblyRollback } from './rollback.js';
+import { AssemblyConstructionError } from './construction-failure.js';
 
 interface MotionAddonsInput {
   core: CoreInfraOutput;
@@ -62,6 +68,7 @@ interface MotionAddonsInput {
   config: AssembleConfig;
   streamWriter: StreamWriter;
   snapshot: Snapshot;
+  rollback: AssemblyRollback;
 }
 
 /** Phase 1242 Step A: Assembly-owned audit-size-monitor CronJob descriptor. */
@@ -118,6 +125,8 @@ interface MotionAddonsOutput {
   gateway?: Gateway;
   heartbeat?: Heartbeat;
   cronRunner?: CronRunner;
+  // Phase 2257 Step E: H 消费同一 request/snapshot/completion；不导出到 barrel。
+  contractSystemCache?: CacheCloseRequestPort;
   // phase 1808 Step B: typed dispose outcome（close 失败证据可观察）
   disposeContractSystems?: () => Promise<ContractBridgeDisposeResult>;
 }
@@ -125,7 +134,7 @@ interface MotionAddonsOutput {
 export async function createMotionAddons(
   input: MotionAddonsInput,
 ): Promise<MotionAddonsOutput> {
-  const { core, business, runtime, config, streamWriter, snapshot } = input;
+  const { core, business, runtime, config, streamWriter, snapshot, rollback } = input;
   const { clawDir, globalConfig } = config;
   const {
     systemFs, parentFs, auditWriter,
@@ -138,7 +147,38 @@ export async function createMotionAddons(
   let gateway: Gateway | undefined;
   let heartbeat: Heartbeat | undefined;
   let cronRunner: CronRunner | undefined;
+  let contractSystemCache: CacheCloseRequestPort | undefined;
   let disposeContractSystems: (() => Promise<ContractBridgeDisposeResult>) | undefined;
+
+  try {
+  // Reserve every possible entry before a factory can start Gateway/Cron work.
+  rollback.register('gateway', {
+    created: false,
+    requestWorkStop: () => {
+      if (!gateway) throw new Error('Gateway rollback has no constructed owner');
+      return gateway.requestStop();
+    },
+    release: { kind: 'owner', resource: 'gateway' },
+    dependsOn: [],
+  });
+  rollback.register('contract_bridge', {
+    created: false,
+    requestWorkStop: () => {
+      if (!contractSystemCache) throw new Error('Contract bridge rollback has no constructed owner');
+      return contractSystemCache.requestClose();
+    },
+    release: { kind: 'owner', resource: 'contract_system_cache' },
+    dependsOn: [],
+  });
+  rollback.register('cron_runner', {
+    created: false,
+    requestWorkStop: () => {
+      if (!cronRunner) throw new Error('Cron rollback has no constructed owner');
+      return cronRunner.requestStop();
+    },
+    release: { kind: 'owner', resource: 'cron_runner' },
+    dependsOn: [],
+  });
 
   // --- Gateway (motion only, offline mode) ---
   // phase 1445 Step D（裁定②）：start 内化进 createGateway 工厂（工厂变 async）；
@@ -151,6 +191,7 @@ export async function createMotionAddons(
       interrupt: () => runtime.abort(),          // offline 不会触发，留接口
       audit: auditWriter,
     });
+    rollback.markCreated('gateway');
   } catch (e) {
     auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=gateway`, `phase=start`, `reason=${formatErr(e)}`);
     throw new Error(`Assembly: Gateway start failed: ${formatErr(e)}`, { cause: e });
@@ -233,40 +274,51 @@ export async function createMotionAddons(
       // 窄 ContractProgressReader capability——per-claw ContractSystem 的构造、缓存
       // 与 close 生命周期全部收口在装配层，不再泄漏 LLM/ToolRegistry/notifyClaw 给
       // Memory。
-      // phase 1808 Step B：条目携带 clawId identity，close 失败可按 claw 归因
-      const bridgeContractSystems: { clawId: string; cs: ContractSystem }[] = [];
+      // Phase 2257 Step E：先登记工厂槽再启动真实构造；关闭后拒绝新工厂，
+      // 已准入工厂即使迟到也交付同一个 close 集合。变量声明在 bridge 之后，
+      // createReader 只会在后续真实读取时执行，不存在构造期 TDZ 访问。
       const clawContractBridge = createClawContractBridge({
         clawTopology: core.topology,  // phase 259
-        createReader: async (targetClawId, targetClawDir) => {
-          const cFs = fsFactory(targetClawDir);
-          const cAudit = createSystemAudit(cFs, targetClawDir);
-          // phase 1445 Step D：只读 getProgress 用途、故意不传 bootReconcile（不 init）
-          const cs = await createContractSystem({
-            clawDir: targetClawDir,
-            clawId: targetClawId,
-            fs: cFs,
-            audit: cAudit,
-            llm,
-            toolRegistry,
-            toolTimeoutMs,
-            fsFactory,
-            // phase 104: pre-bound notifyClaw
-            notifyClaw: (notifyTarget, message) => clawNotifier.notify(notifyTarget, message),
-            deliverCancellation: createContractCancellationDelivery({
+        createReader: (targetClawId, targetClawDir) =>
+          bridgeContractSystems.forClaw(targetClawId).create(async () => {
+            const cFs = fsFactory(targetClawDir);
+            const cAudit = createSystemAudit(cFs, targetClawDir);
+            // phase 1445 Step D：只读 getProgress 用途、故意不传 bootReconcile（不 init）
+            const cs: ContractSystem = await createContractSystem({
+              clawDir: targetClawDir,
               clawId: targetClawId,
-              notifyAsync: (notifyTarget, message) => clawNotifier.notifyAsync(notifyTarget, message),
-            }),
-          });
-          bridgeContractSystems.push({ clawId: targetClawId, cs });
-          return { getProgress: (id) => cs.getProgress(id) };
+              fs: cFs,
+              audit: cAudit,
+              llm,
+              toolRegistry,
+              toolTimeoutMs,
+              fsFactory,
+              // phase 104: pre-bound notifyClaw
+              notifyClaw: (notifyTarget, message) => clawNotifier.notify(notifyTarget, message),
+              deliverCancellation: createContractCancellationDelivery({
+                clawId: targetClawId,
+                notifyAsync: (notifyTarget, message) => clawNotifier.notifyAsync(notifyTarget, message),
+              }),
+            });
+            // 缓存的 reader 同时承载私有 close 转发；Memory 仍只消费 getProgress。
+            // 让 create 的 Promise 直接覆盖完整 createReader 交付，reader cache
+            // 只会在该已准入调用及其真实实例进入关闭后清理。
+            return {
+              getProgress: (id: ContractId) => cs.getProgress(id),
+              close: () => cs.close(),
+            };
+          }),
+      });
+      const bridgeContractSystems = createContractSystemCacheLifecycle({
+        readerCache: {
+          clawId: MOTION_CLAW_ID,
+          clear: () => clawContractBridge.dispose(),
         },
       });
-      disposeContractSystems = async (): Promise<ContractBridgeDisposeResult> => {
-        // phase 517 B8: allSettled 兜底、单个 close 失败不阻其他（原 bridge.dispose
-        // 语义上移装配层）；bridge.dispose() 只清 capability 缓存引用。
-        // phase 1808 Step B（MEMORY-CONTRACT-BRIDGE-DISPOSE-FAILURE-SILENT）：close
-        // 结果 typed outcome 显式返回，逐条失败携带 clawId 与原始 error，不再静默。
-        await clawContractBridge.dispose();
+      contractSystemCache = bridgeContractSystems;
+      rollback.markCreated('contract_bridge');
+      disposeContractSystems = (): Promise<ContractBridgeDisposeResult> => {
+        // 旧入口只适配同一 handle 的最终结果，不再清 cache 后另拍实例快照。
         return closeBridgeContractSystems(bridgeContractSystems);
       };
 
@@ -404,14 +456,19 @@ export async function createMotionAddons(
           }),
         }, globalConfig),
       ];
-      // phase 1445 Step D（裁定②）：start 内化进 createCronRunner 工厂、tickMs 经工厂参数传入；
-      // start 失败由工厂抛错、并入本 catch（phase=construct、reason 含 start 错消息）。
-      cronRunner = createCronRunner(cronJobs, auditWriter, tickMs);
+      // Reserve first, publish the constructed owner, then start. A start failure
+      // therefore retains the real runner instead of losing it inside a factory.
+      cronRunner = new CronRunner(cronJobs, auditWriter);
+      rollback.markCreated('cron_runner');
+      cronRunner.start(tickMs);
     } catch (e) {
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=cron_runner`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: CronRunner construct failed: ${formatErr(e)}`, { cause: e });
     }
   }
 
-  return { gateway, heartbeat, cronRunner, disposeContractSystems };
+  return { gateway, heartbeat, cronRunner, contractSystemCache, disposeContractSystems };
+  } catch (e) {
+    throw new AssemblyConstructionError(e, rollback.run());
+  }
 }

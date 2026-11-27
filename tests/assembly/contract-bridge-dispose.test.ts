@@ -16,7 +16,7 @@ import {
   type ContractBridgeDisposeResult,
   type ContractBridgeCloseable,
 } from '../../src/assembly/contract-bridge-dispose.js';
-import { disassemble } from '../../src/assembly/disassemble.js';
+import { createDisassemblySession } from '../../src/assembly/disassemble.js';
 import { ASSEMBLY_AUDIT_EVENTS } from '../../src/assembly/audit-events.js';
 import type { Runtime } from '../../src/core/runtime/index.js';
 import type { StreamWriter } from '../../src/foundation/stream/index.js';
@@ -27,6 +27,11 @@ import { ContractSystem } from '../../src/core/contract/manager.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
+import {
+  createContractSystemCacheLifecycle,
+  type CacheCloseCompletion,
+  type CacheCloseRequestPort,
+} from '../../src/assembly/contract-system-cache-lifecycle.js';
 import type {
   LLMCallOptions,
   LLMOrchestrator,
@@ -185,12 +190,46 @@ describe('phase 1808: closeBridgeContractSystems typed outcome', () => {
 });
 
 describe('phase 1808: disassemble Step 0 消费 typed outcome', () => {
-  function makeInstances(disposeContractSystems?: () => Promise<ContractBridgeDisposeResult>) {
+  function makeInstances(result?: ContractBridgeDisposeResult) {
+    const requestObservation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced' as const,
+      pending: [],
+      failures: [],
+      recoveryRefs: [],
+      llm: { resource: 'llm' as const, state: 'held' as const },
+    };
+    const contractSystemCache: CacheCloseRequestPort | undefined = result === undefined
+      ? undefined
+      : {
+          requestClose: vi.fn(() => {
+            const completion: CacheCloseCompletion = {
+              ...requestObservation,
+              failures: result.kind === 'partial_failure'
+                ? result.failures.map((failure, index) => ({
+                    stage: 'close' as const,
+                    error: failure.error,
+                    clawId: failure.clawId,
+                    workRef: `instance:${index}:${failure.clawId}`,
+                  }))
+                : [],
+              result,
+            };
+            return { snapshot: () => completion, completion: Promise.resolve(completion) };
+          }),
+        };
     return {
       auditWriter: { write: vi.fn() } as unknown as AuditLog,
-      runtime: { stop: vi.fn(async () => ({ failures: [] })) } as unknown as Runtime,
+      runtime: {
+        requestStop: vi.fn(() => ({ snapshot: () => requestObservation, completion: Promise.resolve(requestObservation) })),
+        stop: vi.fn(async () => ({
+          ...requestObservation,
+          kind: 'complete',
+          llm: { resource: 'llm', state: 'closed' },
+        })),
+      } as unknown as Runtime,
       streamWriter: { close: vi.fn() } as unknown as StreamWriter,
-      disposeContractSystems,
+      contractSystemCache,
     };
   }
 
@@ -201,14 +240,14 @@ describe('phase 1808: disassemble Step 0 消费 typed outcome', () => {
   }
 
   it('partial_failure → DISASSEMBLE_STEP_FAILED audit 逐条携带 clawId 与 error', async () => {
-    const instances = makeInstances(async () => ({
+    const instances = makeInstances({
       kind: 'partial_failure',
       failures: [
         { clawId: 'claw-a', error: 'disk gone' },
         { clawId: 'claw-b', error: 'lock busy' },
       ],
-    }));
-    await disassemble(instances, 'SIGTERM');
+    });
+    await createDisassemblySession(instances).dispose('SIGTERM');
     expect(step0AuditCalls(instances.auditWriter)).toEqual([
       [
         ASSEMBLY_AUDIT_EVENTS.DISASSEMBLE_STEP_FAILED,
@@ -221,15 +260,15 @@ describe('phase 1808: disassemble Step 0 消费 typed outcome', () => {
   });
 
   it('complete → 不写 Step 0 失败 audit，后续步骤照常', async () => {
-    const instances = makeInstances(async () => ({ kind: 'complete' }));
-    await disassemble(instances, 'SIGTERM');
+    const instances = makeInstances({ kind: 'complete' });
+    await createDisassemblySession(instances).dispose('SIGTERM');
     expect(step0AuditCalls(instances.auditWriter)).toEqual([]);
     expect(instances.runtime.stop).toHaveBeenCalled();
   });
 
   it('disposeContractSystems 缺席 → 无 Step 0 audit（claw 身份不装 bridge）', async () => {
     const instances = makeInstances(undefined);
-    await disassemble(instances, 'SIGTERM');
+    await createDisassemblySession(instances).dispose('SIGTERM');
     expect(step0AuditCalls(instances.auditWriter)).toEqual([]);
     expect(instances.runtime.stop).toHaveBeenCalled();
   });
@@ -322,7 +361,13 @@ describe('Phase 2253 G: real owner result consumed by Assembly', () => {
     expect(llm.stream).toHaveBeenCalledTimes(1);
 
     // The failed work has already left the active registry; close must still retain it.
-    const result = await closeBridgeContractSystems([{ clawId: 'bridge-owner', cs: manager }]);
+    // Phase 2257 Step E: route the same real Contract.close fulfilled failure through
+    // factory admission + the legacy dispose adapter, without interpreting verdicts.
+    const cache = createContractSystemCacheLifecycle({
+      readerCache: { clawId: 'motion', clear: vi.fn(async () => {}) },
+    });
+    await cache.forClaw('bridge-owner').create(async () => manager);
+    const result = await closeBridgeContractSystems(cache);
     expect(result.kind).toBe('partial_failure');
     if (result.kind !== 'partial_failure') throw new Error('expected owner failure projection');
     expect(result.failures).toHaveLength(1);
