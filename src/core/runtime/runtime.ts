@@ -50,7 +50,7 @@ import {
 } from '../contract/index.js';
 import type { ContractTerminalFact } from '../contract/index.js';
 // phase 71: writeErrorResponse 消（error-response.ts 整删）
-import { TASK_AUDIT_EVENTS } from '../async-task-system/index.js';
+import type { TaskShutdownHandle, TaskShutdownObservation } from '../async-task-system/index.js';
 // phase 1414: HEARTBEAT_AUDIT_EVENTS import removed — heartbeat 自家 inbox-formatter 持 audit
 // phase 1406: DIALOG_DIR no longer used here — regime-switch recovery path is owned by performRegimeSwitch helper
 import { formatErr } from '../../foundation/node-utils/index.js';
@@ -70,7 +70,16 @@ import type { ExecContext } from '../../foundation/tools/index.js';
 import type { ToolRegistry, ToolRegistryRuntimeCapability, IToolExecutor } from '../../foundation/tools/index.js';
 import { createContextInjector, type ContextInjector } from './injector.js';
 import type { ContractRuntimeLifecycle, ContractCloseOutcome } from '../contract/index.js';
-import type { RuntimeStopOutcome, AppliedLLMIdentityPublishOutcome } from './types.js';
+import type {
+  RuntimeFinalKind,
+  RuntimeStopFailure,
+  RuntimeStopHandle,
+  RuntimeStopObservation,
+  RuntimeStopOutcome,
+  RuntimeStopPort,
+  RuntimeStopUnknown,
+  AppliedLLMIdentityPublishOutcome,
+} from './types.js';
 import type { AsyncTaskRuntimeLifecycle } from '../async-task-system/index.js';
 import {
   type RuntimeOptions,
@@ -184,13 +193,34 @@ function selectJudgedContractId(message: InboxEntry['message']): string | undefi
   return getContractWorkMessageId(message);
 }
 
-export class Runtime {
+interface MutableRuntimeStopState {
+  dialogPending: boolean;
+  dialogJoin: RuntimeStopObservation['dialogJoin'];
+  taskPending: boolean;
+  taskUnknown: boolean;
+  taskObservationError?: string;
+  tasks?: TaskShutdownObservation | RuntimeStopUnknown;
+  contractPending: boolean;
+  contractUnknown: boolean;
+  contractClose?: RuntimeStopObservation['contractClose'];
+  failures: RuntimeStopFailure[];
+  llm: RuntimeStopObservation['llm'];
+}
+
+interface RuntimeStopOperation {
+  readonly handle: RuntimeStopHandle;
+  readonly state: MutableRuntimeStopState;
+  taskHandle?: TaskShutdownHandle;
+}
+
+export class Runtime implements RuntimeStopPort {
   protected options: RuntimeOptions;
   protected initialized = false;
-  /** phase 522 C2: 防 stop 二次调用重 await 120s task timeout / contract close 二度 */
-  private _stopped = false;
-  /** phase 1860 (RT-D4)：stop() 首调缓存的 typed outcome（幂等重入返回同结果）。 */
-  private _stopOutcome?: RuntimeStopOutcome;
+  /** Phase 2257 Step F: one work-stop operation and one final-release promise. */
+  private stopOperation?: RuntimeStopOperation;
+  private stopFinalPromise?: Promise<RuntimeStopOutcome>;
+  /** Accepted inbox preparation/disposition and configuration work, independent of dialog serialization. */
+  private readonly localOperations = new Map<Promise<unknown>, string>();
   private currentAbortController: AbortController | null = null;
   /** phase 1860 (RT-D6)：MemoryOnlyState 登记（types.ts 登记段）——进程内 turn 序号。 */
   private turnCount = 0;
@@ -372,6 +402,14 @@ export class Runtime {
    * Initialize all modules
    */
   async initialize(opts?: { interruptionMessage?: string }): Promise<void> {
+    return this._trackLocalWork(
+      'initialize',
+      () => this._initializeImpl(opts),
+      { allowWhenStopping: false },
+    );
+  }
+
+  private async _initializeImpl(opts?: { interruptionMessage?: string }): Promise<void> {
     if (this.initialized) return;
 
     const deps = this.options.dependencies;
@@ -550,79 +588,290 @@ export class Runtime {
   }
 
   /**
-   * Graceful shutdown
-   *
-   * Phase 1218 Step A: Runtime owns the active dialog operation lifecycle.
-   * Stop gate prevents new public operations; we abort the current turn,
-   * await the active operation settle, then close downstream dependencies.
+   * Phase 2257 Step F: synchronously close admission and issue every independent
+   * stop request. The returned completion covers local work only; it never closes
+   * the LLM. Reentrant callers receive the same handle.
    */
-  /** phase 1860 (RT-D4)：stop() 返回 typed join outcome（组合 join/close/task 结果）。 */
-  async stop(): Promise<RuntimeStopOutcome> {
-    // phase 522 C2: 幂等 guard — disassemble 路径 + 测试/异常路径可能重入
-    if (this._stopped) {
-      // phase 1860 (RT-D4)：重入返回首调缓存的 typed outcome（首调在 llm.close 前已赋值，
-      // 故首调因 llm.close 抛出而 reject 时、重入仍拿到 typed 结果）。
-      return this._stopOutcome as RuntimeStopOutcome;
-    }
-    this._stopped = true;
-    // Phase 1218 Step A: reject new public operations and abort current turn
+  requestStop(): RuntimeStopHandle {
+    if (this.stopOperation) return this.stopOperation.handle;
+
     this.stopping = true;
-    this.abort();
-    // Phase 1218 Step D: await active dialog operation settle before shutting down
-    // dependencies that the operation may be using (taskSystem / contractManager / LLM).
-    // The original operation promise still propagates its error to its caller;
-    // join here is only for shutdown barrier. Failure to join is audited but does
-    // not block closing downstream resources (best-effort barrier).
     const active = this.activeDialogOperation;
-    let dialogJoin: RuntimeStopOutcome['dialogJoin'] = 'none';
-    if (active) {
+    let complete!: (observation: RuntimeStopObservation) => void;
+    const completion = new Promise<RuntimeStopObservation>(resolve => { complete = resolve; });
+    let operation: RuntimeStopOperation;
+    const handle: RuntimeStopHandle = {
+      snapshot: () => this._snapshotStop(operation),
+      completion,
+    };
+    operation = {
+      handle,
+      state: {
+        dialogPending: active !== null,
+        dialogJoin: 'none',
+        taskPending: true,
+        taskUnknown: false,
+        contractPending: true,
+        contractUnknown: false,
+        failures: [],
+        llm: { resource: 'llm', state: 'held' },
+      },
+    };
+    // Publish before any callback can reenter Runtime or start more work.
+    this.stopOperation = operation;
+
+    try {
+      this.abort();
+    } catch (error) {
+      // silent: dialog abort failure is retained in the runtime stop observation.
+      this._recordStopFailure('dialog_abort', error);
+    }
+
+    let tasks: Promise<void>;
+    try {
+      const taskHandle = this.taskSystem.requestShutdown();
+      operation.taskHandle = taskHandle;
+      tasks = this._joinTaskShutdown(operation, taskHandle);
+    } catch (error) {
+      const message = formatErr(error);
+      operation.state.taskPending = false;
+      operation.state.taskUnknown = true;
+      operation.state.tasks = { kind: 'unknown', error: message };
+      this._recordStopFailure('tasks_request', error);
+      tasks = Promise.resolve();
+    }
+
+    let contract: Promise<void>;
+    try {
+      // Invoke now, not in a later microtask: dialog/ATS/Contract requests are independent.
+      const request = this.contractManager.close();
+      contract = this._joinContractClose(operation, request);
+    } catch (error) {
+      const message = formatErr(error);
+      operation.state.contractPending = false;
+      operation.state.contractUnknown = true;
+      operation.state.contractClose = { kind: 'unknown', error: message };
+      this._recordStopFailure('contract_close_request', error);
+      contract = Promise.resolve();
+    }
+
+    const dialog = this._joinDialogOperation(operation, active);
+    void this._completeLocalStop(operation, dialog, tasks, contract).then(complete, error => {
+      this._recordStopFailure('stop_completion', error);
+      operation.state.taskUnknown = true;
+      complete(this._snapshotStop(operation));
+    });
+    return handle;
+  }
+
+  /** Join local work first, then perform at most one real final LLM release. */
+  stop(): Promise<RuntimeStopOutcome> {
+    if (this.stopFinalPromise) return this.stopFinalPromise;
+    const handle = this.requestStop();
+    // A dependency callback may have reentered stop() during requestStop().
+    if (this.stopFinalPromise) return this.stopFinalPromise;
+    const final = this._finalizeStop(handle.completion);
+    // Registered synchronously, before this public entry has any await.
+    this.stopFinalPromise = final;
+    return final;
+  }
+
+  private async _joinDialogOperation(
+    operation: RuntimeStopOperation,
+    active: Promise<unknown> | null,
+  ): Promise<void> {
+    if (!active) return;
+    try {
+      await active;
+      operation.state.dialogJoin = 'joined';
+    } catch (error) {
+      operation.state.dialogJoin = 'failed';
+      this._recordStopFailure('dialog_join', error);
       try {
-        await active;
-        dialogJoin = 'joined';
-      } catch (e) {
-        dialogJoin = 'failed';
         this.auditWriter.write(
           RUNTIME_AUDIT_EVENTS.DIALOG_OPERATION_JOIN_FAILED,
-          `reason=${formatErr(e)}`,
+          `reason=${formatErr(error)}`,
+        );
+      } catch (auditFailure) {
+        this._recordStopFailure('dialog_join_audit', auditFailure);
+      }
+    } finally {
+      operation.state.dialogPending = false;
+    }
+  }
+
+  private async _joinTaskShutdown(
+    operation: RuntimeStopOperation,
+    handle: TaskShutdownHandle,
+  ): Promise<void> {
+    try {
+      const observation = await handle.completion;
+      operation.state.tasks = observation;
+      operation.state.taskUnknown = observation.work !== 'quiesced';
+      if (observation.work === 'active') {
+        this._recordStopFailure(
+          'tasks_completion',
+          new Error('ATS completion returned active work'),
         );
       }
+    } catch (error) {
+      operation.state.taskUnknown = true;
+      operation.state.tasks = { kind: 'unknown', error: formatErr(error) };
+      this._recordStopFailure('tasks_completion', error);
+    } finally {
+      operation.state.taskPending = false;
     }
-    const shutdownOutcome = await this.taskSystem.shutdown(120_000);
-    // phase 1814 Step B（AT-D3）：穷尽消费 union，不再 if(timedOut) 猜测。
-    switch (shutdownOutcome.kind) {
-      case 'timed_out': {
-        // phase 1332 N4: timeout edge case abort path — ensure tasks are killed before llm.close
-        // 防 phase 1286 100M tokens cascade 后 task 长跑 1-2min / 子代理资源继承
-        this.taskSystem.abort();
-        this.auditWriter.write(
-          TASK_AUDIT_EVENTS.TASK_SHUTDOWN_TIMEOUT_HIT,
-          `timeout_ms=120000`,
-          `pending=${shutdownOutcome.pending.join(',')}`,
-        );
-        break;
+  }
+
+  private async _joinContractClose(
+    operation: RuntimeStopOperation,
+    request: Promise<ContractCloseOutcome>,
+  ): Promise<void> {
+    try {
+      const outcome = await request;
+      if (!outcome || typeof outcome !== 'object') {
+        throw new Error('Contract close returned no outcome');
       }
-      case 'converged':
-      case 'already_shutting_down':
-        // 已收敛（或重入幂等、由首个 shutdown 负责收敛）→ 无超时路径动作。
-        break;
+      operation.state.contractClose = outcome;
+      this._contractCloseOutcome = outcome;
+    } catch (error) {
+      operation.state.contractUnknown = true;
+      operation.state.contractClose = { kind: 'unknown', error: formatErr(error) };
+      this._recordStopFailure('contract_close', error);
+    } finally {
+      operation.state.contractPending = false;
     }
-    // phase 324 H5: 关 ContractSystem、abort 仍活的 verifier AbortController 串、
-    // await 其 termination promise。否则 SIGTERM 留 verifier LLM stream 泄漏
-    // —— 正是 phase 1332 N4 + close() 引入要防的。
-    // phase 1860 (RT-D5)：close 失败不吞——typed outcome 承载证据（barrier 语义不变）。
-    this._contractCloseOutcome = await this.contractManager.close()
-      .catch((e): ContractCloseOutcome => ({ alreadyClosed: false, failures: [formatErr(e)] }));
-    // phase 1860 (RT-D4)：组装 typed stop outcome 并缓存（llm.close 前赋值——llm.close
-    // 失败仍抛出使 stop reject（现行为），但重入幂等返回已缓存 outcome）。
-    const stopOutcome: RuntimeStopOutcome = {
-      kind: shutdownOutcome.kind === 'timed_out' ? 'timed_out' : 'converged',
-      dialogJoin,
-      tasks: shutdownOutcome,
-      contractClose: this._contractCloseOutcome,
+  }
+
+  private async _completeLocalStop(
+    operation: RuntimeStopOperation,
+    dialog: Promise<void>,
+    tasks: Promise<void>,
+    contract: Promise<void>,
+  ): Promise<RuntimeStopObservation> {
+    await Promise.all([dialog, tasks, contract]);
+    // Admission is closed, but accepted cleanup may register another disposition.
+    // Drain to a fixed point without serializing these independent operations.
+    while (this.localOperations.size > 0) {
+      await Promise.allSettled([...this.localOperations.keys()]);
+    }
+    return this._snapshotStop(operation);
+  }
+
+  private async _finalizeStop(
+    completion: Promise<RuntimeStopObservation>,
+  ): Promise<RuntimeStopOutcome> {
+    const observation = await completion;
+    const operation = this.stopOperation!;
+    if (observation.work !== 'quiesced') {
+      operation.state.llm = { resource: 'llm', state: 'held' };
+      return { ...this._snapshotStop(operation), kind: 'blocked' };
+    }
+
+    if (!this._llmImpl) {
+      operation.state.llm = { resource: 'llm', state: 'not_created' };
+    } else {
+      try {
+        await this.llm.close();
+        operation.state.llm = { resource: 'llm', state: 'closed' };
+      } catch (error) {
+        operation.state.llm = { resource: 'llm', state: 'failed', error: formatErr(error) };
+        this._recordStopFailure('llm_close', error);
+      }
+    }
+    const final = this._snapshotStop(operation);
+    const kind: RuntimeFinalKind = final.failures.length === 0 ? 'complete' : 'partial_failure';
+    return { ...final, kind };
+  }
+
+  private _recordStopFailure(stage: string, error: unknown, workRef?: string): void {
+    const operation = this.stopOperation;
+    if (!operation) return;
+    operation.state.failures.push({
+      stage,
+      error: formatErr(error),
+      ...(workRef !== undefined ? { workRef } : {}),
+    });
+  }
+
+  private _snapshotStop(operation: RuntimeStopOperation): RuntimeStopObservation {
+    const { state } = operation;
+    if (operation.taskHandle && !state.taskUnknown) {
+      try {
+        state.tasks = operation.taskHandle.snapshot();
+        state.taskPending = state.tasks.work === 'active';
+        state.taskUnknown = state.tasks.work === 'unknown';
+      } catch (error) {
+        const message = formatErr(error);
+        if (state.taskObservationError !== message) {
+          state.taskObservationError = message;
+          this._recordStopFailure('tasks_snapshot', error);
+        }
+        state.taskUnknown = true;
+        state.tasks = { kind: 'unknown', error: message };
+      }
+    }
+
+    const tasks: TaskShutdownObservation | RuntimeStopUnknown = state.tasks ?? {
+      kind: 'unknown',
+      error: 'Task shutdown observation is not yet available',
     };
-    this._stopOutcome = stopOutcome;
-    await this.llm.close();
-    return stopOutcome;
+    const contractClose = state.contractClose ?? {
+      kind: 'unknown' as const,
+      error: 'Contract close outcome is not yet available',
+    };
+    const pending: string[] = [];
+    if (state.dialogPending) pending.push('dialog');
+    if (state.taskPending || state.taskUnknown) pending.push('tasks');
+    if ('work' in tasks) pending.push(...tasks.pending);
+    if (state.contractPending || state.contractUnknown) pending.push('contract_close');
+    for (const stage of this.localOperations.values()) pending.push(`local:${stage}`);
+
+    const failures = [...state.failures];
+    const recoveryRefs: string[] = [];
+    if ('work' in tasks) {
+      recoveryRefs.push(...tasks.recoveryRefs);
+      for (const failure of tasks.failures) {
+        failures.push({
+          stage: `tasks:${failure.stage}`,
+          error: failure.error,
+          ...(failure.workRef !== undefined ? { workRef: failure.workRef } : {}),
+        });
+      }
+    }
+    if (!('kind' in contractClose)) {
+      for (const [index, error] of contractClose.failures.entries()) {
+        failures.push({ stage: 'contract_close', error, workRef: `failure[${index}]` });
+      }
+    }
+
+    const active = state.dialogPending
+      || state.taskPending
+      || state.contractPending
+      || this.localOperations.size > 0;
+    const work = active
+      ? 'active'
+      : state.taskUnknown || state.contractUnknown
+        ? 'unknown'
+        : 'quiesced';
+    return {
+      observedAt: new Date().toISOString(),
+      work,
+      pending,
+      failures,
+      recoveryRefs,
+      dialogJoin: state.dialogJoin,
+      tasks: 'work' in tasks ? {
+        ...tasks,
+        pending: [...tasks.pending],
+        failures: tasks.failures.map(failure => ({ ...failure })),
+        recoveryRefs: [...tasks.recoveryRefs],
+      } : { ...tasks },
+      contractClose: 'kind' in contractClose
+        ? { ...contractClose }
+        : { ...contractClose, failures: [...contractClose.failures] },
+      llm: { ...state.llm },
+    };
   }
 
   /**
@@ -634,16 +883,21 @@ export class Runtime {
    * - Caller still awaits the original promise and receives its original error.
    */
   private async _withDialogOperation<T>(operation: () => Promise<T>): Promise<T> {
-    if (this.stopping) {
-      this.auditWriter.write(RUNTIME_AUDIT_EVENTS.DIALOG_OPERATION_WHILE_STOPPING);
-      throw new Error('Runtime is stopping');
-    }
+    this._assertAcceptingWork('dialog');
     if (this.activeDialogOperation) {
       this.auditWriter.write(RUNTIME_AUDIT_EVENTS.DIALOG_OPERATION_CONCURRENT);
       throw new Error('Concurrent dialog operation detected');
     }
-    const promise = operation();
+    // Register before invoking user/module code so synchronous reentry cannot start
+    // an unowned dialog operation. If registration throws, operation is never scheduled.
+    let resolveWork!: (value: T | PromiseLike<T>) => void;
+    let rejectWork!: (error: unknown) => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      resolveWork = resolve;
+      rejectWork = reject;
+    });
     this.activeDialogOperation = promise;
+    void Promise.resolve().then(operation).then(resolveWork, rejectWork);
     try {
       return await promise;
     } finally {
@@ -651,6 +905,43 @@ export class Runtime {
         this.activeDialogOperation = null;
       }
     }
+  }
+
+  private _assertAcceptingWork(stage: string): void {
+    if (!this.stopping) return;
+    try {
+      this.auditWriter.write(RUNTIME_AUDIT_EVENTS.DIALOG_OPERATION_WHILE_STOPPING, `stage=${stage}`);
+    } catch (error) {
+      // silent: stop-admission audit failure is retained before the admission error is thrown.
+      this._recordStopFailure('stop_admission_audit', error, stage);
+    }
+    throw new Error('Runtime is stopping');
+  }
+
+  /** Track accepted preparation/disposition work without imposing dialog serialization. */
+  private async _trackLocalWork<T>(
+    stage: string,
+    operation: () => Promise<T>,
+    options: { allowWhenStopping: boolean },
+  ): Promise<T> {
+    if (this.stopping && !options.allowWhenStopping) this._assertAcceptingWork(stage);
+    let resolveWork!: (value: T | PromiseLike<T>) => void;
+    let rejectWork!: (error: unknown) => void;
+    const promise = new Promise<T>((resolve, reject) => {
+      resolveWork = resolve;
+      rejectWork = reject;
+    });
+    // A registration failure throws before operation can be scheduled.
+    this.localOperations.set(promise, stage);
+    void Promise.resolve().then(operation).then(resolveWork, rejectWork);
+    void promise.then(
+      () => { this.localOperations.delete(promise); },
+      error => {
+        this.localOperations.delete(promise);
+        if (this.stopping) this._recordStopFailure(stage, error);
+      },
+    );
+    return promise;
   }
 
   /**
@@ -733,7 +1024,7 @@ export class Runtime {
     infos: InboxMessage[];
     addressedHandles: InboxHandle[];
   }> {
-    return this._drainOwnInbox();
+    return this._trackLocalWork('drain_inbox', () => this._drainOwnInbox(), { allowWhenStopping: false });
   }
 
   protected async _drainOwnInbox(): Promise<{
@@ -746,10 +1037,12 @@ export class Runtime {
     // phase 1847: 旧组合入口 = prepareInbox → formatPreparedInbox。
     // format 拒绝时本批句柄尚未交接调用方 → Runtime 负责回队（不吞失败、
     // 不返回空结果），再向 caller 重抛原 error。
-    const prepared = await this.prepareInbox();
+    // The combined entry was admitted as one unit; nested public admission checks
+    // must not reject its already accepted preparation when stop begins.
+    const prepared = await this._prepareInboxImpl();
     let formatted: FormattedInboxBatch;
     try {
-      formatted = await this.formatPreparedInbox(prepared);
+      formatted = await this._formatPreparedInboxImpl(prepared, DEFAULT_INBOX_FORMAT_BUDGET);
     } catch (error) {
       await this.nackHandles(
         prepared.entries.map(e => e.handle),
@@ -797,6 +1090,10 @@ export class Runtime {
    * 后重抛原 error；已转交分支的句柄不重复 nack/误路由（其逐项失败留证行为保持）。
    */
   async prepareInbox(): Promise<PreparedInboxBatch> {
+    return this._trackLocalWork('prepare_inbox', () => this._prepareInboxImpl(), { allowWhenStopping: false });
+  }
+
+  private async _prepareInboxImpl(): Promise<PreparedInboxBatch> {
     const { entries, handles, transientErrors, permanentErrors } = await this._drainEntriesOrEmpty();
     if (transientErrors > 0 || permanentErrors > 0) {
       this.auditWriter.write(
@@ -998,6 +1295,17 @@ export class Runtime {
     batch: PreparedInboxBatch,
     budget: InboxFormatBudget = DEFAULT_INBOX_FORMAT_BUDGET,
   ): Promise<FormattedInboxBatch> {
+    return this._trackLocalWork(
+      'format_prepared_inbox',
+      () => this._formatPreparedInboxImpl(batch, budget),
+      { allowWhenStopping: true },
+    );
+  }
+
+  private async _formatPreparedInboxImpl(
+    batch: PreparedInboxBatch,
+    budget: InboxFormatBudget,
+  ): Promise<FormattedInboxBatch> {
     const injected: Message[] = [];
     const sources: Array<{ text: string; type: string; body?: string; id?: string }> = [];
     const infos: InboxMessage[] = [];
@@ -1105,6 +1413,14 @@ export class Runtime {
    * this final fail-closed boundary; unknown never crosses the LLM injection point.
    */
   async recheckFormattedInbox(batch: FormattedInboxBatch): Promise<FormattedInboxBatch> {
+    return this._trackLocalWork(
+      'recheck_formatted_inbox',
+      () => this._recheckFormattedInboxImpl(batch),
+      { allowWhenStopping: true },
+    );
+  }
+
+  private async _recheckFormattedInboxImpl(batch: FormattedInboxBatch): Promise<FormattedInboxBatch> {
     const keep: number[] = [];
     for (const [index, entry] of batch.selected.entries()) {
       if (!(await this._judgeContractApplicability(entry, entry.handle, 'requeue'))) continue;
@@ -1462,6 +1778,10 @@ export class Runtime {
 
   /** per-handle ack with atomic audit on failure. */
   async ackHandles(handles: InboxHandle[], path: string): Promise<void> {
+    return this._trackLocalWork('inbox_ack', () => this._ackHandlesImpl(handles, path), { allowWhenStopping: true });
+  }
+
+  private async _ackHandlesImpl(handles: InboxHandle[], path: string): Promise<void> {
     for (const h of handles) {
       try {
         await this.inboxReader.ack(h);
@@ -1479,6 +1799,14 @@ export class Runtime {
 
   /** per-handle nack with atomic audit on failure. */
   async nackHandles(handles: InboxHandle[], reason: string, path: string): Promise<void> {
+    return this._trackLocalWork(
+      'inbox_nack',
+      () => this._nackHandlesImpl(handles, reason, path),
+      { allowWhenStopping: true },
+    );
+  }
+
+  private async _nackHandlesImpl(handles: InboxHandle[], reason: string, path: string): Promise<void> {
     for (const h of handles) {
       try {
         await this.inboxReader.nack(h, reason);
@@ -1499,6 +1827,10 @@ export class Runtime {
    * with atomic audit on failure。返回失败句柄集合，由 caller 决定回队/中止。
    */
   async deferHandles(handles: readonly InboxHandle[], reason: string): Promise<InboxHandle[]> {
+    return this._trackLocalWork('inbox_defer', () => this._deferHandlesImpl(handles, reason), { allowWhenStopping: true });
+  }
+
+  private async _deferHandlesImpl(handles: readonly InboxHandle[], reason: string): Promise<InboxHandle[]> {
     const failed: InboxHandle[] = [];
     for (const h of handles) {
       try {
@@ -1832,10 +2164,10 @@ export class Runtime {
     reuseTraceId?: TraceId,
     recoveryFacts?: LLMRecoveryFacts,
   ): Promise<TurnResult> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-    return this._withDialogOperation(() => this._processTurnImpl(messages, systemPrompt, toolsForLLM, callbacks, reuseTraceId, recoveryFacts));
+    return this._withDialogOperation(async () => {
+      if (!this.initialized) await this._initializeImpl();
+      return this._processTurnImpl(messages, systemPrompt, toolsForLLM, callbacks, reuseTraceId, recoveryFacts);
+    });
   }
 
   /**
@@ -2098,6 +2430,14 @@ export class Runtime {
    * pending，由正常 drain 消费一次），也不搬动普通消息。
    */
   async consumePendingControls(): Promise<{ consumed: number; configRevision?: string }> {
+    return this._trackLocalWork(
+      'consume_pending_controls',
+      () => this._consumePendingControlsImpl(),
+      { allowWhenStopping: false },
+    );
+  }
+
+  private async _consumePendingControlsImpl(): Promise<{ consumed: number; configRevision?: string }> {
     if (!this.inboxReader) {
       throw new Error('Runtime not initialized: inboxReader unavailable');
     }

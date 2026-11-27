@@ -18,7 +18,7 @@ import type { SkillContextSource } from '../../foundation/skill-system/index.js'
 import type { ContractRuntimeLifecycle, ContractCloseOutcome, ContractId } from '../contract/index.js';
 import type { ContractTerminalFact } from '../contract/index.js';
 import type { TrimRuntimePolicy } from '../context_manager/index.js';
-import type { AsyncTaskRuntimeLifecycle, TaskLifecycleOutcome } from '../async-task-system/index.js';
+import type { AsyncTaskRuntimeLifecycle, TaskShutdownObservation } from '../async-task-system/index.js';
 import type { PermissionChecker } from '../../foundation/tool-protocol/index.js';
 
 import type { ToolProfile } from '../../foundation/tool-protocol/index.js';
@@ -100,15 +100,58 @@ export interface GuidanceEnvelope {
  */
 export type GuidanceCompose = (input: GuidanceEnvelope) => { text: string } | null;
 
-/** phase 1860 (RT-D4)：stop join 结果（typed，不丢）——超时证据经 outcome 交付。 */
-export interface RuntimeStopOutcome {
-  readonly kind: 'converged' | 'timed_out';
+/** Phase 2257 Step F: one retained Runtime shutdown failure. */
+export interface RuntimeStopFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
+/** A dependency whose completion could not be obtained; never fabricated as success. */
+export interface RuntimeStopUnknown {
+  readonly kind: 'unknown';
+  readonly error: string;
+}
+
+/** Final LLM release is separate from local work completion. */
+export interface RuntimeResourceObservation {
+  readonly resource: 'llm';
+  readonly state: 'held' | 'closed' | 'failed' | 'not_created';
+  readonly error?: string;
+}
+
+/** Synchronous, I/O-free observation of the single Runtime stop operation. */
+export interface RuntimeStopObservation {
+  readonly observedAt: string;
+  readonly work: 'active' | 'quiesced' | 'unknown';
+  readonly pending: readonly string[];
+  readonly failures: readonly RuntimeStopFailure[];
+  readonly recoveryRefs: readonly string[];
   /** active dialog operation join 结果（'none' = 无在途）。 */
   readonly dialogJoin: 'none' | 'joined' | 'failed';
-  /** AT-D3 typed 生命周期结果透传（timed_out 时含 pending identity 证据）。 */
-  readonly tasks: TaskLifecycleOutcome;
-  /** contract close outcome（RT-D5/Step E）。 */
-  readonly contractClose: ContractCloseOutcome;
+  /** ATS's original requestShutdown observation, or an explicit acquisition failure. */
+  readonly tasks: TaskShutdownObservation | RuntimeStopUnknown;
+  /** Contract's original close outcome, or an explicit acquisition failure. */
+  readonly contractClose: ContractCloseOutcome | RuntimeStopUnknown;
+  /** Local work completion never releases the LLM. */
+  readonly llm: RuntimeResourceObservation;
+}
+
+export interface RuntimeStopHandle {
+  snapshot(): RuntimeStopObservation;
+  readonly completion: Promise<RuntimeStopObservation>;
+}
+
+export type RuntimeFinalKind = 'complete' | 'partial_failure' | 'blocked';
+
+/** True final result: only complete requires an actually fulfilled LLM.close. */
+export interface RuntimeStopOutcome extends RuntimeStopObservation {
+  readonly kind: RuntimeFinalKind;
+}
+
+export interface RuntimeStopPort {
+  requestStop(): RuntimeStopHandle;
+  stop(): Promise<RuntimeStopOutcome>;
 }
 
 /** Phase 2151 B4: consumer-owned cancellation stop evidence boundary. */

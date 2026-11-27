@@ -12,6 +12,7 @@ import type { RuntimeTurnCallbacks } from '../../../src/core/runtime/index.js';
 import type { TurnResult } from '../../../src/core/runtime/types.js';
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { createCompletedTaskShutdownHandle } from '../_runtime-test-helpers.js';
 
 const MOCK_OPERATION_SETTLE_MS = 50;
 const TEST_OPERATION_START_TIMEOUT_MS = 1000; // 1s 轮询上限，等待受控操作进入。
@@ -103,9 +104,10 @@ function makeRuntime(mockDialogStore: DialogStore): { runtime: AuthorityTestRunt
         getAll: vi.fn().mockReturnValue([]),
       } as any,
       toolExecutor: {} as any,
-      contractManager: { loadPaused: vi.fn().mockResolvedValue(null), close: vi.fn().mockResolvedValue(undefined) } as any,
+      contractManager: { loadPaused: vi.fn().mockResolvedValue(null), close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }) } as any,
       taskSystem: {
         shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
+        requestShutdown: vi.fn(() => createCompletedTaskShutdownHandle()),
         initialize: vi.fn().mockResolvedValue(undefined),
         startDispatch: vi.fn(),
       } as any,
@@ -126,13 +128,14 @@ function makeRuntime(mockDialogStore: DialogStore): { runtime: AuthorityTestRunt
   (runtime as any).initialized = true;
   (runtime as any).taskSystem = {
     shutdown: vi.fn().mockResolvedValue({ kind: 'converged', aborted: 0, terminal: [] }),
+    requestShutdown: vi.fn(() => createCompletedTaskShutdownHandle()),
   };
   (runtime as any).llm = {
     close: vi.fn().mockResolvedValue(undefined),
     getProviderInfo: vi.fn().mockReturnValue({ name: 'mock', model: 'test', isFallback: false }),
   };
   (runtime as any).sessionManager = mockDialogStore;
-  (runtime as any).contractManager = { close: vi.fn().mockResolvedValue(undefined) };
+  (runtime as any).contractManager = { close: vi.fn().mockResolvedValue({ alreadyClosed: false, failures: [] }) };
   (runtime as any).execContext = {};
   (runtime as any).auditWriter = audit;
 
@@ -162,7 +165,7 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
 
     const stopPromise = runtime.stop();
 
-    // Give stop() a chance to proceed past taskSystem.shutdown to the join barrier.
+    // Give stop() a chance to reach the active-dialog join barrier.
     await vi.advanceTimersByTimeAsync(TEST_SHUTDOWN_PROGRESS_INTERVAL_MS);
     expect(closed).toBe(false);
 
@@ -176,7 +179,7 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
   it('stopping rejects new public operations with audit', async () => {
     const { runtime, auditEvents } = makeRuntime(makeMockDialogStore());
 
-    runtime.stop();
+    await runtime.stop();
 
     await expect(runtime.processTurn([], 'sp', [])).rejects.toThrow('Runtime is stopping');
 
@@ -239,7 +242,7 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
   it('stopping rejects proactiveTrimIfNeeded with audit (Phase 1218 Step D)', async () => {
     const { runtime, auditEvents } = makeRuntime(makeMockDialogStore());
 
-    runtime.stop();
+    await runtime.stop();
 
     await expect(runtime.proactiveTrimIfNeeded([], 'sp', [])).rejects.toThrow('Runtime is stopping');
 
@@ -250,7 +253,7 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
     const { runtime } = makeRuntime(makeMockDialogStore());
     runtime.proactiveShouldBlock = true;
 
-    const taskSystemShutdown = vi.spyOn((runtime as any).taskSystem, 'shutdown');
+    const taskSystemShutdown = vi.spyOn((runtime as any).taskSystem, 'requestShutdown');
     const contractClose = vi.spyOn((runtime as any).contractManager, 'close');
     const llmClose = vi.spyOn((runtime as any).llm, 'close');
 
@@ -259,11 +262,11 @@ describe('Runtime dialog mutation authority (Phase 1218 Step A)', () => {
 
     const stopPromise = runtime.stop();
 
-    // Give stop() a chance to proceed; dependencies must remain open while the
-    // active dialog mutation operation is in flight.
+    // Independent stop requests are immediate; only final LLM release waits for
+    // the active dialog mutation operation.
     await vi.advanceTimersByTimeAsync(TEST_SHUTDOWN_PROGRESS_INTERVAL_MS);
-    expect(taskSystemShutdown).not.toHaveBeenCalled();
-    expect(contractClose).not.toHaveBeenCalled();
+    expect(taskSystemShutdown).toHaveBeenCalled();
+    expect(contractClose).toHaveBeenCalled();
     expect(llmClose).not.toHaveBeenCalled();
 
     runtime.proactiveRelease!();
