@@ -1,17 +1,19 @@
 /**
  * @module L4.ContractSystem.ExecutorSupervisor
- * Phase 1974 Step B / Phase 2155 Step B4: executor-supervisor tick。
+ * Phase 1974 Step B / Phase 2155 Step B4 / Phase 2262 Step B-D: executor-supervisor tick。
  *
  * - 只对有已发布 active contract 的 local claw 动作；motion 自身归 watchdog。
- * - dead / absent → ensureDaemon；alive + heartbeat stale → restartDaemon。
+ * - dead / absent → ensureDaemon；alive + heartbeat stale → Contract 编排 stop→ensure。
  * - malformed / probe_unavailable / heartbeat unknown 不推进持久 recovery。
  * - 恢复动作失败写 per-claw backoff/circuit；窗口内不 probe、不重复动作。
  * - 动作成功先落 action_succeeded 屏障再 clear；clear 失败下一 tick 只复核清理。
- * - 单 claw 失败隔离（allSettled + per-claw try/catch）；tick 不整体抛。
+ * - 取消只阻止新动作；已开始动作与成功屏障清理继续完成。
+ * - 单 claw 工作经 allSettled 收尾；未完整交付的动作/存储/审计失败聚合上抛。
  */
 import { formatErr } from '../../../../foundation/node-utils/index.js';
 import { isFileNotFound } from '../../../../foundation/fs/index.js';
 import type { ClawId } from '../../../../foundation/claw-identity/index.js';
+import type { StopProcessOutcome } from '../../../../foundation/process-manager/index.js';
 import { listActiveContracts } from '../../lightweight-query.js';
 import { EXECUTOR_SUPERVISOR_AUDIT_EVENTS as EV } from './audit-events.js';
 import {
@@ -21,8 +23,49 @@ import {
 } from './recovery-state.js';
 import type { ExecutorSupervisorDeps } from './types.js';
 
+interface FailureFact {
+  clawId: string;
+  stage: string;
+  cause: unknown;
+}
+
+interface TickContext {
+  deps: ExecutorSupervisorDeps;
+  now: () => number;
+  failures: FailureFact[];
+}
+
+function projectFailures(facts: readonly FailureFact[]): AggregateError {
+  return new AggregateError(
+    facts.map(fact => fact.cause),
+    facts.map(fact =>
+      `owner=Contract claw=${fact.clawId} stage=${fact.stage} error=${formatErr(fact.cause)}`
+    ).join(' | '),
+  );
+}
+
+function writeAudit(
+  ctx: TickContext,
+  clawId: string,
+  event: string,
+  ...cols: (string | number)[]
+): boolean {
+  try {
+    ctx.deps.audit.write(event, ...cols);
+    return true;
+  } catch (error) {
+    ctx.failures.push({ clawId, stage: `audit.${event}`, cause: error });
+    return false;
+  }
+}
+
 export async function runExecutorSupervisorTick(deps: ExecutorSupervisorDeps): Promise<void> {
-  const now = deps.now ?? (() => Date.now());
+  if (deps.signal?.aborted) return;
+  const ctx: TickContext = {
+    deps,
+    now: deps.now ?? (() => Date.now()),
+    failures: [],
+  };
 
   let clawIds: ClawId[];
   try {
@@ -30,19 +73,26 @@ export async function runExecutorSupervisorTick(deps: ExecutorSupervisorDeps): P
   } catch (err) {
     // 空 workspace（claws/ 未建）= 正常状态，静默返回（对齐 contract-observer）。
     if (isFileNotFound(err)) return;
-    deps.audit.write(EV.SCAN_FAILED, `error=${formatErr(err)}`);
+    writeAudit(ctx, 'tick', EV.SCAN_FAILED, `error=${formatErr(err)}`);
+    if (ctx.failures.length > 0) throw projectFailures(ctx.failures);
     return;
   }
 
   const candidates = clawIds.filter(id => id !== deps.motionClawId);
-  await Promise.allSettled(candidates.map(clawId => superviseOne(clawId, deps, now)));
+  const settled = await Promise.allSettled(candidates.map(clawId => superviseOne(clawId, ctx)));
+  for (const [index, result] of settled.entries()) {
+    if (result.status === 'fulfilled') continue;
+    ctx.failures.push({
+      clawId: candidates[index] as string,
+      stage: 'supervise',
+      cause: result.reason,
+    });
+  }
+  if (ctx.failures.length > 0) throw projectFailures(ctx.failures);
 }
 
-async function superviseOne(
-  clawId: ClawId,
-  deps: ExecutorSupervisorDeps,
-  now: () => number,
-): Promise<void> {
+async function superviseOne(clawId: ClawId, ctx: TickContext): Promise<void> {
+  const { deps } = ctx;
   if (deps.signal?.aborted) return;
   const rawClawId = clawId as string;
   try {
@@ -50,12 +100,15 @@ async function superviseOne(
     try {
       const loc = deps.clawTopology.resolve(clawId);
       if (loc.kind !== 'local') {
-        deps.audit.write(EV.SKIPPED, `claw=${rawClawId}`, `reason=non_local`);
+        writeAudit(ctx, rawClawId, EV.SKIPPED, `claw=${rawClawId}`, 'reason=non_local');
         return;
       }
       clawDir = loc.clawDir;
     } catch (err) {
-      deps.audit.write(EV.SKIPPED, `claw=${rawClawId}`, `reason=resolve_failed`, `error=${formatErr(err)}`);
+      writeAudit(
+        ctx, rawClawId, EV.SKIPPED,
+        `claw=${rawClawId}`, 'reason=resolve_failed', `error=${formatErr(err)}`,
+      );
       return;
     }
 
@@ -64,7 +117,7 @@ async function superviseOne(
       clawFs = deps.fsFactory(clawDir);
       if (listActiveContracts(clawFs, '.').length === 0) return;
     } catch (err) {
-      deps.audit.write(EV.CONTRACT_SCAN_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
+      writeAudit(ctx, rawClawId, EV.CONTRACT_SCAN_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
       return;
     }
 
@@ -74,31 +127,31 @@ async function superviseOne(
       recovery = deps.recoveryStateFactory(clawFs, rawClawId);
       loaded = await recovery.load();
     } catch (err) {
-      deps.audit.write(
-        EV.RECOVERY_STATE_UNREADABLE,
-        `claw=${rawClawId}`,
-        `error=${formatErr(err)}`,
+      ctx.failures.push({ clawId: rawClawId, stage: 'recovery.load', cause: err });
+      writeAudit(
+        ctx, rawClawId, EV.RECOVERY_STATE_UNREADABLE,
+        `claw=${rawClawId}`, `error=${formatErr(err)}`,
       );
       return;
     }
     if (loaded.kind === 'unreadable') {
-      deps.audit.write(
-        EV.RECOVERY_STATE_UNREADABLE,
-        `claw=${rawClawId}`,
-        `error=${loaded.reason}`,
+      writeAudit(
+        ctx, rawClawId, EV.RECOVERY_STATE_UNREADABLE,
+        `claw=${rawClawId}`, `error=${loaded.reason}`,
       );
       return;
     }
     const previous = loaded.kind === 'scheduled' ? loaded.state : undefined;
 
-    // 成功事实已提交但上次 clear 失败：不得重放旧 intent。
+    // 成功屏障已有持久提交，即使 load 返回后取消也只清理，绝不重放动作。
     if (previous?.status === 'action_succeeded') {
-      await clearRecovery(rawClawId, previous, recovery, deps, 'pending_clear', true);
+      await clearRecovery(rawClawId, previous, recovery, ctx, 'pending_clear', true);
       return;
     }
-    if (previous && now() < previous.next_attempt_at) {
-      deps.audit.write(
-        EV.RECOVERY_DEFERRED,
+    if (deps.signal?.aborted) return;
+    if (previous && ctx.now() < previous.next_attempt_at) {
+      writeAudit(
+        ctx, rawClawId, EV.RECOVERY_DEFERRED,
         `claw=${rawClawId}`,
         `attempt=${previous.attempt}`,
         `next_attempt_at=${previous.next_attempt_at}`,
@@ -111,13 +164,13 @@ async function superviseOne(
     try {
       live = deps.liveness(rawClawId);
     } catch (err) {
-      deps.audit.write(EV.LIVENESS_PROBE_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
+      writeAudit(ctx, rawClawId, EV.LIVENESS_PROBE_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
       return;
     }
 
     switch (live.kind) {
       case 'alive': {
-        const observedAt = now();
+        const observedAt = ctx.now();
         const evidenceCols = (hb?: ReturnType<ExecutorSupervisorDeps['readHeartbeat']>): string[] => [
           `live_generation=${live.generationId ?? 'unknown'}`,
           `live_pid=${live.pid}`,
@@ -133,8 +186,8 @@ async function superviseOne(
           hb?: ReturnType<ExecutorSupervisorDeps['readHeartbeat']>,
           error?: unknown,
         ): void => {
-          deps.audit.write(
-            EV.HEARTBEAT_UNKNOWN,
+          writeAudit(
+            ctx, rawClawId, EV.HEARTBEAT_UNKNOWN,
             `claw=${rawClawId}`,
             `reason=${reason}`,
             ...evidenceCols(hb),
@@ -168,98 +221,153 @@ async function superviseOne(
           return;
         }
         if (observedAt - hb.ts > deps.heartbeatStaleTimeoutMs) {
-          deps.audit.write(
-            EV.HEARTBEAT_STALE,
+          writeAudit(
+            ctx, rawClawId, EV.HEARTBEAT_STALE,
             `claw=${rawClawId}`,
             `now=${observedAt}`,
             `stale_timeout_ms=${deps.heartbeatStaleTimeoutMs}`,
             ...evidenceCols(hb),
           );
-          await restartOne(rawClawId, deps, previous, recovery, now);
+          await restartOne(rawClawId, previous, recovery, ctx);
           return;
         }
 
         // open circuit 不是永久放弃：已观察到健康进程，收敛旧 intent。
         if (previous) {
-          await clearRecovery(rawClawId, previous, recovery, deps, 'observed_healthy', false);
+          await clearRecovery(rawClawId, previous, recovery, ctx, 'observed_healthy', false);
         }
         return;
       }
       case 'dead':
-      case 'absent': {
+      case 'absent':
         // open + 到期 + liveness 可用 = capped 半开探测；unknown 不会走到这里。
-        await ensureOne(rawClawId, live.kind, deps, previous, recovery, now);
+        await ensureOne(rawClawId, live.kind, previous, recovery, ctx);
         return;
-      }
       case 'malformed':
-      case 'probe_unavailable': {
-        deps.audit.write(EV.SKIPPED, `claw=${rawClawId}`, `reason=${live.kind}`);
+      case 'probe_unavailable':
+        writeAudit(ctx, rawClawId, EV.SKIPPED, `claw=${rawClawId}`, `reason=${live.kind}`);
         return;
-      }
       default: {
         const _exhaustive: never = live;
         return _exhaustive;
       }
     }
   } catch (err) {
-    deps.audit.write(EV.SKIPPED, `claw=${rawClawId}`, `reason=internal_error`, `error=${formatErr(err)}`);
+    ctx.failures.push({ clawId: rawClawId, stage: 'internal_error', cause: err });
+    writeAudit(
+      ctx, rawClawId, EV.SKIPPED,
+      `claw=${rawClawId}`, 'reason=internal_error', `error=${formatErr(err)}`,
+    );
   }
 }
 
 async function ensureOne(
   rawClawId: string,
   trigger: 'dead' | 'absent',
-  deps: ExecutorSupervisorDeps,
   previous: SupervisorRecoveryState | undefined,
   recovery: SupervisorRecoveryStore,
-  now: () => number,
+  ctx: TickContext,
 ): Promise<void> {
+  // 最后 gate 与动作调用之间不得插入 callback / await。
+  if (ctx.deps.signal?.aborted) return;
+  let outcome: Awaited<ReturnType<ExecutorSupervisorDeps['ensureDaemon']>>;
   try {
-    const outcome = await deps.ensureDaemon(rawClawId);
-    deps.audit.write(
-      EV.ENSURED,
-      `claw=${rawClawId}`,
-      `trigger=${trigger}`,
-      `outcome=${outcome.kind}`,
-      `pid=${outcome.pid}`,
-    );
-    if (previous) {
-      const succeeded: SupervisorRecoveryState = { ...previous, status: 'action_succeeded' };
-      if (await saveRecovery(rawClawId, succeeded, recovery, deps, true)) {
-        await clearRecovery(rawClawId, succeeded, recovery, deps, 'action_succeeded', true);
-      }
-    }
+    outcome = await ctx.deps.ensureDaemon(rawClawId);
   } catch (err) {
-    deps.audit.write(EV.START_FAILED, `claw=${rawClawId}`, `trigger=${trigger}`, `error=${formatErr(err)}`);
-    await recordFailure(rawClawId, 'ensure', err, previous, recovery, deps, now);
+    const audited = writeAudit(
+      ctx, rawClawId, EV.START_FAILED,
+      `claw=${rawClawId}`, `trigger=${trigger}`, `error=${formatErr(err)}`,
+    );
+    const recovered = await recordFailure(rawClawId, 'ensure', err, previous, recovery, ctx);
+    if (!audited || !recovered) {
+      ctx.failures.push({ clawId: rawClawId, stage: 'ensure', cause: err });
+    }
+    return;
   }
+
+  writeAudit(
+    ctx, rawClawId, EV.ENSURED,
+    `claw=${rawClawId}`,
+    `trigger=${trigger}`,
+    `outcome=${outcome.kind}`,
+    `pid=${outcome.pid}`,
+  );
+  await settleActionSuccess(rawClawId, previous, recovery, ctx);
+}
+
+function stopOutcomeColumns(stop: StopProcessOutcome): string[] {
+  const cols = [`stop_outcome=${stop.kind}`];
+  if (stop.kind === 'failed') {
+    cols.push(`stop_stage=${stop.stage}`, `stop_reason=${stop.reason}`);
+    if (stop.error !== undefined) cols.push(`stop_error=${formatErr(stop.error)}`);
+  }
+  return cols;
 }
 
 async function restartOne(
   rawClawId: string,
-  deps: ExecutorSupervisorDeps,
   previous: SupervisorRecoveryState | undefined,
   recovery: SupervisorRecoveryStore,
-  now: () => number,
+  ctx: TickContext,
 ): Promise<void> {
+  // 一旦 stop 已调用，同次 stop→ensure→状态结算由 Contract 持有到底。
+  if (ctx.deps.signal?.aborted) return;
+  let stop: StopProcessOutcome;
   try {
-    const { stop, ensured } = await deps.restartDaemon(rawClawId);
-    deps.audit.write(
-      EV.RESTARTED,
-      `claw=${rawClawId}`,
-      `stop_outcome=${stop.kind}`,
-      `outcome=${ensured.kind}`,
-      `pid=${ensured.pid}`,
-    );
-    if (previous) {
-      const succeeded: SupervisorRecoveryState = { ...previous, status: 'action_succeeded' };
-      if (await saveRecovery(rawClawId, succeeded, recovery, deps, true)) {
-        await clearRecovery(rawClawId, succeeded, recovery, deps, 'action_succeeded', true);
-      }
-    }
+    stop = await ctx.deps.stopDaemon(rawClawId);
   } catch (err) {
-    deps.audit.write(EV.RESTART_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
-    await recordFailure(rawClawId, 'restart', err, previous, recovery, deps, now);
+    const audited = writeAudit(ctx, rawClawId, EV.RESTART_FAILED, `claw=${rawClawId}`, `error=${formatErr(err)}`);
+    const recovered = await recordFailure(rawClawId, 'restart', err, previous, recovery, ctx);
+    if (!audited || !recovered) {
+      ctx.failures.push({ clawId: rawClawId, stage: 'restart.stop', cause: err });
+    }
+    return;
+  }
+
+  const stopCols = stopOutcomeColumns(stop);
+  let ensured: Awaited<ReturnType<ExecutorSupervisorDeps['ensureDaemon']>>;
+  try {
+    ensured = await ctx.deps.ensureDaemon(rawClawId);
+  } catch (err) {
+    const failure = new Error(
+      `restart ensure failed after ${stopCols.join(' ')}`,
+      { cause: err },
+    );
+    const audited = writeAudit(
+      ctx, rawClawId, EV.RESTART_FAILED,
+      `claw=${rawClawId}`, ...stopCols, `error=${formatErr(failure)}`,
+    );
+    const recovered = await recordFailure(rawClawId, 'restart', failure, previous, recovery, ctx);
+    if (!audited || !recovered) {
+      ctx.failures.push({
+        clawId: rawClawId,
+        stage: `restart.ensure ${stopCols.join(' ')}`,
+        cause: err,
+      });
+    }
+    return;
+  }
+
+  writeAudit(
+    ctx, rawClawId, EV.RESTARTED,
+    `claw=${rawClawId}`,
+    ...stopCols,
+    `outcome=${ensured.kind}`,
+    `pid=${ensured.pid}`,
+  );
+  await settleActionSuccess(rawClawId, previous, recovery, ctx);
+}
+
+async function settleActionSuccess(
+  rawClawId: string,
+  previous: SupervisorRecoveryState | undefined,
+  recovery: SupervisorRecoveryStore,
+  ctx: TickContext,
+): Promise<void> {
+  if (!previous) return;
+  const succeeded: SupervisorRecoveryState = { ...previous, status: 'action_succeeded' };
+  if (await saveRecovery(rawClawId, succeeded, recovery, ctx, true)) {
+    await clearRecovery(rawClawId, succeeded, recovery, ctx, 'action_succeeded', true);
   }
 }
 
@@ -269,18 +377,17 @@ async function recordFailure(
   error: unknown,
   previous: SupervisorRecoveryState | undefined,
   recovery: SupervisorRecoveryStore,
-  deps: ExecutorSupervisorDeps,
-  now: () => number,
-): Promise<void> {
+  ctx: TickContext,
+): Promise<boolean> {
   const next = reduceSupervisorFailure(previous, {
     clawId: rawClawId,
     intent,
-    now: now(),
+    now: ctx.now(),
     error: formatErr(error),
   });
-  if (!(await saveRecovery(rawClawId, next, recovery, deps, false))) return;
-  deps.audit.write(
-    EV.RECOVERY_SCHEDULED,
+  if (!(await saveRecovery(rawClawId, next, recovery, ctx, false))) return false;
+  return writeAudit(
+    ctx, rawClawId, EV.RECOVERY_SCHEDULED,
     `claw=${rawClawId}`,
     `attempt=${next.attempt}`,
     `next_attempt_at=${next.next_attempt_at}`,
@@ -293,14 +400,14 @@ async function saveRecovery(
   rawClawId: string,
   state: SupervisorRecoveryState,
   recovery: SupervisorRecoveryStore,
-  deps: ExecutorSupervisorDeps,
+  ctx: TickContext,
   actionSucceeded: boolean,
 ): Promise<boolean> {
   try {
     const result = await recovery.save(state);
     if (result.kind !== 'durable') {
-      deps.audit.write(
-        EV.RECOVERY_STATE_WRITE_DEGRADED,
+      writeAudit(
+        ctx, rawClawId, EV.RECOVERY_STATE_WRITE_DEGRADED,
         `claw=${rawClawId}`,
         `durability=${result.kind}`,
         `action_succeeded=${actionSucceeded}`,
@@ -309,8 +416,9 @@ async function saveRecovery(
     }
     return true;
   } catch (err) {
-    deps.audit.write(
-      EV.RECOVERY_STATE_WRITE_FAILED,
+    ctx.failures.push({ clawId: rawClawId, stage: 'recovery.save', cause: err });
+    writeAudit(
+      ctx, rawClawId, EV.RECOVERY_STATE_WRITE_FAILED,
       `claw=${rawClawId}`,
       `action_succeeded=${actionSucceeded}`,
       `error=${formatErr(err)}`,
@@ -323,28 +431,31 @@ async function clearRecovery(
   rawClawId: string,
   state: SupervisorRecoveryState,
   recovery: SupervisorRecoveryStore,
-  deps: ExecutorSupervisorDeps,
+  ctx: TickContext,
   reason: 'action_succeeded' | 'pending_clear' | 'observed_healthy',
   actionSucceeded: boolean,
 ): Promise<void> {
   try {
     await recovery.clear();
-    deps.audit.write(
-      EV.RECOVERY_CLEARED,
-      `claw=${rawClawId}`,
-      `reason=${reason}`,
-      `intent=${state.intent}`,
-      `attempt=${state.attempt}`,
-    );
   } catch (err) {
-    // ENSURED/RESTARTED 已记录动作成功；此处独立保留清理失败事实。
-    deps.audit.write(
-      EV.RECOVERY_CLEAR_FAILED,
+    ctx.failures.push({ clawId: rawClawId, stage: 'recovery.clear', cause: err });
+    // ENSURED/RESTARTED 已记录动作成功；clear 原错与其次生审计错误分别交付。
+    writeAudit(
+      ctx, rawClawId, EV.RECOVERY_CLEAR_FAILED,
       `claw=${rawClawId}`,
       `action_succeeded=${actionSucceeded}`,
       `intent=${state.intent}`,
       `attempt=${state.attempt}`,
       `error=${formatErr(err)}`,
     );
+    return;
   }
+  // clear 已成功；此处审计失败不能被改记成 clear 失败。
+  writeAudit(
+    ctx, rawClawId, EV.RECOVERY_CLEARED,
+    `claw=${rawClawId}`,
+    `reason=${reason}`,
+    `intent=${state.intent}`,
+    `attempt=${state.attempt}`,
+  );
 }
