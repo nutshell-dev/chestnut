@@ -36,6 +36,7 @@ import {
 } from '../../../src/core/async-task-system/index.js';
 import { newUuid } from '../../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { readSkillEditWorkspace } from '../../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
 
@@ -64,7 +65,7 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
   const versionStateDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', '.dispatch-version-state');
 
   beforeEach(async () => {
-    tmpDir = await createTrackedTempDir('retro-skill-edit-');
+    tmpDir = await createTrackedTempDir('retro edit \'flow-');
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
     process.env.CHESTNUT_ROOT = tmpDir;
@@ -147,8 +148,8 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
       cap.restore();
     }
     const editId = /Edit began: (\S+)/.exec(cap.text())?.[1];
-    const workspace = /Workspace: (\S+)/.exec(cap.text())?.[1];
-    if (!editId || !workspace) throw new Error(`begin output not parseable:\n${cap.text()}`);
+    if (!editId) throw new Error(`begin output not parseable:\n${cap.text()}`);
+    const workspace = readSkillEditWorkspace(cap.text());
     return { editId, workspace };
   }
 
@@ -199,8 +200,8 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
       return cap.text();
     });
     const bRetryId = /Retry edit began: (\S+)/.exec(retryOut)?.[1] ?? '';
-    const bRetryWs = /Workspace: (\S+)/.exec(retryOut)?.[1] ?? '';
     expect(bRetryId).not.toBe('');
+    const bRetryWs = readSkillEditWorkspace(retryOut);
     expect(fsSync.readFileSync(path.join(bRetryWs, 'SKILL.md'), 'utf8')).toContain('## A 日志聚合');
     fsSync.writeFileSync(path.join(bRetryWs, 'SKILL.md'), SKILL_MD('report-pattern', '# Report v1\n\n## A 日志聚合\n\n## B backoff\n'));
 
