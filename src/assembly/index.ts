@@ -3,9 +3,24 @@
  * Assembly — 运行时依赖组装与注入。
  */
 
-export type { Identity, AssembleConfig, Instances, AssemblyContributions, AssembleOverrides } from './types.js';
+export type {
+  Identity,
+  AssembleConfig,
+  Instances,
+  AssemblyContributions,
+  AssembleOverrides,
+  AssemblyWorkState,
+  AssemblyWorkFailure,
+  AssemblyOwnerWorkObservation,
+  AssemblyResourceObservation,
+  AssemblyStopObservation,
+  AssemblyStopHandle,
+  AssemblyDisposeOutcome,
+} from './types.js';
 
 export { assemble } from './assemble.js';
+export { AssemblyConstructionError } from './construction-failure.js';
+export type { AssemblyCleanupHandle, AssemblyCleanupObservation } from './construction-failure.js';
 
 // phase 1413+1448: Assembly 对外表面显式暴露通道（pre-assemble shared const + events + patterns）。
 // CONFIG_DEFAULTS / ASSEMBLY_AUDIT_EVENTS 二 const 跨 L3 core/* + L5

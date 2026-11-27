@@ -3,6 +3,9 @@ import { testClawDaemonDir, testMotionDaemonDir } from '../helpers/daemon-dir.js
 import { createDaemonCommand, _resetDaemonSignalHandlers } from '../../src/daemon/daemon.js';
 import { PROCESS_GENERATION_ENV } from '../../src/foundation/process-manager/index.js';
 
+/** Existing normal daemon shutdown deadline asserted in the persisted summary. */
+const NORMAL_SHUTDOWN_BUDGET_MS = 30_000;
+
 let stopFn: (() => void) | null = null;
 
 vi.mock('../../src/daemon/daemon-loop.js', () => ({
@@ -10,7 +13,18 @@ vi.mock('../../src/daemon/daemon-loop.js', () => ({
     let resolve: () => void;
     const promise = new Promise<void>((r) => { resolve = r; });
     stopFn = () => resolve();
-    return { promise, stop: stopFn };
+    const observation = {
+      observedAt: '2026-11-27T00:00:00.000Z',
+      work: 'quiesced' as const,
+      pending: [],
+      failures: [],
+      recoveryRefs: [],
+    };
+    const requestStop = vi.fn(() => {
+      stopFn?.();
+      return { snapshot: () => observation, completion: Promise.resolve(observation) };
+    });
+    return { promise, stop: stopFn, requestStop };
   }),
 }));
 
@@ -85,8 +99,26 @@ const mockFs = {
 
 const TEST_GENERATION_ID = 'test-generation-id';
 
-const mockAuditWriter = { write: vi.fn(), preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s) };
-const mockDispose = vi.fn().mockResolvedValue(undefined);
+const mockAuditWriter = {
+  write: vi.fn(() => ({ kind: 'durable' as const })),
+  disposeWithOutcome: vi.fn(() => ({ observations: [] })),
+  preview: vi.fn((s: string) => s),
+  message: vi.fn((s: string) => s),
+  summary: vi.fn((s: string) => s),
+};
+const mockSessionObservation = {
+  observedAt: '2026-11-27T00:00:00.000Z',
+  work: 'quiesced' as const,
+  pending: [],
+  owners: [],
+  resources: [],
+  failures: [],
+};
+const mockDispose = vi.fn().mockResolvedValue({ ...mockSessionObservation, kind: 'complete' as const });
+const mockRequestDispose = vi.fn(() => ({
+  snapshot: () => mockSessionObservation,
+  completion: Promise.resolve(mockSessionObservation),
+}));
 const mockProcessManager = {
   activateChildGeneration: vi.fn().mockResolvedValue({ kind: 'activated', record: { generation_id: TEST_GENERATION_ID } }),
   retireGeneration: vi.fn().mockReturnValue({ kind: 'retired' }),
@@ -100,6 +132,7 @@ const mockAssemble = vi.fn().mockResolvedValue({
   auditWriter: mockAuditWriter,
   heartbeat: null,
   processManager: mockProcessManager,
+  requestDispose: mockRequestDispose,
   dispose: mockDispose,
 });
 
@@ -242,6 +275,7 @@ describe('daemon signal handler idempotent install (phase 175)', () => {
       'daemon_shutdown_reentry_suppressed',
       expect.stringMatching(/cause=SIGTERM/),
       expect.stringMatching(/in_progress=SIGTERM/),
+      expect.stringMatching(/shutdown_id=/),
     );
 
     exitSpy.mockRestore();
@@ -270,6 +304,7 @@ describe('daemon signal handler idempotent install (phase 175)', () => {
       'daemon_shutdown_reentry_suppressed',
       expect.stringMatching(/cause=SIGTERM/),
       expect.stringMatching(/in_progress=uncaughtException/),
+      expect.stringMatching(/shutdown_id=/),
     );
 
     exitSpy.mockRestore();
@@ -304,10 +339,10 @@ describe('phase 1952 Step B: shutdown 退出路径边界', () => {
     vi.clearAllMocks();
     delete process.env[PROCESS_GENERATION_ENV];
     // Fix 2 测试可能注入的 dispose 抛错面，用后即清（mockAuditWriter 跨用例共享）
-    delete (mockAuditWriter as { dispose?: unknown }).dispose;
+    mockAuditWriter.disposeWithOutcome.mockImplementation(() => ({ observations: [] }));
   });
 
-  it('cleanup 超时：dispose 挂起 → 30s 超时留证（context=dispose_timeout）+ exit(0) 不被拖延', async () => {
+  it('J3: dispose 挂起 → 固定 30s deadline 保存完整快照 + exit(0) 不被拖延', async () => {
     vi.useFakeTimers();
     try {
       const p = daemonCommand('test-claw-dispose-timeout');
@@ -315,26 +350,34 @@ describe('phase 1952 Step B: shutdown 退出路径边界', () => {
 
       const sigtermListener = process.listeners('SIGTERM').pop() as () => void;
       const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
-      // dispose 永不 resolve（挂起）——timeout 分支必须兜底
+      // Session work and final dispose both remain pending at the fixed deadline.
+      mockRequestDispose.mockImplementationOnce(() => {
+        const pending = {
+          ...mockSessionObservation,
+          work: 'active' as const,
+          pending: ['mock:session'],
+          resources: [{ resource: 'llm', state: 'held' as const }],
+        };
+        return { snapshot: () => pending, completion: new Promise(() => { /* hang */ }) };
+      });
       mockDispose.mockImplementationOnce(() => new Promise(() => { /* hang */ }));
 
       sigtermListener();
       await flushMicrotasks(5);
-      // 30s 未到：无超时留证、未退出
-      expect(mockAuditWriter.write).not.toHaveBeenCalledWith(
-        'daemon_cleanup_pid_failed',
-        'context=dispose_timeout',
-        expect.anything(),
-      );
+      // 30s 未到：没有最终截止观察、未退出。
+      expect(mockAuditWriter.write.mock.calls.some(call => call[0] === 'daemon_shutdown_final_observation')).toBe(false);
 
       await vi.advanceTimersByTimeAsync(30_000);
       await flushMicrotasks(5);
 
-      expect(mockAuditWriter.write).toHaveBeenCalledWith(
-        'daemon_cleanup_pid_failed',
-        'context=dispose_timeout',
-        expect.stringMatching(/30000ms/),
-      );
+      const finalCall = mockAuditWriter.write.mock.calls.find(call => call[0] === 'daemon_shutdown_final_observation');
+      expect(finalCall).toBeDefined();
+      expect(finalCall).toEqual(expect.arrayContaining(['state=deadline']));
+      const summaryColumn = finalCall?.find(call => typeof call === 'string' && call.startsWith('summary='));
+      const summary = JSON.parse(String(summaryColumn).slice('summary='.length));
+      expect(summary.budget).toMatchObject({ kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
+      expect(summary.pending).toContain('mock:session');
+      expect(summary.resources).toContainEqual({ resource: 'llm', state: 'held' });
       expect(exitSpy).toHaveBeenCalledWith(0);
 
       exitSpy.mockRestore();
@@ -344,14 +387,14 @@ describe('phase 1952 Step B: shutdown 退出路径边界', () => {
     }
   });
 
-  it('flush 失败：auditWriter.dispose 抛错 → stderr 留证 + exit(0) 仍执行', async () => {
+  it('J4: disposeWithOutcome 抛错 → stderr 留证 + exit(0) 仍执行', async () => {
     const p = daemonCommand('test-claw-flush-fail');
     await flushMicrotasks(10);
 
     const sigtermListener = process.listeners('SIGTERM').pop() as () => void;
     const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => { /* capture */ });
-    (mockAuditWriter as { dispose?: unknown }).dispose = vi.fn(() => {
+    mockAuditWriter.disposeWithOutcome.mockImplementation(() => {
       throw new Error('flush boom');
     });
 

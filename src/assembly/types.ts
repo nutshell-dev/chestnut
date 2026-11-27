@@ -1,4 +1,4 @@
-import type { AuditLog } from '../foundation/audit/index.js';
+import type { ConfirmedAuditLog } from '../foundation/audit/index.js';
 import type { Snapshot } from '../foundation/snapshot/index.js';
 import type { StreamWriter } from '../foundation/stream/index.js';
 import type { DaemonDir, ProcessManager, SpawnOptions } from '../foundation/process-manager/index.js';
@@ -82,6 +82,50 @@ export type AssembleConfig =
   | (AssembleConfigBase & { readonly identity: 'motion'; readonly clawConfig?: never })
   | (AssembleConfigBase & { readonly identity: 'claw'; readonly clawConfig: ClawConfig });
 
+export type AssemblyWorkState = 'active' | 'quiesced' | 'unknown';
+
+export interface AssemblyWorkFailure {
+  readonly stage: string;
+  readonly error: string;
+  readonly workRef?: string;
+}
+
+/** A structural projection of one owner's public stop observation. */
+export interface AssemblyOwnerWorkObservation {
+  readonly owner: string;
+  readonly phase: string;
+  readonly observedAt: string;
+  readonly work: AssemblyWorkState;
+  readonly pending: readonly string[];
+  readonly failures: readonly AssemblyWorkFailure[];
+  readonly recoveryRefs: readonly string[];
+}
+
+export interface AssemblyResourceObservation {
+  readonly resource: string;
+  readonly state: 'held' | 'closed' | 'failed' | 'not_created';
+  readonly error?: string;
+}
+
+/** Non-I/O snapshot and true work-completion observation for one assembly session. */
+export interface AssemblyStopObservation {
+  readonly observedAt: string;
+  readonly work: AssemblyWorkState;
+  readonly pending: readonly string[];
+  readonly owners: readonly AssemblyOwnerWorkObservation[];
+  readonly resources: readonly AssemblyResourceObservation[];
+  readonly failures: readonly AssemblyWorkFailure[];
+}
+
+export interface AssemblyStopHandle {
+  snapshot(): AssemblyStopObservation;
+  readonly completion: Promise<AssemblyStopObservation>;
+}
+
+export interface AssemblyDisposeOutcome extends AssemblyStopObservation {
+  readonly kind: 'complete' | 'partial_failure' | 'blocked';
+}
+
 export interface Instances {
   readonly runtime: Runtime;
   /** phase 1873 Step C: 装配期交付的 EventLoop（daemon 只驱动；构造/初始化归装配）。 */
@@ -89,10 +133,12 @@ export interface Instances {
   readonly streamWriter: StreamWriter;
   readonly snapshot: Snapshot;
   readonly processManager: ProcessManager;
-  readonly auditWriter: AuditLog;
+  readonly auditWriter: ConfirmedAuditLog;
   readonly heartbeat?: Heartbeat;     // motion + heartbeat_interval_ms > 0
   /** Phase 1396 Step E: EventLoop 执行停滞恢复的 probe/sink（daemon 传给 EventLoop）。 */
   readonly executionRecovery?: EventLoopExecutionRecoveryDeps;
-  /** Dispose exactly the private resources constructed for this assembly session. */
-  readonly dispose: (signal: string) => Promise<void>;
+  /** Start stopping every private owner without releasing the shared LLM/Stream. */
+  readonly requestDispose: (cause: string) => AssemblyStopHandle;
+  /** Join the same session and perform its final resource release exactly once. */
+  readonly dispose: (cause: string) => Promise<AssemblyDisposeOutcome>;
 }
