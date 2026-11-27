@@ -195,7 +195,7 @@ export function findUnconsumedPersistResults(text: string): string[] {
   let m: RegExpExecArray | null;
   while ((m = callPattern.exec(text)) !== null) {
     const prefix = text.slice(Math.max(0, m.index - 80), m.index);
-    const assignMatch = prefix.match(/const\s+(\w+)\s*=\s*$/);
+    const assignMatch = prefix.match(/(?:(?:const|let)\s+)?(\w+)\s*=\s*$/);
     if (!assignMatch) {
       violations.push(`bare persist call @${m.index}`);
       continue;

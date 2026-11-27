@@ -738,6 +738,89 @@ describe('runVerificationInBackground stage isolation (phase 1829)', () => {
     expect(reportVerificationFailure.mock.calls[0][0].error).toContain('durableReceipt=unconfirmed');
   });
 
+  it('E-AUDIT: passed audit failure still persists the complete verdict and reports separately', async () => {
+    const audit = makeMockAudit();
+    vi.mocked(audit.write).mockImplementation((type: string) => {
+      if (type === CONTRACT_AUDIT_EVENTS.VERIFIER_PASSED) throw new Error('PASSED_AUDIT_EIO');
+    });
+    const persistVerificationOutcome = vi.fn().mockResolvedValue('persisted');
+    const transitionVerificationAttempt = vi.fn().mockResolvedValue({
+      kind: 'updated',
+      progress: { subtasks: { st1: { status: 'completed', completed_at: '2026-11-27T00:00:00Z' } } },
+    });
+    const reportVerificationFailure = vi.fn();
+    const structured = { passed: true, reason: 'structured-unique-reason', issues: ['kept-detail'] };
+    const ctx = makeCtx({
+      audit: audit as unknown as VerificationContext['audit'],
+      reportVerificationFailure,
+      persistVerificationOutcome,
+      transitionVerificationAttempt,
+      getProgress: vi.fn().mockResolvedValue({
+        subtasks: { st1: { status: 'in_progress', verification_attempt_id: 'a1' } },
+      }),
+      checkAllSubtasksCompleted: vi.fn().mockResolvedValue(false),
+      runScriptVerification: vi.fn().mockResolvedValue({
+        passed: true,
+        feedback: 'feedback-unique-payload',
+        structured,
+      }),
+    });
+
+    await runVerificationInBackground(
+      ctx,
+      { contractId: 'c1', subtaskId: 'st1', evidence: 'ev', attemptId: 'a1' },
+      contractYaml,
+      verificationConfig,
+    );
+
+    expect(persistVerificationOutcome).toHaveBeenCalledWith(expect.objectContaining({
+      kind: 'passed',
+      result: { passed: true, feedback: 'feedback-unique-payload', structured },
+    }));
+    expect(transitionVerificationAttempt).toHaveBeenCalledWith(
+      'c1', 'st1', expect.objectContaining({ kind: 'pass' }),
+    );
+    const reports = reportVerificationFailure.mock.calls.map(([failure]) => failure);
+    expect(reports.some(failure => failure.error.includes('PASSED_AUDIT_EIO'))).toBe(true);
+    expect(reports.some(failure => failure.error.includes('feedback-unique-payload')
+      && failure.error.includes('structured-unique-reason'))).toBe(true);
+    const auditReport = reports.find(failure => failure.error.includes('PASSED_AUDIT_EIO'))!;
+    expect(auditReport.error).not.toContain('durableReceipt=');
+    expect(auditReport.error).not.toContain('progressApply=');
+  });
+
+  it('E-APPLY: apply failure reports confirmed persistence and attempted apply', async () => {
+    const reportVerificationFailure = vi.fn();
+    const ctx = makeCtx({
+      reportVerificationFailure,
+      runScriptVerification: vi.fn().mockResolvedValue({
+        passed: true,
+        feedback: 'apply-feedback',
+        structured: { passed: true, reason: 'apply-structured' },
+      }),
+      persistVerificationOutcome: vi.fn().mockResolvedValue('persisted'),
+      transitionVerificationAttempt: vi.fn().mockRejectedValue(new Error('APPLY_PROGRESS_EIO')),
+      getProgress: vi.fn().mockResolvedValue({
+        subtasks: { st1: { status: 'in_progress', verification_attempt_id: 'a1' } },
+      }),
+    });
+
+    await runVerificationInBackground(
+      ctx,
+      { contractId: 'c1', subtaskId: 'st1', evidence: 'ev', attemptId: 'a1' },
+      contractYaml,
+      verificationConfig,
+    );
+
+    const failure = reportVerificationFailure.mock.calls[0][0];
+    expect(failure.error).toContain('APPLY_PROGRESS_EIO');
+    expect(failure.error).toContain('durableReceipt=persisted');
+    expect(failure.error).toContain('progressApply=attempted_failed_or_unknown');
+    expect(failure.error).not.toContain('progressApply=skipped');
+    expect(failure.error).toContain('apply-feedback');
+    expect(failure.error).toContain('apply-structured');
+  });
+
   it('post-commit notify failure after committed pass → no second reject / no errored outcome', async () => {
     const mockAudit = makeMockAudit();
     const transitionVerificationAttempt = vi.fn().mockResolvedValue({

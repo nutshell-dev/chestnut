@@ -624,14 +624,21 @@ export async function writeVerificationUnavailable(
     result = await releaseUnavailableAttempt(ctx, contractId, subtaskId, error, attemptId);
   } catch (handlingErr) {
     // 处置链路自身逃出：unconfirmed——保留原错与处置异常，不伪装已释放。
-    emitContractVerificationResetFailed(
-      ctx.audit,
-      { context: 'ContractSystem.writeVerificationUnavailable', error: formatErr(handlingErr) },
-    );
-    result = {
-      disposition: { kind: 'unconfirmed', processingError: formatErr(handlingErr) },
-      processingErrors: [formatErr(handlingErr)],
-    };
+    try {
+      emitContractVerificationResetFailed(
+        ctx.audit,
+        { context: 'ContractSystem.writeVerificationUnavailable', error: formatErr(handlingErr) },
+      );
+      result = {
+        disposition: { kind: 'unconfirmed', processingError: formatErr(handlingErr) },
+        processingErrors: [formatErr(handlingErr)],
+      };
+    } catch (auditErr) {
+      result = {
+        disposition: { kind: 'unconfirmed', processingError: formatErr(handlingErr) },
+        processingErrors: [formatErr(handlingErr), `dispositionAudit=${formatErr(auditErr)}`],
+      };
+    }
   }
 
   try {
@@ -642,6 +649,25 @@ export async function writeVerificationUnavailable(
       ctx,
       { notifyType: 'verification_error', error: formatErr(notifyErr) },
     );
+  }
+
+  const ownerErrors = [...result.processingErrors];
+  const disposition = result.disposition;
+  if (disposition.kind === 'unconfirmed' && ownerErrors.length === 0) {
+    ownerErrors.push(disposition.processingError);
+  }
+  if (disposition.kind === 'not_applied'
+    && (disposition.reason === 'conflict' || disposition.reason === 'skipped')) {
+    ownerErrors.push(`disposition=${disposition.reason}${disposition.detail ? `: ${disposition.detail}` : ''}`);
+  }
+  if (ownerErrors.length > 0) {
+    ctx.reportVerificationFailure({
+      contractId,
+      subtaskId,
+      attemptId,
+      stage: 'unavailable_cleanup',
+      error: ownerErrors.join('; '),
+    });
   }
 }
 

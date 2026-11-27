@@ -129,6 +129,36 @@ describe('execution unavailable — 正常链（执行阶段 catch）', () => {
     expect(body).not.toContain('记为完成');
   });
 
+  it('E-UNAVAILABLE: outcome write failure reaches both notification and owner failures', async () => {
+    const reportVerificationFailure = vi.fn();
+    const notifyClaw = vi.fn();
+    const ctx = makeCtx({
+      reportVerificationFailure,
+      notifyClaw,
+      persistVerificationOutcome: vi.fn().mockRejectedValue(new Error('UNAVAILABLE_OUTCOME_EIO')),
+      getProgress: vi.fn().mockResolvedValue({
+        subtasks: { st1: { status: 'in_progress', verification_attempt_id: 'a1' } },
+      }),
+      runLLMVerification: vi.fn().mockRejectedValue(new Error('EXEC_UNAVAILABLE')),
+    });
+
+    await runVerificationInBackground(
+      ctx,
+      { contractId: 'c1', subtaskId: 'st1', evidence: 'ev', attemptId: 'a1' },
+      CONTRACT_YAML,
+      LLM_CFG,
+    );
+
+    expect(notifyClaw).toHaveBeenCalledTimes(1);
+    expect(notifyClaw.mock.calls[0][1].body).toContain('UNAVAILABLE_OUTCOME_EIO');
+    expect(reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      attemptId: 'a1',
+      stage: 'unavailable_cleanup',
+      error: expect.stringContaining('UNAVAILABLE_OUTCOME_EIO'),
+    }));
+    expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+  });
+
   it('①b 宿主脚本 unsupported → execution_unavailable，零 started/exec/reject/retry', async () => {
     const subtask: any = { status: 'in_progress', verification_attempt_id: 'a1' };
     const progress: any = { status: 'running', subtasks: { st1: subtask } };

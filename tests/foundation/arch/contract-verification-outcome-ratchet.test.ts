@@ -54,5 +54,11 @@ describe('Phase 1201: verification outcome durable-first ratchet', () => {
       "switch (persistResult) { case 'persisted': case 'idempotent': break; case 'conflict': return; }",
     ].join('\n');
     expect(findUnconsumedPersistResults(compliant)).toEqual([]);
+    const separatedAssignment = [
+      'let persistResult;',
+      'try { persistResult = await ctx.persistVerificationOutcome(o); } catch { return; }',
+      "switch (persistResult) { case 'persisted': case 'idempotent': break; case 'conflict': return; }",
+    ].join('\n');
+    expect(findUnconsumedPersistResults(separatedAssignment)).toEqual([]);
   });
 });

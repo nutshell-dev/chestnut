@@ -258,7 +258,11 @@ describe('verification outcome conflict fail-closed (phase 1201 step E)', () => 
   it('pass outcome conflict → 0 transition、background settle、BACKGROUND_DONE result=error', async () => {
     const { runVerificationInBackground } = await import('../../../src/core/contract/verification.js');
     const ctx = makeBgCtx({
-      runScriptVerification: vi.fn().mockResolvedValue({ passed: true, feedback: 'ok' }),
+      runScriptVerification: vi.fn().mockResolvedValue({
+        passed: true,
+        feedback: 'conflict-feedback',
+        structured: { passed: true, reason: 'conflict-structured' },
+      }),
     });
 
     await runVerificationInBackground(
@@ -270,6 +274,10 @@ describe('verification outcome conflict fail-closed (phase 1201 step E)', () => 
 
     expect(ctx.persistVerificationOutcome).toHaveBeenCalledTimes(1);
     expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0].error).toContain('conflict-feedback');
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0].error).toContain('conflict-structured');
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0].error).toContain('durableReceipt=conflict');
+    expect(vi.mocked(ctx.reportVerificationFailure).mock.calls[0][0].error).toContain('progressApply=not_attempted');
     const auditWrites = vi.mocked(ctx.audit.write).mock.calls;
     expect(auditWrites.some(c => c[0] === CONTRACT_AUDIT_EVENTS.VERIFICATION_BACKGROUND_DONE
       && c.some(col => String(col).includes('result=error')))).toBe(true);
@@ -292,7 +300,7 @@ describe('verification outcome conflict fail-closed (phase 1201 step E)', () => 
     expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
   });
 
-  it('errored outcome conflict → 0 transition（不形成 conflict 循环）', async () => {
+  it('E-UNAVAILABLE: unavailable outcome conflict reaches owner without a transition', async () => {
     const { runVerificationInBackground } = await import('../../../src/core/contract/verification.js');
     const ctx = makeBgCtx({
       runScriptVerification: vi.fn().mockRejectedValue(new Error('script crashed')),
@@ -309,9 +317,13 @@ describe('verification outcome conflict fail-closed (phase 1201 step E)', () => 
     // errored persist 恰好一次（conflict 后不再被 catch 当成新 errored outcome 重试）。
     expect(ctx.persistVerificationOutcome).toHaveBeenCalledTimes(1);
     expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+    expect(ctx.reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'unavailable_cleanup',
+      error: expect.stringContaining('conflict'),
+    }));
   });
 
-  it('interrupted outcome conflict → 0 interrupt transition，abort 仍 rethrow', async () => {
+  it('E-INTERRUPT: interrupted outcome conflict reaches owner and abort still rethrows', async () => {
     const { runVerificationInBackground } = await import('../../../src/core/contract/verification.js');
     const ctx = makeBgCtx({
       runScriptVerification: vi.fn().mockRejectedValue(new DOMException('aborted', 'AbortError')),
@@ -326,6 +338,31 @@ describe('verification outcome conflict fail-closed (phase 1201 step E)', () => 
 
     expect(ctx.persistVerificationOutcome).toHaveBeenCalledTimes(1);
     expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+    expect(ctx.reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'interrupt_cleanup',
+      error: expect.stringContaining('conflict'),
+    }));
+  });
+
+  it('E-INTERRUPT: interrupted persist throw retains the original cleanup error', async () => {
+    const { runVerificationInBackground } = await import('../../../src/core/contract/verification.js');
+    const ctx = makeBgCtx({
+      persistVerificationOutcome: vi.fn().mockRejectedValue(new Error('INTERRUPT_PERSIST_EIO')),
+      runScriptVerification: vi.fn().mockRejectedValue(new DOMException('aborted', 'AbortError')),
+    });
+
+    await expect(runVerificationInBackground(
+      ctx,
+      { contractId: 'c1' as any, subtaskId: 'st1' as any, evidence: 'ev', attemptId: 'a1' },
+      contractYaml,
+      scriptConfig,
+    )).rejects.toThrow('aborted');
+
+    expect(ctx.transitionVerificationAttempt).not.toHaveBeenCalled();
+    expect(ctx.reportVerificationFailure).toHaveBeenCalledWith(expect.objectContaining({
+      stage: 'interrupt_cleanup',
+      error: expect.stringContaining('INTERRUPT_PERSIST_EIO'),
+    }));
   });
 
   it('idempotent 同 payload → 仍 guarded apply（transition 恰好一次）', async () => {
