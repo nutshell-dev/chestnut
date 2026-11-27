@@ -153,17 +153,21 @@ describe('random-dream late-settle (phase 170)', () => {
       expect(state.pendingLateSettle).toHaveLength(1);
       expect(state.pendingLateSettle[0].taskId).toBe(taskId);
 
-      // audit 含 _PENDING + 既有 SUBAGENT_TIMEOUT
+      // audit 含 _PENDING + 等待到期事实；不伪造子代理终态。
       const pendingCalls = mockAudit.write.mock.calls.filter((c: any[]) =>
         c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING
       );
       expect(pendingCalls).toHaveLength(1);
       expect(pendingCalls[0][1]).toMatch(/^taskId=/);
+      expect(pendingCalls[0]).toContain('wait_outcome=timed_out');
 
       const timeoutCalls = mockAudit.write.mock.calls.filter((c: any[]) =>
-        c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_SUBAGENT_TIMEOUT
+        c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT
       );
       expect(timeoutCalls).toHaveLength(1);
+      expect(mockAudit.write.mock.calls.filter((c: any[]) =>
+        c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_SUBAGENT_TIMEOUT
+      )).toHaveLength(0);
 
       // 0 motion notify
       const inboxFiles = fsSync.readdirSync(path.join(motionDir, 'inbox', 'pending'));
@@ -240,6 +244,31 @@ describe('random-dream late-settle (phase 170)', () => {
       c[0] === MEMORY_AUDIT_EVENTS.DREAM_OUTPUT_PERSISTED
     );
     expect(persistedCalls).toHaveLength(1);
+  });
+
+  it('当前 late-settle output 写入失败保留恢复义务并交付阶段错误', async () => {
+    const taskId = 'late-output-failure';
+    const now = Date.now();
+    await fs.writeFile(path.join(chestnutRoot, '.random-dream-state.json'), JSON.stringify({
+      completedContractIds: [],
+      pendingLateSettle: [{
+        taskId,
+        scheduledAt: now - 3600_000,
+        expectedTimeoutAt: now - 60_000,
+        contractIds: ['c1'],
+      }],
+    }));
+    await writeTaskCompletion(motionDir, taskId, '[DREAM_OUTPUT contract_id="c1"]insight[/DREAM_OUTPUT]');
+    const opts = makeOpts(chestnutRoot, motionDir);
+    vi.spyOn(opts.motionFs, 'writeAtomic').mockRejectedValue(new Error('ENOSPC: dream output'));
+
+    await expect(runRandomDream(opts)).rejects.toThrow(/taskId=late-output-failure.*stage=late_output_write.*ENOSPC/);
+
+    const state = JSON.parse(await fs.readFile(path.join(chestnutRoot, '.random-dream-state.json'), 'utf8'));
+    expect(state.pendingLateSettle).toHaveLength(1);
+    expect(state.pendingLateSettle[0].taskId).toBe(taskId);
+    expect(state.completedContractIds).toEqual([]);
+    expect(readInboxPending(motionDir)).toEqual([]);
   });
 
   // ── case 3: result.txt 未存在 + 未过 grace → 保 ──────────────

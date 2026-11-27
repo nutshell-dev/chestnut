@@ -261,16 +261,68 @@ function loadRandomDreamState(fs: FileSystem, audit: AuditLog): RandomDreamLoadR
   }
 }
 
+interface SettlementFailure {
+  taskId?: string;
+  fullTaskId?: string;
+  contractIds?: readonly string[];
+  stage: string;
+  cause: unknown;
+}
+
+interface SettlementContext {
+  taskId?: string;
+  fullTaskId?: string;
+  contractIds?: readonly string[];
+}
+
+interface SettlementState {
+  context?: SettlementContext;
+  failures?: SettlementFailure[];
+}
+
+function settlementError(facts: readonly SettlementFailure[]): AggregateError {
+  return new AggregateError(facts.map(f => f.cause), facts.map(f =>
+    `owner=Memory taskId=${f.taskId ?? 'unknown'} fullTaskId=${f.fullTaskId ?? 'unknown'}`
+    + ` contractIds=${f.contractIds?.join(',') ?? 'unknown'} stage=${f.stage} error=${formatErr(f.cause)}`
+  ).join(' | '));
+}
+
+function recordSettlementFailure(
+  failures: SettlementFailure[],
+  context: SettlementContext,
+  stage: string,
+  cause: unknown,
+): void {
+  failures.push({ ...context, stage, cause });
+}
+
+function attemptAudit(write: () => void, record: (error: unknown) => void): void {
+  try {
+    write();
+  } catch (error) {
+    // silent: the original audit failure is retained in the final settlement aggregate.
+    record(error);
+  }
+}
+
 function saveRandomDreamState(
   fs: FileSystem,
   state: RandomDreamState,
   audit: AuditLog,
+  settlement: SettlementState = {},
 ): void {
-  // phase 247 Step A: schema invariant
-  assertDreamStateShape(state, audit, 'random_dream_save');
+  const failures = settlement.failures ?? [];
+  const context = settlement.context ?? {};
 
-  // phase 280: internal self-consistency audit（RC-2/RC-3）
-  auditRandomDreamCrossSource(state, audit);
+  // 观察性检查仍全部执行；其 audit 故障不得阻断身份/进度保存。
+  attemptAudit(
+    () => assertDreamStateShape(state, audit, 'random_dream_save'),
+    error => recordSettlementFailure(failures, context, 'state_invariant_audit', error),
+  );
+  attemptAudit(
+    () => auditRandomDreamCrossSource(state, audit),
+    error => recordSettlementFailure(failures, context, 'state_cross_source_audit', error),
+  );
 
   try {
     // phase 548 / phase 1159 Step B: 总写 schema_version；确保当前版本最终生效
@@ -280,12 +332,17 @@ function saveRandomDreamState(
       JSON.stringify(stateToSave, null, 2)
     );
   } catch (err) {
-    audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_ERROR,
-      `site=save_state`,
-      `reason=${formatErr(err)}`,
+    recordSettlementFailure(failures, context, 'state_write', err);
+    attemptAudit(
+      () => audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_ERROR,
+        `site=save_state`,
+        `reason=${formatErr(err)}`,
+      ),
+      error => recordSettlementFailure(failures, context, 'state_error_audit', error),
     );
-    throw err;   // re-throw 保 caller flow（cron runner phase 552 late_error 路径捕获）
   }
+
+  if (!settlement.failures && failures.length > 0) throw settlementError(failures);
 }
 
 // ─── 契约发现与权重计算 ──────────────────────────────────────
@@ -397,6 +454,7 @@ async function discoverWeightedContracts(
   state: RandomDreamState,
   audit: AuditLog,
   getContractProgress?: (clawId: string, contractId: ContractId) => Promise<ProgressData | null>,
+  signal?: AbortSignal,
 ): Promise<WeightedContract[]> {
   const clawsSeen = new Set<string>();
   const contracts: WeightedContract[] = [];
@@ -417,6 +475,7 @@ async function discoverWeightedContracts(
   }
 
     const archiveResult = await queryArchiveContracts({ fs, clawTopology, clawIds });
+  if (signal?.aborted) return [];
 
   // 每条 structured issue 逐条 audit；incomplete=true 不丢 entries
   for (const issue of archiveResult.issues) {
@@ -441,8 +500,10 @@ async function discoverWeightedContracts(
   );
 
   for (const ref of visibleRefs) {
+    if (signal?.aborted) break;
     const { clawId, contractId, contractDir } = ref;
     const { weight, hint } = await computeWeight(fs, contractId, contractDir, clawId, clawsSeen, audit, getContractProgress);
+    if (signal?.aborted) break;
     contracts.push({ clawId, contractId, contractDir, weight, hint });
     clawsSeen.add(clawId);  // NEW phase 585 / 每 claw 首契约获 +30 bonus / 后续不获
   }
@@ -475,6 +536,28 @@ function resolveFullTaskId(
 
 // ─── 等待任务结果 ────────────────────────────────────────────
 
+type DreamWaitOutcome =
+  | { kind: 'completed'; content: string }
+  | { kind: 'cancelled'; reason: unknown }
+  | { kind: 'timed_out'; deadlineAt: number };
+
+function sleepUntilPulse(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise(resolve => {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== undefined) clearTimeout(timer);
+      signal?.removeEventListener('abort', finish);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    signal?.addEventListener('abort', finish, { once: true });
+    if (signal?.aborted) finish();
+  });
+}
+
 export async function waitForTaskResult(
   motionFs: FileSystem,
   taskId: TaskId,
@@ -483,24 +566,41 @@ export async function waitForTaskResult(
   audit?: AuditLog,
   auditEnabled = false,
   signal?: AbortSignal,
-): Promise<string | null> {
+): Promise<DreamWaitOutcome> {
   // .txt 由 AsyncTaskSystem.sendResult 在 subAgent.run() 完成后写入，是可靠的完成信号
   const donePath = path.join('tasks', 'queues', 'results', taskId, 'result.txt');
   // [DREAM_OUTPUT] 块由 appendToLog 写入 .log
   const logPath  = path.join('tasks', 'queues', 'results', taskId, 'daemon.log');
-  const deadline = Date.now() + timeoutMs;
+  const deadlineAt = Date.now() + timeoutMs;
   let pulseCount = 0;
 
-  while (Date.now() < deadline) {
+  while (true) {
+    // 固定观察顺序：取消优先于同点可见的期限与结果。
     if (signal?.aborted) {
-      audit?.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WARNING, `reason=aborted`, `taskId=${taskId}`);
-      return null;
+      audit?.write(
+        MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WARNING,
+        `reason=wait_cancelled`,
+        `cancel_reason=${formatErr(signal.reason)}`,
+        `taskId=${taskId}`,
+        `observed_at=${Date.now()}`,
+      );
+      return { kind: 'cancelled', reason: signal.reason };
+    }
+    if (Date.now() >= deadlineAt) {
+      audit?.write(
+        MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT,
+        `reason=poll_timeout`,
+        `taskId=${taskId}`,
+        `observed_at=${Date.now()}`,
+        `deadline_at=${deadlineAt}`,
+      );
+      return { kind: 'timed_out', deadlineAt };
     }
     if (motionFs.existsSync(donePath)) {
-      // 完成信号出现，读取日志内容
+      // 完成信号出现，读取日志内容；成功读取后不再重新 gate，空正文也是完成。
       if (motionFs.existsSync(logPath)) {
         try {
-          return motionFs.readSync(logPath);
+          return { kind: 'completed', content: motionFs.readSync(logPath) };
         } catch (e) {
           if (isFileNotFound(e)) {
             // TOCTOU: log was deleted between existsSync and readSync
@@ -512,7 +612,7 @@ export async function waitForTaskResult(
       }
       // .log 不存在（极端情况），降级读 .txt
       try {
-        return motionFs.readSync(donePath);
+        return { kind: 'completed', content: motionFs.readSync(donePath) };
       } catch (e) {
         if (isFileNotFound(e)) {
           // TOCTOU: done file vanished — re-enter poll loop
@@ -530,11 +630,11 @@ export async function waitForTaskResult(
       );
     }
     pulseCount++;
-    await new Promise(r => setTimeout(r, pollIntervalMs));
+    await sleepUntilPulse(
+      Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())),
+      signal,
+    );
   }
-
-  audit?.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT, `reason=poll_timeout`, `taskId=${taskId}`);
-  return null;
 }
 
 // ─── 结果解析 ────────────────────────────────────────────────
@@ -645,28 +745,58 @@ function stageCompletedDream(
   };
 }
 
-async function flushPendingNotifications(
+async function flushPendingNotification(
   opts: RandomDreamOptions,
   state: RandomDreamState,
+  item: PendingRandomDreamNotification,
+  settlement: SettlementState = {},
 ): Promise<RandomDreamState> {
+  const failures = settlement.failures ?? [];
+  const initialFailureCount = failures.length;
+  const context = settlement.context ?? {
+    taskId: item.taskId,
+    fullTaskId: item.lateSettleFullTaskId,
+    contractIds: item.completedContractIds,
+  };
   const reader = createInboxReader(opts.motionFs, opts.audit, '.');
-  let current = state;
-  for (const item of current.pendingNotifications ?? []) {
-    const existing = await reader.findByExtraMeta(
+  let existing;
+  try {
+    existing = await reader.findByExtraMeta(
       DELIVERY_META_KEY,
       item.deliveryId,
       { includeDoneWithinMs: DONE_DEDUP_WINDOW_MS },
     );
-    if (!existing) {
+  } catch (error) {
+    recordSettlementFailure(failures, context, 'notification_query', error);
+    throw settlementError(failures);
+  }
+  if (!existing) {
+    try {
       await opts.notifyMotion(toCompletionMessage(item));
+    } catch (error) {
+      recordSettlementFailure(failures, context, 'notification_send', error);
+      throw settlementError(failures);
     }
-    current = {
-      ...current,
-      pendingNotifications: current.pendingNotifications?.filter(
-        candidate => candidate.deliveryId !== item.deliveryId,
-      ),
-    };
-    saveRandomDreamState(opts.fs, current, opts.audit);
+  }
+  const current = {
+    ...state,
+    pendingNotifications: state.pendingNotifications?.filter(
+      candidate => candidate.deliveryId !== item.deliveryId,
+    ),
+  };
+  saveRandomDreamState(opts.fs, current, opts.audit, { context, failures });
+  if (failures.length > initialFailureCount) throw settlementError(failures);
+  return current;
+}
+
+async function flushPendingNotifications(
+  opts: RandomDreamOptions,
+  state: RandomDreamState,
+): Promise<RandomDreamState> {
+  let current = state;
+  for (const item of current.pendingNotifications ?? []) {
+    if (opts.signal?.aborted) break;
+    current = await flushPendingNotification(opts, current, item);
   }
   return current;
 }
@@ -685,9 +815,16 @@ async function sweepLateSettlePending(
   let dropped = false;
 
   for (const entry of pending) {
+    if (opts.signal?.aborted) break;
     const lateFullId = entry.fullTaskId
       ?? (entry.taskId.length === 36 ? entry.taskId as FullTaskId : resolveFullTaskId(entry.taskId as ShortTaskId, opts.shortIdIndex));
     const lateTaskIdForPaths = lateFullId ?? entry.taskId;
+    const context: SettlementContext = {
+      taskId: entry.taskId,
+      fullTaskId: lateFullId,
+      contractIds: entry.contractIds,
+    };
+    const settlementFailures: SettlementFailure[] = [];
     const donePath = path.join('tasks', 'queues', 'results', lateTaskIdForPaths, 'result.txt');
     const logPath  = path.join('tasks', 'queues', 'results', lateTaskIdForPaths, 'daemon.log');
 
@@ -701,14 +838,22 @@ async function sweepLateSettlePending(
       if (outputs.length > 0) {
         const dreamOutput = outputs.join('\n\n---\n\n');
         const dreamOutputPath = `${MEMORY_DREAM_OUTPUTS_DIR}/${lateTaskIdForPaths}.txt`;
-        await opts.motionFs.ensureDir(MEMORY_DREAM_OUTPUTS_DIR);
-        await opts.motionFs.writeAtomic(dreamOutputPath, dreamOutput);
+        try {
+          await opts.motionFs.ensureDir(MEMORY_DREAM_OUTPUTS_DIR);
+          await opts.motionFs.writeAtomic(dreamOutputPath, dreamOutput);
+        } catch (error) {
+          recordSettlementFailure(settlementFailures, context, 'late_output_write', error);
+          throw settlementError(settlementFailures);
+        }
 
-        opts.audit.write(
-          MEMORY_AUDIT_EVENTS.DREAM_OUTPUT_PERSISTED,
-          `dreamId=${entry.taskId}`,
-          `path=${dreamOutputPath}`,
-          `bytes=${dreamOutput.length}`,
+        attemptAudit(
+          () => opts.audit.write(
+            MEMORY_AUDIT_EVENTS.DREAM_OUTPUT_PERSISTED,
+            `dreamId=${entry.taskId}`,
+            `path=${dreamOutputPath}`,
+            `bytes=${dreamOutput.length}`,
+          ),
+          error => recordSettlementFailure(settlementFailures, context, 'late_output_persisted_audit', error),
         );
 
         // phase 1159 Step D: durable delivery — stage outbox + send + confirm
@@ -720,8 +865,15 @@ async function sweepLateSettlePending(
           completedContractIds: contractIds as ContractId[],
         });
         current = stageCompletedDream(current, entry.taskId, notification);
-        saveRandomDreamState(opts.fs, current, opts.audit);
-        current = await flushPendingNotifications(opts, current);
+        const stateWriteFailuresBefore = settlementFailures.filter(f => f.stage === 'state_write').length;
+        saveRandomDreamState(opts.fs, current, opts.audit, { context, failures: settlementFailures });
+        if (settlementFailures.filter(f => f.stage === 'state_write').length > stateWriteFailuresBefore) {
+          throw settlementError(settlementFailures);
+        }
+        current = await flushPendingNotification(opts, current, notification, {
+          context,
+          failures: settlementFailures,
+        });
       } else {
         // settled but no output — drop entry
         current = {
@@ -731,12 +883,22 @@ async function sweepLateSettlePending(
         dropped = true;
       }
 
-      opts.audit.write(
-        MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_CONSUMED,
-        `taskId=${entry.taskId}`,
-        `output_count=${outputs.length}`,
-        `latency_ms=${now - entry.scheduledAt}`,
+      attemptAudit(
+        () => opts.audit.write(
+          MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_CONSUMED,
+          `taskId=${entry.taskId}`,
+          `output_count=${outputs.length}`,
+          `latency_ms=${now - entry.scheduledAt}`,
+        ),
+        error => recordSettlementFailure(settlementFailures, context, 'late_consumed_audit', error),
       );
+      if (settlementFailures.length > 0) {
+        if (dropped) {
+          saveRandomDreamState(opts.fs, current, opts.audit, { context, failures: settlementFailures });
+          dropped = false;
+        }
+        throw settlementError(settlementFailures);
+      }
       continue;  // entry drop
     }
 
@@ -777,6 +939,7 @@ async function sweepLateSettlePending(
  * - β fs.watch + γ exponential backoff rejected per phase 622 28 原则核（D5+caller-control+YAGNI dominant）
  */
 export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
+  if (opts.signal?.aborted) return;
   const loaded = loadRandomDreamState(opts.fs, opts.audit);
   if (loaded.degraded) {
     // phase 1810 Step B: 损坏/不可用 state 阻断本轮 pulse——不 schedule、不 save，
@@ -790,14 +953,18 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
   }
   let state = loaded.state;
   state = await flushPendingNotifications(opts, state);   // phase 1159 Step D: recover prior crash
+  if (opts.signal?.aborted) return;
   state = await sweepLateSettlePending(opts, state);   // NEW phase 170
+  if (opts.signal?.aborted) return;
   const weightedContracts = await discoverWeightedContracts(
     opts.fs,
     opts.clawTopology,
     state,
     opts.audit,
     opts.getContractProgress,
+    opts.signal,
   );
+  if (opts.signal?.aborted) return;
 
   if (weightedContracts.length === 0) {
     opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=skip_empty`);
@@ -805,12 +972,15 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
   }
 
   opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=scheduled`, `count=${weightedContracts.length}`);
+  if (opts.signal?.aborted) return;
 
   // 调度 sub-agent（文件驱动，watcher 异步拾起）
   const subagentTimeoutMs = opts.subagentTimeoutMs ?? DEFAULT_RANDOM_DREAM_TIMEOUT_MS;
   const subagentMaxSteps = opts.subagentMaxSteps ?? DEFAULT_RANDOM_DREAM_MAX_STEPS;
+  const contractIds = weightedContracts.map(wc => wc.contractId);
 
   const dreamPrompt = buildRandomDreamPrompt(weightedContracts);
+  if (opts.signal?.aborted) return;
   const preparedInput = opts.prepareSubagentInput({
     prompt: dreamPrompt,
     systemPrompt: {
@@ -826,39 +996,58 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
     toolProfile: 'subagent',
     budget: { timeoutMs: subagentTimeoutMs, maxSteps: subagentMaxSteps },
   });
+  if (opts.signal?.aborted) return;
 
-  // phase 1863 (AT-D11)：scheduler 契约返回 ShortTaskId
-  const taskId = await opts.taskSystem.schedule('subagent', {
-    kind: 'subagent',
-    mode: 'standard',
-    intent: dreamPrompt,
-    timeoutMs: subagentTimeoutMs,
-    maxSteps: subagentMaxSteps,
-    parentClawId: MOTION_CLAW_ID,
-    originClawId: MOTION_CLAW_ID,
-    toolProfile: 'subagent',
-    systemPrompt: RANDOM_DREAM_SYSTEM_PROMPT,
-    executionInput: { schema_version: 1, input: preparedInput },
-  });
-  const fullTaskId = resolveFullTaskId(taskId, opts.shortIdIndex);
+  // schedule 已开始后必须持有真实返回；Memory 不取消或重提下层 ATS。
+  let taskId: ShortTaskId;
+  try {
+    taskId = await opts.taskSystem.schedule('subagent', {
+      kind: 'subagent',
+      mode: 'standard',
+      intent: dreamPrompt,
+      timeoutMs: subagentTimeoutMs,
+      maxSteps: subagentMaxSteps,
+      parentClawId: MOTION_CLAW_ID,
+      originClawId: MOTION_CLAW_ID,
+      toolProfile: 'subagent',
+      systemPrompt: RANDOM_DREAM_SYSTEM_PROMPT,
+      executionInput: { schema_version: 1, input: preparedInput },
+    });
+  } catch (error) {
+    throw settlementError([{ stage: 'schedule', contractIds, cause: error }]);
+  }
+  const now = Date.now();
+  const failures: SettlementFailure[] = [];
+  const context: SettlementContext = { taskId, contractIds };
+  let fullTaskId: FullTaskId | undefined;
+  try {
+    fullTaskId = resolveFullTaskId(taskId, opts.shortIdIndex);
+    context.fullTaskId = fullTaskId;
+  } catch (error) {
+    // silent: retain the resolver failure while persisting the already-issued short task id.
+    recordSettlementFailure(failures, context, 'resolve_full_task_id', error);
+  }
   const taskIdForPaths = fullTaskId ?? taskId;
 
-  opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=subagent_started`, `taskId=${taskId}`);
+  attemptAudit(
+    () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=subagent_started`, `taskId=${taskId}`),
+    error => recordSettlementFailure(failures, context, 'subagent_started_audit', error),
+  );
 
   // phase 925: persist pending contractIds immediately after schedule (crash-recoverable)
-  const now = Date.now();
   const pendingEntry: PendingLateSettleEntry = {
     taskId,
     ...(fullTaskId ? { fullTaskId } : {}),
     scheduledAt: now,
     expectedTimeoutAt: now + subagentTimeoutMs,
-    contractIds: weightedContracts.map(wc => wc.contractId),
+    contractIds,
   };
   state.pendingLateSettle = [...(state.pendingLateSettle ?? []), pendingEntry];
-  saveRandomDreamState(opts.fs, state, opts.audit);
+  saveRandomDreamState(opts.fs, state, opts.audit, { context, failures });
+  if (failures.length > 0) throw settlementError(failures);
 
   // 等待完成（最长 1h，每 30s 轮询）
-    const log = await waitForTaskResult(
+  const outcome = await waitForTaskResult(
     opts.motionFs,
     taskIdForPaths,
     subagentTimeoutMs,
@@ -867,32 +1056,50 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
     opts.pulseAuditEnabled ?? false,
     opts.signal,
   );
-  if (!log) {
-    // pending entry already persisted above; just emit audits
-    opts.audit.write(
-      MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
-      `taskId=${taskId}`,
-      `expected_timeout_at=${now + subagentTimeoutMs}`,
-    );
-    opts.audit.write(
-      MEMORY_AUDIT_EVENTS.RANDOM_DREAM_SUBAGENT_TIMEOUT,
-      `reason=subagent_timeout`,
-      `taskId=${taskId}`,  // NEW phase 758 / 让事后 grep result.txt 关联
-    );
-    return;
+  let log: string;
+  switch (outcome.kind) {
+    case 'completed':
+      log = outcome.content;
+      break;
+    case 'cancelled':
+    case 'timed_out':
+      // 仅停止本地等待；pending 身份不变，下层 ATS 终态不由这里推断。
+      try {
+        opts.audit.write(
+          MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
+          `taskId=${taskId}`,
+          `expected_timeout_at=${now + subagentTimeoutMs}`,
+          `wait_outcome=${outcome.kind}`,
+        );
+      } catch (error) {
+        throw settlementError([{ ...context, stage: 'wait_pending_audit', cause: error }]);
+      }
+      return;
+    default: {
+      const exhaustive: never = outcome;
+      throw exhaustive;
+    }
   }
 
+  const settlementFailures: SettlementFailure[] = [];
   // 解析梦境输出
   const { outputs, contractIds: completedIds } = extractDreamOutputs(log);
   if (outputs.length === 0) {
     // phase 925: remove pending entry even when no output, then save state
     state.pendingLateSettle = state.pendingLateSettle?.filter(p => p.taskId !== taskId);
-    saveRandomDreamState(opts.fs, state, opts.audit);
-    opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_OUTPUT_MISSING, `reason=no_output`);
+    saveRandomDreamState(opts.fs, state, opts.audit, { context, failures: settlementFailures });
+    attemptAudit(
+      () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_OUTPUT_MISSING, `reason=no_output`),
+      error => recordSettlementFailure(settlementFailures, context, 'output_missing_audit', error),
+    );
+    if (settlementFailures.length > 0) throw settlementError(settlementFailures);
     return;
   }
 
-  opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=finished`, `output_count=${outputs.length}`);
+  attemptAudit(
+    () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB, `step=finished`, `output_count=${outputs.length}`),
+    error => recordSettlementFailure(settlementFailures, context, 'finished_audit', error),
+  );
 
   const completedSet = new Set(completedIds);
   const newlyCompletedIds = weightedContracts
@@ -902,17 +1109,25 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
   const dreamOutput = outputs.join('\n\n---\n\n');
   const dreamOutputPath = `${MEMORY_DREAM_OUTPUTS_DIR}/${taskIdForPaths}.txt`;
 
-  // phase 924/925: 先写 output snapshot
-  await opts.motionFs.ensureDir(MEMORY_DREAM_OUTPUTS_DIR);
-  await opts.motionFs.writeAtomic(dreamOutputPath, dreamOutput);
-  opts.audit.write(
-    MEMORY_AUDIT_EVENTS.DREAM_OUTPUT_PERSISTED,
-    `dreamId=${taskId}`,
-    `path=${dreamOutputPath}`,
-    `bytes=${dreamOutput.length}`,
+  // phase 924/925: 先写 output snapshot；已读结果不因取消跳过结算。
+  try {
+    await opts.motionFs.ensureDir(MEMORY_DREAM_OUTPUTS_DIR);
+    await opts.motionFs.writeAtomic(dreamOutputPath, dreamOutput);
+  } catch (error) {
+    recordSettlementFailure(settlementFailures, context, 'output_write', error);
+    throw settlementError(settlementFailures);
+  }
+  attemptAudit(
+    () => opts.audit.write(
+      MEMORY_AUDIT_EVENTS.DREAM_OUTPUT_PERSISTED,
+      `dreamId=${taskId}`,
+      `path=${dreamOutputPath}`,
+      `bytes=${dreamOutput.length}`,
+    ),
+    error => recordSettlementFailure(settlementFailures, context, 'output_persisted_audit', error),
   );
 
-  // phase 1159 Step D: durable delivery — stage outbox, commit state, then flush
+  // phase 1159 Step D: durable delivery — stage outbox, commit state, then flush only this result
   const notification = buildPendingNotification({
     taskId,
     fullTaskId,
@@ -921,6 +1136,14 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
     completedContractIds: newlyCompletedIds,
   });
   state = stageCompletedDream(state, taskId, notification);
-  saveRandomDreamState(opts.fs, state, opts.audit);
-  state = await flushPendingNotifications(opts, state);
+  const stateWriteFailuresBefore = settlementFailures.filter(f => f.stage === 'state_write').length;
+  saveRandomDreamState(opts.fs, state, opts.audit, { context, failures: settlementFailures });
+  if (settlementFailures.filter(f => f.stage === 'state_write').length > stateWriteFailuresBefore) {
+    throw settlementError(settlementFailures);
+  }
+  state = await flushPendingNotification(opts, state, notification, {
+    context,
+    failures: settlementFailures,
+  });
+  if (settlementFailures.length > 0) throw settlementError(settlementFailures);
 }

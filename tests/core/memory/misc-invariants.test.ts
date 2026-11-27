@@ -158,7 +158,7 @@ describe('random-dream-pulse-audit', () => {
       const audit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
       const promise = waitForTaskResult(motionFs as any, 't1', 100, 10, audit, false);
       await vi.advanceTimersByTimeAsync(200);
-      // promise resolves to null on timeout; no need to await
+      // promise resolves to timed_out on deadline; no need to await
       const pulseCalls = audit.write.mock.calls.filter((c: any[]) =>
         c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_PULSE
       );
@@ -172,7 +172,7 @@ describe('random-dream-pulse-audit', () => {
       const promise = waitForTaskResult(motionFs as any, 't2', 100, 10, audit, true);
       await vi.advanceTimersByTimeAsync(100);
       const result = await promise;
-      expect(result).toBe('log-content');
+      expect(result).toEqual({ kind: 'completed', content: 'log-content' });
 
       const pulseCalls = audit.write.mock.calls.filter((c: any[]) =>
         c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_PULSE
@@ -584,8 +584,9 @@ describe('random-dream-phase926', () => {
         // may not return before deadline depending on timing. We run it once with a
         // tiny timeout and assert it does not throw EACCES/ propogate immediately.
         const result = await waitForTaskResult(motionFs, 'task-3', 15, 5, audit, false);
-        // Either null (timeout) or the fallback — never throw.
-        expect(result === null || result === 'fallback txt').toBe(true);
+        // Either timed_out or the fallback — never throw.
+        expect(result.kind === 'timed_out'
+          || (result.kind === 'completed' && result.content === 'fallback txt')).toBe(true);
       });
     });
   });

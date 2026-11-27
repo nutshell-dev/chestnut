@@ -573,6 +573,18 @@ Prompt: ...
       const statePath = path.join(chestnutRoot, '.random-dream-state.json');
       const state = JSON.parse(fsSync.readFileSync(statePath, 'utf-8'));
       expect(state.pendingLateSettle).toHaveLength(1);
+      expect(mockAudit.write.mock.calls.filter((c: any[]) =>
+        c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT
+      )).toHaveLength(1);
+      expect(mockAudit.write.mock.calls.filter((c: any[]) =>
+        c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_SUBAGENT_TIMEOUT
+      )).toHaveLength(0);
+      expect(mockAudit.write).toHaveBeenCalledWith(
+        MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
+        `taskId=${taskId}`,
+        expect.stringMatching(/^expected_timeout_at=\d+$/),
+        'wait_outcome=timed_out',
+      );
     } finally {
       vi.useRealTimers();
     }

@@ -91,6 +91,27 @@ describe('random-dream state v2 (phase 1159 Step B)', () => {
     expect(state.pendingNotifications?.[0]).toEqual(notification);
   });
 
+  it('v2 pending 保留短/全身份、目标 contracts 与等待预算', () => {
+    const pending = {
+      taskId: 'abcd1234',
+      fullTaskId: '123e4567-e89b-42d3-a456-426614174000',
+      scheduledAt: 1717000000000,
+      expectedTimeoutAt: 1717000036000,
+      contractIds: ['c1', 'c2'],
+    };
+    const fs = makeMockFs({
+      [__test_RANDOM_DREAM_STATE_FILE]: JSON.stringify({
+        schema_version: 2,
+        completedContractIds: [],
+        pendingLateSettle: [pending],
+      }),
+    });
+
+    const { state } = __test_loadRandomDreamState(fs, makeMockAudit());
+
+    expect(state.pendingLateSettle).toEqual([pending]);
+  });
+
   it('invalid pendingNotifications entry 过滤并 audit', () => {
     const audit = makeMockAudit();
     const fs = makeMockFs({
