@@ -79,6 +79,10 @@ describe('技能编辑 Workspace 输出解析契约（phase 2254 Step C）', () 
     ['缺失', 'Edit began: edit-123\n'],
     ['重复', 'Workspace: /tmp/one\nWorkspace: /tmp/two\n'],
     ['空值', 'Workspace: \n'],
+    ['有效值后空值（LF）', 'Workspace: /tmp/one\nWorkspace: \n'],
+    ['空值后有效值（LF）', 'Workspace: \nWorkspace: /tmp/one\n'],
+    ['有效值后空值（CRLF）', 'Workspace: /tmp/one\r\nWorkspace: \r\n'],
+    ['空值后有效值（CRLF）', 'Workspace: \r\nWorkspace: /tmp/one\r\n'],
     ['相对路径', 'Workspace: relative/workspace\n'],
   ])('拒绝%s并附原输出', (_name, output) => {
     expect(() => readSkillEditWorkspace(output))
