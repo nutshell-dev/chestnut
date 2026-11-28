@@ -15,6 +15,10 @@ import type {
 import type { llmProviderCall, llmProviderModelMeasurement } from '../../../src/foundation/llm-provider/index.js';
 import { computeDynamicCallTimeoutMs } from '../../../src/foundation/llm-orchestrator/utils.js';
 import { mockProviderFactory } from './provider-test-fixtures.js';
+import {
+  createConfigurationView,
+  createEffectivePolicy,
+} from '../../../src/foundation/llm-orchestrator/configuration-view.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
@@ -55,6 +59,26 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
   const noteFailure = vi.fn<(failures: readonly RecoveryFailureInput[]) => void>();
   const noteSuccess = vi.fn();
   const providerIds = ids ?? [primary.name, ...fallbacks.map(adapter => adapter.name)];
+  const adapters = [primary, ...fallbacks];
+  const view = createConfigurationView('view-test', 0, adapters.map((adapter, ordinal) => ({
+    providerId: providerIds[ordinal]!,
+    operationalIdentity: `op-${providerIds[ordinal]}`,
+    ordinal,
+    role: ordinal === 0 ? 'primary' as const : 'fallback' as const,
+    name: adapter.name,
+    model: adapter.model,
+    adapter,
+    input: {} as never,
+    callDefaults: {},
+    baseTimeoutMs: ordinal === 0 ? PRIMARY_TIMEOUT_FIXTURE_MS : FALLBACK_TIMEOUT_FIXTURE_MS,
+  })), { maxAttempts, retryDelayMs: 0 });
+  const bound = Object.freeze({
+    invocationId: 'invocation-1',
+    attemptId: 'attempt-1',
+    view,
+    effective: createEffectivePolicy(view, { messages: [] }, false),
+    admission: Object.freeze({ probeOnly: false, allowBreakerProbe: false }),
+  });
   const providerStates: never[] = [];
   const deps: InvocationExecutorDeps = {
     runtime: {
@@ -67,8 +91,10 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
       connectionProviderIds: () => providerIds,
       legacyProviderIds: () => providerIds,
       configGeneration: () => 0,
+      currentView: () => view,
       prepareReload: () => { throw new Error('not used'); },
       commitReload: () => {},
+      discardPrepared: () => {},
       close: async () => {},
     },
     admission: new LLMProviderAdmission(),
@@ -77,8 +103,10 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
       attemptContext: () => ({ probeOnly: false, allowBreakerProbe: false, attemptId: 'attempt-1' }),
       noteSuccess,
       snapshot: () => ({ instanceId: 'instance-test', revision: 0, recovery: {} as never, providers: providerStates }),
+      healthFor: () => providerStates,
       noteProviderSuccess,
       noteFailure,
+      recordInvocationFact: vi.fn(),
     },
     events: sink,
   };
@@ -88,6 +116,7 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
     noteProviderSuccess,
     noteFailure,
     noteSuccess,
+    bound,
   };
 }
 
@@ -106,11 +135,17 @@ describe('InvocationExecutor failover and attempt audit', () => {
     });
     const f = fixture(primary, [fallback]);
 
-    await expect(f.executor.call({ options: { messages: [] }, admission: admitted })).resolves.toBe(RESPONSE);
+    await expect(f.executor.call({ options: { messages: [] }, bound: f.bound })).resolves.toBe(RESPONSE);
 
     expect(calls).toEqual(['primary', 'fallback']);
-    expect(f.noteProviderSuccess).toHaveBeenCalledWith('fallback', expect.any(Number), true);
-    expect(f.noteSuccess).toHaveBeenCalledWith('invocation-1', 'fallback');
+    expect(f.noteProviderSuccess).toHaveBeenCalledWith(
+      { kind: 'invocation', bound: f.bound },
+      'fallback',
+      expect.any(Number),
+      true,
+      expect.objectContaining({ attemptIndex: 1 }),
+    );
+    expect(f.noteSuccess).toHaveBeenCalledWith(f.bound, 'fallback');
     const relevant = f.events.filter(event =>
       event.type === 'provider_attempt_failed'
       || event.type === 'fallback_switched'
@@ -181,7 +216,7 @@ describe('InvocationExecutor timeout estimate ownership', () => {
 
     const result = await f.executor.call({
       options: { messages: [], onInputMeasurement: fact => observations.push(fact) },
-      admission: admitted,
+      bound: f.bound,
     });
 
     expect(result).toBe(supplierResponse);
@@ -231,7 +266,7 @@ describe('InvocationExecutor context candidate failover', () => {
     });
     const f = fixture(primary, [fallback], undefined, 3);
 
-    await expect(f.executor.call({ options: { messages: [] }, admission: admitted })).resolves.toBe(RESPONSE);
+    await expect(f.executor.call({ options: { messages: [] }, bound: f.bound })).resolves.toBe(RESPONSE);
 
     expect(calls).toEqual(['primary', 'fallback']);
     expect(f.events.filter(event => event.type === 'all_providers_context_exceeded')).toHaveLength(0);
@@ -256,7 +291,7 @@ describe('InvocationExecutor context candidate failover', () => {
     });
     const f = fixture(primary, [fallback1, fallback2]);
 
-    await expect(f.executor.call({ options: { messages: [] }, admission: admitted })).resolves.toBe(RESPONSE);
+    await expect(f.executor.call({ options: { messages: [] }, bound: f.bound })).resolves.toBe(RESPONSE);
 
     expect(calls).toEqual(['primary', 'fallback-1', 'fallback-2']);
     const attempts = f.events.filter(event => event.type === 'call_attempt_result');
@@ -278,7 +313,7 @@ describe('InvocationExecutor context candidate failover', () => {
     };
     const f = fixture(provider('primary', context('primary')), [provider('fallback', context('fallback'))], undefined, 3);
 
-    const caught = await f.executor.call({ options: { messages: [] }, admission: admitted })
+    const caught = await f.executor.call({ options: { messages: [] }, bound: f.bound })
       .then(() => undefined, error => error as LLMAllProvidersFailedError);
 
     expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
@@ -299,7 +334,7 @@ describe('InvocationExecutor context candidate failover', () => {
     const fallback = provider('fallback', async () => { throw fallbackError; });
     const f = fixture(primary, [fallback]);
 
-    const caught = await f.executor.call({ options: { messages: [] }, admission: admitted })
+    const caught = await f.executor.call({ options: { messages: [] }, bound: f.bound })
       .then(() => undefined, error => error as LLMAllProvidersFailedError);
 
     expect(caught).toBeInstanceOf(LLMAllProvidersFailedError);
@@ -325,7 +360,7 @@ describe('InvocationExecutor context candidate failover', () => {
     const f = fixture(primary, [fallback], undefined, 3);
     const chunks = [];
 
-    for await (const chunk of f.executor.stream({ options: { messages: [] }, admission: admitted })) {
+    for await (const chunk of f.executor.stream({ options: { messages: [] }, bound: f.bound })) {
       chunks.push(chunk);
     }
 
@@ -358,7 +393,7 @@ describe('InvocationExecutor context candidate failover', () => {
     const f = fixture(primary, [fallback], undefined, 3);
     const chunks = [];
 
-    for await (const chunk of f.executor.stream({ options: { messages: [] }, admission: admitted })) {
+    for await (const chunk of f.executor.stream({ options: { messages: [] }, bound: f.bound })) {
       chunks.push(chunk);
     }
 
@@ -383,13 +418,19 @@ describe('InvocationExecutor stream provider positions', () => {
     };
     const f = fixture(primary, [fallback], ['duplicate-id', 'duplicate-id']);
     const chunks = [];
-    for await (const chunk of f.executor.stream({ options: { messages: [] }, admission: admitted })) {
+    for await (const chunk of f.executor.stream({ options: { messages: [] }, bound: f.bound })) {
       chunks.push(chunk);
     }
 
     expect(chunks.at(-1)).toMatchObject({ type: 'done' });
-    expect(f.noteProviderSuccess).toHaveBeenCalledWith('duplicate-id', expect.any(Number), true);
-    expect(f.noteSuccess).toHaveBeenCalledWith('invocation-1', 'duplicate-id');
+    expect(f.noteProviderSuccess).toHaveBeenCalledWith(
+      { kind: 'invocation', bound: f.bound },
+      'duplicate-id',
+      expect.any(Number),
+      true,
+      expect.objectContaining({ attemptIndex: 1 }),
+    );
+    expect(f.noteSuccess).toHaveBeenCalledWith(f.bound, 'duplicate-id');
   });
 });
 
@@ -408,7 +449,7 @@ describe('InvocationExecutor stream cleanup', () => {
     const f = fixture(primary);
     const stream = f.executor.stream({
       options: { messages: [], streamIdleTimeoutMs: 60_000 },
-      admission: admitted,
+      bound: f.bound,
     });
 
     expect((await stream.next()).value).toMatchObject({ type: 'text_delta', delta: 'partial' });

@@ -133,7 +133,9 @@ describe('Phase2055 Step C: single instance recovery authority', () => {
       budget: { retryCount: 2, retryDelayMs: 60_000, quotaDelayMs: 240_000 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
       providers: [{ blocking: true, retryAt: resumeAt }],
     });
-    expect(migrated.providers).toEqual([]);
+    expect(migrated.providers).toEqual([
+      expect.objectContaining({ status: 'available' }),
+    ]);
     expect(migrated.migration?.transitions).toEqual([expect.objectContaining({
       classification: 'missing_execution_identity',
     })]);

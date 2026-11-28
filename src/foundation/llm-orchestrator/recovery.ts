@@ -19,7 +19,10 @@ export {
 } from './recovery-ledger.js';
 export type {
   LLMRecoveryAdmission,
+  BoundAdmission,
   RecoveryFailureInput,
+  RecoveryOrigin,
+  InvocationFactInput,
   RecoveryLedger,
   RecoveryLedgerDeps,
   RecoveryLedgerSnapshot,

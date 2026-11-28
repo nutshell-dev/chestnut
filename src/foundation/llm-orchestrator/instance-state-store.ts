@@ -1,7 +1,7 @@
 import * as path from 'path';
 import { formatErr, sha256Hex } from '../node-utils/index.js';
 import { isFileNotFound } from '../fs/index.js';
-import type { LLMEventSink, LLMInstanceLifecycle } from './types.js';
+import type { LLMEvent, LLMEventSink, LLMInstanceLifecycle } from './types.js';
 import {
   createEmptyConfigurationEvidence,
   createEmptyLLMInstanceState,
@@ -35,9 +35,9 @@ export interface InstanceStateCandidate {
 }
 
 export type InstanceStateCommitResult =
-  | { kind: 'durable' | 'ephemeral' | 'unchanged'; revision: number }
-  | { kind: 'committed_platform_limited' | 'committed_durability_unknown'; revision: number; error: Error }
-  | { kind: 'failed'; error: Error };
+  | { kind: 'durable' | 'ephemeral' | 'unchanged'; revision: number; notifications: readonly LLMEvent[] }
+  | { kind: 'committed_platform_limited' | 'committed_durability_unknown'; revision: number; error: Error; notifications: readonly LLMEvent[] }
+  | { kind: 'failed'; error: Error; notifications: readonly LLMEvent[] };
 
 export interface InstanceStateCommitOptions {
   providerIds?: readonly string[];
@@ -63,6 +63,8 @@ export interface InstanceStateStore {
     candidate: InstanceStateCandidate,
     options?: InstanceStateCommitOptions,
   ): InstanceStateCommitResult;
+  /** Publish only after the caller has finished its synchronous activation segment. */
+  publish(result: InstanceStateCommitResult): void;
 }
 
 export type InstanceStateStoreOptions = LLMInstanceLifecycle & {
@@ -167,6 +169,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
           providers,
           recovery: this.current.recovery,
         }, { force: true });
+        this.publish(result);
         if (result.kind === 'failed') {
           throw new Error('LLM instance state persistence failed during operational identity reconciliation', { cause: result.error });
         }
@@ -255,6 +258,10 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     return this.current;
   }
 
+  publish(result: InstanceStateCommitResult): void {
+    for (const event of result.notifications) this.events.emit(event);
+  }
+
   commit(
     context: string,
     candidate: InstanceStateCandidate,
@@ -276,7 +283,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       this.current = this.project(candidate, providerIds, operationalIdentities, this.current.revision, this.current.updatedAt);
       this.providerIds = [...providerIds];
       this.operationalIdentities = [...operationalIdentities];
-      return { kind: 'unchanged', revision: this.current.revision };
+      return { kind: 'unchanged', revision: this.current.revision, notifications: [] };
     }
 
     const next = this.project(
@@ -290,17 +297,17 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       this.current = next;
       this.providerIds = [...providerIds];
       this.operationalIdentities = [...operationalIdentities];
-      return { kind: 'ephemeral', revision: next.revision };
+      return { kind: 'ephemeral', revision: next.revision, notifications: [] };
     }
 
     let durability: ReturnType<typeof saveLLMInstanceState>;
     try {
       durability = saveLLMInstanceState(this.options.fs, next, this.options.stateDir);
     } catch (error) {
-      this.events.emit({ type: 'instance_state_write_failed', context, reason: formatErr(error) });
       return {
         kind: 'failed',
         error: error instanceof Error ? error : new Error(formatErr(error)),
+        notifications: [{ type: 'instance_state_write_failed', context, reason: formatErr(error) }],
       };
     }
 
@@ -308,15 +315,19 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     this.providerIds = [...providerIds];
     this.operationalIdentities = [...operationalIdentities];
     if (durability.kind !== 'durable') {
-      this.events.emit({
-        type: 'instance_state_write_degraded',
-        context,
-        durability: durability.kind,
-        reason: formatErr(durability.error),
-      });
-      return { kind: durability.kind, revision: next.revision, error: durability.error };
+      return {
+        kind: durability.kind,
+        revision: next.revision,
+        error: durability.error,
+        notifications: [{
+          type: 'instance_state_write_degraded',
+          context,
+          durability: durability.kind,
+          reason: formatErr(durability.error),
+        }],
+      };
     }
-    return { kind: 'durable', revision: next.revision };
+    return { kind: 'durable', revision: next.revision, notifications: [] };
   }
 
   private project(

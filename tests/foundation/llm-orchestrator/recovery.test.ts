@@ -149,6 +149,7 @@ const facts = (partial: Partial<LLMRecoveryFacts> = {}): LLMRecoveryFacts => ({ 
 function recordProviderSuccess(f: Fixture, providerIndex = 0): void {
   const internals = internalsOf(f.owner);
   internals.recoveryController.noteProviderSuccess(
+    { kind: 'management', view: internals.providerRuntime.currentView() },
     internals.providerRuntime.providerIds()[providerIndex]!,
     Date.now(),
     true,
@@ -168,13 +169,13 @@ async function failOnce(
 ) {
   const admission = await f.controller.begin({ requestKey: 'fp', facts: extra.inputFacts ?? facts() });
   if (admission.kind !== 'admitted') throw new Error('expected admitted');
-  f.controller.noteFailure([{
+  f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
     providerId: f.owner.getProviderIdentities()[0]!, errorClass, message: `${errorClass} failure`,
     ...(extra.retryAfterSec !== undefined ? { retryAfterSec: extra.retryAfterSec } : {}),
     ...(extra.resetAtMs !== undefined ? { resetAtMs: extra.resetAtMs } : {}),
-    invocationId: admission.invocationId, attemptId: admission.attemptId, occurredAtMs: Date.now(),
+    invocationId: admission.bound.invocationId, attemptId: admission.bound.attemptId, occurredAtMs: Date.now(),
   }]);
-  await f.controller.finish(admission.invocationId, admission.attemptId, 'failed');
+  await f.controller.finish(admission.bound.invocationId, admission.bound.attemptId, 'failed');
   return f.controller.inspect();
 }
 
@@ -185,9 +186,9 @@ describe('recovery invocation admission and restart', () => {
     expect(admission.kind).toBe('admitted');
     if (admission.kind !== 'admitted') return;
     expect(f.readState().recovery.invocations).toEqual([
-      expect.objectContaining({ invocationId: admission.invocationId, attemptId: admission.attemptId, started: false }),
+      expect.objectContaining({ invocationId: admission.bound.invocationId, attemptId: admission.bound.attemptId, started: false }),
     ]);
-    await f.controller.finish(admission.invocationId, admission.attemptId, 'completed');
+    await f.controller.finish(admission.bound.invocationId, admission.bound.attemptId, 'completed');
     expect(f.readState().recovery.invocations).toEqual([]);
     expect((await f.controller.inspect()).kind).toBe('ready');
   });
@@ -196,21 +197,21 @@ describe('recovery invocation admission and restart', () => {
     const f = await makeFixture();
     const first = await f.controller.begin({ requestKey: 'fp-1', facts: facts() });
     if (first.kind !== 'admitted') throw new Error('expected admitted');
-    f.controller.noteAttemptStarted(first.invocationId);
+    f.controller.noteAttemptStarted(first.bound);
     expect(f.readState().recovery.invocations[0]).toMatchObject({
-      invocationId: first.invocationId, started: true, startedAt: expect.any(String),
+      invocationId: first.bound.invocationId, started: true, startedAt: expect.any(String),
     });
 
     await restart(f);
     const saved = f.readState().recovery;
     expect(saved.invocations).toEqual([]);
     expect(saved.failures.at(-1)).toMatchObject({
-      invocationId: first.invocationId, attemptId: first.attemptId, errorClass: 'unknown',
+      invocationId: first.bound.invocationId, attemptId: first.bound.attemptId, errorClass: 'unknown',
       message: expect.stringContaining('result unknown after restart'),
     });
     const next = await f.controller.begin({ requestKey: 'fp-1', facts: facts() });
     expect(next.kind).toBe('admitted');
-    if (next.kind === 'admitted') expect(next.attemptId).not.toBe(first.attemptId);
+    if (next.kind === 'admitted') expect(next.bound.attemptId).not.toBe(first.bound.attemptId);
   });
 
   it('resumes an unstarted invocation with the same invocation/attempt and merges fresh facts', async () => {
@@ -228,13 +229,15 @@ describe('recovery invocation admission and restart', () => {
     });
     expect(merged.kind).toBe('admitted');
     if (merged.kind !== 'admitted') return;
-    expect(merged).toMatchObject({ invocationId: granted.invocationId, attemptId: granted.attemptId });
+    expect(merged).toMatchObject({
+      bound: { invocationId: granted.bound.invocationId, attemptId: granted.bound.attemptId },
+    });
     const saved = f.readState().recovery;
     expect(saved.invocations[0]).toMatchObject({
       requestKey: 'fp-current', interventionIds: ['new-user', 'm2'], configurationRevision: 'r2',
     });
     expect(saved.acceptedFactBatches?.at(-1)).toMatchObject({
-      interventionIds: ['m2'], configurationRevision: 'r2', attemptId: granted.attemptId,
+      interventionIds: ['m2'], configurationRevision: 'r2', attemptId: granted.bound.attemptId,
     });
   });
 
@@ -395,7 +398,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
     const timed = await f.controller.begin({ requestKey: 'fp-timed', facts: facts() });
     expect(timed.kind).toBe('admitted');
     if (timed.kind !== 'admitted') throw new Error('expected admitted');
-    expect(f.controller.attemptContext(timed.invocationId).probeOnly).toBe(true);
+    expect(f.controller.attemptContext(timed.bound).probeOnly).toBe(true);
     expect((await f.controller.inspect()).kind).toBe('at');
 
     const released = await f.controller.begin({
@@ -421,19 +424,19 @@ describe('recovery failure policy on unified V4 provider states', () => {
   it('owner success clears only the real winner and retains the other provider curve', async () => {
     const f = await makeFixture({ fallbacks: [{ name: 'fallback' }] });
     const [primaryId, fallbackId] = f.owner.getProviderIdentities();
-    f.controller.noteFailure([{ providerId: primaryId!, errorClass: 'transient', message: 'primary down' }]);
-    f.controller.noteFailure([{ providerId: fallbackId!, errorClass: 'transient', message: 'fallback down' }]);
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{ providerId: primaryId!, errorClass: 'transient', message: 'primary down' }]);
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{ providerId: fallbackId!, errorClass: 'transient', message: 'fallback down' }]);
     const admission = await f.controller.begin({
       requestKey: 'fp', facts: facts({ interventionIds: ['manual-retry'] }),
     });
     if (admission.kind !== 'admitted') throw new Error('expected admitted');
     const beforeSuccess = f.readState();
-    f.controller.noteSuccess(admission.invocationId, primaryId!);
+    f.controller.noteSuccess(admission.bound, primaryId!);
     expect(f.readState()).toEqual(beforeSuccess); // noteSuccess 不再拥有健康写入口
     expect(f.emitted.filter(event => event.type === 'recovery_ready')).toHaveLength(0);
 
     recordProviderSuccess(f);
-    f.controller.noteSuccess(admission.invocationId, primaryId!);
+    f.controller.noteSuccess(admission.bound, primaryId!);
 
     const saved = f.readState();
     expect(saved.recovery.budget).toEqual({
@@ -450,7 +453,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
     expect(saved.recovery.providers).toEqual([]);
     expect((await f.controller.inspect()).kind).toBe('ready');
     expect(f.emitted.filter(event => event.type === 'recovery_ready').at(-1)).toMatchObject({
-      invocationId: admission.invocationId, revision: saved.revision,
+      invocationId: admission.bound.invocationId, revision: saved.revision,
     });
   });
 
@@ -458,12 +461,14 @@ describe('recovery failure policy on unified V4 provider states', () => {
     const f = await makeFixture();
     const providerId = f.owner.getProviderIdentities()[0]!;
     const before = f.readState();
-    f.controller.noteFailure([{
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
       providerId, errorClass: 'transient', message: 'breaker open', localSkip: true,
       probeAllowedAtMs: T0 + 60_000,
     }]);
     expect(f.readState()).toEqual(before);
-    expect(f.readState().providers).toEqual([]);
+    expect(f.readState().providers).toEqual([
+      expect.objectContaining({ providerId, status: 'available' }),
+    ]);
     expect(f.readState().recovery.failures).toEqual([]);
   });
 });
@@ -495,12 +500,12 @@ describe('recovery fact combination and dedupe', () => {
     const saved = f.readState().recovery;
     expect(saved.invocations).toHaveLength(1);
     expect(saved.invocations[0]).toMatchObject({
-      invocationId: admission.invocationId, interventionIds: ['m-new'],
+      invocationId: admission.bound.invocationId, interventionIds: ['m-new'],
       configurationRevision: 'r2', startupId: 'boot-1', allowBreakerProbe: true,
     });
     expect(saved.acceptedFactBatches?.at(-1)).toMatchObject({
       interventionIds: ['m-new'], configurationRevision: 'r2', startupId: 'boot-1',
-      invocationId: admission.invocationId, attemptId: admission.attemptId,
+      invocationId: admission.bound.invocationId, attemptId: admission.bound.attemptId,
     });
     expect(f.emitted.filter(event => event.type === 'recovery_attempt_admitted')).toHaveLength(admittedBefore + 1);
   });
@@ -561,7 +566,7 @@ describe('recovery fact combination and dedupe', () => {
     const timed = await f.controller.begin({ requestKey: 'fp', facts: facts({ startupId: 'boot-2' }) });
     expect(timed.kind).toBe('admitted');
     if (timed.kind !== 'admitted') return;
-    expect(f.controller.attemptContext(timed.invocationId).probeOnly).toBe(true);
+    expect(f.controller.attemptContext(timed.bound).probeOnly).toBe(true);
   });
 
   it('accepted-id windows and complete batches dedupe old, middle and latest replays', async () => {
@@ -572,7 +577,7 @@ describe('recovery fact combination and dedupe', () => {
         requestKey: `fp-${i}`, facts: facts({ interventionIds: [`m${i}`] }),
       });
       if (admission.kind !== 'admitted') throw new Error('expected admitted');
-      await f.controller.finish(admission.invocationId, admission.attemptId, 'interrupted');
+      await f.controller.finish(admission.bound.invocationId, admission.bound.attemptId, 'interrupted');
     }
     expect(f.readState().recovery.acceptedInterventions).toHaveLength(64);
     expect(f.readState().recovery.acceptedInterventions).not.toContain('m0');
@@ -589,8 +594,8 @@ describe('recovery fact combination and dedupe', () => {
     const f = await makeFixture();
     for (let i = 0; i < 12; i++) {
       if (i > 0) f.advance(FAILURE_EVIDENCE_TIME_STEP_MS);
-      f.controller.noteFailure([{
-        providerId: 'provider-primary', errorClass: 'transient', message: `failure-${i}`,
+      f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
+        providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient', message: `failure-${i}`,
       }]);
     }
     const saved = f.readState().recovery;
@@ -711,7 +716,9 @@ describe('legacy read-only migration into instance state V5', () => {
     expect(migrated.recovery.providers).toEqual([
       expect.objectContaining({ blocking: true, retryAt: resumeAt }),
     ]);
-    expect(migrated.providers).toEqual([]);
+    expect(migrated.providers).toEqual([
+      expect.objectContaining({ status: 'available' }),
+    ]);
     expect(migrated.migration?.transitions).toEqual([{
       sourceProviderId: legacyId, classification: 'missing_execution_identity',
     }]);
@@ -765,7 +772,9 @@ describe('legacy read-only migration into instance state V5', () => {
     f.owner = f.makeOwner(currentConfig);
     f.controller = controllerOf(f.owner);
     const migrated = f.readState();
-    expect(migrated.providers).toEqual([]);
+    expect(migrated.providers).toEqual([
+      expect.objectContaining({ status: 'available' }),
+    ]);
     expect(migrated.migration?.transitions).toEqual(expect.arrayContaining([
       { sourceProviderId: legacyId, classification: 'missing_execution_identity' },
       { sourceProviderId: 'unrelated-legacy-id', classification: 'unmatched' },
@@ -786,12 +795,10 @@ describe('legacy read-only migration into instance state V5', () => {
       { providerId: 'old-a', errorClass: 'permanent', at: new Date(T0).toISOString(), consecutiveFailures: 3, detail: 'old', blocking: true },
       { providerId: currentId, errorClass: 'permanent', at: new Date(T0).toISOString(), consecutiveFailures: 3, detail: 'current', blocking: true },
     ];
-    state.providers = ['old-a', currentId].map(providerId => ({
-      providerId, operationalIdentity: providerId === currentId
-        ? internalsOf(f.owner).providerRuntime.operationalIdentities()[0]!
-        : 'old-op',
+    state.providers = [currentId].map(providerId => ({
+      providerId, operationalIdentity: internalsOf(f.owner).providerRuntime.operationalIdentities()[0]!,
       status: 'waiting' as const, retryAt: T0 + 300_000, consecutiveFailures: 3,
-      lastError: { class: 'permanent' as const, at: T0, message: providerId === currentId ? 'current' : 'old' },
+      lastError: { class: 'permanent' as const, at: T0, message: 'current' },
     }));
     saveLLMInstanceState(f.fs, state);
     await restart(f);
@@ -817,11 +824,6 @@ describe('legacy read-only migration into instance state V5', () => {
       providerId, errorClass: 'permanent', at: new Date(T0).toISOString(),
       consecutiveFailures: 3, detail: 'old', blocking: true,
     }));
-    state.providers = ['old-a', 'old-b'].map(providerId => ({
-      providerId, operationalIdentity: 'old-op', status: 'waiting' as const,
-      retryAt: T0 + 300_000, consecutiveFailures: 3,
-      lastError: { class: 'permanent' as const, at: T0, message: 'old' },
-    }));
     saveLLMInstanceState(f.fs, state);
     await restart(f);
     expect((await f.controller.begin({
@@ -831,7 +833,9 @@ describe('legacy read-only migration into instance state V5', () => {
       expect.objectContaining({ providerId: 'old-a', errorClass: 'permanent', blocking: true }),
       expect.objectContaining({ providerId: 'old-b', errorClass: 'permanent', blocking: true }),
     ]);
-    expect(f.readState().providers).toEqual([]);
+    expect(f.readState().providers).toEqual([
+      expect.objectContaining({ status: 'available' }),
+    ]);
     expect(f.readState().recovery).not.toHaveProperty('schedule');
     expect((await f.controller.inspect()).kind).toBe('ready');
   });
@@ -921,12 +925,12 @@ describe('unified instance durable commit barrier', () => {
     if (admission.kind !== 'admitted') throw new Error('expected admitted');
     const before = f.readState();
     write.failing = true;
-    expect(() => f.controller.noteAttemptStarted(admission.invocationId)).toThrow(/noteAttemptStarted/);
+    expect(() => f.controller.noteAttemptStarted(admission.bound)).toThrow(/noteAttemptStarted/);
     expect(f.readState()).toEqual(before);
-    expect(f.controller.attemptContext(admission.invocationId).attemptId).toBe(admission.attemptId);
+    expect(f.controller.attemptContext(admission.bound).attemptId).toBe(admission.bound.attemptId);
 
     write.failing = false;
-    f.controller.noteAttemptStarted(admission.invocationId);
+    f.controller.noteAttemptStarted(admission.bound);
     expect(f.readState().recovery.invocations[0]).toMatchObject({ started: true, startedAt: expect.any(String) });
   });
 
@@ -938,16 +942,16 @@ describe('unified instance durable commit barrier', () => {
     const before = f.readState();
     const failure = {
       providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient' as const,
-      message: 'boom', invocationId: admission.invocationId, attemptId: admission.attemptId,
+      message: 'boom', invocationId: admission.bound.invocationId, attemptId: admission.bound.attemptId,
     };
     write.failing = true;
-    expect(() => f.controller.noteFailure([failure])).toThrow(/noteFailure/);
+    expect(() => f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [failure])).toThrow(/noteFailure/);
     expect(f.readState()).toEqual(before);
     expect(f.emitted.filter(event => event.type === 'recovery_scheduled')).toHaveLength(0);
     expect(f.emitted.some(event => event.type === 'recovery_state_write_failed' && event.context === 'noteFailure')).toBe(true);
 
     write.failing = false;
-    f.controller.noteFailure([failure]);
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [failure]);
     const saved = f.readState();
     expect(saved.recovery.failures).toHaveLength(1);
     expect(saved.providers[0]).toMatchObject({
@@ -955,7 +959,7 @@ describe('unified instance durable commit barrier', () => {
       lastError: { class: 'transient', message: 'boom' },
     });
     expect(f.emitted.filter(event => event.type === 'recovery_scheduled')[0]).toMatchObject({
-      revision: saved.revision, scheduleKind: 'at', invocationId: admission.invocationId,
+      revision: saved.revision, scheduleKind: 'at', invocationId: admission.bound.invocationId,
     });
   });
 
@@ -970,18 +974,18 @@ describe('unified instance durable commit barrier', () => {
     const readyBefore = f.emitted.filter(event => event.type === 'recovery_ready').length;
 
     write.failing = true;
-    expect(() => recordProviderSuccess(f)).toThrow(/provider success/);
+    expect(() => recordProviderSuccess(f)).toThrow(/provider[_ ]success/);
     expect(f.readState()).toEqual(before);
     expect(f.emitted.filter(event => event.type === 'recovery_ready')).toHaveLength(readyBefore);
 
     write.failing = false;
     recordProviderSuccess(f);
-    f.controller.noteSuccess(admission.invocationId, f.owner.getProviderIdentities()[0]!);
+    f.controller.noteSuccess(admission.bound, f.owner.getProviderIdentities()[0]!);
     expect(f.readState().providers[0]).toMatchObject({ status: 'available', consecutiveFailures: 0 });
     expect(f.readState().providers[0]?.retryAt).toBeUndefined();
     expect(f.readState().recovery.providers).toEqual([]);
     expect(f.emitted.filter(event => event.type === 'recovery_ready').at(-1)).toMatchObject({
-      revision: f.readState().revision, invocationId: admission.invocationId,
+      revision: f.readState().revision, invocationId: admission.bound.invocationId,
     });
   });
 
@@ -992,16 +996,16 @@ describe('unified instance durable commit barrier', () => {
     if (first.kind !== 'admitted') throw new Error('expected admitted');
     const before = f.readState();
     write.failing = true;
-    await expect(f.controller.finish(first.invocationId, first.attemptId, 'completed')).rejects.toThrow(/finish/);
+    await expect(f.controller.finish(first.bound.invocationId, first.bound.attemptId, 'completed')).rejects.toThrow(/finish/);
     expect(f.readState()).toEqual(before);
     expect(f.emitted.filter(event => event.type === 'recovery_attempt_finished' && event.accepted)).toHaveLength(0);
 
     write.failing = false;
     const second = await f.controller.begin({ requestKey: 'fp-2', facts: facts() });
     expect(second.kind).toBe('admitted');
-    await f.controller.finish(first.invocationId, first.attemptId, 'completed');
+    await f.controller.finish(first.bound.invocationId, first.bound.attemptId, 'completed');
     expect(f.readState().recovery.invocations.map(item => item.invocationId)).toEqual([
-      second.kind === 'admitted' ? second.invocationId : '',
+      second.kind === 'admitted' ? second.bound.invocationId : '',
     ]);
   });
 
@@ -1017,7 +1021,7 @@ describe('unified instance durable commit barrier', () => {
     let admission = await f.controller.begin({ requestKey: 'fp', facts: facts() });
     if (admission.kind !== 'admitted') throw new Error('expected admitted');
     if (context === 'provider_success') {
-      f.controller.noteFailure([{
+      f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
         providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient', message: 'boom',
       }]);
     }
@@ -1025,11 +1029,11 @@ describe('unified instance durable commit barrier', () => {
     if (context === 'begin') {
       admission = await f.controller.begin({ requestKey: 'fp-2', facts: facts() });
     } else if (context === 'finish') {
-      await f.controller.finish(admission.invocationId, admission.attemptId, 'completed');
+      await f.controller.finish(admission.bound.invocationId, admission.bound.attemptId, 'completed');
     } else if (context === 'noteAttemptStarted') {
-      f.controller.noteAttemptStarted(admission.invocationId);
+      f.controller.noteAttemptStarted(admission.bound);
     } else if (context === 'noteFailure') {
-      f.controller.noteFailure([{ providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient', message: 'boom' }]);
+      f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{ providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient', message: 'boom' }]);
     } else {
       recordProviderSuccess(f);
     }
@@ -1109,7 +1113,7 @@ describe('Phase 2245 entry-keyed scheduling', () => {
     };
     let owner = makeOwner();
     expect(owner.getProviderIdentities()).toEqual([`entry:${entryA}`, `entry:${entryB}`]);
-    controllerOf(owner).noteFailure([{
+    controllerOf(owner).noteFailure({ kind: 'management', view: controllerOf(owner).currentView() }, [{
       providerId: `entry:${entryA}`, errorClass: 'quota', message: 'primary quota', occurredAtMs: Date.now(),
     }]);
 
@@ -1124,7 +1128,10 @@ describe('Phase 2245 entry-keyed scheduling', () => {
 
     await owner.close();
     owner = makeOwner();
-    expect(JSON.parse(fsNative.readFileSync(statePath, 'utf8'))).toEqual(saved);
+    const restarted = JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
+    expect(restarted.providers).toEqual(saved.providers);
+    expect(restarted.recovery).toEqual(saved.recovery);
+    expect(restarted.configurationEvidence.activeViewId).not.toBe(saved.configurationEvidence.activeViewId);
     expect(controllerOf(owner).currentSchedule().kind).toBe('ready');
     await expect(owner.call(CALL)).resolves.toBe(OK_RESPONSE);
     expect(calls).toEqual([1, 1]);
@@ -1133,7 +1140,7 @@ describe('Phase 2245 entry-keyed scheduling', () => {
   it('preserves reordered unchanged entries and resets only an authentication version change', async () => {
     const f = await makeFixture({ fallbacks: [{ name: 'fallback' }] });
     const [primaryId, fallbackId] = f.owner.getProviderIdentities();
-    f.controller.noteFailure([
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [
       { providerId: primaryId!, errorClass: 'transient', message: 'primary-down' },
       { providerId: fallbackId!, errorClass: 'transient', message: 'fallback-down' },
     ]);

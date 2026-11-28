@@ -473,6 +473,13 @@ describe('Phase 2027 selective runtime reload', () => {
       type: 'call_attempt_result', outcome: 'failure', providerId: oldProviderId,
     }));
     const newState = providerStatesOf(orch).find(provider => provider.providerId === newProviderId);
-    expect(newState).toBeUndefined();
+    expect(newState).toMatchObject({ status: 'available' });
+    expect(newState?.lastError).toBeUndefined();
+    const evidence = internalsOf(orch).instanceStateStore.state.configurationEvidence;
+    const oldViewId = evidence.invocations[0]?.binding.kind === 'bound'
+      ? evidence.invocations[0].binding.viewId
+      : undefined;
+    expect(evidence.retiredHealth.find(entry => entry.viewId === oldViewId)?.providers)
+      .toEqual([expect.objectContaining({ providerId: oldProviderId, status: 'waiting' })]);
   });
 });

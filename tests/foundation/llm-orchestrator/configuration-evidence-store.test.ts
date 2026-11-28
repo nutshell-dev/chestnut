@@ -13,6 +13,7 @@ import {
   type InvocationFact,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMRecoveryControllerImpl } from '../../../src/foundation/llm-orchestrator/recovery-ledger.js';
+import { createConfigurationView } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
 import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/provider-admission.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -97,7 +98,7 @@ describe('ConfigurationEvidence Store persistence', () => {
       providers: [{ providerId: 'entry:a', operationalIdentity: 'op-a', status: 'available' }],
       recovery: empty.recovery,
       configurationEvidence: initialEvidence,
-    })).toEqual({ kind: 'durable', revision: 1 });
+    })).toEqual({ kind: 'durable', revision: 1, notifications: [] });
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).configurationEvidence).toEqual(initialEvidence);
 
     const reloaded = f.makeStore().load();
@@ -115,7 +116,7 @@ describe('ConfigurationEvidence Store persistence', () => {
       }],
       recovery: store.state.recovery,
     });
-    expect(healthOnly).toEqual({ kind: 'durable', revision: 2 });
+    expect(healthOnly).toEqual({ kind: 'durable', revision: 2, notifications: [] });
     expect(store.state.configurationEvidence).toEqual(initialEvidence);
 
     const withFact = structuredClone(store.state.configurationEvidence);
@@ -130,13 +131,13 @@ describe('ConfigurationEvidence Store persistence', () => {
       providers: store.state.providers,
       recovery: store.state.recovery,
       configurationEvidence: withFact,
-    })).toEqual({ kind: 'durable', revision: 3 });
+    })).toEqual({ kind: 'durable', revision: 3, notifications: [] });
     expect(store.state.configurationEvidence.facts).toHaveLength(2);
     expect(store.commit('same_evidence', {
       providers: store.state.providers,
       recovery: store.state.recovery,
       configurationEvidence: withFact,
-    })).toEqual({ kind: 'unchanged', revision: 3 });
+    })).toEqual({ kind: 'unchanged', revision: 3, notifications: [] });
     expect(f.makeStore().load().configurationEvidence).toEqual(withFact);
   });
 
@@ -160,18 +161,31 @@ describe('ConfigurationEvidence Store persistence', () => {
     });
     expect(store.commit('seed_legacy', {
       providers: [], recovery, configurationEvidence: historical,
-    })).toEqual({ kind: 'durable', revision: 1 });
+    })).toEqual({ kind: 'durable', revision: 1, notifications: [] });
 
+    const initialView = createConfigurationView('view-restart', 1, [{
+      providerId: 'entry:a', operationalIdentity: 'op-a', ordinal: 0, role: 'primary',
+      name: 'a', model: 'model-a',
+      adapter: { name: 'a', model: 'model-a', call: async () => { throw new Error('not used'); } },
+      input: {} as never, callDefaults: {}, baseTimeoutMs: 1_000,
+    }], { maxAttempts: 1, retryDelayMs: 0 });
     const ledger = new LLMRecoveryControllerImpl({
-      store, providerIds: ['entry:a'], operationalIdentities: ['op-a'],
+      store, providerIds: ['entry:a'], operationalIdentities: ['op-a'], initialView,
       admission: new LLMProviderAdmission(), now: () => 100_000,
       emit: event => { f.events.push(event); },
     });
     await ledger.finish('legacy-inv', 'legacy-att', 'completed');
 
     expect(store.state.recovery.invocations).toEqual([]);
-    expect(store.state.configurationEvidence).toEqual(historical);
-    expect(f.makeStore().load().configurationEvidence).toEqual(historical);
+    expect(store.state.configurationEvidence.invocations[0]).toMatchObject({
+      invocationId: 'legacy-inv',
+      binding: { kind: 'legacy_unknown' },
+      terminal: { outcome: 'replaced' },
+    });
+    expect(store.state.configurationEvidence.facts).toEqual([
+      expect.objectContaining({ invocationId: 'legacy-inv', kind: 'replaced' }),
+    ]);
+    expect(f.makeStore().load().configurationEvidence).toEqual(store.state.configurationEvidence);
   });
 
   it('fails closed on a broken evidence reference and preserves the original bytes', async () => {

@@ -154,7 +154,9 @@ describe('LLM instance health persistence', () => {
     expect(lastSuccessProviderOf(owner)).toBeNull();
     expect(emitted.some(event => event.type === 'instance_state_write_failed')).toBe(true);
     const disk = JSON.parse(fsNative.readFileSync(path.join(dir, 'status', LLM_INSTANCE_STATE_FILE), 'utf8'));
-    expect(disk.providers).toEqual([]);
+    expect(disk.providers).toEqual([
+      expect.objectContaining({ providerId: owner.getProviderIdentities()[0]!, status: 'available' }),
+    ]);
     expect(disk).not.toHaveProperty('lastSuccess');
 
     const failure = adapter('failure', async () => { throw new LLMNetworkError('failure', new Error('original')); });
@@ -224,7 +226,11 @@ describe('LLM instance health persistence', () => {
     const restarted = f.makeOwner([adapter('primary')]);
     vi.advanceTimersByTime(61_000);
 
-    expect((internalsOf(restarted).invocationExecutor as any).isRecoveryBlocking(0, false)).toBe(false);
+    const internals = internalsOf(restarted);
+    expect((internals.invocationExecutor as any).isRecoveryBlocking({
+      providerIds: internals.providerRuntime.providerIds(),
+      providers: internals.recoveryController.snapshot().providers,
+    }, 0, false)).toBe(false);
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers[0].status).toBe('waiting');
     const afterCrash = f.makeOwner([adapter('primary')]);
     expect(afterCrash.snapshot().providers[0].breakerOpen).toBe(true);
@@ -237,16 +243,8 @@ describe('LLM instance health persistence', () => {
     const owner = f.makeOwner([primary, fallback]);
     await owner.call(CALL);
     const providerId = internalsOf(owner).providerRuntime.providerIds()[0];
-    (owner as unknown as {
-      recoveryController: {
-        noteFailure(failures: Array<{
-          providerId: string;
-          providerLabel: string;
-          errorClass: 'transient';
-          message: string;
-        }>): void;
-      };
-    }).recoveryController.noteFailure([{
+    const controller = internalsOf(owner).recoveryController;
+    controller.noteFailure({ kind: 'management', view: controller.currentView() }, [{
       providerId,
       providerLabel: 'primary',
       errorClass: 'transient',

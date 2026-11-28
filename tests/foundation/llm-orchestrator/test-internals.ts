@@ -27,13 +27,22 @@ export function replaceProviderStates(
 ): void {
   const internals = internalsOf(owner);
   const snapshot = internals.recoveryController.snapshot();
+  const view = internals.providerRuntime.currentView();
+  const completeProviders = view.candidates.map(candidate => {
+    const existing = providers.find(provider => provider.providerId === candidate.providerId);
+    return existing
+      ? { ...existing, operationalIdentity: candidate.operationalIdentity }
+      : { providerId: candidate.providerId, operationalIdentity: candidate.operationalIdentity, status: 'available' as const };
+  });
   const result = internals.instanceStateStore.commit('test_provider_states', {
-    providers: [...providers],
+    providers: completeProviders,
     recovery: snapshot.recovery,
+    configurationEvidence: snapshot.configurationEvidence,
   }, {
     providerIds: internals.providerRuntime.providerIds(),
     force: true,
   });
+  internals.instanceStateStore.publish(result);
   if (result.kind === 'failed') throw result.error;
 }
 
@@ -58,6 +67,7 @@ export function pauseAutonomousProbe(owner: unknown): void {
 export function noteProviderSuccess(owner: unknown, providerIndex: number, updateSelection = true): void {
   const internals = internalsOf(owner);
   internals.recoveryController.noteProviderSuccess(
+    { kind: 'management', view: internals.providerRuntime.currentView() },
     internals.providerRuntime.providerIds()[providerIndex]!,
     Date.now(),
     updateSelection,

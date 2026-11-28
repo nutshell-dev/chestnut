@@ -298,7 +298,7 @@ export class LLMProviderRuntime implements ProviderRuntime {
     }
   }
 
-  /** Validate entry keys before creating handles; activation waits for the V4 state commit. */
+  /** Validate entry keys before creating handles; activation waits for the V5 view/state commit. */
   prepareReload(config: LLMOrchestratorConfig): PreparedProviderReload {
     const baseViewId = this.currentView().viewId;
     const generation = this.currentView().generation + 1;
@@ -324,7 +324,7 @@ export class LLMProviderRuntime implements ProviderRuntime {
     this.discardCreated(prepared.createdHandles);
   }
 
-  /** Activate only after V4 commit; superseded adapters remain open until close. */
+  /** Assignment-only activation after V5 commit; all observation/close work stays outside the commit segment. */
   commitReload(prepared: PreparedProviderReload): void {
     if (prepared.baseViewId !== this.currentView().viewId || this.discarded.has(prepared)) {
       this.discardPrepared(prepared);

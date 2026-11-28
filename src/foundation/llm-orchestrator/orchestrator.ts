@@ -32,6 +32,7 @@ import { LLMProviderRuntime } from './provider-runtime.js';
 import { LLMProviderAdmission } from './provider-admission.js';
 import { LLMInstanceStateStore } from './instance-state-store.js';
 import { LLMProbeController } from './probe-controller.js';
+import type { InvocationCompletionOutcome } from './configuration-view.js';
 
 type InstanceConfig = LLMOrchestratorConfig & { lifecycle: LLMInstanceLifecycle };
 
@@ -43,6 +44,7 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
   private readonly invocationExecutor: InvocationExecutor;
   private readonly probeController: LLMProbeController;
   private closed = false;
+  private reloadCommitInProgress = false;
 
   constructor(config: InstanceConfig) {
     this.events = config.events;
@@ -62,6 +64,7 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
       store: this.instanceStateStore,
       providerIds: this.providerRuntime.providerIds(),
       operationalIdentities: this.providerRuntime.operationalIdentities(),
+      initialView: this.providerRuntime.currentView(),
       admission,
       emit: event => events.emit(event),
     });
@@ -128,19 +131,16 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
 
   async call(options: LLMCallOptions): Promise<LLMResponse> {
     this.assertOpen();
-    const admission = await this.recoveryController.begin({
-      requestKey: requestKeyForCall(options),
-      facts: options.recoveryFacts ?? { interventionIds: [] },
-    });
+    const admission = await this.beginBound(options);
     if (admission.kind === 'waiting') {
       throw new LLMRecoveryWaitRequiredError(admission.schedule, admission.factsAccepted);
     }
-    let outcome: 'completed' | 'interrupted' | 'failed' = 'completed';
+    let outcome: InvocationCompletionOutcome = 'completed';
     let invocationError: unknown;
     let hasInvocationError = false;
     try {
       try {
-        return await this.invocationExecutor.call({ options, admission });
+        return await this.invocationExecutor.call({ options, bound: admission.bound });
       } catch (error) {
         hasInvocationError = true;
         invocationError = error;
@@ -149,7 +149,7 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
       }
     } finally {
       try {
-        await this.recoveryController.finish(admission.invocationId, admission.attemptId, outcome);
+        await this.recoveryController.finish(admission.bound.invocationId, admission.bound.attemptId, outcome);
       } catch (finishError) {
         if (hasInvocationError) {
           throw new AggregateError([invocationError, finishError], 'LLM invocation and recovery finish both failed', { cause: invocationError });
@@ -173,19 +173,16 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
 
   async* stream(options: LLMCallOptions): AsyncIterableIterator<LLMStreamChunk> {
     this.assertOpen();
-    const admission = await this.recoveryController.begin({
-      requestKey: requestKeyForCall(options),
-      facts: options.recoveryFacts ?? { interventionIds: [] },
-    });
+    const admission = await this.beginBound(options);
     if (admission.kind === 'waiting') {
       throw new LLMRecoveryWaitRequiredError(admission.schedule, admission.factsAccepted);
     }
-    let outcome: 'completed' | 'interrupted' | 'failed' = 'interrupted';
+    let outcome: InvocationCompletionOutcome = 'interrupted';
     let invocationError: unknown;
     let hasInvocationError = false;
     try {
       try {
-        yield* this.invocationExecutor.stream({ options, admission });
+        yield* this.invocationExecutor.stream({ options, bound: admission.bound });
         outcome = 'completed';
       } catch (error) {
         hasInvocationError = true;
@@ -195,7 +192,7 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
       }
     } finally {
       try {
-        await this.recoveryController.finish(admission.invocationId, admission.attemptId, outcome);
+        await this.recoveryController.finish(admission.bound.invocationId, admission.bound.attemptId, outcome);
       } catch (finishError) {
         if (hasInvocationError) {
           throw new AggregateError([invocationError, finishError], 'LLM invocation and recovery finish both failed', { cause: invocationError });
@@ -254,14 +251,45 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
     await this.providerRuntime.close();
   }
 
+  private async beginBound(options: LLMCallOptions) {
+    // A synchronous reload commit cannot be interleaved by ordinary JS callers. If a
+    // defensive re-entrant admission does arrive, yield once and capture afterwards.
+    if (this.reloadCommitInProgress) await Promise.resolve();
+    return this.recoveryController.beginBound({
+      requestKey: requestKeyForCall(options),
+      facts: options.recoveryFacts ?? { interventionIds: [] },
+      options,
+    });
+  }
+
   reloadConfig(newConfig: LLMOrchestratorConfig): void {
     this.assertOpen();
+    if (this.reloadCommitInProgress) {
+      throw new Error('LLM reloadConfig re-entered during its atomic commit; reload was not executed');
+    }
     const prepared = this.providerRuntime.prepareReload(newConfig);
-    this.recoveryController.reloadProviderIdentities(
-      prepared.providerIds,
-      prepared.operationalIdentities,
-    );
-    this.providerRuntime.commitReload(prepared);
+    let result: ReturnType<LLMRecoveryControllerImpl['reloadConfiguration']> | undefined;
+    this.reloadCommitInProgress = true;
+    try {
+      result = this.recoveryController.reloadConfiguration(prepared.baseViewId, prepared.view);
+      if (result.kind !== 'failed') this.providerRuntime.commitReload(prepared);
+    } catch (error) {
+      this.providerRuntime.discardPrepared(prepared);
+      throw error;
+    } finally {
+      this.reloadCommitInProgress = false;
+    }
+    if (result.kind === 'failed') {
+      const persistenceError = new Error('LLM instance state persistence failed during reloadConfig', { cause: result.error });
+      const errors: unknown[] = [persistenceError];
+      try { this.recoveryController.publish(result); } catch (error) { errors.push(error); }
+      try { this.providerRuntime.discardPrepared(prepared); } catch (error) { errors.push(error); }
+      if (errors.length > 1) {
+        throw new AggregateError(errors, 'LLM reload persistence and failure delivery both failed', { cause: persistenceError });
+      }
+      throw persistenceError;
+    }
+    this.recoveryController.publish(result);
     this.probeController.reload();
     this.emitLegacyConfigIgnored(newConfig);
   }
