@@ -176,6 +176,31 @@ describe('ProviderRuntime cache and reload lifecycle', () => {
     expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_hit')).toHaveLength(1);
   });
 
+  it('keeps legacy getters aligned with the stable view and retains shared handles on discard', async () => {
+    const eventSink = sink();
+    const closes: ReturnType<typeof vi.fn>[] = [];
+    const factory = (providerConfig: ProviderConnection) => {
+      const close = vi.fn();
+      closes.push(close);
+      return adapter(providerConfig, close);
+    };
+    const runtime = new LLMProviderRuntime(config(primaryConfig, eventSink.sink, factory));
+    const active = runtime.currentView();
+    const prepared = runtime.prepareReload(config(primaryConfig, eventSink.sink, factory));
+
+    expect(runtime.currentView()).toBe(active);
+    expect(active.candidates[0]!.adapter).toBe(runtime.primary());
+    expect(active.candidates[0]!.providerId).toBe(runtime.providerIds()[0]);
+    expect(active.candidates[0]!.operationalIdentity).toBe(runtime.operationalIdentities()[0]);
+    expect(prepared.createdHandles).toHaveLength(0);
+    runtime.discardPrepared(prepared);
+    expect(closes[0]).not.toHaveBeenCalled();
+    expect(closes[1]).toHaveBeenCalledTimes(1);
+
+    await runtime.close();
+    expect(closes[0]).toHaveBeenCalledTimes(1);
+  });
+
   it('retires an unadopted cache-hit handle and emits protocol rather than preset', async () => {
     const eventSink = sink();
     const closes: ReturnType<typeof vi.fn>[] = [];

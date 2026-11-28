@@ -259,6 +259,39 @@ describe('phase 320 Step A: reloadConfig', () => {
     const misses = emitted.filter(e => e.type === 'sdk_client_cache_miss');
     expect(misses.length).toBeGreaterThanOrEqual(2);
   });
+
+  it('视图准备失败保留最后提交视图与旧 primary', () => {
+    const { sink } = createSink();
+    let fail = false;
+    const providerFactory = {
+      create(input: Parameters<typeof mockProviderFactory.create>[0]) {
+        if (fail) throw new Error('prepare failed');
+        return mockProviderFactory.create(input);
+      },
+    };
+    const orch = new LLMOrchestratorImpl({
+      lifecycle: { mode: 'ephemeral' },
+      primary: { providerId: 'p1', authentication: { kind: 'api_key' as const, value: 'k1', identity: 'k1' }, model: 'm1', apiFormat: 'anthropic' },
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      events: sink,
+      providerFactory,
+    });
+    const active = internalsOf(orch).providerRuntime.currentView();
+    const primary = internalsOf(orch).providerRuntime.primary();
+    fail = true;
+
+    expect(() => orch.reloadConfig({
+      primary: { providerId: 'p2', authentication: { kind: 'api_key' as const, value: 'k2', identity: 'k2' }, model: 'm2', apiFormat: 'openai' },
+      maxAttempts: 3,
+      retryDelayMs: 20,
+      events: sink,
+      providerFactory,
+    })).toThrow('prepare failed');
+    expect(internalsOf(orch).providerRuntime.currentView()).toBe(active);
+    expect(internalsOf(orch).providerRuntime.primary()).toBe(primary);
+    expect(internalsOf(orch).providerRuntime.configGeneration()).toBe(active.generation);
+  });
 });
 
 
