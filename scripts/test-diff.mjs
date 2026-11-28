@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { supplementalSelection } from './test-diff-rules.mjs';
 
@@ -319,7 +320,22 @@ export function runDiff({
   env = process.env,
   spawn = spawnSync,
   tempRoot = os.tmpdir(),
+  now = () => performance.now(),
 } = {}) {
+  const started = now();
+  const timing = { schemaVersion: 1, clock: 'monotonic', totalMs: 0, stages: [] };
+  function measure(identity, operation) {
+    const start = now();
+    const stage = { ...identity, state: 'threw', durationMs: 0 };
+    timing.stages.push(stage);
+    try {
+      const result = operation();
+      stage.state = 'returned';
+      return result;
+    } finally {
+      stage.durationMs = now() - start;
+    }
+  }
   const receipt = {
     outcome: 'unverified',
     baseRef,
@@ -329,44 +345,51 @@ export function runDiff({
     graphSelection: [],
     explicitRules: null,
     executions: [],
+    timing,
   };
   let tempDir;
   try {
-    const base = resolveCommit(spawn, cwd, env, baseRef);
-    const head = resolveCommit(spawn, cwd, env, headRef);
-    const currentHead = resolveCommit(spawn, cwd, env, 'HEAD');
-    receipt.base = base;
-    receipt.head = head;
-    if (head !== currentHead) {
-      throw new DiffVerificationError(`Requested head ${head} is not the checked-out HEAD ${currentHead}`);
-    }
-    const ancestor = git(spawn, cwd, env, ['merge-base', '--is-ancestor', base, head], { allowFailure: true });
-    if (ancestor.status !== 0) {
-      throw new DiffVerificationError(`Base ${base} is not an ancestor of head ${head}`);
-    }
-    const inputs = collectChangeInputs({ cwd, env, spawn, base, head });
-    receipt.changes = inputs.changes;
-    if (mergeVerification && inputs.changes.some(change => change.source !== 'committed')) {
-      throw new DiffVerificationError('Merge verification requires a clean tracked and untracked tree');
-    }
+    const { base, inputs } = measure({ name: 'inputs' }, () => {
+      const base = resolveCommit(spawn, cwd, env, baseRef);
+      const head = resolveCommit(spawn, cwd, env, headRef);
+      const currentHead = resolveCommit(spawn, cwd, env, 'HEAD');
+      receipt.base = base;
+      receipt.head = head;
+      if (head !== currentHead) {
+        throw new DiffVerificationError(`Requested head ${head} is not the checked-out HEAD ${currentHead}`);
+      }
+      const ancestor = git(spawn, cwd, env, ['merge-base', '--is-ancestor', base, head], { allowFailure: true });
+      if (ancestor.status !== 0) {
+        throw new DiffVerificationError(`Base ${base} is not an ancestor of head ${head}`);
+      }
+      const inputs = collectChangeInputs({ cwd, env, spawn, base, head });
+      receipt.changes = inputs.changes;
+      if (mergeVerification && inputs.changes.some(change => change.source !== 'committed')) {
+        throw new DiffVerificationError('Merge verification requires a clean tracked and untracked tree');
+      }
+      return { base, inputs };
+    });
     if (inputs.changes.length === 0) {
       receipt.outcome = 'no-changes';
       receipt.reason = 'No committed, staged, unstaged, or untracked changes in scope';
       return receipt;
     }
 
-    tempDir = fs.mkdtempSync(path.join(tempRoot, 'chestnut-test-diff-'));
-    const listFile = path.join(tempDir, 'selection.json');
-    runProcess(spawn, 'pnpm', [
-      'exec', 'vitest', 'list', '--config', CONFIG, `--changed=${base}`,
-      '--filesOnly', `--json=${listFile}`,
-    ], { cwd, env });
-    const graph = graphSelection(cwd, listFile);
-    const rules = supplementalSelection(inputs.paths);
-    const lanes = planLanes(graph, rules);
-    receipt.graphSelection = graph;
-    receipt.explicitRules = rules;
-    receipt.lanes = lanes;
+    const { rules, lanes } = measure({ name: 'selection' }, () => {
+      tempDir = fs.mkdtempSync(path.join(tempRoot, 'chestnut-test-diff-'));
+      const listFile = path.join(tempDir, 'selection.json');
+      runProcess(spawn, 'pnpm', [
+        'exec', 'vitest', 'list', '--config', CONFIG, `--changed=${base}`,
+        '--filesOnly', `--json=${listFile}`,
+      ], { cwd, env });
+      const graph = graphSelection(cwd, listFile);
+      const rules = supplementalSelection(inputs.paths);
+      const lanes = planLanes(graph, rules);
+      receipt.graphSelection = graph;
+      receipt.explicitRules = rules;
+      receipt.lanes = lanes;
+      return { rules, lanes };
+    });
     if (lanes.length === 0) {
       receipt.reason = 'Changes are non-empty but dependency graph and explicit rules selected no tests';
       return receipt;
@@ -376,7 +399,7 @@ export function runDiff({
     }
 
     if (rules.build || lanes.some(lane => lane.build)) {
-      receipt.build = runBuild({ cwd, env, spawn });
+      receipt.build = measure({ name: 'build' }, () => runBuild({ cwd, env, spawn }));
       if (receipt.build.exitCode !== 0) {
         receipt.outcome = 'failed';
         receipt.reason = 'Build failed; selected tests were not run';
@@ -384,7 +407,10 @@ export function runDiff({
       }
     }
     for (let index = 0; index < lanes.length; index += 1) {
-      const result = executeLane(lanes[index], { cwd, env, spawn, tempDir, index });
+      const lane = lanes[index];
+      const result = measure({ name: 'execution', laneIndex: index, kind: lane.kind,
+        ...(lane.projectName ? { projectName: lane.projectName } : {}) },
+      () => executeLane(lane, { cwd, env, spawn, tempDir, index }));
       receipt.executions.push(result);
       if (result.outcome !== 'passed') {
         receipt.outcome = result.outcome;
@@ -400,7 +426,22 @@ export function runDiff({
     receipt.reason = error instanceof Error ? error.message : String(error);
     return receipt;
   } finally {
-    if (tempDir) fs.rmSync(tempDir, { recursive: true, force: true });
+    try {
+      if (tempDir) measure({ name: 'cleanup' }, () => fs.rmSync(tempDir, { recursive: true, force: true }));
+    } catch (error) {
+      // Keep the prior verification result and the independent cleanup failure.
+      receipt.cleanupFailure = {
+        path: tempDir,
+        error: error instanceof Error ? error.message : String(error),
+        ...(error instanceof Error && typeof error.code === 'string' ? { code: error.code } : {}),
+      };
+      if (receipt.outcome === 'passed' || receipt.outcome === 'no-changes') {
+        receipt.outcome = 'failed';
+        receipt.reason = 'Temporary directory cleanup failed after verification';
+      }
+    } finally {
+      timing.totalMs = now() - started;
+    }
   }
 }
 
