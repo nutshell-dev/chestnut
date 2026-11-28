@@ -302,9 +302,12 @@ describe('Phase 1934 Step C：共享恢复判据归 LLM owner', () => {
     };
     const { owner, emitted } = createOwner(primary);
     const scopedFailures: RecoveryFailureInput[][] = [];
-    const recovery = (owner as unknown as { recoveryController: { noteFailure(failures: RecoveryFailureInput[]): void } }).recoveryController;
+    const recovery = internalsOf(owner).recoveryController;
     const noteFailure = recovery.noteFailure.bind(recovery);
-    recovery.noteFailure = failures => { scopedFailures.push([...failures]); noteFailure(failures); };
+    recovery.noteFailure = (origin, failures) => {
+      scopedFailures.push([...failures]);
+      noteFailure(origin, failures);
+    };
 
     await expect(async () => {
       for await (const _chunk of owner.stream(OPTIONS)) { /* drain */ }

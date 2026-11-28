@@ -202,7 +202,8 @@ describe('Z4 invocation persistence across restart', () => {
     const controller = (restored as unknown as { recoveryController: LLMRecoveryControllerImpl }).recoveryController;
     const resumed = await controller.begin({ requestKey: 'y', facts: { interventionIds: ['new-user'] } });
     expect(resumed).toMatchObject({
-      kind: 'admitted', invocationId: granted.invocationId, attemptId: granted.attemptId,
+      kind: 'admitted',
+      bound: { invocationId: granted.bound.invocationId, attemptId: granted.bound.attemptId },
     });
   });
 
@@ -228,17 +229,17 @@ describe('Z4 invocation persistence across restart', () => {
     const f = await makeFixture();
     const started = await f.controller().begin({ requestKey: 'x', facts: { interventionIds: [] } });
     if (started.kind !== 'admitted') throw new Error('expected admitted');
-    f.controller().noteAttemptStarted(started.invocationId);
+    f.controller().noteAttemptStarted(started.bound);
 
     const restored = await f.restart();
     const controller = (restored as unknown as { recoveryController: LLMRecoveryControllerImpl }).recoveryController;
     const recovered = internalsOf(restored).recoveryController.snapshot().recovery;
     expect(recovered.invocations).toEqual([]);
     expect(recovered.failures.at(-1)).toMatchObject({
-      invocationId: started.invocationId, message: expect.stringContaining('result unknown after restart'),
+      invocationId: started.bound.invocationId, message: expect.stringContaining('result unknown after restart'),
     });
     const next = await controller.begin({ requestKey: 'x', facts: { interventionIds: [] } });
     expect(next.kind).toBe('admitted');
-    if (next.kind === 'admitted') expect(next.attemptId).not.toBe(started.attemptId);
+    if (next.kind === 'admitted') expect(next.bound.attemptId).not.toBe(started.bound.attemptId);
   });
 });

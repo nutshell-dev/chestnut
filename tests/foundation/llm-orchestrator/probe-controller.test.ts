@@ -49,6 +49,7 @@ function fixture(
     store,
     providerIds: runtime.providerIds(),
     operationalIdentities: runtime.operationalIdentities(),
+    initialView: runtime.currentView(),
     admission: new LLMProviderAdmission(),
     emit: event => { events.push(event); },
   });
@@ -101,7 +102,7 @@ describe('ProbeController request and success semantics', () => {
     const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
     const fallback: LLMProvider = { name: 'fallback', model: 'model-fallback', call: vi.fn(async () => OK) };
     const f = fixture(primary, [fallback]);
-    f.ledger.noteFailure([{
+    f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'primary offline',
       occurredAtMs: Date.now() - 1_000_000,
     }]);
@@ -157,7 +158,7 @@ describe('ProbeController lifecycle-aware autonomous re-arm', () => {
     const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
     const f = fixture(primary, [], {}, 'ephemeral');
 
-    f.ledger.noteFailure([{
+    f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'offline',
       occurredAtMs: Date.now(), retryAfterSec: 30,
     }]);
@@ -176,7 +177,7 @@ describe('ProbeController lifecycle-aware autonomous re-arm', () => {
     const f = fixture(primary);
     vi.clearAllTimers(); // 移除构造期初始安排，只观察 failure callback。
 
-    f.ledger.noteFailure([{
+    f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'offline',
       occurredAtMs: Date.now(), retryAfterSec: 30,
     }]);
@@ -235,7 +236,7 @@ describe('ProbeController lifecycle-aware autonomous re-arm', () => {
     const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
     const f = fixture(primary, [], {}, 'ephemeral');
     f.controller.scheduleProbe(Date.now());
-    f.ledger.noteFailure([{
+    f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'rate_limit', message: 'limited',
       occurredAtMs: Date.now(), retryAfterSec: 60,
     }]);
@@ -310,7 +311,9 @@ describe('ProbeController close, reload and late results', () => {
     release();
     await closing;
     await expect(pending).resolves.toMatchObject({ ok: true });
-    expect(f.ledger.snapshot().providers).toEqual([]);
+    expect(f.ledger.snapshot().providers).toEqual([
+      expect.objectContaining({ providerId: 'ephemeral:0', status: 'available' }),
+    ]);
   });
 
   it('invalidates an old-generation success across reload', async () => {
@@ -328,13 +331,17 @@ describe('ProbeController close, reload and late results', () => {
       primary: { ...f.config.primary, model: 'next-model' },
     };
     const prepared = f.runtime.prepareReload(nextConfig);
-    f.ledger.reloadProviderIdentities(prepared.providerIds, prepared.operationalIdentities);
+    const result = f.ledger.reloadConfiguration(prepared.baseViewId, prepared.view);
+    if (result.kind === 'failed') throw result.error;
     f.runtime.commitReload(prepared);
+    f.ledger.publish(result);
     f.controller.reload();
     release();
 
     await expect(pending).resolves.toMatchObject({ ok: true, provider: 'primary' });
-    expect(f.ledger.snapshot().providers).toEqual([]);
+    expect(f.ledger.snapshot().providers).toEqual([
+      expect.objectContaining({ providerId: 'ephemeral:0', status: 'available' }),
+    ]);
   });
 
   it('does not clear a newer failure when an earlier probe succeeds late', async () => {
@@ -346,7 +353,7 @@ describe('ProbeController close, reload and late results', () => {
     const f = fixture(primary);
     const pending = f.controller.probe();
     await Promise.resolve();
-    f.ledger.noteFailure([{
+    f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'new failure',
       occurredAtMs: Date.now() + 1,
     }]);

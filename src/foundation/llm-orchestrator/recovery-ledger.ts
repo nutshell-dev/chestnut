@@ -3,10 +3,14 @@
  * 文件读写由 InstanceStateStore 提交接口隔离；本模块不引用 orchestrator 或宽 owner。
  */
 import { formatErr, newUuid } from '../node-utils/index.js';
-import type { LLMEvent, LLMRecoveryFacts } from './types.js';
+import type { LLMCallOptions, LLMEvent, LLMRecoveryFacts } from './types.js';
 import type { LLMErrorClass } from './errors.js';
 import type { ProviderAdmission } from './provider-admission.js';
-import type { InstanceStateSnapshot, InstanceStateStore } from './instance-state-store.js';
+import type {
+  InstanceStateCommitResult,
+  InstanceStateSnapshot,
+  InstanceStateStore,
+} from './instance-state-store.js';
 import {
   LLM_RECOVERY_ACCEPTED_IDS_MAX,
   LLM_RECOVERY_FAILURE_EVIDENCE_MAX,
@@ -15,11 +19,26 @@ import {
   type LLMRecoverySchedule,
 } from './recovery-state.js';
 import type {
+  ConfigurationEvidence,
+  InvocationBindingRecord,
+  InvocationFact,
+  InvocationFactKind,
+  InvocationFactPayload,
   LLMInstanceAcceptedFactBatch,
   LLMInstanceInvocation,
   LLMInstanceRecoveryState,
   LLMProviderRecoveryState,
 } from './instance-state.js';
+import {
+  cloneConfigurationData,
+  createConfigurationView,
+  createEffectivePolicy,
+  projectConfigurationView,
+  type BoundInvocation,
+  type ConfigurationView,
+  type InvocationCompletionOutcome,
+  type RecordedView,
+} from './configuration-view.js';
 
 export interface RecoveryFailureInput {
   providerId: string;
@@ -39,9 +58,25 @@ export interface RecoveryFailureInput {
   occurredAtMs?: number;
 }
 
-export type LLMRecoveryAdmission =
-  | { kind: 'admitted'; invocationId: string; attemptId: string; factsAccepted: true }
+export type RecoveryOrigin =
+  | Readonly<{ kind: 'invocation'; bound: BoundInvocation }>
+  | Readonly<{ kind: 'management'; view: ConfigurationView }>;
+
+export type BoundAdmission =
+  | { kind: 'admitted'; bound: BoundInvocation; factsAccepted: true }
   | { kind: 'waiting'; schedule: LLMRecoverySchedule; factsAccepted: boolean };
+
+export type LLMRecoveryAdmission = BoundAdmission;
+
+export interface InvocationFactInput {
+  kind: InvocationFactKind;
+  candidateProviderId?: string;
+  providerAttemptId?: string;
+  attemptIndex?: number;
+  requestIds?: readonly string[];
+  payload?: InvocationFactPayload;
+  observedAtMs?: number;
+}
 
 export type RecoveryLedgerSnapshot = InstanceStateSnapshot;
 
@@ -49,6 +84,7 @@ export interface RecoveryLedgerDeps {
   store: InstanceStateStore;
   providerIds: readonly string[];
   operationalIdentities: readonly string[];
+  initialView: ConfigurationView;
   emit(event: LLMEvent): void;
   admission: ProviderAdmission;
   now?: () => number;
@@ -56,21 +92,29 @@ export interface RecoveryLedgerDeps {
 
 export interface RecoveryLedger {
   snapshot(): RecoveryLedgerSnapshot;
+  currentView(): ConfigurationView;
   currentSchedule(): LLMRecoverySchedule;
+  healthFor(bound: BoundInvocation): readonly LLMProviderRecoveryState[];
   canProbe(providerId: string, nowMs: number): boolean;
   subscribeCommits(listener: (context: string) => void): () => void;
-  noteProviderSuccess(providerId: string, nowMs: number, updateSelection: boolean): void;
-  noteAttemptStarted(invocationId: string): void;
-  attemptContext(invocationId: string): { probeOnly: boolean; allowBreakerProbe: boolean; attemptId: string };
-  noteSuccess(invocationId: string, winnerProviderId: string): void;
+  publish(result: InstanceStateCommitResult): void;
+  reloadConfiguration(baseViewId: string, view: ConfigurationView): InstanceStateCommitResult;
+  noteProviderSuccess(
+    origin: RecoveryOrigin,
+    providerId: string,
+    nowMs: number,
+    updateSelection: boolean,
+    fact?: Omit<InvocationFactInput, 'kind' | 'candidateProviderId'>,
+  ): void;
+  noteAttemptStarted(bound: BoundInvocation): void;
+  attemptContext(bound: BoundInvocation): { probeOnly: boolean; allowBreakerProbe: boolean; attemptId: string };
+  noteSuccess(bound: BoundInvocation, winnerProviderId: string): void;
+  recordInvocationFact(bound: BoundInvocation, fact: InvocationFactInput): void;
   inspect(): Promise<LLMRecoverySchedule>;
-  begin(input: { requestKey: string; facts: LLMRecoveryFacts }): Promise<LLMRecoveryAdmission>;
-  finish(
-    invocationId: string,
-    attemptId: string,
-    outcome: 'completed' | 'interrupted' | 'failed',
-  ): Promise<void>;
-  noteFailure(failures: readonly RecoveryFailureInput[]): void;
+  begin(input: { requestKey: string; facts: LLMRecoveryFacts; options?: LLMCallOptions }): Promise<BoundAdmission>;
+  beginBound(input: { requestKey: string; facts: LLMRecoveryFacts; options: LLMCallOptions }): Promise<BoundAdmission>;
+  finish(invocationId: string, attemptId: string, outcome: InvocationCompletionOutcome): Promise<void>;
+  noteFailure(origin: RecoveryOrigin, failures: readonly RecoveryFailureInput[]): void;
 }
 
 interface AcceptedFacts {
@@ -142,6 +186,48 @@ function hasAcceptedFact(
   );
 }
 
+function cloneEvidence(evidence: ConfigurationEvidence): ConfigurationEvidence {
+  return structuredClone(evidence);
+}
+
+function availableProvider(providerId: string, operationalIdentity: string): LLMProviderRecoveryState {
+  return { providerId, operationalIdentity, status: 'available' };
+}
+
+function inheritProvider(
+  candidate: ConfigurationView['candidates'][number],
+  previousProviders: readonly LLMProviderRecoveryState[],
+): LLMProviderRecoveryState {
+  const previous = previousProviders.find(provider => provider.providerId === candidate.providerId);
+  if (previous?.operationalIdentity === candidate.operationalIdentity) return { ...previous };
+  return {
+    ...availableProvider(candidate.providerId, candidate.operationalIdentity),
+    ...(previous?.operationalIdentity !== undefined ? {
+      previousOperationalIdentity: previous.operationalIdentity,
+      operationalChangeReason: 'operational_identity_changed' as const,
+    } : {}),
+  };
+}
+
+function sameConfiguration(recorded: RecordedView, current: ConfigurationView): boolean {
+  if (recorded.maxAttempts !== current.policy.maxAttempts || recorded.retryDelayMs !== current.policy.retryDelayMs) {
+    return false;
+  }
+  if (recorded.candidates.length !== current.candidates.length) return false;
+  return recorded.candidates.every((candidate, index) => {
+    const active = current.candidates[index];
+    return active !== undefined
+      && candidate.providerId === active.providerId
+      && candidate.operationalIdentity === active.operationalIdentity
+      && candidate.ordinal === active.ordinal
+      && candidate.role === active.role
+      && candidate.name === active.name
+      && candidate.model === active.model
+      && candidate.baseTimeoutMs === active.baseTimeoutMs
+      && JSON.stringify(candidate.callDefaults) === JSON.stringify(active.callDefaults);
+  });
+}
+
 export class LLMRecoveryControllerImpl implements RecoveryLedger {
   private readonly instanceId: string;
   private providerIds: readonly string[];
@@ -151,6 +237,7 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
   private readonly emitEvent: RecoveryLedgerDeps['emit'];
   private readonly admission: ProviderAdmission;
   private readonly now: () => number;
+  private activeView: ConfigurationView;
 
   constructor(deps: RecoveryLedgerDeps) {
     this.instanceId = deps.store.snapshot().instanceId;
@@ -160,12 +247,16 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     this.emitEvent = deps.emit;
     this.admission = deps.admission;
     this.now = deps.now ?? Date.now;
-    // Store 已完成旧身份转换；这里只恢复 V5 中仍属于当前实例的在途 invocation。
-    this.recoverInvocationsAfterRestart();
+    this.activeView = deps.initialView;
+    this.activateInitialViewAndRecover(deps.initialView);
   }
 
   snapshot(): RecoveryLedgerSnapshot {
     return this.store.snapshot();
+  }
+
+  currentView(): ConfigurationView {
+    return this.activeView;
   }
 
   canProbe(providerId: string, nowMs: number): boolean {
@@ -178,43 +269,16 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     return () => { this.commitListeners.delete(listener); };
   }
 
-  /** Persist per-entry execution versions before Runtime activates the prepared handles. */
-  reloadProviderIdentities(
-    providerIds: readonly string[],
-    operationalIdentities: readonly string[],
-  ): void {
-    if (operationalIdentities.length !== providerIds.length) {
-      throw new Error('LLM provider and operational identity counts differ');
-    }
-    const current = new Set(providerIds);
-    const providers = this.getProviders()
-      .filter(provider => current.has(provider.providerId))
-      .map(provider => {
-        const index = providerIds.indexOf(provider.providerId);
-        const operationalIdentity = operationalIdentities[index];
-        if (operationalIdentity === undefined) throw new Error(`Missing operational identity for ${provider.providerId}`);
-        if (provider.operationalIdentity === operationalIdentity) return { ...provider };
-        return {
-          providerId: provider.providerId,
-          status: 'available' as const,
-          operationalIdentity,
-          previousOperationalIdentity: provider.operationalIdentity,
-          operationalChangeReason: 'operational_identity_changed' as const,
-        };
-      });
-    const result = this.store.commit('reload_config', {
-      providers: [...providers],
-      recovery: this.getState(),
-    }, { providerIds, operationalIdentities, force: true });
-    if (result.kind === 'failed') {
-      throw new Error('LLM instance state persistence failed during reloadConfig', { cause: result.error });
-    }
-    this.providerIds = [...providerIds];
-    this.operationalIdentities = [...operationalIdentities];
+  publish(result: InstanceStateCommitResult): void {
+    this.store.publish(result);
   }
 
   private getState(): LLMInstanceRecoveryState {
     return this.store.snapshot().recovery;
+  }
+
+  private getEvidence(): ConfigurationEvidence {
+    return this.store.snapshot().configurationEvidence;
   }
 
   private getRevision(): number {
@@ -233,15 +297,79 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     return this.currentSchedule();
   }
 
-  private recoverInvocationsAfterRestart(): void {
-    const state = this.getState();
-    if (state.invocations.length === 0) return;
-    const next = cloneRecovery(state);
+  healthFor(bound: BoundInvocation): readonly LLMProviderRecoveryState[] {
+    return this.healthForView(bound.view.viewId).providers;
+  }
+
+  private healthForView(viewId: string): {
+    kind: 'active' | 'retired';
+    providers: readonly LLMProviderRecoveryState[];
+    view: RecordedView;
+  } {
+    const snapshot = this.store.snapshot();
+    const view = snapshot.configurationEvidence.views.find(candidate => candidate.viewId === viewId);
+    if (!view) throw new Error(`missing configuration view evidence ${viewId}`);
+    if (snapshot.configurationEvidence.activeViewId === viewId) {
+      return { kind: 'active', providers: snapshot.providers, view };
+    }
+    const retired = snapshot.configurationEvidence.retiredHealth.find(candidate => candidate.viewId === viewId);
+    if (!retired) throw new Error(`missing retired health evidence for view ${viewId}`);
+    return { kind: 'retired', providers: retired.providers, view };
+  }
+
+  private candidateFor(view: RecordedView, providerId: string) {
+    const candidate = view.candidates.find(entry => entry.providerId === providerId);
+    if (!candidate) throw new Error(`missing candidate ${providerId} in configuration view ${view.viewId}`);
+    return candidate;
+  }
+
+  private setViewHealth(
+    evidence: ConfigurationEvidence,
+    target: ReturnType<LLMRecoveryControllerImpl['healthForView']>,
+    providers: readonly LLMProviderRecoveryState[],
+  ): LLMProviderRecoveryState[] {
+    if (target.kind === 'active') return [...providers];
+    const retired = evidence.retiredHealth.find(entry => entry.viewId === target.view.viewId);
+    if (!retired) throw new Error(`missing retired health evidence for view ${target.view.viewId}`);
+    retired.providers = structuredClone(providers) as typeof retired.providers;
+    return this.getProviders().map(provider => ({ ...provider }));
+  }
+
+  private activateInitialViewAndRecover(view: ConfigurationView): void {
+    const snapshot = this.store.snapshot();
+    const previousEvidence = snapshot.configurationEvidence;
+    const previousActiveId = previousEvidence.activeViewId;
+    if (previousActiveId !== null && !previousEvidence.views.some(entry => entry.viewId === previousActiveId)) {
+      throw new Error(`missing active configuration view evidence ${previousActiveId}`);
+    }
+    const evidence = cloneEvidence(previousEvidence);
+    const activatingNewView = previousActiveId !== view.viewId;
+    if (activatingNewView && previousActiveId !== null
+      && !evidence.retiredHealth.some(entry => entry.viewId === previousActiveId)) {
+      evidence.retiredHealth.push({
+        viewId: previousActiveId,
+        retiredAtRevision: snapshot.revision + 1,
+        providers: structuredClone(snapshot.providers) as typeof evidence.retiredHealth[number]['providers'],
+      });
+    }
+    if (activatingNewView) evidence.views.push(projectConfigurationView(view, this.now()));
+    evidence.activeViewId = view.viewId;
+    const providers = activatingNewView
+      ? view.candidates.map(candidate => inheritProvider(candidate, snapshot.providers))
+      : snapshot.providers.map(provider => ({ ...provider }));
+
+    const next = cloneRecovery(snapshot.recovery);
     const retained: LLMInstanceInvocation[] = [];
-    let changed = false;
-    for (const invocation of state.invocations) {
+    for (const invocation of next.invocations) {
+      const binding = evidence.invocations.find(entry =>
+        entry.invocationId === invocation.invocationId && entry.attemptId === invocation.attemptId);
+      if (!binding) throw new Error(`missing invocation binding ${invocation.invocationId}/${invocation.attemptId}`);
       if (invocation.started) {
-        changed = true;
+        binding.terminal = { outcome: 'unknown', at: new Date(this.now()).toISOString() };
+        this.appendFact(evidence, binding, {
+          kind: 'unknown',
+          payload: { reason: 'prior_started_unknown' },
+        }, snapshot.revision + 1, this.now());
         this.pushFailure(next, {
           at: new Date(this.now()).toISOString(),
           providerId: 'unknown',
@@ -250,19 +378,94 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
           invocationId: invocation.invocationId,
           attemptId: invocation.attemptId,
         });
-      } else {
-        if (invocation.resumedFromRestart !== true) changed = true;
-        retained.push({ ...invocation, resumedFromRestart: true });
+        continue;
       }
+      if (this.rebuildBound(binding, view) !== undefined) {
+        retained.push({ ...invocation, resumedFromRestart: true });
+        continue;
+      }
+      const reason = binding.binding.kind === 'legacy_unknown'
+        ? 'legacy_binding_missing'
+        : 'configuration_unavailable';
+      binding.terminal = { outcome: 'replaced', at: new Date(this.now()).toISOString() };
+      this.appendFact(evidence, binding, { kind: 'replaced', payload: { reason } }, snapshot.revision + 1, this.now());
     }
     next.invocations = retained;
-    if (changed) this.commitNext(next, 'constructor');
+    this.commitNext(next, 'constructor', providers, evidence);
+    this.activeView = view;
   }
 
-  async begin(input: { requestKey: string; facts: LLMRecoveryFacts }): Promise<LLMRecoveryAdmission> {
+  private rebuildBound(binding: InvocationBindingRecord, current: ConfigurationView): BoundInvocation | undefined {
+    if (binding.binding.kind !== 'bound' || binding.terminal !== undefined) return undefined;
+    const viewId = binding.binding.viewId;
+    const recorded = this.getEvidence().views.find(view => view.viewId === viewId);
+    if (!recorded || !sameConfiguration(recorded, current)) return undefined;
+    const view = createConfigurationView(recorded.viewId, recorded.generation, current.candidates, {
+      maxAttempts: recorded.maxAttempts,
+      retryDelayMs: recorded.retryDelayMs,
+    });
+    return Object.freeze({
+      invocationId: binding.invocationId,
+      attemptId: binding.attemptId,
+      view,
+      effective: cloneConfigurationData(binding.binding.effective),
+      admission: Object.freeze({
+        probeOnly: binding.admission.probeOnly,
+        allowBreakerProbe: binding.admission.allowBreakerProbe,
+      }),
+    });
+  }
+
+  /** Store projection only. Facade activates runtime, then publishes this receipt. */
+  reloadConfiguration(baseViewId: string, view: ConfigurationView): InstanceStateCommitResult {
+    if (baseViewId !== this.activeView.viewId) {
+      throw new Error(`configuration changed during reload preparation (base ${baseViewId}, active ${this.activeView.viewId})`);
+    }
+    const snapshot = this.store.snapshot();
+    const oldView = snapshot.configurationEvidence.views.find(entry => entry.viewId === baseViewId);
+    if (!oldView) throw new Error(`missing active configuration view evidence ${baseViewId}`);
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    evidence.retiredHealth = evidence.retiredHealth.filter(entry => entry.viewId !== baseViewId);
+    evidence.retiredHealth.push({
+      viewId: baseViewId,
+      retiredAtRevision: snapshot.revision + 1,
+      providers: structuredClone(snapshot.providers) as typeof evidence.retiredHealth[number]['providers'],
+    });
+    evidence.views.push(projectConfigurationView(view, this.now()));
+    evidence.activeViewId = view.viewId;
+    const providers = view.candidates.map(candidate => inheritProvider(candidate, snapshot.providers));
+    const result = this.store.commit('reload_config', {
+      providers,
+      recovery: snapshot.recovery,
+      configurationEvidence: evidence,
+    }, {
+      providerIds: view.candidates.map(candidate => candidate.providerId),
+      operationalIdentities: view.candidates.map(candidate => candidate.operationalIdentity),
+      force: true,
+    });
+    if (result.kind !== 'failed') {
+      this.activeView = view;
+      this.providerIds = view.candidates.map(candidate => candidate.providerId);
+      this.operationalIdentities = view.candidates.map(candidate => candidate.operationalIdentity);
+    }
+    return result;
+  }
+
+  async begin(input: { requestKey: string; facts: LLMRecoveryFacts; options?: LLMCallOptions }): Promise<BoundAdmission> {
+    return this.beginBound({ ...input, options: input.options ?? { messages: [] } });
+  }
+
+  async beginBound(input: {
+    requestKey: string;
+    facts: LLMRecoveryFacts;
+    options: LLMCallOptions;
+  }): Promise<BoundAdmission> {
+    // No await occurs before this complete capture and its atomic Store commit.
+    const view = this.activeView;
     const nowMs = this.now();
-    const state = this.getState();
-    const entrySchedule = deriveLLMRecoverySchedule(this.getProviders(), this.getRevision(), this.providerIds);
+    const snapshot = this.store.snapshot();
+    const state = snapshot.recovery;
+    const entrySchedule = deriveLLMRecoverySchedule(snapshot.providers, snapshot.revision, this.providerIds);
     const dedupedIds = dedupeStrings(input.facts.interventionIds);
     const resumableMatches = state.invocations.filter(invocation =>
       invocation.resumedFromRestart === true && !invocation.started && invocation.requestKey === input.requestKey,
@@ -272,6 +475,7 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     }
     const active = resumableMatches[0];
     const next = cloneRecovery(state);
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
     let stateChanged = false;
     const acceptedFacts: AcceptedFacts = { interventionIds: [] };
 
@@ -303,9 +507,14 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     const hasNewFacts = acceptedFacts.interventionIds.length > 0
       || acceptedFacts.configurationRevision !== undefined
       || acceptedFacts.startupId !== undefined;
-    const acceptedBatchRevision = this.getRevision() + 1;
+    const acceptedBatchRevision = snapshot.revision + 1;
 
     if (active) {
+      const record = evidence.invocations.find(entry =>
+        entry.invocationId === active.invocationId && entry.attemptId === active.attemptId);
+      if (!record) throw new Error(`missing invocation binding ${active.invocationId}/${active.attemptId}`);
+      const bound = this.rebuildBound(record, view);
+      if (!bound) throw new Error(`restart binding is no longer rebuildable ${active.invocationId}/${active.attemptId}`);
       next.invocations = next.invocations.map(invocation => invocation.invocationId === active.invocationId
         ? {
             ...invocation,
@@ -323,10 +532,19 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
             allowBreakerProbe: (invocation.allowBreakerProbe ?? false) || hasUserQualification || hasStartupQualification,
           }
         : invocation);
+      record.admission = {
+        ...record.admission,
+        interventionIds: mergeIds(record.admission.interventionIds, acceptedFacts.interventionIds),
+        ...(acceptedFacts.configurationRevision !== undefined
+          ? { configurationRevision: acceptedFacts.configurationRevision } : {}),
+        ...(acceptedFacts.startupId !== undefined ? { startupId: acceptedFacts.startupId } : {}),
+        allowBreakerProbe: bound.admission.allowBreakerProbe || hasUserQualification || hasStartupQualification,
+        revision: acceptedBatchRevision,
+      };
       if (hasNewFacts) {
         next.acceptedFactBatches = appendFactBatch(next, acceptedFacts, active.attemptId, active.invocationId, acceptedBatchRevision);
       }
-      const revision = this.commitNext(next, 'begin');
+      const revision = this.commitNext(next, 'begin', snapshot.providers, evidence, bound);
       if (hasNewFacts) this.emitFactsAccepted(revision, acceptedFacts, active.attemptId, active.invocationId);
       this.emit({
         type: 'recovery_attempt_admitted',
@@ -337,10 +555,10 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
         trigger: 'resumed',
         interventionCount: acceptedFacts.interventionIds.length,
       });
-      return { kind: 'admitted', invocationId: active.invocationId, attemptId: active.attemptId, factsAccepted: true };
+      return { kind: 'admitted', bound, factsAccepted: true };
     }
 
-    const schedule = deriveLLMRecoverySchedule(this.getProviders(), this.getRevision(), this.providerIds);
+    const schedule = deriveLLMRecoverySchedule(snapshot.providers, snapshot.revision, this.providerIds);
     let admitted = false;
     if (schedule.kind === 'ready') admitted = true;
     else if (schedule.kind === 'at') admitted = nowMs >= Date.parse(schedule.resumeAt) || hasUserQualification || hasStartupQualification;
@@ -349,9 +567,13 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     if (!admitted) {
       if (!stateChanged) return { kind: 'waiting', schedule: entrySchedule, factsAccepted: true };
       if (hasNewFacts) next.acceptedFactBatches = appendFactBatch(next, acceptedFacts, undefined, undefined, acceptedBatchRevision);
-      const revision = this.commitNext(next, 'begin');
+      const revision = this.commitNext(next, 'begin', snapshot.providers, evidence);
       if (hasNewFacts) this.emitFactsAccepted(revision, acceptedFacts, undefined, undefined);
-      return { kind: 'waiting', schedule: deriveLLMRecoverySchedule(this.getProviders(), revision, this.providerIds), factsAccepted: true };
+      return {
+        kind: 'waiting',
+        schedule: deriveLLMRecoverySchedule(this.getProviders(), revision, this.providerIds),
+        factsAccepted: true,
+      };
     }
 
     const invocationId = `inv-${newUuid()}`;
@@ -359,6 +581,15 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     const probeOnly = entrySchedule.kind !== 'ready';
     const allowBreakerProbe = hasUserQualification || hasStartupQualification;
     const summary = summarizeAdmission(acceptedFacts, { user: hasUserQualification, startup: hasStartupQualification });
+    const effective = createEffectivePolicy(view, input.options, probeOnly);
+    const bound: BoundInvocation = Object.freeze({
+      invocationId,
+      attemptId,
+      view,
+      effective,
+      admission: Object.freeze({ probeOnly, allowBreakerProbe }),
+    });
+    const predecessor = this.findPredecessor(evidence, input.requestKey);
     next.invocations.push({
       invocationId,
       attemptId,
@@ -372,8 +603,27 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
       probeOnly,
       allowBreakerProbe,
     });
+    evidence.invocations.push({
+      invocationId,
+      attemptId,
+      binding: { kind: 'bound', viewId: view.viewId, effective: cloneConfigurationData(effective) },
+      admission: {
+        requestKey: input.requestKey,
+        triggerKind: summary.kind,
+        ...(summary.id !== undefined ? { triggerId: summary.id } : {}),
+        interventionIds: [...acceptedFacts.interventionIds],
+        ...(acceptedFacts.configurationRevision !== undefined
+          ? { configurationRevision: acceptedFacts.configurationRevision } : {}),
+        ...(acceptedFacts.startupId !== undefined ? { startupId: acceptedFacts.startupId } : {}),
+        probeOnly,
+        allowBreakerProbe,
+        admittedAt: new Date(nowMs).toISOString(),
+        revision: acceptedBatchRevision,
+      },
+      ...(predecessor ? { predecessor } : {}),
+    });
     if (hasNewFacts) next.acceptedFactBatches = appendFactBatch(next, acceptedFacts, attemptId, invocationId, acceptedBatchRevision);
-    const revision = this.commitNext(next, 'begin');
+    const revision = this.commitNext(next, 'begin', snapshot.providers, evidence, bound);
     if (hasNewFacts) this.emitFactsAccepted(revision, acceptedFacts, attemptId, invocationId);
     this.emit({
       type: 'recovery_attempt_admitted',
@@ -384,110 +634,193 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
       trigger: summary.kind,
       interventionCount: acceptedFacts.interventionIds.length,
     });
-    return { kind: 'admitted', invocationId, attemptId, factsAccepted: true };
+    return { kind: 'admitted', bound, factsAccepted: true };
+  }
+
+  private findPredecessor(evidence: ConfigurationEvidence, requestKey: string): InvocationBindingRecord['predecessor'] | undefined {
+    const consumed = new Set(evidence.invocations.flatMap(entry => entry.predecessor
+      ? [`${entry.predecessor.invocationId}/${entry.predecessor.attemptId}`] : []));
+    const matches = evidence.invocations.filter(entry =>
+      entry.admission.requestKey === requestKey
+      && (entry.terminal?.outcome === 'unknown' || entry.terminal?.outcome === 'replaced')
+      && !consumed.has(`${entry.invocationId}/${entry.attemptId}`));
+    if (matches.length > 1) {
+      throw new Error(`multiple restart invocations match requestKey ${requestKey}; refusing to guess`);
+    }
+    const match = matches[0];
+    if (!match || match.terminal === undefined) return undefined;
+    return {
+      invocationId: match.invocationId,
+      attemptId: match.attemptId,
+      reason: match.terminal.outcome === 'unknown'
+        ? 'prior_started_unknown'
+        : match.binding.kind === 'legacy_unknown' ? 'legacy_binding_missing' : 'configuration_unavailable',
+    };
   }
 
   async finish(
     invocationId: string,
     attemptId: string,
-    outcome: 'completed' | 'interrupted' | 'failed',
+    outcome: InvocationCompletionOutcome,
   ): Promise<void> {
-    const state = this.getState();
-    const active = state.invocations.find(invocation => invocation.invocationId === invocationId && invocation.attemptId === attemptId);
+    const snapshot = this.store.snapshot();
+    const active = snapshot.recovery.invocations.find(invocation =>
+      invocation.invocationId === invocationId && invocation.attemptId === attemptId);
     if (!active) {
       this.emit({
         type: 'recovery_attempt_finished', orchestratorInstance: this.instanceId, invocationId,
-        revision: this.getRevision(), attemptId, outcome, accepted: false,
+        revision: snapshot.revision, attemptId, outcome, accepted: false,
       });
       return;
     }
-    const next = cloneRecovery(state);
+    const next = cloneRecovery(snapshot.recovery);
     next.invocations = next.invocations.filter(invocation => invocation.invocationId !== invocationId);
-    const revision = this.commitNext(next, 'finish');
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const binding = evidence.invocations.find(entry =>
+      entry.invocationId === invocationId && entry.attemptId === attemptId);
+    if (!binding) throw new Error(`missing invocation binding ${invocationId}/${attemptId}`);
+    binding.terminal = { outcome, at: new Date(this.now()).toISOString() };
+    if (outcome === 'interrupted') {
+      this.appendFact(evidence, binding, { kind: 'cancelled', payload: { reason: 'interrupted' } }, snapshot.revision + 1, this.now());
+    }
+    this.appendFact(evidence, binding, { kind: 'finished', payload: { reason: outcome } }, snapshot.revision + 1, this.now());
+    const revision = this.commitNext(next, 'finish', snapshot.providers, evidence, { invocationId, attemptId });
     this.emit({
       type: 'recovery_attempt_finished', orchestratorInstance: this.instanceId, invocationId,
       revision, attemptId, outcome, accepted: true,
     });
   }
 
-  attemptContext(invocationId: string): { probeOnly: boolean; allowBreakerProbe: boolean; attemptId: string } {
-    const active = this.getState().invocations.find(invocation => invocation.invocationId === invocationId);
-    if (!active) throw new Error(`unknown recovery invocation ${invocationId}`);
+  attemptContext(bound: BoundInvocation): { probeOnly: boolean; allowBreakerProbe: boolean; attemptId: string } {
     return {
-      probeOnly: active.probeOnly ?? false,
-      allowBreakerProbe: active.allowBreakerProbe ?? false,
-      attemptId: active.attemptId,
+      probeOnly: bound.admission.probeOnly,
+      allowBreakerProbe: bound.admission.allowBreakerProbe,
+      attemptId: bound.attemptId,
     };
   }
 
-  noteProviderSuccess(providerId: string, nowMs: number, updateSelection: boolean): void {
-    const providers = this.getProviders().map(provider => ({ ...provider }));
+  noteProviderSuccess(
+    origin: RecoveryOrigin,
+    providerId: string,
+    nowMs: number,
+    updateSelection: boolean,
+    fact?: Omit<InvocationFactInput, 'kind' | 'candidateProviderId'>,
+  ): void {
+    const snapshot = this.store.snapshot();
+    const viewId = origin.kind === 'invocation' ? origin.bound.view.viewId : origin.view.viewId;
+    const target = this.healthForView(viewId);
+    const candidate = this.candidateFor(target.view, providerId);
+    const providers = target.providers.map(provider => ({ ...provider }));
     const index = providers.findIndex(provider => provider.providerId === providerId);
-    const previous: LLMProviderRecoveryState = index >= 0
-      ? providers[index]!
-      : {
-        providerId,
-        status: 'available',
-        operationalIdentity: this.operationalIdentities[this.providerIds.indexOf(providerId)],
-      };
-    const next = this.admission.recordSuccess(previous, { nowMs, updateSelection });
-    if (index >= 0) providers[index] = next;
-    else providers.push(next);
-    const context = updateSelection ? 'provider_success' : 'probe_provider_health_clear';
-    const result = this.store.commit(context, {
-      providers,
-      recovery: this.getState(),
-    }, { providerIds: this.providerIds });
-    if (result.kind === 'failed') {
-      throw new Error('LLM instance state persistence failed during provider success', { cause: result.error });
+    if (index < 0) throw new Error(`missing health evidence for ${providerId} in view ${viewId}`);
+    const previous = providers[index]!;
+    if (previous.operationalIdentity !== candidate.operationalIdentity) {
+      throw new Error(`operational identity mismatch for ${providerId} in view ${viewId}`);
     }
-    if (updateSelection) this.notifyCommit(context);
+    providers[index] = this.admission.recordSuccess(previous, { nowMs, updateSelection });
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const activeProviders = this.setViewHealth(evidence, target, providers);
+    if (origin.kind === 'invocation' && fact) {
+      const binding = this.bindingFor(evidence, origin.bound);
+      this.appendFact(evidence, binding, {
+        ...fact,
+        kind: 'success',
+        candidateProviderId: providerId,
+        observedAtMs: fact.observedAtMs ?? nowMs,
+      }, snapshot.revision + 1, nowMs);
+    }
+    const context = updateSelection ? 'provider_success' : 'probe_provider_health_clear';
+    this.commitNext(this.getState(), context, activeProviders, evidence,
+      origin.kind === 'invocation' ? origin.bound : undefined);
+    if (target.kind === 'active' && updateSelection) this.notifyCommit(context);
   }
 
-  noteAttemptStarted(invocationId: string): void {
-    const state = this.getState();
-    const active = state.invocations.find(invocation => invocation.invocationId === invocationId);
+  noteAttemptStarted(bound: BoundInvocation): void {
+    const snapshot = this.store.snapshot();
+    const active = snapshot.recovery.invocations.find(invocation =>
+      invocation.invocationId === bound.invocationId && invocation.attemptId === bound.attemptId);
     if (!active || active.started) return;
-    const next = cloneRecovery(state);
-    next.invocations = next.invocations.map(invocation => invocation.invocationId === invocationId
-      ? { ...invocation, started: true, startedAt: new Date(this.now()).toISOString() }
-      : invocation);
-    this.commitNext(next, 'noteAttemptStarted');
+    const next = cloneRecovery(snapshot.recovery);
+    next.invocations = next.invocations.map(invocation =>
+      invocation.invocationId === bound.invocationId && invocation.attemptId === bound.attemptId
+        ? { ...invocation, started: true, startedAt: new Date(this.now()).toISOString() }
+        : invocation);
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const binding = this.bindingFor(evidence, bound);
+    this.appendFact(evidence, binding, { kind: 'attempt_started' }, snapshot.revision + 1, this.now());
+    this.commitNext(next, 'noteAttemptStarted', snapshot.providers, evidence, bound);
   }
 
-  noteSuccess(invocationId: string, _winnerProviderId: string): void {
-    const active = this.getState().invocations.find(invocation => invocation.invocationId === invocationId);
-    const revision = this.getRevision();
-    const schedule = deriveLLMRecoverySchedule(this.getProviders(), revision, this.providerIds);
+  noteSuccess(bound: BoundInvocation, _winnerProviderId: string): void {
+    const snapshot = this.store.snapshot();
+    if (snapshot.configurationEvidence.activeViewId !== bound.view.viewId) return;
+    const schedule = deriveLLMRecoverySchedule(snapshot.providers, snapshot.revision, this.providerIds);
     if (schedule.kind === 'ready') {
       this.emit({
-        type: 'recovery_ready', orchestratorInstance: this.instanceId, invocationId,
-        ...(active ? { attemptId: active.attemptId } : {}), revision, reason: 'success',
+        type: 'recovery_ready', orchestratorInstance: this.instanceId, invocationId: bound.invocationId,
+        attemptId: bound.attemptId, revision: snapshot.revision, reason: 'success',
       });
     }
   }
 
-  noteFailure(failures: readonly RecoveryFailureInput[]): void {
+  recordInvocationFact(bound: BoundInvocation, fact: InvocationFactInput): void {
+    const snapshot = this.store.snapshot();
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const binding = this.bindingFor(evidence, bound);
+    const observedAtMs = fact.observedAtMs ?? this.now();
+    const factId = this.factId(binding, fact);
+    if (evidence.facts.some(entry => entry.factId === factId)) return;
+    this.appendFact(evidence, binding, fact, snapshot.revision + 1, observedAtMs);
+    this.commitNext(snapshot.recovery, 'invocation_fact', snapshot.providers, evidence, bound);
+  }
+
+  noteFailure(origin: RecoveryOrigin, failures: readonly RecoveryFailureInput[]): void {
+    if (failures.length === 0) return;
+    const snapshot = this.store.snapshot();
+    const viewId = origin.kind === 'invocation' ? origin.bound.view.viewId : origin.view.viewId;
+    const target = this.healthForView(viewId);
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const binding = origin.kind === 'invocation' ? this.bindingFor(evidence, origin.bound) : undefined;
+    if (binding) {
+      for (const failure of failures) {
+        this.appendFact(evidence, binding, {
+          kind: failure.errorClass === 'abort' ? 'cancelled' : 'failure',
+          candidateProviderId: failure.providerId,
+          attemptIndex: failure.attemptIndex,
+          ...(failure.attemptIndex !== undefined
+            ? { providerAttemptId: `${binding.attemptId}:attempt:${failure.attemptIndex}` } : {}),
+          payload: {
+            error: {
+              class: failure.errorClass,
+              message: failure.message,
+              ...(failure.providerLabel !== undefined ? { providerLabel: failure.providerLabel } : {}),
+              ...(failure.retryAfterSec !== undefined ? { retryAfterSec: failure.retryAfterSec } : {}),
+              ...(failure.resetAtMs !== undefined ? { resetAtMs: failure.resetAtMs } : {}),
+              ...(failure.localSkip !== undefined ? { localSkip: failure.localSkip } : {}),
+              occurredAtMs: failure.occurredAtMs ?? this.now(),
+            },
+          },
+          observedAtMs: failure.occurredAtMs,
+        }, snapshot.revision + 1, failure.occurredAtMs ?? this.now());
+      }
+    }
+
     const realFailures = failures.filter(failure => failure.localSkip !== true
       && failure.errorClass !== 'abort' && failure.errorClass !== 'context_exceeded');
-    if (realFailures.length === 0) return;
-    const next = cloneRecovery(this.getState());
-    const providers = this.getProviders().map(provider => ({ ...provider }));
+    const next = cloneRecovery(snapshot.recovery);
+    const providers = target.providers.map(provider => ({ ...provider }));
     let lastErrorClass = 'unknown';
-
     for (const failure of realFailures) {
       lastErrorClass = failure.errorClass;
       const nowMs = failure.occurredAtMs ?? this.now();
-      const nowIso = new Date(nowMs).toISOString();
+      const candidate = this.candidateFor(target.view, failure.providerId);
       const index = providers.findIndex(provider => provider.providerId === failure.providerId);
-      const previous: LLMProviderRecoveryState = index >= 0
-        ? providers[index]!
-        : {
-          providerId: failure.providerId,
-          status: 'available',
-          operationalIdentity: this.operationalIdentities[this.providerIds.indexOf(failure.providerId)],
-        };
-      const nextProvider = this.admission.recordFailure(previous, {
+      if (index < 0) throw new Error(`missing health evidence for ${failure.providerId} in view ${viewId}`);
+      const previous = providers[index]!;
+      if (previous.operationalIdentity !== candidate.operationalIdentity) {
+        throw new Error(`operational identity mismatch for ${failure.providerId} in view ${viewId}`);
+      }
+      providers[index] = this.admission.recordFailure(previous, {
         errorClass: failure.errorClass,
         message: failure.message,
         occurredAtMs: nowMs,
@@ -495,10 +828,8 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
         ...(failure.retryAfterSec !== undefined ? { retryAfterSec: failure.retryAfterSec } : {}),
         ...(failure.resetAtMs !== undefined ? { resetAtMs: failure.resetAtMs } : {}),
       });
-      if (index >= 0) providers[index] = nextProvider;
-      else providers.push(nextProvider);
       this.pushFailure(next, {
-        at: nowIso,
+        at: new Date(nowMs).toISOString(),
         providerId: failure.providerId,
         errorClass: failure.errorClass,
         message: failure.message,
@@ -509,9 +840,12 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
         ...(failure.configRevision !== undefined ? { configRevision: failure.configRevision } : {}),
       });
     }
-
+    if (realFailures.length === 0 && !binding) return;
+    const activeProviders = this.setViewHealth(evidence, target, providers);
+    const revision = this.commitNext(next, 'noteFailure', activeProviders, evidence,
+      origin.kind === 'invocation' ? origin.bound : undefined);
+    if (target.kind === 'retired' || realFailures.length === 0) return;
     const first = realFailures[0];
-    const revision = this.commitNext(next, 'noteFailure', providers);
     const schedule = deriveLLMRecoverySchedule(providers, revision, this.providerIds);
     this.emit({
       type: 'recovery_scheduled', orchestratorInstance: this.instanceId,
@@ -525,6 +859,83 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
       failureCount: next.failures.length,
     });
     this.notifyCommit('noteFailure');
+  }
+
+  private bindingFor(evidence: ConfigurationEvidence, bound: BoundInvocation): InvocationBindingRecord {
+    const binding = evidence.invocations.find(entry =>
+      entry.invocationId === bound.invocationId && entry.attemptId === bound.attemptId);
+    if (!binding) throw new Error(`missing invocation binding ${bound.invocationId}/${bound.attemptId}`);
+    if (binding.binding.kind !== 'bound' || binding.binding.viewId !== bound.view.viewId) {
+      throw new Error(`invocation binding view mismatch ${bound.invocationId}/${bound.attemptId}`);
+    }
+    return binding;
+  }
+
+  private factId(binding: InvocationBindingRecord, fact: InvocationFactInput): string {
+    const providerAttempt = fact.providerAttemptId
+      ?? (fact.attemptIndex !== undefined ? `${binding.attemptId}:attempt:${fact.attemptIndex}` : undefined);
+    const invocationScope = providerAttempt ?? [
+      'invocation',
+      fact.candidateProviderId ?? 'none',
+      fact.observedAtMs ?? 'unclocked',
+      JSON.stringify(fact.payload ?? {}),
+    ].join(':');
+    return [
+      binding.invocationId,
+      binding.attemptId,
+      invocationScope,
+      fact.kind,
+    ].join(':');
+  }
+
+  private appendFact(
+    evidence: ConfigurationEvidence,
+    binding: InvocationBindingRecord,
+    fact: InvocationFactInput,
+    revision: number,
+    observedAtMs: number,
+  ): void {
+    const factId = this.factId(binding, fact);
+    if (evidence.facts.some(entry => entry.factId === factId)) return;
+    const target = binding.binding.kind === 'bound'
+      ? (() => {
+        const viewId = binding.binding.kind === 'bound' ? binding.binding.viewId : undefined;
+        const view = evidence.views.find(entry => entry.viewId === viewId);
+        if (!view) throw new Error(`missing configuration view evidence ${viewId}`);
+        if (evidence.activeViewId === viewId) return { kind: 'active' as const, view };
+        if (!evidence.retiredHealth.some(entry => entry.viewId === viewId)) {
+          throw new Error(`missing retired health evidence for view ${viewId}`);
+        }
+        return { kind: 'retired' as const, view };
+      })()
+      : undefined;
+    const candidateProviderId = fact.candidateProviderId;
+    let candidate: InvocationFact['candidate'];
+    if (candidateProviderId !== undefined) {
+      if (!target) throw new Error(`legacy invocation ${binding.invocationId} has no candidate health target`);
+      const recorded = this.candidateFor(target.view, candidateProviderId);
+      candidate = {
+        providerId: recorded.providerId,
+        operationalIdentity: recorded.operationalIdentity,
+      };
+    }
+    evidence.facts.push({
+      factId,
+      invocationId: binding.invocationId,
+      attemptId: binding.attemptId,
+      ...(binding.binding.kind === 'bound' ? { viewId: binding.binding.viewId } : {}),
+      kind: fact.kind,
+      observedAt: new Date(observedAtMs).toISOString(),
+      revision,
+      ...(candidate ? { candidate } : {}),
+      ...(fact.providerAttemptId !== undefined ? { providerAttemptId: fact.providerAttemptId } : {}),
+      ...(fact.attemptIndex !== undefined ? { attemptIndex: fact.attemptIndex } : {}),
+      ...(fact.requestIds !== undefined ? { requestIds: [...fact.requestIds] } : {}),
+      ...(fact.payload !== undefined ? { payload: cloneConfigurationData(fact.payload) } : {}),
+      healthTarget: target
+        ? { kind: target.kind }
+        : { kind: 'none', reason: binding.binding.kind === 'legacy_unknown' ? binding.binding.reason : 'missing_view' },
+    });
   }
 
   private notifyCommit(context: string): void {
@@ -554,24 +965,49 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
   private commitNext(
     next: LLMInstanceRecoveryState,
     context: string,
-    providers?: readonly LLMProviderRecoveryState[],
+    providers: readonly LLMProviderRecoveryState[],
+    evidence: ConfigurationEvidence,
+    publicationTarget?: { invocationId: string; attemptId: string },
   ): number {
-    try {
-      const result = this.store.commit(context, {
-        providers: [...(providers ?? this.getProviders())],
-        recovery: next,
-      }, { providerIds: this.providerIds });
-      if (result.kind === 'failed') {
-        throw new Error(`LLM instance state persistence failed during ${context}`, { cause: result.error });
+    const result = this.store.commit(context, {
+      providers: [...providers],
+      recovery: next,
+      configurationEvidence: evidence,
+    }, { providerIds: this.providerIds, operationalIdentities: this.operationalIdentities });
+    if (result.kind === 'failed') {
+      const persistenceError = new Error(`LLM instance state persistence failed during ${context}`, { cause: result.error });
+      let publicationError: unknown;
+      try {
+        this.store.publish(result);
+      } catch (error) {
+        publicationError = error;
       }
-      return result.revision;
+      try {
+        this.emit({
+          type: 'recovery_state_write_failed', orchestratorInstance: this.instanceId,
+          reason: formatErr(persistenceError), context,
+        });
+      } catch (eventError) {
+        throw new AggregateError(
+          [persistenceError, ...(publicationError === undefined ? [] : [publicationError]), eventError],
+          `LLM persistence and failure publication failed during ${context}`,
+          { cause: persistenceError },
+        );
+      }
+      if (publicationError !== undefined) {
+        throw new AggregateError([persistenceError, publicationError],
+          `LLM persistence and Store notification failed during ${context}`, { cause: persistenceError });
+      }
+      throw persistenceError;
+    }
+    // Committed degraded receipts are successful commits; never reclassify them as failed.
+    try {
+      this.store.publish(result);
     } catch (error) {
-      this.emit({
-        type: 'recovery_state_write_failed', orchestratorInstance: this.instanceId,
-        reason: formatErr(error), context,
-      });
+      if (publicationTarget) this.recordPublicationFailure(publicationTarget, context, error);
       throw error;
     }
+    return result.revision;
   }
 
   private emitFactsAccepted(
@@ -590,8 +1026,48 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     });
   }
 
+  private recordPublicationFailure(
+    target: { invocationId: string; attemptId: string },
+    eventType: string,
+    publicationError: unknown,
+  ): void {
+    const snapshot = this.store.snapshot();
+    const evidence = cloneEvidence(snapshot.configurationEvidence);
+    const binding = evidence.invocations.find(entry =>
+      entry.invocationId === target.invocationId && entry.attemptId === target.attemptId);
+    if (!binding) return;
+    try {
+      this.appendFact(evidence, binding, {
+        kind: 'publication_failure',
+        payload: { eventType, reason: formatErr(publicationError) },
+      }, snapshot.revision + 1, this.now());
+      const result = this.store.commit('publication_failure', {
+        providers: [...snapshot.providers],
+        recovery: snapshot.recovery,
+        configurationEvidence: evidence,
+      }, { providerIds: this.providerIds, operationalIdentities: this.operationalIdentities });
+      if (result.kind === 'failed') throw result.error;
+      this.store.publish(result);
+    } catch (saveError) {
+      throw new AggregateError([publicationError, saveError],
+        'LLM observation and publication-failure persistence both failed', { cause: publicationError });
+    }
+  }
+
   private emit(event: LLMEvent): void {
-    this.emitEvent(event);
+    try {
+      this.emitEvent(event);
+    } catch (error) {
+      if ('invocationId' in event && typeof event.invocationId === 'string'
+        && 'attemptId' in event && typeof event.attemptId === 'string') {
+        this.recordPublicationFailure(
+          { invocationId: event.invocationId, attemptId: event.attemptId },
+          event.type,
+          error,
+        );
+      }
+      throw error;
+    }
   }
 }
 

@@ -53,7 +53,7 @@ function wrapAtomic(fs: FileSystem, write: (original: () => AtomicWriteResult) =
 }
 
 describe('InstanceStateStore commits', () => {
-  it('owns revision, persists candidates atomically and reloads the same V4', async () => {
+  it('owns revision, persists candidates atomically and reloads the same V5', async () => {
     const f = await fixture();
     const store = f.makeStore();
     const loaded = store.load();
@@ -64,7 +64,8 @@ describe('InstanceStateStore commits', () => {
       providers: [{ providerId: 'entry:a', status: 'available', lastSuccessAt: 10, cacheValidUntil: 20 }],
       recovery: loaded.recovery,
     });
-    expect(committed).toEqual({ kind: 'durable', revision: 1 });
+    store.publish(committed);
+    expect(committed).toEqual({ kind: 'durable', revision: 1, notifications: [] });
     expect(store.revision).toBe(1);
     expect(store.state.providers[0]).toMatchObject({ providerId: 'entry:a', lastSuccessAt: 10 });
     const snapshot = store.snapshot();
@@ -88,7 +89,7 @@ describe('InstanceStateStore commits', () => {
     expect(store.commit('unchanged', {
       providers: store.state.providers,
       recovery: store.state.recovery,
-    })).toEqual({ kind: 'unchanged', revision: 1 });
+    })).toEqual({ kind: 'unchanged', revision: 1, notifications: [] });
 
     expect(f.makeStore().load()).toEqual(store.state);
   });
@@ -107,6 +108,7 @@ describe('InstanceStateStore commits', () => {
       providers: [{ providerId: 'entry:a', status: 'waiting', retryAt: 1_000 }],
       recovery: before.recovery,
     });
+    store.publish(result);
     expect(result).toMatchObject({ kind: 'failed', error: { message: 'injected rename failure' } });
     expect(store.state).toEqual(before);
     expect(store.revision).toBe(0);
@@ -138,6 +140,7 @@ describe('InstanceStateStore commits', () => {
         providers: [{ providerId: 'entry:a', status: 'available' }],
         recovery: store.state.recovery,
       });
+      store.publish(result);
       expect(result).toMatchObject({ kind: durability, revision: 1 });
       expect(result.kind).not.toBe('failed');
       expect(store.state.providers).toHaveLength(1);
@@ -154,7 +157,7 @@ describe('InstanceStateStore commits', () => {
     expect(state).toMatchObject({ schema_version: 5, revision: 0 });
     expect(store.commit('ephemeral', {
       providers: [{ providerId: 'entry:a', status: 'available' }], recovery: state.recovery,
-    })).toEqual({ kind: 'ephemeral', revision: 1 });
+    })).toEqual({ kind: 'ephemeral', revision: 1, notifications: [] });
     expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe('{not valid durable json');
   });
 });

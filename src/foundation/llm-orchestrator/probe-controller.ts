@@ -223,7 +223,8 @@ export class LLMProbeController {
 
   private async runProbe(): Promise<LLMProbeResult> {
     const probedAtMs = Date.now();
-    const generation = this.runtime.configGeneration();
+    const view = this.runtime.currentView();
+    const generation = view.generation;
     const target = this.pickProbeTarget();
     if (!target) {
       return {
@@ -268,7 +269,7 @@ export class LLMProbeController {
       if (!this.closed && generation === this.runtime.configGeneration()) {
         const currentFailureAt = this.providerState(this.ledger.snapshot(), target.identity)?.lastError?.at;
         if (currentFailureAt === failureObservedAt) {
-          this.ledger.noteProviderSuccess(target.identity, Date.now(), false);
+          this.ledger.noteProviderSuccess({ kind: 'management', view }, target.identity, Date.now(), false);
         }
       }
       return { ok: true, provider: target.adapter.name, probedAtMs };
@@ -296,7 +297,7 @@ export class LLMProbeController {
       }
       if (!this.closed && generation === this.runtime.configGeneration()
         && errorClass !== 'context_exceeded' && errorClass !== 'abort') {
-        this.ledger.noteFailure([{
+        this.ledger.noteFailure({ kind: 'management', view }, [{
           providerId: target.identity,
           providerLabel: target.adapter.name,
           configRevision: generation,
