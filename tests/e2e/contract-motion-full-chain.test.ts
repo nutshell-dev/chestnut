@@ -38,6 +38,11 @@ vi.mock('../../src/core/contract/verifier-job.js', async (importOriginal) => {
   };
 });
 
+vi.mock('fs/promises', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('fs/promises')>();
+  return { ...mod, rm: vi.fn(mod.rm), mkdir: vi.fn(mod.mkdir) };
+});
+
 vi.mock('../helpers/wait-for-file.js', async (importOriginal) => {
   const mod = await importOriginal<typeof import('../helpers/wait-for-file.js')>();
   return { ...mod, waitForPathExists: vi.fn(mod.waitForPathExists) };
@@ -49,17 +54,40 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
   let manager: ContractSystem;
   let nodeFs: NodeFileSystem;
   let auditHelper: AuditEmitterHelper;
+  let ownsCaseDirectory = false;
+
+  async function prepareCaseDirectory(dir: string, caseClawDir: string): Promise<void> {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.mkdir(caseClawDir, { recursive: true });
+  }
+
+  async function cleanupCaseDirectory(dir: string | undefined): Promise<void> {
+    const errors: unknown[] = [];
+    try {
+      if (dir !== undefined) await fs.rm(dir, { recursive: true, force: true });
+    } catch (error) {
+      errors.push(error);
+    }
+    try {
+      vi.restoreAllMocks();
+    } catch (error) {
+      errors.push(error);
+    }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'case cleanup failed');
+  }
 
   beforeEach(async () => {
+    ownsCaseDirectory = false;
     vi.restoreAllMocks();
     mockRunContractVerifier.mockReset();
     vi.mocked(waitForPathExists).mockClear();
 
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     testDir = path.join(os.tmpdir(), `.test-contract-motion-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
+    ownsCaseDirectory = true;
     clawDir = path.join(testDir, 'claws', 'test-claw');
-    await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
-    await fs.mkdir(clawDir, { recursive: true });
+    await prepareCaseDirectory(testDir, clawDir);
 
     nodeFs = new NodeFileSystem({ baseDir: clawDir });
     // phase 361: event-driven audit emitter 替原 setTimeout poll loop
@@ -78,8 +106,11 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
   });
 
   afterEach(async () => {
-    await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
-    vi.restoreAllMocks();
+    try {
+      await cleanupCaseDirectory(ownsCaseDirectory ? testDir : undefined);
+    } finally {
+      ownsCaseDirectory = false;
+    }
   });
 
   async function setupPromptFile(contractId: string) {
@@ -247,4 +278,60 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
     expect(waitForPathExists).toHaveBeenCalledTimes(2);
   });
 
+  it('G01: preparation rejects with the original rm error without calling mkdir', async () => {
+    const cause = Object.assign(new Error('preparation rm failed'), { code: 'EACCES' });
+    vi.mocked(fs.mkdir).mockClear();
+    vi.mocked(fs.rm).mockRejectedValueOnce(cause);
+
+    await expect(prepareCaseDirectory(
+      path.join(testDir, 'prepare-rm-failure'),
+      path.join(testDir, 'prepare-rm-failure', 'claws', 'test-claw'),
+    )).rejects.toBe(cause);
+    expect(fs.mkdir).not.toHaveBeenCalled();
+  });
+
+  it('G02/G05: an unallocated directory does not rm a previous path and still restores mocks', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    vi.mocked(fs.rm).mockClear();
+
+    await expect(cleanupCaseDirectory(undefined)).resolves.toBeUndefined();
+    expect(fs.rm).not.toHaveBeenCalled();
+    expect(vi.isMockFunction(Math.random)).toBe(false);
+  });
+
+  it('G03: cleanup preserves the rm error and still restores mocks', async () => {
+    const cause = Object.assign(new Error('cleanup rm failed'), { code: 'EIO' });
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    vi.mocked(fs.rm).mockRejectedValueOnce(cause);
+
+    await expect(cleanupCaseDirectory(testDir)).rejects.toBe(cause);
+    expect(vi.isMockFunction(Math.random)).toBe(false);
+  });
+
+  it('G04: cleanup aggregates rm and restore errors in order without losing identity', async () => {
+    const rmError = new Error('same cleanup failure message');
+    const restoreError = new Error('same cleanup failure message');
+    const restore = vi.restoreAllMocks.bind(vi);
+    vi.mocked(fs.rm).mockRejectedValueOnce(rmError);
+    vi.spyOn(vi, 'restoreAllMocks').mockImplementationOnce(() => { throw restoreError; });
+
+    try {
+      let caught: unknown;
+      try {
+        await cleanupCaseDirectory(testDir);
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toHaveLength(2);
+      expect((caught as AggregateError).errors[0]).toBe(rmError);
+      expect((caught as AggregateError).errors[1]).toBe(restoreError);
+    } finally {
+      restore();
+    }
+  });
+
+  it('G05: cleanup keeps force semantics for a directory that does not exist', async () => {
+    await expect(cleanupCaseDirectory(path.join(testDir, 'absent'))).resolves.toBeUndefined();
+  });
 });
