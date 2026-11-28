@@ -11,7 +11,7 @@ import { createMotionAddons } from '../../src/assembly/motion-addons.js';
 import { createAssemblyRollback } from '../../src/assembly/rollback.js';
 import type { CoreInfraOutput } from '../../src/assembly/core-infrastructure.js';
 import { assembleConfigApplication } from '../../src/assembly/llm-orchestrator-config.js';
-import type { LLMDurableConfigSnapshot } from '../../src/core/llm-configuration/index.js';
+import { snapshotLLMDurableConfig } from '../../src/core/llm-configuration/index.js';
 import type { BusinessSysOutput } from '../../src/assembly/business-systems.js';
 import { createClawTopology } from '../../src/core/claw-topology/topology.js';
 import { CONTRACT_ACTIVE_DIR } from '../../src/core/contract/dirs.js';
@@ -41,24 +41,25 @@ import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 
 function llmApplication(fs: FileSystem) {
-  const snapshot: LLMDurableConfigSnapshot = {
-    savedRevision: '1',
-    config: {
-      primary: {
-        entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
-        input: {
-          providerId: 'mock', model: 'mock', apiFormat: 'anthropic',
-          authentication: { kind: 'api_key', value: 'unused' },
-        },
-        callDefaults: {},
-      },
-      fallbacks: [],
-      retry: { maxAttempts: 1, delayMs: 0 },
+  const raw = {
+    primary: {
+      entry_id: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+      provider_id: 'custom:anthropic',
+      api_format: 'anthropic',
+      auth_profile: 'api_key',
+      api_key: 'unused',
+      model: 'mock',
+      base_url: 'https://provider.example.test',
     },
-    scope: { workspaceRevision: 1, primarySource: 'workspace', documentSource: 'document' },
-    credentials: [], auth: [], credentialFacts: {},
-    identity: 'stable', operationalIdentity: 'operational', applyIdentity: 'apply',
-  };
+    retry_attempts: 1,
+    retry_delay_ms: 0,
+  } as const;
+  const global = buildTestGlobalConfig({ llm: raw });
+  const snapshot = snapshotLLMDurableConfig({
+    ...global,
+    raw,
+    revision: { id: '1', revision: 1 },
+  });
   return assembleConfigApplication(snapshot, {
     events: { emit: () => {} },
     providerFactory: { create: () => { throw new Error('unused'); } },

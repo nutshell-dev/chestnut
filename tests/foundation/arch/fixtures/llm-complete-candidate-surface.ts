@@ -18,6 +18,7 @@ import {
 } from '../../../../src/core/runtime/index.js';
 import {
   assembleConfigApplication,
+  type AssembledConfigApplication,
   type AssembledConfigApplicationPort,
   type DurableOrchestratorAssemblyDeps,
 } from '../../../../src/assembly/llm-orchestrator-config.js';
@@ -80,16 +81,72 @@ createDurableLLMOrchestrator({ ...durableConfig, lifecycle: { mode: 'ephemeral' 
 durableOwner.reloadConfig({ ...durableConfig, lifecycle: { mode: 'ephemeral' } });
 
 // T3: production Assembly accepts only applications minted by the durable snapshot mapper.
-declare const durableSnapshot: LLMDurableConfigSnapshot;
+declare const firstSnapshot: LLMDurableConfigSnapshot;
+declare const secondSnapshot: LLMDurableConfigSnapshot;
 declare const durableDeps: DurableOrchestratorAssemblyDeps;
 declare const productionOptions: Omit<CreateRuntimeOptions, 'configApplication'>;
-const snapshotApplication = assembleConfigApplication(durableSnapshot, durableDeps);
+const firstApplication = assembleConfigApplication(firstSnapshot, durableDeps);
+const secondApplication = assembleConfigApplication(secondSnapshot, durableDeps);
+// @ts-expect-error L4 config cannot be replaced while keeping the first snapshot identities.
+assembleConfigApplication({ ...firstSnapshot, config: secondSnapshot.config }, durableDeps);
+
+const snapshotPublicProjection: Pick<LLMDurableConfigSnapshot, keyof LLMDurableConfigSnapshot> = {
+  config: firstSnapshot.config,
+  savedRevision: firstSnapshot.savedRevision,
+  applyIdentity: firstSnapshot.applyIdentity,
+  operationalIdentity: firstSnapshot.operationalIdentity,
+  scope: firstSnapshot.scope,
+  identity: firstSnapshot.identity,
+  auth: firstSnapshot.auth,
+  credentials: firstSnapshot.credentials,
+  credentialFacts: firstSnapshot.credentialFacts,
+};
+const acceptedSnapshotProjection: Pick<LLMDurableConfigSnapshot, keyof LLMDurableConfigSnapshot> = snapshotPublicProjection;
+void acceptedSnapshotProjection;
+// @ts-expect-error A complete public projection still lacks the snapshot owner's private state.
+assembleConfigApplication(snapshotPublicProjection, durableDeps);
+
+const applicationPublicProjection: Pick<AssembledConfigApplication, keyof AssembledConfigApplication> = {
+  config: firstApplication.config,
+  savedRevision: firstApplication.savedRevision,
+  applyIdentity: firstApplication.applyIdentity,
+  operationalIdentity: firstApplication.operationalIdentity,
+};
+const acceptedApplicationProjection: Pick<AssembledConfigApplication, keyof AssembledConfigApplication> = applicationPublicProjection;
+void acceptedApplicationProjection;
+// @ts-expect-error A complete public projection cannot manufacture a production application.
+const projectedApplication: AssembledConfigApplication = applicationPublicProjection;
+void projectedApplication;
+
+const projectedApplicationPort: AssembledConfigApplicationPort = {
+  // @ts-expect-error A complete public projection cannot enter the production port either.
+  initial: applicationPublicProjection,
+  load: async () => firstApplication,
+  reload: config => durableOwner.reloadConfig(config),
+};
+void projectedApplicationPort;
+
+const validApplication: AssembledConfigApplication = firstApplication;
+void validApplication;
+const mixedApplication = { ...firstApplication, config: secondApplication.config };
+// @ts-expect-error A spread cannot manufacture a production application.
+const forgedMixedApplication: AssembledConfigApplication = mixedApplication;
+void forgedMixedApplication;
+
 const snapshotApplicationPort: AssembledConfigApplicationPort = {
-  initial: snapshotApplication,
-  load: async () => snapshotApplication,
+  initial: firstApplication,
+  load: async () => secondApplication,
   reload: config => durableOwner.reloadConfig(config),
 };
 createRuntime({ ...productionOptions, configApplication: snapshotApplicationPort });
+
+const mixedLoadApplicationPort: AssembledConfigApplicationPort = {
+  initial: firstApplication,
+  // @ts-expect-error The production port load cannot return an application assembled by spread.
+  load: async () => mixedApplication,
+  reload: config => durableOwner.reloadConfig(config),
+};
+void mixedLoadApplicationPort;
 
 const literalApplication: RuntimeConfigApplication = {
   config: durableConfig,
@@ -102,15 +159,15 @@ const literalApplicationPort: RuntimeConfigApplicationPort = {
   load: async () => literalApplication,
   reload: config => durableOwner.reloadConfig(config),
 };
-// @ts-expect-error A structurally complete literal cannot forge the Assembly private brand.
+// @ts-expect-error A structurally complete literal cannot forge the Assembly private state.
 const forgedApplicationPort: AssembledConfigApplicationPort = literalApplicationPort;
 void forgedApplicationPort;
 
-const { applyIdentity: omittedApplyIdentity, ...snapshotWithoutApplyIdentity } = durableSnapshot;
+const { applyIdentity: omittedApplyIdentity, ...snapshotWithoutApplyIdentity } = firstSnapshot;
 void omittedApplyIdentity;
 // @ts-expect-error Production mapping requires the complete apply summary.
 assembleConfigApplication(snapshotWithoutApplyIdentity, durableDeps);
-const { savedRevision: omittedSavedRevision, ...snapshotWithoutSavedRevision } = durableSnapshot;
+const { savedRevision: omittedSavedRevision, ...snapshotWithoutSavedRevision } = firstSnapshot;
 void omittedSavedRevision;
 // @ts-expect-error Production mapping requires the saved revision from the same snapshot.
 assembleConfigApplication(snapshotWithoutSavedRevision, durableDeps);

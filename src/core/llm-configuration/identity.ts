@@ -74,7 +74,7 @@ export interface LLMConfigSnapshot {
 
 type ResolvedDurableCandidate = LLMResolvedProviderCandidate & { readonly entryId: string };
 
-export type LLMDurableConfigSnapshot = Omit<LLMConfigSnapshot, 'config'> & Readonly<{
+type DurableSnapshotData = Omit<LLMConfigSnapshot, 'config'> & Readonly<{
   /** The saved revision read from the exact same global configuration object. */
   savedRevision: string;
   config: Omit<LLMResolvedConfiguration, 'primary' | 'fallbacks'> & Readonly<{
@@ -82,6 +82,40 @@ export type LLMDurableConfigSnapshot = Omit<LLMConfigSnapshot, 'config'> & Reado
     fallbacks: readonly ResolvedDurableCandidate[];
   }>;
 }>;
+
+/** Only this module can mint a durable snapshot; its private state cannot survive object spread. */
+class LLMDurableConfigSnapshot {
+  readonly #state: DurableSnapshotData;
+
+  private constructor(state: DurableSnapshotData) {
+    this.#state = Object.freeze(state);
+    Object.freeze(this);
+  }
+
+  static fromRead(
+    globalConfig: LLMGlobalConfigView & { readonly revision: LLMConfigurationRevision },
+    clawConfig: LLMClawConfigView | undefined,
+    options: Omit<LLMConfigSnapshotOptions, 'revision'>,
+  ): LLMDurableConfigSnapshot {
+    const snapshot = snapshotLLMConfig(globalConfig, clawConfig, {
+      ...options,
+      revision: globalConfig.revision,
+    });
+    return new LLMDurableConfigSnapshot(durableSnapshotData(snapshot, globalConfig.revision.id));
+  }
+
+  get config(): DurableSnapshotData['config'] { return this.#state.config; }
+  get savedRevision(): string { return this.#state.savedRevision; }
+  get applyIdentity(): string { return this.#state.applyIdentity; }
+  get operationalIdentity(): string { return this.#state.operationalIdentity; }
+  get scope(): DurableSnapshotData['scope'] { return this.#state.scope; }
+  get identity(): string { return this.#state.identity; }
+  get auth(): DurableSnapshotData['auth'] { return this.#state.auth; }
+  get credentials(): DurableSnapshotData['credentials'] { return this.#state.credentials; }
+  get credentialFacts(): DurableSnapshotData['credentialFacts'] { return this.#state.credentialFacts; }
+}
+
+export type { LLMDurableConfigSnapshot };
 
 export interface LLMConfigSnapshotOptions {
   credentials?: ProviderAuthenticationCapability;
@@ -407,9 +441,38 @@ export function snapshotLLMConfig(
   };
 }
 
+function freezeCopiedValue(value: unknown): void {
+  if (value === null || typeof value !== 'object' || Object.isFrozen(value)) return;
+  for (const nested of Object.values(value)) freezeCopiedValue(nested);
+  Object.freeze(value);
+}
+
 function requireEntryId(candidate: LLMResolvedProviderCandidate): ResolvedDurableCandidate {
   if (candidate.entryId === undefined) throw new Error('Missing persisted LLM entry ID');
-  return Object.freeze({ ...candidate, entryId: candidate.entryId });
+  const copy = structuredClone(candidate);
+  freezeCopiedValue(copy);
+  return Object.freeze({ ...copy, entryId: candidate.entryId });
+}
+
+function durableSnapshotData(snapshot: LLMConfigSnapshot, savedRevision: string): DurableSnapshotData {
+  return {
+    ...snapshot,
+    savedRevision,
+    scope: Object.freeze({ ...snapshot.scope }),
+    credentials: Object.freeze(snapshot.credentials.map(credential => Object.freeze({ ...credential }))),
+    auth: Object.freeze(snapshot.auth.map(identity => Object.freeze({ ...identity }))),
+    // Caller-owned credential facts remain shared runtime evidence, never frozen by L4.
+    credentialFacts: snapshot.credentialFacts,
+    config: Object.freeze({
+      ...snapshot.config,
+      retry: Object.freeze({ ...snapshot.config.retry }),
+      ...(snapshot.config.legacyCircuitBreaker !== undefined ? {
+        legacyCircuitBreaker: Object.freeze({ ...snapshot.config.legacyCircuitBreaker }),
+      } : {}),
+      primary: requireEntryId(snapshot.config.primary),
+      fallbacks: Object.freeze(snapshot.config.fallbacks.map(requireEntryId)),
+    }),
+  };
 }
 
 /** A saved configuration and all of its identities derive from one revisioned global read. */
@@ -418,19 +481,7 @@ export function snapshotLLMDurableConfig(
   clawConfig?: LLMClawConfigView,
   options: Omit<LLMConfigSnapshotOptions, 'revision'> = {},
 ): LLMDurableConfigSnapshot {
-  const snapshot = snapshotLLMConfig(globalConfig, clawConfig, {
-    ...options,
-    revision: globalConfig.revision,
-  });
-  return Object.freeze({
-    ...snapshot,
-    savedRevision: globalConfig.revision.id,
-    config: Object.freeze({
-      ...snapshot.config,
-      primary: requireEntryId(snapshot.config.primary),
-      fallbacks: Object.freeze(snapshot.config.fallbacks.map(requireEntryId)),
-    }),
-  });
+  return LLMDurableConfigSnapshot.fromRead(globalConfig, clawConfig, options);
 }
 
 /** 未落盘 draft 先经 owner schema 默认填充，再按磁盘同形配置派生身份。 */
