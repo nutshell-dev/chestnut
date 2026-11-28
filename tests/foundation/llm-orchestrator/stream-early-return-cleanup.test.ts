@@ -15,6 +15,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import type { LLMEventSink, LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
+import { internalsOf } from './test-internals.js';
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 
@@ -106,6 +107,18 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
       ], () => { providerReturnCalls++; }),
     };
     const orchestrator = buildOrchestrator(primary);
+    const oldView = internalsOf(orchestrator).providerRuntime.currentView();
+    let newStreamCalls = 0;
+    const newPrimary: ProviderAdapter = {
+      name: 'new-primary',
+      model: 'new-model',
+      async call() { return { content: [{ type: 'text', text: 'new' }], stop_reason: 'end_turn' } as any; },
+      async *stream() {
+        newStreamCalls++;
+        yield { type: 'text_delta', delta: 'must not run' };
+        yield { type: 'done' };
+      },
+    };
 
     const iterator = orchestrator.stream({
       messages: [],
@@ -119,19 +132,36 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
     expect(first.value).toMatchObject({ type: 'text_delta', delta: 'first' });
     expect(captured.added.filter((c) => c.type === 'abort').length).toBeGreaterThan(0);
 
+    // 退休已产出内容的旧视图；return 仍只清理由绑定候选创建的 iterator。
+    orchestrator.reloadConfig({
+      lifecycle: { mode: 'ephemeral' },
+      primary: { providerId: 'new-primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      providerFactory: legacyProviderFactory((_connection) => newPrimary),
+    });
+
     // consumer 提前 return
     const ret = await iterator.return();
     expect(ret.done).toBe(true);
 
-    // provider 流源被关闭
+    // 仅旧 provider 流源被关闭；新视图没有补建 stream。
     expect(providerReturnCalls).toBe(1);
+    expect(newStreamCalls).toBe(0);
     // 模块自建 idle timer 与实例自主 probe 调度均在 owner 关闭后归零。
     await orchestrator.close();
     expect(vi.getTimerCount()).toBe(0);
     // 外部 signal 上注册过的 abort callback 被移除（add/remove 引用一致）
     expectAbortListenersRemoved(captured);
-    // currentStreamingProvider 已清 → getProviderInfo 回落 primary（既有语义）
+    // currentStreamingProvider 已清 → getProviderInfo 保持既有回落语义。
     expect(orchestrator.getProviderInfo()).toEqual({ name: 'primary', model: 'mock-model', isFallback: false });
+    // 退休视图的绑定、终态和历史视图仍可回读。
+    const evidence = internalsOf(orchestrator).instanceStateStore.state.configurationEvidence;
+    expect(evidence.invocations.at(-1)).toMatchObject({
+      binding: { kind: 'bound', viewId: oldView.viewId },
+      terminal: { outcome: 'interrupted' },
+    });
+    expect(evidence.views.some(view => view.viewId === oldView.viewId)).toBe(true);
   });
 
   it('正常 drain 成功路径：finally 清理后 timer=0、abort listener 移除', async () => {
