@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLMNetworkError } from '../../../src/foundation/llm-provider/errors.js';
+import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import type {
   ConfiguredProviderCandidate,
   InvocationProviderObservation,
@@ -21,6 +22,10 @@ import { internalsOf, providerStatesOf, replaceProviderStates } from './test-int
 type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
+
+/** Step J races are deferred-gated; owner values below never become real test deadlines. */
+const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
+const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -71,15 +76,28 @@ async function drain(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<LLM
   return chunks;
 }
 
+async function settle(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<{
+  chunks: LLMStreamChunk[];
+  error: unknown;
+}> {
+  const chunks: LLMStreamChunk[] = [];
+  try {
+    for await (const chunk of stream) chunks.push(chunk);
+    return { chunks, error: undefined };
+  } catch (error) {
+    return { chunks, error };
+  }
+}
+
 function forcePrimaryWaiting(owner: LLMOrchestratorImpl): void {
   const now = Date.now();
-  replaceProviderStates(owner, [{
-    providerId: internalsOf(owner).providerRuntime.currentView().candidates[0]!.providerId,
-    status: 'waiting',
+  replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 0 ? {
+    ...provider,
+    status: 'waiting' as const,
     retryAt: now + 60_000,
-    lastError: { class: 'transient', at: now, message: 'force bound hedge' },
+    lastError: { class: 'transient' as const, at: now, message: 'force bound hedge' },
     consecutiveFailures: 1,
-  }]);
+  } : provider));
 }
 
 function unusedAdapter(operation: string, calls: string[]): LLMProvider {
@@ -635,4 +653,157 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
       await owner.close();
     }
   });
+
+  for (const direction of ['skip', 'allow'] as const) {
+    it(`2265-J-3 hedge B reads the next fallback's latest health (${direction})`, async () => {
+      const primaryStarted = deferred();
+      const primaryAborted = deferred();
+      const releasePrimary = deferred();
+      const firstFallbackStarted = deferred();
+      const releaseFirstFallback = deferred();
+      const secondDecision = deferred<'success' | 'skipped'>();
+      const requests: Array<{ invocation: string; provider: string }> = [];
+      const emitted: LLMEvent[] = [];
+      let aInvocationId = '';
+      let secondProviderId = '';
+      const primary: LLMProvider = {
+        name: 'j-hedge-primary', model: 'j-hedge-primary-model',
+        call: async options => {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'primary-call' });
+          throw new LLMNetworkError('j-hedge-primary', new Error(`${invocation} primary call failed`));
+        },
+        stream: async function* (options) {
+          requests.push({ invocation: 'A', provider: 'primary-stream' });
+          primaryStarted.resolve();
+          await new Promise<void>((_resolve, reject) => {
+            void releasePrimary.promise.then(() => {
+              reject(new LLMNetworkError('j-hedge-primary', new Error('A primary failed')));
+            });
+            options?.signal?.addEventListener('abort', () => {
+              primaryAborted.resolve();
+              reject(new LLMNetworkError('j-hedge-primary', new Error('A primary aborted')));
+            }, { once: true });
+          });
+        },
+      };
+      const firstFallback: LLMProvider = {
+        name: 'j-hedge-first', model: 'j-hedge-first-model',
+        call: async options => {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'first' });
+          if (invocation === 'A') {
+            firstFallbackStarted.resolve();
+            await releaseFirstFallback.promise;
+          }
+          throw new LLMNetworkError('j-hedge-first', new Error(`${invocation} first fallback failed`));
+        },
+      };
+      const secondFallback: LLMProvider = {
+        name: 'j-hedge-second', model: 'j-hedge-second-model',
+        call: async options => {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'second' });
+          if (direction === 'skip') {
+            throw new LLMNetworkError('j-hedge-second', new Error(`${invocation} second fallback failed`));
+          }
+          return response(`${invocation} second fallback succeeded`);
+        },
+      };
+      const oldConfig = {
+        lifecycle: { mode: 'ephemeral' as const },
+        primary: candidate('j-hedge-primary', 'j-hedge-primary-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        fallbacks: [
+          candidate('j-hedge-first', 'j-hedge-first-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+          candidate('j-hedge-second', 'j-hedge-second-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        ],
+        maxAttempts: 1,
+        retryDelayMs: 0,
+        events: { emit: (event: LLMEvent) => {
+          emitted.push(event);
+          if (event.type === 'call_attempt_result' && event.invocationId === aInvocationId
+            && event.providerId === secondProviderId) {
+            if (event.outcome === 'success' || event.outcome === 'skipped') secondDecision.resolve(event.outcome);
+          }
+        } },
+        providerFactory: legacyProviderFactory(connection => {
+          if (connection.authentication.value === 'j-hedge-primary-op') return primary;
+          if (connection.authentication.value === 'j-hedge-first-op') return firstFallback;
+          return secondFallback;
+        }),
+      };
+      const owner = new LLMOrchestratorImpl(oldConfig);
+      try {
+        forcePrimaryWaiting(owner);
+        if (direction === 'allow') {
+          const now = Date.now();
+          replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 2 ? {
+            ...provider,
+            status: 'waiting' as const,
+            retryAt: now + STEP_J_OWNER_WAITING_HEALTH_MS,
+            lastError: { class: 'transient' as const, at: now, message: 'second fallback initially waiting' },
+            consecutiveFailures: 1,
+          } : provider));
+        }
+        const oldView = internalsOf(owner).providerRuntime.currentView();
+        secondProviderId = oldView.candidates[2]!.providerId;
+        const pendingA = settle(owner.stream({ messages: [{ role: 'user', content: 'A' }] }));
+        await primaryStarted.promise;
+        await firstFallbackStarted.promise;
+        aInvocationId = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations.at(-1)!.invocationId;
+
+        const update = owner.call({
+          messages: [{ role: 'user', content: 'B' }],
+          ...(direction === 'allow' ? { recoveryFacts: { interventionIds: ['j-clear-second-fallback'] } } : {}),
+        });
+        if (direction === 'skip') await expect(update).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
+        else await expect(update).resolves.toMatchObject({ stop_reason: 'end_turn' });
+        const updatedNextHealth = providerStatesOf(owner)[2]!;
+        expect(updatedNextHealth.status).toBe(direction === 'skip' ? 'waiting' : 'available');
+        if (direction === 'skip') expect(updatedNextHealth.retryAt).toBeGreaterThan(Date.now());
+        releaseFirstFallback.resolve();
+        await expect(secondDecision.promise).resolves.toBe(direction === 'skip' ? 'skipped' : 'success');
+        if (direction === 'skip') releasePrimary.resolve();
+        const a = await pendingA;
+
+        expect(requests.filter(request => request.invocation === 'A' && request.provider === 'second'))
+          .toHaveLength(direction === 'skip' ? 0 : 1);
+        expect(requests.filter(request => request.invocation === 'B' && request.provider === 'second')).toHaveLength(1);
+        expect(internalsOf(owner).providerRuntime.currentView().viewId).toBe(oldView.viewId);
+        const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
+        expect(evidence.invocations.find(invocation => invocation.invocationId === aInvocationId)).toMatchObject({
+          binding: { kind: 'bound', viewId: oldView.viewId },
+          terminal: { outcome: direction === 'skip' ? 'failed' : 'completed' },
+        });
+        if (direction === 'skip') {
+          expect(a.error).toBeInstanceOf(LLMAllProvidersFailedError);
+          expect(evidence.facts).toContainEqual(expect.objectContaining({
+            invocationId: aInvocationId, kind: 'skipped', viewId: oldView.viewId,
+            candidate: expect.objectContaining({ providerId: oldView.candidates[2]!.providerId }),
+            payload: { reason: 'provider_recovery_floor' },
+          }));
+          expect(emitted).toContainEqual(expect.objectContaining({ type: 'call_selection', outcome: 'exhausted' }));
+        } else {
+          expect(a.error).toBeUndefined();
+          expect(a.chunks).toEqual([
+            { type: 'text_delta', delta: 'A second fallback succeeded' },
+            { type: 'done', stopReason: 'end_turn', usage: undefined },
+          ]);
+          expect(evidence.facts).toContainEqual(expect.objectContaining({
+            invocationId: aInvocationId, kind: 'selected', viewId: oldView.viewId,
+            candidate: expect.objectContaining({ providerId: oldView.candidates[2]!.providerId }),
+          }));
+          expect(emitted).toContainEqual(expect.objectContaining({
+            type: 'hedge_fallback_committed', winnerProvider: 'j-hedge-second',
+          }));
+          expect(emitted).toContainEqual(expect.objectContaining({ type: 'race_loser_cleaned' }));
+          await primaryAborted.promise;
+        }
+      } finally {
+        releasePrimary.resolve();
+        releaseFirstFallback.resolve();
+        await owner.close();
+      }
+    });
+  }
 });

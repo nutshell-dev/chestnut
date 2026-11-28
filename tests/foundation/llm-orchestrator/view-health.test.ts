@@ -112,4 +112,62 @@ describe('Step D per-view health and facts', () => {
     }])).toThrow(/missing candidate/);
     await owner.close();
   });
+
+  it('2265-J-4 healthFor snapshots complete unique active and retired candidate health', async () => {
+    const owner = new LLMOrchestratorImpl(config('alpha'));
+    const ledger = internalsOf(owner).recoveryController;
+    try {
+      const bound = await admitted(owner, 'j-health-contract');
+      const providerId = bound.view.candidates[0]!.providerId;
+      ledger.noteFailure({ kind: 'invocation', bound }, [{
+        providerId, errorClass: 'transient', message: 'active waiting', occurredAtMs: 10_000,
+      }]);
+      expect(ledger.healthFor(bound)).toEqual([
+        expect.objectContaining({ providerId, status: 'waiting' }),
+      ]);
+      ledger.noteProviderSuccess({ kind: 'invocation', bound }, providerId, 20_000, true);
+      expect(ledger.healthFor(bound)).toEqual([
+        expect.objectContaining({ providerId, status: 'available' }),
+      ]);
+
+      owner.reloadConfig(config('beta'));
+      ledger.noteFailure({ kind: 'invocation', bound }, [{
+        providerId, errorClass: 'transient', message: 'retired waiting', occurredAtMs: 30_000,
+      }]);
+      expect(ledger.healthFor(bound)).toEqual([
+        expect.objectContaining({ providerId, status: 'waiting' }),
+      ]);
+      expect(ledger.snapshot().providers[0]).toMatchObject({ status: 'available' });
+
+      const state = internalsOf(owner).instanceStateStore.state;
+      const recorded = state.configurationEvidence.views.find(view => view.viewId === bound.view.viewId)!;
+      const originalOperation = recorded.candidates[0]!.operationalIdentity;
+      recorded.candidates[0]!.operationalIdentity = 'conflicting-operation';
+      expect(() => ledger.healthFor(bound)).toThrow(/missing or inconsistent health evidence/);
+      recorded.candidates[0]!.operationalIdentity = originalOperation;
+
+      const retired = state.configurationEvidence.retiredHealth.find(view => view.viewId === bound.view.viewId)!;
+      retired.providers.push({ ...retired.providers[0]! });
+      expect(() => ledger.healthFor(bound)).toThrow(/missing or inconsistent health evidence/);
+      retired.providers.pop();
+      retired.providers.splice(0);
+      expect(() => ledger.healthFor(bound)).toThrow(/missing or inconsistent health evidence/);
+
+      const unknownCandidate = Object.freeze({
+        ...bound,
+        view: Object.freeze({
+          ...bound.view,
+          candidates: [{ ...bound.view.candidates[0]!, providerId: 'unknown-candidate' }],
+        }),
+      });
+      expect(() => ledger.healthFor(unknownCandidate)).toThrow(/missing candidate unknown-candidate/);
+      const missingView = Object.freeze({
+        ...bound,
+        view: Object.freeze({ ...bound.view, viewId: 'j-missing-view' }),
+      });
+      expect(() => ledger.healthFor(missingView)).toThrow(/missing configuration view evidence j-missing-view/);
+    } finally {
+      await owner.close();
+    }
+  });
 });

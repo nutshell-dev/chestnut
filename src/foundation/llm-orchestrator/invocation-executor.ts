@@ -137,10 +137,8 @@ interface CallPathAudit {
   winnerProviderId?: string;
   failures: LLMProviderFailure[];
   nextAttemptIndex: number;
-  /** 准入绑定的完整视图；E–G 之外的健康与事实只能按此视图结算。 */
+  /** 准入绑定的完整视图；健康在每个既有决策点按此视图重新读取。 */
   bound: BoundInvocation;
-  /** 同一视图入口处的最新已提交健康；后续写入仍由 ledger 按 bound 结算。 */
-  providers: readonly LLMProviderRecoveryState[];
   /** 兼容既有审计事件字段；身份来自 bound.view，不重新捕获。 */
   generation: number;
   providerIds: readonly string[];
@@ -194,10 +192,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   private get instanceId(): string { return this.recoveryController.snapshot().instanceId; }
 
   private isRecoveryBlocking(inv: CallPathAudit, index: number, allowRecoveryProbe: boolean): boolean {
+    const candidate = inv.bound.view.candidates[index];
+    if (!candidate) throw new Error(`unknown bound candidate index ${index}`);
+    const state = this.recoveryController.healthFor(inv.bound)
+      .find(provider => provider.providerId === candidate.providerId);
+    if (!state) throw new Error(`missing health evidence for ${candidate.providerId}`);
     if (allowRecoveryProbe) return false;
-    const providerId = inv.providerIds[index];
-    const state = inv.providers.find(provider => provider.providerId === providerId);
-    return state !== undefined && !this.providerAdmission.canProbe(state, Date.now());
+    return !this.providerAdmission.canProbe(state, Date.now());
   }
 
   private recordRecoveryFailures(failures: readonly RecoveryFailureInput[], inv: CallPathAudit): void {
@@ -622,7 +623,6 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       invocationId: bound.invocationId,
       attemptId: bound.attemptId,
       bound,
-      providers: this.recoveryController.healthFor(bound),
       failures: [],
       nextAttemptIndex: 0,
       pendingAttemptEvents: new Map(),
@@ -867,7 +867,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     const candidates = inv.bound.view.candidates;
     const decision = this.providerAdmission.choose({
       providerIds: candidates.map(candidate => candidate.providerId),
-      providers: inv.providers,
+      providers: this.recoveryController.healthFor(inv.bound),
       nowMs: Date.now(),
     });
     const orderedCandidates = decision.orderedProviderIds.map(providerId => {
@@ -949,12 +949,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     // Phase 1969：不做调用前预算 admission；估计值仅用于动态 timeout。
     const legacyEstimate = deferLegacyEstimate(options);
     // primary 的 transient 故障保留双轨 hedge；有效 fallback cache 期间不越过 cache。
+    const initialHealth = this.recoveryController.healthFor(inv.bound);
     const decision = this.providerAdmission.choose({
       providerIds: inv.providerIds,
-      providers: inv.providers,
+      providers: initialHealth,
       nowMs: Date.now(),
     });
-    const primaryState = inv.providers.find(provider => provider.providerId === inv.providerIds[0]);
+    const primaryState = initialHealth.find(provider => provider.providerId === inv.providerIds[0]);
     const primaryWaiting = !decision.primaryAvailable;
     const hasValidFallbackCache = decision.stickyProviderId !== undefined;
     const candidates = inv.bound.view.candidates;

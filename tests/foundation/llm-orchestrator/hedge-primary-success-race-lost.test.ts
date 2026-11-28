@@ -21,7 +21,7 @@ type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { LLMStreamChunk } from '../../../src/foundation/llm-orchestrator/index.js';
-import { internalsOf, replaceProviderStates } from './test-internals.js';
+import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
 
 function createDeferredMockProvider(
@@ -99,13 +99,13 @@ function createOrchestrator(primary: ProviderAdapter, fallbacks: ProviderAdapter
 
 function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause: 'transient' | 'permanent' | 'rate_limit') {
   const now = Date.now();
-  replaceProviderStates(service, [{
-    providerId: internalsOf(service).providerRuntime.providerIds()[index],
-    status: 'waiting',
+  replaceProviderStates(service, providerStatesOf(service).map((provider, providerIndex) => providerIndex === index ? {
+    ...provider,
+    status: 'waiting' as const,
     retryAt: now + 60_000,
     lastError: { class: cause, at: now, message: 'forced provider failure' },
     consecutiveFailures: 1,
-  }]);
+  } : provider));
 }
 
 function attachEventSpy(service: LLMOrchestratorImpl) {

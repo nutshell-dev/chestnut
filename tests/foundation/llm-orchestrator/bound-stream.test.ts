@@ -9,17 +9,22 @@ import type {
 import type { ConfiguredProviderCandidate } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { llmProviderCall, llmProviderModelMeasurement } from '../../../src/foundation/llm-provider/index.js';
 import { LLMAuthError, LLMNetworkError } from '../../../src/foundation/llm-provider/errors.js';
+import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import {
   durableProviderCandidate,
   legacyProviderFactory,
   providerEntryId,
 } from './provider-test-fixtures.js';
 import type { ProviderConnection } from './provider-test-fixtures.js';
-import { internalsOf } from './test-internals.js';
+import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
 type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
+
+/** Step J streams use deferred gates; this owner timeout is never used as a test deadline. */
+const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
+const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -60,6 +65,19 @@ async function drain(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<LLM
   const chunks: LLMStreamChunk[] = [];
   for await (const chunk of stream) chunks.push(chunk);
   return chunks;
+}
+
+async function settle(stream: AsyncIterableIterator<LLMStreamChunk>): Promise<{
+  chunks: LLMStreamChunk[];
+  error: unknown;
+}> {
+  const chunks: LLMStreamChunk[] = [];
+  try {
+    for await (const chunk of stream) chunks.push(chunk);
+    return { chunks, error: undefined };
+  } catch (error) {
+    return { chunks, error };
+  }
 }
 
 afterEach(() => {
@@ -353,6 +371,209 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
         kind: 'bound', viewId: oldView.viewId, effective: { maxAttempts: 2, retryDelayMs: 250 },
       });
     } finally {
+      await owner.close();
+    }
+  });
+
+  for (const interleaving of ['none', 'reload-after-write', 'reload-before-write'] as const) {
+    it(`2265-J-2 sequential stream consumes concurrent fallback waiting (${interleaving})`, async () => {
+      const primaryAStarted = deferred();
+      const primaryBStarted = deferred();
+      const releasePrimaryA = deferred();
+      const releasePrimaryB = deferred();
+      const requests: Array<{ invocation: string; provider: string }> = [];
+      const newRequests: string[] = [];
+      const primary: LLMProvider = {
+        name: 'j-stream-primary', model: 'j-stream-primary-model',
+        call: async () => { throw new Error('not used'); },
+        stream: async function* (options) {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'primary' });
+          if (invocation === 'A') {
+            primaryAStarted.resolve();
+            await releasePrimaryA.promise;
+          } else {
+            primaryBStarted.resolve();
+            if (interleaving === 'reload-before-write') await releasePrimaryB.promise;
+          }
+          throw new LLMNetworkError('j-stream-primary', new Error(`${invocation} primary failed`));
+        },
+      };
+      const fallback: LLMProvider = {
+        name: 'j-stream-fallback', model: 'j-stream-fallback-model',
+        call: async () => { throw new Error('not used'); },
+        stream: async function* (options) {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'fallback' });
+          throw new LLMNetworkError('j-stream-fallback', new Error(`${invocation} fallback failed`));
+        },
+      };
+      const replacement: LLMProvider = {
+        name: 'j-stream-new', model: 'j-stream-new-model',
+        call: async () => { throw new Error('not used'); },
+        stream: async function* () {
+          newRequests.push('new');
+          yield { type: 'text_delta', delta: 'new must not run' };
+          yield { type: 'done' };
+        },
+      };
+      const oldConfig = {
+        lifecycle: { mode: 'ephemeral' as const },
+        primary: candidate('j-stream-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        fallbacks: [candidate('j-stream-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        maxAttempts: 1,
+        retryDelayMs: 0,
+        providerFactory: legacyProviderFactory(connection =>
+          connection.providerId === 'j-stream-primary' ? primary
+            : connection.providerId === 'j-stream-fallback' ? fallback : replacement),
+      };
+      const owner = new LLMOrchestratorImpl(oldConfig);
+      let pendingB: ReturnType<typeof settle> | undefined;
+      try {
+        const oldView = internalsOf(owner).providerRuntime.currentView();
+        const pendingA = settle(owner.stream({ messages: [{ role: 'user', content: 'A' }] }));
+        await primaryAStarted.promise;
+        const aInvocationId = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations.at(-1)!.invocationId;
+        const reload = () => {
+          owner.reloadConfig({
+            ...oldConfig,
+            primary: candidate('j-stream-new', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+            fallbacks: [],
+          });
+        };
+
+        pendingB = settle(owner.stream({ messages: [{ role: 'user', content: 'B' }] }));
+        await primaryBStarted.promise;
+        if (interleaving === 'reload-before-write') {
+          reload();
+          releasePrimaryB.resolve();
+        }
+        const b = await pendingB;
+        expect(b.error).toBeInstanceOf(LLMAllProvidersFailedError);
+        if (interleaving === 'reload-after-write') reload();
+        const writtenSnapshot = internalsOf(owner).recoveryController.snapshot();
+        const writtenFallback = interleaving === 'none'
+          ? writtenSnapshot.providers.find(provider => provider.providerId === oldView.candidates[1]!.providerId)
+          : writtenSnapshot.configurationEvidence.retiredHealth.find(view => view.viewId === oldView.viewId)
+            ?.providers.find(provider => provider.providerId === oldView.candidates[1]!.providerId);
+        expect(writtenFallback).toMatchObject({ status: 'waiting', retryAt: expect.any(Number) });
+        expect(writtenFallback?.retryAt).toBeGreaterThan(Date.now());
+        releasePrimaryA.resolve();
+        const a = await pendingA;
+
+        expect(a.error).toBeInstanceOf(LLMAllProvidersFailedError);
+        expect(requests.filter(request => request.invocation === 'A')).toEqual([
+          { invocation: 'A', provider: 'primary' },
+        ]);
+        expect(requests.filter(request => request.invocation === 'B')).toEqual([
+          { invocation: 'B', provider: 'primary' },
+          { invocation: 'B', provider: 'fallback' },
+        ]);
+        expect(a.chunks.filter(chunk => chunk.type === 'provider_failed')).toEqual([
+          expect.objectContaining({ provider: 'j-stream-primary' }),
+          expect.objectContaining({ provider: 'j-stream-fallback', error: 'Provider recovery floor not reached' }),
+        ]);
+        expect(newRequests).toEqual([]);
+        const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
+        expect(evidence.invocations.find(invocation => invocation.invocationId === aInvocationId)).toMatchObject({
+          binding: { kind: 'bound', viewId: oldView.viewId }, terminal: { outcome: 'failed' },
+        });
+        expect(evidence.facts.filter(fact => fact.invocationId === aInvocationId && fact.kind === 'skipped'))
+          .toEqual([expect.objectContaining({
+            viewId: oldView.viewId,
+            candidate: expect.objectContaining({ providerId: oldView.candidates[1]!.providerId }),
+            healthTarget: { kind: interleaving === 'none' ? 'active' : 'retired' },
+            payload: { reason: 'provider_recovery_floor' },
+          })]);
+      } finally {
+        releasePrimaryA.resolve();
+        releasePrimaryB.resolve();
+        if (pendingB !== undefined) await pendingB;
+        await owner.close();
+      }
+    });
+  }
+
+  it('2265-J-2 sequential stream allows a fallback cleared by another public stream', async () => {
+    const primaryAStarted = deferred();
+    const releasePrimaryA = deferred();
+    const requests: Array<{ invocation: string; provider: string }> = [];
+    const primary: LLMProvider = {
+      name: 'j-clear-primary', model: 'j-clear-primary-model',
+      call: async () => { throw new Error('not used'); },
+      stream: async function* (options) {
+        const invocation = String(options?.messages[0]?.content);
+        requests.push({ invocation, provider: 'primary' });
+        if (invocation === 'A') {
+          primaryAStarted.resolve();
+          await releasePrimaryA.promise;
+        }
+        throw new LLMNetworkError('j-clear-primary', new Error(`${invocation} primary failed`));
+      },
+    };
+    const fallback: LLMProvider = {
+      name: 'j-clear-fallback', model: 'j-clear-fallback-model',
+      call: async () => { throw new Error('not used'); },
+      stream: async function* (options) {
+        const invocation = String(options?.messages[0]?.content);
+        requests.push({ invocation, provider: 'fallback' });
+        yield { type: 'text_delta', delta: `${invocation} fallback succeeded` };
+        yield { type: 'done', stopReason: 'end_turn' };
+      },
+    };
+    const owner = new LLMOrchestratorImpl({
+      lifecycle: { mode: 'ephemeral' },
+      primary: candidate('j-clear-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+      fallbacks: [candidate('j-clear-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      providerFactory: legacyProviderFactory(connection =>
+        connection.providerId === 'j-clear-primary' ? primary : fallback),
+    });
+    try {
+      const oldView = internalsOf(owner).providerRuntime.currentView();
+      const now = Date.now();
+      replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 1 ? {
+        ...provider,
+        status: 'waiting' as const,
+        retryAt: now + STEP_J_OWNER_WAITING_HEALTH_MS,
+        lastError: { class: 'transient' as const, at: now, message: 'fallback initially waiting' },
+        consecutiveFailures: 1,
+      } : provider));
+      const pendingA = settle(owner.stream({ messages: [{ role: 'user', content: 'A' }] }));
+      await primaryAStarted.promise;
+      const aInvocationId = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations.at(-1)!.invocationId;
+
+      const b = await settle(owner.stream({
+        messages: [{ role: 'user', content: 'B' }],
+        recoveryFacts: { interventionIds: ['j-clear-fallback'] },
+      }));
+      expect(b.error).toBeUndefined();
+      releasePrimaryA.resolve();
+      const a = await pendingA;
+
+      expect(a.error).toBeUndefined();
+      expect(requests).toEqual([
+        { invocation: 'A', provider: 'primary' },
+        { invocation: 'B', provider: 'primary' },
+        { invocation: 'B', provider: 'fallback' },
+        { invocation: 'A', provider: 'fallback' },
+      ]);
+      expect(a.chunks.filter(chunk => chunk.type === 'provider_failed')).toEqual([
+        expect.objectContaining({ provider: 'j-clear-primary' }),
+      ]);
+      expect(a.chunks.at(-2)).toEqual({ type: 'text_delta', delta: 'A fallback succeeded' });
+      const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
+      expect(evidence.invocations.find(invocation => invocation.invocationId === aInvocationId)).toMatchObject({
+        binding: { kind: 'bound', viewId: oldView.viewId }, terminal: { outcome: 'completed' },
+      });
+      expect(evidence.facts).toContainEqual(expect.objectContaining({
+        invocationId: aInvocationId, kind: 'selected', viewId: oldView.viewId,
+        candidate: expect.objectContaining({ providerId: oldView.candidates[1]!.providerId }),
+      }));
+      expect(providerStatesOf(owner)[1]).toMatchObject({ status: 'available', retryAt: undefined });
+    } finally {
+      releasePrimaryA.resolve();
       await owner.close();
     }
   });

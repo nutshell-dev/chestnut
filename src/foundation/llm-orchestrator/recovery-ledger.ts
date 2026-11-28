@@ -298,7 +298,17 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
   }
 
   healthFor(bound: BoundInvocation): readonly LLMProviderRecoveryState[] {
-    return this.healthForView(bound.view.viewId).providers;
+    const target = this.healthForView(bound.view.viewId);
+    return bound.view.candidates.map(candidate => {
+      const recorded = this.candidateFor(target.view, candidate.providerId);
+      const matches = target.providers.filter(provider => provider.providerId === candidate.providerId);
+      if (recorded.operationalIdentity !== candidate.operationalIdentity
+        || matches.length !== 1
+        || matches[0]!.operationalIdentity !== candidate.operationalIdentity) {
+        throw new Error(`missing or inconsistent health evidence for ${candidate.providerId} in view ${bound.view.viewId}`);
+      }
+      return matches[0]!;
+    });
   }
 
   private healthForView(viewId: string): {

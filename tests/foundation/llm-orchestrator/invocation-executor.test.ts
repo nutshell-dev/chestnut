@@ -7,6 +7,7 @@ import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/p
 import { LLMAllProvidersFailedError, classifyLLMError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { LLMContextExceededError, LLMNetworkError } from '../../../src/foundation/llm-provider/errors.js';
 import type { RecoveryFailureInput } from '../../../src/foundation/llm-orchestrator/recovery-ledger.js';
+import type { LLMProviderRecoveryState } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type {
   LLMEvent,
   LLMEventSink,
@@ -79,7 +80,11 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
     effective: createEffectivePolicy(view, { messages: [] }, false),
     admission: Object.freeze({ probeOnly: false, allowBreakerProbe: false }),
   });
-  const providerStates: never[] = [];
+  let providerStates: LLMProviderRecoveryState[] = view.candidates.map(candidate => ({
+    providerId: candidate.providerId,
+    operationalIdentity: candidate.operationalIdentity,
+    status: 'available' as const,
+  }));
   const deps: InvocationExecutorDeps = {
     runtime: {
       primary: () => primary,
@@ -117,12 +122,27 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
     noteFailure,
     noteSuccess,
     bound,
+    replaceHealth: (states: LLMProviderRecoveryState[]) => { providerStates = states; },
   };
 }
 
 const admitted = { kind: 'admitted', invocationId: 'invocation-1', attemptId: 'attempt-1', factsAccepted: true } as const;
 
 describe('InvocationExecutor failover and attempt audit', () => {
+  it('2265-J-4 recovery probes still require health evidence', async () => {
+    let calls = 0;
+    const f = fixture(provider('primary', async () => { calls++; return RESPONSE; }));
+    f.replaceHealth([]);
+    const bound = Object.freeze({
+      ...f.bound,
+      admission: Object.freeze({ probeOnly: false, allowBreakerProbe: true }),
+    });
+
+    await expect(f.executor.call({ options: { messages: [] }, bound }))
+      .rejects.toThrow('missing health evidence for primary');
+    expect(calls).toBe(0);
+  });
+
   it('fails over after the primary attempt and selects the fallback with ordered audit events', async () => {
     const calls: string[] = [];
     const primary = provider('primary', async () => {

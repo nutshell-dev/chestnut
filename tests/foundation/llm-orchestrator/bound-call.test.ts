@@ -19,6 +19,8 @@ type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
+/** Step J adapters are gate-controlled; this owner timeout is configuration, never a real test wait. */
+const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -419,4 +421,161 @@ describe('Phase 2265 Step E: bound call execution', () => {
       await owner.close();
     }
   });
+
+  for (const interleaving of ['none', 'reload-after-write', 'reload-before-write'] as const) {
+    it(`2265-J-1 public call consumes concurrent fallback health (${interleaving})`, async () => {
+      const primaryAStarted = deferred();
+      const primaryBStarted = deferred();
+      const releasePrimaryA = deferred();
+      const releasePrimaryB = deferred();
+      const requests: Array<{ invocation: string; provider: string }> = [];
+      const newRequests: string[] = [];
+      const primary: LLMProvider = {
+        name: 'j-call-primary', model: 'j-call-primary-model',
+        call: async options => {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'primary' });
+          if (invocation === 'A') {
+            primaryAStarted.resolve();
+            await releasePrimaryA.promise;
+          } else {
+            primaryBStarted.resolve();
+            if (interleaving === 'reload-before-write') await releasePrimaryB.promise;
+          }
+          throw new LLMNetworkError('j-call-primary', new Error(`${invocation} primary failed`));
+        },
+      };
+      const fallback: LLMProvider = {
+        name: 'j-call-fallback', model: 'j-call-fallback-model',
+        call: async options => {
+          const invocation = String(options?.messages[0]?.content);
+          requests.push({ invocation, provider: 'fallback' });
+          throw new LLMNetworkError('j-call-fallback', new Error(`${invocation} fallback failed`));
+        },
+      };
+      const replacement: LLMProvider = {
+        name: 'j-call-new', model: 'j-call-new-model',
+        call: async () => { newRequests.push('new'); return OK; },
+      };
+      const oldConfig = {
+        lifecycle: { mode: 'ephemeral' as const },
+        primary: candidate('j-call-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        fallbacks: [candidate('j-call-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        maxAttempts: 1,
+        retryDelayMs: 0,
+        providerFactory: legacyProviderFactory(connection =>
+          connection.providerId === 'j-call-primary' ? primary
+            : connection.providerId === 'j-call-fallback' ? fallback : replacement),
+      };
+      const owner = new LLMOrchestratorImpl(oldConfig);
+      let pendingB: Promise<LLMResponse> | undefined;
+      try {
+        const oldView = internalsOf(owner).providerRuntime.currentView();
+        const pendingA = owner.call({ messages: [{ role: 'user', content: 'A' }] });
+        await primaryAStarted.promise;
+        const aInvocationId = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations.at(-1)!.invocationId;
+        const reload = () => {
+          owner.reloadConfig({
+            ...oldConfig,
+            primary: candidate('j-call-new', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+            fallbacks: [],
+          });
+        };
+
+        pendingB = owner.call({ messages: [{ role: 'user', content: 'B' }] });
+        await primaryBStarted.promise;
+        if (interleaving === 'reload-before-write') {
+          reload();
+          releasePrimaryB.resolve();
+        }
+        await expect(pendingB).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
+        if (interleaving === 'reload-after-write') reload();
+        const writtenSnapshot = internalsOf(owner).recoveryController.snapshot();
+        const writtenFallback = interleaving === 'none'
+          ? writtenSnapshot.providers.find(provider => provider.providerId === oldView.candidates[1]!.providerId)
+          : writtenSnapshot.configurationEvidence.retiredHealth.find(view => view.viewId === oldView.viewId)
+            ?.providers.find(provider => provider.providerId === oldView.candidates[1]!.providerId);
+        expect(writtenFallback).toMatchObject({ status: 'waiting', retryAt: expect.any(Number) });
+        expect(writtenFallback?.retryAt).toBeGreaterThan(Date.now());
+        releasePrimaryA.resolve();
+        await expect(pendingA).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
+
+        expect(requests.filter(request => request.invocation === 'A')).toEqual([
+          { invocation: 'A', provider: 'primary' },
+        ]);
+        expect(requests.filter(request => request.invocation === 'B')).toEqual([
+          { invocation: 'B', provider: 'primary' },
+          { invocation: 'B', provider: 'fallback' },
+        ]);
+        expect(newRequests).toEqual([]);
+        const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
+        const aBinding = evidence.invocations.find(invocation => invocation.invocationId === aInvocationId);
+        expect(aBinding).toMatchObject({
+          binding: { kind: 'bound', viewId: oldView.viewId }, terminal: { outcome: 'failed' },
+        });
+        expect(evidence.facts.filter(fact => fact.invocationId === aInvocationId && fact.kind === 'skipped'))
+          .toEqual([expect.objectContaining({
+            viewId: oldView.viewId,
+            candidate: {
+              providerId: oldView.candidates[1]!.providerId,
+              operationalIdentity: oldView.candidates[1]!.operationalIdentity,
+            },
+            healthTarget: { kind: interleaving === 'none' ? 'active' : 'retired' },
+            payload: { reason: 'provider_recovery_floor' },
+          })]);
+      } finally {
+        releasePrimaryA.resolve();
+        releasePrimaryB.resolve();
+        if (pendingB !== undefined) await pendingB.catch(() => undefined);
+        await owner.close();
+      }
+    });
+  }
+
+  for (const corruption of ['missing-health', 'operational-identity', 'missing-view'] as const) {
+    it(`2265-J-4 public call rejects ${corruption} before any provider request`, async () => {
+      const requests: string[] = [];
+      const adapter = (name: string): LLMProvider => ({
+        name, model: `${name}-model`,
+        call: async () => { requests.push(name); return OK; },
+      });
+      const primary = adapter('j-invalid-primary');
+      const fallback = adapter('j-invalid-fallback');
+      const owner = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+        primary: candidate('j-invalid-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        fallbacks: [candidate('j-invalid-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        maxAttempts: 1,
+        retryDelayMs: 0,
+        providerFactory: legacyProviderFactory(connection =>
+          connection.providerId === 'j-invalid-primary' ? primary : fallback),
+      });
+      try {
+        const state = internalsOf(owner).instanceStateStore.state;
+        if (corruption === 'missing-health') state.providers.splice(0, 1);
+        if (corruption === 'operational-identity') {
+          state.providers[0]!.operationalIdentity = 'j-conflicting-operation';
+          const store = internalsOf(owner).instanceStateStore;
+          const snapshot = store.snapshot.bind(store);
+          vi.spyOn(store, 'snapshot').mockImplementation(() => {
+            const next = snapshot();
+            next.providers[0]!.operationalIdentity = 'j-conflicting-operation';
+            return next;
+          });
+        }
+        if (corruption === 'missing-view') state.configurationEvidence.views.splice(0);
+
+        const error = await owner.call({ messages: [] }).then(() => undefined, reason => reason as unknown);
+        expect(error).toBeDefined();
+        if (corruption === 'missing-view') {
+          expect(String(error)).toMatch(/AggregateError|missing configuration view evidence/);
+        } else {
+          expect((error as Error).message).toMatch(/missing or inconsistent health evidence/);
+        }
+        expect(requests).toEqual([]);
+      } finally {
+        await owner.close();
+      }
+    });
+  }
 });

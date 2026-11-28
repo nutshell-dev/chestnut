@@ -28,7 +28,7 @@ type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type LLMCallOptions = llmProviderCall.LLMCallOptions;
 type LLMResponse = llmProviderCall.LLMResponse;
 import type { ProviderConnection } from './provider-test-fixtures.js';
-import { replaceProviderStates } from './test-internals.js';
+import { providerStatesOf, replaceProviderStates } from './test-internals.js';
 
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -199,8 +199,10 @@ describe('Phase 1969: no preflight admission', () => {
       if (mode === 'sticky') {
         const now = Date.now();
         const [primaryId, fallbackId] = owner.getProviderIdentities();
+        const completeHealth = providerStatesOf(owner);
         replaceProviderStates(owner, [
           {
+            ...completeHealth[0]!,
             providerId: primaryId,
             status: 'waiting',
             retryAt: now + 60_000,
@@ -208,6 +210,7 @@ describe('Phase 1969: no preflight admission', () => {
             consecutiveFailures: 1,
           },
           {
+            ...completeHealth[1]!,
             providerId: fallbackId,
             status: 'available',
             lastSuccessAt: now,
