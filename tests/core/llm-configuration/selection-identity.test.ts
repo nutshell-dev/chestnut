@@ -80,6 +80,12 @@ describe('LLMConfiguration selection / identity', () => {
       expect.objectContaining({ role: 'fallbacks[0]', ref: 'FALLBACK_KEY', source: 'file', writable: true }),
     ]));
     expect(snapshot.identity).toMatch(/^[0-9a-f]{64}$/);
+    expect(snapshot.applyIdentity).toMatch(/^[0-9a-f]{64}$/);
+    expect(snapshot.applyIdentity).toBe(snapshotLLMConfig(global, undefined, {
+      revision: { id: '7', revision: 7 },
+      workspaceRoot: '/workspace',
+      credentials: credentialsWith({ PRIMARY_KEY: { source: 'env' }, FALLBACK_KEY: { source: 'file' } }),
+    }).applyIdentity);
     expect(snapshot.operationalIdentity).toBe(llmConfigIdentity(
       snapshot.config, {}, { id: '7', revision: 7 },
     ));
@@ -120,8 +126,59 @@ describe('LLMConfiguration selection / identity', () => {
     expect(withoutIds.auth.map(entry => entry.entryId)).toEqual([undefined, undefined]);
     expect(withIds.identity).toBe(withoutIds.identity);
     expect(withIds.operationalIdentity).toBe(withoutIds.operationalIdentity);
+    expect(withIds.applyIdentity).not.toBe(withoutIds.applyIdentity);
     expect(withIds.auth.map(entry => entry.fingerprint))
       .toEqual(withoutIds.auth.map(entry => entry.fingerprint));
+  });
+
+  it('applyIdentity 覆盖有序候选 ID、显示视图及既有运行身份输入', () => {
+    const revision = { id: 'fixed-shared-revision', revision: 42 } as const;
+    const base = snapshotLLMConfigInput(input, { revision });
+    const primaryIdChanged = snapshotLLMConfigInput({
+      llm: {
+        ...input.llm,
+        primary: { ...input.llm.primary, entry_id: '44444444-4444-4444-8444-444444444444' },
+      },
+    }, { revision });
+    const labelChanged = snapshotLLMConfigInput({
+      llm: { ...input.llm, primary: { ...input.llm.primary, label: 'display-only-change' } },
+    }, { revision });
+    const temperatureChanged = snapshotLLMConfigInput({
+      llm: { ...input.llm, primary: { ...input.llm.primary, temperature: 0.8 } },
+    }, { revision });
+
+    expect(primaryIdChanged.identity).toBe(base.identity);
+    expect(primaryIdChanged.operationalIdentity).toBe(base.operationalIdentity);
+    expect(primaryIdChanged.auth.map(entry => entry.fingerprint))
+      .toEqual(base.auth.map(entry => entry.fingerprint));
+    expect(primaryIdChanged.applyIdentity).not.toBe(base.applyIdentity);
+    expect(labelChanged.applyIdentity).not.toBe(base.applyIdentity);
+    expect(temperatureChanged.applyIdentity).not.toBe(base.applyIdentity);
+
+    const fallbackA = input.llm.fallbacks[0];
+    const fallbackB = { ...fallbackA, entry_id: '55555555-5555-4555-8555-555555555555' };
+    const ordered = snapshotLLMConfigInput({
+      llm: { ...input.llm, fallbacks: [fallbackA, fallbackB] },
+    }, { revision });
+    const reversed = snapshotLLMConfigInput({
+      llm: { ...input.llm, fallbacks: [fallbackB, fallbackA] },
+    }, { revision });
+    expect(ordered.identity).toBe(reversed.identity);
+    expect(ordered.operationalIdentity).toBe(reversed.operationalIdentity);
+    expect(ordered.applyIdentity).not.toBe(reversed.applyIdentity);
+    expect(ordered.applyIdentity).not.toBe(base.applyIdentity);
+
+    const credentialFact = (credentialRevision: string) => snapshotLLMConfigInput(input, {
+      revision,
+      credentialFacts: {
+        PRIMARY_KEY: { source: 'env', revision: credentialRevision, identityRef: 'PRIMARY_KEY' },
+      },
+    });
+    expect(credentialFact('credential-r2').applyIdentity)
+      .not.toBe(credentialFact('credential-r1').applyIdentity);
+    expect(snapshotLLMConfigInput(input, {
+      revision: { id: 'fixed-shared-revision', revision: 43 },
+    }).applyIdentity).not.toBe(base.applyIdentity);
   });
 
   it('revision 不造成稳定身份抖动，但会推进有效 snapshot 的 operational identity', () => {
