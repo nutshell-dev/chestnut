@@ -24,6 +24,10 @@ const RELOAD_PROVIDER_TIMEOUT_MS = 1_000;
 const RELOAD_RETRY_DELAY_MS = 20;
 const RELOAD_OLD_CALL_TIMEOUT_MS = 1_234;
 const RELOAD_NEW_CALL_TIMEOUT_MS = 9_876;
+const OLD_REENTRY_PROBE_TIMEOUT_MS = 1_111;
+const NEW_REENTRY_PROBE_TIMEOUT_MS = 2_222;
+const SHARED_ENTRY_A_PROBE_TIMEOUT_MS = 1_100;
+const SHARED_ENTRY_B_PROBE_TIMEOUT_MS = 2_200;
 
 function createSink() {
   const emitted: LLMEvent[] = [];
@@ -551,12 +555,12 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     const newInput = { ...probeInput, providerId: 'new-reentry', model: 'new-model' };
     const oldCandidate = {
       ...durableProviderCandidate(oldInput, providerEntryId('probe-old-reentry')),
-      callDefaults: { timeoutMs: 1_111, maxTokens: 11, temperature: 0.1 },
+      callDefaults: { timeoutMs: OLD_REENTRY_PROBE_TIMEOUT_MS, maxTokens: 11, temperature: 0.1 },
       displayName: 'Old configured',
     };
     const newCandidate = {
       ...durableProviderCandidate(newInput, providerEntryId('probe-new-reentry')),
-      callDefaults: { timeoutMs: 2_222, maxTokens: 22, temperature: 0.2 },
+      callDefaults: { timeoutMs: NEW_REENTRY_PROBE_TIMEOUT_MS, maxTokens: 22, temperature: 0.2 },
       displayName: 'New configured',
     };
     let owner!: LLMOrchestratorImpl;
@@ -586,9 +590,9 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     const newViewId = internalsOf(owner).providerRuntime.currentView().viewId;
     expect(newViewId).not.toBe(oldViewId);
     expect(oldRequests[0]).toMatchObject({
-      timeoutMs: 1_111,
+      timeoutMs: OLD_REENTRY_PROBE_TIMEOUT_MS,
       maxTokens: 11,
-      callDefaults: { timeoutMs: 1_111, maxTokens: 11, temperature: 0.1 },
+      callDefaults: { timeoutMs: OLD_REENTRY_PROBE_TIMEOUT_MS, maxTokens: 11, temperature: 0.1 },
     });
     releaseOld();
     await expect(pending).resolves.toMatchObject({ ok: true, provider: 'Old configured' });
@@ -603,9 +607,9 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'New configured' });
     expect(newRequests).toHaveLength(1);
     expect(newRequests[0]).toMatchObject({
-      timeoutMs: 2_222,
+      timeoutMs: NEW_REENTRY_PROBE_TIMEOUT_MS,
       maxTokens: 22,
-      callDefaults: { timeoutMs: 2_222, maxTokens: 22, temperature: 0.2 },
+      callDefaults: { timeoutMs: NEW_REENTRY_PROBE_TIMEOUT_MS, maxTokens: 22, temperature: 0.2 },
     });
     const selected = emitted.filter(event => event.type === 'probe_target_selected');
     const terminals = emitted.filter(event => event.type === 'probe_result');
@@ -639,12 +643,12 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     };
     const entryA = {
       input: probeInput,
-      callDefaults: { timeoutMs: 1_100, maxTokens: 11, temperature: 0.1 },
+      callDefaults: { timeoutMs: SHARED_ENTRY_A_PROBE_TIMEOUT_MS, maxTokens: 11, temperature: 0.1 },
       displayName: 'Entry A',
     };
     const entryB = {
       input: probeInput,
-      callDefaults: { timeoutMs: 2_200, maxTokens: 22, temperature: 0.2 },
+      callDefaults: { timeoutMs: SHARED_ENTRY_B_PROBE_TIMEOUT_MS, maxTokens: 22, temperature: 0.2 },
       displayName: 'Entry B',
     };
     const config = {
@@ -657,8 +661,8 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     const initialView = internalsOf(owner).providerRuntime.currentView();
     expect(initialView.candidates.map(candidate => candidate.adapter)).toEqual([shared, shared]);
     expect(initialView.candidates.map(candidate => candidate.probeLimits)).toEqual([
-      { timeoutMs: 1_100, maxTokens: 11 },
-      { timeoutMs: 2_200, maxTokens: 22 },
+      { timeoutMs: SHARED_ENTRY_A_PROBE_TIMEOUT_MS, maxTokens: 11 },
+      { timeoutMs: SHARED_ENTRY_B_PROBE_TIMEOUT_MS, maxTokens: 22 },
     ]);
 
     await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'Entry A' });
@@ -667,12 +671,12 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
 
     expect(requests).toHaveLength(2);
     expect(requests[0]).toMatchObject({
-      timeoutMs: 1_100, maxTokens: 11,
-      callDefaults: { timeoutMs: 1_100, maxTokens: 11, temperature: 0.1 },
+      timeoutMs: SHARED_ENTRY_A_PROBE_TIMEOUT_MS, maxTokens: 11,
+      callDefaults: { timeoutMs: SHARED_ENTRY_A_PROBE_TIMEOUT_MS, maxTokens: 11, temperature: 0.1 },
     });
     expect(requests[1]).toMatchObject({
-      timeoutMs: 2_200, maxTokens: 22,
-      callDefaults: { timeoutMs: 2_200, maxTokens: 22, temperature: 0.2 },
+      timeoutMs: SHARED_ENTRY_B_PROBE_TIMEOUT_MS, maxTokens: 22,
+      callDefaults: { timeoutMs: SHARED_ENTRY_B_PROBE_TIMEOUT_MS, maxTokens: 22, temperature: 0.2 },
     });
     expect(emitted.filter(event => event.type === 'probe_target_selected')).toEqual([
       expect.objectContaining({ provider: 'Entry A', viewId: initialView.viewId }),
