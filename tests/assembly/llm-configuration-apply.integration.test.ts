@@ -32,7 +32,22 @@ import type {
   LLMOrchestratorConfig,
   LLMOrchestratorOwner,
 } from '../../src/foundation/llm-orchestrator/index.js';
-import type { llmProviderCall } from '../../src/foundation/llm-provider/index.js';
+import {
+  loadLLMInstanceState,
+  type InvocationBindingRecord,
+  type LLMInstanceStateV5,
+  type RecordedView,
+} from '../../src/foundation/llm-orchestrator/instance-state.js';
+import type {
+  llmProviderCall,
+  llmProviderModelMeasurement,
+} from '../../src/foundation/llm-provider/index.js';
+import {
+  AUDIT_FILE,
+  createAuditReader,
+  type AuditRecord,
+} from '../../src/foundation/audit/index.js';
+import { readAll, STREAM_FILE } from '../../src/foundation/stream/index.js';
 import { writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
@@ -46,8 +61,41 @@ const CHANGED_TEMPERATURE = 0.375;
 const PROVIDER_TIMEOUT_MS = 1_000; // time-fixture: provider payload default, not a test wait budget.
 
 type ProviderInput = llmProviderCall.ProviderInput;
+type ProviderDescriptor = llmProviderCall.ProviderDescriptor;
 type ProviderCallOptions = llmProviderCall.LLMCallOptions;
+type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
 type CallFailure = 'transient' | 'rate_limit';
+
+interface Deferred<T = void> {
+  readonly promise: Promise<T>;
+  readonly resolve: (value: T | PromiseLike<T>) => void;
+}
+
+function deferred<T = void>(): Deferred<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+interface BoundCallControl {
+  readonly oldMarker: string;
+  readonly newMarker: string;
+  readonly oldPrimaryProviderId: string;
+  readonly newPrimaryProviderId: string;
+  readonly oldPrimaryReached: Deferred;
+  readonly oldPrimaryRelease: Deferred;
+}
+
+interface ProviderReceipt {
+  readonly input: ProviderInput;
+  readonly descriptor: ProviderDescriptor;
+}
+
+interface CallReceipt extends ProviderReceipt {
+  readonly options: ProviderCallOptions;
+  readonly marker: string;
+  readonly requestId?: string;
+}
 
 const state = vi.hoisted(() => ({
   owners: [] as LLMOrchestratorOwner[],
@@ -55,10 +103,18 @@ const state = vi.hoisted(() => ({
   reloadAttempts: [] as LLMOrchestratorConfig[],
   reloadSuccesses: [] as LLMOrchestratorConfig[],
   providerInputs: [] as ProviderInput[],
+  providerReceipts: [] as ProviderReceipt[],
   callRecords: [] as ProviderCallOptions[],
+  callReceipts: [] as CallReceipt[],
   callFailures: [] as CallFailure[],
+  boundCall: null as BoundCallControl | null,
   failPrepare: false,
 }));
+
+function messageMarker(options: ProviderCallOptions): string {
+  const content = options.messages[0]?.content;
+  return typeof content === 'string' ? content : '';
+}
 
 // Keep the real owner and its reload transaction. The wrapper only retains test receipts.
 vi.mock('../../src/foundation/llm-orchestrator/index.js', async (importOriginal) => {
@@ -89,27 +145,88 @@ vi.mock('../../src/foundation/llm-provider/index.js', async (importOriginal) => 
     llmProviderCall: {
       ...actual.llmProviderCall,
       createProviderFromInput: (input: ProviderInput) => {
-        state.providerInputs.push({
+        const providerInput = {
           ...input,
           authentication: { ...input.authentication },
-        });
+        };
+        state.providerInputs.push(providerInput);
         if (state.failPrepare) throw new Error('phase2267 injected L2 prepare rejection');
         const real = actual.llmProviderCall.createProviderFromInput(input);
         const descriptor = actual.llmProviderCall.describeProviderInput(input);
+        state.providerReceipts.push({ input: providerInput, descriptor });
+        let latestMeter: llmProviderModelMeasurement.ModelInputMeter | undefined;
         const provider: llmProviderCall.LLMProvider = {
           name: real.provider.name,
           model: real.provider.model,
-          prepareInputMeter: options => real.provider.prepareInputMeter(options),
+          prepareInputMeter: async options => {
+            latestMeter = await real.provider.prepareInputMeter(options);
+            return latestMeter;
+          },
           call: async (options) => {
             state.callRecords.push(options);
-            const failure = state.callFailures.shift();
-            if (failure === 'transient') {
-              throw new actual.llmProviderCall.LLMNetworkError(descriptor.providerId, new Error('fixture offline'));
+            const marker = messageMarker(options);
+            const bound = state.boundCall;
+            const boundMarker = bound && (marker === bound.oldMarker || marker === bound.newMarker)
+              ? marker
+              : undefined;
+            const role = boundMarker === undefined
+              ? undefined
+              : descriptor.providerId === bound.oldPrimaryProviderId
+                ? 'old-primary'
+                : descriptor.providerId === bound.newPrimaryProviderId
+                  ? 'new-primary'
+                  : boundMarker === bound.oldMarker ? 'old-fallback' : 'new-fallback';
+            const requestId = role === undefined ? undefined : `phase2267-${role}-request`;
+            state.callReceipts.push({ input: providerInput, descriptor, options, marker, ...(requestId ? { requestId } : {}) });
+
+            let measurement: llmProviderModelMeasurement.InputMeasurement | undefined;
+            if (requestId !== undefined) {
+              if (!latestMeter) throw new Error('phase2267 S6 provider call missing its real L1 meter');
+              measurement = latestMeter.measure(options);
+              options.onInputMeasurement?.({
+                kind: 'prepared', requestId, provider: real.provider.name, model: real.provider.model,
+                descriptor: latestMeter.descriptor, measurement,
+                inputHash: 'e'.repeat(64), inputSource: 'unlinked',
+              });
             }
-            if (failure === 'rate_limit') {
+
+            let failure = state.callFailures.shift();
+            if (role === 'old-primary') {
+              if (!bound) throw new Error('phase2267 S6 old primary missing its gate control');
+              bound.oldPrimaryReached.resolve();
+              await bound.oldPrimaryRelease.promise;
+              failure = 'transient';
+            } else if (role === 'new-primary') {
+              failure = 'transient';
+            } else if (role !== undefined) {
+              failure = undefined;
+            }
+            if (failure === 'transient' || failure === 'rate_limit') {
+              if (requestId !== undefined && latestMeter && measurement) {
+                options.onInputMeasurement?.({
+                  kind: 'failed', requestId, provider: real.provider.name, model: real.provider.model,
+                  descriptorRevision: latestMeter.descriptor.revision,
+                  inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
+                  reason: 'phase2267 controlled provider failure',
+                });
+              }
+              if (failure === 'transient') {
+                throw new actual.llmProviderCall.LLMNetworkError(descriptor.providerId, new Error('fixture offline'));
+              }
               throw new actual.llmProviderCall.LLMRateLimitError(descriptor.providerId);
             }
-            return { content: [{ type: 'text', text: 'phase2267-ok' }], stop_reason: 'end_turn' };
+            if (requestId !== undefined && latestMeter && measurement) {
+              options.onInputMeasurement?.({
+                kind: 'completed', requestId, provider: real.provider.name, model: real.provider.model,
+                descriptorRevision: latestMeter.descriptor.revision,
+                inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
+                reconciliation: 'no_usage',
+              });
+            }
+            return {
+              content: [{ type: 'text', text: boundMarker ? `phase2267-${role}-ok` : 'phase2267-ok' }],
+              stop_reason: 'end_turn',
+            };
           },
         };
         return { provider, descriptor };
@@ -168,7 +285,11 @@ interface Fixture {
 const roots = new Set<string>();
 const closers = new Set<() => Promise<void>>();
 
-async function makeFixture(options: { dualFallback?: boolean; clawOverride?: boolean } = {}): Promise<Fixture> {
+async function makeFixture(options: {
+  dualFallback?: boolean;
+  clawOverride?: boolean;
+  initialShared?: SharedLLMInput;
+} = {}): Promise<Fixture> {
   const root = await createTrackedTempDir('phase2267-assembly-apply-');
   roots.add(root);
   vi.stubEnv('CHESTNUT_ROOT', root);
@@ -179,7 +300,7 @@ async function makeFixture(options: { dualFallback?: boolean; clawOverride?: boo
   const rootConfig = createRootConfig({ fsFactory });
   rootConfig.saveGlobalExclusive({
     version: '1',
-    llm: sharedSource(options.dualFallback ?? false),
+    llm: options.initialShared ?? sharedSource(options.dualFallback ?? false),
   });
   const globalConfig = rootConfig.loadGlobal();
   const store = createLLMConfigurationDocumentStore({ fsFactory });
@@ -248,12 +369,16 @@ beforeEach(() => {
   state.reloadAttempts.length = 0;
   state.reloadSuccesses.length = 0;
   state.providerInputs.length = 0;
+  state.providerReceipts.length = 0;
   state.callRecords.length = 0;
+  state.callReceipts.length = 0;
   state.callFailures.length = 0;
+  state.boundCall = null;
   state.failPrepare = false;
 });
 
 afterEach(async () => {
+  state.boundCall?.oldPrimaryRelease.resolve();
   const errors: unknown[] = [];
   for (const close of [...closers]) {
     try { await close(); } catch (error) { errors.push(error); }
@@ -373,7 +498,102 @@ function candidateList(config: LLMOrchestratorConfig) {
   return [config.primary, ...(config.fallbacks ?? [])].map(configuredCandidate);
 }
 
-describe('Phase 2267 Step D: real Assembly LLM configuration application', () => {
+function loadedState(fixture: Fixture): LLMInstanceStateV5 {
+  const loaded = loadLLMInstanceState(fsFactory(fixture.clawDir));
+  expect(loaded.kind).toBe('ok');
+  if (loaded.kind !== 'ok') throw new Error(`expected real V5 instance state, got ${loaded.kind}`);
+  return loaded.state;
+}
+
+function bindingFor(state: LLMInstanceStateV5, invocationId: string): InvocationBindingRecord {
+  const record = state.configurationEvidence.invocations.find(item => item.invocationId === invocationId);
+  expect(record).toBeDefined();
+  if (!record) throw new Error(`missing invocation binding ${invocationId}`);
+  return record;
+}
+
+function viewFor(state: LLMInstanceStateV5, viewId: string): RecordedView {
+  const view = state.configurationEvidence.views.find(item => item.viewId === viewId);
+  expect(view).toBeDefined();
+  if (!view) throw new Error(`missing configuration view ${viewId}`);
+  return view;
+}
+
+function auditColumn(record: AuditRecord | undefined, name: string): string | undefined {
+  return record?.cols.find(column => column.startsWith(`${name}=`))?.slice(name.length + 1);
+}
+
+function expectBoundEvidence(
+  state: LLMInstanceStateV5,
+  record: InvocationBindingRecord,
+  view: RecordedView,
+  requests: { readonly primary: string; readonly fallback: string },
+  healthKind: 'active' | 'retired',
+): void {
+  expect(record).toMatchObject({
+    binding: { kind: 'bound', viewId: view.viewId, effective: { maxAttempts: 1 } },
+    terminal: { outcome: 'completed' },
+  });
+  const facts = state.configurationEvidence.facts.filter(fact => fact.invocationId === record.invocationId);
+  expect(facts.every(fact => fact.viewId === view.viewId)).toBe(true);
+  const prepared = facts.filter(fact => fact.kind === 'request_prepared');
+  expect(prepared).toHaveLength(2);
+  expect(prepared).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      attemptId: record.attemptId, viewId: view.viewId,
+      providerAttemptId: `${record.attemptId}:request:${requests.primary}`, requestIds: [requests.primary],
+      candidate: expect.objectContaining({ providerId: view.candidates[0]!.providerId }),
+    }),
+    expect.objectContaining({
+      attemptId: record.attemptId, viewId: view.viewId,
+      providerAttemptId: `${record.attemptId}:request:${requests.fallback}`, requestIds: [requests.fallback],
+      candidate: expect.objectContaining({ providerId: view.candidates[1]!.providerId }),
+    }),
+  ]));
+  expect(facts.filter(fact => fact.kind === 'failure')).toEqual([
+    expect.objectContaining({
+      viewId: view.viewId,
+      candidate: expect.objectContaining({ providerId: view.candidates[0]!.providerId }),
+      providerAttemptId: `${record.attemptId}:attempt:0`, attemptIndex: 0,
+      payload: expect.objectContaining({ error: expect.objectContaining({ class: 'transient' }) }),
+      healthTarget: { kind: healthKind },
+    }),
+  ]);
+  expect(facts.filter(fact => fact.kind === 'success')).toEqual([
+    expect.objectContaining({
+      viewId: view.viewId,
+      candidate: expect.objectContaining({ providerId: view.candidates[1]!.providerId }),
+      providerAttemptId: `${record.attemptId}:attempt:1`, attemptIndex: 1,
+      requestIds: [requests.fallback], healthTarget: { kind: healthKind },
+    }),
+  ]);
+  expect(facts.filter(fact => fact.kind === 'selected')).toEqual([
+    expect.objectContaining({
+      viewId: view.viewId,
+      candidate: expect.objectContaining({ providerId: view.candidates[1]!.providerId }),
+      providerAttemptId: `${record.attemptId}:attempt:1`, attemptIndex: 1,
+      requestIds: [requests.fallback], healthTarget: { kind: healthKind },
+    }),
+  ]);
+  expect(facts.filter(fact => fact.kind === 'finished')).toEqual([
+    expect.objectContaining({
+      viewId: view.viewId, payload: { reason: 'completed' }, healthTarget: { kind: healthKind },
+    }),
+  ]);
+}
+
+function boundProvider(label: string, temperature: number, maxTokens: number) {
+  return {
+    ...provider(label),
+    model: `phase2267-${label}-model`,
+    base_url: `https://phase2267-${label}.example.test/v1`,
+    temperature,
+    max_tokens: maxTokens,
+    timeout_ms: 30_000, // time-fixture: the deferred old primary must not time out while reload is applied.
+  };
+}
+
+describe('Phase 2267 Steps D-E: real Assembly LLM configuration application', () => {
   it('S1: startup reread and replayed controls are idempotent and persist the real application fact', async () => {
     const fixture = await makeFixture();
     try {
@@ -726,6 +946,307 @@ describe('Phase 2267 Step D: real Assembly LLM configuration application', () =>
       expectAppliedFact(fixture, failedSnapshot);
     } finally {
       await fixture.close();
+    }
+  });
+
+  it('S6: one real reload splits an in-flight old invocation and a new invocation across bound views', async () => {
+    const oldMarker = 'phase2267-s6-old-call';
+    const newMarker = 'phase2267-s6-new-call';
+    const oldPrimaryProviderId = 'phase2267-old-primary.example.test';
+    const oldFallbackProviderId = 'phase2267-old-fallback.example.test';
+    const newPrimaryProviderId = 'phase2267-new-primary.example.test';
+    const newFallbackProviderId = 'phase2267-new-fallback.example.test';
+    const oldRequests = { primary: 'phase2267-old-primary-request', fallback: 'phase2267-old-fallback-request' };
+    const newRequests = { primary: 'phase2267-new-primary-request', fallback: 'phase2267-new-fallback-request' };
+    const fixture = await makeFixture({
+      clawOverride: false,
+      initialShared: {
+        primary: boundProvider('old-primary', 0.125, 111),
+        fallbacks: [boundProvider('old-fallback', 0.25, 222)],
+        retry_attempts: 1,
+        retry_delay_ms: 0,
+      },
+    });
+    const beforeSnapshot = currentSnapshot(fixture);
+    const oldCandidates = candidateList(state.initialConfigs[0]!);
+    const oldPrimaryReached = deferred();
+    const oldPrimaryRelease = deferred();
+    const oldMeasurements: InputMeasurementObservation[] = [];
+    const newMeasurements: InputMeasurementObservation[] = [];
+    let oldInvocationId: string | undefined;
+    let newInvocationId: string | undefined;
+    let oldViewId: string | undefined;
+    let newViewId: string | undefined;
+    let newRuntimeRevision: string | undefined;
+    state.boundCall = {
+      oldMarker, newMarker, oldPrimaryProviderId, newPrimaryProviderId,
+      oldPrimaryReached, oldPrimaryRelease,
+    };
+    const pendingOld = fixture.owner.call({
+      messages: [{ role: 'user', content: oldMarker }],
+      onInputMeasurement: observation => { oldMeasurements.push(observation); },
+    });
+    const settledOld = Promise.allSettled([pendingOld]);
+    try {
+      await oldPrimaryReached.promise;
+      oldInvocationId = oldMeasurements[0]?.invocationId;
+      expect(oldInvocationId).toEqual(expect.any(String));
+      if (!oldInvocationId) throw new Error('old primary reached L1 without an invocation ID');
+      const admittedOld = bindingFor(loadedState(fixture), oldInvocationId);
+      expect(admittedOld.binding).toMatchObject({ kind: 'bound', effective: { maxAttempts: 1 } });
+      expect(admittedOld.terminal).toBeUndefined();
+      if (admittedOld.binding.kind !== 'bound') throw new Error('old invocation was not bound');
+      oldViewId = admittedOld.binding.viewId;
+      expect(state.callReceipts.map(receipt => receipt.descriptor.providerId)).toEqual([oldPrimaryProviderId]);
+
+      const nextPrimary = {
+        ...boundProvider('new-primary', 0.625, 333),
+        entry_id: randomUUID(),
+      };
+      const nextFallback = {
+        ...boundProvider('new-fallback', 0.75, 444),
+        entry_id: randomUUID(),
+      };
+      const beforeDocument = fixture.store.read();
+      const write = await fixture.store.mutate(fresh => ({
+        ...fresh,
+        primary: nextPrimary,
+        fallbacks: [nextFallback],
+        retry_attempts: 1,
+        retry_delay_ms: 0,
+      }));
+      expect(write.kind).toBe('durable');
+      expect(fixture.store.read()).toEqual({
+        ...beforeDocument,
+        primary: nextPrimary,
+        fallbacks: [nextFallback],
+        retry_attempts: 1,
+        retry_delay_ms: 0,
+        revision: beforeDocument.revision + 1,
+      });
+      const afterSnapshot = currentSnapshot(fixture);
+      const applied = await applyAndDrain(fixture, afterSnapshot);
+      newRuntimeRevision = applied.configRevision;
+      expect(applied.configRevision).not.toBe(revisionOf(beforeSnapshot));
+      expect(state.reloadSuccesses).toHaveLength(1);
+
+      await expect(fixture.owner.call({
+        messages: [{ role: 'user', content: newMarker }],
+        onInputMeasurement: observation => { newMeasurements.push(observation); },
+      })).resolves.toMatchObject({
+        content: [{ type: 'text', text: 'phase2267-new-fallback-ok' }],
+        stop_reason: 'end_turn',
+      });
+      newInvocationId = newMeasurements[0]?.invocationId;
+      expect(newInvocationId).toEqual(expect.any(String));
+      if (!newInvocationId) throw new Error('new primary reached L1 without an invocation ID');
+      expect(newInvocationId).not.toBe(oldInvocationId);
+      const admittedNew = bindingFor(loadedState(fixture), newInvocationId);
+      expect(admittedNew).toMatchObject({
+        binding: { kind: 'bound', effective: { maxAttempts: 1 } },
+        terminal: { outcome: 'completed' },
+      });
+      if (admittedNew.binding.kind !== 'bound') throw new Error('new invocation was not bound');
+      newViewId = admittedNew.binding.viewId;
+      expect(newViewId).not.toBe(oldViewId);
+      // The old primary is still physically blocked while the new invocation finishes on new fallback.
+      expect(state.callReceipts.map(receipt => receipt.descriptor.providerId)).toEqual([
+        oldPrimaryProviderId, newPrimaryProviderId, newFallbackProviderId,
+      ]);
+    } finally {
+      oldPrimaryRelease.resolve();
+      await settledOld;
+      await fixture.close();
+    }
+
+    if (!oldInvocationId || !newInvocationId || !oldViewId || !newViewId || !newRuntimeRevision) {
+      throw new Error('S6 did not capture both invocation, view and runtime revision identities');
+    }
+    await expect(pendingOld).resolves.toMatchObject({
+      content: [{ type: 'text', text: 'phase2267-old-fallback-ok' }],
+      stop_reason: 'end_turn',
+    });
+    const newCandidates = candidateList(state.reloadSuccesses[0]!);
+    const deliveredCandidates = [
+      oldCandidates[0]!, newCandidates[0]!, newCandidates[1]!, oldCandidates[1]!,
+    ];
+    expect(state.providerReceipts.map(receipt => receipt.descriptor.providerId)).toEqual([
+      oldPrimaryProviderId, oldFallbackProviderId, newPrimaryProviderId, newFallbackProviderId,
+    ]);
+    expect(state.callReceipts.map(receipt => ({
+      providerId: receipt.descriptor.providerId,
+      input: receipt.input,
+      requestId: receipt.requestId,
+    }))).toEqual([
+      { providerId: oldPrimaryProviderId, input: oldCandidates[0]!.input, requestId: oldRequests.primary },
+      { providerId: newPrimaryProviderId, input: newCandidates[0]!.input, requestId: newRequests.primary },
+      { providerId: newFallbackProviderId, input: newCandidates[1]!.input, requestId: newRequests.fallback },
+      { providerId: oldFallbackProviderId, input: oldCandidates[1]!.input, requestId: oldRequests.fallback },
+    ]);
+    expect(state.callRecords.map(record => record.messages[0]?.content)).toEqual([
+      oldMarker, newMarker, newMarker, oldMarker,
+    ]);
+    expect(state.callRecords.map(record => ({
+      callDefaults: record.callDefaults,
+      temperature: record.temperature,
+      maxTokens: record.maxTokens,
+    }))).toEqual(deliveredCandidates.map(candidate => ({
+      callDefaults: candidate.callDefaults,
+      temperature: undefined,
+      maxTokens: undefined,
+    })));
+    expect(state.callRecords.map(record => ({
+      temperature: record.callDefaults?.temperature,
+      maxTokens: record.callDefaults?.maxTokens,
+    }))).toEqual([
+      { temperature: 0.125, maxTokens: 111 },
+      { temperature: 0.625, maxTokens: 333 },
+      { temperature: 0.75, maxTokens: 444 },
+      { temperature: 0.25, maxTokens: 222 },
+    ]);
+    expect(oldMeasurements.map(observation => ({
+      kind: observation.kind, requestId: observation.requestId, invocationId: observation.invocationId,
+    }))).toEqual([
+      { kind: 'prepared', requestId: oldRequests.primary, invocationId: oldInvocationId },
+      { kind: 'failed', requestId: oldRequests.primary, invocationId: oldInvocationId },
+      { kind: 'prepared', requestId: oldRequests.fallback, invocationId: oldInvocationId },
+      { kind: 'completed', requestId: oldRequests.fallback, invocationId: oldInvocationId },
+    ]);
+    expect(newMeasurements.map(observation => ({
+      kind: observation.kind, requestId: observation.requestId, invocationId: observation.invocationId,
+    }))).toEqual([
+      { kind: 'prepared', requestId: newRequests.primary, invocationId: newInvocationId },
+      { kind: 'failed', requestId: newRequests.primary, invocationId: newInvocationId },
+      { kind: 'prepared', requestId: newRequests.fallback, invocationId: newInvocationId },
+      { kind: 'completed', requestId: newRequests.fallback, invocationId: newInvocationId },
+    ]);
+
+    // Reload the actual status FS, not the owner or an in-memory facade, for all final evidence.
+    const disk = loadedState(fixture);
+    const oldRecord = bindingFor(disk, oldInvocationId);
+    const newRecord = bindingFor(disk, newInvocationId);
+    const oldView = viewFor(disk, oldViewId);
+    const newView = viewFor(disk, newViewId);
+    for (const [record, observations] of [
+      [oldRecord, oldMeasurements], [newRecord, newMeasurements],
+    ] as const) {
+      expect(observations.every(observation =>
+        observation.attemptId === `${record.attemptId}:request:${observation.requestId}`)).toBe(true);
+    }
+    expect(oldViewId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(newViewId).toMatch(/^[0-9a-f-]{36}$/);
+    expect(oldView.viewId).not.toBe(revisionOf(beforeSnapshot));
+    expect(newView.viewId).not.toBe(newRuntimeRevision);
+    expect(newView.generation).not.toBe(oldView.generation);
+    expect(oldView.candidates.map(candidate => candidate.providerId)).toEqual(
+      oldCandidates.map(candidate => `entry:${candidate.entryId}`));
+    expect(newView.candidates.map(candidate => candidate.providerId)).toEqual(
+      newCandidates.map(candidate => `entry:${candidate.entryId}`));
+    expect(new Set([...oldView.candidates, ...newView.candidates]
+      .map(candidate => candidate.providerId)).size).toBe(4);
+    expect(newView.candidates[1]!.providerId).toBe(`entry:${newCandidates[1]!.entryId}`);
+    expect(newView.candidates[1]!.providerId).not.toBe(oldView.candidates[1]!.providerId);
+    expect(newView.candidates[1]!.callDefaults).toMatchObject({ temperature: 0.75, maxTokens: 444 });
+    expect(oldView.candidates[1]!.callDefaults).toMatchObject({ temperature: 0.25, maxTokens: 222 });
+    expect(disk.configurationEvidence.views).toHaveLength(2);
+    expectBoundEvidence(disk, oldRecord, oldView, oldRequests, 'retired');
+    expectBoundEvidence(disk, newRecord, newView, newRequests, 'active');
+    expect(disk.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === oldInvocationId && fact.kind === 'request_prepared')
+      .map(fact => fact.healthTarget)).toEqual([{ kind: 'active' }, { kind: 'retired' }]);
+    expect(disk.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === newInvocationId && fact.kind === 'request_prepared')
+      .map(fact => fact.healthTarget)).toEqual([{ kind: 'active' }, { kind: 'active' }]);
+    expect(disk.configurationEvidence.activeViewId).toBe(newView.viewId);
+    expect(disk.configurationEvidence.retiredHealth).toHaveLength(1);
+    expect(disk.configurationEvidence.retiredHealth[0]).toMatchObject({
+      viewId: oldView.viewId,
+      providers: [
+        { providerId: oldView.candidates[0]!.providerId, status: 'waiting', lastError: { class: 'transient' } },
+        { providerId: oldView.candidates[1]!.providerId, status: 'available' },
+      ],
+    });
+    expect(disk.providers).toEqual([
+      expect.objectContaining({
+        providerId: newView.candidates[0]!.providerId, status: 'waiting',
+        lastError: expect.objectContaining({ class: 'transient' }),
+      }),
+      expect.objectContaining({ providerId: newView.candidates[1]!.providerId, status: 'available' }),
+    ]);
+    expect(disk.providers.map(provider => provider.providerId)).not.toContain(oldView.candidates[0]!.providerId);
+    expect(disk.providers.map(provider => provider.providerId)).not.toContain(oldView.candidates[1]!.providerId);
+
+    const systemFs = fsFactory(fixture.clawDir);
+    const streamEvents = await readAll(systemFs, STREAM_FILE, fixture.instances.auditWriter);
+    const auditReader = createAuditReader(systemFs, AUDIT_FILE);
+    const auditEvents: AuditRecord[] = [];
+    for await (const record of auditReader.read()) auditEvents.push(record);
+    auditReader.close();
+    expect(streamEvents.filter(event => event.type === 'retry_scheduled')).toEqual([]);
+    for (const [record, view, requests] of [
+      [oldRecord, oldView, oldRequests], [newRecord, newView, newRequests],
+    ] as const) {
+      expect(streamEvents.find(event =>
+        event.type === 'call_invocation_started' && event.invocationId === record.invocationId))
+        .toMatchObject({
+          attemptId: record.attemptId, kind: 'call', configRevision: view.generation,
+          candidates: view.candidates.map(candidate => ({ name: candidate.name, providerId: candidate.providerId })),
+        });
+      expect(streamEvents.filter(event =>
+        event.type === 'call_attempt_result' && event.invocationId === record.invocationId))
+        .toEqual([
+          expect.objectContaining({
+            attemptId: record.attemptId, providerAttemptId: `${record.attemptId}:attempt:0`,
+            attemptIndex: 0, requestIds: [requests.primary], provider: view.candidates[0]!.name,
+            providerId: view.candidates[0]!.providerId, outcome: 'failure', errorClass: 'transient',
+          }),
+          expect.objectContaining({
+            attemptId: record.attemptId, providerAttemptId: `${record.attemptId}:attempt:1`,
+            attemptIndex: 1, requestIds: [requests.fallback], provider: view.candidates[1]!.name,
+            providerId: view.candidates[1]!.providerId, outcome: 'success',
+          }),
+        ]);
+      expect(streamEvents.find(event =>
+        event.type === 'call_selection' && event.invocationId === record.invocationId))
+        .toMatchObject({
+          attemptId: record.attemptId, providerAttemptId: `${record.attemptId}:attempt:1`,
+          attemptIndex: 1, provider: view.candidates[1]!.name,
+          providerId: view.candidates[1]!.providerId, outcome: 'selected',
+        });
+
+      const auditStarted = auditEvents.find(audit =>
+        audit.type === 'llm_call_invocation_started'
+        && auditColumn(audit, 'invocation') === record.invocationId);
+      expect(auditStarted?.cols).toEqual(expect.arrayContaining([
+        `attempt=${record.attemptId}`, `config_rev=${view.generation}`,
+        `candidates=${view.candidates.map(candidate => `${candidate.name}:${candidate.providerId}`).join(',')}`,
+      ]));
+      const auditAttempts = auditEvents.filter(audit =>
+        audit.type === 'llm_call_attempt_result'
+        && auditColumn(audit, 'invocation') === record.invocationId);
+      expect(auditAttempts).toHaveLength(2);
+      const auditFailure = auditAttempts.find(audit => auditColumn(audit, 'outcome') === 'failure');
+      const auditSuccess = auditAttempts.find(audit => auditColumn(audit, 'outcome') === 'success');
+      expect(auditFailure?.cols).toEqual(expect.arrayContaining([
+        `attempt=${record.attemptId}`, `provider_attempt=${record.attemptId}:attempt:0`,
+        'attempt_index=0', `request_ids=${JSON.stringify([requests.primary])}`,
+        `provider=${view.candidates[0]!.name}`, `provider_id=${view.candidates[0]!.providerId}`,
+        'outcome=failure', 'error_class=transient',
+      ]));
+      expect(auditSuccess?.cols).toEqual(expect.arrayContaining([
+        `attempt=${record.attemptId}`, `provider_attempt=${record.attemptId}:attempt:1`,
+        'attempt_index=1', `request_ids=${JSON.stringify([requests.fallback])}`,
+        `provider=${view.candidates[1]!.name}`, `provider_id=${view.candidates[1]!.providerId}`,
+        'outcome=success',
+      ]));
+      const auditSelection = auditEvents.find(audit =>
+        audit.type === 'llm_call_selection'
+        && auditColumn(audit, 'invocation') === record.invocationId);
+      expect(auditSelection?.cols).toEqual(expect.arrayContaining([
+        `attempt=${record.attemptId}`, `provider_attempt=${record.attemptId}:attempt:1`,
+        'attempt_index=1', `provider=${view.candidates[1]!.name}`,
+        `provider_id=${view.candidates[1]!.providerId}`, 'outcome=selected',
+      ]));
     }
   });
 });
