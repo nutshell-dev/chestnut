@@ -966,9 +966,12 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
     // 有效 fallback cache 期间保持 sticky；到期后按配置顺序从 primary 重评。
     // 整个顺序流只重排准入时的候选，不从活动 runtime 重新补值。
+    const usedOrdinals = new Set<number>();
     const orderedCandidates = decision.orderedProviderIds.map(providerId => {
-      const candidate = candidates.find(entry => entry.providerId === providerId);
+      const candidate = candidates.find(entry =>
+        entry.providerId === providerId && !usedOrdinals.has(entry.ordinal));
       if (!candidate) throw new Error(`admission selected unknown candidate ${providerId}`);
+      usedOrdinals.add(candidate.ordinal);
       return candidate;
     });
 
