@@ -45,6 +45,10 @@ type ProbeTarget = Readonly<{
   previousFailureAt?: number;
 }>;
 
+type ProbeOutcome =
+  | { readonly kind: 'success' }
+  | { readonly kind: 'failure'; readonly error: Error };
+
 /** Owns autonomous provider probes and their process-local lifecycle. */
 export class LLMProbeController {
   private readonly runtime: ActiveViewReader;
@@ -268,23 +272,34 @@ export class LLMProbeController {
         : {}),
     };
     try {
-      await candidate.adapter.call(probeOptions);
-      cleanupSignal();
-      const viewStatus = this.runtime.currentView().viewId === view.viewId ? 'active' : 'retired';
-      this.events.emit({ type: 'probe_result', ...identity, outcome: 'success', viewStatus });
-      if (!this.closed && viewStatus === 'active') {
-        const currentFailureAt = this.providerState(this.ledger.snapshot(), candidate.providerId)?.lastError?.at;
-        if (currentFailureAt === target.previousFailureAt) {
-          this.ledger.noteProviderSuccess({ kind: 'management', view }, candidate.providerId, Date.now(), false);
-        }
+      let outcome: ProbeOutcome;
+      try {
+        await candidate.adapter.call(probeOptions);
+        outcome = { kind: 'success' };
+      } catch (cause) {
+        const error = abort.signal.aborted
+          ? makeExternalAbortError(abort.signal.reason)
+          : cause instanceof Error ? cause : new Error(formatErr(cause), { cause });
+        outcome = { kind: 'failure', error };
+      } finally {
+        cleanupSignal();
       }
-      return { ok: true, provider: candidate.name, probedAtMs };
-    } catch (error) {
-      cleanupSignal();
+
+      if (outcome.kind === 'success') {
+        const viewStatus = this.runtime.currentView().viewId === view.viewId ? 'active' : 'retired';
+        this.events.emit({ type: 'probe_result', ...identity, outcome: 'success', viewStatus });
+        const canSettle = !this.closed && this.runtime.currentView().viewId === view.viewId;
+        if (canSettle) {
+          const currentFailureAt = this.providerState(this.ledger.snapshot(), candidate.providerId)?.lastError?.at;
+          if (currentFailureAt === target.previousFailureAt) {
+            this.ledger.noteProviderSuccess({ kind: 'management', view }, candidate.providerId, Date.now(), false);
+          }
+        }
+        return { ok: true, provider: candidate.name, probedAtMs };
+      }
+
       const observedAtMs = Date.now();
-      const e = abort.signal.aborted
-        ? makeExternalAbortError(abort.signal.reason)
-        : error as Error;
+      const e = outcome.error;
       const errorClass = classifyLLMError(e);
       if (errorClass === 'context_exceeded') {
         this.events.emit({ type: 'context_exceeded_throwthrough', provider: candidate.name });
@@ -309,8 +324,8 @@ export class LLMProbeController {
         errorClass,
         viewStatus,
       });
-      if (!this.closed && viewStatus === 'active'
-        && errorClass !== 'context_exceeded' && errorClass !== 'abort') {
+      const canSettle = !this.closed && this.runtime.currentView().viewId === view.viewId;
+      if (canSettle && errorClass !== 'context_exceeded' && errorClass !== 'abort') {
         const currentFailureAt = this.providerState(this.ledger.snapshot(), candidate.providerId)?.lastError?.at;
         if (currentFailureAt === target.previousFailureAt) {
           this.ledger.noteFailure({ kind: 'management', view }, [{
