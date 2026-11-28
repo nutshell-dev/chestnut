@@ -390,6 +390,8 @@ const PROBE_ABORT_DELAY_MS = 20;
 
 describe('Phase 895 — orchestrator stream fixes', () => {
   it('throws AbortError with user reason when user aborts during idle probe', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
     const { sink } = createMockSink();
     const abortCtrl = new AbortController();
 
@@ -428,8 +430,8 @@ describe('Phase 895 — orchestrator stream fixes', () => {
       const chunks: LLMStreamChunk[] = [];
       for await (const chunk of service.stream({
         messages: [],
-        streamIdleTimeoutMs: 50,
-        streamIdleProbeTimeoutMs: 50,
+        streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
+        streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS,
         signal: abortCtrl.signal,
       })) {
         chunks.push(chunk);
@@ -451,6 +453,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
   });
 
   it('records provider failure when stream ends without done chunk', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockStreamProvider(
@@ -483,7 +486,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
     const failuresBefore = providerState(service, 0)?.consecutiveFailures ?? 0;
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
