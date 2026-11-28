@@ -233,6 +233,43 @@ describe('random-dream settlement failures', () => {
     expect(error.message).toContain('failure audit unavailable');
   });
 
+  it('continues every observation check and preserves each audit failure', () => {
+    const rc2AuditError = new Error('RC2 audit unavailable');
+    const rc3AuditError = new Error('RC3 audit unavailable');
+    const audit = makeMockAudit();
+    vi.mocked(audit.write).mockImplementation((event, ...cols) => {
+      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
+        && cols.includes('kind=rc2_pending_taskId_duplicate')) throw rc2AuditError;
+      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
+        && cols.includes('kind=rc3_pending_timing_invalid')) throw rc3AuditError;
+    });
+    const fileSystem = { writeAtomicSync: vi.fn() };
+    const duplicate = { taskId: 'task-1', scheduledAt: 2, expectedTimeoutAt: 1, contractIds: [] };
+
+    let thrown: unknown;
+    try {
+      __test_saveRandomDreamState(fileSystem as never, {
+        completedContractIds: [],
+        pendingLateSettle: [duplicate, duplicate],
+      }, audit);
+    } catch (error) {
+      thrown = error;
+    }
+
+    expect(thrown).toBeInstanceOf(AggregateError);
+    const error = thrown as AggregateError;
+    expect(vi.mocked(audit.write).mock.calls.filter(call =>
+      call[0] === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
+    )).toEqual(expect.arrayContaining([
+      expect.arrayContaining(['kind=rc2_pending_taskId_duplicate']),
+      expect.arrayContaining(['kind=rc3_pending_timing_invalid']),
+    ]));
+    expect(error.errors).toEqual(expect.arrayContaining([rc2AuditError, rc3AuditError]));
+    expect(error.message).toContain('RC2 audit unavailable');
+    expect(error.message).toContain('RC3 audit unavailable');
+    expect(fileSystem.writeAtomicSync).toHaveBeenCalledOnce();
+  });
+
   it('recovers a sent but unconfirmed notification by delivery id without resending', async () => {
     const taskDir = path.join(motionDir, 'tasks', 'queues', 'results', 'abcd1234');
     await fs.mkdir(taskDir, { recursive: true });

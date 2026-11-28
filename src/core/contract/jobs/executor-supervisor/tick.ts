@@ -348,13 +348,21 @@ async function restartOne(
     return;
   }
 
-  writeAudit(
+  const restartedAudited = writeAudit(
     ctx, rawClawId, EV.RESTARTED,
     `claw=${rawClawId}`,
     ...stopCols,
     `outcome=${ensured.kind}`,
     `pid=${ensured.pid}`,
   );
+  if (!restartedAudited && stop.kind === 'failed') {
+    // RESTARTED 未送达时，完整 stop outcome 与其原始错误仍需独立交付。
+    ctx.failures.push({
+      clawId: rawClawId,
+      stage: `restart.stop ${stopCols.join(' ')}`,
+      cause: stop.error ?? stop,
+    });
+  }
   await settleActionSuccess(rawClawId, previous, recovery, ctx);
 }
 
@@ -406,13 +414,21 @@ async function saveRecovery(
   try {
     const result = await recovery.save(state);
     if (result.kind !== 'durable') {
-      writeAudit(
+      const degradedAudited = writeAudit(
         ctx, rawClawId, EV.RECOVERY_STATE_WRITE_DEGRADED,
         `claw=${rawClawId}`,
         `durability=${result.kind}`,
         `action_succeeded=${actionSucceeded}`,
         `error=${formatErr(result.error)}`,
       );
+      if (!degradedAudited) {
+        // 已提交事实继续 transition；审计失败不能吞掉原始持久化降级原因。
+        ctx.failures.push({
+          clawId: rawClawId,
+          stage: `recovery.save.${result.kind}`,
+          cause: result.error,
+        });
+      }
     }
     return true;
   } catch (err) {

@@ -152,15 +152,23 @@ describe('Phase 2262 Step B/D: executor-supervisor outcomes and failures', () =>
 
   it('D2: 成功动作后的 audit 抛错不生成 retry，也不跳过成功屏障与 clear', async () => {
     const auditError = new Error('audit unavailable');
-    const { deps, save, clear, stopDaemon, ensureDaemon, audits } = makeDeps({
+    const stopError = new Error('stop original unavailable');
+    const stopDaemon = vi.fn(async () => ({
+      kind: 'failed' as const,
+      stage: 'signal' as const,
+      reason: 'kill EPERM',
+      error: stopError,
+    }));
+    const { deps, save, clear, ensureDaemon, audits } = makeDeps({
+      stopDaemon,
       recoveryStateFactory: () => previousStore({ save, clear }),
       audit: { write: (event: string) => {
         if (event === EV.RESTARTED) throw auditError;
       } },
     });
     await expect(runExecutorSupervisorTick(deps)).rejects.toMatchObject({
-      errors: [auditError],
-      message: expect.stringContaining(`audit.${EV.RESTARTED}`),
+      errors: expect.arrayContaining([stopError, auditError]),
+      message: expect.stringMatching(/restart\.stop .*stop_stage=signal.*stop original unavailable/),
     });
     expect(stopDaemon).toHaveBeenCalledTimes(1);
     expect(ensureDaemon).toHaveBeenCalledTimes(1);
@@ -182,7 +190,10 @@ describe('Phase 2262 Step B/D: executor-supervisor outcomes and failures', () =>
         if (event === EV.RECOVERY_STATE_WRITE_DEGRADED) throw auditError;
       } },
     });
-    await expect(runExecutorSupervisorTick(deps)).rejects.toMatchObject({ errors: [auditError] });
+    await expect(runExecutorSupervisorTick(deps)).rejects.toMatchObject({
+      errors: expect.arrayContaining([durabilityError, auditError]),
+      message: expect.stringMatching(/recovery\.save\.committed_durability_unknown.*dir fsync failed/),
+    });
     expect(save).not.toHaveBeenCalled();
     expect(clear).toHaveBeenCalledTimes(1);
   });
@@ -297,6 +308,56 @@ describe('Phase 2262 Step B/D: executor-supervisor outcomes and failures', () =>
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+
+  it('D1/D3/D5: 真实 Cron 分别投影 stop、durability 与审计原错', async () => {
+    const stopError = new Error('STOP_ORIGINAL_EPERM');
+    const durabilityError = new Error('DURABILITY_ORIGINAL_EIO');
+    const stopAuditError = new Error('STOP_AUDIT_UNAVAILABLE');
+    const durabilityAuditError = new Error('DURABILITY_AUDIT_UNAVAILABLE');
+    const stopDaemon = vi.fn(async () => ({
+      kind: 'failed' as const,
+      stage: 'signal' as const,
+      reason: 'kill EPERM',
+      error: stopError,
+    }));
+    const save = vi.fn(async () => ({
+      kind: 'committed_durability_unknown' as const,
+      error: durabilityError,
+    }));
+    const clear = vi.fn(async () => ({ kind: 'cleared' as const }));
+    const { deps, ensureDaemon } = makeDeps({
+      stopDaemon,
+      recoveryStateFactory: () => previousStore({ save, clear }),
+      audit: { write: (event: string) => {
+        if (event === EV.RESTARTED) throw stopAuditError;
+        if (event === EV.RECOVERY_STATE_WRITE_DEGRADED) throw durabilityAuditError;
+      } },
+    });
+    const cronAudits: Array<{ event: string; cols: string[] }> = [];
+    const runner = new CronRunner(
+      [createExecutorSupervisorJob(deps, JOB_CONFIG)],
+      { write: (event: string, ...cols: (string | number)[]) => {
+        cronAudits.push({ event, cols: cols.map(String) });
+      } },
+    );
+
+    runner.tick();
+    await vi.waitFor(() => {
+      expect(cronAudits.some(a => a.event === CRON_AUDIT_EVENTS.JOB_ERROR)).toBe(true);
+    });
+
+    const projected = cronAudits.find(a => a.event === CRON_AUDIT_EVENTS.JOB_ERROR)?.cols.join(' ') ?? '';
+    for (const error of [stopError, durabilityError, stopAuditError, durabilityAuditError]) {
+      expect(projected).toContain(error.message);
+    }
+    expect(projected).toContain('stop_stage=signal');
+    expect(projected).toContain('stage=recovery.save.committed_durability_unknown');
+    expect(stopDaemon).toHaveBeenCalledOnce();
+    expect(ensureDaemon).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledOnce();
+    expect(save).toHaveBeenCalledWith(expect.objectContaining({ status: 'action_succeeded' }));
+    expect(clear).toHaveBeenCalledOnce();
   });
 
   it('D4/D5: 真实 Cron 消费 allSettled 聚合拒绝并等待另一 claw 收尾', async () => {
