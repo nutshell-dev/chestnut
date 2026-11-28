@@ -7,6 +7,9 @@
 export { Runtime } from './runtime.js';
 export type {
   RuntimeOptions,
+  RuntimeProductionOptions,
+  RuntimeConfigApplication,
+  RuntimeConfigApplicationPort,
   RuntimeDependencies,
   TurnResult,
   GuidanceCompose,
@@ -34,7 +37,7 @@ export {
   formattedMessageBytes,
   type InboxFormatBudget,
 } from './inbox-budget.js';
-export { createRuntime } from './create-runtime.js';
+export { createRuntime, type CreateRuntimeOptions } from './create-runtime.js';
 // phase 488: reload inbox protocol barrel re-export (cli/config caller)
 export { RELOAD_LLM_CONFIG_MESSAGE_TYPE } from './inbox-message-types.js';
 export { runtimeMotionConfigSchema } from './config-schema.js';

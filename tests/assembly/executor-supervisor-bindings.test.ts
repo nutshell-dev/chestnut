@@ -4,6 +4,8 @@ import * as path from 'node:path';
 import { createMotionAddons } from '../../src/assembly/motion-addons.js';
 import { createAssemblyRollback } from '../../src/assembly/rollback.js';
 import type { CoreInfraOutput } from '../../src/assembly/core-infrastructure.js';
+import { assembleConfigApplication } from '../../src/assembly/llm-orchestrator-config.js';
+import type { LLMDurableConfigSnapshot } from '../../src/core/llm-configuration/index.js';
 import type { BusinessSysOutput } from '../../src/assembly/business-systems.js';
 import { createClawTopology } from '../../src/core/claw-topology/topology.js';
 import { CONTRACT_ACTIVE_DIR } from '../../src/core/contract/dirs.js';
@@ -15,6 +17,32 @@ import type { Runtime } from '../../src/core/runtime/index.js';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
 import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
+
+function llmApplication(fs: NodeFileSystem) {
+  const snapshot: LLMDurableConfigSnapshot = {
+    savedRevision: '1',
+    config: {
+      primary: {
+        entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+        input: {
+          providerId: 'mock', model: 'mock', apiFormat: 'anthropic',
+          authentication: { kind: 'api_key', value: 'unused' },
+        },
+        callDefaults: {},
+      },
+      fallbacks: [],
+      retry: { maxAttempts: 1, delayMs: 0 },
+    },
+    scope: { workspaceRevision: 1, primarySource: 'workspace', documentSource: 'document' },
+    credentials: [], auth: [], credentialFacts: {},
+    identity: 'stable', operationalIdentity: 'operational', applyIdentity: 'apply',
+  };
+  return assembleConfigApplication(snapshot, {
+    events: { emit: () => {} },
+    providerFactory: { create: () => { throw new Error('unused'); } },
+    lifecycle: { mode: 'durable', fs },
+  });
+}
 
 describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
   let workspaceDir: string;
@@ -78,8 +106,7 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       systemFs: fsFactory(motionDir),
       parentFs: fsFactory(chestnutRoot),
       auditWriter,
-      llmConfig: {},
-      llmIdentities: { stable: 'stable', operational: 'operational', reload: 'apply' },
+      llmApplication: llmApplication(fsFactory(motionDir)),
       llm: {},
       toolTimeoutMs: 30_000, // time-fixture: CoreInfraOutput payload, not an independent wait budget
       toolRegistry: createToolRegistry(),

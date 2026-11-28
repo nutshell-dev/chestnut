@@ -83,9 +83,9 @@ void _providerAttemptFailed;
 void _taskStarted;
 
 describe('StreamEvent contract', () => {
-  it('STREAM_EVENT_NAMES 成员数 == 58（phase 2112 +1 输入计量观察）', () => {
+  it('STREAM_EVENT_NAMES 成员数 == 59（Phase 2272 Step B +1 管理探测终态）', () => {
     const keys = Object.keys(STREAM_EVENT_NAMES);
-    expect(keys.length).toBe(58);
+    expect(keys.length).toBe(59);
   });
 
   it('协议层不含上层业务事件（分层拆件：agent 6 / task 3 / daemon 1 归各模块 const）', () => {
@@ -104,7 +104,7 @@ describe('StreamEvent contract', () => {
     expect(STREAM_EVENT_NAMES).not.toHaveProperty('USER_REPLY_END');
   });
 
-  it('LLMEvent 42 个 type 字面量均存在于 STREAM_EVENT_NAMES（phase 2068 +1 旧配置诊断）', () => {
+  it('LLMEvent 43 个 type 字面量均存在于 STREAM_EVENT_NAMES（Phase 2272 Step B +1 管理探测终态）', () => {
     // 运行时双重检查：确保 LLMEvent 的所有 type 值都被 STREAM_EVENT_NAMES 覆盖。
     const names = new Set<string>(Object.values(STREAM_EVENT_NAMES));
     const llmEventTypes: LLMEventType[] = [
@@ -137,6 +137,7 @@ describe('StreamEvent contract', () => {
       'provider_close_failed',
       'legacy_config_ignored',
       'probe_target_selected',
+      'probe_result',
       // phase 1968: provider 调用路径审计（invocation/attempt/selection + sink 侧写失败暴露）
       'call_invocation_started',
       'call_attempt_result',

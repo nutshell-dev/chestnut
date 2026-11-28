@@ -108,12 +108,14 @@ describe('ProviderRuntime immutable configuration views', () => {
 
   it('keeps same-adapter entries distinct and gives every activation a fresh view ID', () => {
     const eventSink = sink();
-    const input = connection('shared', { defaults: { timeoutMs: SHARED_PROVIDER_TIMEOUT_MS } });
+    const input = connection('shared', {
+      defaults: { timeoutMs: SHARED_PROVIDER_TIMEOUT_MS, maxTokens: 64 },
+    });
     const shared = adapter(input);
     const providerFactory = factory(() => shared);
     const first = {
       ...durableProviderCandidate(input, providerEntryId('shared-a')),
-      callDefaults: { timeoutMs: 0, temperature: 0 }, displayName: 'first',
+      callDefaults: { timeoutMs: 0, temperature: 0, maxTokens: 32 }, displayName: 'first',
     };
     const second = {
       ...durableProviderCandidate(input, providerEntryId('shared-b')),
@@ -136,6 +138,11 @@ describe('ProviderRuntime immutable configuration views', () => {
     expect(initial.candidates.map(candidate => candidate.role)).toEqual(['primary', 'fallback']);
     expect(initial.candidates.map(candidate => candidate.ordinal)).toEqual([0, 1]);
     expect(initial.candidates.map(candidate => candidate.baseTimeoutMs)).toEqual([0, SHARED_PROVIDER_TIMEOUT_MS]);
+    expect(initial.candidates.map(candidate => candidate.probeLimits)).toEqual([
+      { timeoutMs: 0, maxTokens: 32 },
+      { timeoutMs: SHARED_PROVIDER_TIMEOUT_MS, maxTokens: 64 },
+    ]);
+    expect(initial.candidates.every(candidate => Object.isFrozen(candidate.probeLimits))).toBe(true);
     expect(initial.candidates[1]!.callDefaults).toEqual({ dropThinkingBlocks: false });
 
     const prepared = runtime.prepareReload(viewConfig);

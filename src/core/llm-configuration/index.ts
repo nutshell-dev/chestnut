@@ -27,12 +27,14 @@ export type {
 } from './selection.js';
 export {
   snapshotLLMConfig,
+  snapshotLLMDurableConfig,
   snapshotLLMConfigInput,
   llmConfigIdentity,
   LLMConfigIdentityMismatchError,
 } from './identity.js';
 export type {
   LLMConfigSnapshot,
+  LLMDurableConfigSnapshot,
   LLMConfigScope,
   LLMConfigSnapshotOptions,
   CredentialProvenance,

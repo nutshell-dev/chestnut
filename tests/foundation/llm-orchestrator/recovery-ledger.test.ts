@@ -32,6 +32,7 @@ function fixture(
     adapter: { name: providerId, model: `model-${providerId}`, call: async () => { throw new Error('not used'); } },
     input: {} as never,
     callDefaults: {},
+    probeLimits: {},
     baseTimeoutMs: 1_000,
   })), { maxAttempts: 1, retryDelayMs: 0 });
   let state = structuredClone(initial);

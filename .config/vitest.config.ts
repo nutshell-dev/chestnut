@@ -459,6 +459,7 @@ const ARCH_COMPILE_FILES = [
   'tests/foundation/arch/messaging-message-direction-surface.test.ts',
   'tests/foundation/arch/messaging-message-kind-surface.test.ts',
   'tests/foundation/arch/llm-provider-capability-surface.test.ts',
+  'tests/foundation/arch/llm-complete-candidate-surface.test.ts',
 ];
 
 /**

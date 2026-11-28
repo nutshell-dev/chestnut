@@ -1546,13 +1546,19 @@ describe('phase1268-stepC-provider-retry-event-fidelity', () => {
     return { sink, emitted };
   }
 
-  function makeOrchestrator(provider: ProviderAdapter, sink: LLMEventSink, maxAttempts = 3, fallback?: ProviderAdapter) {
+  function makeOrchestrator(
+    provider: ProviderAdapter,
+    sink: LLMEventSink,
+    maxAttempts = 3,
+    fallback?: ProviderAdapter,
+    retryDelayMs = TEST_RETRY_DELAY_MS,
+  ) {
     const orchestrator = new LLMOrchestratorImpl({
       lifecycle: { mode: 'ephemeral' },
       primary: { providerId: provider.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: provider.model, apiFormat: 'anthropic' as const },
       ...(fallback ? { fallbacks: [{ providerId: fallback.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: fallback.model, apiFormat: 'anthropic' as const }] } : {}),
       maxAttempts,
-      retryDelayMs: TEST_RETRY_DELAY_MS,
+      retryDelayMs,
       events: sink,
       providerFactory: legacyProviderFactory(config => (config.providerId === fallback?.name ? fallback : provider) as any),
     });
@@ -1664,12 +1670,12 @@ describe('phase1268-stepC-provider-retry-event-fidelity', () => {
       async call() { return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' } as LLMResponse; },
     };
     const orchestrator = makeOrchestrator(primary, sink, 2, fallback);
-    internalsOf(orchestrator).providerRuntime.config().retryDelayMs = 0; // 立即重试哨兵，随后恢复非零抖动基值。
     await orchestrator.call({});
     expect(emitted.filter(e => e.type === 'retry_scheduled')).toHaveLength(0);
-    internalsOf(orchestrator).providerRuntime.config().retryDelayMs = INVOCATION_BACKOFF_BASE_MS;
-    expect(internalsOf(orchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeGreaterThanOrEqual(INVOCATION_BACKOFF_BASE_MS * 0.75);
-    expect(internalsOf(orchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeLessThanOrEqual(INVOCATION_BACKOFF_BASE_MS);
+    const backoffOrchestrator = makeOrchestrator(primary, sink, 2, fallback, INVOCATION_BACKOFF_BASE_MS);
+    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeGreaterThanOrEqual(INVOCATION_BACKOFF_BASE_MS * 0.75);
+    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeLessThanOrEqual(INVOCATION_BACKOFF_BASE_MS);
+    await backoffOrchestrator.close();
     await orchestrator.close();
   });
 });

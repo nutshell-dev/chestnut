@@ -136,6 +136,18 @@ describe('ProbeController request and success semantics', () => {
     expect(f.ledger.snapshot().providers[0]).toMatchObject({ providerId: f.runtime.providerIds()[0], status: 'available' });
     expect(f.ledger.snapshot().providers[0]).not.toHaveProperty('lastSuccessAt');
     expect(f.ledger.snapshot().providers[0]).not.toHaveProperty('cacheValidUntil');
+    const selected = f.events.find(event => event.type === 'probe_target_selected');
+    const terminal = f.events.find(event => event.type === 'probe_result');
+    expect(selected).toMatchObject({
+      provider: 'primary', providerId: 'ephemeral:0', model: 'model-primary',
+      viewId: f.runtime.currentView().viewId, probeId: expect.any(String),
+    });
+    expect(terminal).toMatchObject({
+      outcome: 'success', viewStatus: 'active',
+      provider: 'primary', providerId: 'ephemeral:0', model: 'model-primary',
+      viewId: f.runtime.currentView().viewId,
+      probeId: selected?.type === 'probe_target_selected' ? selected.probeId : undefined,
+    });
   });
 
   it('cancels a scheduled probe on close without emitting ready', async () => {
@@ -150,6 +162,41 @@ describe('ProbeController request and success semantics', () => {
 
     expect(primary.call).not.toHaveBeenCalled();
     expect(ready).not.toHaveBeenCalled();
+  });
+});
+
+describe('ProbeController terminal evidence', () => {
+  it('emits an aborted terminal only for an actual aborted L1 attempt', async () => {
+    const primary: LLMProvider = {
+      name: 'primary', model: 'model-primary',
+      call: vi.fn(async () => {
+        const error = new Error('cancelled');
+        error.name = 'AbortError';
+        throw error;
+      }),
+    };
+    const f = fixture(primary, [], {}, 'ephemeral');
+
+    await expect(f.controller.probe()).resolves.toMatchObject({ ok: false, errorClass: 'abort' });
+
+    expect(f.events).toContainEqual(expect.objectContaining({
+      type: 'probe_result', outcome: 'aborted', errorClass: 'abort', viewStatus: 'active',
+    }));
+    expect(f.events.filter(event => event.type === 'probe_result')).toHaveLength(1);
+  });
+
+  it('keeps the typed recovery floor without fabricating selection or terminal events', async () => {
+    const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
+    const f = fixture(primary, [], {}, 'ephemeral');
+    f.ledger.noteFailure({ kind: 'management', view: f.runtime.currentView() }, [{
+      providerId: f.runtime.providerIds()[0]!, errorClass: 'rate_limit', message: 'limited',
+      occurredAtMs: Date.now(), retryAfterSec: 60,
+    }]);
+
+    await expect(f.controller.probe()).resolves.toMatchObject({ ok: false, reason: 'recovery_floor' });
+
+    expect(primary.call).not.toHaveBeenCalled();
+    expect(f.events.some(event => event.type === 'probe_target_selected' || event.type === 'probe_result')).toBe(false);
   });
 });
 
@@ -227,6 +274,10 @@ describe('ProbeController lifecycle-aware autonomous re-arm', () => {
     });
     expect(f.events).toContainEqual(expect.objectContaining({
       type: 'provider_exhausted', provider: 'primary', error: 'offline',
+    }));
+    expect(f.events).toContainEqual(expect.objectContaining({
+      type: 'probe_result', outcome: 'failure', errorClass: 'unknown', viewStatus: 'active',
+      provider: 'primary', viewId: f.runtime.currentView().viewId,
     }));
     await vi.advanceTimersByTimeAsync(LLM_PROVIDER_SELECTION_TTL_MS * 2);
     expect(primary.call).toHaveBeenCalledTimes(1);
@@ -342,6 +393,30 @@ describe('ProbeController close, reload and late results', () => {
     expect(f.ledger.snapshot().providers).toEqual([
       expect.objectContaining({ providerId: 'ephemeral:0', status: 'available' }),
     ]);
+  });
+
+  it('does not overwrite a newer failure when an earlier probe fails late', async () => {
+    let rejectProbe!: (error: Error) => void;
+    const primary: LLMProvider = {
+      name: 'primary', model: 'model-primary',
+      call: vi.fn(() => new Promise<LLMResponse>((_resolve, reject) => { rejectProbe = reject; })),
+    };
+    const f = fixture(primary, [], {}, 'ephemeral');
+    const pending = f.controller.probe();
+    await Promise.resolve();
+    f.ledger.noteFailure({ kind: 'management', view: f.runtime.currentView() }, [{
+      providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'newer failure',
+      occurredAtMs: Date.now() + 1,
+    }]);
+    rejectProbe(new Error('older probe failure'));
+
+    await expect(pending).resolves.toMatchObject({ ok: false, error: 'older probe failure' });
+    expect(f.ledger.snapshot().providers[0]).toMatchObject({
+      status: 'waiting', lastError: { at: Date.now() + 1, message: 'newer failure' },
+    });
+    expect(f.events).toContainEqual(expect.objectContaining({
+      type: 'probe_result', outcome: 'failure', viewStatus: 'active',
+    }));
   });
 
   it('does not clear a newer failure when an earlier probe succeeds late', async () => {

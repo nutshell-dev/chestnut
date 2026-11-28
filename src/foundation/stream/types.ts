@@ -86,6 +86,7 @@ export const STREAM_EVENT_NAMES = {
   INPUT_MEASUREMENT: 'input_measurement',
   CALL_AUDIT_WRITE_FAILED: 'call_audit_write_failed',
   PROBE_TARGET_SELECTED: 'probe_target_selected',
+  PROBE_RESULT: 'probe_result',
   // context trim 展示（2，phase 1978；EventLoop trim 路径的结构化状态，供 viewport 分流）
   CONTEXT_TRIM_RETRY_SCHEDULED: 'context_trim_retry_scheduled',
   CONTEXT_TRIM_BLOCKED: 'context_trim_blocked',
@@ -161,7 +162,8 @@ export interface StreamEventMap {
   sdk_client_cache_miss: { preset: string; model: string; trace_id?: string };
   provider_close_failed: { error: string; trace_id?: string };
   legacy_config_ignored: { field: 'circuitBreaker'; reason: 'provider_retry_at_policy'; value: { failureThreshold: number; resetTimeoutMs: number }; trace_id?: string };
-  probe_target_selected: { provider: string; providerId: string; reason: string; nextCursor: number; trace_id?: string };
+  probe_target_selected: { probeId: string; viewId: string; provider: string; providerId: string; model: string; reason: string; nextCursor: number; trace_id?: string };
+  probe_result: { probeId: string; viewId: string; provider: string; providerId: string; model: string; outcome: 'success' | 'failure' | 'aborted'; errorClass?: string; viewStatus: 'active' | 'retired'; trace_id?: string };
   // context trim 展示（2，phase 1978）
   context_trim_retry_scheduled: { attempt: number; maxAttempts: number; delayMs: number; before: number; after: number; trace_id?: string };
   context_trim_blocked: { reason: 'no_progress' | 'policy_conflict' | 'retry_exhausted'; before?: number; after?: number; attempts?: number; maxAttempts?: number; trace_id?: string };

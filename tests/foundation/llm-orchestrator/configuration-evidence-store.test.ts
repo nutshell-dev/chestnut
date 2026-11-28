@@ -171,7 +171,7 @@ describe('ConfigurationEvidence Store persistence', () => {
       providerId: 'entry:a', operationalIdentity: 'op-a', ordinal: 0, role: 'primary',
       name: 'a', model: 'model-a',
       adapter: { name: 'a', model: 'model-a', call: async () => { throw new Error('not used'); } },
-      input: {} as never, callDefaults: {}, baseTimeoutMs: 1_000,
+      input: {} as never, callDefaults: {}, probeLimits: {}, baseTimeoutMs: 1_000,
     }], { maxAttempts: 1, retryDelayMs: 0 });
     const ledger = new LLMRecoveryControllerImpl({
       store, providerIds: ['entry:a'], operationalIdentities: ['op-a'], initialView,

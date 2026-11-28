@@ -483,6 +483,40 @@ describe('llm-event-sink (phase 1176 Step B)', () => {
     ]));
   });
 
+  it('correlates probe selection and terminal evidence across audit and stream', () => {
+    const audit = makeAudit();
+    const stream = makeStream();
+    const sink = createLLMEventSink(audit, stream);
+    const events: LLMEvent[] = [
+      {
+        type: 'probe_target_selected', probeId: 'probe-1', viewId: 'view-old',
+        provider: 'Configured primary', providerId: 'entry:a', model: 'model-a',
+        reason: 'default_primary', nextCursor: 1,
+      },
+      {
+        type: 'probe_result', probeId: 'probe-1', viewId: 'view-old',
+        provider: 'Configured primary', providerId: 'entry:a', model: 'model-a',
+        outcome: 'failure', errorClass: 'transient', viewStatus: 'retired',
+      },
+    ];
+    const before = structuredClone(events);
+
+    for (const event of events) sink.emit(event);
+
+    expect(audit.writes).toEqual([
+      [
+        'llm_probe_target_selected', 'provider=Configured primary', 'provider_id=entry:a',
+        'reason=default_primary', 'next_cursor=1', 'probe=probe-1', 'view=view-old', 'model=model-a',
+      ],
+      [
+        'llm_probe_result', 'probe=probe-1', 'view=view-old',
+        'provider=Configured primary', 'provider_id=entry:a', 'model=model-a',
+        'outcome=failure', 'error_class=transient', 'view_status=retired',
+      ],
+    ]);
+    expectStreamFacts(stream.events, before);
+  });
+
   it('persists input measurement phases with request and call correlation', () => {
     const audit = makeAudit();
     const stream = makeStream();

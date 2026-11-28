@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   resolveLLMConfig,
   snapshotLLMConfig,
+  snapshotLLMDurableConfig,
   snapshotLLMConfigInput,
   llmConfigIdentity,
   LLMConfigIdentityMismatchError,
@@ -109,6 +110,63 @@ describe('LLMConfiguration selection / identity', () => {
     expect(snapshot.scope).toMatchObject({ primarySource: 'claw_override', clawId: 'claw-a' });
     expect(snapshot.auth[0]).toMatchObject({ credentialRef: 'OVERRIDE_KEY', authProfile: 'api_key' });
     expect(snapshot.operationalIdentity).toBe(llmConfigIdentity(resolveLLMConfig(global, override)));
+  });
+
+  it('durable snapshot 与原快照同源，保留三种身份并冻结持久候选和保存修订', () => {
+    const global = {
+      ...createGlobalConfigSchema().parse(input),
+      raw: input.llm,
+      revision: { id: 'saved-revision-17', revision: 17 },
+    } as const;
+    const options = { clawId: 'claw-a', documentSource: 'document' } as const;
+    const original = snapshotLLMConfig(global, override, options);
+    const durable = snapshotLLMDurableConfig(global, override, options);
+
+    expect(durable.savedRevision).toBe(global.revision.id);
+    expect(durable.scope.workspaceRevision).toBe(global.revision.revision);
+    expect({
+      config: durable.config,
+      scope: durable.scope,
+      credentials: durable.credentials,
+      auth: durable.auth,
+      credentialFacts: durable.credentialFacts,
+      identity: durable.identity,
+      operationalIdentity: durable.operationalIdentity,
+      applyIdentity: durable.applyIdentity,
+    }).toEqual(original);
+    expect(durable.config.primary.entryId).toBe(override.llm.primary.entry_id);
+    expect(durable.config.fallbacks[0]?.entryId).toBe(input.llm.fallbacks[0].entry_id);
+    expect(Object.isFrozen(durable)).toBe(true);
+    expect(Object.isFrozen(durable.config)).toBe(true);
+    expect(Object.isFrozen(durable.config.primary)).toBe(true);
+    expect(Object.isFrozen(durable.config.fallbacks)).toBe(true);
+    expect(Object.isFrozen(durable.config.fallbacks[0])).toBe(true);
+  });
+
+  it('durable snapshot 拒绝缺失的 primary/fallback entry ID，草稿快照保持兼容', () => {
+    const { entry_id: primaryEntryId, ...primaryWithoutId } = input.llm.primary;
+    const { entry_id: fallbackEntryId, ...fallbackWithoutId } = input.llm.fallbacks[0];
+    void primaryEntryId;
+    void fallbackEntryId;
+    const revision = { id: 'saved-revision-18', revision: 18 } as const;
+    const missingPrimary = {
+      ...createGlobalConfigSchema().parse({
+        llm: { ...input.llm, primary: primaryWithoutId },
+      }),
+      revision,
+    };
+    const missingFallback = {
+      ...createGlobalConfigSchema().parse({
+        llm: { ...input.llm, fallbacks: [fallbackWithoutId] },
+      }),
+      revision,
+    };
+
+    expect(snapshotLLMConfigInput({
+      llm: { ...input.llm, primary: primaryWithoutId, fallbacks: [fallbackWithoutId] },
+    }).config.primary.entryId).toBeUndefined();
+    expect(() => snapshotLLMDurableConfig(missingPrimary)).toThrow('Missing persisted LLM entry ID');
+    expect(() => snapshotLLMDurableConfig(missingFallback)).toThrow('Missing persisted LLM entry ID');
   });
 
   it('entryId 透出候选与 auth，但不改变既有 stable/operational identity 或 auth hash', () => {

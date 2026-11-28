@@ -5,6 +5,7 @@ import { llmProviderAbort } from '../llm-provider/index.js';
 const { isAbortError } = llmProviderAbort;
 import { classifyLLMError } from './errors.js';
 import type {
+  DurableOrchestratorConfig,
   LLMOrchestratorConfig,
   LLMCallOptions,
   LLMEventSink,
@@ -23,6 +24,7 @@ import type {
 import {
   LLMRecoveryControllerImpl,
   requestKeyForCall,
+  type DurableLLMOrchestratorOwner,
   type LLMOrchestratorOwner,
   type SharedRecoveryDecision,
 } from './recovery.js';
@@ -50,10 +52,11 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
     this.events = config.events;
     const events: LLMEventSink = { emit: event => this.events?.emit(event) };
     this.providerRuntime = new LLMProviderRuntime({ ...config, events });
+    const initialView = this.providerRuntime.currentView();
     this.instanceStateStore = new LLMInstanceStateStore({
       ...config.lifecycle,
-      providerIds: this.providerRuntime.providerIds(),
-      operationalIdentities: this.providerRuntime.operationalIdentities(),
+      providerIds: initialView.candidates.map(candidate => candidate.providerId),
+      operationalIdentities: initialView.candidates.map(candidate => candidate.operationalIdentity),
       connectionProviderIds: this.providerRuntime.connectionProviderIds(),
       legacyProviderIds: this.providerRuntime.legacyProviderIds(),
       events,
@@ -62,9 +65,9 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
     const admission = new LLMProviderAdmission();
     this.recoveryController = new LLMRecoveryControllerImpl({
       store: this.instanceStateStore,
-      providerIds: this.providerRuntime.providerIds(),
-      operationalIdentities: this.providerRuntime.operationalIdentities(),
-      initialView: this.providerRuntime.currentView(),
+      providerIds: initialView.candidates.map(candidate => candidate.providerId),
+      operationalIdentities: initialView.candidates.map(candidate => candidate.operationalIdentity),
+      initialView,
       admission,
       emit: event => events.emit(event),
     });
@@ -122,7 +125,7 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
   }
 
   getProviderIdentities(): readonly string[] {
-    return [...this.providerRuntime.providerIds()];
+    return this.providerRuntime.currentView().candidates.map(candidate => candidate.providerId);
   }
 
   getLegacyProviderIdentities(): readonly string[] {
@@ -302,5 +305,9 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
 }
 
 export function createLLMOrchestrator(config: InstanceConfig): LLMOrchestratorOwner {
+  return new LLMOrchestratorImpl(config);
+}
+
+export function createDurableLLMOrchestrator(config: DurableOrchestratorConfig): DurableLLMOrchestratorOwner {
   return new LLMOrchestratorImpl(config);
 }

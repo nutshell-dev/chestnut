@@ -368,7 +368,15 @@ function writeLLMAuditEvent(auditWrite: AuditOutcomeWrite, event: LLMEvent): Aud
     case 'probe_target_selected':
       w(LLM_AUDIT_EVENTS.PROBE_TARGET_SELECTED,
         `provider=${event.provider}`, `provider_id=${event.providerId}`,
-        `reason=${event.reason}`, `next_cursor=${event.nextCursor}`);
+        `reason=${event.reason}`, `next_cursor=${event.nextCursor}`,
+        `probe=${event.probeId}`, `view=${event.viewId}`, `model=${event.model}`);
+      break;
+    case 'probe_result':
+      w(LLM_AUDIT_EVENTS.PROBE_RESULT,
+        `probe=${event.probeId}`, `view=${event.viewId}`,
+        `provider=${event.provider}`, `provider_id=${event.providerId}`, `model=${event.model}`,
+        `outcome=${event.outcome}`, `error_class=${event.errorClass ?? 'none'}`,
+        `view_status=${event.viewStatus}`);
       break;
     case 'call_selection':
       w(LLM_AUDIT_EVENTS.CALL_SELECTION,

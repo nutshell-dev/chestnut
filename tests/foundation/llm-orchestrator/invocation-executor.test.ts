@@ -11,11 +11,9 @@ import type { LLMProviderRecoveryState } from '../../../src/foundation/llm-orche
 import type {
   LLMEvent,
   LLMEventSink,
-  LLMOrchestratorConfig,
 } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { llmProviderCall, llmProviderModelMeasurement } from '../../../src/foundation/llm-provider/index.js';
 import { computeDynamicCallTimeoutMs } from '../../../src/foundation/llm-orchestrator/utils.js';
-import { mockProviderFactory } from './provider-test-fixtures.js';
 import {
   createConfigurationView,
   createEffectivePolicy,
@@ -40,22 +38,6 @@ function provider(name: string, call: LLMProvider['call']): LLMProvider {
 function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: string[], maxAttempts = 1) {
   const events: LLMEvent[] = [];
   const sink: LLMEventSink = { emit: event => { events.push(event); } };
-  const config: LLMOrchestratorConfig = {
-    primary: {
-      providerId: primary.name, model: primary.model, apiFormat: 'anthropic',
-      authentication: { kind: 'api_key' as const, value: 'primary', identity: 'primary' },
-      defaults: { timeoutMs: PRIMARY_TIMEOUT_FIXTURE_MS },
-    },
-    fallbacks: fallbacks.map(adapter => ({
-      providerId: adapter.name, model: adapter.model, apiFormat: 'anthropic',
-      authentication: { kind: 'api_key' as const, value: adapter.name, identity: adapter.name },
-      defaults: { timeoutMs: FALLBACK_TIMEOUT_FIXTURE_MS },
-    })),
-    maxAttempts,
-    retryDelayMs: 0, // 禁用重试等待；failover 顺序由 mock adapter 同步决定。
-    events: sink,
-    providerFactory: mockProviderFactory,
-  };
   const noteProviderSuccess = vi.fn();
   const noteFailure = vi.fn<(failures: readonly RecoveryFailureInput[]) => void>();
   const noteSuccess = vi.fn();
@@ -71,6 +53,7 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
     adapter,
     input: {} as never,
     callDefaults: {},
+    probeLimits: {},
     baseTimeoutMs: ordinal === 0 ? PRIMARY_TIMEOUT_FIXTURE_MS : FALLBACK_TIMEOUT_FIXTURE_MS,
   })), { maxAttempts, retryDelayMs: 0 });
   const bound = Object.freeze({
@@ -86,22 +69,7 @@ function fixture(primary: LLMProvider, fallbacks: LLMProvider[] = [], ids?: stri
     status: 'available' as const,
   }));
   const deps: InvocationExecutorDeps = {
-    runtime: {
-      primary: () => primary,
-      fallbacks: () => fallbacks,
-      descriptors: () => [config.primary, ...(config.fallbacks ?? [])].map(input => mockProviderFactory.create(input).descriptor),
-      config: () => config,
-      providerIds: () => providerIds,
-      operationalIdentities: () => providerIds.map(providerId => `op-${providerId}`),
-      connectionProviderIds: () => providerIds,
-      legacyProviderIds: () => providerIds,
-      configGeneration: () => 0,
-      currentView: () => view,
-      prepareReload: () => { throw new Error('not used'); },
-      commitReload: () => {},
-      discardPrepared: () => {},
-      close: async () => {},
-    },
+    runtime: { currentView: () => view },
     admission: new LLMProviderAdmission(),
     ledger: {
       noteAttemptStarted: vi.fn(),

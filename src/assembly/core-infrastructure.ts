@@ -11,16 +11,18 @@ import { reconcileFallbackDumps } from '../foundation/audit/index.js';
 import type { ProcessManager } from '../foundation/process-manager/index.js';
 import { createAgentProcessManager } from '../foundation/process-manager/index.js';
 import {
-  createLLMOrchestrator,
-  type LLMOrchestratorConfig,
-  type LLMOrchestratorOwner,
+  createDurableLLMOrchestrator,
+  type DurableLLMOrchestratorOwner,
 } from '../foundation/llm-orchestrator/index.js';
 import { llmProviderCall, llmProviderCredentialRuntime } from '../foundation/llm-provider/index.js';
 import { createLLMEventSink } from './llm-event-sink.js';
-import { toOrchestratorConfig } from './llm-orchestrator-config.js';
 import {
-  resolveLLMConfig,
-  snapshotLLMConfig,
+  assembleConfigApplication,
+  type AssembledConfigApplication,
+} from './llm-orchestrator-config.js';
+import {
+  snapshotLLMDurableConfig,
+  type LLMDurableConfigSnapshot,
   createLLMConfiguration,
   createAuthenticationCapability,
 } from '../core/llm-configuration/index.js';
@@ -71,10 +73,10 @@ export interface CoreInfraOutput {
   parentFs: FileSystem;
   auditWriter: ConfirmedAuditLog;
   processManager: ProcessManager;
-  llmConfig: LLMOrchestratorConfig & { lifecycle: NonNullable<LLMOrchestratorConfig['lifecycle']> };
-  llmIdentities: { stable: string; operational: string; reload: string };
-  /** Phase 1933 Step E：输出类型升级为 owner（赋值本就是 owner 实例；下游消费均为 LLMOrchestrator 子集用法）。 */
-  llm: LLMOrchestratorOwner;
+  /** Initial production application; reload rereads through the same Assembly mapper. */
+  llmApplication: AssembledConfigApplication;
+  /** The sole durable owner used by business, Runtime and hot reload. */
+  llm: DurableLLMOrchestratorOwner;
   maxSteps: number | undefined;
   maxConcurrent: number;
   toolProfile: string;
@@ -228,9 +230,8 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
     }
 
     // --- 3. LLM Config / Orchestrator (daemon.ts L111-137 的 L3-L5 部分) ---
-    let llmSelection: ReturnType<typeof resolveLLMConfig>;
-    let llmConfig: LLMOrchestratorConfig & { lifecycle: NonNullable<LLMOrchestratorConfig['lifecycle']> };
-    let llmIdentities: CoreInfraOutput['llmIdentities'];
+    let llmSnapshot: LLMDurableConfigSnapshot;
+    let llmApplication: AssembledConfigApplication;
     try {
       const configuration = createLLMConfiguration({ fsFactory });
       // Durable handles wait for the shared-document L4 owner and claw Assembly owner.
@@ -242,7 +243,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       const freshClaw = isMotion
         ? undefined
         : loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
-      const snapshot = snapshotLLMConfig(
+      const snapshot = snapshotLLMDurableConfig(
         freshGlobal,
         freshClaw,
         {
@@ -250,12 +251,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
           credentials: createAuthenticationCapability({ fsFactory }),
         },
       );
-      llmSelection = snapshot.config;
-      llmIdentities = {
-        stable: snapshot.identity,
-        operational: snapshot.operationalIdentity,
-        reload: snapshot.applyIdentity,
-      };
+      llmSnapshot = snapshot;
     } catch (e) {
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=llm_config`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: resolveLLMConfig failed: ${formatErr(e)}`, { cause: e });
@@ -306,7 +302,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       throw new Error(`Assembly: StreamWriter open failed: ${formatErr(e)}`, { cause: e });
     }
 
-    let llm: LLMOrchestratorOwner;
+    let llm: DurableLLMOrchestratorOwner;
     try {
       const auditLog = auditWriter;
       const llmEvents = createLLMEventSink(auditWriter, streamWriter);
@@ -319,12 +315,12 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
           auditLog,
         }),
       };
-      llmConfig = toOrchestratorConfig(llmSelection, {
+      llmApplication = assembleConfigApplication(llmSnapshot, {
         providerFactory,
         events: llmEvents,
         lifecycle: { mode: 'durable', fs: systemFs, stateDir: STATUS_SUBDIR },
       });
-      llm = createLLMOrchestrator(llmConfig);
+      llm = createDurableLLMOrchestrator(llmApplication.config);
     } catch (e) {
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=llm`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: LLMOrchestrator construct failed: ${formatErr(e)}`, { cause: e });
@@ -487,8 +483,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       parentFs,
       auditWriter,
       processManager,
-      llmConfig,
-      llmIdentities,
+      llmApplication,
       llm,
       maxSteps,
       maxConcurrent,

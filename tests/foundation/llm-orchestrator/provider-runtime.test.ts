@@ -2,6 +2,10 @@ import { durableProviderCandidate, handleForProvider, legacyProviderFactory, pro
 import { describe, expect, it, vi } from 'vitest';
 import { LLMProviderRuntime } from '../../../src/foundation/llm-orchestrator/provider-runtime.js';
 import type { LLMEvent, LLMEventSink, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import { createDurableLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/index.js';
+import type { DurableOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createTrackedTempDirSync } from '../../utils/temp.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 import type { ProviderConnection } from './provider-test-fixtures.js';
@@ -40,6 +44,46 @@ const primaryConfig: ProviderConnection = { providerId: 'primary', model: 'm1', 
 const nextConfig: ProviderConnection = { providerId: 'next', model: 'm2', authentication: { kind: 'api_key' as const, value: 'k2', identity: 'k2' }, apiFormat: 'openai' };
 
 describe('ProviderRuntime cache and reload lifecycle', () => {
+  it('durable factory creates and reloads by distinct entry IDs while rejecting invalid UUIDs', async () => {
+    const dir = createTrackedTempDirSync('chestnut-durable-owner-');
+    const eventSink = sink();
+    const factory = vi.fn((connection: ProviderConnection) => adapter(connection));
+    const lifecycle = { mode: 'durable', fs: new NodeFileSystem({ baseDir: dir }) } as const;
+    const durableConfig = (
+      entryId: string,
+      input: ProviderConnection = primaryConfig,
+    ): DurableOrchestratorConfig => ({
+      ...config(input, eventSink.sink, factory),
+      primary: { ...durableProviderCandidate(input, entryId), entryId },
+      fallbacks: [],
+      lifecycle,
+    });
+    const invalid = durableConfig(providerEntryId('invalid-create'));
+    expect(() => createDurableLLMOrchestrator({
+      ...invalid,
+      primary: { ...invalid.primary, entryId: 'not-a-uuid' },
+    })).toThrow('Invalid persisted LLM entry ID');
+    expect(factory).not.toHaveBeenCalled();
+
+    const firstId = providerEntryId('durable-first');
+    const nextId = providerEntryId('durable-next');
+    const owner = createDurableLLMOrchestrator(durableConfig(firstId));
+    expect(owner.getProviderIdentities()).toEqual([`entry:${firstId}`]);
+    owner.reloadConfig(durableConfig(nextId, nextConfig));
+    expect(owner.getProviderIdentities()).toEqual([`entry:${nextId}`]);
+    expect(owner.getProviderInfo().model).toBe('m2');
+
+    const created = factory.mock.calls.length;
+    const invalidReload = durableConfig(providerEntryId('invalid-reload'));
+    expect(() => owner.reloadConfig({
+      ...invalidReload,
+      primary: { ...invalidReload.primary, entryId: 'also-not-a-uuid' },
+    })).toThrow('Invalid persisted LLM entry ID');
+    expect(factory).toHaveBeenCalledTimes(created);
+    expect(owner.getProviderIdentities()).toEqual([`entry:${nextId}`]);
+    await owner.close();
+  });
+
   it('rejects missing or duplicate durable entry IDs before creating handles', () => {
     const eventSink = sink();
     const factory = vi.fn((connection: ProviderConnection) => adapter(connection));
