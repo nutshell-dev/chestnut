@@ -10,12 +10,16 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
-import type { TaskLifecycleOutcome } from '../../src/core/async-task-system/index.js';
+import {
+  createStandardDeliverySink,
+  type TaskLifecycleOutcome,
+} from '../../src/core/async-task-system/index.js';
 import { SubAgent } from '../../src/core/subagent/agent.js';
 import { NoopStreamWriter, NoopAuditWriter } from '../../src/core/subagent/noop-writers.js';
 import { createDialogStore } from '../../src/foundation/dialog-store/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
+import { decodeInbox, writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
 import type { LLMOrchestrator, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/index.js';
 import { TASK_AUDIT_EVENTS } from '../../src/core/async-task-system/audit-events.js';
@@ -432,24 +436,25 @@ describe('Task System + SubAgent', () => {
       // phase 805: runSubagent 不再创建 tasks/subagents/<id>/ orphan empty dir (sub-3 fix)
     });
 
-    test('should write fallback inbox message when main sendResult fails', async ({ ctx }) => {
-      // 第一次对 inbox/pending 的写入失败，第二次（fallback）成功
-      let inboxWriteAttempts = 0;
+    test('retries reference delivery inline while preserving successful task result', async ({ ctx }) => {
+      const referenceWriteError = new Error('reference delivery rejected by fixture');
+      const attempted: Array<Record<string, unknown>> = [];
+      const deliverySink = createStandardDeliverySink({
+        writeInboxAsync: async (...args) => {
+          const body = JSON.parse(args[2].content) as Record<string, unknown>;
+          attempted.push(body);
+          if (body.resultRef !== undefined) throw referenceWriteError;
+          await writeInboxAsync(...args);
+        },
+      });
       const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
-      const originalWriteAtomic = patchedFs.writeAtomic.bind(patchedFs);
-      patchedFs.writeAtomic = async (filePath: string, content: string) => {
-        if (filePath.startsWith('inbox/pending/') && inboxWriteAttempts++ === 0) {
-          throw new Error('Simulated inbox write failure');
-        }
-        return originalWriteAtomic(filePath, content);
-      };
 
       await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
       const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, makeAudit().audit, createMockLLM([{
         content: [{ type: 'text', text: 'done' }],
         stop_reason: 'end_turn',
-      }]), { createWatcher: patchedWatcher });
+      }]), { createWatcher: patchedWatcher, deliverySink });
       ctx.replaceTaskSystem(failSystem);
       await failSystem.initialize();
       await failSystem.startDispatch();
@@ -457,24 +462,39 @@ describe('Task System + SubAgent', () => {
       const taskId = await failSystem.scheduleSubAgent({
         kind: 'subagent',
         mode: 'standard',
-        intent: 'test fallback',
+        intent: 'test inline retry',
         timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
+      const fullTaskId = failSystem.resolveFullTaskId(taskId);
+      await waitFor(() => patchedFs.exists(`tasks/queues/done/${fullTaskId}.json`));
 
-      await waitForAnyFile(path.join(ctx.tempDir, 'inbox', 'pending'), (f) => f.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
+      expect(attempted).toHaveLength(2);
+      expect(attempted[0].resultRef).toEqual(expect.any(String));
+      expect(attempted[0].resultRef).not.toBe('');
+      expect(attempted[1].resultRef).toBeUndefined();
+      for (const body of attempted) {
+        expect(body).toMatchObject({ taskId, fullTaskId, is_error: false });
+      }
 
-      // fallback 消息应该存在于 inbox
       const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
-      const files = await fs.readdir(inboxDir).catch(() => [] as string[]);
-      const mdFiles = (files as string[]).filter(f => f.endsWith('.md'));
-      expect(mdFiles.length).toBeGreaterThan(0);
-
-      // fallback 消息包含 taskId 和 is_error
-      const content = await fs.readFile(path.join(inboxDir, mdFiles[0]), 'utf-8');
-      expect(content).toContain(taskId);
-      expect(content).toContain('is_error');
+      const files = await fs.readdir(inboxDir);
+      const messages = await Promise.all(
+        files.filter(file => file.endsWith('.md')).map(async file =>
+          decodeInbox(await fs.readFile(path.join(inboxDir, file), 'utf8'))),
+      );
+      const delivered = messages
+        .filter(message => message.type === 'task_result')
+        .map(message => JSON.parse(message.content) as Record<string, unknown>);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]).toMatchObject({
+        taskId,
+        fullTaskId,
+        result: 'done',
+        is_error: false,
+      });
+      expect(delivered[0].resultRef).toBeUndefined();
     });
 
     test('should write fallback inbox message when movePendingToRunning fails', async ({ ctx }) => {
