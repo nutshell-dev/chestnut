@@ -188,6 +188,7 @@ describe('phase 978 — hedge B-wins primary outcome 3 态', () => {
     });
     const service = createOrchestrator(primaryDef.provider, [fallbackDef.provider]);
     forceProviderWaiting(service, 0, 'transient');
+    const boundView = internalsOf(service).providerRuntime.currentView();
     const events = attachEventSpy(service);
 
     const streamPromise = (async () => {
@@ -230,6 +231,27 @@ describe('phase 978 — hedge B-wins primary outcome 3 态', () => {
     expect(chunks.map((c) => c.type)).toEqual(['text_delta', 'done']);
     expect((chunks[0] as { delta?: string }).delta).toBe('fb response');
     expect(chunks.find(chunk => chunk.type === 'done')?.usage).toEqual(winnerUsage);
+
+    const facts = internalsOf(service).instanceStateStore.state.configurationEvidence.facts;
+    expect(facts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        kind: 'discarded', viewId: boundView.viewId,
+        candidate: {
+          providerId: boundView.candidates[0]!.providerId,
+          operationalIdentity: boundView.candidates[0]!.operationalIdentity,
+        },
+        payload: { reason: 'race_lost_after_first_chunk' },
+      }),
+      expect.objectContaining({
+        kind: 'selected', viewId: boundView.viewId,
+        candidate: {
+          providerId: boundView.candidates[1]!.providerId,
+          operationalIdentity: boundView.candidates[1]!.operationalIdentity,
+        },
+      }),
+    ]));
+    expect(facts.some(fact => fact.kind === 'success'
+      && fact.candidate?.operationalIdentity === boundView.candidates[0]!.operationalIdentity)).toBe(false);
   });
 
   it('反向 1: 若改回二分支合成假错 → primaryError 不匹配 sentinel fail', async () => {

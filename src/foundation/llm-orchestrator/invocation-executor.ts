@@ -41,10 +41,7 @@ import type { ProviderAdmission } from './provider-admission.js';
 import type { ProviderRuntime } from './provider-runtime.js';
 import type { RecoveryLedger, RecoveryFailureInput } from './recovery-ledger.js';
 import type { BoundCandidate, BoundInvocation } from './configuration-view.js';
-import {
-  DEFAULT_LLM_TIMEOUT_MS,
-  LLM_PROBE_MAX_TOKENS,
-} from './defaults.js';
+import { LLM_PROBE_MAX_TOKENS } from './defaults.js';
 import {
   classifyStreamDone,
   computeDynamicCallTimeoutMs,
@@ -170,7 +167,7 @@ function observeInvocationProvider(
 }
 
 type HedgeTrackBResult =
-  | { winner: 'B'; provider: LLMProvider; providerIndex: number; response: LLMResponse }
+  | { winner: 'B'; candidate: BoundCandidate; response: LLMResponse }
   | { winner: 'B-error'; failures: LLMProviderFailure[]; skippedCount: number };
 
 
@@ -209,12 +206,6 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
   private noteFailureObserved(error: Error): void {
     this.failureObservedAtMs.set(error, Date.now());
-  }
-
-  private withCandidateDefaults(candidate: RequestCandidate, options: LLMCallOptions): LLMCallOptions {
-    return Object.keys(candidate.callDefaults).length === 0
-      ? options
-      : { ...options, callDefaults: candidate.callDefaults };
   }
 
   private materializeCandidateOptions(
@@ -392,7 +383,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     );
   }
 
-  /** F/G 尚未迁移的路径显式使用活动策略；bound call 直接传 effective.retryDelayMs。 */
+  /** Internal policy helper for management tests; bound execution passes effective.retryDelayMs directly. */
   computeAttemptDelayMs(attempt: number): number {
     return this.computeBackoffMs(attempt, this.config.retryDelayMs);
   }
@@ -506,20 +497,6 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         `[LLM PROVIDER OBSERVATION CRITICAL] observer failed: invocation=${inv.invocationId} provider=${candidate.name} reason=${formatErr(error)}`,
       ),
     );
-  }
-
-  /** Explicit legacy capture for F/G paths whose candidate loops are migrated later. */
-  private runtimeCandidate(inv: CallPathAudit, candidateIndex: number, adapter: LLMProvider): RequestCandidate {
-    return {
-      providerId: this.identityAt(candidateIndex, adapter.name, inv.providerIds),
-      ordinal: candidateIndex,
-      role: candidateIndex === 0 ? 'primary' : 'fallback',
-      name: this.runtime.displayName?.(adapter, candidateIndex) ?? adapter.name,
-      model: adapter.model,
-      adapter,
-      callDefaults: this.runtime.callDefaults?.(adapter, candidateIndex) ?? {},
-      baseTimeoutMs: this.baseTimeoutFor(adapter, candidateIndex),
-    };
   }
 
   /**
@@ -884,13 +861,6 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     };
   }
 
-  /** provider 配置的基础 timeout（动态 timeout 的起点）。 */
-  private baseTimeoutFor(adapter: LLMProvider, candidateIndex: number): number {
-    return (this.runtime.callDefaults?.(adapter, candidateIndex) ?? {}).timeoutMs
-      ?? this.runtime.descriptors()[candidateIndex]?.timeoutMs
-      ?? DEFAULT_LLM_TIMEOUT_MS;
-  }
-
   private async _callCore(options: LLMCallOptions, limits: CallLimits, inv: CallPathAudit): Promise<LLMResponse> {
     // Phase 1969：不做调用前预算 admission；估计值仅用于动态 timeout。
     const legacyEstimate = deferLegacyEstimate(options);
@@ -987,15 +957,15 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     const primaryState = inv.providers.find(provider => provider.providerId === inv.providerIds[0]);
     const primaryWaiting = !decision.primaryAvailable;
     const hasValidFallbackCache = decision.stickyProviderId !== undefined;
+    const candidates = inv.bound.view.candidates;
     if (primaryWaiting && !hasValidFallbackCache && !limits.allowBreakerProbe
-      && primaryState?.lastError?.class === 'transient' && this.fallbacks.length > 0 && this.primary.stream) {
+      && primaryState?.lastError?.class === 'transient' && candidates.length > 1 && candidates[0]!.adapter.stream) {
       yield* this._streamHedge(options, inv, legacyEstimate);
       return;
     }
 
     // 有效 fallback cache 期间保持 sticky；到期后按配置顺序从 primary 重评。
     // 整个顺序流只重排准入时的候选，不从活动 runtime 重新补值。
-    const candidates = inv.bound.view.candidates;
     const orderedCandidates = decision.orderedProviderIds.map(providerId => {
       const candidate = candidates.find(entry => entry.providerId === providerId);
       if (!candidate) throw new Error(`admission selected unknown candidate ${providerId}`);
@@ -1426,33 +1396,34 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   private async* _failHedgePrimaryContext(
     options: LLMCallOptions,
     inv: CallPathAudit,
+    primary: BoundCandidate,
     stopReason: string | undefined,
     trackBPromise: Promise<HedgeTrackBResult>,
     contextError?: Error,
   ): AsyncIterableIterator<LLMStreamChunk> {
     if (stopReason !== undefined) {
-      this.events.emit({ type: 'context_exceeded_failover', provider: this.primary.name, stopReason });
+      this.events.emit({ type: 'context_exceeded_failover', provider: primary.name, stopReason });
     } else {
-      this.events.emit({ type: 'context_exceeded_throwthrough', provider: this.primary.name });
+      this.events.emit({ type: 'context_exceeded_throwthrough', provider: primary.name });
     }
-    const error = contextError ?? this.contextDoneError(this.primary.name, stopReason ?? 'context_exceeded');
+    const error = contextError ?? this.contextDoneError(primary.name, stopReason ?? 'context_exceeded');
     const aFailures: LLMProviderFailure[] = [];
-    this.noteCandidateFailure(inv, aFailures, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), error);
-    yield { type: 'reset', provider: this.primary.name };
+    this.noteCandidateFailure(inv, aFailures, primary.name, primary.providerId, error);
+    yield { type: 'reset', provider: primary.name };
 
     const bResult = await trackBPromise;
     if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
     if (bResult.winner === 'B') {
-      this.observeProvider(inv, options, this.runtimeCandidate(inv, bResult.providerIndex + 1, bResult.provider));
+      this.observeProvider(inv, options, bResult.candidate);
       this.events.emit({
         type: 'hedge_fallback_committed',
-        winnerProvider: bResult.provider.name,
-        primaryProvider: this.primary.name,
+        winnerProvider: bResult.candidate.name,
+        primaryProvider: primary.name,
         primaryError: error.message,
         primaryErrorClass: 'context_exceeded',
         usage: bResult.response.usage,
       });
-      this.noteCandidateSuccess(inv, bResult.provider.name, this.identityAt(bResult.providerIndex + 1, bResult.provider.name, inv.providerIds));
+      this.noteCandidateSuccess(inv, bResult.candidate.name, bResult.candidate.providerId);
       yield* wrapResponseAsStream(bResult.response);
       return;
     }
@@ -1470,10 +1441,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     inv: CallPathAudit,
     legacyEstimate: () => number,
   ): AsyncIterableIterator<LLMStreamChunk> {
-    const fallbackNames = this.fallbacks.map(f => f.name);
+    const primaryCandidate = inv.bound.view.candidates[0]!;
+    const primary = primaryCandidate.adapter;
+    const fallbacks = inv.bound.view.candidates.slice(1);
+    const fallbackNames = fallbacks.map(candidate => candidate.name);
     this.events.emit({
       type: 'hedge_started',
-      primary: this.primary.name,
+      primary: primaryCandidate.name,
       fallbackChain: fallbackNames,
       triggerErrorClass: 'transient',
     });
@@ -1487,9 +1461,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
     // Track A: primary.stream() iter, wait for first content chunk. The estimate
     // stays local to this candidate's timeout; request observations remain L1-owned.
-    const primaryCandidate = this.runtimeCandidate(inv, 0, this.primary);
-    const primaryOptions = this.withCandidateDefaults(primaryCandidate, options);
-    const primaryInputTokens = typeof this.primary.prepareInputMeter === 'function'
+    const primaryOptions = this.materializeCandidateOptions(primaryCandidate, inv.bound.effective, options);
+    const primaryInputTokens = typeof primary.prepareInputMeter === 'function'
       ? await this.inputTokensFor(primaryCandidate, primaryOptions, legacyEstimate)
       : legacyEstimate();
     const primaryDynamicTimeoutMs = computeDynamicCallTimeoutMs(
@@ -1501,13 +1474,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       signal: primaryMerged.signal,
       hardTimeoutMs: undefined,
       streamIdleTimeoutMs: undefined,
-      timeoutMs: options.timeoutMs ?? primaryDynamicTimeoutMs,
-      onInputMeasurement: this.inputMeasurementObserver(primaryCandidate, options, inv, {
+      timeoutMs: primaryOptions.timeoutMs ?? primaryDynamicTimeoutMs,
+      onInputMeasurement: this.inputMeasurementObserver(primaryCandidate, primaryOptions, inv, {
         dynamicTimeoutMs: primaryDynamicTimeoutMs,
-        timeoutMs: options.timeoutMs ?? primaryDynamicTimeoutMs,
+        timeoutMs: primaryOptions.timeoutMs ?? primaryDynamicTimeoutMs,
       }),
     };
-    const primaryIter = this.primary.stream!(primaryProviderOpts);
+    const primaryIter = primary.stream!(primaryProviderOpts);
     let primaryClosed = false;
     const closePrimary = async () => {
       if (primaryClosed) return;
@@ -1530,7 +1503,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             if (isContentChunk(chunk)) return { winner: 'A', chunk };
             // skip metadata chunks (done/reset/thinking_signature/etc.)
           }
-          const error = new LLMStreamAbortedError(this.primary.name, 'stream ended without content chunk');
+          const error = new LLMStreamAbortedError(primaryCandidate.name, 'stream ended without content chunk');
           this.noteFailureObserved(error);
           return { winner: 'A-error', error };
         } catch (e) {
@@ -1544,16 +1517,15 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       const trackBPromise: Promise<HedgeTrackBResult> = (async () => {
         const failures: LLMProviderFailure[] = [];
         let skippedCount = 0;
-        for (let i = 0; i < this.fallbacks.length; i++) {
+        for (const fallbackCandidate of fallbacks) {
           if (trackBCtrl.signal.aborted) return { winner: 'B-error', failures, skippedCount };
-          const fb = this.fallbacks[i];
-          if (this.isRecoveryBlocking(inv, i + 1, false)) {
+          const fb = fallbackCandidate.adapter;
+          if (this.isRecoveryBlocking(inv, fallbackCandidate.ordinal, false)) {
             skippedCount++;
-            this.noteCandidateSkipped(inv, failures, fb.name, this.identityAt(i + 1, fb.name, inv.providerIds), 'provider_recovery_floor');
+            this.noteCandidateSkipped(inv, failures, fallbackCandidate.name, fallbackCandidate.providerId, 'provider_recovery_floor');
             continue;
           }
-          const fallbackCandidate = this.runtimeCandidate(inv, i + 1, fb);
-          const fallbackOptions = this.withCandidateDefaults(fallbackCandidate, options);
+          const fallbackOptions = this.materializeCandidateOptions(fallbackCandidate, inv.bound.effective, options);
           const fallbackInputTokens = typeof fb.prepareInputMeter === 'function'
             ? await this.inputTokensFor(fallbackCandidate, fallbackOptions, legacyEstimate)
             : legacyEstimate();
@@ -1567,16 +1539,16 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             signal: fbMerged.signal,
             hardTimeoutMs: undefined,
             streamIdleTimeoutMs: undefined,
-            timeoutMs: options.timeoutMs ?? fallbackDynamicTimeoutMs,
-            onInputMeasurement: this.inputMeasurementObserver(fallbackCandidate, options, inv, {
+            timeoutMs: fallbackOptions.timeoutMs ?? fallbackDynamicTimeoutMs,
+            onInputMeasurement: this.inputMeasurementObserver(fallbackCandidate, fallbackOptions, inv, {
               dynamicTimeoutMs: fallbackDynamicTimeoutMs,
-              timeoutMs: options.timeoutMs ?? fallbackDynamicTimeoutMs,
+              timeoutMs: fallbackOptions.timeoutMs ?? fallbackDynamicTimeoutMs,
             }),
           };
           try {
             const response = await fb.call(fbOpts);
             fbMerged.cleanup();
-            return { winner: 'B', provider: fb, providerIndex: i, response };
+            return { winner: 'B', candidate: fallbackCandidate, response };
           } catch (err) {
             fbMerged.cleanup();
             // User abort takes priority over any provider-internal signal
@@ -1589,7 +1561,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             const errClass = classifyLLMError(e);
             this.events.emit({
               type: 'provider_attempt_failed',
-              provider: fb.name,
+              provider: fallbackCandidate.name,
               attempt: 0,
               maxAttempts: 1,  // hedge track B 每 provider 单次 call，不走 retry 预算
               error: e.message,
@@ -1599,7 +1571,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             });
             // Hedge 旁路失败先共享同一 failure 对象到 B 结果与 invocation；由最终
             // 成功/聚合失败统一提交，避免 A 的请求局部终态把已放弃旁路写成共享故障。
-            this.noteCandidateFailure(inv, failures, fb.name, this.identityAt(i + 1, fb.name, inv.providerIds), e, errClass, false);
+            this.noteCandidateFailure(inv, failures, fallbackCandidate.name, fallbackCandidate.providerId, e, errClass, false);
           }
         }
         return { winner: 'B-error', failures, skippedCount };
@@ -1611,7 +1583,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       // A 胜（first content chunk）
       if (winner.winner === 'A') {
         // A 只有完整成功才获胜；context-done 时仍需要同一个 B 链接管。
-        this.observeProvider(inv, options, this.runtimeCandidate(inv, 0, this.primary));
+        this.observeProvider(inv, options, primaryCandidate);
         yield winner.chunk;
         let receivedDone = false;
         let primaryUsage: ProviderStreamChunk['usage'];
@@ -1644,18 +1616,18 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             drainContextError = err as Error;
           } else {
             // Phase 1968 Step B：hedge primary 首 chunk 后失败也是 attempt 终态。
-            this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), err as Error);
+            this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, err as Error);
             this.events.emit({
               type: 'hedge_primary_post_first_chunk_failure',
-              provider: this.primary.name,
+              provider: primaryCandidate.name,
               error: err as Error,
             });
             // phase 991 B.6: emit stream_reset + yield reset chunk mirror non-hedge line 442-450
             // caller 收 reset signal 知 discard partial state、与 non-hedge path 对称 invariant
-            this.events.emit({ type: 'stream_reset', provider: this.primary.name, error: (err as Error).message });
+            this.events.emit({ type: 'stream_reset', provider: primaryCandidate.name, error: (err as Error).message });
             yield {
               type: 'reset',
-              provider: this.primary.name,
+              provider: primaryCandidate.name,
               ...(err instanceof LLMTimeoutError ? { timeoutMs: err.timeoutMs } : {}),
             };
             drainError = err as Error;
@@ -1666,28 +1638,28 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           cleanupSignals();
         }
         if (contextDoneStopReason || drainContextError) {
-          yield* this._failHedgePrimaryContext(options, inv, contextDoneStopReason, trackBPromise, drainContextError);
+          yield* this._failHedgePrimaryContext(options, inv, primaryCandidate, contextDoneStopReason, trackBPromise, drainContextError);
           return;
         }
         if (!receivedDone && !drainError) {
           // Clean EOF without done → truncated stream, treat as provider failure
-          this.events.emit({ type: 'stream_reset', provider: this.primary.name, error: 'hedge primary stream ended without done chunk' });
-          const error = new LLMStreamAbortedError(this.primary.name, 'stream ended without done chunk');
+          this.events.emit({ type: 'stream_reset', provider: primaryCandidate.name, error: 'hedge primary stream ended without done chunk' });
+          const error = new LLMStreamAbortedError(primaryCandidate.name, 'stream ended without done chunk');
           this.noteFailureObserved(error);
-          this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), error, 'transient');
-          yield { type: 'reset', provider: this.primary.name };
-          yield { type: 'provider_failed', provider: this.primary.name, model: this.primary.model, error: 'stream ended without done chunk' };
+          this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, error, 'transient');
+          yield { type: 'reset', provider: primaryCandidate.name };
+          yield { type: 'provider_failed', provider: primaryCandidate.name, model: primaryCandidate.model, error: 'stream ended without done chunk' };
           throw error;
         }
         if (drainError) throw drainError;
         if (receivedDone) {
           this.events.emit({
             type: 'hedge_primary_recovered',
-            provider: this.primary.name,
+            provider: primaryCandidate.name,
             usage: primaryUsage,
           });
           // Phase 1968 Step B：selection 先于成功返回（hedge A 轨恢复成功）。
-          this.noteCandidateSuccess(inv, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds));
+          this.noteCandidateSuccess(inv, primaryCandidate.name, primaryCandidate.providerId);
         }
         return;
       }
@@ -1701,18 +1673,18 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           // 3 态 race outcome: A 实际 produced content chunk 但 B race 先 settled (rare race window)
           // NEW event explicit observability、不合成假 'primary stream cancelled' Error
           // Phase 1968 Step B：A 已产出内容但未成为最终选择——记 discarded，不伪造成功/失败。
-          this.recordAttemptResult(inv, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), 'discarded', {
+          this.recordAttemptResult(inv, primaryCandidate.name, primaryCandidate.providerId, 'discarded', {
             reason: 'race_lost_after_first_chunk',
           });
           this.events.emit({
             type: 'hedge_primary_succeeded_after_race_lost',
-            primaryProvider: this.primary.name,
-            winnerProvider: winner.provider.name,
+            primaryProvider: primaryCandidate.name,
+            winnerProvider: winner.candidate.name,
           });
           this.events.emit({
             type: 'hedge_fallback_committed',
-            winnerProvider: winner.provider.name,
-            primaryProvider: this.primary.name,
+            winnerProvider: winner.candidate.name,
+            primaryProvider: primaryCandidate.name,
             primaryError: 'A succeeded but race lost (commit fallback for low latency)',
             primaryErrorClass: 'unknown', // A succeeded、no real error; 'unknown' enum value 不误导 (LLMErrorClass 无 'none')
             usage: winner.response.usage,
@@ -1724,11 +1696,11 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           }
           const primaryErr = aResult.error;
           const primaryErrClass = classifyLLMError(primaryErr);
-          this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), primaryErr, primaryErrClass);
+          this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, primaryErr, primaryErrClass);
           this.events.emit({
             type: 'hedge_fallback_committed',
-            winnerProvider: winner.provider.name,
-            primaryProvider: this.primary.name,
+            winnerProvider: winner.candidate.name,
+            primaryProvider: primaryCandidate.name,
             primaryError: primaryErr.message,
             primaryErrorClass: primaryErrClass,
             usage: winner.response.usage,
@@ -1736,14 +1708,14 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         }
 
         // Phase 1968 Step B：B 轨成功被 commit——selection 先于 yield* 响应。
-        this.observeProvider(inv, options, this.runtimeCandidate(inv, winner.providerIndex + 1, winner.provider));
-        this.noteCandidateSuccess(inv, winner.provider.name, this.identityAt(winner.providerIndex + 1, winner.provider.name, inv.providerIds));
+        this.observeProvider(inv, options, winner.candidate);
+        this.noteCandidateSuccess(inv, winner.candidate.name, winner.candidate.providerId);
         // NEW: drain primary generator (mirror L821 double-fail template)
         await closePrimary();
         this.events.emit({
           type: 'race_loser_cleaned', schemaVersion: 1,
           invocationId: inv.invocationId, attemptId: inv.attemptId,
-          provider: this.primary.name, reason: 'hedge_trackB_won',
+          provider: primaryCandidate.name, reason: 'hedge_trackB_won',
         });
         cleanupSignals();
         yield* wrapResponseAsStream(winner.response);
@@ -1758,18 +1730,18 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         }
         if (bResult.winner === 'B') {
           primaryCtrl.abort();
-          this.observeProvider(inv, options, this.runtimeCandidate(inv, bResult.providerIndex + 1, bResult.provider));
+          this.observeProvider(inv, options, bResult.candidate);
           // Phase 1968 Step B：A 早失败终态 + B 成功 selection 均先于响应返回。
-          this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), winner.error);
+          this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, winner.error);
           this.events.emit({
             type: 'hedge_fallback_committed',
-            winnerProvider: bResult.provider.name,
-            primaryProvider: this.primary.name,
+            winnerProvider: bResult.candidate.name,
+            primaryProvider: primaryCandidate.name,
             primaryError: winner.error.message,
             primaryErrorClass: classifyLLMError(winner.error),
             usage: bResult.response.usage,
           });
-          this.noteCandidateSuccess(inv, bResult.provider.name, this.identityAt(bResult.providerIndex + 1, bResult.provider.name, inv.providerIds));
+          this.noteCandidateSuccess(inv, bResult.candidate.name, bResult.candidate.providerId);
           cleanupSignals();
           yield* wrapResponseAsStream(bResult.response);
           return;
@@ -1783,7 +1755,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         cleanupSignals();
         // Phase 1968 Step B：双失败终态——A 失败 attempt（B 侧各候选已在 track B 循环记录）。
         const aFailures: LLMProviderFailure[] = [];
-        this.noteCandidateFailure(inv, aFailures, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), winner.error);
+        this.noteCandidateFailure(inv, aFailures, primaryCandidate.name, primaryCandidate.providerId, winner.error);
         this.throwAllProvidersFailed(inv, [...aFailures, ...bResult.failures], bResult.skippedCount);
       }
 
@@ -1791,7 +1763,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       const aResult = await trackAPromise;
       if (aResult.winner === 'A') {
         trackBCtrl.abort();
-        this.observeProvider(inv, options, this.runtimeCandidate(inv, 0, this.primary));
+        this.observeProvider(inv, options, primaryCandidate);
         yield aResult.chunk;
         let receivedDone = false;
         let primaryUsage: ProviderStreamChunk['usage'];
@@ -1824,16 +1796,16 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             drainContextError = err as Error;
           } else {
             // Phase 1968 Step B：hedge primary 首 chunk 后失败也是 attempt 终态。
-            this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), err as Error);
+            this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, err as Error);
             this.events.emit({
               type: 'hedge_primary_post_first_chunk_failure',
-              provider: this.primary.name,
+              provider: primaryCandidate.name,
               error: err as Error,
             });
-            this.events.emit({ type: 'stream_reset', provider: this.primary.name, error: (err as Error).message });
+            this.events.emit({ type: 'stream_reset', provider: primaryCandidate.name, error: (err as Error).message });
             yield {
               type: 'reset',
-              provider: this.primary.name,
+              provider: primaryCandidate.name,
               ...(err instanceof LLMTimeoutError ? { timeoutMs: err.timeoutMs } : {}),
             };
             drainError = err as Error;
@@ -1842,28 +1814,28 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           cleanupSignals();
         }
         if (contextDoneStopReason || drainContextError) {
-          yield* this._failHedgePrimaryContext(options, inv, contextDoneStopReason, trackBPromise, drainContextError);
+          yield* this._failHedgePrimaryContext(options, inv, primaryCandidate, contextDoneStopReason, trackBPromise, drainContextError);
           return;
         }
         if (!receivedDone && !drainError) {
           // Clean EOF without done → truncated stream, treat as provider failure
-          this.events.emit({ type: 'stream_reset', provider: this.primary.name, error: 'hedge primary stream ended without done chunk' });
-          const error = new LLMStreamAbortedError(this.primary.name, 'stream ended without done chunk');
+          this.events.emit({ type: 'stream_reset', provider: primaryCandidate.name, error: 'hedge primary stream ended without done chunk' });
+          const error = new LLMStreamAbortedError(primaryCandidate.name, 'stream ended without done chunk');
           this.noteFailureObserved(error);
-          this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), error, 'transient');
-          yield { type: 'reset', provider: this.primary.name };
-          yield { type: 'provider_failed', provider: this.primary.name, model: this.primary.model, error: 'stream ended without done chunk' };
+          this.noteCandidateFailure(inv, [], primaryCandidate.name, primaryCandidate.providerId, error, 'transient');
+          yield { type: 'reset', provider: primaryCandidate.name };
+          yield { type: 'provider_failed', provider: primaryCandidate.name, model: primaryCandidate.model, error: 'stream ended without done chunk' };
           throw error;
         }
         if (drainError) throw drainError;
         if (receivedDone) {
           this.events.emit({
             type: 'hedge_primary_recovered',
-            provider: this.primary.name,
+            provider: primaryCandidate.name,
             usage: primaryUsage,
           });
           // Phase 1968 Step B：selection 先于成功返回（B 全败后 A 恢复成功）。
-          this.noteCandidateSuccess(inv, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds));
+          this.noteCandidateSuccess(inv, primaryCandidate.name, primaryCandidate.providerId);
         }
         return;
       }
@@ -1876,7 +1848,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       cleanupSignals();
       // Phase 1968 Step B：双失败终态——A 失败 attempt（B 侧各候选已在 track B 循环记录）。
       const aFailures: LLMProviderFailure[] = [];
-      this.noteCandidateFailure(inv, aFailures, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), aResult.error);
+      this.noteCandidateFailure(inv, aFailures, primaryCandidate.name, primaryCandidate.providerId, aResult.error);
       this.throwAllProvidersFailed(inv, [...aFailures, ...winner.failures], winner.skippedCount);
     } finally {
       // A 首 chunk 只是暂时领先；最终返回/提前退出时才取消仍在运行的 B。

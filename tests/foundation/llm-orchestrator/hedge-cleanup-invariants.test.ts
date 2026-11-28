@@ -501,6 +501,7 @@ describe('hedge-bwins-cleanup', () => {
       });
       const service = createOrchestrator(primary, [fb1]);
       forceProviderWaiting(service, 0, 'transient');
+      const boundView = internalsOf(service).providerRuntime.currentView();
 
       const chunks: LLMStreamChunk[] = [];
       for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
@@ -509,6 +510,19 @@ describe('hedge-bwins-cleanup', () => {
 
       expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'fb response')).toBe(true);
       expect(returnSpy).toHaveBeenCalledTimes(1);
+      const evidence = internalsOf(service).instanceStateStore.state.configurationEvidence;
+      expect(evidence.facts).toContainEqual(expect.objectContaining({
+        kind: 'selected', viewId: boundView.viewId,
+        candidate: {
+          providerId: boundView.candidates[1]!.providerId,
+          operationalIdentity: boundView.candidates[1]!.operationalIdentity,
+        },
+      }));
+      expect(evidence.facts.some(fact => fact.kind === 'success'
+        && fact.candidate?.operationalIdentity === boundView.candidates[0]!.operationalIdentity)).toBe(false);
+      expect(evidence.invocations[0]).toMatchObject({
+        binding: { kind: 'bound', viewId: boundView.viewId }, terminal: { outcome: 'completed' },
+      });
     });
 
     it('reverse 2: B wins + primaryIter.return throws → silent (no rethrow)', async () => {
