@@ -62,6 +62,7 @@ function createMockProvider(
 
 describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
   it('probe success → retry same provider stream', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     let streamCallCount = 0;
@@ -99,7 +100,7 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
@@ -118,6 +119,8 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
     { label: 'network', error: new LLMNetworkError('primary', new Error('ECONNRESET')) },
     { label: 'rate-limit', error: new LLMRateLimitError('primary', 1) },
   ])('probe typed $label failure → failover next provider', async ({ error: probeError }) => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockProvider(
@@ -149,7 +152,7 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50, streamIdleProbeTimeoutMs: 50 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
@@ -171,6 +174,7 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
   });
 
   it('probe auth/model 错 → throw user-facing', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockProvider(
@@ -202,7 +206,7 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
 
     const chunks: LLMStreamChunk[] = [];
     await expect(async () => {
-      for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50 })) {
+      for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
         chunks.push(chunk);
       }
     }).rejects.toThrow('Invalid API key');
@@ -222,6 +226,8 @@ describe('Stream idle probe (⚓4 ε ratified by phase 628)', () => {
 
 describe('Stream idle probe reset + done-guard + signal propagation (phase 893)', () => {
   it('emits reset before retry when idle probe succeeds after partial output', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     let streamCallCount = 0;
@@ -256,7 +262,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50, streamIdleProbeTimeoutMs: 50 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
@@ -274,6 +280,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
   });
 
   it('failovers when stream ends without done chunk', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockProvider(
@@ -303,7 +310,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
@@ -322,6 +329,8 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
   });
 
   it('keeps an in-flight idle probe on the retired candidate without autonomous view timers', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 40;
     vi.useFakeTimers();
     const oldProbeOptions: Array<{ callDefaults?: unknown; signal?: AbortSignal }> = [];
     let oldStreamCalls = 0;
@@ -368,7 +377,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
       providerFactory: legacyProviderFactory(config => config.providerId === 'idle-old' ? oldPrimary : newPrimary),
     };
     const service = new LLMOrchestratorImpl(oldConfig);
-    const iterator = service.stream({ messages: [], streamIdleTimeoutMs: 50, streamIdleProbeTimeoutMs: 40 });
+    const iterator = service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS });
     try {
       await expect(iterator.next()).resolves.toMatchObject({
         done: false, value: { type: 'text_delta', delta: 'old-partial' },
@@ -387,7 +396,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
       expect(vi.getTimerCount()).toBe(1);
 
       const reset = iterator.next();
-      await vi.advanceTimersByTimeAsync(50);
+      await vi.advanceTimersByTimeAsync(STREAM_IDLE_TIMEOUT_MS);
       await expect(reset).resolves.toMatchObject({
         done: false, value: { type: 'reset', provider: 'idle-old' },
       });
@@ -411,6 +420,8 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
   });
 
   it('stops probe immediately on user abort', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
     const { sink } = createMockSink();
     const abortCtrl = new AbortController();
 
@@ -455,7 +466,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
 
     const promise = (async () => {
       const chunks: LLMStreamChunk[] = [];
-      for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 50, streamIdleProbeTimeoutMs: 50, signal: abortCtrl.signal })) {
+      for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS, signal: abortCtrl.signal })) {
         chunks.push(chunk);
       }
       return chunks;
@@ -536,6 +547,7 @@ describe('Phase 1941 真实 adapter 边界：stream timeout owner 分层', () =>
   }
 
   it('持续 chunk 总时长超过 provider timeoutMs、间隔 < idleMs → 成功，无 idle 事件（缺陷回归）', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 15000;
     const { sink, emitted } = createMockSink();
     // phase 1988：首帧同步（syncFirst）消除首个 timer 依赖；随后每 1600ms 一帧，
     // 总时长 ~3.2s > provider timeoutMs=3000，帧间隔 1.6s < streamIdleTimeoutMs=15000。
@@ -557,7 +569,7 @@ describe('Phase 1941 真实 adapter 边界：stream timeout owner 分层', () =>
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 15000 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
@@ -571,6 +583,8 @@ describe('Phase 1941 真实 adapter 边界：stream timeout owner 分层', () =>
   });
 
   it('首事件后 chunk 间隔超过 streamIdleTimeoutMs → orchestrator idle probe/failover 接管（非 adapter timer）', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 150;
+    const STREAM_IDLE_PROBE_TIMEOUT_MS = 200;
     const { sink, emitted } = createMockSink();
     let fetchCount = 0;
     vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
@@ -596,13 +610,13 @@ describe('Phase 1941 真实 adapter 边界：stream timeout owner 分层', () =>
     });
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: 150, streamIdleProbeTimeoutMs: 200 })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
     // orchestrator idle 路径可观测：probe attempted + probe 超时失败 → idle failover
     expect(emitted.some((e) => e.type === 'stream_idle_probe_attempted')).toBe(true);
-    expect(emitted.some((e) => e.type === 'idle_failover_triggered' && (e as any).ms === 150)).toBe(true);
+    expect(emitted.some((e) => e.type === 'idle_failover_triggered' && (e as any).ms === STREAM_IDLE_TIMEOUT_MS)).toBe(true);
     // fallback 接管并完成
     const deltas = chunks.filter((c) => c.type === 'text_delta').map((c: any) => c.delta);
     expect(deltas).toContain('Chunk from fallback');
