@@ -305,6 +305,14 @@ function attemptAudit(write: () => void, record: (error: unknown) => void): void
   }
 }
 
+function collectingObservationAudit(audit: AuditLog, record: (error: unknown) => void): AuditLog {
+  const local = Object.create(audit) as AuditLog;
+  local.write = (type: string, ...cols: (string | number)[]): void => {
+    attemptAudit(() => audit.write(type, ...cols), record);
+  };
+  return local;
+}
+
 function saveRandomDreamState(
   fs: FileSystem,
   state: RandomDreamState,
@@ -314,13 +322,21 @@ function saveRandomDreamState(
   const failures = settlement.failures ?? [];
   const context = settlement.context ?? {};
 
-  // 观察性检查仍全部执行；其 audit 故障不得阻断身份/进度保存。
-  attemptAudit(
-    () => assertDreamStateShape(state, audit, 'random_dream_save'),
+  // 每次审计投递独立收集，单项诊断失败不得跳过同一 helper 的后续检查。
+  const invariantAudit = collectingObservationAudit(
+    audit,
     error => recordSettlementFailure(failures, context, 'state_invariant_audit', error),
   );
   attemptAudit(
-    () => auditRandomDreamCrossSource(state, audit),
+    () => assertDreamStateShape(state, invariantAudit, 'random_dream_save'),
+    error => recordSettlementFailure(failures, context, 'state_invariant_audit', error),
+  );
+  const crossSourceAudit = collectingObservationAudit(
+    audit,
+    error => recordSettlementFailure(failures, context, 'state_cross_source_audit', error),
+  );
+  attemptAudit(
+    () => auditRandomDreamCrossSource(state, crossSourceAudit),
     error => recordSettlementFailure(failures, context, 'state_cross_source_audit', error),
   );
 
