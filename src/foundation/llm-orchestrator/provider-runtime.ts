@@ -14,7 +14,15 @@ import type {
   ProviderCandidateConfig,
 } from './types.js';
 import { legacyProviderIdentity, providerCacheKey, providerIdentity } from './provider-identity.js';
-import { sha256Hex } from '../node-utils/index.js';
+import { newUuid, sha256Hex } from '../node-utils/index.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from './defaults.js';
+import {
+  cloneConfiguredCandidate,
+  createConfigurationView,
+  type BoundCandidate,
+  type ConfigurationView,
+  type PreparedView,
+} from './configuration-view.js';
 
 function candidateInput(candidate: ProviderCandidateConfig): ProviderInput {
   return 'input' in candidate ? candidate.input : candidate;
@@ -78,7 +86,7 @@ function providerIdsFor(
   });
 }
 
-export interface PreparedProviderReload {
+export interface PreparedProviderReload extends PreparedView {
   readonly config: LLMOrchestratorConfig;
   readonly primary: LLMProvider;
   readonly fallbacks: readonly LLMProvider[];
@@ -90,6 +98,8 @@ export interface PreparedProviderReload {
   readonly legacyProviderIds: readonly string[];
   readonly oldKeys: ReadonlySet<string>;
 }
+
+type PreparedViewData = Omit<PreparedProviderReload, 'baseViewId' | 'createdHandles' | 'oldKeys'>;
 
 export interface ProviderRuntime {
   primary(): LLMProvider;
@@ -105,7 +115,9 @@ export interface ProviderRuntime {
   connectionProviderIds(): readonly string[];
   legacyProviderIds(): readonly string[];
   configGeneration(): number;
+  currentView(): ConfigurationView;
   prepareReload(config: LLMOrchestratorConfig): PreparedProviderReload;
+  discardPrepared(prepared: PreparedProviderReload): void;
   commitReload(prepared: PreparedProviderReload): void;
   close(): Promise<void>;
 }
@@ -115,36 +127,32 @@ export class LLMProviderRuntime implements ProviderRuntime {
   private readonly providerFactory: ProviderFactory;
   private readonly lifecycleMode: LLMInstanceLifecycle['mode'];
   private readonly sdkClientCache = new Map<string, ProviderHandle>();
+  private readonly discarded = new WeakSet<PreparedProviderReload>();
   private pendingClose: LLMProvider[] = [];
-  private activeConfig: LLMOrchestratorConfig;
-  private activePrimary: LLMProvider;
-  private activeFallbacks: LLMProvider[];
-  private activeDescriptors: readonly ProviderDescriptor[];
-  private activeCandidates: readonly ConfiguredProviderCandidate[];
-  private activeProviderIds: readonly string[];
-  private activeOperationalIdentities: readonly string[];
-  private activeConnectionProviderIds: readonly string[];
-  private activeLegacyProviderIds: readonly string[];
-  private activeConfigGeneration = 0;
+  private pendingCloseOperations: Promise<void>[] = [];
+  private activeConfig!: LLMOrchestratorConfig;
+  private activePrimary!: LLMProvider;
+  private activeFallbacks!: LLMProvider[];
+  private activeDescriptors!: readonly ProviderDescriptor[];
+  private activeCandidates!: readonly ConfiguredProviderCandidate[];
+  private activeProviderIds!: readonly string[];
+  private activeOperationalIdentities!: readonly string[];
+  private activeConnectionProviderIds!: readonly string[];
+  private activeLegacyProviderIds!: readonly string[];
+  private activeView?: ConfigurationView;
   private closed = false;
 
   constructor(config: LLMOrchestratorConfig) {
     this.events = config.events;
     this.providerFactory = config.providerFactory;
     this.lifecycleMode = config.lifecycle?.mode ?? 'ephemeral';
-    this.activeConfig = config;
-    this.activeCandidates = [config.primary, ...(config.fallbacks ?? [])].map(normalizeCandidate);
-    this.activeProviderIds = providerIdsFor(this.activeCandidates, this.lifecycleMode);
-    const handles = this.activeCandidates.map(candidate => this.getSdkClient(candidate));
-    this.activeOperationalIdentities = this.activeCandidates.map((candidate, index) =>
-      providerCandidateOperationalIdentity(candidate, handles[index]!.descriptor));
-    const primary = handles[0]!;
-    const fallbacks = handles.slice(1);
-    this.activePrimary = primary.provider;
-    this.activeFallbacks = fallbacks.map(handle => handle.provider);
-    this.activeDescriptors = handles.map(handle => handle.descriptor);
-    this.activeConnectionProviderIds = this.activeDescriptors.map(providerIdentity);
-    this.activeLegacyProviderIds = this.activeDescriptors.map(legacyProviderIdentity);
+    const createdHandles: ProviderHandle[] = [];
+    try {
+      this.activate(this.createViewData(config, 0, createdHandles));
+    } catch (error) {
+      this.discardCreated(createdHandles);
+      throw error;
+    }
   }
 
   primary(): LLMProvider { return this.activePrimary; }
@@ -164,16 +172,19 @@ export class LLMProviderRuntime implements ProviderRuntime {
   operationalIdentities(): readonly string[] { return this.activeOperationalIdentities; }
   connectionProviderIds(): readonly string[] { return this.activeConnectionProviderIds; }
   legacyProviderIds(): readonly string[] { return this.activeLegacyProviderIds; }
-  configGeneration(): number { return this.activeConfigGeneration; }
+  configGeneration(): number { return this.currentView().generation; }
+  currentView(): ConfigurationView { return this.activeView!; }
 
   /** Actual cache reference for runtime lifecycle tests. */
   get clientCache(): Map<string, ProviderHandle> { return this.sdkClientCache; }
 
-  private retireUnused(provider: LLMProvider): void {
+  private retireUnused(provider: LLMProvider, trackAsync = false): void {
     try {
       const result = (provider as { close?: () => Promise<void> | void }).close?.();
       if (result instanceof Promise) {
-        void result.catch(error => this.events.emit({ type: 'provider_close_failed', error: String(error) }));
+        const closing = result.catch(error => this.events.emit({ type: 'provider_close_failed', error: String(error) }));
+        if (trackAsync) this.pendingCloseOperations.push(closing);
+        else void closing;
       }
     } catch (error) {
       // silent: close failures are isolated and exposed through provider_close_failed.
@@ -181,7 +192,10 @@ export class LLMProviderRuntime implements ProviderRuntime {
     }
   }
 
-  private getSdkClient(candidateConfig: ProviderCandidateConfig): ProviderHandle {
+  private getSdkClient(
+    candidateConfig: ProviderCandidateConfig,
+    createdHandles: ProviderHandle[],
+  ): ProviderHandle {
     // Only the L1 input reaches the factory; entryId is scheduler metadata.
     const input = candidateInput(candidateConfig);
     const created = this.providerFactory.create(input);
@@ -197,6 +211,7 @@ export class LLMProviderRuntime implements ProviderRuntime {
       return cached;
     }
     this.sdkClientCache.set(key, created);
+    createdHandles.push(created);
     this.events?.emit({
       type: 'sdk_client_cache_miss',
       protocol: created.descriptor.protocol || 'unknown',
@@ -205,43 +220,117 @@ export class LLMProviderRuntime implements ProviderRuntime {
     return created;
   }
 
-  /** Validate entry keys before creating handles; activation waits for the V4 state commit. */
-  prepareReload(config: LLMOrchestratorConfig): PreparedProviderReload {
-    const candidates = [config.primary, ...(config.fallbacks ?? [])].map(normalizeCandidate);
+  private createViewData(
+    config: LLMOrchestratorConfig,
+    generation: number,
+    createdHandles: ProviderHandle[],
+  ): PreparedViewData {
+    const candidates = [config.primary, ...(config.fallbacks ?? [])]
+      .map(normalizeCandidate)
+      .map(cloneConfiguredCandidate);
     const providerIds = providerIdsFor(candidates, this.lifecycleMode);
-    const oldKeys = new Set(this.sdkClientCache.keys());
-    const handles = candidates.map(candidate => this.getSdkClient(candidate));
+    const handles = candidates.map(candidate => this.getSdkClient(candidate, createdHandles));
     const operationalIdentities = candidates.map((candidate, index) =>
       providerCandidateOperationalIdentity(candidate, handles[index]!.descriptor));
     const primary = handles[0]!;
     const fallbacks = handles.slice(1);
     const descriptors = handles.map(handle => handle.descriptor);
+    const boundCandidates: BoundCandidate[] = candidates.map((candidate, ordinal) => {
+      const handle = handles[ordinal]!;
+      return {
+        providerId: providerIds[ordinal]!,
+        operationalIdentity: operationalIdentities[ordinal]!,
+        ordinal,
+        role: ordinal === 0 ? 'primary' : 'fallback',
+        name: candidate.displayName ?? handle.provider.name,
+        model: handle.provider.model,
+        adapter: handle.provider,
+        input: candidate.input,
+        callDefaults: candidate.callDefaults,
+        baseTimeoutMs: candidate.callDefaults.timeoutMs
+          ?? handle.descriptor.timeoutMs
+          ?? DEFAULT_LLM_TIMEOUT_MS,
+      };
+    });
     return {
       config,
       primary: primary.provider,
-      fallbacks: fallbacks.map(handle => handle.provider),
-      descriptors,
-      candidates,
-      providerIds,
-      operationalIdentities,
-      connectionProviderIds: descriptors.map(providerIdentity),
-      legacyProviderIds: descriptors.map(legacyProviderIdentity),
-      oldKeys,
+      fallbacks: Object.freeze(fallbacks.map(handle => handle.provider)),
+      descriptors: Object.freeze(descriptors),
+      candidates: Object.freeze(candidates),
+      providerIds: Object.freeze(providerIds),
+      operationalIdentities: Object.freeze(operationalIdentities),
+      connectionProviderIds: Object.freeze(descriptors.map(providerIdentity)),
+      legacyProviderIds: Object.freeze(descriptors.map(legacyProviderIdentity)),
+      view: createConfigurationView(newUuid(), generation, boundCandidates, {
+        maxAttempts: config.maxAttempts,
+        retryDelayMs: config.retryDelayMs,
+      }),
     };
+  }
+
+  private activate(prepared: PreparedViewData): void {
+    this.activeConfig = prepared.config;
+    this.activePrimary = prepared.primary;
+    this.activeFallbacks = [...prepared.fallbacks];
+    this.activeDescriptors = prepared.descriptors;
+    this.activeCandidates = prepared.candidates;
+    this.activeProviderIds = prepared.providerIds;
+    this.activeOperationalIdentities = prepared.operationalIdentities;
+    this.activeConnectionProviderIds = prepared.connectionProviderIds;
+    this.activeLegacyProviderIds = prepared.legacyProviderIds;
+    this.activeView = prepared.view;
+  }
+
+  private discardCreated(createdHandles: readonly ProviderHandle[]): void {
+    const activeProviders = new Set((this.activeView?.candidates ?? []).map(candidate => candidate.adapter));
+    const retiredProviders = new Set(this.pendingClose);
+    const discardedProviders = new Set<LLMProvider>();
+    for (const handle of createdHandles) {
+      if (activeProviders.has(handle.provider) || retiredProviders.has(handle.provider)) continue;
+      for (const [key, cached] of this.sdkClientCache) {
+        if (cached === handle) this.sdkClientCache.delete(key);
+      }
+      if (!discardedProviders.has(handle.provider)) {
+        discardedProviders.add(handle.provider);
+        this.retireUnused(handle.provider, true);
+      }
+    }
+  }
+
+  /** Validate entry keys before creating handles; activation waits for the V4 state commit. */
+  prepareReload(config: LLMOrchestratorConfig): PreparedProviderReload {
+    const baseViewId = this.currentView().viewId;
+    const generation = this.currentView().generation + 1;
+    const oldKeys = new Set(this.sdkClientCache.keys());
+    const createdHandles: ProviderHandle[] = [];
+    try {
+      const prepared = this.createViewData(config, generation, createdHandles);
+      return Object.freeze({
+        ...prepared,
+        baseViewId,
+        createdHandles: Object.freeze([...createdHandles]),
+        oldKeys,
+      });
+    } catch (error) {
+      this.discardCreated(createdHandles);
+      throw error;
+    }
+  }
+
+  discardPrepared(prepared: PreparedProviderReload): void {
+    if (this.discarded.has(prepared)) return;
+    this.discarded.add(prepared);
+    this.discardCreated(prepared.createdHandles);
   }
 
   /** Activate only after V4 commit; superseded adapters remain open until close. */
   commitReload(prepared: PreparedProviderReload): void {
-    this.activeConfig = prepared.config;
-    this.activePrimary = prepared.primary;
-    this.activeFallbacks = [...prepared.fallbacks];
-    this.activeDescriptors = [...prepared.descriptors];
-    this.activeCandidates = [...prepared.candidates];
-    this.activeProviderIds = [...prepared.providerIds];
-    this.activeOperationalIdentities = [...prepared.operationalIdentities];
-    this.activeConnectionProviderIds = [...prepared.connectionProviderIds];
-    this.activeLegacyProviderIds = [...prepared.legacyProviderIds];
-    this.activeConfigGeneration += 1;
+    if (prepared.baseViewId !== this.currentView().viewId || this.discarded.has(prepared)) {
+      this.discardPrepared(prepared);
+      throw new Error('configuration changed during reload preparation');
+    }
+    this.activate(prepared);
     const newProviders = new Set([prepared.primary, ...prepared.fallbacks]);
     for (const key of prepared.oldKeys) {
       const handle = this.sdkClientCache.get(key);
@@ -260,10 +349,13 @@ export class LLMProviderRuntime implements ProviderRuntime {
       ...[...this.sdkClientCache.values()].map(handle => handle.provider),
       ...this.pendingClose,
     ])];
-    const results = await Promise.allSettled(allToClose.map(provider => {
-      const maybeClose = (provider as { close?: () => Promise<void> | void }).close?.();
-      return maybeClose instanceof Promise ? maybeClose : Promise.resolve();
-    }));
+    const results = await Promise.allSettled([
+      ...allToClose.map(provider => {
+        const maybeClose = (provider as { close?: () => Promise<void> | void }).close?.();
+        return maybeClose instanceof Promise ? maybeClose : Promise.resolve();
+      }),
+      ...this.pendingCloseOperations,
+    ]);
     for (const result of results) {
       if (result.status === 'rejected') {
         this.events.emit({ type: 'provider_close_failed', error: String(result.reason) });
@@ -271,5 +363,6 @@ export class LLMProviderRuntime implements ProviderRuntime {
     }
     this.sdkClientCache.clear();
     this.pendingClose = [];
+    this.pendingCloseOperations = [];
   }
 }
