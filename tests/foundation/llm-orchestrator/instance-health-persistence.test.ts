@@ -80,7 +80,7 @@ describe('LLM instance health persistence', () => {
     const failing = adapter('primary', async () => { throw new LLMNetworkError('primary', new Error('offline')); });
     await expect(f.makeOwner([failing]).call(CALL)).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
     const disk = JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'));
-    expect(disk.schema_version).toBe(4);
+    expect(disk.schema_version).toBe(5);
     expect(disk.providers[0]).toMatchObject({
       status: 'waiting',
       consecutiveFailures: 1,

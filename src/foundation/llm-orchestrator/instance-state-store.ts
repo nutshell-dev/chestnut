@@ -3,11 +3,14 @@ import { formatErr, sha256Hex } from '../node-utils/index.js';
 import { isFileNotFound } from '../fs/index.js';
 import type { LLMEventSink, LLMInstanceLifecycle } from './types.js';
 import {
+  createEmptyConfigurationEvidence,
   createEmptyLLMInstanceState,
   loadLLMInstanceState,
   saveLLMInstanceState,
   upgradeLLMInstanceState,
   LLM_INSTANCE_STATE_FILE,
+  type ConfigurationEvidence,
+  type InvocationBindingRecord,
   type LLMInstanceMigrationMetadata,
   type LLMInstanceMigrationTransition,
   type LLMInstanceRecoveryState,
@@ -15,6 +18,7 @@ import {
   type LLMInstanceStateV2,
   type LLMInstanceStateV3,
   type LLMInstanceStateV4,
+  type LLMInstanceStateV5,
   type LLMProviderRecoveryState,
 } from './instance-state.js';
 import { loadRecoveryState } from './recovery-state.js';
@@ -26,6 +30,8 @@ import {
 export interface InstanceStateCandidate {
   providers: LLMProviderRecoveryState[];
   recovery: LLMInstanceRecoveryState;
+  /** Omitted by pre-D callers: retain the complete committed evidence, never reset it. */
+  configurationEvidence?: ConfigurationEvidence;
 }
 
 export type InstanceStateCommitResult =
@@ -44,13 +50,14 @@ export interface InstanceStateSnapshot {
   readonly recovery: LLMInstanceRecoveryState;
   readonly revision: number;
   readonly providers: readonly LLMProviderRecoveryState[];
+  readonly configurationEvidence: ConfigurationEvidence;
 }
 
 export interface InstanceStateStore {
-  load(): LLMInstanceStateV4;
+  load(): LLMInstanceStateV5;
   snapshot(): InstanceStateSnapshot;
   readonly revision: number;
-  readonly state: LLMInstanceStateV4;
+  readonly state: LLMInstanceStateV5;
   commit(
     context: string,
     candidate: InstanceStateCandidate,
@@ -80,9 +87,34 @@ interface MigrationPlan {
   transitions: LLMInstanceMigrationTransition[];
 }
 
-/** V4's sole read/write owner; legacy intake and transition evidence are atomic prerequisites. */
+function migrateConfigurationEvidence(source: LLMInstanceStateV3 | LLMInstanceStateV4): ConfigurationEvidence {
+  const evidence = createEmptyConfigurationEvidence();
+  evidence.invocations = source.recovery.invocations.map<InvocationBindingRecord>(invocation => ({
+    invocationId: invocation.invocationId,
+    attemptId: invocation.attemptId,
+    binding: { kind: 'legacy_unknown', reason: 'binding_not_recorded' },
+    admission: {
+      requestKey: invocation.requestKey,
+      triggerKind: invocation.triggerKind,
+      ...(invocation.triggerId !== undefined ? { triggerId: invocation.triggerId } : {}),
+      interventionIds: [...(invocation.interventionIds ?? [])],
+      ...(invocation.configurationRevision !== undefined
+        ? { configurationRevision: invocation.configurationRevision } : {}),
+      ...(invocation.startupId !== undefined ? { startupId: invocation.startupId } : {}),
+      probeOnly: invocation.probeOnly ?? false,
+      allowBreakerProbe: invocation.allowBreakerProbe ?? false,
+      admittedAt: invocation.startedAt ?? source.updatedAt,
+      revision: source.recovery.acceptedFactBatches?.find(batch =>
+        batch.invocationId === invocation.invocationId && batch.attemptId === invocation.attemptId,
+      )?.revision ?? source.revision,
+    },
+  }));
+  return evidence;
+}
+
+/** V5's sole read/write owner; legacy intake and transition evidence are atomic prerequisites. */
 export class LLMInstanceStateStore implements InstanceStateStore {
-  private current: LLMInstanceStateV4;
+  private current: LLMInstanceStateV5;
   private providerIds: readonly string[];
   private operationalIdentities: readonly string[];
   private readonly connectionProviderIds: readonly string[];
@@ -104,7 +136,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
   }
 
   get revision(): number { return this.current.revision; }
-  get state(): LLMInstanceStateV4 { return this.current; }
+  get state(): LLMInstanceStateV5 { return this.current; }
 
   snapshot(): InstanceStateSnapshot {
     return structuredClone({
@@ -112,10 +144,11 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       recovery: this.current.recovery,
       revision: this.current.revision,
       providers: this.current.providers,
+      configurationEvidence: this.current.configurationEvidence,
     });
   }
 
-  load(): LLMInstanceStateV4 {
+  load(): LLMInstanceStateV5 {
     if (this.options.mode === 'ephemeral') {
       this.current = createEmptyLLMInstanceState();
       return this.current;
@@ -126,7 +159,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       throw new Error(`LLM instance state is unusable (${loaded.reason}): ${loaded.detail}`);
     }
     if (loaded.kind === 'ok') {
-      // V4 is authoritative: neither legacy recovery sidecars nor migration evidence are read.
+      // V5 is authoritative: neither legacy recovery sidecars nor migration evidence are read.
       this.current = loaded.state;
       const providers = this.reconcileCurrentProviders(this.current.providers);
       if (JSON.stringify(providers) !== JSON.stringify(this.current.providers)) {
@@ -142,8 +175,8 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     }
 
     const legacyHealth: LLMInstanceStateV1 | LLMInstanceStateV2 | undefined = loaded.kind === 'legacy'
-      && loaded.state.schema_version !== 3 ? loaded.state : undefined;
-    // V2/V3 already embed their authoritative recovery facts. Only V1/missing
+      && (loaded.state.schema_version === 1 || loaded.state.schema_version === 2) ? loaded.state : undefined;
+    // V2/V3/V4 already embed their authoritative recovery facts. Only V1/missing
     // use the historical sidecar intake; an unrelated corrupt sidecar must not
     // block those newer snapshots.
     const legacyRecovery = loaded.kind === 'legacy' && loaded.state.schema_version !== 1
@@ -163,9 +196,9 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       throw new Error(`Legacy LLM recovery state is unusable (${legacyRecovery.reason}): ${legacyRecovery.detail}`);
     }
 
-    let legacyV3: LLMInstanceStateV3;
+    let legacyBase: LLMInstanceStateV3 | LLMInstanceStateV4;
     try {
-      legacyV3 = loaded.kind === 'legacy' && loaded.state.schema_version === 3
+      legacyBase = loaded.kind === 'legacy' && (loaded.state.schema_version === 3 || loaded.state.schema_version === 4)
         ? structuredClone(loaded.state)
         : upgradeLLMInstanceState(
           legacyHealth,
@@ -180,7 +213,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     }
 
     const hasLegacySource = loaded.kind === 'legacy' || legacyRecovery.kind === 'ok';
-    const plan = this.planLegacyMigration(legacyV3.providers);
+    const plan = this.planLegacyMigration(legacyBase.providers);
     let migration: LLMInstanceMigrationMetadata | undefined;
     if (hasLegacySource) {
       const sources: EvidenceSource[] = [];
@@ -196,15 +229,16 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       migration = this.writeMigrationEvidence(sources, plan.transitions);
     }
 
-    const migrated: LLMInstanceStateV4 = {
-      schema_version: 4,
-      instanceId: legacyV3.instanceId,
-      revision: loaded.kind === 'legacy' && loaded.state.schema_version === 3
-        ? legacyV3.revision + 1
-        : legacyV3.revision,
+    const migrated: LLMInstanceStateV5 = {
+      schema_version: 5,
+      instanceId: legacyBase.instanceId,
+      revision: loaded.kind === 'legacy' && (loaded.state.schema_version === 3 || loaded.state.schema_version === 4)
+        ? legacyBase.revision + 1
+        : legacyBase.revision,
       updatedAt: new Date(this.now()).toISOString(),
-      providers: plan.providers as LLMInstanceStateV4['providers'],
-      recovery: legacyV3.recovery,
+      providers: plan.providers as LLMInstanceStateV5['providers'],
+      recovery: legacyBase.recovery,
+      configurationEvidence: migrateConfigurationEvidence(legacyBase),
       ...(migration !== undefined ? { migration } : {}),
     };
     // Evidence is durable before this rename can replace the original snapshot.
@@ -235,7 +269,8 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     const comparable = this.project(candidate, providerIds, operationalIdentities, this.current.revision, '');
     const persistentChanged = options.force === true
       || JSON.stringify(current.providers) !== JSON.stringify(comparable.providers)
-      || JSON.stringify(current.recovery) !== JSON.stringify(comparable.recovery);
+      || JSON.stringify(current.recovery) !== JSON.stringify(comparable.recovery)
+      || JSON.stringify(current.configurationEvidence) !== JSON.stringify(comparable.configurationEvidence);
 
     if (!persistentChanged) {
       this.current = this.project(candidate, providerIds, operationalIdentities, this.current.revision, this.current.updatedAt);
@@ -290,10 +325,10 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     operationalIdentities: readonly string[],
     revision: number,
     updatedAt: string,
-  ): LLMInstanceStateV4 {
+  ): LLMInstanceStateV5 {
     const byId = new Map(candidate.providers.map(provider => [provider.providerId, provider]));
     return {
-      schema_version: 4,
+      schema_version: 5,
       instanceId: this.current.instanceId,
       revision,
       updatedAt,
@@ -307,6 +342,7 @@ export class LLMInstanceStateStore implements InstanceStateStore {
         return [{ ...provider, providerId, operationalIdentity }];
       }),
       recovery: candidate.recovery,
+      configurationEvidence: structuredClone(candidate.configurationEvidence ?? this.current.configurationEvidence),
       ...(this.current.migration !== undefined ? { migration: this.current.migration } : {}),
     };
   }

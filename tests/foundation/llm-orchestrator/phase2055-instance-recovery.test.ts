@@ -82,7 +82,7 @@ describe('Phase2055 Step C: single instance recovery authority', () => {
     const migrated = makeOwner();
     const saved = f.readState();
     expect(saved).toMatchObject({
-      schema_version: 4,
+      schema_version: 5,
       recovery: {
         budget: { retryCount: 3, retryDelayMs: 45_000 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
         importedSources: ['status/llm-retry-state.json#schema_version=2'],

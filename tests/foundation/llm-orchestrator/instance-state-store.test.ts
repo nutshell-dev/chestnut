@@ -10,7 +10,9 @@ import {
 import {
   LLM_INSTANCE_STATE_FILE,
   createEmptyLLMInstanceRecoveryState,
+  createEmptyLLMInstanceState,
   type LLMInstanceStateV1,
+  type LLMInstanceStateV4,
   type LLMInstanceStateV3,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
@@ -55,8 +57,8 @@ describe('InstanceStateStore commits', () => {
     const f = await fixture();
     const store = f.makeStore();
     const loaded = store.load();
-    expect(loaded).toMatchObject({ schema_version: 4, revision: 0, providers: [] });
-    expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'))).toMatchObject({ schema_version: 4, revision: 0 });
+    expect(loaded).toMatchObject({ schema_version: 5, revision: 0, providers: [] });
+    expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'))).toMatchObject({ schema_version: 5, revision: 0 });
 
     const committed = store.commit('success', {
       providers: [{ providerId: 'entry:a', status: 'available', lastSuccessAt: 10, cacheValidUntil: 20 }],
@@ -70,6 +72,7 @@ describe('InstanceStateStore commits', () => {
       instanceId: store.state.instanceId, revision: 1,
       recovery: store.state.recovery,
       providers: [{ providerId: 'entry:a', lastSuccessAt: 10 }],
+      configurationEvidence: store.state.configurationEvidence,
     });
     snapshot.providers[0]!.lastSuccessAt = 999;
     snapshot.recovery.invocations.push({
@@ -78,6 +81,10 @@ describe('InstanceStateStore commits', () => {
     });
     expect(store.state.providers[0]?.lastSuccessAt).toBe(10);
     expect(store.state.recovery.invocations).toEqual([]);
+    snapshot.configurationEvidence.views.push({
+      viewId: 'mutated', generation: 0, createdAtMs: 0, candidates: [], maxAttempts: 0, retryDelayMs: 0,
+    });
+    expect(store.state.configurationEvidence.views).toEqual([]);
     expect(store.commit('unchanged', {
       providers: store.state.providers,
       recovery: store.state.recovery,
@@ -107,33 +114,36 @@ describe('InstanceStateStore commits', () => {
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers).toEqual([]);
   });
 
-  it('publishes rename-committed degraded writes before emitting durability evidence', async () => {
-    const f = await fixture();
-    const fs = wrapAtomic(f.fs, original => {
-      original();
-      return { kind: 'committed_durability_unknown', error: new Error('fsync unknown') };
+  it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
+    'publishes rename-committed degraded writes before emitting durability evidence: %s',
+    async durability => {
+      const f = await fixture();
+      const fs = wrapAtomic(f.fs, original => {
+        original();
+        return { kind: durability, error: new Error('fsync unknown') };
+      });
+      const observedRevisions: number[] = [];
+      let store: LLMInstanceStateStore;
+      store = f.makeStore({
+        fs,
+        events: { emit: event => {
+          f.emitted.push(event);
+          if (event.type === 'instance_state_write_degraded' && event.context === 'degraded') {
+            observedRevisions.push(store.revision);
+          }
+        } },
+      });
+      store.load();
+      const result = store.commit('degraded', {
+        providers: [{ providerId: 'entry:a', status: 'available' }],
+        recovery: store.state.recovery,
+      });
+      expect(result).toMatchObject({ kind: durability, revision: 1 });
+      expect(result.kind).not.toBe('failed');
+      expect(store.state.providers).toHaveLength(1);
+      expect(observedRevisions).toEqual([1]);
+      expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers).toHaveLength(1);
     });
-    const observedRevisions: number[] = [];
-    let store: LLMInstanceStateStore;
-    store = f.makeStore({
-      fs,
-      events: { emit: event => {
-        f.emitted.push(event);
-        if (event.type === 'instance_state_write_degraded' && event.context === 'degraded') {
-          observedRevisions.push(store.revision);
-        }
-      } },
-    });
-    store.load();
-    const result = store.commit('degraded', {
-      providers: [{ providerId: 'entry:a', status: 'available' }],
-      recovery: store.state.recovery,
-    });
-    expect(result).toMatchObject({ kind: 'committed_durability_unknown', revision: 1 });
-    expect(store.state.providers).toHaveLength(1);
-    expect(observedRevisions).toEqual([1]);
-    expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers).toHaveLength(1);
-  });
 
   it('never performs durable IO for ephemeral state', async () => {
     const f = await fixture();
@@ -141,7 +151,7 @@ describe('InstanceStateStore commits', () => {
     fsNative.writeFileSync(f.statePath, '{not valid durable json');
     const store = f.makeStore({ mode: 'ephemeral' });
     const state = store.load();
-    expect(state).toMatchObject({ schema_version: 4, revision: 0 });
+    expect(state).toMatchObject({ schema_version: 5, revision: 0 });
     expect(store.commit('ephemeral', {
       providers: [{ providerId: 'entry:a', status: 'available' }], recovery: state.recovery,
     })).toEqual({ kind: 'ephemeral', revision: 1 });
@@ -150,7 +160,50 @@ describe('InstanceStateStore commits', () => {
 });
 
 describe('InstanceStateStore legacy intake', () => {
-  it('migrates V1 once into authoritative V4 without guessing execution identity', async () => {
+  it('migrates V4 raw evidence and records every old invocation as legacy_unknown', async () => {
+    const f = await fixture();
+    const { configurationEvidence: _evidence, ...current } = createEmptyLLMInstanceState('instance-v4');
+    const legacy: LLMInstanceStateV4 = {
+      ...current,
+      schema_version: 4,
+      revision: 7,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      providers: [{ providerId: 'entry:a', operationalIdentity: 'op-a', status: 'available' }],
+    };
+    legacy.recovery.invocations = [{
+      invocationId: 'old-inv', attemptId: 'old-att', started: true,
+      startedAt: '2026-01-01T00:00:01.000Z', requestKey: 'old-request', triggerKind: 'automatic',
+      probeOnly: false, allowBreakerProbe: false,
+    }];
+    legacy.recovery.acceptedFactBatches = [{
+      revision: 7, interventionIds: ['intervention-old'], invocationId: 'old-inv', attemptId: 'old-att',
+    }];
+    const raw = JSON.stringify(legacy);
+    fsNative.mkdirSync(path.dirname(f.statePath), { recursive: true });
+    fsNative.writeFileSync(f.statePath, raw);
+
+    const migrated = f.makeStore().load();
+    expect(migrated).toMatchObject({ schema_version: 5, revision: 8 });
+    expect(migrated.providers).toEqual(legacy.providers);
+    expect(migrated.configurationEvidence.activeViewId).toBeNull();
+    expect(migrated.configurationEvidence.views).toEqual([]);
+    expect(migrated.configurationEvidence.invocations).toEqual([{
+      invocationId: 'old-inv', attemptId: 'old-att',
+      binding: { kind: 'legacy_unknown', reason: 'binding_not_recorded' },
+      admission: {
+        requestKey: 'old-request', triggerKind: 'automatic', interventionIds: [],
+        probeOnly: false, allowBreakerProbe: false,
+        admittedAt: '2026-01-01T00:00:01.000Z', revision: 7,
+      },
+    }]);
+    expect(migrated.recovery).toEqual(legacy.recovery);
+    const evidence = JSON.parse(fsNative.readFileSync(path.join(f.dir, migrated.migration!.evidencePath), 'utf8'));
+    expect(evidence.sources).toHaveLength(1);
+    expect(evidence.sources[0].content).toEqual(legacy);
+    expect(evidence.sources[0].digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it('migrates V1 once into authoritative V5 without guessing execution identity', async () => {
     const f = await fixture();
     const legacy: LLMInstanceStateV1 = {
       schema_version: 1,
@@ -165,7 +218,7 @@ describe('InstanceStateStore legacy intake', () => {
     fsNative.mkdirSync(path.dirname(f.statePath), { recursive: true });
     fsNative.writeFileSync(f.statePath, JSON.stringify(legacy));
     const migrated = f.makeStore().load();
-    expect(migrated).toMatchObject({ schema_version: 4, revision: 5, updatedAt: '1970-01-01T00:01:40.000Z' });
+    expect(migrated).toMatchObject({ schema_version: 5, revision: 5, updatedAt: '1970-01-01T00:01:40.000Z' });
     expect(migrated.providers).toEqual([]);
     expect(migrated.migration?.transitions).toEqual([{
       sourceProviderId: 'provider-a', classification: 'missing_execution_identity',
@@ -242,7 +295,7 @@ describe('InstanceStateStore legacy intake', () => {
 
     fail = false;
     const migrated = store.load();
-    expect(migrated).toMatchObject({ schema_version: 4, revision: 5 });
+    expect(migrated).toMatchObject({ schema_version: 5, revision: 5 });
     expect(migrated.providers).toEqual([]);
     expect(migrated.migration?.evidencePath).toMatch(/llm-instance-state-migration-[0-9a-f]{64}\.json$/);
     expect(f.makeStore({ fs }).load()).toEqual(migrated);
@@ -271,7 +324,7 @@ describe('InstanceStateStore legacy intake', () => {
     fsNative.mkdirSync(path.dirname(f.statePath), { recursive: true });
     fsNative.writeFileSync(f.statePath, raw);
     const migrated = f.makeStore({ connectionProviderIds: ['old-connection'] }).load();
-    expect(migrated).toMatchObject({ schema_version: 4, instanceId: 'instance-old', revision: 3 });
+    expect(migrated).toMatchObject({ schema_version: 5, instanceId: 'instance-old', revision: 3 });
     expect(migrated.providers).toEqual([{
       providerId: 'entry:a', operationalIdentity: 'op-a', status: 'waiting', retryAt: 50_000,
       lastSuccessAt: 10, cacheValidUntil: 20, consecutiveFailures: 3,
@@ -376,7 +429,7 @@ describe('InstanceStateStore legacy intake', () => {
     ]);
   });
 
-  it('does not read legacy recovery when V4 exists', async () => {
+  it('does not read legacy recovery when V5 exists', async () => {
     const f = await fixture();
     const initial = f.makeStore().load();
     fsNative.writeFileSync(path.join(f.dir, 'status', 'llm-recovery-state.json'), '{broken legacy');
