@@ -162,9 +162,10 @@ describe('grepTypeScript', () => {
   it('propagates a runner exception without wrapping it', async () => {
     await withTempDir(dir => {
       const cause = new Error('controlled runner failure');
-      expect(() => grepTypeScript('x', [dir], () => {
+      const error = thrownBy(() => grepTypeScript('x', [dir], () => {
         throw cause;
-      })).toThrow(cause);
+      }));
+      expect(error).toBe(cause);
     });
   });
 
