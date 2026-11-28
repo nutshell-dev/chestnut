@@ -529,17 +529,29 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
       retry: { maxAttempts: 1, delayMs: 0 },
     };
   });
+  const durableRaw = {
+    primary: {
+      entry_id: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+      provider_id: 'custom:anthropic',
+      api_format: 'anthropic',
+      auth_profile: 'api_key',
+      api_key: 'test-key',
+      model: 'mock',
+      base_url: 'https://provider.example.test',
+    },
+    retry_attempts: 1,
+    retry_delay_ms: 0,
+  } as const;
+  const durableGlobal = {
+    llm: actual.llmOrchestratorConfigSchema.parse(durableRaw),
+    raw: durableRaw,
+    revision: { id: '1', revision: 1 },
+  };
   // Phase 1927 Step E：orchestrator 装配注入 CredentialStore——mock 提供同名缝
   return {
     ...actual,
     resolveLLMConfig: llmConfigFn,
-    snapshotLLMDurableConfig: vi.fn((...args: any[]) => ({
-      config: llmConfigFn(...args),
-      identity: 'stable-test-identity',
-      operationalIdentity: 'operational-test-identity',
-      applyIdentity: 'apply-test-identity',
-      savedRevision: '1',
-    })),
+    snapshotLLMDurableConfig: vi.fn(() => actual.snapshotLLMDurableConfig(durableGlobal)),
     createAuthenticationCapability: vi.fn(function () { return { describe: vi.fn() }; }),
     createLLMConfiguration: vi.fn(() => ({
       ensureEntryIds: vi.fn().mockResolvedValue(undefined),

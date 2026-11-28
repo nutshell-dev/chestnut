@@ -34,6 +34,7 @@ export {
 } from './identity.js';
 export type {
   LLMConfigSnapshot,
+  // The class-backed durable snapshot remains a type-only public barrel export.
   LLMDurableConfigSnapshot,
   LLMConfigScope,
   LLMConfigSnapshotOptions,

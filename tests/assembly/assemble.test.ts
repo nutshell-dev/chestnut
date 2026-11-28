@@ -484,17 +484,29 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
       retry: { maxAttempts: 1, delayMs: 0 },
     };
   });
+  const durableRaw = {
+    primary: {
+      entry_id: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+      provider_id: 'custom:anthropic',
+      api_format: 'anthropic',
+      auth_profile: 'api_key',
+      api_key: 'test-key',
+      model: 'mock',
+      base_url: 'https://provider.example.test',
+    },
+    retry_attempts: 1,
+    retry_delay_ms: 0,
+  } as const;
+  const durableGlobal = {
+    llm: actual.llmOrchestratorConfigSchema.parse(durableRaw),
+    raw: durableRaw,
+    revision: { id: '1', revision: 1 },
+  };
   // Phase 1927 Step E：orchestrator 装配注入 CredentialStore——mock 提供同名缝
   return {
     ...actual,
     resolveLLMConfig: llmConfigFn,
-    snapshotLLMDurableConfig: vi.fn((...args: any[]) => ({
-      config: llmConfigFn(...args),
-      identity: 'stable-test-identity',
-      operationalIdentity: 'operational-test-identity',
-      applyIdentity: 'apply-test-identity',
-      savedRevision: '1',
-    })),
+    snapshotLLMDurableConfig: vi.fn(() => actual.snapshotLLMDurableConfig(durableGlobal)),
     createAuthenticationCapability: vi.fn(function () { return { describe: vi.fn() }; }),
     createLLMConfiguration: vi.fn(() => ({
       ensureEntryIds: vi.fn().mockResolvedValue(undefined),
@@ -513,7 +525,7 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
 // did, without paying the per-invocation resolution cost.
 import { createStreamWriter } from '../../src/foundation/stream/index.js';
 import { CronRunner } from '../../src/foundation/cron/runner.js';
-import { createLLMConfiguration, resolveLLMConfig } from '../../src/core/llm-configuration/index.js';
+import { createLLMConfiguration, snapshotLLMDurableConfig } from '../../src/core/llm-configuration/index.js';
 import { createAgentProcessManager } from '../../src/foundation/process-manager/agent-factory.js';
 import { createSnapshot } from '../../src/foundation/snapshot/index.js';
 import { createRuntime } from '../../src/core/runtime/index.js';
@@ -638,10 +650,12 @@ describe('assemble', () => {
     expect(runtimeOptions.dependencies.llm).toBe(owner);
     expect(runtimeOptions.dependencies.llmOrchestrator).toBe(owner);
     expect(runtimeOptions.configApplication.initial.savedRevision).toBe('1');
+    const durableSnapshot = vi.mocked(snapshotLLMDurableConfig).mock.results.at(-1)?.value;
+    expect(durableSnapshot).toBeDefined();
     expect(runtimeOptions.configApplication.initial.applyIdentity)
-      .toEqual({ kind: 'apply', value: 'apply-test-identity' });
+      .toEqual({ kind: 'apply', value: durableSnapshot!.applyIdentity });
     expect(runtimeOptions.configApplication.initial.operationalIdentity)
-      .toEqual({ kind: 'operational', value: 'operational-test-identity' });
+      .toEqual({ kind: 'operational', value: durableSnapshot!.operationalIdentity });
     runtimeOptions.configApplication.reload(runtimeOptions.configApplication.initial.config);
     expect(owner?.reloadConfig).toHaveBeenCalledWith(runtimeOptions.configApplication.initial.config);
     await result.dispose('SIGTERM');
@@ -1023,8 +1037,8 @@ describe('assemble', () => {
     );
   });
 
-  it('resolveLLMConfig 失败 → assemble_failed module=llm_config + 抛 Error', async () => {
-    (resolveLLMConfig as unknown as ReturnType<typeof vi.fn>).mockImplementationOnce(function () {
+  it('snapshotLLMDurableConfig 失败 → assemble_failed module=llm_config + 抛 Error', async () => {
+    vi.mocked(snapshotLLMDurableConfig).mockImplementationOnce(() => {
       throw new Error('llm cfg boom');
     });
 

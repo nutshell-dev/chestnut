@@ -31,12 +31,34 @@ export type DurableOrchestratorAssemblyDeps = Omit<OrchestratorAssemblyDeps, 'li
   readonly lifecycle: Extract<LLMInstanceLifecycle, { mode: 'durable' }>;
 };
 
-const snapshotApplication = Symbol('snapshotApplication');
-
 /** Only the durable snapshot mapper in this module can mint a production application. */
-export type AssembledConfigApplication = RuntimeConfigApplication & {
-  readonly [snapshotApplication]: true;
-};
+class AssembledConfigApplication implements RuntimeConfigApplication {
+  readonly #state: RuntimeConfigApplication;
+
+  private constructor(state: RuntimeConfigApplication) {
+    this.#state = state;
+    Object.freeze(this);
+  }
+
+  static fromSnapshot(
+    snapshot: LLMDurableConfigSnapshot,
+    deps: DurableOrchestratorAssemblyDeps,
+  ): AssembledConfigApplication {
+    return new AssembledConfigApplication(Object.freeze({
+      config: mapDurableCandidates(snapshot.config, deps),
+      savedRevision: snapshot.savedRevision,
+      applyIdentity: Object.freeze({ kind: 'apply', value: snapshot.applyIdentity }),
+      operationalIdentity: Object.freeze({ kind: 'operational', value: snapshot.operationalIdentity }),
+    }));
+  }
+
+  get config(): RuntimeConfigApplication['config'] { return this.#state.config; }
+  get savedRevision(): string { return this.#state.savedRevision; }
+  get applyIdentity(): RuntimeConfigApplication['applyIdentity'] { return this.#state.applyIdentity; }
+  get operationalIdentity(): RuntimeConfigApplication['operationalIdentity'] { return this.#state.operationalIdentity; }
+}
+
+export type { AssembledConfigApplication };
 
 /** The production Assembly handoff retains the private mapper brand through initial and load. */
 export type AssembledConfigApplicationPort = RuntimeConfigApplicationPort & Readonly<{
@@ -104,11 +126,5 @@ export function assembleConfigApplication(
   snapshot: LLMDurableConfigSnapshot,
   deps: DurableOrchestratorAssemblyDeps,
 ): AssembledConfigApplication {
-  return Object.freeze({
-    [snapshotApplication]: true as const,
-    config: mapDurableCandidates(snapshot.config, deps),
-    savedRevision: snapshot.savedRevision,
-    applyIdentity: Object.freeze({ kind: 'apply' as const, value: snapshot.applyIdentity }),
-    operationalIdentity: Object.freeze({ kind: 'operational' as const, value: snapshot.operationalIdentity }),
-  });
+  return AssembledConfigApplication.fromSnapshot(snapshot, deps);
 }

@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  LLMDurableConfigSnapshot,
-  LLMResolvedConfiguration,
+import {
+  llmOrchestratorConfigSchema,
+  snapshotLLMDurableConfig,
+  type LLMResolvedConfiguration,
 } from '../../src/core/llm-configuration/index.js';
 import {
   assembleConfigApplication,
@@ -95,37 +96,48 @@ describe('Assembly toOrchestratorConfig', () => {
 });
 
 
+const durableRaw = {
+  primary: {
+    entry_id: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+    provider_id: 'custom:anthropic',
+    api_format: 'anthropic',
+    auth_profile: 'api_key',
+    api_key: 'key',
+    label: 'primary-entry',
+    model: 'primary-model',
+    base_url: 'https://primary.example.test',
+    temperature: 0.25,
+  },
+  fallbacks: [{
+    entry_id: 'cd63136a-2ea2-45ae-a02c-719d2f50523e',
+    provider_id: 'custom:anthropic',
+    api_format: 'anthropic',
+    auth_profile: 'api_key',
+    api_key: 'key',
+    model: 'fallback-a-model',
+    base_url: 'https://fallback-a.example.test',
+    temperature: 0.5,
+  }],
+  retry_attempts: 4,
+  retry_delay_ms: RETRY_DELAY_FIXTURE_MS,
+  circuit_breaker: { failure_threshold: 5, reset_timeout_ms: CIRCUIT_RESET_FIXTURE_MS },
+} as const;
+
+function durableSnapshot(revision = 7, primaryModel = 'primary-model') {
+  const raw = {
+    ...durableRaw,
+    primary: { ...durableRaw.primary, model: primaryModel },
+  };
+  return snapshotLLMDurableConfig({
+    llm: llmOrchestratorConfigSchema.parse(raw),
+    raw,
+    revision: { id: `saved-revision-${revision}`, revision },
+  });
+}
+
 describe('Assembly durable snapshot application', () => {
   it('maps config, saved revision and tagged identities from one snapshot with copied frozen candidates', () => {
-    const snapshot: LLMDurableConfigSnapshot = {
-      savedRevision: 'saved-revision-7',
-      config: {
-        primary: {
-          entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
-          input: primary,
-          callDefaults: { temperature: 0.25 },
-          displayName: 'primary-entry',
-        },
-        fallbacks: [{
-          entryId: 'cd63136a-2ea2-45ae-a02c-719d2f50523e',
-          input: fallbackA,
-          callDefaults: { temperature: 0.5 },
-        }],
-        retry: { maxAttempts: 4, delayMs: RETRY_DELAY_FIXTURE_MS },
-        legacyCircuitBreaker: { failureThreshold: 5, resetTimeoutMs: CIRCUIT_RESET_FIXTURE_MS },
-      },
-      scope: {
-        workspaceRevision: 7,
-        primarySource: 'workspace',
-        documentSource: 'document',
-      },
-      credentials: [],
-      auth: [],
-      credentialFacts: {},
-      identity: 'stable-summary',
-      operationalIdentity: 'operational-summary',
-      applyIdentity: 'apply-summary',
-    };
+    const snapshot = durableSnapshot();
     const runtimeDeps: DurableOrchestratorAssemblyDeps = {
       ...deps(),
       lifecycle: { mode: 'durable', fs: {} as never, stateDir: 'status' },
@@ -133,9 +145,9 @@ describe('Assembly durable snapshot application', () => {
 
     const application = assembleConfigApplication(snapshot, runtimeDeps);
 
-    expect(application.savedRevision).toBe('saved-revision-7');
-    expect(application.applyIdentity).toEqual({ kind: 'apply', value: 'apply-summary' });
-    expect(application.operationalIdentity).toEqual({ kind: 'operational', value: 'operational-summary' });
+    expect(application.savedRevision).toBe(snapshot.savedRevision);
+    expect(application.applyIdentity).toEqual({ kind: 'apply', value: snapshot.applyIdentity });
+    expect(application.operationalIdentity).toEqual({ kind: 'operational', value: snapshot.operationalIdentity });
     expect(application.config.primary).toEqual(snapshot.config.primary);
     expect(application.config.primary).not.toBe(snapshot.config.primary);
     expect(application.config.primary.input).not.toBe(snapshot.config.primary.input);
@@ -144,11 +156,41 @@ describe('Assembly durable snapshot application', () => {
     expect(application.config.events).toBe(runtimeDeps.events);
     expect(application.config.providerFactory).toBe(runtimeDeps.providerFactory);
     expect(application.config.lifecycle.fs).toBe(runtimeDeps.lifecycle.fs);
+    expect(Object.isFrozen(runtimeDeps.events)).toBe(false);
+    expect(Object.isFrozen(runtimeDeps.providerFactory)).toBe(false);
+    expect(Object.isFrozen(runtimeDeps.lifecycle.fs)).toBe(false);
     expect(Object.isFrozen(application)).toBe(true);
     expect(Object.isFrozen(application.config)).toBe(true);
     expect(Object.isFrozen(application.config.primary)).toBe(true);
     expect(Object.isFrozen(application.config.primary.input)).toBe(true);
     expect(Object.isFrozen(application.config.primary.callDefaults)).toBe(true);
     expect(Object.isFrozen(application.config.fallbacks)).toBe(true);
+    expect(Object.isFrozen(application.applyIdentity)).toBe(true);
+    expect(Object.isFrozen(application.operationalIdentity)).toBe(true);
+    expect({ ...application }).toEqual({});
+  });
+
+  it('keeps two real snapshot applications isolated across changed candidates, revisions and summaries', () => {
+    const runtimeDeps: DurableOrchestratorAssemblyDeps = {
+      ...deps(),
+      lifecycle: { mode: 'durable', fs: {} as never, stateDir: 'status' },
+    };
+    const firstSnapshot = durableSnapshot();
+    const secondSnapshot = durableSnapshot(8, 'changed-primary-model');
+    const first = assembleConfigApplication(firstSnapshot, runtimeDeps);
+    const second = assembleConfigApplication(secondSnapshot, runtimeDeps);
+
+    expect(first.savedRevision).toBe('saved-revision-7');
+    expect(second.savedRevision).toBe('saved-revision-8');
+    expect(first.applyIdentity.value).toBe(firstSnapshot.applyIdentity);
+    expect(second.applyIdentity.value).toBe(secondSnapshot.applyIdentity);
+    expect(first.applyIdentity.value).not.toBe(second.applyIdentity.value);
+    expect(first.operationalIdentity.value).not.toBe(second.operationalIdentity.value);
+    expect(first.config.primary.input.model).toBe('primary-model');
+    expect(second.config.primary.input.model).toBe('changed-primary-model');
+    expect(first.config.primary).not.toBe(second.config.primary);
+    expect(first.applyIdentity).not.toBe(second.applyIdentity);
+    expect(Object.isFrozen(first.config.primary)).toBe(true);
+    expect(Object.isFrozen(second.config.primary)).toBe(true);
   });
 });

@@ -118,7 +118,10 @@ describe('LLMConfiguration selection / identity', () => {
       raw: input.llm,
       revision: { id: 'saved-revision-17', revision: 17 },
     } as const;
-    const options = { clawId: 'claw-a', documentSource: 'document' } as const;
+    const credentialFacts = {
+      PRIMARY_KEY: { source: 'env' as const, revision: 'credential-r1', identityRef: 'PRIMARY_KEY' },
+    };
+    const options = { clawId: 'claw-a', documentSource: 'document', credentialFacts } as const;
     const original = snapshotLLMConfig(global, override, options);
     const durable = snapshotLLMDurableConfig(global, override, options);
 
@@ -141,6 +144,22 @@ describe('LLMConfiguration selection / identity', () => {
     expect(Object.isFrozen(durable.config.primary)).toBe(true);
     expect(Object.isFrozen(durable.config.fallbacks)).toBe(true);
     expect(Object.isFrozen(durable.config.fallbacks[0])).toBe(true);
+    expect(Object.isFrozen(durable.config.primary.input)).toBe(true);
+    expect(Object.isFrozen(durable.config.primary.input.authentication)).toBe(true);
+    expect(Object.isFrozen(durable.config.primary.callDefaults)).toBe(true);
+    expect(Object.isFrozen(durable.config.retry)).toBe(true);
+    expect(Object.isFrozen(durable.config.legacyCircuitBreaker)).toBe(true);
+    expect(Object.isFrozen(durable.scope)).toBe(true);
+    expect(Object.isFrozen(durable.credentials)).toBe(true);
+    expect(Object.isFrozen(durable.credentials[0])).toBe(true);
+    expect(Object.isFrozen(durable.auth)).toBe(true);
+    expect(Object.isFrozen(durable.auth[0])).toBe(true);
+    expect(durable.config.primary).not.toBe(original.config.primary);
+    expect(durable.auth[0]).not.toBe(original.auth[0]);
+    expect(durable.credentials[0]).not.toBe(original.credentials[0]);
+    expect(durable.credentialFacts).toBe(credentialFacts);
+    expect(Object.isFrozen(credentialFacts)).toBe(false);
+    expect({ ...durable }).toEqual({});
   });
 
   it('durable snapshot 拒绝缺失的 primary/fallback entry ID，草稿快照保持兼容', () => {
