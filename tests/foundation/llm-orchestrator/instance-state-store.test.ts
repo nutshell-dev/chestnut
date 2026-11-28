@@ -405,7 +405,7 @@ describe('InstanceStateStore legacy intake', () => {
     expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(raw);
   });
 
-  it('reconciles only changed execution versions on V4 construction', async () => {
+  it('2265-I-3-load keeps V5 bytes and all health evidence unchanged before owner activation', async () => {
     const f = await fixture();
     const options = {
       providerIds: ['entry:a', 'entry:b'], operationalIdentities: ['op-a', 'op-b'],
@@ -420,16 +420,22 @@ describe('InstanceStateStore legacy intake', () => {
       ],
       recovery: empty.recovery,
     });
-    const before = store.state;
-    const restarted = f.makeStore({ ...options, operationalIdentities: ['op-new', 'op-b'] }).load();
-    expect(restarted.revision).toBe(before.revision + 1);
-    expect(restarted.providers).toEqual([
-      {
-        providerId: 'entry:a', operationalIdentity: 'op-new', status: 'available',
-        previousOperationalIdentity: 'op-a', operationalChangeReason: 'operational_identity_changed',
-      },
-      { providerId: 'entry:b', operationalIdentity: 'op-b', status: 'waiting', retryAt: 200, consecutiveFailures: 3 },
-    ]);
+    const before = structuredClone(store.state);
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    const emittedBefore = f.emitted.length;
+
+    const restarted = f.makeStore({
+      ...options,
+      providerIds: ['entry:new', 'entry:a'],
+      operationalIdentities: ['op-new', 'op-a'],
+    }).load();
+
+    expect(restarted).toEqual(before);
+    expect(restarted.revision).toBe(before.revision);
+    expect(restarted.providers).toEqual(before.providers);
+    expect(restarted.configurationEvidence).toEqual(before.configurationEvidence);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    expect(f.emitted).toHaveLength(emittedBefore);
   });
 
   it('does not read legacy recovery when V5 exists', async () => {

@@ -5,12 +5,14 @@ import type { llmProviderCall } from '../../../src/foundation/llm-provider/index
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
+import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 import type { BoundInvocation } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
-import type { LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import type { ConfiguredProviderCandidate, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
 import {
   connection,
   durableProviderCandidate,
   legacyProviderFactory,
+  type ProviderConnection,
 } from './provider-test-fixtures.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { internalsOf } from './test-internals.js';
@@ -18,6 +20,10 @@ import { internalsOf } from './test-internals.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 const OK: LLMResponse = { content: [], stop_reason: 'end_turn' };
+const CALL = { messages: [{ role: 'user' as const, content: 'step-i' }] };
+const STEP_I_ENTRY_ID = '11111111-1111-4111-8111-111111111111';
+// Fixed test policy value only; these restart cases never wait on this delay.
+const BINDING_RESTART_RETRY_DELAY_MS = 5;
 const dirs: string[] = [];
 const owners: LLMOrchestratorImpl[] = [];
 
@@ -26,12 +32,25 @@ afterEach(async () => {
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
 });
 
-function config(name: string, fs: NodeFileSystem): LLMOrchestratorConfig {
-  const adapter: LLMProvider = { name, model: `model-${name}`, call: async () => OK };
+interface ConfigPatch {
+  model?: string;
+  callDefaults?: ConfiguredProviderCandidate['callDefaults'];
+  authentication?: ProviderConnection['authentication'];
+  entryId?: string;
+}
+
+function config(name: string, fs: NodeFileSystem, patch: ConfigPatch = {}): LLMOrchestratorConfig {
+  const model = patch.model ?? `model-${name}`;
+  const adapter: LLMProvider = { name, model, call: async () => OK };
+  const candidate = durableProviderCandidate(connection(name, {
+    model,
+    baseUrl: `https://${name}.test`,
+    ...(patch.authentication !== undefined ? { authentication: patch.authentication } : {}),
+  }), patch.entryId);
   return {
-    primary: durableProviderCandidate(connection(name, { model: `model-${name}`, baseUrl: `https://${name}.test` })),
+    primary: { ...candidate, callDefaults: patch.callDefaults ?? {} },
     maxAttempts: 2,
-    retryDelayMs: 5,
+    retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
     events: { emit: () => {} },
     providerFactory: legacyProviderFactory(() => adapter),
     lifecycle: { mode: 'durable', fs },
@@ -53,13 +72,23 @@ async function fixture() {
   dirs.push(dir);
   const fs = new NodeFileSystem({ baseDir: dir });
   const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
-  const makeOwner = (name = 'alpha') => {
-    const owner = new LLMOrchestratorImpl({ ...config(name, fs), lifecycle: { mode: 'durable', fs } });
+  const track = <T extends LLMOrchestratorImpl>(owner: T): T => {
     owners.push(owner);
     return owner;
   };
+  const makeOwner = (name = 'alpha', patch: ConfigPatch = {}) =>
+    track(new LLMOrchestratorImpl({ ...config(name, fs, patch), lifecycle: { mode: 'durable', fs } }));
+  const makeCustomOwner = (primary: ConfiguredProviderCandidate, fallbacks: ConfiguredProviderCandidate[] = []) =>
+    track(new LLMOrchestratorImpl({
+      primary, fallbacks, maxAttempts: 2, retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
+      events: { emit: () => {} },
+      lifecycle: { mode: 'durable', fs },
+      providerFactory: legacyProviderFactory(input => ({
+        name: input.providerId, model: input.model, call: async () => OK,
+      })),
+    }));
   const read = () => JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
-  return { makeOwner, read, statePath };
+  return { fs, makeOwner, makeCustomOwner, read, statePath };
 }
 
 describe('Step D restart binding lifecycle', () => {
@@ -149,5 +178,180 @@ describe('Step D restart binding lifecycle', () => {
         attemptId: replacement.attemptId,
         reason: 'legacy_binding_missing',
       });
+  });
+});
+
+
+describe('Phase 2265 Step I restart activation', () => {
+  it.each([
+    {
+      change: 'model',
+      patch: { model: 'model-alpha-v2' } satisfies ConfigPatch,
+    },
+    {
+      change: 'callDefaults',
+      patch: { callDefaults: { temperature: 0.25 } } satisfies ConfigPatch,
+    },
+    {
+      change: 'authentication',
+      patch: {
+        authentication: { kind: 'api_key' as const, value: 'replacement-key', identity: 'replacement-key' },
+      } satisfies ConfigPatch,
+    },
+  ])('2265-I-1-$change resets only current health and retires the complete old execution version', async ({ patch }) => {
+    const f = await fixture();
+    const original = f.makeOwner('alpha', { entryId: STEP_I_ENTRY_ID });
+    await original.call(CALL);
+    const originalLedger = internalsOf(original).recoveryController;
+    originalLedger.noteFailure({ kind: 'management', view: originalLedger.currentView() }, [{
+      providerId: original.getProviderIdentities()[0]!,
+      providerLabel: 'alpha',
+      errorClass: 'transient',
+      message: 'old version failed after success',
+      occurredAtMs: Date.now(),
+    }]);
+    const before = f.read();
+    const oldViewId = before.configurationEvidence.activeViewId!;
+    const oldProviders = structuredClone(before.providers);
+    const oldView = before.configurationEvidence.views.find(view => view.viewId === oldViewId)!;
+    expect(before.providers[0]).toMatchObject({
+      status: 'waiting', lastError: { message: 'old version failed after success' },
+      lastSuccessAt: expect.any(Number), cacheValidUntil: expect.any(Number), retryAt: expect.any(Number),
+    });
+    await original.close();
+
+    const restarted = f.makeOwner('alpha', { ...patch, entryId: STEP_I_ENTRY_ID });
+    const activated = f.read();
+    const currentView = internalsOf(restarted).recoveryController.currentView();
+    const currentProvider = activated.providers[0]!;
+    expect(activated.revision).toBe(before.revision + 1);
+    expect(activated.configurationEvidence.activeViewId).toBe(currentView.viewId);
+    expect(currentView.viewId).not.toBe(oldViewId);
+    expect(currentView.candidates[0]).toMatchObject({
+      providerId: oldProviders[0]!.providerId,
+      model: patch.model ?? 'model-alpha',
+      callDefaults: patch.callDefaults ?? {},
+    });
+    expect(currentProvider.operationalIdentity).not.toBe(oldProviders[0]!.operationalIdentity);
+    expect(currentProvider).toEqual({
+      providerId: oldProviders[0]!.providerId,
+      operationalIdentity: currentView.candidates[0]!.operationalIdentity,
+      status: 'available',
+      previousOperationalIdentity: oldProviders[0]!.operationalIdentity,
+      operationalChangeReason: 'operational_identity_changed',
+    });
+    expect(currentProvider).not.toHaveProperty('retryAt');
+    expect(currentProvider).not.toHaveProperty('cacheValidUntil');
+    expect(currentProvider).not.toHaveProperty('lastError');
+    expect(activated.configurationEvidence.retiredHealth.find(entry => entry.viewId === oldViewId)?.providers)
+      .toEqual(oldProviders);
+    expect(activated.configurationEvidence.views.find(view => view.viewId === oldViewId)).toEqual(oldView);
+
+    await restarted.call(CALL);
+    const afterSuccess = f.read();
+    expect(afterSuccess.providers[0]).toMatchObject({
+      operationalIdentity: currentView.candidates[0]!.operationalIdentity,
+      status: 'available', lastSuccessAt: expect.any(Number), cacheValidUntil: expect.any(Number),
+    });
+    expect(afterSuccess.configurationEvidence.retiredHealth.find(entry => entry.viewId === oldViewId)?.providers)
+      .toEqual(oldProviders);
+  });
+
+  it('2265-I-2-delete add and reorder preserves each retired provider and inherits only the unchanged entry', async () => {
+    const f = await fixture();
+    const candidate = (name: string) => durableProviderCandidate(connection(name, { model: `model-${name}` }));
+    const original = f.makeCustomOwner(candidate('alpha'), [candidate('beta')]);
+    const ledger = internalsOf(original).recoveryController;
+    const [alphaId, betaId] = original.getProviderIdentities();
+    ledger.noteProviderSuccess({ kind: 'management', view: ledger.currentView() }, alphaId!, Date.now(), true);
+    ledger.noteFailure({ kind: 'management', view: ledger.currentView() }, [{
+      providerId: betaId!, providerLabel: 'beta', errorClass: 'permanent',
+      message: 'fallback failed', occurredAtMs: Date.now(),
+    }]);
+    const before = f.read();
+    const oldViewId = before.configurationEvidence.activeViewId!;
+    const oldProviders = structuredClone(before.providers);
+    expect(oldProviders.map(provider => provider.providerId)).toEqual([alphaId, betaId]);
+    expect(oldProviders[0]).toMatchObject({ status: 'available', lastSuccessAt: expect.any(Number) });
+    expect(oldProviders[1]).toMatchObject({ status: 'waiting', lastError: { message: 'fallback failed' } });
+    await original.close();
+
+    const restarted = f.makeCustomOwner(candidate('gamma'), [candidate('alpha')]);
+    const activated = f.read();
+    const currentView = internalsOf(restarted).recoveryController.currentView();
+    expect(currentView.candidates.map(entry => ({
+      providerId: entry.providerId, ordinal: entry.ordinal, role: entry.role,
+    }))).toEqual([
+      { providerId: restarted.getProviderIdentities()[0], ordinal: 0, role: 'primary' },
+      { providerId: alphaId, ordinal: 1, role: 'fallback' },
+    ]);
+    expect(activated.providers.map(provider => provider.providerId))
+      .toEqual([restarted.getProviderIdentities()[0], alphaId]);
+    expect(activated.providers[0]).toEqual({
+      providerId: restarted.getProviderIdentities()[0],
+      operationalIdentity: currentView.candidates[0]!.operationalIdentity,
+      status: 'available',
+    });
+    expect(activated.providers[1]).toEqual(oldProviders[0]);
+    expect(activated.providers.some(provider => provider.providerId === betaId)).toBe(false);
+    const retired = activated.configurationEvidence.retiredHealth.find(entry => entry.viewId === oldViewId);
+    expect(retired?.providers).toEqual(oldProviders);
+    expect(retired?.providers[0]?.operationalIdentity).toBe(oldProviders[0]!.operationalIdentity);
+    expect(retired?.providers[1]?.operationalIdentity).toBe(oldProviders[1]!.operationalIdentity);
+  });
+
+  it('2265-I-3-direct load is read-only and same-configuration owners retire each prior view once', async () => {
+    const f = await fixture();
+    const original = f.makeOwner();
+    await original.call(CALL);
+    const before = f.read();
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    const oldViewId = before.configurationEvidence.activeViewId!;
+    const runtime = internalsOf(original).providerRuntime;
+    const directEvents: LLMEvent[] = [];
+    const directStore = new LLMInstanceStateStore({
+      mode: 'durable', fs: f.fs,
+      providerIds: ['entry:22222222-2222-4222-8222-222222222222'],
+      operationalIdentities: ['new-op'],
+      connectionProviderIds: runtime.connectionProviderIds(),
+      legacyProviderIds: runtime.legacyProviderIds(),
+      events: { emit: event => { directEvents.push(event); } },
+    });
+    expect(directStore.load()).toEqual(before);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    expect(directEvents).toEqual([]);
+    await original.close();
+
+    const restarted = f.makeOwner();
+    const firstActivation = f.read();
+    const firstViewId = internalsOf(restarted).recoveryController.currentView().viewId;
+    expect(firstActivation.revision).toBe(before.revision + 1);
+    expect(firstViewId).not.toBe(oldViewId);
+    expect(firstActivation.providers).toEqual(before.providers);
+    expect(firstActivation.configurationEvidence.retiredHealth).toEqual([{
+      viewId: oldViewId,
+      retiredAtRevision: before.revision + 1,
+      providers: before.providers,
+    }]);
+    await restarted.close();
+
+    const sameConfiguration = f.makeOwner();
+    const secondActivation = f.read();
+    const secondViewId = internalsOf(sameConfiguration).recoveryController.currentView().viewId;
+    expect(secondViewId).not.toBe(firstViewId);
+    expect(secondActivation.revision).toBe(firstActivation.revision + 1);
+    expect(secondActivation.providers).toEqual(firstActivation.providers);
+    expect(secondActivation.configurationEvidence.retiredHealth).toEqual([
+      {
+        viewId: oldViewId,
+        retiredAtRevision: before.revision + 1,
+        providers: before.providers,
+      },
+      {
+        viewId: firstViewId,
+        retiredAtRevision: firstActivation.revision + 1,
+        providers: firstActivation.providers,
+      },
+    ]);
   });
 });
