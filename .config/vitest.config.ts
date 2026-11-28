@@ -309,6 +309,7 @@ const VI_MOCK_FILES = [
   'tests/core/runtime/runtime-mark-crashed.test.ts',
   'tests/core/runtime/trace-id-cascade.test.ts',
   'tests/core/runtime/turn-interrupt-commit.test.ts',
+  'tests/helpers/wait-for-file-polling.test.ts',
 ];
 
 /**
