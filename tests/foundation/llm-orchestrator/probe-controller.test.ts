@@ -1,20 +1,28 @@
 import { legacyProviderFactory } from './provider-test-fixtures.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsNative from 'node:fs';
+import * as path from 'node:path';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 import { LLMProbeController } from '../../../src/foundation/llm-orchestrator/probe-controller.js';
 import { LLMProviderRuntime } from '../../../src/foundation/llm-orchestrator/provider-runtime.js';
 import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/provider-admission.js';
 import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { LLMRecoveryControllerImpl } from '../../../src/foundation/llm-orchestrator/recovery-ledger.js';
+import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMCallOptions, LLMEvent, LLMInstanceLifecycle, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 import type { ProviderConnection } from './provider-test-fixtures.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 const PROBE_TIMEOUT_MS = 1_000;
+const EXPIRED_FAILURE_AGE_MS = 1_000_000;
 const controllers: LLMProbeController[] = [];
+const dirs: string[] = [];
 
 function providerConfig(name: string, extra: Partial<ProviderConnection> = {}): ProviderConnection {
   return { providerId: name, model: `model-${name}`, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, apiFormat: 'anthropic', ...extra };
@@ -25,6 +33,7 @@ function fixture(
   fallbacks: LLMProvider[] = [],
   configExtra: Partial<ProviderConnection> = {},
   mode: LLMInstanceLifecycle['mode'] = 'durable',
+  storeLifecycle?: LLMInstanceLifecycle,
 ) {
   const events: LLMEvent[] = [];
   const config: LLMOrchestratorConfig = {
@@ -37,7 +46,7 @@ function fixture(
   };
   const runtime = new LLMProviderRuntime(config);
   const store = new LLMInstanceStateStore({
-    mode: 'ephemeral',
+    ...(storeLifecycle ?? { mode: 'ephemeral' as const }),
     providerIds: runtime.providerIds(),
     operationalIdentities: runtime.operationalIdentities(),
     connectionProviderIds: runtime.connectionProviderIds(),
@@ -66,7 +75,29 @@ beforeEach(() => {
 afterEach(async () => {
   for (const controller of controllers.splice(0)) await controller.close();
   vi.useRealTimers();
+  for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
 });
+
+function wrapAtomic(fs: FileSystem, write: (original: () => AtomicWriteResult) => AtomicWriteResult): FileSystem {
+  return new Proxy(fs, {
+    get(target, prop, receiver) {
+      if (prop === 'writeAtomicSync') {
+        return (...args: Parameters<FileSystem['writeAtomicSync']>) => write(() => target.writeAtomicSync(...args));
+      }
+      const value = Reflect.get(target, prop, receiver) as unknown;
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+function seedExpiredFailure(f: ReturnType<typeof fixture>): void {
+  f.ledger.noteFailure({ kind: 'management', view: f.runtime.currentView() }, [{
+    providerId: f.runtime.providerIds()[0]!,
+    errorClass: 'transient',
+    message: 'expired primary failure',
+    occurredAtMs: Date.now() - EXPIRED_FAILURE_AGE_MS,
+  }]);
+}
 
 describe('ProbeController request and success semantics', () => {
   it('does not create an initial or reload autonomous schedule for ephemeral lifecycle', async () => {
@@ -197,6 +228,173 @@ describe('ProbeController terminal evidence', () => {
 
     expect(primary.call).not.toHaveBeenCalled();
     expect(f.events.some(event => event.type === 'probe_target_selected' || event.type === 'probe_result')).toBe(false);
+  });
+});
+
+describe('ProbeController health commit persistence', () => {
+  it('F-1 rejects a successful physical probe when the only health write fails before rename', async () => {
+    const dir = await createTrackedTempDir('probe-health-success-write-failure-');
+    dirs.push(dir);
+    const persistenceError = new Error('injected probe health rename failure');
+    let armed = false;
+    let injectedFailures = 0;
+    let writesAfterArming = 0;
+    const baseFs = new NodeFileSystem({ baseDir: dir });
+    const fs = wrapAtomic(baseFs, original => {
+      if (!armed) return original();
+      writesAfterArming += 1;
+      if (injectedFailures === 0) {
+        injectedFailures += 1;
+        throw persistenceError;
+      }
+      return original();
+    });
+    const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
+    const f = fixture(primary, [], {}, 'durable', { mode: 'durable', fs });
+    seedExpiredFailure(f);
+    const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+    const beforeRaw = fsNative.readFileSync(statePath, 'utf8');
+    armed = true;
+
+    await expect(f.controller.probe()).rejects.toMatchObject({
+      message: 'LLM instance state persistence failed during probe_provider_health_clear',
+      cause: persistenceError,
+    });
+
+    expect(primary.call).toHaveBeenCalledTimes(1);
+    const selected = f.events.find(event => event.type === 'probe_target_selected');
+    const terminals = f.events.filter(event => event.type === 'probe_result');
+    expect(terminals).toEqual([expect.objectContaining({
+      outcome: 'success', viewStatus: 'active', probeId: selected?.type === 'probe_target_selected' ? selected.probeId : undefined,
+    })]);
+    expect(f.events.filter(event => event.type === 'provider_attempt_failed' || event.type === 'provider_exhausted')).toEqual([]);
+    expect(f.events.filter(event => event.type === 'instance_state_write_failed')).toEqual([
+      expect.objectContaining({
+        context: 'probe_provider_health_clear', reason: expect.stringContaining(persistenceError.message),
+      }),
+    ]);
+    expect(f.events.filter(event => event.type === 'recovery_state_write_failed')).toEqual([
+      expect.objectContaining({
+        context: 'probe_provider_health_clear', reason: expect.stringContaining(persistenceError.message),
+      }),
+    ]);
+    expect(f.ledger.snapshot().providers[0]?.lastError).toMatchObject({ message: 'expired primary failure' });
+    expect(fsNative.readFileSync(statePath, 'utf8')).toBe(beforeRaw);
+    expect(injectedFailures).toBe(1);
+    expect(writesAfterArming).toBe(1);
+  });
+
+  it('F-2 keeps the real supplier terminal separate from a failed health write', async () => {
+    const dir = await createTrackedTempDir('probe-health-failure-write-failure-');
+    dirs.push(dir);
+    const supplierError = new Error('real supplier offline');
+    const persistenceError = new Error('injected probe failure rename failure');
+    let armed = false;
+    let injectedFailures = 0;
+    let writesAfterArming = 0;
+    const baseFs = new NodeFileSystem({ baseDir: dir });
+    const fs = wrapAtomic(baseFs, original => {
+      if (!armed) return original();
+      writesAfterArming += 1;
+      if (injectedFailures === 0) {
+        injectedFailures += 1;
+        throw persistenceError;
+      }
+      return original();
+    });
+    const primary: LLMProvider = {
+      name: 'primary', model: 'model-primary',
+      call: vi.fn(async () => { throw supplierError; }),
+    };
+    const f = fixture(primary, [], {}, 'durable', { mode: 'durable', fs });
+    seedExpiredFailure(f);
+    const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+    const beforeRaw = fsNative.readFileSync(statePath, 'utf8');
+    armed = true;
+
+    await expect(f.controller.probe()).rejects.toMatchObject({
+      message: 'LLM instance state persistence failed during noteFailure',
+      cause: persistenceError,
+    });
+
+    expect(primary.call).toHaveBeenCalledTimes(1);
+    const selected = f.events.find(event => event.type === 'probe_target_selected');
+    const terminals = f.events.filter(event => event.type === 'probe_result');
+    expect(terminals).toEqual([expect.objectContaining({
+      outcome: 'failure', errorClass: 'unknown', viewStatus: 'active',
+      probeId: selected?.type === 'probe_target_selected' ? selected.probeId : undefined,
+    })]);
+    expect(f.events.filter(event => event.type === 'provider_attempt_failed')).toEqual([
+      expect.objectContaining({ error: supplierError.message, errorClass: 'unknown' }),
+    ]);
+    expect(f.events.filter(event => event.type === 'provider_exhausted')).toEqual([
+      expect.objectContaining({ error: supplierError.message }),
+    ]);
+    expect(f.events.filter(event => event.type === 'instance_state_write_failed')).toEqual([
+      expect.objectContaining({ context: 'noteFailure', reason: expect.stringContaining(persistenceError.message) }),
+    ]);
+    expect(f.events.filter(event => event.type === 'recovery_state_write_failed')).toEqual([
+      expect.objectContaining({ context: 'noteFailure', reason: expect.stringContaining(persistenceError.message) }),
+    ]);
+    expect(f.ledger.snapshot().providers[0]?.lastError).toMatchObject({ message: 'expired primary failure' });
+    expect(fsNative.readFileSync(statePath, 'utf8')).toBe(beforeRaw);
+    expect(injectedFailures).toBe(1);
+    expect(writesAfterArming).toBe(1);
+  });
+
+  it('F-3 preserves a committed degraded health write and its single physical success', async () => {
+    const dir = await createTrackedTempDir('probe-health-degraded-');
+    dirs.push(dir);
+    const durabilityError = new Error('injected probe health fsync degradation');
+    let armed = false;
+    let degradedWrites = 0;
+    let writesAfterArming = 0;
+    const baseFs = new NodeFileSystem({ baseDir: dir });
+    const fs = wrapAtomic(baseFs, original => {
+      if (!armed) return original();
+      writesAfterArming += 1;
+      const result = original();
+      if (degradedWrites === 0 && result.kind === 'durable') {
+        degradedWrites += 1;
+        return { kind: 'committed_durability_unknown', error: durabilityError };
+      }
+      return result;
+    });
+    const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
+    const f = fixture(primary, [], {}, 'durable', { mode: 'durable', fs });
+    seedExpiredFailure(f);
+    const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+    const beforeRaw = fsNative.readFileSync(statePath, 'utf8');
+    armed = true;
+
+    await expect(f.controller.probe()).resolves.toMatchObject({ ok: true, provider: 'primary' });
+
+    expect(primary.call).toHaveBeenCalledTimes(1);
+    const selected = f.events.find(event => event.type === 'probe_target_selected');
+    const terminals = f.events.filter(event => event.type === 'probe_result');
+    expect(terminals).toEqual([expect.objectContaining({
+      outcome: 'success', viewStatus: 'active', probeId: selected?.type === 'probe_target_selected' ? selected.probeId : undefined,
+    })]);
+    expect(f.events.filter(event => event.type === 'instance_state_write_degraded')).toEqual([
+      expect.objectContaining({
+        context: 'probe_provider_health_clear', durability: 'committed_durability_unknown',
+        reason: expect.stringContaining(durabilityError.message),
+      }),
+    ]);
+    expect(f.events.some(event => event.type === 'instance_state_write_failed'
+      || event.type === 'recovery_state_write_failed'
+      || event.type === 'provider_attempt_failed'
+      || event.type === 'provider_exhausted')).toBe(false);
+    expect(f.ledger.snapshot().providers[0]).toMatchObject({
+      status: 'available', consecutiveFailures: 0, lastError: { message: 'expired primary failure' },
+    });
+    const afterRaw = fsNative.readFileSync(statePath, 'utf8');
+    expect(afterRaw).not.toBe(beforeRaw);
+    expect(JSON.parse(afterRaw).providers[0]).toMatchObject({
+      status: 'available', consecutiveFailures: 0, lastError: { message: 'expired primary failure' },
+    });
+    expect(degradedWrites).toBe(1);
+    expect(writesAfterArming).toBe(1);
   });
 });
 
