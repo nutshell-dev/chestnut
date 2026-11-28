@@ -18,6 +18,10 @@ import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/p
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+// Static view fixture metadata; no timer or retry behavior is scheduled by this test.
+const STEP_I_CONFIGURATION_VIEW_BASE_TIMEOUT_MS = 1_000;
+// Disable retry waiting in the synchronous Ledger-only fixture.
+const STEP_I_CONFIGURATION_VIEW_RETRY_DELAY_MS = 0;
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
@@ -200,5 +204,59 @@ describe('ConfigurationEvidence Store persistence', () => {
 
     expect(() => f.makeStore().load()).toThrow(/schema_invalid/);
     expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(brokenRaw);
+  });
+});
+
+
+describe('Phase 2265 Step I configuration evidence', () => {
+  it('2265-I-1-real ledger retires the old view with complete health and preserves failure evidence on disk', async () => {
+    const makeView = (viewId: string, operationalIdentity: string) => createConfigurationView(viewId, 1, [{
+      providerId: 'entry:a', operationalIdentity, ordinal: 0, role: 'primary',
+      name: 'a', model: operationalIdentity === 'op-a' ? 'model-a' : 'model-b',
+      adapter: { name: 'a', model: 'model-a', call: async () => { throw new Error('not used'); } },
+      input: {} as never, callDefaults: {}, baseTimeoutMs: STEP_I_CONFIGURATION_VIEW_BASE_TIMEOUT_MS,
+    }], { maxAttempts: 1, retryDelayMs: STEP_I_CONFIGURATION_VIEW_RETRY_DELAY_MS });
+    const makeLedger = (store: LLMInstanceStateStore, view: ReturnType<typeof makeView>, operationalIdentity: string) =>
+      new LLMRecoveryControllerImpl({
+        store, providerIds: ['entry:a'], operationalIdentities: [operationalIdentity], initialView: view,
+        admission: new LLMProviderAdmission(), now: () => 100_000,
+        emit: event => { f.events.push(event); },
+      });
+
+    const f = await fixture();
+    const originalStore = f.makeStore();
+    originalStore.load();
+    const original = makeLedger(originalStore, makeView('view-old', 'op-a'), 'op-a');
+    original.noteProviderSuccess({ kind: 'management', view: original.currentView() }, 'entry:a', 10, true);
+    original.noteFailure({ kind: 'management', view: original.currentView() }, [{
+      providerId: 'entry:a', providerLabel: 'a', errorClass: 'transient',
+      message: 'original failure', occurredAtMs: 20,
+    }]);
+    const before = structuredClone(originalStore.state);
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    expect(before.providers[0]).toMatchObject({
+      status: 'waiting', retryAt: expect.any(Number), lastSuccessAt: 10,
+      cacheValidUntil: expect.any(Number), lastError: { message: 'original failure' },
+    });
+    expect(before.recovery.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ providerId: 'entry:a', message: 'original failure' }),
+    ]));
+
+    const restartedStore = f.makeStore({ operationalIdentities: ['op-b'] });
+    expect(restartedStore.load()).toEqual(before);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    makeLedger(restartedStore, makeView('view-new', 'op-b'), 'op-b');
+
+    const disk = JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')) as typeof before;
+    expect(disk.configurationEvidence.activeViewId).toBe('view-new');
+    expect(disk.configurationEvidence.views.find(view => view.viewId === 'view-old'))
+      .toEqual(before.configurationEvidence.views[0]);
+    expect(disk.configurationEvidence.retiredHealth.find(entry => entry.viewId === 'view-old')?.providers)
+      .toEqual(before.providers);
+    expect(disk.recovery.failures).toEqual(before.recovery.failures);
+    expect(disk.providers[0]).toEqual({
+      providerId: 'entry:a', operationalIdentity: 'op-b', status: 'available',
+      previousOperationalIdentity: 'op-a', operationalChangeReason: 'operational_identity_changed',
+    });
   });
 });

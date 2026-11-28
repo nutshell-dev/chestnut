@@ -49,9 +49,10 @@ async function fixture() {
   const makeOwner = (
     adapters: ProviderAdapter[],
     lifecycle: LLMInstanceLifecycle = { mode: 'durable', fs },
+    configure: (value: ProviderConnection) => ProviderConnection = value => value,
   ) => new LLMOrchestratorImpl({
-    primary: durableProviderCandidate(config(adapters[0].name)),
-    fallbacks: adapters.slice(1).map(item => durableProviderCandidate(config(item.name))),
+    primary: durableProviderCandidate(configure(config(adapters[0].name))),
+    fallbacks: adapters.slice(1).map(item => durableProviderCandidate(configure(config(item.name)))),
     maxAttempts: 1,
     retryDelayMs: 0, // 禁用重试等待；持久化恢复窗口由 fake clock 控制。
     circuitBreaker: { failureThreshold: 1, resetTimeoutMs: DEFAULT_RESET_TIMEOUT_MS },
@@ -283,4 +284,86 @@ describe('LLM instance health persistence', () => {
     expect(assembly).toContain("lifecycle: { mode: 'durable', fs: systemFs, stateDir: STATUS_SUBDIR }");
     expect(cli.match(/lifecycle: \{ mode: 'ephemeral' \}/g)).toHaveLength(2);
   });
+});
+
+
+describe('Phase 2265 Step I constructor persistence', () => {
+  it('2265-I-4-constructor write failure leaves the complete old V5 file untouched', async () => {
+    const f = await fixture();
+    const original = f.makeOwner([adapter('primary')]);
+    await original.call(CALL);
+    const ledger = internalsOf(original).recoveryController;
+    ledger.noteFailure({ kind: 'management', view: ledger.currentView() }, [{
+      providerId: original.getProviderIdentities()[0]!, providerLabel: 'primary',
+      errorClass: 'transient', message: 'old failure', occurredAtMs: Date.now(),
+    }]);
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    const before = JSON.parse(beforeRaw);
+    const oldViewId = before.configurationEvidence.activeViewId as string;
+    await original.close();
+
+    const fs = wrapAtomic(f.fs, () => { throw new Error('synthetic failure'); });
+    const changedAdapter = { ...adapter('primary'), model: 'model-primary-v2' };
+    expect(() => f.makeOwner(
+      [changedAdapter],
+      { mode: 'durable', fs },
+      value => ({ ...value, model: 'model-primary-v2' }),
+    )).toThrow('LLM instance state persistence failed during constructor');
+
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    const after = JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'));
+    expect(after.configurationEvidence.activeViewId).toBe(oldViewId);
+    expect(after.configurationEvidence.retiredHealth).toEqual(before.configurationEvidence.retiredHealth);
+    expect(after.providers).toEqual(before.providers);
+    expect(f.emitted).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: 'instance_state_write_failed', context: 'constructor' }),
+      expect.objectContaining({ type: 'recovery_state_write_failed', context: 'constructor' }),
+    ]));
+  });
+
+  it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
+    '2265-I-4-%s keeps the committed constructor conversion and reports degradation',
+    async durability => {
+      const f = await fixture();
+      const original = f.makeOwner([adapter('primary')]);
+      await original.call(CALL);
+      const before = JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'));
+      const oldViewId = before.configurationEvidence.activeViewId as string;
+      const oldProviders = structuredClone(before.providers);
+      await original.close();
+
+      const fs = wrapAtomic(f.fs, originalWrite => {
+        originalWrite();
+        return { kind: durability, error: new Error('synthetic durability degradation') };
+      });
+      const changedAdapter = { ...adapter('primary'), model: 'model-primary-v2' };
+      const restarted = f.makeOwner(
+        [changedAdapter],
+        { mode: 'durable', fs },
+        value => ({ ...value, model: 'model-primary-v2' }),
+      );
+      const currentView = internalsOf(restarted).recoveryController.currentView();
+      const after = JSON.parse(fsNative.readFileSync(f.statePath, 'utf8'));
+
+      expect(after.revision).toBe(before.revision + 1);
+      expect(after.configurationEvidence.activeViewId).toBe(currentView.viewId);
+      expect(after.configurationEvidence.retiredHealth.find(
+        (entry: { viewId: string }) => entry.viewId === oldViewId,
+      )?.providers).toEqual(oldProviders);
+      expect(after.providers[0]).toEqual({
+        providerId: before.providers[0].providerId,
+        operationalIdentity: currentView.candidates[0]!.operationalIdentity,
+        status: 'available',
+        previousOperationalIdentity: before.providers[0].operationalIdentity,
+        operationalChangeReason: 'operational_identity_changed',
+      });
+      expect(f.emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: 'instance_state_write_degraded', context: 'constructor', durability,
+          reason: expect.stringContaining('synthetic durability degradation'),
+        }),
+      ]));
+      await restarted.close();
+    },
+  );
 });

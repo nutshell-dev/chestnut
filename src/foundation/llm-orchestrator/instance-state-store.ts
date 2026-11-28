@@ -162,18 +162,8 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     }
     if (loaded.kind === 'ok') {
       // V5 is authoritative: neither legacy recovery sidecars nor migration evidence are read.
+      // The RecoveryLedger owns the sole retirement/inheritance/activation commit.
       this.current = loaded.state;
-      const providers = this.reconcileCurrentProviders(this.current.providers);
-      if (JSON.stringify(providers) !== JSON.stringify(this.current.providers)) {
-        const result = this.commit('operational_identity', {
-          providers,
-          recovery: this.current.recovery,
-        }, { force: true });
-        this.publish(result);
-        if (result.kind === 'failed') {
-          throw new Error('LLM instance state persistence failed during operational identity reconciliation', { cause: result.error });
-        }
-      }
       return this.current;
     }
 
@@ -356,27 +346,6 @@ export class LLMInstanceStateStore implements InstanceStateStore {
       configurationEvidence: structuredClone(candidate.configurationEvidence ?? this.current.configurationEvidence),
       ...(this.current.migration !== undefined ? { migration: this.current.migration } : {}),
     };
-  }
-
-  private reconcileCurrentProviders(
-    providers: readonly LLMProviderRecoveryState[],
-  ): LLMProviderRecoveryState[] {
-    const byId = new Map(providers.map(provider => [provider.providerId, provider]));
-    return this.providerIds.flatMap((providerId, index) => {
-      const previous = byId.get(providerId);
-      if (!previous) return [];
-      const operationalIdentity = this.operationalIdentities[index];
-      if (operationalIdentity === undefined) throw new Error(`Missing operational identity for ${providerId}`);
-      if (previous.operationalIdentity === operationalIdentity) return [{ ...previous }];
-      // Only this entry changed: health, errors, backoff and sticky selection do not cross versions.
-      return [{
-        providerId,
-        status: 'available' as const,
-        operationalIdentity,
-        previousOperationalIdentity: previous.operationalIdentity,
-        operationalChangeReason: 'operational_identity_changed' as const,
-      }];
-    });
   }
 
   private planLegacyMigration(providers: readonly LLMProviderRecoveryState[]): MigrationPlan {
