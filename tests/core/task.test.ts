@@ -30,7 +30,7 @@ import { SUBAGENT_TIMEOUT_MS } from '../../src/core/subagent/index.js';
 import { makeAudit, makeMockAudit, waitForAuditEvent, waitForNextAuditEvent } from '../helpers/audit.js';
 import { createTestTaskSystem, createMockWatcherFactory } from '../helpers/task-system.js';
 import { waitFor } from '../helpers/wait-for.js';
-import { waitForAnyFile, waitForCompleteFile } from '../helpers/wait-for-file.js';
+import { waitForAnyFile } from '../helpers/wait-for-file.js';
 
 // Immediate shutdown forces the timeout path without a real wait.
 const IMMEDIATE_SHUTDOWN_TIMEOUT_MS = 1;
@@ -500,9 +500,10 @@ describe('Task System + SubAgent', () => {
     test('should write fallback inbox message when movePendingToRunning fails', async ({ ctx }) => {
       const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
       const originalMove = patchedFs.move.bind(patchedFs);
+      const moveError = new Error('Simulated move failure');
       patchedFs.move = async (from: string, to: string) => {
         if (from.startsWith('tasks/queues/pending/') && to.startsWith('tasks/queues/running/')) {
-          throw new Error('Simulated move failure');
+          throw moveError;
         }
         return originalMove(from, to);
       };
@@ -528,23 +529,22 @@ describe('Task System + SubAgent', () => {
       });
 
       const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
-      // phase 368: staged event-driven 替原 compound polling predicate
-      const _inboxName = await waitForAnyFile(inboxDir, (f) => f.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
-      // taskId + is_error 同时出现的 regex（content.includes 两词 → 任一顺序）
-      await waitForCompleteFile(
-        path.join(inboxDir, _inboxName),
-        new RegExp(`(?=.*is_error)(?=.*${taskId.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&')})`, 's'),
+      const inboxName = await waitForAnyFile(
+        inboxDir,
+        file => file.endsWith('.md'),
         INBOX_DELIVERY_BUDGET_MS,
       );
-
-      // _startTask catch 应该发了 fallback 通知
-      const files = await fs.readdir(inboxDir).catch(() => [] as string[]);
-      const mdFiles = (files as string[]).filter(f => f.endsWith('.md'));
-      expect(mdFiles.length).toBeGreaterThan(0);
-
-      const content = await fs.readFile(path.join(inboxDir, mdFiles[0]), 'utf-8');
-      expect(content).toContain(taskId);
-      expect(content).toContain('is_error');
+      const message = decodeInbox(await fs.readFile(path.join(inboxDir, inboxName), 'utf8'));
+      const body = JSON.parse(message.content) as Record<string, unknown>;
+      expect(message.type).toBe('task_result');
+      expect(message.priority).toBe('high');
+      expect(body).toMatchObject({
+        taskId,
+        fullTaskId: failSystem.resolveFullTaskId(taskId),
+        is_error: true,
+      });
+      expect(body.result).toContain('Task failed to start:');
+      expect(body.result).toContain(moveError.message);
     });
 
     test('should write TASK_SHUTDOWN_TIMEOUT audit event when shutdown times out', async ({ ctx }) => {
