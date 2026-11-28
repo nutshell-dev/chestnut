@@ -261,12 +261,18 @@ function loadRandomDreamState(fs: FileSystem, audit: AuditLog): RandomDreamLoadR
   }
 }
 
+interface ObservationDiagnostic {
+  readonly event: string;
+  readonly columns: readonly (string | number)[];
+}
+
 interface SettlementFailure {
   taskId?: string;
   fullTaskId?: string;
   contractIds?: readonly string[];
   stage: string;
   cause: unknown;
+  diagnostic?: ObservationDiagnostic;
 }
 
 interface SettlementContext {
@@ -283,7 +289,9 @@ interface SettlementState {
 function settlementError(facts: readonly SettlementFailure[]): AggregateError {
   return new AggregateError(facts.map(f => f.cause), facts.map(f =>
     `owner=Memory taskId=${f.taskId ?? 'unknown'} fullTaskId=${f.fullTaskId ?? 'unknown'}`
-    + ` contractIds=${f.contractIds?.join(',') ?? 'unknown'} stage=${f.stage} error=${formatErr(f.cause)}`
+    + ` contractIds=${f.contractIds?.join(',') ?? 'unknown'} stage=${f.stage}`
+    + (f.diagnostic === undefined ? '' : ` diagnostic=${JSON.stringify(f.diagnostic)}`)
+    + ` error=${formatErr(f.cause)}`
   ).join(' | '));
 }
 
@@ -292,8 +300,11 @@ function recordSettlementFailure(
   context: SettlementContext,
   stage: string,
   cause: unknown,
+  diagnostic?: ObservationDiagnostic,
 ): void {
-  failures.push({ ...context, stage, cause });
+  failures.push({ ...context, stage, cause,
+    ...(diagnostic === undefined ? {} : { diagnostic }),
+  });
 }
 
 function attemptAudit(write: () => void, record: (error: unknown) => void): void {
@@ -305,10 +316,14 @@ function attemptAudit(write: () => void, record: (error: unknown) => void): void
   }
 }
 
-function collectingObservationAudit(audit: AuditLog, record: (error: unknown) => void): AuditLog {
+function collectingObservationAudit(
+  audit: AuditLog,
+  record: (error: unknown, diagnostic: ObservationDiagnostic) => void,
+): AuditLog {
   const local = Object.create(audit) as AuditLog;
   local.write = (type: string, ...cols: (string | number)[]): void => {
-    attemptAudit(() => audit.write(type, ...cols), record);
+    const diagnostic: ObservationDiagnostic = { event: type, columns: [...cols] };
+    attemptAudit(() => audit.write(type, ...cols), error => record(error, diagnostic));
   };
   return local;
 }
@@ -325,7 +340,9 @@ function saveRandomDreamState(
   // 每次审计投递独立收集，单项诊断失败不得跳过同一 helper 的后续检查。
   const invariantAudit = collectingObservationAudit(
     audit,
-    error => recordSettlementFailure(failures, context, 'state_invariant_audit', error),
+    (error, diagnostic) => recordSettlementFailure(
+      failures, context, 'state_invariant_audit', error, diagnostic,
+    ),
   );
   attemptAudit(
     () => assertDreamStateShape(state, invariantAudit, 'random_dream_save'),
@@ -333,7 +350,9 @@ function saveRandomDreamState(
   );
   const crossSourceAudit = collectingObservationAudit(
     audit,
-    error => recordSettlementFailure(failures, context, 'state_cross_source_audit', error),
+    (error, diagnostic) => recordSettlementFailure(
+      failures, context, 'state_cross_source_audit', error, diagnostic,
+    ),
   );
   attemptAudit(
     () => auditRandomDreamCrossSource(state, crossSourceAudit),

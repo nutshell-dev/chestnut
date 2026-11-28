@@ -21,6 +21,35 @@ function deferred() {
   return { promise, resolve };
 }
 
+const CROSS_SOURCE_DIAGNOSTICS = [
+  {
+    event: MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH,
+    columns: ['kind=rc2_pending_taskId_duplicate', 'dup_ids=pending-old', 'dup_count=1'],
+  },
+  {
+    event: MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH,
+    columns: ['kind=rc3_pending_timing_invalid', 'bad_ids=pending-old,pending-old', 'bad_count=2'],
+  },
+];
+
+const INVARIANT_DIAGNOSTIC = {
+  event: MEMORY_AUDIT_EVENTS.MEMORY_DREAM_INVARIANT_VIOLATED,
+  columns: [
+    'kind=random_completedContractIds_not_array',
+    'source=random_dream_save',
+    'actual=string',
+  ],
+};
+
+function oldPending(scheduledAt = 2, contractIds: string[] = []) {
+  return {
+    taskId: 'pending-old',
+    scheduledAt,
+    expectedTimeoutAt: scheduledAt - 1,
+    contractIds,
+  };
+}
+
 async function rejection(promise: Promise<unknown>): Promise<AggregateError> {
   try {
     await promise;
@@ -63,6 +92,94 @@ describe('random-dream settlement failures', () => {
       ...overrides,
     };
     return { opts, schedule, cancel };
+  }
+
+  async function runObservationCron(failDiagnostics: boolean) {
+    const scheduledAt = Date.now();
+    await fs.writeFile(path.join(root, '.random-dream-state.json'), JSON.stringify({
+      schema_version: 2,
+      completedContractIds: [],
+      pendingLateSettle: [
+        oldPending(scheduledAt, ['contract-old']),
+        oldPending(scheduledAt, ['contract-old']),
+      ],
+      pendingNotifications: [],
+    }));
+    const sinkError = new Error('CROSS_SOURCE_SINK_UNAVAILABLE');
+    const audit = makeMockAudit();
+    vi.mocked(audit.write).mockImplementation(event => {
+      if (failDiagnostics && event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH) {
+        throw sinkError;
+      }
+    });
+    const controller = new AbortController();
+    const { opts, schedule, cancel } = fixture({ signal: controller.signal, audit });
+    schedule.mockImplementation(async () => {
+      controller.abort(new Error('controlled cancellation after schedule admission'));
+      return 'newtask1';
+    });
+    const sink = { write: vi.fn() } as unknown as CronEventSink;
+    const handlerDone = deferred();
+    let handlerError: unknown;
+    const runner = new CronRunner([{
+      name: 'random-dream-observation-test',
+      enabled: true,
+      schedule: { type: 'hourly' },
+      handler: async () => {
+        try {
+          await runRandomDream(opts);
+        } catch (error) {
+          handlerError = error;
+          throw error;
+        } finally {
+          handlerDone.resolve();
+        }
+      },
+    }], sink);
+
+    try {
+      runner.tick();
+      await handlerDone.promise;
+      if (failDiagnostics) {
+        await vi.waitFor(() => {
+          expect(vi.mocked(sink.write).mock.calls.some(call =>
+            call[0] === CRON_AUDIT_EVENTS.JOB_ERROR
+          )).toBe(true);
+        });
+      }
+    } finally {
+      await runner.requestStop().completion;
+    }
+
+    const state = JSON.parse(await fs.readFile(path.join(root, '.random-dream-state.json'), 'utf8'));
+    expect(state.pendingLateSettle.slice(0, 2)).toEqual([
+      oldPending(scheduledAt, ['contract-old']),
+      oldPending(scheduledAt, ['contract-old']),
+    ]);
+    expect(state.pendingLateSettle[2]).toMatchObject({
+      taskId: 'newtask1', contractIds: ['contract-1'],
+    });
+    expect(schedule).toHaveBeenCalledOnce();
+    expect(cancel).not.toHaveBeenCalled();
+    expect(vi.mocked(audit.write).mock.calls.filter(call =>
+      call[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_SUBAGENT_TIMEOUT
+    )).toEqual([]);
+    const diagnosticCalls = vi.mocked(audit.write).mock.calls.filter(call =>
+      call[0] === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
+    );
+    const errorCall = vi.mocked(sink.write).mock.calls.find(call =>
+      call[0] === CRON_AUDIT_EVENTS.JOB_ERROR
+    );
+    const projected = errorCall?.find(column =>
+      typeof column === 'string' && column.startsWith('error=')
+    );
+    return {
+      sinkError, handlerError, diagnosticCalls, projected,
+      jobErrorCount: vi.mocked(sink.write).mock.calls.filter(call =>
+        call[0] === CRON_AUDIT_EVENTS.JOB_ERROR
+      ).length,
+      audit,
+    };
   }
 
   it('holds an in-flight schedule return and persists its identity/budget after cancellation', async () => {
@@ -195,25 +312,23 @@ describe('random-dream settlement failures', () => {
     expect(projected).toEqual(expect.stringContaining(writeError.message));
   });
 
-  it('keeps observation, storage, and failure-audit causes distinct and readable', () => {
-    const invariantError = new Error('invariant audit failed');
-    const crossSourceError = new Error('cross-source audit failed');
+  it('F1-03: keeps invariant, cross-source, storage, and failure-audit payloads distinct', () => {
+    const sinkError = new Error('OBSERVATION_SINK_UNAVAILABLE');
     const writeError = new Error('state disk full');
     const failureAuditError = new Error('failure audit unavailable');
     const audit = makeMockAudit();
     vi.mocked(audit.write).mockImplementation(event => {
-      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_INVARIANT_VIOLATED) throw invariantError;
-      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH) throw crossSourceError;
+      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_INVARIANT_VIOLATED
+        || event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH) throw sinkError;
       if (event === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_ERROR) throw failureAuditError;
     });
     const fileSystem = { writeAtomicSync: vi.fn(() => { throw writeError; }) };
-    const duplicate = { taskId: 'task-1', scheduledAt: 1, expectedTimeoutAt: 2, contractIds: [] };
 
     let thrown: unknown;
     try {
       __test_saveRandomDreamState(fileSystem as never, {
         completedContractIds: 'invalid',
-        pendingLateSettle: [duplicate, duplicate],
+        pendingLateSettle: [oldPending(), oldPending()],
       } as never, audit);
     } catch (error) {
       thrown = error;
@@ -222,9 +337,12 @@ describe('random-dream settlement failures', () => {
     expect(thrown).toBeInstanceOf(AggregateError);
     const error = thrown as AggregateError;
     expect(fileSystem.writeAtomicSync).toHaveBeenCalledOnce();
-    expect(error.errors).toEqual(expect.arrayContaining([
-      invariantError, crossSourceError, writeError, failureAuditError,
-    ]));
+    expect(error.errors).toEqual([
+      sinkError, sinkError, sinkError, writeError, failureAuditError,
+    ]);
+    for (const diagnostic of [INVARIANT_DIAGNOSTIC, ...CROSS_SOURCE_DIAGNOSTICS]) {
+      expect(error.message).toContain(`diagnostic=${JSON.stringify(diagnostic)}`);
+    }
     expect(error.message).toContain('stage=state_invariant_audit');
     expect(error.message).toContain('stage=state_cross_source_audit');
     expect(error.message).toContain('stage=state_write');
@@ -233,24 +351,19 @@ describe('random-dream settlement failures', () => {
     expect(error.message).toContain('failure audit unavailable');
   });
 
-  it('continues every observation check and preserves each audit failure', () => {
-    const rc2AuditError = new Error('RC2 audit unavailable');
-    const rc3AuditError = new Error('RC3 audit unavailable');
+  it('F1-01: preserves both complete diagnostic payloads when one sink error repeats', () => {
+    const sinkError = new Error('CROSS_SOURCE_SINK_UNAVAILABLE');
     const audit = makeMockAudit();
-    vi.mocked(audit.write).mockImplementation((event, ...cols) => {
-      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
-        && cols.includes('kind=rc2_pending_taskId_duplicate')) throw rc2AuditError;
-      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
-        && cols.includes('kind=rc3_pending_timing_invalid')) throw rc3AuditError;
+    vi.mocked(audit.write).mockImplementation(event => {
+      if (event === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH) throw sinkError;
     });
     const fileSystem = { writeAtomicSync: vi.fn() };
-    const duplicate = { taskId: 'task-1', scheduledAt: 2, expectedTimeoutAt: 1, contractIds: [] };
 
     let thrown: unknown;
     try {
       __test_saveRandomDreamState(fileSystem as never, {
         completedContractIds: [],
-        pendingLateSettle: [duplicate, duplicate],
+        pendingLateSettle: [oldPending(), oldPending()],
       }, audit);
     } catch (error) {
       thrown = error;
@@ -260,14 +373,65 @@ describe('random-dream settlement failures', () => {
     const error = thrown as AggregateError;
     expect(vi.mocked(audit.write).mock.calls.filter(call =>
       call[0] === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
-    )).toEqual(expect.arrayContaining([
-      expect.arrayContaining(['kind=rc2_pending_taskId_duplicate']),
-      expect.arrayContaining(['kind=rc3_pending_timing_invalid']),
-    ]));
-    expect(error.errors).toEqual(expect.arrayContaining([rc2AuditError, rc3AuditError]));
-    expect(error.message).toContain('RC2 audit unavailable');
-    expect(error.message).toContain('RC3 audit unavailable');
+    )).toEqual(CROSS_SOURCE_DIAGNOSTICS.map(diagnostic => [diagnostic.event, ...diagnostic.columns]));
+    expect(error.errors).toEqual([sinkError, sinkError]);
+    for (const diagnostic of CROSS_SOURCE_DIAGNOSTICS) {
+      expect(error.message).toContain(`diagnostic=${JSON.stringify(diagnostic)}`);
+    }
+    expect(error.message).toContain('dup_count=1');
+    expect(error.message).toContain('bad_count=2');
     expect(fileSystem.writeAtomicSync).toHaveBeenCalledOnce();
+  });
+
+  it('F1-02: healthy observation audits deliver original payloads without a failure aggregate', () => {
+    const audit = makeMockAudit();
+    const fileSystem = { writeAtomicSync: vi.fn() };
+
+    expect(() => __test_saveRandomDreamState(fileSystem as never, {
+      completedContractIds: [],
+      pendingLateSettle: [oldPending(), oldPending()],
+    }, audit)).not.toThrow();
+
+    expect(vi.mocked(audit.write).mock.calls.filter(call =>
+      call[0] === MEMORY_AUDIT_EVENTS.MEMORY_DREAM_CROSS_SOURCE_MISMATCH
+    )).toEqual(CROSS_SOURCE_DIAGNOSTICS.map(diagnostic => [diagnostic.event, ...diagnostic.columns]));
+    expect(vi.mocked(audit.write).mock.calls.filter(call =>
+      call[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_ERROR
+    )).toEqual([]);
+    expect(fileSystem.writeAtomicSync).toHaveBeenCalledOnce();
+  });
+
+  it('F1-04: real Cron JOB_ERROR preserves old-task diagnostics with the new settlement context', async () => {
+    const result = await runObservationCron(true);
+
+    expect(result.handlerError).toBeInstanceOf(AggregateError);
+    expect((result.handlerError as AggregateError).errors).toEqual([
+      result.sinkError, result.sinkError,
+    ]);
+    expect(result.projected).toEqual(expect.stringContaining('taskId=newtask1'));
+    expect(result.projected).toEqual(expect.stringContaining('stage=state_cross_source_audit'));
+    expect(result.projected).toEqual(expect.stringContaining(result.sinkError.message));
+    for (const diagnostic of CROSS_SOURCE_DIAGNOSTICS) {
+      expect(result.projected).toEqual(
+        expect.stringContaining(`diagnostic=${JSON.stringify(diagnostic)}`),
+      );
+    }
+  });
+
+  it('F1-05: healthy real-chain observation has no JOB_ERROR and delivers both diagnostics', async () => {
+    const result = await runObservationCron(false);
+
+    expect(result.handlerError).toBeUndefined();
+    expect(result.jobErrorCount).toBe(0);
+    expect(result.diagnosticCalls).toEqual(CROSS_SOURCE_DIAGNOSTICS.map(diagnostic => [
+      diagnostic.event, ...diagnostic.columns,
+    ]));
+    expect(result.audit.write).toHaveBeenCalledWith(
+      MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
+      'taskId=newtask1',
+      expect.stringMatching(/^expected_timeout_at=\d+$/),
+      'wait_outcome=cancelled',
+    );
   });
 
   it('recovers a sent but unconfirmed notification by delivery id without resending', async () => {
