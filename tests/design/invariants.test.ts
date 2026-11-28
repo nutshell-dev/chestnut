@@ -36,6 +36,9 @@ import {
   detectMagicTestTimeBudgets,
   scanTestTimeBudgets,
 } from '../../scripts/test-time-budget-audit.mjs';
+import { createTypeScriptSourceReader } from './source-reader.js';
+
+const readTestSources = createTypeScriptSourceReader(path.resolve(__dirname, '..'));
 
 describe('shadow-signal-omit-anchor', () => {
   /**
@@ -75,7 +78,6 @@ describe('no-magic-sleep-in-tests', () => {
    * Phase 318: T-4 子型治理后立此 ratchet 防回归.
    */
 
-  const TESTS_ROOT = path.resolve(__dirname, '..');
   const SELF_RELATIVE = path.join('design', 'invariants.test.ts');
 
   const MAGIC_LITERAL_PATTERN = /\b(setTimeout|setInterval)\s*\([^,]+,\s*\d+\s*[,)]/;
@@ -85,18 +87,6 @@ describe('no-magic-sleep-in-tests', () => {
   const ALLOWED_RELATIVE_PATHS = new Set<string>([
     SELF_RELATIVE,
   ]);
-
-  async function* walkTestFiles(dir: string): AsyncGenerator<string> {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        yield* walkTestFiles(full);
-      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
-        yield full;
-      }
-    }
-  }
 
   interface Violation {
     file: string;
@@ -108,12 +98,7 @@ describe('no-magic-sleep-in-tests', () => {
     it('no setTimeout/setInterval literal-value call in tests/ (per playbook §零容忍立法)', async () => {
       const violations: Violation[] = [];
 
-      for await (const filePath of walkTestFiles(TESTS_ROOT)) {
-        const relative = path.relative(TESTS_ROOT, filePath);
-        if (ALLOWED_RELATIVE_PATHS.has(relative)) continue;
-
-        const content = await fs.readFile(filePath, 'utf-8');
-        const lines = content.split('\n');
+      for await (const { relative, lines } of readTestSources(ALLOWED_RELATIVE_PATHS)) {
         lines.forEach((line, idx) => {
           if (MAGIC_LITERAL_PATTERN.test(line)) {
             violations.push({
@@ -246,7 +231,6 @@ describe('no-magic-timing-assertion-in-tests', () => {
    * Phase 333: ms-related timing assertion 治理后立此 ratchet 防回归.
    */
 
-  const TESTS_ROOT = path.resolve(__dirname, '..');
   const SELF_RELATIVE = path.join('design', 'invariants.test.ts');
 
   const MS_RELATED_NAMES = [
@@ -270,18 +254,6 @@ describe('no-magic-timing-assertion-in-tests', () => {
 
   const ALLOWED_RELATIVE_PATHS = new Set<string>([SELF_RELATIVE]);
 
-  async function* walkTestFiles(dir: string): AsyncGenerator<string> {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        yield* walkTestFiles(full);
-      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
-        yield full;
-      }
-    }
-  }
-
   interface Violation {
     file: string;
     line: number;
@@ -292,12 +264,7 @@ describe('no-magic-timing-assertion-in-tests', () => {
     it('ms-related timing assertion 不能用字面阈值 (per playbook §test 侧)', async () => {
       const violations: Violation[] = [];
 
-      for await (const filePath of walkTestFiles(TESTS_ROOT)) {
-        const relative = path.relative(TESTS_ROOT, filePath);
-        if (ALLOWED_RELATIVE_PATHS.has(relative)) continue;
-
-        const content = await fs.readFile(filePath, 'utf-8');
-        const lines = content.split('\n');
+      for await (const { relative, lines } of readTestSources(ALLOWED_RELATIVE_PATHS)) {
         lines.forEach((line, idx) => {
           if (TIMING_ASSERT_PATTERN.test(line)) {
             violations.push({
@@ -345,7 +312,6 @@ describe('no-unannotated-silent-catch-in-tests', () => {
    * phase 428: tests/ 230 sites bulk annotate 后立此 ratchet 防回归.
    */
 
-  const TESTS_ROOT = path.resolve(__dirname, '..');
   const SELF_RELATIVE = path.join('design', 'invariants.test.ts');
 
   // `.catch(() => {})` 完全空体（promise form）— phase 428 立
@@ -364,18 +330,6 @@ describe('no-unannotated-silent-catch-in-tests', () => {
     path.join('foundation', 'eslint-rules', 'no-silent-x-without-allowed-pattern.test.ts'),
   ]);
 
-  async function* walkTestFiles(dir: string): AsyncGenerator<string> {
-    const entries = await fs.readdir(dir, { withFileTypes: true });
-    for (const entry of entries) {
-      const full = path.join(dir, entry.name);
-      if (entry.isDirectory()) {
-        yield* walkTestFiles(full);
-      } else if (entry.isFile() && entry.name.endsWith('.ts')) {
-        yield full;
-      }
-    }
-  }
-
   interface Violation {
     file: string;
     line: number;
@@ -385,11 +339,7 @@ describe('no-unannotated-silent-catch-in-tests', () => {
   describe('design invariant: no unannotated silent catch in tests', () => {
     it('no `.catch(() => {})` without `silent:` annotation in tests/ (per playbook §静默失败 §1)', async () => {
       const violations: Violation[] = [];
-      for await (const file of walkTestFiles(TESTS_ROOT)) {
-        const rel = path.relative(TESTS_ROOT, file);
-        if (ALLOWED_RELATIVE_PATHS.has(rel)) continue;
-        const content = await fs.readFile(file, 'utf-8');
-        const lines = content.split('\n');
+      for await (const { relative: rel, lines } of readTestSources(ALLOWED_RELATIVE_PATHS)) {
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i];
           const hasEmptyCatch = EMPTY_CATCH_PATTERN.test(line) || EMPTY_BLOCK_CATCH_PATTERN.test(line);
