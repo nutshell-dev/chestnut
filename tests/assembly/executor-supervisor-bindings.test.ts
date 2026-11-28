@@ -79,6 +79,7 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       parentFs: fsFactory(chestnutRoot),
       auditWriter,
       llmConfig: {},
+      llmIdentities: { stable: 'stable', operational: 'operational', reload: 'apply' },
       llm: {},
       toolTimeoutMs: 30_000, // time-fixture: CoreInfraOutput payload, not an independent wait budget
       toolRegistry: createToolRegistry(),

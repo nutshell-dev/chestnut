@@ -202,6 +202,7 @@ async function createAssemblyFixture(options: FixtureOptions = {}) {
     parentFs: fsFactory(chestnutRoot),
     auditWriter,
     llmConfig: {},
+    llmIdentities: { stable: 'stable', operational: 'operational', reload: 'apply' },
     llm: {},
     toolTimeoutMs: 30_000, // time-fixture: CoreInfraOutput payload, not an independent wait budget
     toolRegistry: createToolRegistry(),

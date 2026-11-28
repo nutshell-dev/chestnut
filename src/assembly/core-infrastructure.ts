@@ -72,7 +72,7 @@ export interface CoreInfraOutput {
   auditWriter: ConfirmedAuditLog;
   processManager: ProcessManager;
   llmConfig: LLMOrchestratorConfig & { lifecycle: NonNullable<LLMOrchestratorConfig['lifecycle']> };
-  llmIdentities?: { stable: string; operational: string; reload: string };
+  llmIdentities: { stable: string; operational: string; reload: string };
   /** Phase 1933 Step E：输出类型升级为 owner（赋值本就是 owner 实例；下游消费均为 LLMOrchestrator 子集用法）。 */
   llm: LLMOrchestratorOwner;
   maxSteps: number | undefined;
@@ -251,13 +251,11 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
         },
       );
       llmSelection = snapshot.config;
-      if (typeof snapshot.identity === 'string' && typeof snapshot.operationalIdentity === 'string') {
-        llmIdentities = {
-          stable: snapshot.identity,
-          operational: snapshot.operationalIdentity,
-          reload: `${snapshot.identity}:${snapshot.operationalIdentity}`,
-        };
-      }
+      llmIdentities = {
+        stable: snapshot.identity,
+        operational: snapshot.operationalIdentity,
+        reload: snapshot.applyIdentity,
+      };
     } catch (e) {
       auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=llm_config`, `phase=construct`, `reason=${formatErr(e)}`);
       throw new Error(`Assembly: resolveLLMConfig failed: ${formatErr(e)}`, { cause: e });
