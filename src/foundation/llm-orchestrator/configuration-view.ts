@@ -5,7 +5,13 @@ type ProviderHandle = llmProviderCall.ProviderHandle;
 type ProviderInput = llmProviderCall.ProviderInput;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
 import type { ConfiguredProviderCandidate, LLMCallOptions } from './types.js';
-import type { EffectiveCallParameter, EffectiveCandidate, EffectivePolicy } from './instance-state.js';
+import type {
+  EffectiveCallParameter,
+  EffectiveCandidate,
+  EffectivePolicy,
+  RecordedView,
+} from './instance-state.js';
+export type { RecordedCandidate, RecordedView } from './instance-state.js';
 
 export type BoundCandidate = Readonly<{
   providerId: string;
@@ -42,26 +48,6 @@ export type BoundInvocation = Readonly<{
   view: ConfigurationView;
   effective: EffectivePolicy;
   admission: Readonly<{ probeOnly: boolean; allowBreakerProbe: boolean }>;
-}>;
-
-export type RecordedCandidate = Readonly<{
-  providerId: string;
-  operationalIdentity: string;
-  ordinal: number;
-  role: 'primary' | 'fallback';
-  name: string;
-  model: string;
-  callDefaults: ProviderCallDefaults;
-  baseTimeoutMs: number;
-}>;
-
-export type RecordedView = Readonly<{
-  viewId: string;
-  generation: number;
-  createdAtMs: number;
-  candidates: readonly RecordedCandidate[];
-  maxAttempts: number;
-  retryDelayMs: number;
 }>;
 
 function isPlainData(value: object): boolean {

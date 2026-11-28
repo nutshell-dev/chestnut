@@ -980,6 +980,7 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
       try {
         this.store.publish(result);
       } catch (error) {
+        // silent: retained below in the persistence failure AggregateError.
         publicationError = error;
       }
       try {

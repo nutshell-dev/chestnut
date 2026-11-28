@@ -6,7 +6,7 @@ import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import type { LLMErrorClass } from './errors.js';
-import type { RecordedCandidate, RecordedView } from './configuration-view.js';
+import type { llmProviderCall } from '../llm-provider/index.js';
 import {
   LLM_RECOVERY_FAILURE_EVIDENCE_POLICY_VERSION,
   type LLMRecoveryAcceptedFactBatch,
@@ -156,6 +156,26 @@ export interface LLMInstanceStateV4 {
   recovery: LLMInstanceRecoveryState;
   migration?: LLMInstanceMigrationMetadata;
 }
+
+export type RecordedCandidate = Readonly<{
+  providerId: string;
+  operationalIdentity: string;
+  ordinal: number;
+  role: 'primary' | 'fallback';
+  name: string;
+  model: string;
+  callDefaults: llmProviderCall.ProviderCallDefaults;
+  baseTimeoutMs: number;
+}>;
+
+export type RecordedView = Readonly<{
+  viewId: string;
+  generation: number;
+  createdAtMs: number;
+  candidates: readonly RecordedCandidate[];
+  maxAttempts: number;
+  retryDelayMs: number;
+}>;
 
 export type EffectiveCallParameter<T> =
   | { kind: 'explicit'; value: T }
