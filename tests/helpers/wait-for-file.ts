@@ -19,6 +19,9 @@ type ConstructionState = 'constructing' | 'ready' | 'failed';
 const combineErrors = (errors: unknown[]): unknown =>
   errors.length === 1 ? errors[0] : new AggregateError(errors, 'wait lifecycle failed');
 
+const isMissing = (error: unknown): boolean =>
+  typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT';
+
 interface PathWatcherWaitOptions {
   watcherFactory?: WatcherFactory;
 }
@@ -106,15 +109,36 @@ function createPathWatcherSettler(
   };
 }
 
+async function finalizePollingOutcome(
+  outcome: WaitOutcome<string>,
+  watcher: Watcher | undefined,
+  resolve: (value: string) => void,
+  reject: (error: unknown) => void,
+): Promise<void> {
+  try {
+    if (watcher) await Promise.resolve().then(() => watcher.close());
+  } catch (closeError) {
+    reject(
+      outcome.kind === 'failure'
+        ? new AggregateError([outcome.error, closeError], 'wait and close failed')
+        : closeError,
+    );
+    return;
+  }
+  if (outcome.kind === 'failure') reject(outcome.error);
+  else resolve(outcome.value);
+}
+
 /**
  * Wait for a file to match a regex predicate.
- * phase 367: event-driven file-watcher 替原 setTimeout poll.
+ * polling 为默认兜底；可选 event-driven file-watcher 提供低延迟通知。
  *
  * 流程:
  *   1. initial readFile + regex check (avoid race when file 已存在)
- *   2. createWatcher on path; 'add'/'change' → retry readFile + regex
- *   3. match → resolve
- *   4. timeout safety net → reject
+ *   2. 可选 createWatcher on path; 'add'/'change' → retry readFile + regex
+ *   3. 固定间隔 polling → retry readFile + regex
+ *   4. match → 等待 watcher close 后 resolve
+ *   5. timeout safety net → 等待 watcher close 后 reject
  */
 export async function waitForCompleteFile(
   filePath: string,
@@ -132,40 +156,42 @@ export async function waitForCompleteFile(
     const content = await readFile(filePath, 'utf-8');
     if (regex.test(content)) return content;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    if (!isMissing(e)) throw e;
   }
 
   return new Promise<string>((resolve, reject) => {
-    let resolved = false;
+    let settleRequested = false;
     let watcher: Watcher | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pollInterval: ReturnType<typeof setInterval> | undefined;
 
-    const cleanup = (): void => {
+    const stopTimers = (): void => {
       if (timer) clearTimeout(timer);
       if (pollInterval) clearInterval(pollInterval);
-      if (watcher) watcher.close().catch(() => { /* silent: cleanup */ });
     };
 
-    const onSettle = (val: string | Error): void => {
-      if (resolved) return;
-      resolved = true;
-      cleanup();
-      if (val instanceof Error) reject(val);
-      else resolve(val);
+    const onSettle = (outcome: WaitOutcome<string>): void => {
+      if (settleRequested) return;
+      settleRequested = true;
+      stopTimers();
+      void finalizePollingOutcome(outcome, watcher, resolve, reject);
     };
 
     const tryRead = async (): Promise<void> => {
+      if (settleRequested) return;
       try {
         const content = await readFile(filePath, 'utf-8');
-        if (regex.test(content)) onSettle(content);
+        if (regex.test(content)) onSettle({ kind: 'success', value: content });
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') onSettle(e as Error);
+        if (!isMissing(e)) onSettle({ kind: 'failure', error: e });
       }
     };
 
     timer = setTimeout(
-      () => onSettle(new Error(`waitForCompleteFile timeout: ${filePath} did not match ${regex} in ${timeoutMs}ms`)),
+      () => onSettle({
+        kind: 'failure',
+        error: new Error(`waitForCompleteFile timeout: ${filePath} did not match ${regex} in ${timeoutMs}ms`),
+      }),
       timeoutMs,
     );
 
@@ -180,8 +206,8 @@ export async function waitForCompleteFile(
           { persistent: false, stability: 'immediate' },
         );
       } catch (error) {
-        resolved = true;
-        cleanup();
+        settleRequested = true;
+        stopTimers();
         reject(error);
         return;
       }
@@ -364,10 +390,10 @@ export async function waitForPathGone(
 
 /**
  * Wait for any file in `dir` whose name matches `predicate`.
- * phase 368: event-driven file-watcher 替 readdir + filter polling.
+ * polling 为默认兜底；可选 event-driven file-watcher 提供低延迟通知。
  *
  * 返回首个匹配的 filename（basename、不含 dir）.
- * 与 waitForPathExists/Gone 同模式：initial readdir / 父 dir ensure / watcher / onReady 兜底.
+ * 与 waitForPathExists/Gone 同模式：initial readdir / 父 dir ensure / 可选 watcher / polling 兜底.
  */
 export async function waitForAnyFile(
   dir: string,
@@ -386,7 +412,7 @@ export async function waitForAnyFile(
     const match = files.find(predicate);
     if (match !== undefined) return match;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    if (!isMissing(e)) throw e;
   }
 
   // 父 dir 不存在则创（idempotent）
@@ -398,41 +424,43 @@ export async function waitForAnyFile(
     const match = files.find(predicate);
     if (match !== undefined) return match;
   } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
+    if (!isMissing(e)) throw e;
   }
 
   return new Promise<string>((resolve, reject) => {
-    let resolved = false;
+    let settleRequested = false;
     let watcher: Watcher | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pollInterval: ReturnType<typeof setInterval> | undefined;
 
-    const cleanup = (): void => {
+    const stopTimers = (): void => {
       if (timer) clearTimeout(timer);
       if (pollInterval) clearInterval(pollInterval);
-      if (watcher) watcher.close().catch(() => { /* silent: cleanup */ });
     };
 
-    const onSettle = (val: string | Error): void => {
-      if (resolved) return;
-      resolved = true;
-      cleanup();
-      if (val instanceof Error) reject(val);
-      else resolve(val);
+    const onSettle = (outcome: WaitOutcome<string>): void => {
+      if (settleRequested) return;
+      settleRequested = true;
+      stopTimers();
+      void finalizePollingOutcome(outcome, watcher, resolve, reject);
     };
 
     const tryCheck = async (): Promise<void> => {
+      if (settleRequested) return;
       try {
         const files = await readdir(dir);
         const match = files.find(predicate);
-        if (match !== undefined) onSettle(match);
+        if (match !== undefined) onSettle({ kind: 'success', value: match });
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') onSettle(e as Error);
+        if (!isMissing(e)) onSettle({ kind: 'failure', error: e });
       }
     };
 
     timer = setTimeout(
-      () => onSettle(new Error(`waitForAnyFile timeout: no file matching predicate in ${dir} after ${timeoutMs}ms`)),
+      () => onSettle({
+        kind: 'failure',
+        error: new Error(`waitForAnyFile timeout: no file matching predicate in ${dir} after ${timeoutMs}ms`),
+      }),
       timeoutMs,
     );
 
@@ -450,8 +478,8 @@ export async function waitForAnyFile(
           { persistent: false, stability: 'immediate', recursive: false },
         );
       } catch (error) {
-        resolved = true;
-        cleanup();
+        settleRequested = true;
+        stopTimers();
         reject(error);
         return;
       }
