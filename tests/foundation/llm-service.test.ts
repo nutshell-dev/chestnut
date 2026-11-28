@@ -538,9 +538,13 @@ describe('LLMOrchestratorImpl - stream failover', () => {
   });
 });
 
-/** 测试隔离候选选择/恢复 fixture；lastSuccessProvider 由 providerStates 派生，不能直接赋值。 */
+/** 测试隔离候选选择/恢复 fixture；保留每个候选的完整健康证据，仅清除恢复与 sticky 状态。 */
 function isolatePrimaryAttempt(service: LLMOrchestratorImpl): void {
-  replaceProviderStates(service, []);
+  replaceProviderStates(service, providerStatesOf(service).map(provider => ({
+    providerId: provider.providerId,
+    operationalIdentity: provider.operationalIdentity,
+    status: 'available',
+  })));
 }
 
 // Phase 2058: unified provider recovery
