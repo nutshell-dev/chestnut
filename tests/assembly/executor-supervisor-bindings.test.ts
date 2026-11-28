@@ -80,7 +80,7 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       auditWriter,
       llmConfig: {},
       llm: {},
-      toolTimeoutMs: 30_000,
+      toolTimeoutMs: 30_000, // time-fixture: CoreInfraOutput payload, not an independent wait budget
       toolRegistry: createToolRegistry(),
       fsFactory,
       processManager,
