@@ -36,11 +36,11 @@ import type {
   InvocationProviderObservation,
 } from './types.js';
 import { formatErr } from '../node-utils/index.js';
-import type { LLMProviderRecoveryState } from './instance-state.js';
+import type { EffectiveCallParameter, EffectivePolicy, LLMProviderRecoveryState } from './instance-state.js';
 import type { ProviderAdmission } from './provider-admission.js';
 import type { ProviderRuntime } from './provider-runtime.js';
 import type { RecoveryLedger, RecoveryFailureInput } from './recovery-ledger.js';
-import type { BoundInvocation } from './configuration-view.js';
+import type { BoundCandidate, BoundInvocation } from './configuration-view.js';
 import {
   DEFAULT_LLM_TIMEOUT_MS,
   LLM_PROBE_MAX_TOKENS,
@@ -78,21 +78,16 @@ export interface InvocationExecutor {
   call(input: InvocationInput): Promise<LLMResponse>;
   stream(input: InvocationInput): AsyncIterableIterator<LLMStreamChunk>;
   tryCallProvider(
-    adapter: LLMProvider,
-    breakerIndex: number,
-    isFallback: boolean,
+    candidate: BoundCandidate,
+    bound: BoundInvocation,
     options: LLMCallOptions,
-    maxAttempts: number,
     legacyEstimate: () => number,
-    generation: number,
-    updateSelection?: boolean,
     correlation?: Pick<CallPathAudit, 'bound' | 'invocationId' | 'attemptId' | 'requestIdsByProvider' | 'providerIds'>,
   ): Promise<LLMResponse>;
   minimalProbe(
-    provider: LLMProvider,
+    candidate: RequestCandidate,
     timeoutMs: number,
     userSignal?: AbortSignal,
-    candidateIndex?: number,
   ): Promise<{ ok: true } | { ok: false; reason: 'network_timeout' | 'auth_or_model'; error: Error }>;
   computeAttemptDelayMs(attempt: number): number;
   snapshot(): LLMInstanceSnapshot;
@@ -127,6 +122,12 @@ interface CallLimits {
   allowBreakerProbe: boolean;
   attemptId?: string;
 }
+
+/** Request-local candidate data; bound calls pass their immutable BoundCandidate directly. */
+type RequestCandidate = Readonly<Pick<
+  BoundCandidate,
+  'providerId' | 'ordinal' | 'role' | 'name' | 'model' | 'adapter' | 'callDefaults' | 'baseTimeoutMs'
+>>;
 
 /**
  * Phase 1968 Step B：一次 call/stream 调用的审计关联上下文。
@@ -210,25 +211,61 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     this.failureObservedAtMs.set(error, Date.now());
   }
 
-  private withCandidateDefaults(adapter: LLMProvider, candidateIndex: number, options: LLMCallOptions): LLMCallOptions {
-    const callDefaults = this.runtime.callDefaults?.(adapter, candidateIndex) ?? {};
-    return Object.keys(callDefaults).length === 0 ? options : { ...options, callDefaults };
+  private withCandidateDefaults(candidate: RequestCandidate, options: LLMCallOptions): LLMCallOptions {
+    return Object.keys(candidate.callDefaults).length === 0
+      ? options
+      : { ...options, callDefaults: candidate.callDefaults };
+  }
+
+  private materializeCandidateOptions(
+    candidate: BoundCandidate,
+    effective: EffectivePolicy,
+    options: LLMCallOptions,
+  ): LLMCallOptions {
+    const effectiveCandidate = effective.candidates.find(entry =>
+      entry.providerId === candidate.providerId && entry.ordinal === candidate.ordinal);
+    if (!effectiveCandidate) {
+      throw new Error(`missing effective candidate ${candidate.providerId} at ordinal ${candidate.ordinal}`);
+    }
+    const explicit = <T>(override: EffectiveCallParameter<T>): T | undefined =>
+      override.kind === 'explicit' ? override.value : undefined;
+    const materialized: LLMCallOptions = { ...options };
+    if (Object.keys(effectiveCandidate.callDefaults).length === 0) delete materialized.callDefaults;
+    else materialized.callDefaults = effectiveCandidate.callDefaults;
+    const temperature = explicit(effectiveCandidate.overrides.temperature);
+    if (temperature === undefined) delete materialized.temperature;
+    else materialized.temperature = temperature;
+    const maxTokens = explicit(effectiveCandidate.overrides.maxTokens);
+    if (maxTokens === undefined) delete materialized.maxTokens;
+    else materialized.maxTokens = maxTokens;
+    const model = explicit(effectiveCandidate.overrides.model);
+    if (model === undefined) delete materialized.model;
+    else materialized.model = model;
+    const timeoutMs = explicit(effectiveCandidate.overrides.timeoutMs);
+    if (timeoutMs === undefined) delete materialized.timeoutMs;
+    else materialized.timeoutMs = timeoutMs;
+    if (effective.hardTimeoutMs === undefined) delete materialized.hardTimeoutMs;
+    else materialized.hardTimeoutMs = effective.hardTimeoutMs;
+    if (effective.streamIdleTimeoutMs === undefined) delete materialized.streamIdleTimeoutMs;
+    else materialized.streamIdleTimeoutMs = effective.streamIdleTimeoutMs;
+    if (effective.streamIdleProbeTimeoutMs === undefined) delete materialized.streamIdleProbeTimeoutMs;
+    else materialized.streamIdleProbeTimeoutMs = effective.streamIdleProbeTimeoutMs;
+    return materialized;
   }
 
   private async inputTokensFor(
-    adapter: LLMProvider,
+    candidate: RequestCandidate,
     options: LLMCallOptions,
     legacyEstimate: () => number,
   ): Promise<number> {
-    const observation = await observeInputBudget(adapter, options, legacyEstimate);
+    const observation = await observeInputBudget(candidate.adapter, options, legacyEstimate);
     return timeoutInputTokens(observation);
   }
 
   private inputMeasurementObserver(
-    adapter: LLMProvider,
+    candidate: RequestCandidate,
     options: LLMCallOptions,
     correlation: Pick<CallPathAudit, 'bound' | 'invocationId' | 'attemptId' | 'requestIdsByProvider' | 'providerIds'> | undefined,
-    candidateIndex: number,
     timeout: Readonly<{
       dynamicTimeoutMs?: number;
       timeoutMs?: number;
@@ -239,16 +276,14 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   ) {
     return (observation: llmProviderModelMeasurement.InputMeasurementObservation): void => {
       if (correlation?.requestIdsByProvider !== undefined) {
-        const providerId = this.identityAt(candidateIndex, adapter.name, correlation.providerIds);
-        const requestIds = correlation.requestIdsByProvider.get(providerId) ?? [];
+        const requestIds = correlation.requestIdsByProvider.get(candidate.providerId) ?? [];
         if (!requestIds.includes(observation.requestId)) requestIds.push(observation.requestId);
-        correlation.requestIdsByProvider.set(providerId, requestIds);
+        correlation.requestIdsByProvider.set(candidate.providerId, requestIds);
       }
       if (correlation?.bound !== undefined && observation.kind === 'prepared') {
-        const providerId = this.identityAt(candidateIndex, adapter.name, correlation.providerIds);
         this.recoveryController.recordInvocationFact(correlation.bound, {
           kind: 'request_prepared',
-          candidateProviderId: providerId,
+          candidateProviderId: candidate.providerId,
           providerAttemptId: `${correlation.attemptId}:request:${observation.requestId}`,
           requestIds: [observation.requestId],
           payload: {
@@ -257,8 +292,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             inputSource: observation.inputSource,
             ...(observation.inputHash !== undefined ? { inputHash: observation.inputHash } : {}),
             ...timeout,
-            ...(correlation.bound.effective.candidates[candidateIndex]?.baseTimeoutMs !== undefined
-              ? { baseTimeoutMs: correlation.bound.effective.candidates[candidateIndex]!.baseTimeoutMs } : {}),
+            baseTimeoutMs: candidate.baseTimeoutMs,
           },
         });
       }
@@ -285,8 +319,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           schemaVersion: 1,
           ...(correlation?.invocationId !== undefined ? { invocationId: correlation.invocationId } : {}),
           ...(attemptId !== undefined ? { attemptId } : {}),
-          provider: adapter.name,
-          model: adapter.model,
+          provider: candidate.name,
+          model: candidate.model,
           observation: correlated,
         });
       } catch (error) {
@@ -301,11 +335,12 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
   async prepareInputBudget(_request: InputBudgetRequest): Promise<InputBudgetResult> {
     try {
-      const callDefaults = this.runtime.callDefaults?.(this.primary, 0) ?? {};
+      // Independent management entry: capture the active primary once, not an invocation binding.
+      const candidate = this.runtime.currentView().candidates[0]!;
       return {
         kind: 'available',
-        meter: await this.primary.prepareInputMeter(
-          Object.keys(callDefaults).length === 0 ? {} : { callDefaults },
+        meter: await candidate.adapter.prepareInputMeter(
+          Object.keys(candidate.callDefaults).length === 0 ? {} : { callDefaults: candidate.callDefaults },
         ),
       };
     } catch {
@@ -350,16 +385,16 @@ export class LLMInvocationExecutor implements InvocationExecutor {
    * Exponential backoff with jitter, capped at MAX_BACKOFF_MS.
    * Formula: retryDelayMs * 2^attempt * (0.75 + random * 0.5) capped at MAX_BACKOFF_MS.
    */
-  private computeBackoffMs(attempt: number): number {
+  private computeBackoffMs(attempt: number, retryDelayMs: number): number {
     return Math.min(
-      this.config.retryDelayMs * Math.pow(2, attempt) * (0.75 + Math.random() * 0.5),
+      retryDelayMs * Math.pow(2, attempt) * (0.75 + Math.random() * 0.5),
       MAX_BACKOFF_MS,
     );
   }
 
-  /** 普通轮内重试退避；typed Retry-After 在调用路径直接切换候选，不在此等待。 */
+  /** F/G 尚未迁移的路径显式使用活动策略；bound call 直接传 effective.retryDelayMs。 */
   computeAttemptDelayMs(attempt: number): number {
-    return this.computeBackoffMs(attempt);
+    return this.computeBackoffMs(attempt, this.config.retryDelayMs);
   }
 
   snapshot(): LLMInstanceSnapshot {
@@ -444,13 +479,14 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   }
 
   async healthCheck(): Promise<boolean> {
-    const adapters = [this.primary, ...this.fallbacks];
-    for (const [candidateIndex, adapter] of adapters.entries()) {
-      const result = await this.minimalProbe(adapter, 10_000, undefined, candidateIndex);
+    // Independent management entry: one explicit view capture, never a synthetic invocation.
+    const candidates = this.runtime.currentView().candidates;
+    for (const candidate of candidates) {
+      const result = await this.minimalProbe(candidate, 10_000);
       if (result.ok) return true;
       this.events.emit({
         type: 'healthcheck_failed',
-        provider: adapter.name,
+        provider: candidate.name,
         error: result.error.message,
       });
     }
@@ -460,18 +496,30 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   private observeProvider(
     inv: Pick<CallPathAudit, 'invocationId'>,
     options: LLMCallOptions,
-    adapter: LLMProvider,
-    isFallback: boolean,
-    candidateIndex: number,
+    candidate: RequestCandidate,
   ): void {
     observeInvocationProvider(
       inv.invocationId,
-      { name: this.runtime.displayName?.(adapter, candidateIndex) ?? adapter.name, model: adapter.model, isFallback },
+      { name: candidate.name, model: candidate.model, isFallback: candidate.role === 'fallback' },
       options.onProviderObservation,
       error => console.error( // console: request observer failure must not change provider delivery
-        `[LLM PROVIDER OBSERVATION CRITICAL] observer failed: invocation=${inv.invocationId} provider=${adapter.name} reason=${formatErr(error)}`,
+        `[LLM PROVIDER OBSERVATION CRITICAL] observer failed: invocation=${inv.invocationId} provider=${candidate.name} reason=${formatErr(error)}`,
       ),
     );
+  }
+
+  /** Explicit legacy capture for F/G paths whose candidate loops are migrated later. */
+  private runtimeCandidate(inv: CallPathAudit, candidateIndex: number, adapter: LLMProvider): RequestCandidate {
+    return {
+      providerId: this.identityAt(candidateIndex, adapter.name, inv.providerIds),
+      ordinal: candidateIndex,
+      role: candidateIndex === 0 ? 'primary' : 'fallback',
+      name: this.runtime.displayName?.(adapter, candidateIndex) ?? adapter.name,
+      model: adapter.model,
+      adapter,
+      callDefaults: this.runtime.callDefaults?.(adapter, candidateIndex) ?? {},
+      baseTimeoutMs: this.baseTimeoutFor(adapter, candidateIndex),
+    };
   }
 
   /**
@@ -480,79 +528,75 @@ export class LLMInvocationExecutor implements InvocationExecutor {
    * Caller catches to proceed to next provider.
    */
   async tryCallProvider(
-    adapter: LLMProvider,
-    breakerIndex: number,
-    isFallback: boolean,
-    options: LLMCallOptions,
-    maxAttempts: number,
+    candidate: BoundCandidate,
+    bound: BoundInvocation,
+    candidateOptions: LLMCallOptions,
     legacyEstimate: () => number,
-    _generation: number,
-    updateSelection = true,
     correlation?: Pick<CallPathAudit, 'bound' | 'invocationId' | 'attemptId' | 'requestIdsByProvider' | 'providerIds'>,
   ): Promise<LLMResponse> {
     let lastError: Error | undefined;
-    const candidateOptions = this.withCandidateDefaults(adapter, breakerIndex, options);
-    const candidateInputTokens = await this.inputTokensFor(adapter, candidateOptions, legacyEstimate);
+    const maxAttempts = bound.effective.maxAttempts;
+    const candidateInputTokens = await this.inputTokensFor(candidate, candidateOptions, legacyEstimate);
 
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-      if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
+      if (candidateOptions.signal?.aborted) throw makeExternalAbortError(candidateOptions.signal.reason);
 
-      // Phase 1955 Step E：timeout 按输入规模动态计算（基础配置 + token 余量，封顶 10min）；
-      // caller 的 hardTimeoutMs 仍是显式上限。
+      // The meter and every retry below retain this exact candidate; no runtime lookup is
+      // permitted after the measurement await. The existing dynamic formula is unchanged.
       const dynamicTimeoutMs = computeDynamicCallTimeoutMs(
-        options.timeoutMs ?? this.baseTimeoutFor(adapter, breakerIndex),
+        candidateOptions.timeoutMs ?? candidate.baseTimeoutMs,
         candidateInputTokens,
       );
-      const hardTimeoutMs = options.hardTimeoutMs ?? dynamicTimeoutMs;
+      const hardTimeoutMs = candidateOptions.hardTimeoutMs ?? dynamicTimeoutMs;
       let providerSignal: AbortSignal | undefined;
       let cleanupSignal: () => void = () => {};
       let hardSignal: AbortSignal | undefined;
       if (hardTimeoutMs) {
-        const [handle, cleanup] = withCombinedAbortSignal(options.signal, hardTimeoutMs);
+        const [handle, cleanup] = withCombinedAbortSignal(candidateOptions.signal, hardTimeoutMs);
         providerSignal = handle.signal;
         cleanupSignal = cleanup;
         hardSignal = handle.signal;
       } else {
-        providerSignal = options.signal;
+        providerSignal = candidateOptions.signal;
       }
       const providerOptions: LLMCallOptions = {
         ...candidateOptions,
         signal: providerSignal,
         hardTimeoutMs: undefined,
         streamIdleTimeoutMs: undefined,
-        timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
-        onInputMeasurement: this.inputMeasurementObserver(adapter, options, correlation, breakerIndex, {
+        timeoutMs: candidateOptions.timeoutMs ?? dynamicTimeoutMs,
+        onInputMeasurement: this.inputMeasurementObserver(candidate, candidateOptions, correlation, {
           dynamicTimeoutMs,
-          timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
+          timeoutMs: candidateOptions.timeoutMs ?? dynamicTimeoutMs,
           hardTimeoutMs,
         }),
       };
 
       try {
-        const response = await adapter.call(providerOptions);
+        const response = await candidate.adapter.call(providerOptions);
         cleanupSignal();
         // 普通 call 只观察成功返回的最终候选，不把 transport 开始误作成功。
-        if (updateSelection && correlation) this.observeProvider(correlation, options, adapter, isFallback, breakerIndex);
+        if (correlation) this.observeProvider(correlation, candidateOptions, candidate);
         return response;
       } catch (error) {
         cleanupSignal();
         lastError = error as Error;
         this.noteFailureObserved(lastError);
 
-        if (options.signal?.aborted) {
-          throw makeExternalAbortError(options.signal.reason);
+        if (candidateOptions.signal?.aborted) {
+          throw makeExternalAbortError(candidateOptions.signal.reason);
         }
         if (lastError.name === 'AbortError' && hardSignal?.aborted) throw lastError;
         if (lastError.name === 'AbortError' && !hardSignal?.aborted) throw lastError;
 
         if (classifyLLMError(lastError) === 'context_exceeded') {
           // 保留既有观察事件；候选终态与聚合由调用方统一处理。
-          this.events.emit({ type: 'context_exceeded_throwthrough', provider: adapter.name });
+          this.events.emit({ type: 'context_exceeded_throwthrough', provider: candidate.name });
         }
 
         this.events.emit({
           type: 'provider_attempt_failed',
-          provider: adapter.name,
+          provider: candidate.name,
           attempt,
           maxAttempts,
           error: lastError.message,
@@ -569,20 +613,20 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         if (getRetryAfterSec(lastError) !== undefined) break;
         if (errClass === 'context_exceeded') break;
         if (errClass === 'permanent' || errClass === 'quota') {
-          this.events.emit({ type: 'permanent_skip_retry', provider: adapter.name, attempt, errorClass: errClass });
+          this.events.emit({ type: 'permanent_skip_retry', provider: candidate.name, attempt, errorClass: errClass });
           break;
         }
 
         if (attempt < maxAttempts - 1) {
-          const backoffMs = this.computeAttemptDelayMs(attempt);
-          this.events.emit({ type: 'retry_scheduled', provider: adapter.name, attempt, maxAttempts, backoffMs });
-          await delay(backoffMs, options.signal);
+          const backoffMs = this.computeBackoffMs(attempt, bound.effective.retryDelayMs);
+          this.events.emit({ type: 'retry_scheduled', provider: candidate.name, attempt, maxAttempts, backoffMs });
+          await delay(backoffMs, candidateOptions.signal);
         }
       }
     }
 
     // 候选失败由 noteCandidateFailure 统一写入 provider 恢复事实。
-    this.events.emit({ type: 'provider_exhausted', provider: adapter.name, error: lastError!.message });
+    this.events.emit({ type: 'provider_exhausted', provider: candidate.name, error: lastError!.message });
     throw lastError;
   }
 
@@ -591,13 +635,12 @@ export class LLMInvocationExecutor implements InvocationExecutor {
    * 聚合错误的失败条目在产生处携带该指纹——显示名不是身份（同名不同
    * model/key/endpoint 是不同候选），记账/定位一律按指纹，不按显示名反查。
    */
-  private identityAt(index: number, providerName: string, providerIds: readonly string[] = this.providerIds): string {
+  private identityAt(index: number, providerName: string, providerIds: readonly string[]): string {
     return providerIds[index] ?? `unknown:${providerName}`;
   }
 
   /** 一次 call/stream 调用的审计关联上下文（attemptIndex 单调递增）。 */
   private beginCallPath(kind: 'call' | 'stream', bound: BoundInvocation): CallPathAudit {
-    const adapters = [this.primary, ...this.fallbacks];
     const inv: CallPathAudit = {
       invocationId: bound.invocationId,
       attemptId: bound.attemptId,
@@ -620,9 +663,9 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       attemptId: inv.attemptId,
       kind,
       configRevision: inv.generation,
-      candidates: adapters.map((a, i) => ({
-        name: a.name,
-        providerId: inv.providerIds[i] ?? `unknown:${a.name}`,
+      candidates: bound.view.candidates.map(candidate => ({
+        name: candidate.name,
+        providerId: candidate.providerId,
       })),
     });
     return inv;
@@ -849,102 +892,60 @@ export class LLMInvocationExecutor implements InvocationExecutor {
   }
 
   private async _callCore(options: LLMCallOptions, limits: CallLimits, inv: CallPathAudit): Promise<LLMResponse> {
-    const allowBreakerProbe = limits.allowBreakerProbe;
     // Phase 1969：不做调用前预算 admission；估计值仅用于动态 timeout。
     const legacyEstimate = deferLegacyEstimate(options);
+    const candidates = inv.bound.view.candidates;
     const decision = this.providerAdmission.choose({
-      providerIds: inv.providerIds,
+      providerIds: candidates.map(candidate => candidate.providerId),
       providers: inv.providers,
       nowMs: Date.now(),
     });
+    const orderedCandidates = decision.orderedProviderIds.map(providerId => {
+      const candidate = candidates.find(entry => entry.providerId === providerId);
+      if (!candidate) throw new Error(`admission selected unknown candidate ${providerId}`);
+      return candidate;
+    });
     const failures: LLMProviderFailure[] = [];
     const attemptedProviderIds = new Set<string>();
+    const primary = candidates[0]!;
+    let primaryFailed = false;
     let skippedCount = 0;
 
-    {
-      // 统一 TTL 内保持上次成功的可用 fallback；到期或失败后从 primary 重评
-      let stickyFb: LLMProvider | undefined;
-      let stickyIdx = -1;
-      if (decision.stickyProviderId !== undefined) {
-        stickyIdx = this.fallbacks.findIndex((_, i) => this.providerIds[i + 1] === decision.stickyProviderId);
-        stickyFb = stickyIdx >= 0 ? this.fallbacks[stickyIdx] : undefined;
-        if (stickyFb && stickyIdx >= 0) {
-          if (this.isRecoveryBlocking(inv, stickyIdx + 1, allowBreakerProbe)) {
-            skippedCount++;
-            this.noteCandidateSkipped(inv, failures, stickyFb.name, this.identityAt(stickyIdx + 1, stickyFb.name, inv.providerIds), 'provider_recovery_floor');
-          } else {
-            attemptedProviderIds.add(this.identityAt(stickyIdx + 1, stickyFb.name, inv.providerIds));
-            try {
-              const response = await this.tryCallProvider(stickyFb, stickyIdx + 1, true, options, limits.maxAttempts, legacyEstimate, inv.generation, true, inv);
-              this.noteCandidateSuccess(inv, stickyFb.name, this.identityAt(stickyIdx + 1, stickyFb.name, inv.providerIds));
-              return response;
-            } catch (err) {
-              // User abort is not a provider failure — propagate immediately
-              if (options.signal?.aborted || isAbortError(err)) throw err;
-              // silent: collect sticky fallback failure for aggregate LLMAllProvidersFailedError
-              this.noteCandidateFailure(inv, failures, stickyFb.name, this.identityAt(stickyIdx + 1, stickyFb.name, inv.providerIds), err as Error);
-            }
-          }
-        }
+    for (const [orderIndex, candidate] of orderedCandidates.entries()) {
+      if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
+      if (attemptedProviderIds.has(candidate.providerId)) {
+        this.noteCandidateSkipped(inv, failures, candidate.name, candidate.providerId, 'already_attempted');
+        continue;
       }
-
-      // Try primary
-      let primaryFailed = false;
-      if (this.isRecoveryBlocking(inv, 0, allowBreakerProbe)) {
+      if (this.isRecoveryBlocking(inv, candidate.ordinal, limits.allowBreakerProbe)) {
         skippedCount++;
-        this.noteCandidateSkipped(inv, failures, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), 'provider_recovery_floor');
-      } else {
-        attemptedProviderIds.add(this.identityAt(0, this.primary.name, inv.providerIds));
-        try {
-          const response = await this.tryCallProvider(this.primary, 0, false, options, limits.maxAttempts, legacyEstimate, inv.generation, true, inv);
-          this.noteCandidateSuccess(inv, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds));
-          return response;
-        } catch (err) {
-          // User abort is not a provider failure — propagate immediately
-          if (options.signal?.aborted || isAbortError(err)) throw err;
-          // silent: collect primary failure for aggregate LLMAllProvidersFailedError
-          primaryFailed = true;
-          this.noteCandidateFailure(inv, failures, this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), err as Error);
-        }
+        this.noteCandidateSkipped(inv, failures, candidate.name, candidate.providerId, 'provider_recovery_floor');
+        continue;
       }
 
-      // Primary exhausted/open — announce the fallback that is actually about
-      // to be attempted. Emitting before filtering sticky/open fallbacks made
-      // the forensic payload point at a provider that never ran.
-      for (let i = 0; i < this.fallbacks.length; i++) {
-        if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
-        const providerId = this.identityAt(i + 1, this.fallbacks[i].name, inv.providerIds);
-        if (attemptedProviderIds.has(providerId)) {
-          // Phase 2064 Step B：sticky/前序候选已实际尝试过——重复身份只记跳过事实，不进聚合失败。
-          this.noteCandidateSkipped(inv, failures, this.fallbacks[i].name, providerId, 'already_attempted');
-          continue;
-        }
-        if (this.isRecoveryBlocking(inv, i + 1, allowBreakerProbe)) {
-          skippedCount++;
-          this.noteCandidateSkipped(inv, failures, this.fallbacks[i].name, providerId, 'provider_recovery_floor');
-          continue;
-        }
-        attemptedProviderIds.add(providerId);
-        try {
+      attemptedProviderIds.add(candidate.providerId);
+      const candidateOptions = this.materializeCandidateOptions(candidate, inv.bound.effective, options);
+      try {
+        if (candidate.role === 'fallback' && orderIndex > 0) {
           this.events.emit({
             type: 'fallback_switched',
-            from: this.primary.name,
-            to: this.fallbacks[i].name,
+            from: primary.name,
+            to: candidate.name,
             reason: primaryFailed ? 'primary_exhausted' : 'primary_breaker_open',
           });
-          const response = await this.tryCallProvider(this.fallbacks[i], i + 1, true, options, limits.maxAttempts, legacyEstimate, inv.generation, true, inv);
-          this.noteCandidateSuccess(inv, this.fallbacks[i].name, providerId);
-          return response;
-        } catch (err) {
-          // User abort is not a provider failure — propagate immediately
-          if (options.signal?.aborted || isAbortError(err)) throw err;
-          // silent: collect fallback failure for aggregate LLMAllProvidersFailedError
-          this.noteCandidateFailure(inv, failures, this.fallbacks[i].name, providerId, err as Error);
         }
+        const response = await this.tryCallProvider(candidate, inv.bound, candidateOptions, legacyEstimate, inv);
+        this.noteCandidateSuccess(inv, candidate.name, candidate.providerId);
+        return response;
+      } catch (err) {
+        // User abort is not a provider failure — propagate immediately.
+        if (candidateOptions.signal?.aborted || isAbortError(err)) throw err;
+        if (candidate.role === 'primary') primaryFailed = true;
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, err as Error);
       }
-
-      this.throwAllProvidersFailed(inv, failures, skippedCount);
     }
+
+    this.throwAllProvidersFailed(inv, failures, skippedCount);
   }
 
   async* stream({ options, bound }: InvocationInput): AsyncIterableIterator<LLMStreamChunk> {
@@ -1037,8 +1038,10 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       let firstChunkAnnounced = false;  // phase 686: 本 provider 内 fallback_switched 只首 chunk 一次
       let providerObservationSent = false;
 
-      const candidateOptions = this.withCandidateDefaults(adapter, breakerIndex, options);
-      const candidateInputTokens = await this.inputTokensFor(adapter, candidateOptions, legacyEstimate);
+      // F 的显式 legacy 捕获；主候选循环仍在后续步骤迁移。
+      const requestCandidate = this.runtimeCandidate(inv, breakerIndex, adapter);
+      const candidateOptions = this.withCandidateDefaults(requestCandidate, options);
+      const candidateInputTokens = await this.inputTokensFor(requestCandidate, candidateOptions, legacyEstimate);
 
 
       // Retry loop (aligns with call())
@@ -1072,7 +1075,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           // Phase 1955 Step E：stream timeout 按输入规模动态计算；持续有 chunk 的
           // 长请求由 idle timeout 判定，不按固定 wall-clock 截断。
           const dynamicTimeoutMs = computeDynamicCallTimeoutMs(
-            this.baseTimeoutFor(adapter, breakerIndex),
+            requestCandidate.baseTimeoutMs,
             candidateInputTokens,
           );
           const providerOptions: LLMCallOptions = {
@@ -1081,7 +1084,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             hardTimeoutMs: undefined,
             streamIdleTimeoutMs: undefined,
             timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
-            onInputMeasurement: this.inputMeasurementObserver(adapter, options, inv, breakerIndex, {
+            onInputMeasurement: this.inputMeasurementObserver(requestCandidate, options, inv, {
               dynamicTimeoutMs,
               timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
               ...(options.streamIdleTimeoutMs !== undefined
@@ -1113,7 +1116,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               hasContent = true;
               if (!providerObservationSent) {
                 providerObservationSent = true;
-                this.observeProvider(inv, options, adapter, providers[pi].isFallback, breakerIndex);
+                this.observeProvider(inv, options, requestCandidate);
               }
             }
             if (chunk.type === 'done') {
@@ -1173,7 +1176,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               provider: adapter.name,
               timeoutMs: probeTimeoutMs,
             });
-            const probe = await this.minimalProbe(adapter, probeTimeoutMs, options.signal, breakerIndex);
+            const probe = await this.minimalProbe(requestCandidate, probeTimeoutMs, options.signal);
             if (options.signal?.aborted) {
               // user abort overrides probe result — stop immediately instead of failover/retry
               throw makeExternalAbortError(options.signal.reason);
@@ -1387,23 +1390,19 @@ export class LLMInvocationExecutor implements InvocationExecutor {
    * Distinguishes transient network/timeout errors from auth/model config issues.
    */
   async minimalProbe(
-    provider: LLMProvider,
+    candidate: RequestCandidate,
     timeoutMs: number,
     userSignal?: AbortSignal,
-    candidateIndex?: number,
   ): Promise<{ ok: true } | { ok: false; reason: 'network_timeout' | 'auth_or_model'; error: Error }> {
-    const callDefaults = candidateIndex === undefined
-      ? {}
-      : this.runtime.callDefaults?.(provider, candidateIndex) ?? {};
     const probeCtrl = new AbortController();
     const probeTimer = setTimeout(() => probeCtrl.abort(), timeoutMs);
     const merged = mergeSignals(userSignal, probeCtrl.signal);
     const signal = merged.signal ?? probeCtrl.signal;
     try {
-      await provider.call({
+      await candidate.adapter.call({
         messages: [{ role: 'user', content: 'Hi' }],
         maxTokens: LLM_PROBE_MAX_TOKENS,
-        ...(Object.keys(callDefaults).length > 0 ? { callDefaults } : {}),
+        ...(Object.keys(candidate.callDefaults).length > 0 ? { callDefaults: candidate.callDefaults } : {}),
         signal,
       });
       return { ok: true };
@@ -1451,7 +1450,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     const bResult = await trackBPromise;
     if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
     if (bResult.winner === 'B') {
-      this.observeProvider(inv, options, bResult.provider, true, bResult.providerIndex + 1);
+      this.observeProvider(inv, options, this.runtimeCandidate(inv, bResult.providerIndex + 1, bResult.provider));
       this.events.emit({
         type: 'hedge_fallback_committed',
         winnerProvider: bResult.provider.name,
@@ -1495,12 +1494,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
     // Track A: primary.stream() iter, wait for first content chunk. The estimate
     // stays local to this candidate's timeout; request observations remain L1-owned.
-    const primaryOptions = this.withCandidateDefaults(this.primary, 0, options);
+    const primaryCandidate = this.runtimeCandidate(inv, 0, this.primary);
+    const primaryOptions = this.withCandidateDefaults(primaryCandidate, options);
     const primaryInputTokens = typeof this.primary.prepareInputMeter === 'function'
-      ? await this.inputTokensFor(this.primary, primaryOptions, legacyEstimate)
+      ? await this.inputTokensFor(primaryCandidate, primaryOptions, legacyEstimate)
       : legacyEstimate();
     const primaryDynamicTimeoutMs = computeDynamicCallTimeoutMs(
-      this.baseTimeoutFor(this.primary, 0),
+      primaryCandidate.baseTimeoutMs,
       primaryInputTokens,
     );
     const primaryProviderOpts: LLMCallOptions = {
@@ -1509,7 +1509,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       hardTimeoutMs: undefined,
       streamIdleTimeoutMs: undefined,
       timeoutMs: options.timeoutMs ?? primaryDynamicTimeoutMs,
-      onInputMeasurement: this.inputMeasurementObserver(this.primary, options, inv, 0, {
+      onInputMeasurement: this.inputMeasurementObserver(primaryCandidate, options, inv, {
         dynamicTimeoutMs: primaryDynamicTimeoutMs,
         timeoutMs: options.timeoutMs ?? primaryDynamicTimeoutMs,
       }),
@@ -1559,13 +1559,14 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             this.noteCandidateSkipped(inv, failures, fb.name, this.identityAt(i + 1, fb.name, inv.providerIds), 'provider_recovery_floor');
             continue;
           }
-          const fallbackOptions = this.withCandidateDefaults(fb, i + 1, options);
+          const fallbackCandidate = this.runtimeCandidate(inv, i + 1, fb);
+          const fallbackOptions = this.withCandidateDefaults(fallbackCandidate, options);
           const fallbackInputTokens = typeof fb.prepareInputMeter === 'function'
-            ? await this.inputTokensFor(fb, fallbackOptions, legacyEstimate)
+            ? await this.inputTokensFor(fallbackCandidate, fallbackOptions, legacyEstimate)
             : legacyEstimate();
           const fbMerged = mergeSignals(options.signal, trackBCtrl.signal);
           const fallbackDynamicTimeoutMs = computeDynamicCallTimeoutMs(
-            this.baseTimeoutFor(fb, i + 1),
+            fallbackCandidate.baseTimeoutMs,
             fallbackInputTokens,
           );
           const fbOpts: LLMCallOptions = {
@@ -1574,7 +1575,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             hardTimeoutMs: undefined,
             streamIdleTimeoutMs: undefined,
             timeoutMs: options.timeoutMs ?? fallbackDynamicTimeoutMs,
-            onInputMeasurement: this.inputMeasurementObserver(fb, options, inv, i + 1, {
+            onInputMeasurement: this.inputMeasurementObserver(fallbackCandidate, options, inv, {
               dynamicTimeoutMs: fallbackDynamicTimeoutMs,
               timeoutMs: options.timeoutMs ?? fallbackDynamicTimeoutMs,
             }),
@@ -1617,7 +1618,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       // A 胜（first content chunk）
       if (winner.winner === 'A') {
         // A 只有完整成功才获胜；context-done 时仍需要同一个 B 链接管。
-        this.observeProvider(inv, options, this.primary, false, 0);
+        this.observeProvider(inv, options, this.runtimeCandidate(inv, 0, this.primary));
         yield winner.chunk;
         let receivedDone = false;
         let primaryUsage: ProviderStreamChunk['usage'];
@@ -1742,7 +1743,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         }
 
         // Phase 1968 Step B：B 轨成功被 commit——selection 先于 yield* 响应。
-        this.observeProvider(inv, options, winner.provider, true, winner.providerIndex + 1);
+        this.observeProvider(inv, options, this.runtimeCandidate(inv, winner.providerIndex + 1, winner.provider));
         this.noteCandidateSuccess(inv, winner.provider.name, this.identityAt(winner.providerIndex + 1, winner.provider.name, inv.providerIds));
         // NEW: drain primary generator (mirror L821 double-fail template)
         await closePrimary();
@@ -1764,7 +1765,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         }
         if (bResult.winner === 'B') {
           primaryCtrl.abort();
-          this.observeProvider(inv, options, bResult.provider, true, bResult.providerIndex + 1);
+          this.observeProvider(inv, options, this.runtimeCandidate(inv, bResult.providerIndex + 1, bResult.provider));
           // Phase 1968 Step B：A 早失败终态 + B 成功 selection 均先于响应返回。
           this.noteCandidateFailure(inv, [], this.primary.name, this.identityAt(0, this.primary.name, inv.providerIds), winner.error);
           this.events.emit({
@@ -1797,7 +1798,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       const aResult = await trackAPromise;
       if (aResult.winner === 'A') {
         trackBCtrl.abort();
-        this.observeProvider(inv, options, this.primary, false, 0);
+        this.observeProvider(inv, options, this.runtimeCandidate(inv, 0, this.primary));
         yield aResult.chunk;
         let receivedDone = false;
         let primaryUsage: ProviderStreamChunk['usage'];

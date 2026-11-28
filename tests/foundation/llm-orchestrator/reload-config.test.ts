@@ -13,6 +13,7 @@ import type {
   LLMEventSink,
   LLMEvent,
   LLMResponse,
+  LLMCallOptions,
 } from '../../../src/foundation/llm-orchestrator/types.js';
 import { internalsOf, providerStatesOf, replaceProviderStates, lastSuccessProviderOf } from './test-internals.js';
 
@@ -430,10 +431,12 @@ describe('Phase 2027 selective runtime reload', () => {
     let markOldCallStarted!: () => void;
     const oldCallStarted = new Promise<void>(resolve => { markOldCallStarted = resolve; });
     let failOldCall!: (error: Error) => void;
+    const oldCalls: LLMCallOptions[] = [];
     const oldAdapter = {
       name: 'old-primary',
       model: 'old-model',
-      call: () => {
+      call: (options: LLMCallOptions) => {
+        oldCalls.push(options);
         markOldCallStarted();
         return new Promise<LLMResponse>((_resolve, reject) => { failOldCall = reject; });
       },
@@ -445,21 +448,31 @@ describe('Phase 2027 selective runtime reload', () => {
     };
     const oldInput = { ...primary, providerId: 'old-primary', model: 'old-model' };
     const newInput = { ...primary, providerId: 'new-primary', model: 'new-model' };
+    const oldCandidate = {
+      ...durableProviderCandidate(oldInput, providerEntryId('reload-old-primary')),
+      callDefaults: { timeoutMs: 1_234, temperature: 0.25 },
+    };
+    const newCandidate = {
+      ...durableProviderCandidate(newInput, providerEntryId('reload-new-primary')),
+      callDefaults: { timeoutMs: 9_876, temperature: 0.75 },
+    };
     const config = {
       ...baseConfig(sink),
-      primary: durableProviderCandidate(oldInput, providerEntryId('reload-old-primary')),
+      primary: oldCandidate,
       fallbacks: [],
       providerFactory: legacyProviderFactory(connection =>
         connection.providerId === 'old-primary' ? oldAdapter : newAdapter),
     };
     const orch = new LLMOrchestratorImpl(config);
     const oldProviderId = internalsOf(orch).providerRuntime.providerIds()[0]!;
-    const pending = orch.call({ messages: [] });
+    const pending = orch.call({
+      messages: [], temperature: 0, maxTokens: 77, model: 'bound-request-model',
+    });
     await oldCallStarted;
 
     orch.reloadConfig({
       ...config,
-      primary: durableProviderCandidate(newInput, providerEntryId('reload-new-primary')),
+      primary: newCandidate,
     });
     const newProviderId = internalsOf(orch).providerRuntime.providerIds()[0]!;
     expect(newProviderId).not.toBe(oldProviderId);
@@ -469,8 +482,19 @@ describe('Phase 2027 selective runtime reload', () => {
     expect(error).toMatchObject({
       failures: [expect.objectContaining({ providerId: oldProviderId })],
     });
+    expect(oldCalls).toHaveLength(1);
+    expect(oldCalls[0]).toMatchObject({
+      temperature: 0,
+      maxTokens: 77,
+      model: 'bound-request-model',
+      timeoutMs: 1_234,
+      callDefaults: { timeoutMs: 1_234, temperature: 0.25 },
+    });
     expect(emitted).toContainEqual(expect.objectContaining({
       type: 'call_attempt_result', outcome: 'failure', providerId: oldProviderId,
+    }));
+    expect(emitted).toContainEqual(expect.objectContaining({
+      type: 'call_selection', outcome: 'exhausted',
     }));
     const newState = providerStatesOf(orch).find(provider => provider.providerId === newProviderId);
     expect(newState).toMatchObject({ status: 'available' });
