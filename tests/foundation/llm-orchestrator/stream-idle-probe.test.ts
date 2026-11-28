@@ -1,4 +1,4 @@
-import { legacyProviderFactory } from './provider-test-fixtures.js';
+import { connection, durableProviderCandidate, legacyProviderFactory } from './provider-test-fixtures.js';
 /**
  * Stream idle probe tests (⚓4 ε ratified by phase 628)
  * Phase 637 Step A
@@ -20,6 +20,10 @@ import { LLMAuthError, LLMNetworkError, LLMRateLimitError } from '../../../src/f
  * Derivation: = streamIdleTimeoutMs=50ms / streamIdleProbeTimeoutMs=50ms（与 it 参数一致）.
  */
 const MOCK_STREAM_HOLD_MS = 50;
+
+afterEach(() => {
+  vi.useRealTimers();
+});
 
 function createMockSink() {
   const emitted: LLMEvent[] = [];
@@ -312,6 +316,92 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
 
     // failover event emitted
     expect(emitted.some((e) => e.type === 'fallback_switched')).toBe(true);
+  });
+
+  it('keeps an in-flight idle probe on the retired candidate without autonomous view timers', async () => {
+    vi.useFakeTimers();
+    const oldProbeOptions: Array<{ callDefaults?: unknown; signal?: AbortSignal }> = [];
+    let oldStreamCalls = 0;
+    let newStreamCalls = 0;
+    let newProbeCalls = 0;
+    const oldPrimary = createMockProvider(
+      'idle-old',
+      async function* (opts: { signal?: AbortSignal }) {
+        oldStreamCalls++;
+        if (oldStreamCalls === 1) {
+          yield { type: 'text_delta', delta: 'old-partial' };
+          await new Promise<void>((_, reject) => {
+            opts.signal?.addEventListener('abort', () => reject(new Error('AbortError')), { once: true });
+          });
+          yield { type: 'done' };
+        } else {
+          yield { type: 'text_delta', delta: 'old-retry' };
+          yield { type: 'done' };
+        }
+      },
+      async (opts?: { signal?: AbortSignal; callDefaults?: unknown }) => {
+        oldProbeOptions.push({ callDefaults: opts?.callDefaults, signal: opts?.signal });
+        return { content: [{ type: 'text', text: 'old-probe-ok' }], stop_reason: 'end_turn' };
+      },
+    );
+    const newPrimary = createMockProvider(
+      'idle-new',
+      async function* () {
+        newStreamCalls++;
+        yield { type: 'text_delta', delta: 'must not run' };
+        yield { type: 'done' };
+      },
+      async () => {
+        newProbeCalls++;
+        return { content: [{ type: 'text', text: 'must not run' }], stop_reason: 'end_turn' };
+      },
+    );
+    const oldDefaults = { timeoutMs: 1_000, temperature: 0.1 };
+    const oldConfig = {
+      lifecycle: { mode: 'ephemeral' as const },
+      primary: { ...durableProviderCandidate(connection('idle-old')), callDefaults: oldDefaults },
+      maxAttempts: 2,
+      retryDelayMs: 0,
+      providerFactory: legacyProviderFactory(config => config.providerId === 'idle-old' ? oldPrimary : newPrimary),
+    };
+    const service = new LLMOrchestratorImpl(oldConfig);
+    const iterator = service.stream({ messages: [], streamIdleTimeoutMs: 50, streamIdleProbeTimeoutMs: 40 });
+    try {
+      await expect(iterator.next()).resolves.toMatchObject({
+        done: false, value: { type: 'text_delta', delta: 'old-partial' },
+      });
+      expect(vi.getTimerCount()).toBe(1); // 仅旧流的 idle watchdog。
+
+      service.reloadConfig({
+        ...oldConfig,
+        primary: { ...durableProviderCandidate(connection('idle-new')), callDefaults: { timeoutMs: 9_000, temperature: 0.9 } },
+        maxAttempts: 1,
+      });
+      // reload 不给退休/活动视图新增自主 probe；仍只有原 idle watchdog。
+      expect(vi.getTimerCount()).toBe(1);
+
+      const reset = iterator.next();
+      await vi.advanceTimersByTimeAsync(50);
+      await expect(reset).resolves.toMatchObject({
+        done: false, value: { type: 'reset', provider: 'idle-old' },
+      });
+      expect(oldProbeOptions).toHaveLength(1);
+      expect(oldProbeOptions[0]!.callDefaults).toEqual(oldDefaults);
+      expect(oldProbeOptions[0]!.signal?.aborted).toBe(false);
+      expect(newProbeCalls).toBe(0);
+      expect(newStreamCalls).toBe(0);
+
+      await expect(iterator.next()).resolves.toMatchObject({
+        done: false, value: { type: 'text_delta', delta: 'old-retry' },
+      });
+      await expect(iterator.next()).resolves.toMatchObject({ done: false, value: { type: 'done' } });
+      await expect(iterator.next()).resolves.toMatchObject({ done: true });
+      expect(oldStreamCalls).toBe(2);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      await iterator.return();
+      await service.close();
+    }
   });
 
   it('stops probe immediately on user abort', async () => {

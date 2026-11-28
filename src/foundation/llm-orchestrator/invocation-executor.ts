@@ -994,18 +994,13 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     }
 
     // 有效 fallback cache 期间保持 sticky；到期后按配置顺序从 primary 重评。
-    // 候选按位置构造，重复 identity 的不同 adapter 仍各自执行一次。
-    const providers: Array<{ adapter: LLMProvider; breakerIndex: number; isFallback: boolean }> = [
-      { adapter: this.primary, breakerIndex: 0, isFallback: false },
-      ...this.fallbacks.map((adapter, index) => ({ adapter, breakerIndex: index + 1, isFallback: true })),
-    ];
-    if (decision.stickyProviderId !== undefined) {
-      const stickyIndex = providers.findIndex(provider => this.providerIds[provider.breakerIndex] === decision.stickyProviderId);
-      if (stickyIndex > 0) {
-        const [sticky] = providers.splice(stickyIndex, 1);
-        providers.unshift(sticky!);
-      }
-    }
+    // 整个顺序流只重排准入时的候选，不从活动 runtime 重新补值。
+    const candidates = inv.bound.view.candidates;
+    const orderedCandidates = decision.orderedProviderIds.map(providerId => {
+      const candidate = candidates.find(entry => entry.providerId === providerId);
+      if (!candidate) throw new Error(`admission selected unknown candidate ${providerId}`);
+      return candidate;
+    });
 
     const failures: LLMProviderFailure[] = [];
 
@@ -1016,32 +1011,30 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     // call() 与 stream() 对称（call 在 line 262 已 emit、stream 路径之前缺、本 phase 补）
     let lastFailedProviderName: string | null = null;
 
-    for (let pi = 0; pi < providers.length; pi++) {
+    for (const candidate of orderedCandidates) {
       if (options.signal?.aborted) throw makeExternalAbortError(options.signal.reason);
-      const { adapter, breakerIndex } = providers[pi];
+      const adapter = candidate.adapter;
 
       if (!adapter.stream) {
-        this.noteCandidateFailure(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), new Error('Provider does not support streaming'));
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: 'stream capability missing' };
-        lastFailedProviderName = adapter.name;
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, new Error('Provider does not support streaming'));
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: 'stream capability missing' };
+        lastFailedProviderName = candidate.name;
         continue;
       }
 
-      if (this.isRecoveryBlocking(inv, breakerIndex, limits.allowBreakerProbe)) {
+      if (this.isRecoveryBlocking(inv, candidate.ordinal, limits.allowBreakerProbe)) {
         skippedCount++;
-        this.noteCandidateSkipped(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), 'provider_recovery_floor');
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: 'Provider recovery floor not reached' };
-        lastFailedProviderName = adapter.name;
+        this.noteCandidateSkipped(inv, failures, candidate.name, candidate.providerId, 'provider_recovery_floor');
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: 'Provider recovery floor not reached' };
+        lastFailedProviderName = candidate.name;
         continue;
       }
 
       let firstChunkAnnounced = false;  // phase 686: 本 provider 内 fallback_switched 只首 chunk 一次
       let providerObservationSent = false;
 
-      // F 的显式 legacy 捕获；主候选循环仍在后续步骤迁移。
-      const requestCandidate = this.runtimeCandidate(inv, breakerIndex, adapter);
-      const candidateOptions = this.withCandidateDefaults(requestCandidate, options);
-      const candidateInputTokens = await this.inputTokensFor(requestCandidate, candidateOptions, legacyEstimate);
+      const candidateOptions = this.materializeCandidateOptions(candidate, inv.bound.effective, options);
+      const candidateInputTokens = await this.inputTokensFor(candidate, candidateOptions, legacyEstimate);
 
 
       // Retry loop (aligns with call())
@@ -1062,7 +1055,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         idleCtrl = null;
         cleanupSignal = undefined;
         try {
-          const idleMs = options.streamIdleTimeoutMs;
+          const idleMs = candidateOptions.streamIdleTimeoutMs;
           idleCtrl = idleMs ? new AbortController() : null;
           const resetIdleTimer = () => {
             if (!idleCtrl || !idleMs) return;
@@ -1070,12 +1063,12 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             idleTimer = setTimeout(() => idleCtrl!.abort(), idleMs);
           };
 
-          const merged = mergeSignals(options.signal, idleCtrl?.signal);
+          const merged = mergeSignals(candidateOptions.signal, idleCtrl?.signal);
           cleanupSignal = merged.cleanup;
           // Phase 1955 Step E：stream timeout 按输入规模动态计算；持续有 chunk 的
           // 长请求由 idle timeout 判定，不按固定 wall-clock 截断。
           const dynamicTimeoutMs = computeDynamicCallTimeoutMs(
-            requestCandidate.baseTimeoutMs,
+            candidate.baseTimeoutMs,
             candidateInputTokens,
           );
           const providerOptions: LLMCallOptions = {
@@ -1083,14 +1076,14 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             signal: merged.signal,
             hardTimeoutMs: undefined,
             streamIdleTimeoutMs: undefined,
-            timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
-            onInputMeasurement: this.inputMeasurementObserver(requestCandidate, options, inv, {
+            timeoutMs: candidateOptions.timeoutMs ?? dynamicTimeoutMs,
+            onInputMeasurement: this.inputMeasurementObserver(candidate, candidateOptions, inv, {
               dynamicTimeoutMs,
-              timeoutMs: options.timeoutMs ?? dynamicTimeoutMs,
-              ...(options.streamIdleTimeoutMs !== undefined
-                ? { streamIdleTimeoutMs: options.streamIdleTimeoutMs } : {}),
-              ...(options.streamIdleProbeTimeoutMs !== undefined
-                ? { streamIdleProbeTimeoutMs: options.streamIdleProbeTimeoutMs } : {}),
+              timeoutMs: candidateOptions.timeoutMs ?? dynamicTimeoutMs,
+              ...(candidateOptions.streamIdleTimeoutMs !== undefined
+                ? { streamIdleTimeoutMs: candidateOptions.streamIdleTimeoutMs } : {}),
+              ...(candidateOptions.streamIdleProbeTimeoutMs !== undefined
+                ? { streamIdleProbeTimeoutMs: candidateOptions.streamIdleProbeTimeoutMs } : {}),
             }),
           };
 
@@ -1101,11 +1094,11 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             // phase 686: 首 chunk yield 前 emit fallback_switched
             if (!firstChunkAnnounced) {
               firstChunkAnnounced = true;
-              if (lastFailedProviderName !== null && lastFailedProviderName !== adapter.name) {
+              if (lastFailedProviderName !== null && lastFailedProviderName !== candidate.name) {
                 this.events.emit({
                   type: 'fallback_switched',
                   from: lastFailedProviderName,
-                  to: adapter.name,
+                  to: candidate.name,
                   reason: 'failover_succeeded',
                 });
                 lastFailedProviderName = null;
@@ -1116,17 +1109,17 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               hasContent = true;
               if (!providerObservationSent) {
                 providerObservationSent = true;
-                this.observeProvider(inv, options, requestCandidate);
+                this.observeProvider(inv, candidateOptions, candidate);
               }
             }
             if (chunk.type === 'done') {
               receivedDone = true;
               if (classifyStreamDone(chunk) === 'context_exceeded') {
-                contextExceededError = this.contextDoneError(adapter.name, chunk.stopReason!);
-                this.events.emit({ type: 'context_exceeded_failover', provider: adapter.name, stopReason: chunk.stopReason! });
+                contextExceededError = this.contextDoneError(candidate.name, chunk.stopReason!);
+                this.events.emit({ type: 'context_exceeded_failover', provider: candidate.name, stopReason: chunk.stopReason! });
                 yield {
                   type: 'reset',
-                  provider: adapter.name,
+                  provider: candidate.name,
                 };
                 break; // exit inner stream loop early
               }
@@ -1142,11 +1135,11 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             this.noteCandidateFailure(
               inv,
               failures,
-              adapter.name,
-              this.identityAt(breakerIndex, adapter.name, inv.providerIds),
+              candidate.name,
+              candidate.providerId,
               contextExceededError,
             );
-            lastFailedProviderName = adapter.name;  // phase 686
+            lastFailedProviderName = candidate.name;  // phase 686
             break; // exit retry loop → outer loop continues to next provider
           }
 
@@ -1159,10 +1152,10 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           const err = error as Error;
           lastError = err;
           this.noteFailureObserved(err);
-          const isUserAbort = options.signal?.aborted;
+          const isUserAbort = candidateOptions.signal?.aborted;
           const isIdleTimeout = idleCtrl?.signal.aborted && !isUserAbort;
 
-          if (isUserAbort) throw makeExternalAbortError(options.signal?.reason);
+          if (isUserAbort) throw makeExternalAbortError(candidateOptions.signal?.reason);
 
           if (isIdleTimeout) {
             // ⚓4 ε ratified by phase 628 user binary: probe-then-decide
@@ -1170,58 +1163,58 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             // - probe success → idle 是 transient lull / retry same provider stream
             // - probe failure (network/timeout) → failover next provider
             // - probe auth/model 错 → throw user-facing reconfigure
-            const probeTimeoutMs = options.streamIdleProbeTimeoutMs ?? DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS;
+            const probeTimeoutMs = candidateOptions.streamIdleProbeTimeoutMs ?? DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS;
             this.events.emit({
               type: 'stream_idle_probe_attempted',
-              provider: adapter.name,
+              provider: candidate.name,
               timeoutMs: probeTimeoutMs,
             });
-            const probe = await this.minimalProbe(requestCandidate, probeTimeoutMs, options.signal);
-            if (options.signal?.aborted) {
+            const probe = await this.minimalProbe(candidate, probeTimeoutMs, candidateOptions.signal);
+            if (candidateOptions.signal?.aborted) {
               // user abort overrides probe result — stop immediately instead of failover/retry
-              throw makeExternalAbortError(options.signal.reason);
+              throw makeExternalAbortError(candidateOptions.signal.reason);
             }
             if (probe.ok) {
-              if (options.signal?.aborted) {
-                throw makeExternalAbortError(options.signal.reason);
+              if (candidateOptions.signal?.aborted) {
+                throw makeExternalAbortError(candidateOptions.signal.reason);
               }
               this.events.emit({
                 type: 'stream_idle_probe_succeeded',
-                provider: adapter.name,
+                provider: candidate.name,
               });
               if (hasYielded) {
                 // partial output already yielded → reset before retry
-                this.events.emit({ type: 'stream_reset', provider: adapter.name, error: 'idle_timeout_probe_retry' });
+                this.events.emit({ type: 'stream_reset', provider: candidate.name, error: 'idle_timeout_probe_retry' });
                 yield {
                   type: 'reset',
-                  provider: adapter.name,
+                  provider: candidate.name,
                 };
               }
               continue; // retry same provider stream within retry loop（复用 maxAttempts budget）
             }
             if (probe.reason === 'auth_or_model') {
-              if (options.signal?.aborted) {
-                throw makeExternalAbortError(options.signal.reason);
+              if (candidateOptions.signal?.aborted) {
+                throw makeExternalAbortError(candidateOptions.signal.reason);
               }
               if (hasYielded) {
-                this.events.emit({ type: 'stream_reset', provider: adapter.name, error: 'idle_timeout_probe_failed' });
-                yield { type: 'reset', provider: adapter.name, timeoutMs: options.streamIdleTimeoutMs };
+                this.events.emit({ type: 'stream_reset', provider: candidate.name, error: 'idle_timeout_probe_failed' });
+                yield { type: 'reset', provider: candidate.name, timeoutMs: candidateOptions.streamIdleTimeoutMs };
               }
               // probe auth/model 错 = 用户配置问题 / throw 给 caller decide
               throw probe.error;
             }
             if (hasYielded) {
-              this.events.emit({ type: 'stream_reset', provider: adapter.name, error: 'idle_timeout_probe_failed' });
-              yield { type: 'reset', provider: adapter.name, timeoutMs: options.streamIdleTimeoutMs };
+              this.events.emit({ type: 'stream_reset', provider: candidate.name, error: 'idle_timeout_probe_failed' });
+              yield { type: 'reset', provider: candidate.name, timeoutMs: candidateOptions.streamIdleTimeoutMs };
             }
             // probe network/timeout → failover next provider（既有 idle_failover 路径）
             this.events.emit({
               type: 'idle_failover_triggered',
-              provider: adapter.name,
-              ms: options.streamIdleTimeoutMs!,
+              provider: candidate.name,
+              ms: candidateOptions.streamIdleTimeoutMs!,
             });
-            lastError = new LLMTimeoutError(adapter.name, options.streamIdleTimeoutMs!);
-            lastFailedProviderName = adapter.name;  // phase 686
+            lastError = new LLMTimeoutError(candidate.name, candidateOptions.streamIdleTimeoutMs!);
+            lastFailedProviderName = candidate.name;  // phase 686
             break; // exit retry loop → outer loop continues to next provider
           }
 
@@ -1230,26 +1223,26 @@ export class LLMInvocationExecutor implements InvocationExecutor {
 
           // Mid-stream error: signal caller to discard partial state, then failover to next provider
           if (hasYielded) {
-            this.events.emit({ type: 'stream_reset', provider: adapter.name, error: err.message });
+            this.events.emit({ type: 'stream_reset', provider: candidate.name, error: err.message });
             yield {
               type: 'reset',
-              provider: adapter.name,
+              provider: candidate.name,
               ...(err instanceof LLMTimeoutError ? { timeoutMs: err.timeoutMs } : {}),
             };
-            lastFailedProviderName = adapter.name;  // phase 686
+            lastFailedProviderName = candidate.name;  // phase 686
             break; // exit retry loop → outer loop continues to next provider
           }
 
           if (classifyLLMError(err) === 'context_exceeded') {
             // 保留既有观察事件；握手失败与 done-chunk 一样结束当前候选。
-            this.events.emit({ type: 'context_exceeded_throwthrough', provider: adapter.name });
+            this.events.emit({ type: 'context_exceeded_throwthrough', provider: candidate.name });
           }
 
           // Phase 1268 Step C: stream 与 call 对称 — 握手前每次 provider 调用失败
           // 即 emit 真实 attempt/maxAttempts/retryAfterSec；不再有结束后硬编码 0 的补发。
           this.events.emit({
             type: 'provider_attempt_failed',
-            provider: adapter.name,
+            provider: candidate.name,
             attempt,
             maxAttempts: limits.maxAttempts,
             error: err.message,
@@ -1263,26 +1256,26 @@ export class LLMInvocationExecutor implements InvocationExecutor {
           const handshakeErrClass = classifyLLMError(err);
           if (getRetryAfterSec(err) !== undefined) {
             lastError = err;
-            lastFailedProviderName = adapter.name;
+            lastFailedProviderName = candidate.name;
             break;
           }
           if (handshakeErrClass === 'context_exceeded') {
             lastError = err;
-            lastFailedProviderName = adapter.name;
+            lastFailedProviderName = candidate.name;
             break;
           }
           if (handshakeErrClass === 'permanent' || handshakeErrClass === 'quota') {
-            this.events.emit({ type: 'permanent_skip_retry', provider: adapter.name, attempt, errorClass: handshakeErrClass });
+            this.events.emit({ type: 'permanent_skip_retry', provider: candidate.name, attempt, errorClass: handshakeErrClass });
             lastError = err;
-            lastFailedProviderName = adapter.name;
+            lastFailedProviderName = candidate.name;
             break; // exit retry loop → outer loop continues to next provider
           }
 
           // Don't wait after the last attempt
           if (attempt < limits.maxAttempts - 1) {
-            const backoffMs = this.computeAttemptDelayMs(attempt);
-            this.events.emit({ type: 'retry_scheduled', provider: adapter.name, attempt, maxAttempts: limits.maxAttempts, backoffMs });
-            await delay(backoffMs, options.signal);
+            const backoffMs = this.computeBackoffMs(attempt, inv.bound.effective.retryDelayMs);
+            this.events.emit({ type: 'retry_scheduled', provider: candidate.name, attempt, maxAttempts: limits.maxAttempts, backoffMs });
+            await delay(backoffMs, candidateOptions.signal);
           }
         } finally {
           // Phase 2045 Step C：每 attempt 统一在 finally 清理 idle timer 与 merged signal
@@ -1296,56 +1289,56 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       if (success && receivedDone && hasContent) {
         // breaker 与 lastSuccess 在同一候选中提交。
         // Phase 1968 Step B：selection 先于成功返回上层（本 return 即 generator 成功出口）。
-        this.noteCandidateSuccess(inv, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds));
+        this.noteCandidateSuccess(inv, candidate.name, candidate.providerId);
         return; // Success, exit generator
       }
 
       if (success && receivedDone && !hasContent) {
         // Empty done-only response: stream emitted done without any text/tool content.
         // Treat as a failure and failover to the next provider.
-        this.events.emit({ type: 'stream_reset', provider: adapter.name, error: 'empty done-only response' });
+        this.events.emit({ type: 'stream_reset', provider: candidate.name, error: 'empty done-only response' });
         yield {
           type: 'reset',
-          provider: adapter.name,
+          provider: candidate.name,
         };
         // phase 1275: breaker_opened emit 由 CircuitBreaker.onTransition 回调
         // 独占（实计数）；此处手动检查与回调判定同一状态转移、重复 emit。
-        const err = new LLMEmptyResponseError(adapter.name);
+        const err = new LLMEmptyResponseError(candidate.name);
         this.events.emit({
           type: 'provider_attempt_failed',
-          provider: adapter.name,
+          provider: candidate.name,
           attempt: 0,
           maxAttempts: 1,  // done-only 单次语义失败，不消耗 retry 预算
           error: err.message,
           errorClass: 'unknown',
           userActionHint: null,
         });
-        this.noteCandidateFailure(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), err, 'unknown');
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: err.message };
-        lastFailedProviderName = adapter.name;  // phase 686
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, err, 'unknown');
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: err.message };
+        lastFailedProviderName = candidate.name;  // phase 686
       }
 
       if (success && hasYielded && !receivedDone) {
         // Stream ended cleanly but never emitted a done chunk — truncated/interrupted stream.
         // Signal caller to discard partial state, then failover to next provider.
-        this.events.emit({ type: 'stream_reset', provider: adapter.name, error: 'stream ended without done chunk' });
+        this.events.emit({ type: 'stream_reset', provider: candidate.name, error: 'stream ended without done chunk' });
         yield {
           type: 'reset',
-          provider: adapter.name,
+          provider: candidate.name,
         };
-        const err = new LLMStreamAbortedError(adapter.name, 'stream ended without done chunk');
+        const err = new LLMStreamAbortedError(candidate.name, 'stream ended without done chunk');
         this.events.emit({
           type: 'provider_attempt_failed',
-          provider: adapter.name,
+          provider: candidate.name,
           attempt: 0,
           maxAttempts: 1,  // 截断流单次语义失败，不消耗 retry 预算
           error: err.message,
           errorClass: classifyLLMError(err),
           userActionHint: getUserActionHint(err),
         });
-        this.noteCandidateFailure(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), err);
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: err.message };
-        lastFailedProviderName = adapter.name;  // phase 686
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, err);
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: err.message };
+        lastFailedProviderName = candidate.name;  // phase 686
       }
 
       if (success && !hasYielded) {
@@ -1355,29 +1348,29 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         // Stream completed normally but produced nothing — treat as failure
         // phase 815 P1.34: 显式 pass 'unknown' / 防 half-open probe 失败时 lastFailureClass 保 stale prior class
         // （`if (errClass)` 守卫在 CircuitBreaker.onFailure 不 update lastFailureClass when errClass undefined / 修触发点不动 CB）
-        const err = new LLMEmptyResponseError(adapter.name);
+        const err = new LLMEmptyResponseError(candidate.name);
         this.events.emit({
           type: 'provider_attempt_failed',
-          provider: adapter.name,
+          provider: candidate.name,
           attempt: 0,
           maxAttempts: 1,  // 0-chunk 单次语义失败，不消耗 retry 预算
           error: err.message,
           errorClass: 'unknown',
           userActionHint: null,
         });
-        this.noteCandidateFailure(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), err, 'unknown');
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: err.message };
-        lastFailedProviderName = adapter.name;  // phase 686
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, err, 'unknown');
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: err.message };
+        lastFailedProviderName = candidate.name;  // phase 686
         // Continue to next provider
       } else if (!success && !contextExceededError) {
         // Circuit breaker: record failure（breaker_opened emit 由 onTransition 回调独占）
         // Phase 1268 Step C: 删除 provider 结束后硬编码 attempt: 0 的第二个
         // provider_attempt_failed —— 握手前逐 attempt emit（retry loop catch）已覆盖，
         // provider_failed stream chunk 保留为对调用方的不同语义信号。
-        const err = lastError ?? new LLMStreamAbortedError(adapter.name, 'no error captured');
-        this.noteCandidateFailure(inv, failures, adapter.name, this.identityAt(breakerIndex, adapter.name, inv.providerIds), err);
-        yield { type: 'provider_failed' as const, provider: adapter.name, model: adapter.model, error: err.message };
-        lastFailedProviderName = adapter.name;  // phase 686
+        const err = lastError ?? new LLMStreamAbortedError(candidate.name, 'no error captured');
+        this.noteCandidateFailure(inv, failures, candidate.name, candidate.providerId, err);
+        yield { type: 'provider_failed' as const, provider: candidate.name, model: candidate.model, error: err.message };
+        lastFailedProviderName = candidate.name;  // phase 686
         // Continue to next provider
       }
     }
