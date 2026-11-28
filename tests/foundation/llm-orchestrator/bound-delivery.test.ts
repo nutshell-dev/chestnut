@@ -13,6 +13,7 @@ import {
   type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
+import { requestKeyForCall } from '../../../src/foundation/llm-orchestrator/recovery.js';
 import type {
   ConfiguredProviderCandidate,
   LLMCallOptions,
@@ -38,6 +39,8 @@ const HEADER = 'BOUND-DELIVERY-HEADER-SENTINEL';
 const REQUEST_BODY = 'BOUND-DELIVERY-REQUEST-BODY-SENTINEL';
 const INPUT_HASH = 'c'.repeat(64);
 const OK: LLMResponse = { content: [{ type: 'text', text: 'delivered' }], stop_reason: 'end_turn' };
+const STEP_L_OWNER_STREAM_IDLE_TIMEOUT_MS = 30_000;
+const STEP_L_OWNER_STREAM_IDLE_PROBE_TIMEOUT_MS = 5_000;
 
 const dirs: string[] = [];
 const closers: Array<() => void> = [];
@@ -449,6 +452,114 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
       for (const sentinel of [SECRET, SECRET_IDENTITY, HEADER, REQUEST_BODY]) {
         expect(diskText).not.toContain(sentinel);
       }
+    } finally {
+      await owner.close();
+    }
+  });
+});
+
+
+describe('Phase 2265 Step L real recovered Stream delivery', () => {
+  it('2265-L-3-admission reload keeps the original inv att view provider and final Stream selection joined', async () => {
+    const logs = await realLogs('bound-delivery-step-l-');
+    const actualStreamProviders: string[] = [];
+    const oldDefaults = { temperature: 0.25, timeoutMs: 2_000 };
+    const newDefaults = { temperature: 0.9, timeoutMs: 9_000 };
+    const oldAdapter: LLMProvider = {
+      name: 'delivery-old', model: 'delivery-old-adapter-model',
+      prepareInputMeter: async () => meter('delivery-old'),
+      call: async () => OK,
+      stream: async function* (options) {
+        actualStreamProviders.push('delivery-old');
+        emitMeasurements(options, 'delivery-old', 'req-step-l-stream');
+        yield { type: 'text_delta' as const, delta: 'step-l-old' };
+        yield { type: 'done' as const, stopReason: 'end_turn' as const };
+      },
+    };
+    const newAdapter: LLMProvider = {
+      name: 'delivery-new', model: 'delivery-new-adapter-model',
+      call: async () => OK,
+      stream: async function* () {
+        actualStreamProviders.push('delivery-new');
+        yield { type: 'done' as const, stopReason: 'end_turn' as const };
+      },
+    };
+    const adapters = { 'delivery-old': oldAdapter, 'delivery-new': newAdapter };
+    let owner!: LLMOrchestratorImpl;
+    let reloadOnRecovery = false;
+    const events: LLMOrchestratorConfig['events'] = {
+      emit: event => {
+        logs.sink.emit(event);
+        if (reloadOnRecovery && event.type === 'recovery_attempt_admitted') {
+          owner.reloadConfig(config('delivery-new', adapters, events, logs.fs, newDefaults));
+        }
+      },
+    };
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-stream' }],
+      streamIdleTimeoutMs: STEP_L_OWNER_STREAM_IDLE_TIMEOUT_MS,
+      streamIdleProbeTimeoutMs: STEP_L_OWNER_STREAM_IDLE_PROBE_TIMEOUT_MS,
+    };
+
+    owner = new LLMOrchestratorImpl(config('delivery-old', adapters, events, logs.fs, oldDefaults));
+    try {
+      const initial = await internalsOf(owner).recoveryController.beginBound({
+        requestKey: requestKeyForCall(options), facts: { interventionIds: [] }, options,
+      });
+      if (initial.kind !== 'admitted') throw new Error('expected initial admission');
+      const first = initial.bound;
+      internalsOf(owner).recoveryController.noteFailure({
+        kind: 'management', view: internalsOf(owner).recoveryController.currentView(),
+      }, [{
+        providerId: owner.getProviderIdentities()[0]!, errorClass: 'transient',
+        message: 'step-l stream waiting', occurredAtMs: Date.now(),
+      }]);
+      await owner.close();
+
+      owner = new LLMOrchestratorImpl(config('delivery-old', adapters, events, logs.fs, oldDefaults));
+      const begin = vi.spyOn(internalsOf(owner).recoveryController, 'beginBound');
+      reloadOnRecovery = true;
+      const chunks: unknown[] = [];
+      for await (const chunk of owner.stream({
+        ...options, recoveryFacts: { interventionIds: ['step-l-stream-intervention'] },
+      })) chunks.push(chunk);
+
+      expect(chunks).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'text_delta', delta: 'step-l-old' }),
+      ]));
+      expect(actualStreamProviders).toEqual(['delivery-old']);
+      const returned = await begin.mock.results[0]!.value;
+      if (returned.kind !== 'admitted') throw new Error('expected resumed admission');
+      const laterViewId = internalsOf(owner).recoveryController.currentView().viewId;
+      expect(laterViewId).not.toBe(first.view.viewId);
+      expect(returned.bound.invocationId).toBe(first.invocationId);
+      expect(returned.bound.attemptId).toBe(first.attemptId);
+      expect(returned.bound.view).toEqual(first.view);
+      expect(returned.bound.effective).toEqual(first.effective);
+      expect(returned.bound.admission.allowBreakerProbe).toBe(true);
+
+      const disk = loadedV5(logs.fs);
+      const stored = bindingFor(disk, first.invocationId);
+      expect(stored).toMatchObject({
+        attemptId: first.attemptId,
+        binding: { kind: 'bound', viewId: first.view.viewId },
+        admission: { allowBreakerProbe: true },
+        terminal: { outcome: 'completed' },
+      });
+      const { raw, streamEvents } = await logs.read();
+      const selected = streamEvents.find(event =>
+        event.type === 'call_selection' && event.invocationId === first.invocationId);
+      expect(selected).toMatchObject({
+        attemptId: first.attemptId, outcome: 'selected', provider: 'delivery-old',
+        providerId: first.view.candidates[0]!.providerId,
+      });
+      const replay = InvocationSelectionLedger.replayJsonl(raw);
+      expect(replay.diagnostics).toEqual([]);
+      expect(replay.invocations.get(first.invocationId)).toMatchObject({
+        status: 'selected', selectedAttemptId: `${first.attemptId}:attempt:0`,
+      });
+      expect(replay.invocations.get(first.invocationId)?.attempts.get(`${first.attemptId}:attempt:0`))
+        .toMatchObject({ provider: 'delivery-old', providerId: first.view.candidates[0]!.providerId });
     } finally {
       await owner.close();
     }
