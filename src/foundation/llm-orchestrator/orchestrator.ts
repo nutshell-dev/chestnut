@@ -282,8 +282,14 @@ export class LLMOrchestratorImpl implements LLMOrchestrator, LLMOrchestratorOwne
     if (result.kind === 'failed') {
       const persistenceError = new Error('LLM instance state persistence failed during reloadConfig', { cause: result.error });
       const errors: unknown[] = [persistenceError];
-      try { this.recoveryController.publish(result); } catch (error) { errors.push(error); }
-      try { this.providerRuntime.discardPrepared(prepared); } catch (error) { errors.push(error); }
+      try { this.recoveryController.publish(result); } catch (error) {
+        // silent: retained below in the reload failure AggregateError.
+        errors.push(error);
+      }
+      try { this.providerRuntime.discardPrepared(prepared); } catch (error) {
+        // silent: retained below in the reload failure AggregateError.
+        errors.push(error);
+      }
       if (errors.length > 1) {
         throw new AggregateError(errors, 'LLM reload persistence and failure delivery both failed', { cause: persistenceError });
       }
