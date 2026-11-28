@@ -530,22 +530,29 @@ describe('Snapshot publish-case lifecycle', () => {
       const resource = scopedResource();
       const { context } = makeContext();
       const gate = deferred<PublishResult>();
-      let read: Promise<unknown> | undefined;
-      const error = await expectCaseError(context, resource, async owned => {
-        owned.startB(() => gate.promise);
-        read = owned.resultB();
-        return 'returned before delivery';
-      }, { drainMs: 20 });
-      expect(error).toBeInstanceOf(AggregateError);
-      expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
-        expect.objectContaining({ message: 'B result was not consumed' }),
-        expect.objectContaining({ message: 'Publish case body returned with pending tasks' }),
-      ]));
-      gate.resolve(RESULT);
-      expect(await read).toBe(RESULT);
-      await waitFor(() => records(runRoot).some(event => event.id === resource.retention.id
-        && event.code === 'late_settlement' && JSON.stringify(event).includes('"actor":"B"')),
-      'late B result was not persisted');
+      let read: Promise<{ ok: true; value: PublishResult } | { ok: false; error: unknown }> | undefined;
+      try {
+        const error = await expectCaseError(context, resource, async owned => {
+          owned.startB(() => gate.promise);
+          read = owned.resultB().then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          );
+          return 'returned before delivery';
+        }, { drainMs: 20 });
+        expect(error).toBeInstanceOf(AggregateError);
+        expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ message: 'B result was not consumed' }),
+          expect.objectContaining({ message: 'Publish case body returned with pending tasks' }),
+        ]));
+        gate.resolve(RESULT);
+        expect(await read).toEqual({ ok: true, value: RESULT });
+        await waitFor(() => lateRecord(runRoot, resource.retention.id, 'B', 2) !== undefined,
+          'late B result was not persisted');
+      } finally {
+        gate.resolve(RESULT);
+        await read;
+      }
     });
   });
 
@@ -639,37 +646,91 @@ describe('Snapshot publish-case lifecycle', () => {
       const execGate = deferred<ExecResult>();
       const execResource = scopedResource();
       const execContext = makeContext();
-      await expectPendingCaseError(execContext.context, execContext.hooks, execResource, async owned => {
-        await owned.exec('git', ['status'], { cwd: owned.dir });
-      }, { startExec: fakeStartExec(execGate.promise), drainMs: 20 });
-      execGate.resolve({ output: '', stdout: '', exitCode: 0 });
-      await waitFor(() => lateRecord(runRoot, execResource.retention.id, 'exec', 2) !== undefined,
-        'late exec was not recorded for its scope/task');
+      try {
+        await expectPendingCaseError(execContext.context, execContext.hooks, execResource, async owned => {
+          await owned.exec('git', ['status'], { cwd: owned.dir });
+        }, { startExec: fakeStartExec(execGate.promise), drainMs: 20 });
+        execGate.resolve({ output: '', stdout: '', exitCode: 0 });
+        await waitFor(() => lateRecord(runRoot, execResource.retention.id, 'exec', 2) !== undefined,
+          'late exec was not recorded for its scope/task');
+      } finally {
+        execGate.resolve({ output: '', stdout: '', exitCode: 0 });
+      }
 
       const bodyGate = deferred<void>();
       const bodyResource = scopedResource();
       const bodyContext = makeContext();
-      const bodyError = await expectPendingCaseError(bodyContext.context, bodyContext.hooks, bodyResource, async () => {
-        await bodyGate.promise;
-      }, { drainMs: 20 });
-      expect(bodyError).toBeInstanceOf(AggregateError);
-      expect((bodyError as AggregateError).errors).toEqual(expect.arrayContaining([
-        expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
-      ]));
-      bodyGate.resolve();
-      await waitFor(() => lateRecord(runRoot, bodyResource.retention.id, 'body', 1) !== undefined,
-        'late body was not recorded for its scope/task');
+      try {
+        const bodyError = await expectPendingCaseError(
+          bodyContext.context, bodyContext.hooks, bodyResource, async () => { await bodyGate.promise; },
+          { drainMs: 20 },
+        );
+        expect(bodyError).toBeInstanceOf(AggregateError);
+        expect((bodyError as AggregateError).errors).toEqual(expect.arrayContaining([
+          expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
+        ]));
+        bodyGate.resolve();
+        await waitFor(() => lateRecord(runRoot, bodyResource.retention.id, 'body', 1) !== undefined,
+          'late body was not recorded for its scope/task');
+      } finally {
+        bodyGate.resolve();
+      }
 
       const bGate = deferred<PublishResult>();
       const bResource = scopedResource();
       const bContext = makeContext();
-      await expectPendingCaseError(bContext.context, bContext.hooks, bResource, async owned => {
-        owned.startB(() => bGate.promise);
-        await owned.resultB();
-      }, { drainMs: 20 });
-      bGate.resolve(RESULT);
-      await waitFor(() => lateRecord(runRoot, bResource.retention.id, 'B', 2) !== undefined,
-        'late B was not recorded for its scope/task');
+      try {
+        await expectPendingCaseError(bContext.context, bContext.hooks, bResource, async owned => {
+          owned.startB(() => bGate.promise);
+          await owned.resultB();
+        }, { drainMs: 20 });
+        bGate.resolve(RESULT);
+        await waitFor(() => lateRecord(runRoot, bResource.retention.id, 'B', 2) !== undefined,
+          'late B was not recorded for its scope/task');
+      } finally {
+        bGate.resolve(RESULT);
+      }
+    });
+  });
+
+  it('G03 persists a late B rejection with both top-level and task error details', async () => {
+    await withHost(async ({ runRoot }) => {
+      const resource = scopedResource();
+      const { context } = makeContext();
+      const gate = deferred<PublishResult>();
+      const lateError = new Error('B late failure evidence');
+      let read: Promise<{ ok: true; value: PublishResult } | { ok: false; error: unknown }> | undefined;
+      try {
+        const error = await expectCaseError(context, resource, async owned => {
+          owned.startB(() => gate.promise);
+          read = owned.resultB().then(
+            value => ({ ok: true as const, value }),
+            error => ({ ok: false as const, error }),
+          );
+          return 'returned before B failure';
+        }, { drainMs: CONTROLLED_PROMISE_DRAIN_MS });
+        expect(error).toBeInstanceOf(AggregateError);
+        gate.reject(lateError);
+        expect(await read).toEqual({ ok: false, error: lateError });
+        await waitFor(() => lateRecord(runRoot, resource.retention.id, 'B', 2) !== undefined,
+          'late B rejection was not persisted for its scope/task');
+        const late = lateRecord(runRoot, resource.retention.id, 'B', 2);
+        expect(late).toMatchObject({
+          error: { name: 'Error', message: lateError.message },
+          evidence: {
+            late: true,
+            task: {
+              id: 2,
+              actor: 'B',
+              status: 'rejected',
+              error: { $ref: '$.error' },
+            },
+          },
+        });
+      } finally {
+        gate.reject(lateError);
+        await read;
+      }
     });
   });
 
@@ -703,11 +764,12 @@ describe('Snapshot publish-case lifecycle', () => {
         expect(call?.[0]).toBe('Failed to persist late publish-case settlement');
         const evidence = call?.[1] as {
           recording: unknown;
-          task: { id: number; actor: string; identity: ExecutionIdentity };
+          task: { id: number; actor: string; identity: ExecutionIdentity; error: unknown };
           previous: { scopeId: string };
         };
         expect(evidence.recording).toBe(recording);
         expect(evidence.task).toMatchObject({ id: 2, actor: 'exec', identity: IDENTITY });
+        expect(evidence.task.error).toBe(lateError);
         expect(evidence.previous.scopeId).toBe(original.retention.id);
       } finally {
         gate.resolve({ output: '', stdout: '', exitCode: 0 });
@@ -735,20 +797,24 @@ describe('Snapshot publish-case lifecycle', () => {
         const resource = scopedResource();
         const { context, hooks } = makeContext();
         let rawError: unknown;
-        const error = await expectPendingCaseError(context, hooks, resource, async owned => {
-          try { await owned.exec('git', ['update-ref'], { cwd: owned.dir }); }
-          catch (caught) { rawError = caught; }
-        }, { startExec: fakeStartExec(gate.promise), drainMs: 20 });
-        expect(rawError).toBeUndefined();
-        const lateBefore = records(runRoot).filter(event => event.code === 'late_settlement').length;
-        gate.reject(primary);
-        await waitFor(() => records(runRoot).filter(event => event.code === 'late_settlement').length >= lateBefore + 2,
-          'late exec and body rejection were not recorded');
-        expect(rawError).toBe(primary);
-        expect(error).toBeInstanceOf(AggregateError);
-        expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
-          expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
-        ]));
+        try {
+          const error = await expectPendingCaseError(context, hooks, resource, async owned => {
+            try { await owned.exec('git', ['update-ref'], { cwd: owned.dir }); }
+            catch (caught) { rawError = caught; }
+          }, { startExec: fakeStartExec(gate.promise), drainMs: 20 });
+          expect(rawError).toBeUndefined();
+          const lateBefore = records(runRoot).filter(event => event.code === 'late_settlement').length;
+          gate.reject(primary);
+          await waitFor(() => records(runRoot).filter(event => event.code === 'late_settlement').length >= lateBefore + 2,
+            'late exec and body rejection were not recorded');
+          expect(rawError).toBe(primary);
+          expect(error).toBeInstanceOf(AggregateError);
+          expect((error as AggregateError).errors).toEqual(expect.arrayContaining([
+            expect.objectContaining({ message: 'Publish case drain deadline exceeded' }),
+          ]));
+        } finally {
+          gate.resolve({ output: '', stdout: '', exitCode: 0 });
+        }
       }
     });
   });
