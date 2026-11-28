@@ -1,7 +1,14 @@
 import { writeFile, rm } from 'node:fs/promises';
+import { writeFileSync, rmSync } from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { waitForPathExists, waitForPathGone } from './wait-for-file.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  waitForAnyFile,
+  waitForCompleteFile,
+  waitForPathExists,
+  waitForPathGone,
+} from './wait-for-file.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from './test-timeouts.js';
 import type {
   WatcherErrorContext,
   WatcherFactory,
@@ -19,7 +26,7 @@ interface WatchHarness {
   created: Promise<void>;
 }
 
-function createWatchHarness(): WatchHarness {
+function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): WatchHarness {
   let callback: ((event: WatchEvent) => void) | undefined;
   let onError: ((error: Error, context: WatcherErrorContext) => void) | undefined;
   let onReady: (() => void) | undefined;
@@ -37,14 +44,15 @@ function createWatchHarness(): WatchHarness {
   });
 
   return {
-    factory: (_watchPath, nextCallback, options) => {
+    factory: (_watchPath, nextCallback, watcherOptions) => {
       callback = nextCallback;
-      onError = options?.onError;
-      onReady = options?.onReady;
+      onError = watcherOptions?.onError;
+      onReady = watcherOptions?.onReady;
       resolveCreated?.();
       return {
         close: () => {
           closeCount++;
+          if ('syncCloseError' in harnessOptions) throw harnessOptions.syncCloseError;
           return closePromise;
         },
         isActive: () => true,
@@ -361,7 +369,9 @@ describe('watch barrier normal behavior', () => {
     const targetPath = path.join(tempDir, 'already.txt');
     await writeFile(targetPath, 'x');
 
-    await waitForPathExists(targetPath, 5000, { watcherFactory: harness.factory });
+    const factory = vi.fn(harness.factory);
+    await waitForPathExists(targetPath, 5000, { watcherFactory: factory });
+    expect(factory).not.toHaveBeenCalled();
     expect(harness.closeCalls()).toBe(0);
   });
 
@@ -369,7 +379,9 @@ describe('watch barrier normal behavior', () => {
     const harness = createWatchHarness();
     const targetPath = path.join(tempDir, 'already-gone.txt');
 
-    await waitForPathGone(targetPath, 5000, { watcherFactory: harness.factory });
+    const factory = vi.fn(harness.factory);
+    await waitForPathGone(targetPath, 5000, { watcherFactory: factory });
+    expect(factory).not.toHaveBeenCalled();
     expect(harness.closeCalls()).toBe(0);
   });
 });
@@ -377,3 +389,262 @@ describe('watch barrier normal behavior', () => {
 function settledOrPending(settled: boolean): 'settled' | 'pending' {
   return settled ? 'settled' : 'pending';
 }
+
+
+type PathWaitKind = 'Exists' | 'Gone';
+type WaitKind = PathWaitKind | 'CompleteFile' | 'AnyFile';
+
+const WAIT_KINDS: readonly WaitKind[] = ['CompleteFile', 'AnyFile', 'Exists', 'Gone'];
+const PATH_WAIT_KINDS: readonly PathWaitKind[] = ['Exists', 'Gone'];
+const CONTROLLED_MICROTASK_DRAIN_LIMIT = 8; // 足够执行一次终结；有界 drain 防止缺陷变体占死 worker。
+const INDEPENDENT_TIMER_DELAY_MS = 0; // time-fixture: fake timer 立即推进，验证失败收束后事件循环仍可用。
+
+function startWait(kind: WaitKind, root: string, watcherFactory: WatcherFactory): Promise<unknown> {
+  switch (kind) {
+    case 'CompleteFile':
+      return waitForCompleteFile(path.join(root, 'missing.txt'), /complete/, WAIT_FOR_DEFAULT_BUDGET_MS, {
+        watcherFactory,
+      });
+    case 'AnyFile':
+      return waitForAnyFile(root, (filename) => filename.endsWith('.txt'), WAIT_FOR_DEFAULT_BUDGET_MS, {
+        watcherFactory,
+      });
+    case 'Exists':
+      return waitForPathExists(path.join(root, 'missing.txt'), WAIT_FOR_DEFAULT_BUDGET_MS, {
+        watcherFactory,
+      });
+    case 'Gone':
+      return waitForPathGone(path.join(root, 'present.txt'), WAIT_FOR_DEFAULT_BUDGET_MS, {
+        watcherFactory,
+      });
+  }
+}
+
+function pathTarget(root: string, kind: PathWaitKind): string {
+  return path.join(root, kind === 'Exists' ? 'missing.txt' : 'present.txt');
+}
+
+async function prepareGoneTarget(kind: WaitKind, root: string): Promise<void> {
+  if (kind === 'Gone') await writeFile(pathTarget(root, kind), 'present');
+}
+
+async function emitPathSuccess(kind: PathWaitKind, targetPath: string, harness: WatchHarness): Promise<void> {
+  if (kind === 'Exists') {
+    await writeFile(targetPath, 'ready');
+    harness.emit({ type: 'add', path: targetPath });
+  } else {
+    await rm(targetPath, { force: true });
+    harness.emit({ type: 'unlink', path: targetPath });
+  }
+}
+
+function drainControlledMicrotasks(queue: Array<() => void>): number {
+  let drained = 0;
+  while (queue.length > 0 && drained < CONTROLLED_MICROTASK_DRAIN_LIMIT) {
+    queue.shift()?.();
+    drained++;
+  }
+  return drained;
+}
+
+function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => { throw new Error('expected wait to reject'); },
+    (error: unknown) => error,
+  );
+}
+
+describe('watcher construction failure lifecycle', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await createTrackedTempDir('wf-construction-');
+  });
+
+  afterEach(async () => {
+    await cleanupTempDir(tempDir);
+  });
+
+  for (const kind of WAIT_KINDS) {
+    it(`B01/B05 ${kind}: factory throw rejects identically, clears timers, and leaves timers usable`, async () => {
+      vi.useFakeTimers();
+      const factoryError = new Error(`${kind} factory failed`);
+      let factoryCalls = 0;
+      let notifyFactoryEntered!: () => void;
+      const factoryEntered = new Promise<void>((resolve) => {
+        notifyFactoryEntered = resolve;
+      });
+      const factory: WatcherFactory = () => {
+        factoryCalls++;
+        notifyFactoryEntered();
+        throw factoryError;
+      };
+
+      try {
+        await prepareGoneTarget(kind, tempDir);
+        const initialTimerCount = vi.getTimerCount();
+        const observed = rejectionOf(startWait(kind, tempDir, factory));
+        await factoryEntered;
+
+        expect(await observed).toBe(factoryError);
+        expect(factoryCalls).toBe(1);
+        expect(vi.getTimerCount()).toBe(initialTimerCount);
+
+        let independentTimerRan = false;
+        setTimeout(() => { independentTimerRan = true; }, INDEPENDENT_TIMER_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(independentTimerRan).toBe(true);
+      } finally {
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+  }
+
+  for (const kind of PATH_WAIT_KINDS) {
+    it(`B02/B05 ${kind}: synchronous onError then factory throw preserves both errors without microtask retries`, async () => {
+      vi.useFakeTimers();
+      const microtasks: Array<() => void> = [];
+      const queueSpy = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((callback) => {
+        microtasks.push(callback);
+      });
+      const watchError = new Error(`${kind} synchronous watch failure`);
+      const factoryError = new Error(`${kind} factory failure after onError`);
+      let notifyFactoryEntered!: () => void;
+      const factoryEntered = new Promise<void>((resolve) => {
+        notifyFactoryEntered = resolve;
+      });
+      const factory: WatcherFactory = (_watchPath, _callback, options) => {
+        options?.onError?.(watchError, 'watch');
+        notifyFactoryEntered();
+        throw factoryError;
+      };
+
+      try {
+        await prepareGoneTarget(kind, tempDir);
+        const observed = rejectionOf(startWait(kind, tempDir, factory));
+        await factoryEntered;
+        drainControlledMicrotasks(microtasks);
+        expect(microtasks).toHaveLength(0);
+        queueSpy.mockRestore();
+
+        const rejection = await observed;
+        expect(rejection).toBeInstanceOf(AggregateError);
+        expect((rejection as AggregateError).errors).toEqual([watchError, factoryError]);
+        expect((rejection as AggregateError).errors[0]).toBe(watchError);
+        expect((rejection as AggregateError).errors[1]).toBe(factoryError);
+        expect(vi.getTimerCount()).toBe(0);
+
+        let nativeMicrotaskRan = false;
+        queueMicrotask(() => { nativeMicrotaskRan = true; });
+        await Promise.resolve();
+        expect(nativeMicrotaskRan).toBe(true);
+      } finally {
+        microtasks.length = 0;
+        queueSpy.mockRestore();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+
+    it(`B03/B05 ${kind}: synchronous onReady success cannot overwrite a later factory failure`, async () => {
+      vi.useFakeTimers();
+      const microtasks: Array<() => void> = [];
+      const queueSpy = vi.spyOn(globalThis, 'queueMicrotask').mockImplementation((callback) => {
+        microtasks.push(callback);
+      });
+      const factoryError = new Error(`${kind} factory failure after onReady`);
+      const invisibleClose = vi.fn().mockResolvedValue(undefined);
+      const invisibleWatcher = {
+        close: invisibleClose,
+        isActive: () => true,
+        getPath: () => 'unreturned watcher',
+      };
+      let notifyFactoryEntered!: () => void;
+      const factoryEntered = new Promise<void>((resolve) => {
+        notifyFactoryEntered = resolve;
+      });
+      const targetPath = pathTarget(tempDir, kind);
+      const factory: WatcherFactory = (_watchPath, _callback, options) => {
+        if (!invisibleWatcher.isActive()) throw new Error('inactive invisible watcher fixture');
+        if (kind === 'Exists') writeFileSync(targetPath, 'ready');
+        else rmSync(targetPath, { force: true });
+        options?.onReady?.();
+        notifyFactoryEntered();
+        throw factoryError;
+      };
+
+      try {
+        await prepareGoneTarget(kind, tempDir);
+        const observed = rejectionOf(startWait(kind, tempDir, factory));
+        await factoryEntered;
+        await Promise.resolve();
+        await Promise.resolve();
+        drainControlledMicrotasks(microtasks);
+        expect(microtasks).toHaveLength(0);
+        queueSpy.mockRestore();
+
+        expect(await observed).toBe(factoryError);
+        expect(invisibleClose).not.toHaveBeenCalled();
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        microtasks.length = 0;
+        queueSpy.mockRestore();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+  }
+});
+
+
+describe('B06 Path close synchronous and asynchronous failure identity', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await createTrackedTempDir('wf-close-failure-');
+  });
+
+  afterEach(async () => {
+    await cleanupTempDir(tempDir);
+  });
+
+  for (const kind of PATH_WAIT_KINDS) {
+    for (const closeMode of ['throw', 'reject'] as const) {
+      for (const hasPrimaryError of [false, true]) {
+        it(`${kind}: ${closeMode} close error is ${hasPrimaryError ? 'aggregated after the watch error' : 'preserved alone'}`, async () => {
+          const closeError = new Error(`${kind} close ${closeMode} failure`);
+          const watchError = new Error(`${kind} primary watch failure`);
+          const harness = createWatchHarness(
+            closeMode === 'throw' ? { syncCloseError: closeError } : {},
+          );
+          const targetPath = pathTarget(tempDir, kind);
+          await prepareGoneTarget(kind, tempDir);
+
+          const observed = rejectionOf(
+            startWait(kind, tempDir, harness.factory),
+          );
+          try {
+            await harness.created;
+            if (hasPrimaryError) harness.emitError(watchError);
+            else await emitPathSuccess(kind, targetPath, harness);
+            if (closeMode === 'reject') harness.releaseClose(closeError);
+
+            const rejection = await observed;
+            if (hasPrimaryError) {
+              expect(rejection).toBeInstanceOf(AggregateError);
+              expect((rejection as AggregateError).errors).toHaveLength(2);
+              expect((rejection as AggregateError).errors[0]).toBe(watchError);
+              expect((rejection as AggregateError).errors[1]).toBe(closeError);
+            } else {
+              expect(rejection).toBe(closeError);
+            }
+            expect(harness.closeCalls()).toBe(1);
+          } finally {
+            harness.releaseClose();
+          }
+        });
+      }
+    }
+  }
+});
