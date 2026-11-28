@@ -37,6 +37,7 @@ import {
   scanTestTimeBudgets,
 } from '../../scripts/test-time-budget-audit.mjs';
 import { createTypeScriptSourceReader } from './source-reader.js';
+import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 const readTestSources = createTypeScriptSourceReader(path.resolve(__dirname, '..'));
 
@@ -976,6 +977,55 @@ describe('test-time-budget-invariant', () => {
 
     expect(detectMagicTestTimeBudgets(source)).toEqual([]);
   });
+
+  it.each(['streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs'])(
+    'detects %s fields through both direct AST and directory entry', field => {
+      const root = createTrackedTempDirSync('time-budget-idle-field-');
+      try {
+        fsSync.mkdirSync(path.join(root, 'tests'));
+        const source = `const options = { ${field}: 50 };`;
+        fsSync.writeFileSync(path.join(root, 'tests', 'sample.ts'), source);
+
+        expect(detectMagicTestTimeBudgets(source).map(hit => hit.shape))
+          .toEqual([`time-field:${field}`]);
+        expect(scanTestTimeBudgets(root).map(hit => hit.shape))
+          .toEqual([`time-field:${field}`]);
+      } finally {
+        cleanupTempDirSync(root);
+      }
+    },
+  );
+
+  it.each(['streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs'])(
+    'detects %s helper defaults through both direct AST and directory entry', field => {
+      const root = createTrackedTempDirSync('time-budget-idle-default-');
+      try {
+        fsSync.mkdirSync(path.join(root, 'tests'));
+        const source = `function f(${field} = 50) { return ${field}; }`;
+        fsSync.writeFileSync(path.join(root, 'tests', 'sample.ts'), source);
+
+        expect(detectMagicTestTimeBudgets(source).map(hit => hit.shape))
+          .toEqual([`helper-default:${field}`]);
+        expect(scanTestTimeBudgets(root).map(hit => hit.shape))
+          .toEqual([`helper-default:${field}`]);
+      } finally {
+        cleanupTempDirSync(root);
+      }
+    },
+  );
+
+  it.each(['streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs'])(
+    'accepts owned %s budgets, sentinels and explicit fixtures', field => {
+      const sources = [
+        `const BUDGET_MS = 50; const options = { ${field}: BUDGET_MS };`,
+        `const options = { ${field}: 0 };`,
+        `const options = { ${field}: 1 };`,
+        `const payload = { ${field}: 50 }; // time-fixture: persisted data`,
+      ];
+
+      for (const source of sources) expect(detectMagicTestTimeBudgets(source)).toEqual([]);
+    },
+  );
 
   it('has no unowned numeric time budgets in the test tree', () => {
     const violations = scanTestTimeBudgets(REPO_ROOT);
