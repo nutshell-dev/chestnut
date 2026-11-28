@@ -57,6 +57,8 @@ const VI_MOCK_FILES = [
   // detect-unclean-exit remains isolated because it mocks global 'fs'.
   'tests/assembly/invariants.test.ts',
   'tests/assembly/detect-unclean-exit.test.ts',
+  // Phase 2267 Step D: partial L1/L2 module mocks around the real assembly path.
+  'tests/assembly/llm-configuration-apply.integration.test.ts',
   // phase 1421: tests/cli/already-running-sentinel.test.ts moved to fast project
   // — daemon command bodies extracted with DI seam; tests no longer need vi.mock.
   'tests/core/agent-executor/maxsteps-default.test.ts',  // phase 221: vi.mock DEFAULT_MAX_STEPS → 5 (was 23s/run)

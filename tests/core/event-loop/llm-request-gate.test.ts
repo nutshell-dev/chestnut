@@ -82,6 +82,49 @@ function makeHarness(overrides: Partial<FileSystem> = {}) {
 }
 
 describe('Phase 2056 LLM request gate release facts', () => {
+  it('releases an initialized loop exactly once for a changed 16 hex recovery revision', async () => {
+    const previousRevision = '0123456789abcdef';
+    const appliedRevision = 'fedcba9876543210';
+    expect(previousRevision).toMatch(/^[0-9a-f]{16}$/);
+    expect(appliedRevision).toMatch(/^[0-9a-f]{16}$/);
+    const harness = makeHarness();
+    await harness.loop.initialize();
+    const state = blockedState();
+    state.releaseBaseline = { ...structuredClone(BASELINE), configurationRevision: previousRevision };
+    await harness.enter(state);
+    harness.facts.configurationRevision = appliedRevision;
+    harness.consumePendingControls.mockResolvedValue({ consumed: 1, configRevision: appliedRevision });
+
+    expect(await harness.check()).toMatchObject({
+      kind: 'released',
+      releaseFact: { kind: 'config_applied', revision: appliedRevision },
+    });
+    expect(fsNative.existsSync(harness.statePath)).toBe(false);
+    expect(harness.consumePendingControls).toHaveBeenCalledTimes(1);
+
+    expect(await harness.check()).toEqual({ kind: 'open', fingerprint: 'fingerprint-1' });
+    expect(harness.consumePendingControls).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps initialize startup cleanup separate from config_applied release evidence', async () => {
+    const harness = makeHarness();
+    const state = blockedState();
+    state.releaseBaseline = { ...structuredClone(BASELINE), configurationRevision: '0123456789abcdef' };
+    fsNative.mkdirSync(path.dirname(harness.statePath), { recursive: true });
+    fsNative.writeFileSync(harness.statePath, JSON.stringify(state));
+    harness.facts.configurationRevision = 'fedcba9876543210';
+    harness.consumePendingControls.mockResolvedValue({
+      consumed: 1,
+      configRevision: harness.facts.configurationRevision,
+    });
+
+    await harness.loop.initialize();
+
+    expect(fsNative.existsSync(harness.statePath)).toBe(false);
+    expect(await harness.check()).toEqual({ kind: 'open', fingerprint: 'fingerprint-1' });
+    expect(harness.consumePendingControls).not.toHaveBeenCalled();
+  });
+
   it('keeps an unchanged config/fingerprint blocked and does not release a replayed revision', async () => {
     const harness = makeHarness();
     await harness.enter();
