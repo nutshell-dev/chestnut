@@ -10,44 +10,64 @@ import {
 
 const WAIT_FOR_FILE_DEFAULT_POLL_MS = 100; // 未传 pollIntervalMs 时使用固定 100ms 轮询兜底。
 
+type WaitOutcome<T> =
+  | { kind: 'success'; value: T }
+  | { kind: 'failure'; error: unknown };
+
+type ConstructionState = 'constructing' | 'ready' | 'failed';
+
+const combineErrors = (errors: unknown[]): unknown =>
+  errors.length === 1 ? errors[0] : new AggregateError(errors, 'wait lifecycle failed');
+
 interface PathWatcherWaitOptions {
   watcherFactory?: WatcherFactory;
 }
 
 interface PathWatcherSettler {
-  request(primaryError?: Error): void;
+  request(outcome: WaitOutcome<void>): void;
   setWatcher(watcher: Watcher): void;
+  constructionFailed(error: unknown): void;
 }
 
 function createPathWatcherSettler(
   resolve: () => void,
-  reject: (err: Error) => void,
+  reject: (err: unknown) => void,
   timer: ReturnType<typeof setTimeout>,
 ): PathWatcherSettler {
-  let settleRequested = false;
-  let primaryError: Error | undefined;
+  let outcome: WaitOutcome<void> | undefined;
+  let construction: ConstructionState = 'constructing';
   let watcher: Watcher | undefined;
+  let scheduled = false;
+  let closing = false;
 
   const finalize = (): void => {
-    const handle = watcher;
-    if (!handle) {
-      queueMicrotask(finalize);
+    scheduled = false;
+    const capturedOutcome = outcome;
+    if (!capturedOutcome || closing) return;
+
+    if (construction === 'failed') {
+      closing = true;
+      if (capturedOutcome.kind === 'failure') reject(capturedOutcome.error);
       return;
     }
+    if (construction !== 'ready') return;
+
+    const handle = watcher;
+    if (!handle) return;
+    closing = true;
     clearTimeout(timer);
-    const capturedPrimary = primaryError;
-    handle
-      .close()
+    void Promise.resolve()
+      .then(() => handle.close())
       .then(
         () => {
-          if (capturedPrimary) reject(capturedPrimary);
+          if (capturedOutcome.kind === 'failure') reject(capturedOutcome.error);
           else resolve();
         },
-        (cleanupError: Error) => {
-          if (capturedPrimary) {
+        (cleanupError: unknown) => {
+          if (capturedOutcome.kind === 'failure') {
             reject(
               new AggregateError(
-                [capturedPrimary, cleanupError],
+                [capturedOutcome.error, cleanupError],
                 'path watcher barrier and cleanup both failed',
               ),
             );
@@ -55,21 +75,33 @@ function createPathWatcherSettler(
             reject(cleanupError);
           }
         },
-      )
-      .catch((unexpected: unknown) => {
-        reject(unexpected instanceof Error ? unexpected : new Error(String(unexpected)));
-      });
+      );
+  };
+
+  const scheduleFinalizeIfReady = (): void => {
+    if (!outcome || scheduled || closing || construction === 'constructing') return;
+    scheduled = true;
+    queueMicrotask(finalize);
   };
 
   return {
-    request(err?: Error): void {
-      if (settleRequested) return;
-      settleRequested = true;
-      primaryError = err;
-      queueMicrotask(finalize);
+    request(nextOutcome): void {
+      if (outcome) return;
+      outcome = nextOutcome;
+      clearTimeout(timer);
+      scheduleFinalizeIfReady();
     },
-    setWatcher(handle: Watcher): void {
+    setWatcher(handle): void {
       watcher = handle;
+      construction = 'ready';
+      scheduleFinalizeIfReady();
+    },
+    constructionFailed(error): void {
+      const errors = outcome?.kind === 'failure' ? [outcome.error, error] : [error];
+      outcome = { kind: 'failure', error: combineErrors(errors) };
+      construction = 'failed';
+      clearTimeout(timer);
+      scheduleFinalizeIfReady();
     },
   };
 }
@@ -139,13 +171,20 @@ export async function waitForCompleteFile(
 
     // Optional watcher as low-latency event source; polling is the safety net.
     if (opts?.watcherFactory) {
-      watcher = opts.watcherFactory(
-        filePath,
-        (event) => {
-          if (event.type === 'add' || event.type === 'change') void tryRead();
-        },
-        { persistent: false, stability: 'immediate' },
-      );
+      try {
+        watcher = opts.watcherFactory(
+          filePath,
+          (event) => {
+            if (event.type === 'add' || event.type === 'change') void tryRead();
+          },
+          { persistent: false, stability: 'immediate' },
+        );
+      } catch (error) {
+        resolved = true;
+        cleanup();
+        reject(error);
+        return;
+      }
     }
 
     pollInterval = setInterval(() => { void tryRead(); }, pollMs);
@@ -192,47 +231,54 @@ export async function waitForPathExists(
     const tryAccess = async (): Promise<void> => {
       try {
         await access(targetPath);
-        settler.request();
+        settler.request({ kind: 'success', value: undefined });
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') settler.request(e as Error);
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+          settler.request({ kind: 'failure', error: e });
+        }
       }
     };
 
     let settler!: PathWatcherSettler;
     const timer = setTimeout(
       () =>
-        settler.request(
-          new Error(`waitForPathExists timeout: ${targetPath} did not appear in ${timeoutMs}ms`),
-        ),
+        settler.request({
+          kind: 'failure',
+          error: new Error(`waitForPathExists timeout: ${targetPath} did not appear in ${timeoutMs}ms`),
+        }),
       timeoutMs,
     );
 
     settler = createPathWatcherSettler(resolve, reject, timer);
 
-    const watcher = factory(
-      parentDir,
-      (event) => {
-        if (event.type === 'add' || event.type === 'addDir' || event.type === 'change') {
-          if (path.basename(event.path) === targetName || event.path === targetPath) {
-            void tryAccess();
-          } else if (event.type === 'change' && event.path === parentDir) {
-            void tryAccess();
+    try {
+      const watcher = factory(
+        parentDir,
+        (event) => {
+          if (event.type === 'add' || event.type === 'addDir' || event.type === 'change') {
+            if (path.basename(event.path) === targetName || event.path === targetPath) {
+              void tryAccess();
+            } else if (event.type === 'change' && event.path === parentDir) {
+              void tryAccess();
+            }
           }
-        }
-      },
-      {
-        persistent: false,
-        stability: 'immediate',
-        recursive: false,
-        onReady: () => {
-          void tryAccess();
         },
-        onError: (err: Error, context: WatcherErrorContext) => {
-          if (context === 'watch') settler.request(err);
+        {
+          persistent: false,
+          stability: 'immediate',
+          recursive: false,
+          onReady: () => {
+            void tryAccess();
+          },
+          onError: (err: Error, context: WatcherErrorContext) => {
+            if (context === 'watch') settler.request({ kind: 'failure', error: err });
+          },
         },
-      },
-    );
-    settler.setWatcher(watcher);
+      );
+      settler.setWatcher(watcher);
+    } catch (error) {
+      settler.constructionFailed(error);
+    }
   });
 }
 
@@ -265,46 +311,54 @@ export async function waitForPathGone(
       try {
         await access(targetPath);
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === 'ENOENT') settler.request();
-        else settler.request(e as Error);
+        if ((e as NodeJS.ErrnoException).code === 'ENOENT') {
+          settler.request({ kind: 'success', value: undefined });
+        } else {
+          settler.request({ kind: 'failure', error: e });
+        }
       }
     };
 
     let settler!: PathWatcherSettler;
     const timer = setTimeout(
       () =>
-        settler.request(
-          new Error(`waitForPathGone timeout: ${targetPath} still exists after ${timeoutMs}ms`),
-        ),
+        settler.request({
+          kind: 'failure',
+          error: new Error(`waitForPathGone timeout: ${targetPath} still exists after ${timeoutMs}ms`),
+        }),
       timeoutMs,
     );
 
     settler = createPathWatcherSettler(resolve, reject, timer);
 
-    const watcher = factory(
-      parentDir,
-      (event) => {
-        if (event.type === 'unlink' || event.type === 'unlinkDir') {
-          if (path.basename(event.path) === targetName || event.path === targetPath) {
+    try {
+      const watcher = factory(
+        parentDir,
+        (event) => {
+          if (event.type === 'unlink' || event.type === 'unlinkDir') {
+            if (path.basename(event.path) === targetName || event.path === targetPath) {
+              void tryCheck();
+            }
+          } else if (event.type === 'change' && event.path === parentDir) {
             void tryCheck();
           }
-        } else if (event.type === 'change' && event.path === parentDir) {
-          void tryCheck();
-        }
-      },
-      {
-        persistent: false,
-        stability: 'immediate',
-        recursive: false,
-        onReady: () => {
-          void tryCheck();
         },
-        onError: (err: Error, context: WatcherErrorContext) => {
-          if (context === 'watch') settler.request(err);
+        {
+          persistent: false,
+          stability: 'immediate',
+          recursive: false,
+          onReady: () => {
+            void tryCheck();
+          },
+          onError: (err: Error, context: WatcherErrorContext) => {
+            if (context === 'watch') settler.request({ kind: 'failure', error: err });
+          },
         },
-      },
-    );
-    settler.setWatcher(watcher);
+      );
+      settler.setWatcher(watcher);
+    } catch (error) {
+      settler.constructionFailed(error);
+    }
   });
 }
 
@@ -384,16 +438,23 @@ export async function waitForAnyFile(
 
     // Optional watcher as low-latency event source; polling is the safety net.
     if (opts?.watcherFactory) {
-      watcher = opts.watcherFactory(
-        dir,
-        (event) => {
-          if (event.type === 'add' || event.type === 'change') {
-            const filename = path.basename(event.path);
-            if (predicate(filename)) void tryCheck();
-          }
-        },
-        { persistent: false, stability: 'immediate', recursive: false },
-      );
+      try {
+        watcher = opts.watcherFactory(
+          dir,
+          (event) => {
+            if (event.type === 'add' || event.type === 'change') {
+              const filename = path.basename(event.path);
+              if (predicate(filename)) void tryCheck();
+            }
+          },
+          { persistent: false, stability: 'immediate', recursive: false },
+        );
+      } catch (error) {
+        resolved = true;
+        cleanup();
+        reject(error);
+        return;
+      }
     }
 
     pollInterval = setInterval(() => { void tryCheck(); }, pollMs);
