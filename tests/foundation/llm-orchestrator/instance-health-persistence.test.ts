@@ -229,8 +229,7 @@ describe('LLM instance health persistence', () => {
 
     const internals = internalsOf(restarted);
     expect((internals.invocationExecutor as any).isRecoveryBlocking({
-      providerIds: internals.providerRuntime.providerIds(),
-      providers: internals.recoveryController.snapshot().providers,
+      bound: { view: internals.providerRuntime.currentView() },
     }, 0, false)).toBe(false);
     expect(JSON.parse(fsNative.readFileSync(f.statePath, 'utf8')).providers[0].status).toBe('waiting');
     const afterCrash = f.makeOwner([adapter('primary')]);
