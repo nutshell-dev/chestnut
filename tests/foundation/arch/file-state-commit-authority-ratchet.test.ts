@@ -9,26 +9,33 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import { execSync } from 'node:child_process';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
+import { grepTypeScript as grep } from '../../helpers/grep-source.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { withCleanupPreservingError } from '../../utils/child-process.js';
 
 const repoRoot = path.resolve(__dirname, '../../..');
 const srcRoot = path.join(repoRoot, 'src');
 const testsRoot = path.join(repoRoot, 'tests');
 const selfFile = path.resolve(__filename);
 
-function grep(pattern: string, roots: string[]): string[] {
-  const cmd = `grep -rnE "${pattern}" ${roots.join(' ')} --include='*.ts' || true`;
-  const out = execSync(cmd, { encoding: 'utf8' }).trim();
-  return out === '' ? [] : out.split('\n');
-}
-
 function fileOf(line: string): string {
   return path.resolve(repoRoot, line.split(':')[0]);
 }
 
 describe('Phase 1229 Step A: read-state commit authority ratchet', () => {
+  it('扫描缺根或非法 ERE 必须显式失败', async () => {
+    const dir = await createTrackedTempDir('phase2270-scan-');
+    await withCleanupPreservingError(async () => {
+      const missing = path.join(dir, 'missing');
+      expect(() => grep('phase2270_marker', [missing]))
+        .toThrow(expect.objectContaining({ code: 'ENOENT', path: missing }));
+      expect(() => grep('(', [dir]))
+        .toThrow(expect.objectContaining({ status: 2, stderr: expect.stringMatching(/\S/) }));
+    }, () => cleanupTempDir(dir));
+  });
+
   it('FileTool source contains no fire-and-forget persist or per-ctx Promise-chain', () => {
     const roots = [path.join(srcRoot, 'foundation', 'file-tool')];
     const patterns = [
