@@ -7,20 +7,14 @@
 import { describe, it, expect } from 'vitest';
 import { execSync } from 'node:child_process';
 import * as path from 'node:path';
+import { grepTypeScript as grep } from '../../helpers/grep-source.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { withCleanupPreservingError } from '../../utils/child-process.js';
 
 const repoRoot = path.resolve(__dirname, '../../..');
 const srcRoot = path.join(repoRoot, 'src');
 const testsRoot = path.join(repoRoot, 'tests');
 const selfFile = path.resolve(__filename);
-
-/**
- * Run grep and return non-empty lines.
- */
-function grep(pattern: string, root: string): string[] {
-  const cmd = `grep -rnE "${pattern}" ${root} --include='*.ts' || true`;
-  const out = execSync(cmd, { encoding: 'utf8' }).trim();
-  return out === '' ? [] : out.split('\n');
-}
 
 /**
  * Extract file path from a grep line like "src/foo.ts:123: ..."
@@ -30,8 +24,19 @@ function fileOf(line: string): string {
 }
 
 describe('Phase 1218 Step B: DialogStore mutation authority ratchet', () => {
+  it('扫描缺根或非法 ERE 必须显式失败', async () => {
+    const dir = await createTrackedTempDir('phase2270-scan-');
+    await withCleanupPreservingError(async () => {
+      const missing = path.join(dir, 'missing');
+      expect(() => grep('phase2270_marker', [missing]))
+        .toThrow(expect.objectContaining({ code: 'ENOENT', path: missing }));
+      expect(() => grep('(', [dir]))
+        .toThrow(expect.objectContaining({ status: 2, stderr: expect.stringMatching(/\S/) }));
+    }, () => cleanupTempDir(dir));
+  });
+
   it('getFlushPromise 已从 src 与 tests 中移除（Phase 1218 Step C）', () => {
-    const lines = grep('getFlushPromise', `${srcRoot} ${testsRoot}`);
+    const lines = grep('getFlushPromise', [srcRoot, testsRoot]);
     const allowed = new Set<string>([
       selfFile,
     ]);
@@ -50,7 +55,7 @@ describe('Phase 1218 Step B: DialogStore mutation authority ratchet', () => {
     ];
     const offenders: string[] = [];
     for (const p of patterns) {
-      const lines = grep(p, srcRoot);
+      const lines = grep(p, [srcRoot]);
       offenders.push(...lines);
     }
     expect(offenders).toEqual([]);
@@ -60,7 +65,7 @@ describe('Phase 1218 Step B: DialogStore mutation authority ratchet', () => {
     // Match method calls on DialogStore-like variables. We intentionally include
     // beginTurn/commitTurn/rollbackTurn because they are part of turn transaction
     // mutation surface.
-    const lines = grep('\\.(save|archive|beginTurn|commitTurn|rollbackTurn)\\(', srcRoot);
+    const lines = grep('\\.(save|archive|beginTurn|commitTurn|rollbackTurn)\\(', [srcRoot]);
 
     // Non-DialogStore .save() calls that happen to match the broad regex.
     const nonDialogStore = [
