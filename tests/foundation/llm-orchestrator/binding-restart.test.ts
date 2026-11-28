@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fsNative from 'node:fs';
 import * as path from 'node:path';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
@@ -7,7 +7,8 @@ import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/or
 import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 import type { BoundInvocation } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
-import type { ConfiguredProviderCandidate, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import type { ConfiguredProviderCandidate, LLMCallOptions, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import { requestKeyForCall } from '../../../src/foundation/llm-orchestrator/recovery.js';
 import {
   connection,
   durableProviderCandidate,
@@ -57,11 +58,15 @@ function config(name: string, fs: NodeFileSystem, patch: ConfigPatch = {}): LLMO
   };
 }
 
-async function admitted(owner: LLMOrchestratorImpl, requestKey: string): Promise<BoundInvocation> {
+async function admitted(
+  owner: LLMOrchestratorImpl,
+  requestKey: string,
+  options: LLMCallOptions = { messages: [{ role: 'user', content: requestKey }] },
+): Promise<BoundInvocation> {
   const result = await internalsOf(owner).recoveryController.beginBound({
     requestKey,
-    facts: { interventionIds: [] },
-    options: { messages: [{ role: 'user', content: requestKey }] },
+    facts: options.recoveryFacts ?? { interventionIds: [] },
+    options,
   });
   if (result.kind !== 'admitted') throw new Error('expected admission');
   return result.bound;
@@ -353,5 +358,141 @@ describe('Phase 2265 Step I restart activation', () => {
         providers: firstActivation.providers,
       },
     ]);
+  });
+});
+
+
+describe('Phase 2265 Step K admission-time replacement', () => {
+  it('2265-K-1-public call replaces a binding invalidated by reload after constructor recovery', async () => {
+    const f = await fixture();
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-ready' }] };
+    const requestKey = requestKeyForCall(options);
+    const original = f.makeOwner();
+    const first = await admitted(original, requestKey, options);
+    const originalBinding = structuredClone(
+      f.read().configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId)!.binding,
+    );
+    await original.close();
+
+    const restarted = f.makeOwner();
+    restarted.reloadConfig(config('beta', f.fs));
+    const replacementViewId = internalsOf(restarted).recoveryController.currentView().viewId;
+    let consumed: BoundInvocation | undefined;
+    const execute = internalsOf(restarted).invocationExecutor.call.bind(internalsOf(restarted).invocationExecutor);
+    internalsOf(restarted).invocationExecutor.call = vi.fn(async input => {
+      consumed = input.bound;
+      return execute(input);
+    });
+    await expect(restarted.call(options)).resolves.toBe(OK);
+
+    expect(consumed).toBeDefined();
+    expect(consumed!.view.viewId).toBe(replacementViewId);
+    expect(consumed!.view.candidates[0]).toMatchObject({ name: 'beta' });
+    const saved = f.read();
+    const old = saved.configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId)!;
+    expect(old.binding).toEqual(originalBinding);
+    expect(old.terminal).toMatchObject({ outcome: 'replaced' });
+    expect(saved.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === first.invocationId && fact.kind === 'replaced')).toEqual([
+      expect.objectContaining({ payload: { reason: 'configuration_unavailable' } }),
+    ]);
+    const replacements = saved.configurationEvidence.invocations.filter(entry =>
+      entry.predecessor?.invocationId === first.invocationId
+      && entry.predecessor.attemptId === first.attemptId);
+    expect(replacements).toHaveLength(1);
+    expect(replacements[0]).toMatchObject({
+      invocationId: expect.not.stringMatching(first.invocationId),
+      attemptId: expect.not.stringMatching(first.attemptId),
+      binding: { kind: 'bound', viewId: replacementViewId },
+      predecessor: {
+        invocationId: first.invocationId,
+        attemptId: first.attemptId,
+        reason: 'configuration_unavailable',
+      },
+      terminal: { outcome: 'completed' },
+    });
+  });
+
+  it('2265-K-3-matching control still resumes the original identity and view without reload', async () => {
+    const f = await fixture();
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-control' }] };
+    const original = f.makeOwner();
+    const first = await admitted(original, requestKeyForCall(options), options);
+    await original.close();
+
+    const restarted = f.makeOwner();
+    await expect(restarted.call(options)).resolves.toBe(OK);
+    const saved = f.read();
+    expect(saved.configurationEvidence.invocations).toHaveLength(1);
+    expect(saved.configurationEvidence.invocations[0]).toMatchObject({
+      invocationId: first.invocationId,
+      attemptId: first.attemptId,
+      binding: { kind: 'bound', viewId: first.view.viewId },
+      terminal: { outcome: 'completed' },
+    });
+    expect(saved.configurationEvidence.facts.filter(fact => fact.kind === 'replaced')).toEqual([]);
+  });
+
+  it('2265-K-3-repeated reload and facts replace and authorize only once without cross-key predecessor links', async () => {
+    const f = await fixture();
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-k-repeat' }],
+      recoveryFacts: {
+        interventionIds: ['step-k-intervention'],
+        configurationRevision: 'step-k-config',
+        startupId: 'step-k-startup',
+      },
+    };
+    const requestKey = requestKeyForCall(options);
+    const original = f.makeOwner();
+    const first = await admitted(original, requestKey, options);
+    await original.close();
+
+    const restarted = f.makeOwner();
+    restarted.reloadConfig(config('beta', f.fs));
+    restarted.reloadConfig(config('gamma', f.fs));
+    await expect(restarted.call(options)).resolves.toBe(OK);
+    const afterReplacement = f.read();
+    const batches = afterReplacement.recovery.acceptedFactBatches ?? [];
+    expect(batches).toHaveLength(1);
+    expect(afterReplacement.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === first.invocationId && fact.kind === 'replaced')).toHaveLength(1);
+    expect(afterReplacement.recovery.acceptedInterventions).toEqual(['step-k-intervention']);
+    expect(afterReplacement.recovery.acceptedConfigRevisions).toEqual(['step-k-config']);
+    expect(afterReplacement.recovery.lastStartupProbeId).toBe('step-k-startup');
+
+    await expect(restarted.call(options)).resolves.toBe(OK);
+    expect(f.read().recovery.acceptedFactBatches).toEqual(batches);
+    const otherOptions: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-k-other-request' }],
+      recoveryFacts: options.recoveryFacts,
+    };
+    await expect(restarted.call(otherOptions)).resolves.toBe(OK);
+    const saved = f.read();
+    expect(saved.recovery.acceptedFactBatches).toEqual(batches);
+    expect(saved.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === first.invocationId && fact.kind === 'replaced')).toHaveLength(1);
+    expect(saved.configurationEvidence.invocations.filter(entry =>
+      entry.predecessor?.invocationId === first.invocationId)).toHaveLength(1);
+    const other = saved.configurationEvidence.invocations.find(entry =>
+      entry.admission.requestKey === requestKeyForCall(otherOptions))!;
+    expect(other.predecessor).toBeUndefined();
+  });
+
+  it('2265-K-3-multiple matching restart records still refuse to guess before replacement', async () => {
+    const f = await fixture();
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-ambiguous' }] };
+    const requestKey = requestKeyForCall(options);
+    const original = f.makeOwner();
+    await admitted(original, requestKey, options);
+    await admitted(original, requestKey, options);
+    await original.close();
+
+    const restarted = f.makeOwner();
+    restarted.reloadConfig(config('beta', f.fs));
+    const before = f.read();
+    await expect(restarted.call(options)).rejects.toThrow(/multiple restart invocations match requestKey/);
+    expect(f.read()).toEqual(before);
+    expect(f.read().configurationEvidence.facts.filter(fact => fact.kind === 'replaced')).toEqual([]);
   });
 });

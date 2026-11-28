@@ -1,8 +1,14 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fsNative from 'node:fs';
+import * as path from 'node:path';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import type { BoundInvocation } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
-import type { LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import type { LLMCallOptions, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
+import { requestKeyForCall } from '../../../src/foundation/llm-orchestrator/recovery.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import {
   connection,
   durableProviderCandidate,
@@ -37,6 +43,51 @@ function config(
 
 function ownerFor(config: LLMOrchestratorConfig): LLMOrchestratorImpl {
   return new LLMOrchestratorImpl({ ...config, lifecycle: { mode: 'ephemeral' } });
+}
+
+const durableDirs: string[] = [];
+const durableOwners: LLMOrchestratorImpl[] = [];
+afterEach(async () => {
+  for (const owner of durableOwners.splice(0)) await owner.close();
+  for (const dir of durableDirs.splice(0)) await cleanupTempDir(dir);
+});
+
+async function durableFixture(observe: (event: LLMEvent) => void = () => {}) {
+  const dir = await createTrackedTempDir('bound-admission-step-k-');
+  durableDirs.push(dir);
+  const fs = new NodeFileSystem({ baseDir: dir });
+  const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+  const adapters = new Map(['alpha', 'beta', 'gamma'].map(name => [name, adapter(name)]));
+  const configFor = (name: string): LLMOrchestratorConfig => ({
+    ...config(name),
+    events: { emit: observe },
+    providerFactory: legacyProviderFactory(input => adapters.get(input.providerId ?? name) ?? adapter(input.providerId ?? name)),
+    lifecycle: { mode: 'durable', fs },
+  });
+  const makeOwner = (name = 'alpha') => {
+    const owner = new LLMOrchestratorImpl(configFor(name));
+    durableOwners.push(owner);
+    return owner;
+  };
+  const read = () => JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
+  return { configFor, makeOwner, read };
+}
+
+async function prepareDurableInvalidation(
+  f: Awaited<ReturnType<typeof durableFixture>>,
+  owner: LLMOrchestratorImpl,
+  options: LLMCallOptions,
+) {
+  const admission = await internalsOf(owner).recoveryController.beginBound({
+    requestKey: requestKeyForCall(options),
+    facts: { interventionIds: [] },
+    options,
+  });
+  if (admission.kind !== 'admitted') throw new Error('expected initial admission');
+  await owner.close();
+  const restarted = f.makeOwner();
+  restarted.reloadConfig(f.configFor('beta'));
+  return { first: admission.bound, restarted };
 }
 
 describe('Step D atomic bound admission', () => {
@@ -107,5 +158,109 @@ describe('Step D atomic bound admission', () => {
     await expect(pending).resolves.toBe(OK);
     expect(internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations).toHaveLength(1);
     await owner.close();
+  });
+});
+
+
+describe('Phase 2265 Step K committed admission observation', () => {
+  it('2265-K-4-admission reload reentry keeps returned and persisted replacement identity on the admitted view', async () => {
+    let owner!: LLMOrchestratorImpl;
+    let reloadOnReplacement = false;
+    let originalInvocationId = '';
+    const f = await durableFixture(event => {
+      if (reloadOnReplacement && event.type === 'recovery_attempt_admitted'
+        && event.invocationId !== originalInvocationId) {
+        owner.reloadConfig(f.configFor('gamma'));
+      }
+    });
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-admission-reload' }] };
+    owner = f.makeOwner();
+    const { first, restarted } = await prepareDurableInvalidation(f, owner, options);
+    owner = restarted;
+    originalInvocationId = first.invocationId;
+    const replacementViewId = internalsOf(owner).recoveryController.currentView().viewId;
+    let consumed: BoundInvocation | undefined;
+    const execute = internalsOf(owner).invocationExecutor.call.bind(internalsOf(owner).invocationExecutor);
+    internalsOf(owner).invocationExecutor.call = vi.fn(async input => {
+      consumed = input.bound;
+      return execute(input);
+    });
+    reloadOnReplacement = true;
+
+    await expect(owner.call(options)).resolves.toBe(OK);
+    const laterViewId = internalsOf(owner).recoveryController.currentView().viewId;
+    expect(laterViewId).not.toBe(replacementViewId);
+    expect(consumed).toBeDefined();
+    expect(consumed!.invocationId).not.toBe(first.invocationId);
+    expect(consumed!.attemptId).not.toBe(first.attemptId);
+    expect(consumed!.view.viewId).toBe(replacementViewId);
+    expect(consumed!.view.candidates[0]).toMatchObject({ name: 'beta', model: 'model-beta' });
+
+    const saved = f.read();
+    expect(saved.configurationEvidence.activeViewId).toBe(laterViewId);
+    expect(saved.configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId))
+      .toMatchObject({
+        binding: { kind: 'bound', viewId: first.view.viewId },
+        terminal: { outcome: 'replaced' },
+      });
+    const persisted = saved.configurationEvidence.invocations.find(entry =>
+      entry.invocationId === consumed!.invocationId)!;
+    expect(persisted).toMatchObject({
+      attemptId: consumed!.attemptId,
+      binding: { kind: 'bound', viewId: replacementViewId },
+      predecessor: {
+        invocationId: first.invocationId,
+        attemptId: first.attemptId,
+        reason: 'configuration_unavailable',
+      },
+      terminal: { outcome: 'completed' },
+    });
+  });
+
+  it('2265-K-4-admission notification failure does not roll back replacement or publish a provider request', async () => {
+    const notificationError = new Error('step-k admission observer failed');
+    let throwOnAdmission = false;
+    const f = await durableFixture(event => {
+      if (throwOnAdmission && event.type === 'recovery_attempt_admitted') throw notificationError;
+    });
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-notification-failure' }] };
+    const original = f.makeOwner();
+    const { first, restarted } = await prepareDurableInvalidation(f, original, options);
+    const execute = vi.spyOn(internalsOf(restarted).invocationExecutor, 'call');
+    throwOnAdmission = true;
+
+    await expect(restarted.call(options)).rejects.toBe(notificationError);
+    expect(execute).not.toHaveBeenCalled();
+    const saved = f.read();
+    expect(saved.configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId))
+      .toMatchObject({
+        binding: { kind: 'bound', viewId: first.view.viewId },
+        terminal: { outcome: 'replaced' },
+      });
+    const replacements = saved.configurationEvidence.invocations.filter(entry =>
+      entry.predecessor?.invocationId === first.invocationId
+      && entry.predecessor.attemptId === first.attemptId);
+    expect(replacements).toHaveLength(1);
+    expect(replacements[0]).toMatchObject({
+      invocationId: expect.any(String),
+      attemptId: expect.any(String),
+      binding: { kind: 'bound', viewId: internalsOf(restarted).recoveryController.currentView().viewId },
+    });
+    expect(replacements[0]).not.toHaveProperty('terminal');
+    expect(replacements[0]!.invocationId).not.toBe(first.invocationId);
+    expect(saved.recovery.invocations).toEqual([
+      expect.objectContaining({
+        invocationId: replacements[0]!.invocationId,
+        attemptId: replacements[0]!.attemptId,
+        started: false,
+      }),
+    ]);
+    expect(saved.configurationEvidence.facts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        invocationId: replacements[0]!.invocationId,
+        kind: 'publication_failure',
+        payload: expect.objectContaining({ eventType: 'recovery_attempt_admitted' }),
+      }),
+    ]));
   });
 });
