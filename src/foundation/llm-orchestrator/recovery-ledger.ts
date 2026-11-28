@@ -6,7 +6,7 @@ import { formatErr, newUuid } from '../node-utils/index.js';
 import type { LLMEvent, LLMRecoveryFacts } from './types.js';
 import type { LLMErrorClass } from './errors.js';
 import type { ProviderAdmission } from './provider-admission.js';
-import type { InstanceStateStore } from './instance-state-store.js';
+import type { InstanceStateSnapshot, InstanceStateStore } from './instance-state-store.js';
 import {
   LLM_RECOVERY_ACCEPTED_IDS_MAX,
   LLM_RECOVERY_FAILURE_EVIDENCE_MAX,
@@ -43,12 +43,7 @@ export type LLMRecoveryAdmission =
   | { kind: 'admitted'; invocationId: string; attemptId: string; factsAccepted: true }
   | { kind: 'waiting'; schedule: LLMRecoverySchedule; factsAccepted: boolean };
 
-export interface RecoveryLedgerSnapshot {
-  readonly instanceId: string;
-  readonly recovery: LLMInstanceRecoveryState;
-  readonly revision: number;
-  readonly providers: readonly LLMProviderRecoveryState[];
-}
+export type RecoveryLedgerSnapshot = InstanceStateSnapshot;
 
 export interface RecoveryLedgerDeps {
   store: InstanceStateStore;
@@ -165,7 +160,7 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     this.emitEvent = deps.emit;
     this.admission = deps.admission;
     this.now = deps.now ?? Date.now;
-    // Store 已完成旧身份转换；这里只恢复 V4 中仍属于当前实例的在途 invocation。
+    // Store 已完成旧身份转换；这里只恢复 V5 中仍属于当前实例的在途 invocation。
     this.recoverInvocationsAfterRestart();
   }
 

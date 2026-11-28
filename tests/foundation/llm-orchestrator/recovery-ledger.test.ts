@@ -3,13 +3,13 @@ import { LLMRecoveryControllerImpl } from '../../../src/foundation/llm-orchestra
 import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/provider-admission.js';
 import {
   createEmptyLLMInstanceState,
-  type LLMInstanceStateV4,
+  type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { InstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 
 function fixture(
-  initial: LLMInstanceStateV4 = createEmptyLLMInstanceState('instance-a'),
+  initial: LLMInstanceStateV5 = createEmptyLLMInstanceState('instance-a'),
   providerIds: readonly string[] = ['current'],
   legacyProviderIds: readonly string[] = ['legacy'],
 ) {
@@ -25,6 +25,7 @@ function fixture(
       recovery: state.recovery,
       revision: state.revision,
       providers: state.providers,
+      configurationEvidence: state.configurationEvidence,
     }),
     get revision() { return state.revision; },
     get state() { return state; },
@@ -35,7 +36,8 @@ function fixture(
         ...state,
         revision: state.revision + 1,
         recovery: candidate.recovery,
-        providers: candidate.providers as LLMInstanceStateV4['providers'],
+        providers: candidate.providers as LLMInstanceStateV5['providers'],
+        configurationEvidence: candidate.configurationEvidence ?? state.configurationEvidence,
       };
       return { kind: 'ephemeral', revision: state.revision };
     },

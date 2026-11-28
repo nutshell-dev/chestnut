@@ -10,10 +10,13 @@ import {
   loadLLMInstanceState,
   saveLLMInstanceState,
   upgradeLLMInstanceState,
+  type ConfigurationEvidence,
+  type EffectiveCandidate,
   type LLMInstanceStateV1,
   type LLMInstanceStateV2,
   type LLMInstanceStateV3,
   type LLMInstanceStateV4,
+  type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -28,7 +31,85 @@ async function fixture() {
   return { dir, fs: new NodeFileSystem({ baseDir: dir }) };
 }
 
-function validState(): LLMInstanceStateV4 {
+function recordedCandidate(providerId: string, operationalIdentity: string, ordinal: number) {
+  return {
+    providerId, operationalIdentity, ordinal,
+    role: ordinal === 0 ? 'primary' as const : 'fallback' as const,
+    name: `Provider ${providerId}`, model: `model-${providerId}`,
+    callDefaults: { temperature: 0, timeoutMs: 0, dropThinkingBlocks: false },
+    baseTimeoutMs: 0,
+  };
+}
+
+function effectiveCandidate(providerId: string, operationalIdentity: string, ordinal: number): EffectiveCandidate {
+  return {
+    ...recordedCandidate(providerId, operationalIdentity, ordinal),
+    overrides: {
+      temperature: { kind: 'explicit', value: 0 },
+      maxTokens: { kind: 'l1_default', reason: 'not_explicitly_provided' },
+      model: { kind: 'l1_default', reason: 'not_explicitly_provided' },
+      timeoutMs: { kind: 'explicit', value: 0 },
+    },
+  };
+}
+
+function validConfigurationEvidence(): ConfigurationEvidence {
+  return {
+    activeViewId: 'view-active',
+    views: [
+      {
+        viewId: 'view-active', generation: 1, createdAtMs: 100,
+        candidates: [recordedCandidate('provider-a', 'op-a', 0), recordedCandidate('provider-b', 'op-b', 1)],
+        maxAttempts: 2, retryDelayMs: 0,
+      },
+      {
+        viewId: 'view-old', generation: 0, createdAtMs: 50,
+        candidates: [recordedCandidate('provider-old', 'op-old', 0)], maxAttempts: 1, retryDelayMs: 10,
+      },
+    ],
+    retiredHealth: [{
+      viewId: 'view-old', retiredAtRevision: 1,
+      providers: [{
+        providerId: 'provider-old', operationalIdentity: 'op-old', status: 'waiting', retryAt: 100,
+        lastError: { class: 'transient', at: 50, message: 'offline', retryAfterSec: 0 },
+      }],
+    }],
+    invocations: [{
+      invocationId: 'inv-a', attemptId: 'att-a',
+      binding: {
+        kind: 'bound', viewId: 'view-active',
+        effective: {
+          maxAttempts: 2, retryDelayMs: 0,
+          candidates: [effectiveCandidate('provider-a', 'op-a', 0), effectiveCandidate('provider-b', 'op-b', 1)],
+          hardTimeoutMs: 0,
+        },
+      },
+      admission: {
+        requestKey: 'request-a', triggerKind: 'automatic', interventionIds: [],
+        probeOnly: false, allowBreakerProbe: false, admittedAt: '1970-01-01T00:00:00.100Z', revision: 1,
+      },
+      terminal: { outcome: 'failed', at: '1970-01-01T00:00:00.200Z' },
+    }],
+    facts: [{
+      factId: 'fact-a', invocationId: 'inv-a', attemptId: 'att-a', viewId: 'view-active',
+      kind: 'failure', observedAt: '1970-01-01T00:00:00.200Z', revision: 2,
+      candidate: { providerId: 'provider-a', operationalIdentity: 'op-a' },
+      providerAttemptId: 'provider-attempt-a', attemptIndex: 0, requestIds: ['request-id-a'],
+      payload: {
+        baseTimeoutMs: 0, dynamicTimeoutMs: 100, requestId: 'request-id-a', inputHash: 'hash-a',
+        descriptorRevision: 'descriptor-a', inputSource: 'unlinked',
+        error: {
+          class: 'transient', message: 'offline', retryAfterSec: 0, resetAtMs: 0,
+          localSkip: false, occurredAtMs: 200, cause: { message: 'socket closed' },
+          secondaryErrors: [{ class: 'unknown', message: 'cleanup failed' }],
+        },
+      },
+      healthTarget: { kind: 'active' },
+    }],
+  };
+}
+
+function validState(): LLMInstanceStateV5 {
   return {
     ...createEmptyLLMInstanceState('instance-a'),
     revision: 2,
@@ -54,6 +135,7 @@ function validState(): LLMInstanceStateV4 {
       },
       { providerId: 'provider-b', operationalIdentity: 'op-b', status: 'available' },
     ],
+    configurationEvidence: validConfigurationEvidence(),
   };
 }
 
@@ -126,11 +208,12 @@ function validV2State(): LLMInstanceStateV2 {
   };
 }
 
-describe('LLM instance state V4', () => {
+describe('LLM instance state V5', () => {
   it('treats a missing file as empty and round-trips valid state', async () => {
     const { dir, fs } = await fixture();
     expect(loadLLMInstanceState(fs)).toEqual({ kind: 'missing' });
-    expect(createEmptyLLMInstanceState()).toMatchObject({ schema_version: 4, revision: 0, providers: [], recovery: { invocations: [] } });
+    expect(createEmptyLLMInstanceState()).toMatchObject({ schema_version: 5, revision: 0, providers: [], recovery: { invocations: [] },
+      configurationEvidence: { activeViewId: null, views: [], retiredHealth: [], invocations: [], facts: [] } });
     expect(createEmptyLLMInstanceState()).not.toHaveProperty('lastSuccess');
     expect(saveLLMInstanceState(fs, validState()).kind).toBe('durable');
     expect(loadLLMInstanceState(fs)).toEqual({ kind: 'ok', state: validState() });
@@ -169,7 +252,7 @@ describe('LLM instance state V4', () => {
     fsNative.mkdirSync(path.dirname(file), { recursive: true });
     for (const [raw, reason] of [
       ['{bad json', 'parse_failed'],
-      [JSON.stringify({ ...validState(), schema_version: 5 }), 'schema_invalid'],
+      [JSON.stringify({ ...validState(), schema_version: 6 }), 'schema_invalid'],
     ] as const) {
       fsNative.writeFileSync(file, raw);
       expect(loadLLMInstanceState(fs)).toMatchObject({ kind: 'unusable', reason });
@@ -177,7 +260,7 @@ describe('LLM instance state V4', () => {
     }
   });
 
-  it('strictly rejects invalid V4 numbers, identities and cross-field constraints', async () => {
+  it('strictly rejects invalid V5 numbers, identities and cross-field constraints', async () => {
     const { dir, fs } = await fixture();
     const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
     fsNative.mkdirSync(path.dirname(file), { recursive: true });
@@ -213,6 +296,53 @@ describe('LLM instance state V4', () => {
       expect(loadLLMInstanceState(fs)).toMatchObject({ kind: 'unusable', reason: 'schema_invalid' });
       expect(fsNative.readFileSync(file, 'utf8')).toBe(raw);
     }
+  });
+
+  it('rejects broken V5 evidence and cross references without rewriting the source', async () => {
+    const { dir, fs } = await fixture();
+    const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+    fsNative.mkdirSync(path.dirname(file), { recursive: true });
+    const duplicateView = validConfigurationEvidence();
+    duplicateView.views.push(duplicateView.views[0]!);
+    const badRole = validConfigurationEvidence();
+    (badRole.views[0]!.candidates as Array<{ role: string }>)[1]!.role = 'primary';
+    const missingBoundView = validConfigurationEvidence();
+    (missingBoundView.invocations[0]!.binding as { viewId: string }).viewId = 'missing';
+    const activeRetired = validConfigurationEvidence();
+    activeRetired.retiredHealth[0]!.viewId = 'view-active';
+    const badRetiredIdentity = validConfigurationEvidence();
+    badRetiredIdentity.retiredHealth[0]!.providers[0]!.operationalIdentity = 'wrong';
+    const missingFactBinding = validConfigurationEvidence();
+    missingFactBinding.facts[0]!.attemptId = 'missing';
+    const badFactCandidate = validConfigurationEvidence();
+    badFactCandidate.facts[0]!.candidate!.operationalIdentity = 'wrong';
+    const badTerminal = validConfigurationEvidence();
+    (badTerminal.invocations[0]!.terminal as { outcome: string }).outcome = 'maybe';
+    const secretDefault = validConfigurationEvidence();
+    (secretDefault.views[0]!.candidates[0]!.callDefaults as Record<string, unknown>).apiKey = 'secret';
+    const invalid = [
+      duplicateView, badRole, missingBoundView, activeRetired, badRetiredIdentity,
+      missingFactBinding, badFactCandidate, badTerminal, secretDefault,
+    ];
+    for (const configurationEvidence of invalid) {
+      const raw = JSON.stringify({ ...validState(), configurationEvidence });
+      fsNative.writeFileSync(file, raw);
+      expect(loadLLMInstanceState(fs)).toMatchObject({ kind: 'unusable', reason: 'schema_invalid' });
+      expect(fsNative.readFileSync(file, 'utf8')).toBe(raw);
+    }
+    expect(() => saveLLMInstanceState(fs, { ...validState(), configurationEvidence: badTerminal })).toThrow(/invalid LLM instance state V5/);
+  });
+
+  it('keeps V4 on the evidence migration intake with exact raw bytes', async () => {
+    const { dir, fs } = await fixture();
+    const { configurationEvidence: _evidence, ...current } = validState();
+    const legacy: LLMInstanceStateV4 = { ...current, schema_version: 4 };
+    const raw = JSON.stringify(legacy);
+    const file = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
+    fsNative.mkdirSync(path.dirname(file), { recursive: true });
+    fsNative.writeFileSync(file, raw);
+    expect(loadLLMInstanceState(fs)).toEqual({ kind: 'legacy', state: legacy });
+    expect(fsNative.readFileSync(file, 'utf8')).toBe(raw);
   });
 
   it('keeps V3 on the legacy intake instead of treating it as converted', async () => {

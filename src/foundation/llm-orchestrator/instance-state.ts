@@ -1,11 +1,12 @@
 /**
  * LLMOrchestrator 实例的唯一持久事实：健康、选择基础、恢复历史与在途 invocation。
- * 旧 V1/V2/V3 recovery/retry 文件只由 InstanceStateStore 构造期只读导入；V4 原子写入由 Store 调用本文件。
+ * 旧 V1/V2/V3/V4 recovery/retry 文件只由 InstanceStateStore 构造期只读导入；V5 原子写入由 Store 调用本文件。
  */
 import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import type { LLMErrorClass } from './errors.js';
+import type { RecordedCandidate, RecordedView } from './configuration-view.js';
 import {
   LLM_RECOVERY_FAILURE_EVIDENCE_POLICY_VERSION,
   type LLMRecoveryAcceptedFactBatch,
@@ -156,10 +157,139 @@ export interface LLMInstanceStateV4 {
   migration?: LLMInstanceMigrationMetadata;
 }
 
+export type EffectiveCallParameter<T> =
+  | { kind: 'explicit'; value: T }
+  | { kind: 'l1_default'; reason: 'not_explicitly_provided' };
+
+export type EffectiveCandidate = RecordedCandidate & Readonly<{
+  overrides: Readonly<{
+    temperature: EffectiveCallParameter<number>;
+    maxTokens: EffectiveCallParameter<number>;
+    model: EffectiveCallParameter<string>;
+    timeoutMs: EffectiveCallParameter<number>;
+  }>;
+}>;
+
+export interface EffectivePolicy {
+  maxAttempts: number;
+  retryDelayMs: number;
+  candidates: EffectiveCandidate[];
+  timeoutMs?: number;
+  hardTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  streamIdleProbeTimeoutMs?: number;
+}
+
+export interface RecordedAdmission {
+  requestKey: string;
+  triggerKind: string;
+  triggerId?: string;
+  interventionIds: string[];
+  configurationRevision?: string;
+  startupId?: string;
+  probeOnly: boolean;
+  allowBreakerProbe: boolean;
+  admittedAt: string;
+  revision: number;
+}
+
+export type ReplacementReason =
+  | 'prior_started_unknown'
+  | 'legacy_binding_missing'
+  | 'configuration_unavailable';
+
+export interface InvocationBindingRecord {
+  invocationId: string;
+  attemptId: string;
+  binding:
+    | { kind: 'bound'; viewId: string; effective: EffectivePolicy }
+    | { kind: 'legacy_unknown'; reason: 'binding_not_recorded' };
+  admission: RecordedAdmission;
+  predecessor?: { invocationId: string; attemptId: string; reason: ReplacementReason };
+  terminal?: { outcome: 'completed' | 'failed' | 'interrupted' | 'unknown' | 'replaced'; at: string };
+}
+
+export interface RetiredViewHealth {
+  viewId: string;
+  retiredAtRevision: number;
+  providers: LLMProviderRecoveryStateV4[];
+}
+
+export interface RecordedInvocationError {
+  class: LLMErrorClass;
+  message: string;
+  providerLabel?: string;
+  retryAfterSec?: number;
+  resetAtMs?: number;
+  localSkip?: boolean;
+  occurredAtMs?: number;
+  cause?: { message: string };
+  secondaryErrors?: RecordedInvocationError[];
+}
+
+/** Secret-safe, structured evidence only; request/messages/Error objects are deliberately absent. */
+export interface InvocationFactPayload {
+  baseTimeoutMs?: number;
+  dynamicTimeoutMs?: number;
+  timeoutMs?: number;
+  hardTimeoutMs?: number;
+  streamIdleTimeoutMs?: number;
+  streamIdleProbeTimeoutMs?: number;
+  requestId?: string;
+  inputHash?: string;
+  descriptorRevision?: string;
+  inputSource?: 'unlinked' | 'artifact';
+  error?: RecordedInvocationError;
+  eventType?: string;
+  reason?: string;
+}
+
+export type InvocationFactKind =
+  | 'request_prepared' | 'attempt_started' | 'success' | 'failure' | 'skipped'
+  | 'cancelled' | 'discarded' | 'selected' | 'exhausted' | 'cleanup'
+  | 'publication_failure' | 'unknown' | 'replaced' | 'finished';
+
+export interface InvocationFact {
+  factId: string;
+  invocationId: string;
+  attemptId: string;
+  viewId?: string;
+  kind: InvocationFactKind;
+  observedAt: string;
+  revision: number;
+  candidate?: { providerId: string; operationalIdentity: string };
+  providerAttemptId?: string;
+  attemptIndex?: number;
+  requestIds?: string[];
+  payload?: InvocationFactPayload;
+  healthTarget:
+    | { kind: 'active' | 'retired' }
+    | { kind: 'none'; reason: string };
+}
+
+export interface ConfigurationEvidence {
+  activeViewId: string | null;
+  views: RecordedView[];
+  retiredHealth: RetiredViewHealth[];
+  invocations: InvocationBindingRecord[];
+  facts: InvocationFact[];
+}
+
+export interface LLMInstanceStateV5 {
+  schema_version: 5;
+  instanceId: string;
+  revision: number;
+  updatedAt: string;
+  providers: LLMProviderRecoveryStateV4[];
+  recovery: LLMInstanceRecoveryState;
+  migration?: LLMInstanceMigrationMetadata;
+  configurationEvidence: ConfigurationEvidence;
+}
+
 export type LLMInstanceStateLoad =
   | { kind: 'missing' }
-  | { kind: 'ok'; state: LLMInstanceStateV4 }
-  | { kind: 'legacy'; state: LLMInstanceStateV1 | LLMInstanceStateV2 | LLMInstanceStateV3; raw: string }
+  | { kind: 'ok'; state: LLMInstanceStateV5 }
+  | { kind: 'legacy'; state: LLMInstanceStateV1 | LLMInstanceStateV2 | LLMInstanceStateV3 | LLMInstanceStateV4; raw: string }
   | { kind: 'unusable'; reason: 'read_failed' | 'parse_failed' | 'schema_invalid'; detail: string };
 
 const ERROR_CLASSES = new Set<LLMErrorClass>([
@@ -469,14 +599,309 @@ function validateV4(value: unknown): value is LLMInstanceStateV4 {
   return value.recovery.acceptedFactBatches?.every(batch => batch.revision <= revision) ?? true;
 }
 
-export function createEmptyLLMInstanceState(instanceId = `llm-${newUuid()}`): LLMInstanceStateV4 {
+const CALL_DEFAULT_KEYS = [
+  'temperature', 'maxTokens', 'timeoutMs', 'thinking', 'thinkingMode', 'thinkingEffort',
+  'thinkingBudgetTokens', 'reasoningEffort', 'dropThinkingBlocks',
+] as const;
+const THINKING_LEVELS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+const INVOCATION_FACT_KINDS = new Set<InvocationFactKind>([
+  'request_prepared', 'attempt_started', 'success', 'failure', 'skipped', 'cancelled',
+  'discarded', 'selected', 'exhausted', 'cleanup', 'publication_failure', 'unknown',
+  'replaced', 'finished',
+]);
+const REPLACEMENT_REASONS = new Set<ReplacementReason>([
+  'prior_started_unknown', 'legacy_binding_missing', 'configuration_unavailable',
+]);
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isNonEmptyStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every(isNonEmptyString);
+}
+
+function validateCallDefaults(value: unknown): boolean {
+  if (!isRecord(value) || !hasOnlyKeys(value, CALL_DEFAULT_KEYS)) return false;
+  for (const key of ['temperature', 'maxTokens', 'timeoutMs'] as const) {
+    if (value[key] !== undefined && (typeof value[key] !== 'number' || !Number.isFinite(value[key]))) return false;
+  }
+  if (value.maxTokens !== undefined && !isNonNegativeNumber(value.maxTokens)) return false;
+  if (value.timeoutMs !== undefined && !isNonNegativeNumber(value.timeoutMs)) return false;
+  if (value.thinkingBudgetTokens !== undefined && !isNonNegativeInteger(value.thinkingBudgetTokens)) return false;
+  for (const key of ['thinking', 'dropThinkingBlocks'] as const) {
+    if (value[key] !== undefined && typeof value[key] !== 'boolean') return false;
+  }
+  if (value.thinkingMode !== undefined && value.thinkingMode !== 'adaptive' && value.thinkingMode !== 'enabled') return false;
+  return (value.thinkingEffort === undefined || THINKING_LEVELS.has(String(value.thinkingEffort)))
+    && (value.reasoningEffort === undefined || THINKING_LEVELS.has(String(value.reasoningEffort)));
+}
+
+function validateRecordedCandidate(value: unknown, ordinal: number): value is RecordedCandidate {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'providerId', 'operationalIdentity', 'ordinal', 'role', 'name', 'model', 'callDefaults', 'baseTimeoutMs',
+  ])) return false;
+  return isNonEmptyString(value.providerId) && isNonEmptyString(value.operationalIdentity)
+    && value.ordinal === ordinal && value.role === (ordinal === 0 ? 'primary' : 'fallback')
+    && isNonEmptyString(value.name) && isNonEmptyString(value.model)
+    && validateCallDefaults(value.callDefaults) && isNonNegativeNumber(value.baseTimeoutMs);
+}
+
+function validateRecordedView(value: unknown): value is RecordedView {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'viewId', 'generation', 'createdAtMs', 'candidates', 'maxAttempts', 'retryDelayMs',
+  ])) return false;
+  if (!isNonEmptyString(value.viewId) || !isNonNegativeInteger(value.generation)
+    || !isNonNegativeNumber(value.createdAtMs) || !isNonNegativeInteger(value.maxAttempts)
+    || !isNonNegativeNumber(value.retryDelayMs) || !Array.isArray(value.candidates)) return false;
+  const providerIds = new Set<string>();
+  for (let index = 0; index < value.candidates.length; index++) {
+    const candidate = value.candidates[index];
+    if (!validateRecordedCandidate(candidate, index) || providerIds.has(candidate.providerId)) return false;
+    providerIds.add(candidate.providerId);
+  }
+  return true;
+}
+
+function validateEffectiveParameter(value: unknown, type: 'number' | 'string'): boolean {
+  if (!isRecord(value)) return false;
+  if (value.kind === 'l1_default') {
+    return hasOnlyKeys(value, ['kind', 'reason']) && value.reason === 'not_explicitly_provided';
+  }
+  const explicitValue = value.value;
+  return value.kind === 'explicit' && hasOnlyKeys(value, ['kind', 'value'])
+    && typeof explicitValue === type && (type === 'string' ? String(explicitValue).length > 0 : Number.isFinite(explicitValue));
+}
+
+function validateEffectiveCandidate(value: unknown, ordinal: number): value is EffectiveCandidate {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'providerId', 'operationalIdentity', 'ordinal', 'role', 'name', 'model', 'callDefaults',
+    'baseTimeoutMs', 'overrides',
+  ])) return false;
+  const overrides = value.overrides;
+  const { overrides: _overrides, ...recorded } = value;
+  if (!validateRecordedCandidate(recorded, ordinal) || !isRecord(overrides) || !hasOnlyKeys(overrides, [
+    'temperature', 'maxTokens', 'model', 'timeoutMs',
+  ])) return false;
+  return validateEffectiveParameter(overrides.temperature, 'number')
+    && validateEffectiveParameter(overrides.maxTokens, 'number')
+    && validateEffectiveParameter(overrides.model, 'string')
+    && validateEffectiveParameter(overrides.timeoutMs, 'number');
+}
+
+function validateEffectivePolicy(value: unknown): value is EffectivePolicy {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'maxAttempts', 'retryDelayMs', 'candidates', 'timeoutMs', 'hardTimeoutMs',
+    'streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs',
+  ]) || !isNonNegativeInteger(value.maxAttempts) || !isNonNegativeNumber(value.retryDelayMs)
+    || !Array.isArray(value.candidates)) return false;
+  for (const key of ['timeoutMs', 'hardTimeoutMs', 'streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs'] as const) {
+    if (value[key] !== undefined && !isNonNegativeNumber(value[key])) return false;
+  }
+  return value.candidates.every((candidate, index) => validateEffectiveCandidate(candidate, index));
+}
+
+function validateRecordedAdmission(value: unknown, stateRevision: number): value is RecordedAdmission {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'requestKey', 'triggerKind', 'triggerId', 'interventionIds', 'configurationRevision', 'startupId',
+    'probeOnly', 'allowBreakerProbe', 'admittedAt', 'revision',
+  ])) return false;
+  return typeof value.requestKey === 'string' && typeof value.triggerKind === 'string'
+    && (value.triggerId === undefined || typeof value.triggerId === 'string')
+    && isNonEmptyStringArray(value.interventionIds)
+    && (value.configurationRevision === undefined || typeof value.configurationRevision === 'string')
+    && (value.startupId === undefined || typeof value.startupId === 'string')
+    && typeof value.probeOnly === 'boolean' && typeof value.allowBreakerProbe === 'boolean'
+    && isIsoDate(value.admittedAt) && isNonNegativeInteger(value.revision) && value.revision <= stateRevision;
+}
+
+function validateRecordedError(value: unknown, depth = 0): value is RecordedInvocationError {
+  if (depth > 8 || !isRecord(value) || !hasOnlyKeys(value, [
+    'class', 'message', 'providerLabel', 'retryAfterSec', 'resetAtMs', 'localSkip', 'occurredAtMs',
+    'cause', 'secondaryErrors',
+  ])) return false;
+  if (!isErrorClass(value.class) || typeof value.message !== 'string') return false;
+  if (value.providerLabel !== undefined && typeof value.providerLabel !== 'string') return false;
+  for (const key of ['retryAfterSec', 'resetAtMs', 'occurredAtMs'] as const) {
+    if (value[key] !== undefined && !isNonNegativeNumber(value[key])) return false;
+  }
+  if (value.localSkip !== undefined && typeof value.localSkip !== 'boolean') return false;
+  if (value.cause !== undefined && (!isRecord(value.cause) || !hasOnlyKeys(value.cause, ['message'])
+    || typeof value.cause.message !== 'string')) return false;
+  return value.secondaryErrors === undefined || (Array.isArray(value.secondaryErrors)
+    && value.secondaryErrors.every(error => validateRecordedError(error, depth + 1)));
+}
+
+function validateFactPayload(value: unknown): value is InvocationFactPayload {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'baseTimeoutMs', 'dynamicTimeoutMs', 'timeoutMs', 'hardTimeoutMs', 'streamIdleTimeoutMs',
+    'streamIdleProbeTimeoutMs', 'requestId', 'inputHash', 'descriptorRevision', 'inputSource',
+    'error', 'eventType', 'reason',
+  ])) return false;
+  for (const key of [
+    'baseTimeoutMs', 'dynamicTimeoutMs', 'timeoutMs', 'hardTimeoutMs', 'streamIdleTimeoutMs',
+    'streamIdleProbeTimeoutMs',
+  ] as const) {
+    if (value[key] !== undefined && !isNonNegativeNumber(value[key])) return false;
+  }
+  for (const key of ['requestId', 'inputHash', 'descriptorRevision'] as const) {
+    if (value[key] !== undefined && !isNonEmptyString(value[key])) return false;
+  }
+  if (value.inputSource !== undefined && value.inputSource !== 'unlinked' && value.inputSource !== 'artifact') return false;
+  if (value.eventType !== undefined && typeof value.eventType !== 'string') return false;
+  if (value.reason !== undefined && typeof value.reason !== 'string') return false;
+  return value.error === undefined || validateRecordedError(value.error);
+}
+
+function validateConfigurationEvidence(
+  value: unknown,
+  activeProviders: readonly LLMProviderRecoveryState[],
+  stateRevision: number,
+): value is ConfigurationEvidence {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'activeViewId', 'views', 'retiredHealth', 'invocations', 'facts',
+  ]) || !(value.activeViewId === null || isNonEmptyString(value.activeViewId))
+    || !Array.isArray(value.views) || !value.views.every(validateRecordedView)
+    || !Array.isArray(value.retiredHealth) || !Array.isArray(value.invocations) || !Array.isArray(value.facts)) return false;
+
+  const views = new Map<string, RecordedView>();
+  for (const view of value.views) {
+    if (views.has(view.viewId)) return false;
+    views.set(view.viewId, view);
+  }
+  if (value.activeViewId !== null && !views.has(value.activeViewId)) return false;
+  const activeView = value.activeViewId === null ? undefined : views.get(value.activeViewId);
+  if (activeView) {
+    for (const provider of activeProviders) {
+      const candidate = activeView.candidates.find(item => item.providerId === provider.providerId);
+      if (!candidate || candidate.operationalIdentity !== provider.operationalIdentity) return false;
+    }
+  }
+
+  const retiredViewIds = new Set<string>();
+  for (const retired of value.retiredHealth) {
+    if (!isRecord(retired) || !hasOnlyKeys(retired, ['viewId', 'retiredAtRevision', 'providers'])
+      || !isNonEmptyString(retired.viewId) || retired.viewId === value.activeViewId
+      || retiredViewIds.has(retired.viewId) || !isNonNegativeInteger(retired.retiredAtRevision)
+      || retired.retiredAtRevision > stateRevision || !validateRecoveryProviders(retired.providers, true)) return false;
+    const view = views.get(retired.viewId);
+    if (!view) return false;
+    for (const provider of retired.providers) {
+      const candidate = view.candidates.find(item => item.providerId === provider.providerId);
+      if (!candidate || candidate.operationalIdentity !== provider.operationalIdentity) return false;
+    }
+    retiredViewIds.add(retired.viewId);
+  }
+
+  const bindingKeys = new Set<string>();
+  for (const invocation of value.invocations) {
+    if (!isRecord(invocation) || !hasOnlyKeys(invocation, [
+      'invocationId', 'attemptId', 'binding', 'admission', 'predecessor', 'terminal',
+    ]) || !isNonEmptyString(invocation.invocationId) || !isNonEmptyString(invocation.attemptId)
+      || !isRecord(invocation.binding) || !validateRecordedAdmission(invocation.admission, stateRevision)) return false;
+    const key = `${invocation.invocationId}\0${invocation.attemptId}`;
+    if (bindingKeys.has(key)) return false;
+    bindingKeys.add(key);
+    if (invocation.predecessor !== undefined) {
+      const predecessor = invocation.predecessor;
+      if (!isRecord(predecessor) || !hasOnlyKeys(predecessor, ['invocationId', 'attemptId', 'reason'])
+        || !isNonEmptyString(predecessor.invocationId) || !isNonEmptyString(predecessor.attemptId)
+        || !REPLACEMENT_REASONS.has(predecessor.reason as ReplacementReason)
+        || `${predecessor.invocationId}\0${predecessor.attemptId}` === key) return false;
+    }
+    if (invocation.terminal !== undefined && (!isRecord(invocation.terminal)
+      || !hasOnlyKeys(invocation.terminal, ['outcome', 'at'])
+      || !['completed', 'failed', 'interrupted', 'unknown', 'replaced'].includes(String(invocation.terminal.outcome))
+      || !isIsoDate(invocation.terminal.at))) return false;
+    if (invocation.binding.kind === 'legacy_unknown') {
+      if (!hasOnlyKeys(invocation.binding, ['kind', 'reason']) || invocation.binding.reason !== 'binding_not_recorded') return false;
+    } else if (invocation.binding.kind === 'bound') {
+      if (!hasOnlyKeys(invocation.binding, ['kind', 'viewId', 'effective'])
+        || !isNonEmptyString(invocation.binding.viewId) || !validateEffectivePolicy(invocation.binding.effective)) return false;
+      const view = views.get(invocation.binding.viewId);
+      if (!view || view.candidates.length !== invocation.binding.effective.candidates.length) return false;
+      for (let index = 0; index < view.candidates.length; index++) {
+        const viewCandidate = view.candidates[index]!;
+        const effective = invocation.binding.effective.candidates[index]!;
+        if (effective.providerId !== viewCandidate.providerId
+          || effective.operationalIdentity !== viewCandidate.operationalIdentity) return false;
+      }
+    } else return false;
+  }
+  for (const invocation of value.invocations) {
+    const predecessor = (invocation as InvocationBindingRecord).predecessor;
+    if (predecessor && !bindingKeys.has(`${predecessor.invocationId}\0${predecessor.attemptId}`)) return false;
+  }
+
+  const factIds = new Set<string>();
+  for (const fact of value.facts) {
+    if (!isRecord(fact) || !hasOnlyKeys(fact, [
+      'factId', 'invocationId', 'attemptId', 'viewId', 'kind', 'observedAt', 'revision', 'candidate',
+      'providerAttemptId', 'attemptIndex', 'requestIds', 'payload', 'healthTarget',
+    ]) || !isNonEmptyString(fact.factId) || factIds.has(fact.factId)
+      || !isNonEmptyString(fact.invocationId) || !isNonEmptyString(fact.attemptId)
+      || !INVOCATION_FACT_KINDS.has(fact.kind as InvocationFactKind) || !isIsoDate(fact.observedAt)
+      || !isNonNegativeInteger(fact.revision) || fact.revision > stateRevision
+      || (fact.providerAttemptId !== undefined && !isNonEmptyString(fact.providerAttemptId))
+      || (fact.attemptIndex !== undefined && !isNonNegativeInteger(fact.attemptIndex))
+      || (fact.requestIds !== undefined && !isNonEmptyStringArray(fact.requestIds))
+      || (fact.payload !== undefined && !validateFactPayload(fact.payload)) || !isRecord(fact.healthTarget)) return false;
+    factIds.add(fact.factId);
+    const binding = value.invocations.find(invocation => isRecord(invocation)
+      && invocation.invocationId === fact.invocationId && invocation.attemptId === fact.attemptId);
+    if (!binding || !isRecord(binding.binding)) return false;
+    let view: RecordedView | undefined;
+    if (binding.binding.kind === 'bound') {
+      if (fact.viewId !== binding.binding.viewId) return false;
+      view = views.get(String(fact.viewId));
+    } else if (fact.viewId !== undefined) return false;
+    if (fact.candidate !== undefined) {
+      const factCandidate = fact.candidate;
+      if (!view || !isRecord(factCandidate) || !hasOnlyKeys(factCandidate, ['providerId', 'operationalIdentity'])
+        || !isNonEmptyString(factCandidate.providerId) || !isNonEmptyString(factCandidate.operationalIdentity)) return false;
+      const candidate = view.candidates.find(item => item.providerId === factCandidate.providerId);
+      if (!candidate || candidate.operationalIdentity !== factCandidate.operationalIdentity) return false;
+    }
+    if (fact.healthTarget.kind === 'none') {
+      if (!hasOnlyKeys(fact.healthTarget, ['kind', 'reason']) || !isNonEmptyString(fact.healthTarget.reason)) return false;
+    } else if (fact.healthTarget.kind === 'active' || fact.healthTarget.kind === 'retired') {
+      if (!hasOnlyKeys(fact.healthTarget, ['kind'])) return false;
+      if (fact.healthTarget.kind === 'retired'
+        && (typeof fact.viewId !== 'string' || !retiredViewIds.has(fact.viewId))) return false;
+    } else return false;
+  }
+  return true;
+}
+
+function validateV5(value: unknown): value is LLMInstanceStateV5 {
+  if (!isRecord(value) || !hasOnlyKeys(value, [
+    'schema_version', 'instanceId', 'revision', 'updatedAt', 'providers', 'recovery', 'migration',
+    'configurationEvidence',
+  ])) return false;
+  if (value.schema_version !== 5 || !isNonEmptyString(value.instanceId)) return false;
+  const revision = value.revision;
+  const providers = value.providers;
+  const recovery = value.recovery;
+  if (!isNonNegativeInteger(revision) || !isIsoDate(value.updatedAt)
+    || !validateRecoveryProviders(providers, true) || !validateRecovery(recovery)) return false;
+  if (value.migration !== undefined && !validateMigration(value.migration)) return false;
+  if (recovery.acceptedFactBatches?.some(batch => batch.revision > revision)) return false;
+  return validateConfigurationEvidence(value.configurationEvidence, providers, revision);
+}
+
+export function createEmptyConfigurationEvidence(): ConfigurationEvidence {
+  return { activeViewId: null, views: [], retiredHealth: [], invocations: [], facts: [] };
+}
+
+export function createEmptyLLMInstanceState(instanceId = `llm-${newUuid()}`): LLMInstanceStateV5 {
   return {
-    schema_version: 4,
+    schema_version: 5,
     instanceId,
     revision: 0,
     updatedAt: new Date(0).toISOString(),
     providers: [],
     recovery: createEmptyLLMInstanceRecoveryState(),
+    configurationEvidence: createEmptyConfigurationEvidence(),
   };
 }
 
@@ -718,7 +1143,7 @@ export function upgradeLLMInstanceState(
 }
 
 function legacyStateLoad(
-  state: LLMInstanceStateV1 | LLMInstanceStateV2 | LLMInstanceStateV3,
+  state: LLMInstanceStateV1 | LLMInstanceStateV2 | LLMInstanceStateV3 | LLMInstanceStateV4,
   raw: string,
 ): LLMInstanceStateLoad {
   // Keep the historical enumerable result shape while exposing exact source bytes to the Store.
@@ -755,6 +1180,10 @@ export function loadLLMInstanceState(fs: FileSystem, stateDir?: string): LLMInst
   }
   if (isRecord(parsed) && parsed.schema_version === 4) {
     if (!validateV4(parsed)) return { kind: 'unusable', reason: 'schema_invalid', detail: 'invalid LLM instance state V4' };
+    return legacyStateLoad(parsed, raw);
+  }
+  if (isRecord(parsed) && parsed.schema_version === 5) {
+    if (!validateV5(parsed)) return { kind: 'unusable', reason: 'schema_invalid', detail: 'invalid LLM instance state V5' };
     return { kind: 'ok', state: parsed };
   }
   return { kind: 'unusable', reason: 'schema_invalid', detail: 'unknown LLM instance state schema' };
@@ -762,10 +1191,10 @@ export function loadLLMInstanceState(fs: FileSystem, stateDir?: string): LLMInst
 
 export function saveLLMInstanceState(
   fs: FileSystem,
-  state: LLMInstanceStateV4,
+  state: LLMInstanceStateV5,
   stateDir?: string,
 ): ReturnType<FileSystem['writeAtomicSync']> {
-  if (!validateV4(state)) throw new Error('Refusing to persist invalid LLM instance state V4');
+  if (!validateV5(state)) throw new Error('Refusing to persist invalid LLM instance state V5');
   fs.ensureDirSync(stateDir ?? 'status');
   return fs.writeAtomicSync(instanceStatePath(stateDir), `${JSON.stringify(state, null, 2)}\n`);
 }

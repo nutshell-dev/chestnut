@@ -19,7 +19,7 @@ import { createInitialRecoveryState } from '../../../src/foundation/llm-orchestr
 import {
   LLM_INSTANCE_STATE_FILE,
   saveLLMInstanceState,
-  type LLMInstanceStateV4,
+  type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { legacyProviderIdentity } from '../../../src/foundation/llm-orchestrator/provider-identity.js';
 import { LLMAllProvidersFailedError, LLMOrchestratorClosedError } from '../../../src/foundation/llm-orchestrator/errors.js';
@@ -131,7 +131,7 @@ async function makeFixture(opts: FixtureOpts = {}) {
     return owner;
   };
   const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
-  const readState = () => JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV4;
+  const readState = () => JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
   const owner = makeOwner();
   return {
     dir, fs, sink, emitted, config, owner, controller: controllerOf(owner), makeOwner, readState, statePath,
@@ -624,7 +624,7 @@ describe('current recovery schedule input', () => {
     const f = await makeFixture({ fallbacks: [{ name: 'fallback' }] });
     const [primaryId, fallbackId] = f.owner.getProviderIdentities();
     const verify = async (
-      providers: LLMInstanceStateV4['providers'],
+      providers: LLMInstanceStateV5['providers'],
       schedule: Record<string, unknown>,
       decision: Record<string, unknown>,
     ) => {
@@ -660,7 +660,7 @@ describe('current recovery schedule input', () => {
   });
 });
 
-describe('legacy read-only migration into instance state V4', () => {
+describe('legacy read-only migration into instance state V5', () => {
   it('imports known EventLoop retry state without modifying it or writing old recovery files', async () => {
     const f = await makeFixture();
     await f.owner.close();
@@ -676,7 +676,7 @@ describe('legacy read-only migration into instance state V4', () => {
     f.owner = f.makeOwner();
     f.controller = controllerOf(f.owner);
     expect(f.readState()).toMatchObject({
-      schema_version: 4,
+      schema_version: 5,
       recovery: {
         budget: { retryCount: 3, retryDelayMs: 45_000, quotaDelayMs: 120_000 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
         importedSources: ['status/llm-retry-state.json#schema_version=2'],
@@ -1050,7 +1050,7 @@ describe('public invocation finish barrier', () => {
         get(target, prop, receiver) {
           if (prop === 'writeAtomicSync') {
             return (...args: Parameters<FileSystem['writeAtomicSync']>) => {
-              const candidate = JSON.parse(String(args[1])) as LLMInstanceStateV4;
+              const candidate = JSON.parse(String(args[1])) as LLMInstanceStateV5;
               if (failFinish && candidate.recovery.invocations.length === 0) {
                 throw new Error('finish write failed');
               }
@@ -1116,7 +1116,7 @@ describe('Phase 2245 entry-keyed scheduling', () => {
     await expect(owner.call(CALL)).resolves.toBe(OK_RESPONSE);
     expect(calls).toEqual([1]);
     const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
-    const saved = JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV4;
+    const saved = JSON.parse(fsNative.readFileSync(statePath, 'utf8')) as LLMInstanceStateV5;
     expect(saved.providers).toEqual([
       expect.objectContaining({ providerId: `entry:${entryA}`, status: 'waiting', consecutiveFailures: 1 }),
       expect.objectContaining({ providerId: `entry:${entryB}`, status: 'available', consecutiveFailures: 0 }),
