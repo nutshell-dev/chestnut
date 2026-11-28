@@ -27,15 +27,8 @@ export function replaceProviderStates(
 ): void {
   const internals = internalsOf(owner);
   const snapshot = internals.recoveryController.snapshot();
-  const view = internals.providerRuntime.currentView();
-  const completeProviders = view.candidates.map(candidate => {
-    const existing = providers.find(provider => provider.providerId === candidate.providerId);
-    return existing
-      ? { ...existing, operationalIdentity: candidate.operationalIdentity }
-      : { providerId: candidate.providerId, operationalIdentity: candidate.operationalIdentity, status: 'available' as const };
-  });
   const result = internals.instanceStateStore.commit('test_provider_states', {
-    providers: completeProviders,
+    providers,
     recovery: snapshot.recovery,
     configurationEvidence: snapshot.configurationEvidence,
   }, {

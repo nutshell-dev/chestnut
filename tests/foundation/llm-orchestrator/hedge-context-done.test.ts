@@ -81,13 +81,13 @@ function createOrchestrator(primary: ProviderAdapter, fallbacks: ProviderAdapter
     providerFactory: legacyProviderFactory(findAdapter),
   });
   const now = Date.now();
-  replaceProviderStates(service, [{
-    providerId: internalsOf(service).providerRuntime.providerIds()[0],
-    status: 'waiting',
+  replaceProviderStates(service, providerStatesOf(service).map((provider, index) => index === 0 ? {
+    ...provider,
+    status: 'waiting' as const,
     retryAt: now + 60_000,
-    lastError: { class: 'transient', at: now, message: 'forced provider failure' },
+    lastError: { class: 'transient' as const, at: now, message: 'forced provider failure' },
     consecutiveFailures: 1,
-  }]);
+  } : provider));
   return { service, events };
 }
 

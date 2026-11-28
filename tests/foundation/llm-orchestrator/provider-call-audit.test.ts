@@ -35,7 +35,7 @@ import type { llmProviderModelMeasurement } from '../../../src/foundation/llm-pr
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { StreamEvent, StreamLog } from '../../../src/foundation/stream/index.js';
-import { replaceProviderStates } from './test-internals.js';
+import { providerStatesOf, replaceProviderStates } from './test-internals.js';
 import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 
@@ -570,13 +570,13 @@ describe('provider 调用路径审计（磁盘重建）', () => {
       circuitBreaker: { failureThreshold: 1, resetTimeoutMs: DEFAULT_RESET_TIMEOUT_MS },
     });
     // fb1 waiting（index 1 = 第一个 fallback）
-    replaceProviderStates(h.service, [{
-      providerId: h.service.getProviderIdentities()[1]!,
-      status: 'waiting',
+    replaceProviderStates(h.service, providerStatesOf(h.service).map((provider, index) => index === 1 ? {
+      ...provider,
+      status: 'waiting' as const,
       retryAt: Date.now() + 60_000,
       consecutiveFailures: 1,
-      lastError: { class: 'transient', at: Date.now(), message: 'offline' },
-    }]);
+      lastError: { class: 'transient' as const, at: Date.now(), message: 'offline' },
+    } : provider));
 
     await h.service.call(CALL);
 

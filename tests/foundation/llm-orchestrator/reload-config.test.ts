@@ -352,7 +352,7 @@ describe('Phase 2027 selective runtime reload', () => {
       lastSuccessAt: 1,
       cacheValidUntil: 2,
     };
-    replaceProviderStates(orch, [record]);
+    replaceProviderStates(orch, providerStatesOf(orch).map((provider, index) => index === 0 ? record : provider));
 
     orch.reloadConfig({ ...baseConfig(sink), primary: { ...primary, defaults: { ...primary.defaults, temperature: 1 } } });
 
@@ -380,7 +380,7 @@ describe('Phase 2027 selective runtime reload', () => {
       retryAt: 1,
       lastError: { class: 'transient', at: 1, message: 'offline' },
     };
-    replaceProviderStates(orch, [record]);
+    replaceProviderStates(orch, providerStatesOf(orch).map((provider, index) => index === 0 ? record : provider));
 
     orch.reloadConfig({
       ...baseConfig(sink),

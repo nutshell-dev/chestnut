@@ -104,13 +104,13 @@ describe('hedge-post-first-chunk-failure', () => {
 
   function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause: 'transient' | 'permanent' | 'rate_limit') {
     const now = Date.now();
-    replaceProviderStates(service, [{
-      providerId: internalsOf(service).providerRuntime.providerIds()[index],
-      status: 'waiting',
+    replaceProviderStates(service, providerStatesOf(service).map((provider, providerIndex) => providerIndex === index ? {
+      ...provider,
+      status: 'waiting' as const,
       retryAt: now + 60_000,
       lastError: { class: cause, at: now, message: 'forced provider failure' },
       consecutiveFailures: 1,
-    }]);
+    } : provider));
   }
 
   function attachEventSpy(service: LLMOrchestratorImpl) {
@@ -266,13 +266,13 @@ describe('hedge-double-fail-generator-cleanup', () => {
 
   function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause: 'transient' | 'permanent' | 'rate_limit') {
     const now = Date.now();
-    replaceProviderStates(service, [{
-      providerId: internalsOf(service).providerRuntime.providerIds()[index],
-      status: 'waiting',
+    replaceProviderStates(service, providerStatesOf(service).map((provider, providerIndex) => providerIndex === index ? {
+      ...provider,
+      status: 'waiting' as const,
       retryAt: now + 60_000,
       lastError: { class: cause, at: now, message: 'forced provider failure' },
       consecutiveFailures: 1,
-    }]);
+    } : provider));
   }
 
   /**
@@ -447,13 +447,13 @@ describe('hedge-bwins-cleanup', () => {
 
   function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause: 'transient' | 'permanent' | 'rate_limit') {
     const now = Date.now();
-    replaceProviderStates(service, [{
-      providerId: internalsOf(service).providerRuntime.providerIds()[index],
-      status: 'waiting',
+    replaceProviderStates(service, providerStatesOf(service).map((provider, providerIndex) => providerIndex === index ? {
+      ...provider,
+      status: 'waiting' as const,
       retryAt: now + 60_000,
       lastError: { class: cause, at: now, message: 'forced provider failure' },
       consecutiveFailures: 1,
-    }]);
+    } : provider));
   }
 
   /**
