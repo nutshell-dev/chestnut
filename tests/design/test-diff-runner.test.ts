@@ -1,6 +1,6 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { spawnSync, type SpawnSyncOptions } from 'node:child_process';
-import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
+import fs, { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 // The production runner is plain ESM so Node can execute it without a TS loader.
@@ -8,7 +8,13 @@ import { fileURLToPath } from 'node:url';
 import { parseNameStatus, resolveMergeScope, runDiff } from '../../scripts/test-diff.mjs';
 // @ts-expect-error No declaration file is intentionally emitted for this CLI module.
 import { supplementalSelection } from '../../scripts/test-diff-rules.mjs';
-import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
+import {
+  cleanupTempDirSync,
+  createScopedTempDirSync,
+  createTrackedTempDirSync,
+  untrackTempDir,
+} from '../utils/temp.js';
+import { runChildProcess } from '../utils/child-process.js';
 
 const INVARIANTS = 'tests/design/invariants.test.ts';
 const INTEGRATION_PROJECTS = ['integration-process', 'integration-io'];
@@ -17,6 +23,10 @@ const VITEST_CLI = path.resolve(path.dirname(VITEST_MODULE), '../vitest.mjs');
 // The outer test also owns fixture setup, Git operations and receipt checks.
 const FULL_LANE_SUBPROCESS_TIMEOUT_MS = 15_000;
 const FULL_LANE_TEST_TIMEOUT_MS = 20_000;
+const TIMING_CLI_PROCESS_MS = 3 * FULL_LANE_SUBPROCESS_TIMEOUT_MS;
+const TIMING_CLI_RUNNER_MS = TIMING_CLI_PROCESS_MS
+  + FULL_LANE_TEST_TIMEOUT_MS - FULL_LANE_SUBPROCESS_TIMEOUT_MS;
+const TEST_DIFF_RUNNER = fileURLToPath(new URL('../../scripts/test-diff.mjs', import.meta.url));
 const tempDirs: string[] = [];
 const GIT_ENV: NodeJS.ProcessEnv = {
   ...process.env,
@@ -103,15 +113,50 @@ interface GraphEntry {
   projectName: string;
 }
 
+interface TimingStage {
+  name: 'inputs' | 'selection' | 'build' | 'execution' | 'cleanup';
+  state: 'returned' | 'threw';
+  durationMs: number;
+  laneIndex?: number;
+  kind?: 'files' | 'project' | 'full';
+  projectName?: string;
+}
+
+interface TimingReceipt {
+  schemaVersion: 1;
+  clock: 'monotonic';
+  totalMs: number;
+  stages: TimingStage[];
+}
+
+function expectTiming(timing: TimingReceipt, names: TimingStage['name'][], thrown: number[] = []) {
+  expect(timing.schemaVersion).toBe(1);
+  expect(timing.clock).toBe('monotonic');
+  expect(timing.stages.map(stage => stage.name)).toEqual(names);
+  for (const [index, stage] of timing.stages.entries()) {
+    expect(stage.state).toBe(thrown.includes(index) ? 'threw' : 'returned');
+    expect(Number.isFinite(stage.durationMs)).toBe(true);
+    expect(stage.durationMs).toBeGreaterThanOrEqual(0);
+  }
+  expect(Number.isFinite(timing.totalMs)).toBe(true);
+  expect(timing.totalMs).toBeGreaterThanOrEqual(
+    timing.stages.reduce((sum, stage) => sum + stage.durationMs, 0),
+  );
+}
+
 interface HarnessOptions {
   graph?: GraphEntry[];
   listStatus?: number;
   malformedList?: boolean;
+  spawnError?: boolean;
+  spawnThrow?: boolean;
   buildStatus?: number;
   testStatus?: number;
+  testStatuses?: number[];
   reporterFiles?: string[];
   reporterPassed?: number;
   omitReporter?: boolean;
+  malformedReporter?: boolean;
 }
 
 interface ProcessResult {
@@ -140,14 +185,25 @@ function requiredOption(args: string[], prefix: string): string {
 function createProcessHarness(cwd: string, options: HarnessOptions = {}): {
   commands: string[];
   spawn: Spawn;
+  now: () => number;
 } {
   const commands: string[] = [];
+  let clock = 0;
+  let testIndex = 0;
   const spawn: Spawn = (command, args, spawnOptions) => {
-    if (command === 'git') return spawnSync(command, args, spawnOptions);
+    if (command === 'git') {
+      clock += 1;
+      return spawnSync(command, args, spawnOptions);
+    }
     if (command !== 'pnpm') throw new Error(`Unexpected process: ${command}`);
     commands.push(['pnpm', ...args].join(' '));
 
     if (args[0] === 'exec' && args[1] === 'vitest' && args[2] === 'list') {
+      clock += 11;
+      if (options.spawnThrow) throw new Error('fake pnpm spawn threw');
+      if (options.spawnError) {
+        return { ...processResult(1), error: new Error('fake pnpm spawn error') };
+      }
       if (options.listStatus !== undefined) return processResult(options.listStatus);
       const outputFile = requiredOption(args, '--json=');
       if (options.malformedList) {
@@ -162,6 +218,7 @@ function createProcessHarness(cwd: string, options: HarnessOptions = {}): {
       return processResult(0);
     }
     if (args[0] === 'run' && args[1] === 'build') {
+      clock += 13;
       return processResult(options.buildStatus ?? 0);
     }
 
@@ -169,8 +226,11 @@ function createProcessHarness(cwd: string, options: HarnessOptions = {}): {
     const isSelectedRun = args[0] === 'exec' && args[1] === 'vitest' && args[2] === 'run';
     if (!isFull && !isSelectedRun) throw new Error(`Unexpected fake pnpm invocation: ${args.join(' ')}`);
 
+    clock += 17;
     const outputFile = requiredOption(args, '--outputFile=');
-    if (!options.omitReporter) {
+    if (options.malformedReporter) {
+      writeFileSync(outputFile, '{not-json');
+    } else if (!options.omitReporter) {
       const selectedFiles = args.filter(arg => arg.startsWith('./')).map(arg => arg.slice(2));
       const files = options.reporterFiles ?? (selectedFiles.length > 0 ? selectedFiles : [INVARIANTS]);
       const passed = options.reporterPassed ?? 1;
@@ -185,13 +245,21 @@ function createProcessHarness(cwd: string, options: HarnessOptions = {}): {
         testResults: files.map(file => ({ name: path.resolve(cwd, file) })),
       }));
     }
-    return processResult(options.testStatus ?? 0);
+    const status = options.testStatuses?.[testIndex] ?? options.testStatus ?? 0;
+    testIndex += 1;
+    return processResult(status);
   };
-  return { commands, spawn };
+  return { commands, spawn, now: () => clock };
 }
 
-function executeDiff(cwd: string, spawn: Spawn) {
-  return runDiff({ cwd, env: GIT_ENV, spawn, tempRoot: path.dirname(cwd) });
+function executeDiff(cwd: string, harness: ReturnType<typeof createProcessHarness>) {
+  return runDiff({
+    cwd,
+    env: GIT_ENV,
+    spawn: harness.spawn,
+    tempRoot: path.dirname(cwd),
+    now: harness.now,
+  });
 }
 
 function testCommands(commands: string[]): string[] {
@@ -230,7 +298,7 @@ function executeRealFullLane(cwd: string, injectOldSeparator = false) {
     }
     return harness.spawn(command, args, options);
   };
-  return executeDiff(cwd, spawn);
+  return runDiff({ cwd, env: GIT_ENV, spawn, tempRoot: path.dirname(cwd) });
 }
 
 describe('supplemental differential-test selection', () => {
@@ -366,13 +434,24 @@ describe('post-merge scope resolution with real Git repositories', () => {
 });
 
 describe('differential runner with real Git and fake pnpm processes', () => {
+  it('returns input timing without creating a temporary directory when there are no changes', () => {
+    const cwd = createRepository();
+    const harness = createProcessHarness(cwd);
+    const receipt = executeDiff(cwd, harness);
+    expect(receipt.outcome).toBe('no-changes');
+    expectTiming(receipt.timing, ['inputs']);
+    expect(receipt.timing.stages[0].durationMs).toBe(8);
+    expect(receipt.timing.totalMs).toBe(8);
+    expect(harness.commands).toEqual([]);
+  });
+
   it('uses main as the default baseline and passes the resolved commit to Vitest list', () => {
     const cwd = createRepository();
     const { base, head: after } = createFeatureCommit(cwd, 'docs/default-base.md');
     const harness = createProcessHarness(cwd, {
       graph: [{ file: INVARIANTS, projectName: 'fast' }],
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt).toMatchObject({
       outcome: 'passed',
       baseRef: 'main',
@@ -380,19 +459,26 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       head: after,
     });
     expect(harness.commands[0]).toContain(`--changed=${base}`);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
+    expect(receipt.timing.stages[2]).toMatchObject({ laneIndex: 0, kind: 'files', projectName: 'fast' });
+    expect(receipt.timing.stages.map((stage: TimingStage) => stage.durationMs)).toEqual([8, 11, 17, 0]);
+    expect(receipt.timing.totalMs).toBe(36);
+    expect(testCommands(harness.commands)).toHaveLength(1);
   });
 
   it('leaves a non-empty change with zero selected tests unverified', () => {
     const cwd = createRepository();
     createFeatureCommit(cwd, 'README.md', 'documentation only\n');
     const harness = createProcessHarness(cwd);
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.changes.length).toBeGreaterThan(0);
     expect(receipt.reason).toContain('selected no tests');
     expect(receipt.executions).toEqual([]);
     expect(harness.commands).toHaveLength(1);
     expect(testCommands(harness.commands)).toEqual([]);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'cleanup']);
+    expect(receipt.timing.totalMs).toBe(19);
   });
 
   it('actually schedules and verifies invariants when the phase 2244 watchdog change has an empty graph', () => {
@@ -403,7 +489,7 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       "import { vi } from 'vitest';\nvi.mock('node:fs');\n",
     );
     const harness = createProcessHarness(cwd, { graph: [] });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('passed');
     expect(receipt.graphSelection).toEqual([]);
     expect(receipt.explicitRules.files).toEqual([INVARIANTS]);
@@ -415,13 +501,14 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     expect(receipt.executions).toHaveLength(1);
     expect(receipt.executions[0].execution.command).toContain(`./${INVARIANTS}`);
     expect(receipt.executions[0].execution.report.files).toEqual([path.resolve(cwd, INVARIANTS)]);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('runs the build before integration lanes selected by a src change', () => {
     const cwd = createRepository();
     createFeatureCommit(cwd, 'src/watchdog.ts', 'export const watchdog = true;\n');
     const harness = createProcessHarness(cwd);
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('passed');
     expect(receipt.build).toEqual({ command: 'pnpm run build', exitCode: 0 });
     const buildIndex = harness.commands.indexOf('pnpm run build');
@@ -431,13 +518,25 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     expect(buildIndex).toBeGreaterThanOrEqual(0);
     expect(integrationIndex).toBeGreaterThanOrEqual(0);
     expect(buildIndex).toBeLessThan(integrationIndex);
+    expectTiming(receipt.timing, [
+      'inputs', 'selection', 'build', 'execution', 'execution', 'execution', 'cleanup',
+    ]);
+    expect(receipt.timing.stages.slice(3, 6)).toEqual([
+      expect.objectContaining({ laneIndex: 0, kind: 'files', projectName: 'fast' }),
+      expect.objectContaining({ laneIndex: 1, kind: 'project', projectName: 'integration-process' }),
+      expect.objectContaining({ laneIndex: 2, kind: 'project', projectName: 'integration-io' }),
+    ]);
+    expect(receipt.timing.stages.map((stage: TimingStage) => stage.durationMs)).toEqual([
+      8, 11, 13, 17, 17, 17, 0,
+    ]);
+    expect(receipt.timing.totalMs).toBe(83);
   });
 
   it('does not run selected tests after a build failure', () => {
     const cwd = createRepository();
     createFeatureCommit(cwd, 'src/watchdog.ts', 'export const watchdog = true;\n');
     const harness = createProcessHarness(cwd, { buildStatus: 1 });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt).toMatchObject({
       outcome: 'failed',
       build: { command: 'pnpm run build', exitCode: 1 },
@@ -445,6 +544,8 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     });
     expect(receipt.reason).toContain('Build failed');
     expect(testCommands(harness.commands)).toEqual([]);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'cleanup']);
+    expect(receipt.timing.totalMs).toBe(32);
   });
 
   it('does not turn a nonzero selected-test execution into a green receipt', () => {
@@ -454,9 +555,10 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
       testStatus: 1,
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('failed');
     expect(receipt.reason).toBe('Selected tests failed');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('fails verification when the JSON reporter creates no output file', () => {
@@ -466,9 +568,23 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
       omitReporter: true,
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('failed');
     expect(receipt.reason).toContain('did not create an output file');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
+  });
+
+  it('keeps execution timing when the reporter JSON is malformed', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/invalid-reporter.md');
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
+      malformedReporter: true,
+    });
+    const receipt = executeDiff(cwd, harness);
+    expect(receipt.outcome).toBe('failed');
+    expect(receipt.reason).toContain('Cannot parse Vitest reporter JSON');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('does not accept a reporter receipt that omits a selected file', () => {
@@ -478,9 +594,10 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
       reporterFiles: [INVARIANTS],
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.reason).toContain('tests/design/selected.test.ts');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('does not accept a successful execution with zero passed tests', () => {
@@ -490,9 +607,10 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       graph: [{ file: 'tests/design/selected.test.ts', projectName: 'fast' }],
       reporterPassed: 0,
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.reason).toBe('Selected lane executed zero tests');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('executes exactly one full lane and verifies every required file', () => {
@@ -510,7 +628,7 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       ],
       reporterFiles: requiredFiles,
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('passed');
     expect(receipt.lanes).toEqual([expect.objectContaining({
       kind: 'full',
@@ -523,6 +641,27 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     expect(receipt.executions[0].execution.report.files).toEqual(
       requiredFiles.map(file => path.resolve(cwd, file)),
     );
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'execution', 'cleanup']);
+    expect(receipt.timing.stages[3]).toMatchObject({ laneIndex: 0, kind: 'full' });
+    expect(receipt.timing.stages[3].projectName).toBeUndefined();
+  });
+
+  it('times the full fallback without inventing project metadata', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/argument-fallback.md');
+    const longFile = `tests/design/${'a'.repeat(24_100)}.test.ts`;
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: longFile, projectName: 'fast' }],
+      reporterFiles: [longFile],
+    });
+    const receipt = executeDiff(cwd, harness);
+    expect(receipt.outcome).toBe('passed');
+    expect(receipt.lanes[0]).toMatchObject({
+      kind: 'full', reason: 'selection-arguments-too-long', requiredFiles: [longFile],
+    });
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'execution', 'cleanup']);
+    expect(receipt.timing.stages[3]).toMatchObject({ laneIndex: 0, kind: 'full' });
+    expect(receipt.timing.stages[3].projectName).toBeUndefined();
   });
 
   it('rejects a full-lane receipt that omits one of requiredFiles', () => {
@@ -535,32 +674,39 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       ],
       reporterFiles: ['tests/design/a.test.ts', INVARIANTS],
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.reason).toContain('Reporter did not record selected files: tests/design/b.test.ts');
     expect(testCommands(harness.commands)).toHaveLength(1);
     expect(testCommands(harness.commands)[0]).toMatch(/^pnpm run test:preflight /);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'execution', 'cleanup']);
   });
 
   it('rejects an unresolvable explicit baseline before invoking Vitest', () => {
     const cwd = createRepository();
     const harness = createProcessHarness(cwd);
-    const receipt = runDiff({ cwd, env: GIT_ENV, spawn: harness.spawn, base: 'missing-base' });
+    const receipt = runDiff({
+      cwd, env: GIT_ENV, spawn: harness.spawn, base: 'missing-base', now: harness.now,
+    });
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.reason).toContain('missing-base');
     expect(harness.commands).toEqual([]);
+    expectTiming(receipt.timing, ['inputs'], [0]);
   });
 
   it.each([
     ['a nonzero list exit', { listStatus: 1 }],
     ['malformed list JSON', { malformedList: true }],
+    ['a spawn error', { spawnError: true }],
+    ['a direct spawn throw', { spawnThrow: true }],
   ])('does not run tests after %s', (_label, options) => {
     const cwd = createRepository();
     createFeatureCommit(cwd, 'tests/watchdog/new-vi-mock.test.ts');
     const harness = createProcessHarness(cwd, options);
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('unverified');
     expect(testCommands(harness.commands)).toEqual([]);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'cleanup'], [1]);
   });
 
   it('feeds untracked paths into explicit rules even when HEAD equals main', () => {
@@ -569,10 +715,11 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     mkdirSync(path.dirname(path.join(cwd, untracked)), { recursive: true });
     writeFileSync(path.join(cwd, untracked), "import { vi } from 'vitest';\nvi.mock('node:fs');\n");
     const harness = createProcessHarness(cwd);
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('passed');
     expect(receipt.changes).toContainEqual({ source: 'untracked', status: '??', paths: [untracked] });
     expect(receipt.explicitRules.files).toEqual([INVARIANTS]);
+    expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup']);
   });
 
   it('rejects dirty merge verification without invoking the selection process', () => {
@@ -585,10 +732,108 @@ describe('differential runner with real Git and fake pnpm processes', () => {
       env: GIT_ENV,
       spawn: harness.spawn,
       mergeVerification: true,
+      now: harness.now,
     });
     expect(receipt.outcome).toBe('unverified');
     expect(receipt.reason).toContain('requires a clean');
     expect(harness.commands).toEqual([]);
+    expectTiming(receipt.timing, ['inputs'], [0]);
+  });
+
+  it('stops timing lanes after a later lane fails', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'src/watchdog.ts', 'export const watchdog = true;\n');
+    const harness = createProcessHarness(cwd, { testStatuses: [0, 1] });
+    const receipt = executeDiff(cwd, harness);
+    expect(receipt.outcome).toBe('failed');
+    expect(receipt.reason).toBe('Selected tests failed');
+    expect(receipt.executions).toHaveLength(2);
+    expectTiming(receipt.timing, [
+      'inputs', 'selection', 'build', 'execution', 'execution', 'cleanup',
+    ]);
+    expect(receipt.timing.stages.slice(3, 5)).toEqual([
+      expect.objectContaining({ laneIndex: 0, projectName: 'fast' }),
+      expect.objectContaining({ laneIndex: 1, projectName: 'integration-process' }),
+    ]);
+    expect(testCommands(harness.commands)).toHaveLength(2);
+  });
+
+  it('records a temporary-directory creation failure without a cleanup stage', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/temp-create-failure.md');
+    const harness = createProcessHarness(cwd);
+    const originalMkdtempSync = fs.mkdtempSync;
+    const spy = vi.spyOn(fs, 'mkdtempSync').mockImplementation(prefix => {
+      if (String(prefix).includes('chestnut-test-diff-')) {
+        throw new Error('temporary directory creation failed');
+      }
+      return originalMkdtempSync(prefix);
+    });
+    try {
+      const receipt = executeDiff(cwd, harness);
+      expect(receipt.outcome).toBe('unverified');
+      expect(receipt.reason).toBe('temporary directory creation failed');
+      expectTiming(receipt.timing, ['inputs', 'selection'], [1]);
+      expect(harness.commands).toEqual([]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('returns cleanup timing and failure details after otherwise passing tests', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/cleanup-failure.md');
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: INVARIANTS, projectName: 'fast' }],
+    });
+    const originalRmSync = fs.rmSync;
+    const spy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (String(target).includes('chestnut-test-diff-')) {
+        throw Object.assign(new Error('cleanup generic failure'), { code: 'EACCES' });
+      }
+      return originalRmSync(target, options);
+    });
+    try {
+      const receipt = executeDiff(cwd, harness);
+      expect(receipt.outcome).toBe('failed');
+      expect(receipt.reason).toBe('Temporary directory cleanup failed after verification');
+      expect(receipt.cleanupFailure).toMatchObject({
+        error: 'cleanup generic failure', code: 'EACCES',
+      });
+      expect(fs.existsSync(receipt.cleanupFailure.path)).toBe(true);
+      expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup'], [3]);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('preserves a test failure when cleanup also fails', () => {
+    const cwd = createRepository();
+    createFeatureCommit(cwd, 'docs/double-failure.md');
+    const harness = createProcessHarness(cwd, {
+      graph: [{ file: INVARIANTS, projectName: 'fast' }],
+      testStatus: 1,
+    });
+    const originalRmSync = fs.rmSync;
+    const spy = vi.spyOn(fs, 'rmSync').mockImplementation((target, options) => {
+      if (String(target).includes('chestnut-test-diff-')) {
+        throw Object.assign(new Error('cleanup generic failure'), { code: 'EACCES' });
+      }
+      return originalRmSync(target, options);
+    });
+    try {
+      const receipt = executeDiff(cwd, harness);
+      expect(receipt.outcome).toBe('failed');
+      expect(receipt.reason).toBe('Selected tests failed');
+      expect(receipt.executions).toHaveLength(1);
+      expect(receipt.cleanupFailure).toMatchObject({
+        error: 'cleanup generic failure', code: 'EACCES',
+      });
+      expect(fs.existsSync(receipt.cleanupFailure.path)).toBe(true);
+      expectTiming(receipt.timing, ['inputs', 'selection', 'execution', 'cleanup'], [3]);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('builds before a dependency-graph integration lane even without an explicit integration rule', () => {
@@ -597,32 +842,137 @@ describe('differential runner with real Git and fake pnpm processes', () => {
     const harness = createProcessHarness(cwd, {
       graph: [{ file: 'tests/cli/daemon.test.ts', projectName: 'integration-process' }],
     });
-    const receipt = executeDiff(cwd, harness.spawn);
+    const receipt = executeDiff(cwd, harness);
     expect(receipt.outcome).toBe('passed');
     expect(receipt.build.exitCode).toBe(0);
     expect(harness.commands.indexOf('pnpm run build')).toBeLessThan(
       harness.commands.findIndex(command => command.startsWith('pnpm exec vitest run')),
     );
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'execution', 'cleanup']);
+    expect(receipt.timing.stages[3]).toMatchObject({
+      laneIndex: 0, kind: 'files', projectName: 'integration-process',
+    });
   });
 });
 
-describe('full-lane reporter arguments with real pnpm and Vitest', () => {
-  it('creates and consumes a JSON receipt through the forwarded reporter arguments', () => {
-    const cwd = createRealFullLaneFixture();
-    const receipt = executeRealFullLane(cwd);
+async function executeRealTimingCli(
+  options: { failTest?: boolean; failCleanup?: boolean },
+  signal: AbortSignal,
+) {
+  const { dir, retention } = createScopedTempDirSync('diff-timing-cli-');
+  try {
+    const cwd = path.join(dir, 'repo');
+    const temp = path.join(dir, 'temp');
+    mkdirSync(cwd);
+    mkdirSync(temp);
+    git(cwd, 'init', '--initial-branch=main');
+    git(cwd, 'config', 'commit.gpgsign', 'false');
+    commitFile(cwd, 'README.md', 'base\n', 'base');
+    const base = head(cwd);
+    mkdirSync(path.join(cwd, 'node_modules/.bin'), { recursive: true });
+    fs.symlinkSync(VITEST_CLI, path.join(cwd, 'node_modules/.bin/vitest'));
+    fs.appendFileSync(path.join(cwd, '.git/info/exclude'), '\nnode_modules\n');
+    git(cwd, 'checkout', '-b', 'feature');
+    commitFile(cwd, 'package.json', `${JSON.stringify({
+      private: true,
+      type: 'module',
+      scripts: {
+        build: 'node -e "process.exit(0)"',
+        'test:preflight': `node ${JSON.stringify(VITEST_CLI)} run --config .config/vitest.config.ts`,
+      },
+    }, null, 2)}\n`, 'fixture package');
+    commitFile(cwd, '.config/vitest.config.ts', [
+      "export default { test: { name: 'fast', include: ['tests/**/*.test.ts'], maxWorkers: 1, fileParallelism: false } };",
+      '',
+    ].join('\n'), 'fixture config');
+    commitFile(cwd, INVARIANTS, [
+      `import { expect, it } from ${JSON.stringify(VITEST_MODULE)};`,
+      `it('runs through the real Node CLI', () => { expect(${options.failTest ? 0 : 1}).toBe(1); });`,
+      '',
+    ].join('\n'), 'fixture test');
 
-    expect(receipt).toMatchObject({
-      outcome: 'passed',
-      executions: [{
-        outcome: 'passed',
-        execution: {
-          exitCode: 0,
-          report: { passed: 1, total: 1, files: [path.resolve(cwd, INVARIANTS)] },
-        },
-      }],
+    let preload: string | undefined;
+    if (options.failCleanup) {
+      preload = path.join(dir, 'cleanup-inject.mjs');
+      writeFileSync(preload, [
+        "import fs from 'node:fs';",
+        'const original = fs.rmSync;',
+        'fs.rmSync = function (file, options) {',
+        `  if (String(file).startsWith(${JSON.stringify(path.join(temp, 'chestnut-test-diff-'))})) {`,
+        "    throw Object.assign(new Error('cleanup generic failure'), { code: 'EACCES' });",
+        '  }',
+        '  return original(file, options);',
+        '};',
+        '',
+      ].join('\n'));
+    }
+    const result = await runChildProcess(process.execPath, [
+      TEST_DIFF_RUNNER, '--base', base, '--head', 'HEAD',
+    ], {
+      cwd,
+      env: {
+        ...GIT_ENV,
+        TMPDIR: temp,
+        pnpm_config_verify_deps_before_run: 'false',
+        ...(preload ? { NODE_OPTIONS: `--import=${JSON.stringify(preload)}` } : {}),
+      },
+      timeoutMs: TIMING_CLI_PROCESS_MS,
+      signal,
     });
+    expect(result.status).toBe(options.failTest || options.failCleanup ? 1 : 0);
+    expect(result.error).toBeUndefined();
+    expect(result.errors).toEqual([]);
+    expect(result.outputTruncated).toBe(false);
+    expect(result.directChild.state).toBe('exited');
+    expect(result.stdio).toBe('closed');
+    const receipt = JSON.parse(result.stdout);
+    expect(receipt.outcome).toBe(options.failTest || options.failCleanup ? 'failed' : 'passed');
+    expectTiming(receipt.timing, ['inputs', 'selection', 'build', 'execution', 'cleanup'],
+      options.failCleanup ? [4] : []);
     expect(receipt.executions[0].execution.command).not.toContain('--');
-  }, FULL_LANE_TEST_TIMEOUT_MS);
+    expect(receipt.executions[0].execution.report.files).toEqual([
+      path.join(realpathSync(cwd), INVARIANTS),
+    ]);
+    if (options.failTest) {
+      expect(receipt.reason).toBe('Selected tests failed');
+      expect(receipt.executions[0].outcome).toBe('failed');
+    } else {
+      expect(receipt.executions[0].execution.report).toMatchObject({ passed: 1, total: 1 });
+    }
+    if (options.failCleanup) {
+      expect(receipt.cleanupFailure).toMatchObject({
+        error: 'cleanup generic failure', code: 'EACCES',
+      });
+      expect(fs.existsSync(receipt.cleanupFailure.path)).toBe(true);
+    }
+    if (signal.aborted) throw signal.reason;
+    fs.rmSync(dir, { recursive: true, force: true });
+    untrackTempDir(dir);
+    retention.complete();
+    return receipt;
+  } catch (error) {
+    try {
+      retention.retain({ code: 'diff_timing_cli_failed', error });
+    } catch (recordError) {
+      throw new AggregateError([error, recordError], 'timing CLI failure and retention failure');
+    }
+    throw error;
+  }
+}
+
+describe('full-lane reporter arguments with real pnpm and Vitest', () => {
+  it('creates and consumes a JSON receipt through the real Node CLI', async context => {
+    const receipt = await executeRealTimingCli({}, context.signal);
+    expect(receipt.outcome).toBe('passed');
+    expect(receipt.executions[0].execution.exitCode).toBe(0);
+  }, TIMING_CLI_RUNNER_MS);
+
+  it('keeps test and cleanup failures visible in the real CLI receipt', async context => {
+    const receipt = await executeRealTimingCli({ failTest: true, failCleanup: true }, context.signal);
+    expect(receipt.outcome).toBe('failed');
+    expect(receipt.reason).toBe('Selected tests failed');
+    expect(receipt.cleanupFailure.code).toBe('EACCES');
+  }, TIMING_CLI_RUNNER_MS);
 
   it('rejects a zero-exit full lane when the old separator suppresses the JSON receipt', () => {
     const cwd = createRealFullLaneFixture();
