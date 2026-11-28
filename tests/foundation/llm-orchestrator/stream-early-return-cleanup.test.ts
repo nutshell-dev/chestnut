@@ -92,6 +92,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
   });
 
   it('consumer 在内容 yield 后提前 return：timer/signal listener/provider iterator/current provider 全部清理', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 60000;
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
@@ -123,7 +124,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
     const iterator = orchestrator.stream({
       messages: [],
       signal: ctrl.signal,
-      streamIdleTimeoutMs: 60_000,
+      streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
     });
 
     // 真实首个内容 chunk 已 yield（idle timer 已 armed、外部 signal listener 已注册）
@@ -165,6 +166,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
   });
 
   it('正常 drain 成功路径：finally 清理后 timer=0、abort listener 移除', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 60000;
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
@@ -183,7 +185,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
     for await (const _ of orchestrator.stream({
       messages: [],
       signal: ctrl.signal,
-      streamIdleTimeoutMs: 60_000,
+      streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
     })) { /* drain */ }
 
     await orchestrator.close();
@@ -193,6 +195,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
   });
 
   it('provider 握手异常路径：finally 清理后 timer=0、abort listener 移除', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 60000;
     vi.useFakeTimers();
     const ctrl = new AbortController();
     const captured = spySignalListeners(ctrl.signal);
@@ -209,7 +212,7 @@ describe('Phase 2045 Step C: stream early-return resource cleanup', () => {
       for await (const _ of orchestrator.stream({
         messages: [],
         signal: ctrl.signal,
-        streamIdleTimeoutMs: 60_000,
+        streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
       })) { /* drain */ }
     }).rejects.toThrow();
 
