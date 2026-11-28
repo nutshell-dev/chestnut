@@ -39,6 +39,11 @@ const HEADER = 'BOUND-DELIVERY-HEADER-SENTINEL';
 const REQUEST_BODY = 'BOUND-DELIVERY-REQUEST-BODY-SENTINEL';
 const INPUT_HASH = 'c'.repeat(64);
 const OK: LLMResponse = { content: [{ type: 'text', text: 'delivered' }], stop_reason: 'end_turn' };
+/** Distinct request/config budgets prove that delivery keeps the originally bound values. */
+const OLD_DELIVERY_TIMEOUT_MS = 2_000;
+const NEW_DELIVERY_TIMEOUT_MS = 9_000;
+const DELIVERY_HARD_TIMEOUT_MS = 30_000;
+const DEGRADED_DELIVERY_TIMEOUT_MS = 1_500;
 const STEP_L_OWNER_STREAM_IDLE_TIMEOUT_MS = 30_000;
 const STEP_L_OWNER_STREAM_IDLE_PROBE_TIMEOUT_MS = 5_000;
 
@@ -197,8 +202,8 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
     const meterStarted = deferred();
     const releaseMeter = deferred();
     const requestId = 'req-bound-delivery-old';
-    const oldDefaults = { timeoutMs: 2_000, temperature: 0.25, maxTokens: 256, dropThinkingBlocks: false };
-    const newDefaults = { timeoutMs: 9_000, temperature: 0.9, maxTokens: 999, dropThinkingBlocks: true };
+    const oldDefaults = { timeoutMs: OLD_DELIVERY_TIMEOUT_MS, temperature: 0.25, maxTokens: 256, dropThinkingBlocks: false };
+    const newDefaults = { timeoutMs: NEW_DELIVERY_TIMEOUT_MS, temperature: 0.9, maxTokens: 999, dropThinkingBlocks: true };
     let actualOptions: LLMCallOptions | undefined;
     const newCalls: LLMCallOptions[] = [];
     const oldAdapter: LLMProvider = {
@@ -227,7 +232,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
         temperature: 0,
         maxTokens: 321,
         model: 'delivery-request-model',
-        hardTimeoutMs: 30_000,
+        hardTimeoutMs: DELIVERY_HARD_TIMEOUT_MS,
       });
       await meterStarted.promise;
 
@@ -290,7 +295,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
           descriptorRevision: 'descriptor-delivery-old-v1',
           inputHash: INPUT_HASH,
           baseTimeoutMs: oldDefaults.timeoutMs,
-          hardTimeoutMs: 30_000,
+          hardTimeoutMs: DELIVERY_HARD_TIMEOUT_MS,
         },
       });
       expect(actualOptions?.timeoutMs).toBe(preparedFact?.payload?.timeoutMs);
@@ -391,7 +396,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
     const logs = await realLogs('bound-delivery-degraded-', true);
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const requestId = 'req-bound-delivery-degraded';
-    const defaults = { timeoutMs: 1_500, temperature: 0.4, maxTokens: 144 };
+    const defaults = { timeoutMs: DEGRADED_DELIVERY_TIMEOUT_MS, temperature: 0.4, maxTokens: 144 };
     let actualOptions: LLMCallOptions | undefined;
     const adapter: LLMProvider = {
       name: 'delivery-degraded', model: 'delivery-degraded-adapter-model',
@@ -463,8 +468,8 @@ describe('Phase 2265 Step L real recovered Stream delivery', () => {
   it('2265-L-3-admission reload keeps the original inv att view provider and final Stream selection joined', async () => {
     const logs = await realLogs('bound-delivery-step-l-');
     const actualStreamProviders: string[] = [];
-    const oldDefaults = { temperature: 0.25, timeoutMs: 2_000 };
-    const newDefaults = { temperature: 0.9, timeoutMs: 9_000 };
+    const oldDefaults = { temperature: 0.25, timeoutMs: OLD_DELIVERY_TIMEOUT_MS };
+    const newDefaults = { temperature: 0.9, timeoutMs: NEW_DELIVERY_TIMEOUT_MS };
     const oldAdapter: LLMProvider = {
       name: 'delivery-old', model: 'delivery-old-adapter-model',
       prepareInputMeter: async () => meter('delivery-old'),

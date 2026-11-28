@@ -18,6 +18,11 @@ import type {
   ProviderCandidateConfig,
 } from '../../../src/foundation/llm-orchestrator/types.js';
 
+/** Distinct configuration fixtures make projected and inherited timeout ownership observable. */
+const CONFIG_RETRY_DELAY_MS = 10;
+const SHARED_PROVIDER_TIMEOUT_MS = 1_000;
+const PROJECTION_PROVIDER_TIMEOUT_MS = 1_200;
+
 function sink() {
   const events: LLMEvent[] = [];
   return { events, sink: { emit: (event: LLMEvent) => { events.push(event); } } satisfies LLMEventSink };
@@ -29,7 +34,7 @@ function config(
   events: LLMEventSink,
   fallbacks: ProviderCandidateConfig[] = [],
 ): LLMOrchestratorConfig {
-  return { primary, fallbacks, maxAttempts: 2, retryDelayMs: 10, events, providerFactory };
+  return { primary, fallbacks, maxAttempts: 2, retryDelayMs: CONFIG_RETRY_DELAY_MS, events, providerFactory };
 }
 
 function adapter(input: ProviderInput, close?: () => void | Promise<void>): LLMProvider {
@@ -103,7 +108,7 @@ describe('ProviderRuntime immutable configuration views', () => {
 
   it('keeps same-adapter entries distinct and gives every activation a fresh view ID', () => {
     const eventSink = sink();
-    const input = connection('shared', { defaults: { timeoutMs: 1_000 } });
+    const input = connection('shared', { defaults: { timeoutMs: SHARED_PROVIDER_TIMEOUT_MS } });
     const shared = adapter(input);
     const providerFactory = factory(() => shared);
     const first = {
@@ -130,7 +135,7 @@ describe('ProviderRuntime immutable configuration views', () => {
     expect(initial.candidates.map(candidate => candidate.name)).toEqual(['first', 'second']);
     expect(initial.candidates.map(candidate => candidate.role)).toEqual(['primary', 'fallback']);
     expect(initial.candidates.map(candidate => candidate.ordinal)).toEqual([0, 1]);
-    expect(initial.candidates.map(candidate => candidate.baseTimeoutMs)).toEqual([0, 1_000]);
+    expect(initial.candidates.map(candidate => candidate.baseTimeoutMs)).toEqual([0, SHARED_PROVIDER_TIMEOUT_MS]);
     expect(initial.candidates[1]!.callDefaults).toEqual({ dropThinkingBlocks: false });
 
     const prepared = runtime.prepareReload(viewConfig);
@@ -145,7 +150,7 @@ describe('ProviderRuntime immutable configuration views', () => {
     const eventSink = sink();
     const input = connection('projection', {
       authentication: { kind: 'api_key', value: 'raw-secret', identity: 'safe-identity' },
-      defaults: { timeoutMs: 1_200, extraHeaders: { Authorization: 'header-secret' } },
+      defaults: { timeoutMs: PROJECTION_PROVIDER_TIMEOUT_MS, extraHeaders: { Authorization: 'header-secret' } },
     });
     const candidate = {
       ...durableProviderCandidate(input, providerEntryId('projection')),
@@ -175,7 +180,7 @@ describe('ProviderRuntime immutable configuration views', () => {
         baseTimeoutMs: 0,
       }],
       maxAttempts: 2,
-      retryDelayMs: 10,
+      retryDelayMs: CONFIG_RETRY_DELAY_MS,
     });
     expect(serialized).not.toContain('raw-secret');
     expect(serialized).not.toContain('header-secret');

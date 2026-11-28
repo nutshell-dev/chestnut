@@ -19,6 +19,20 @@ type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
+/**
+ * Distinct config/request budgets make bound-vs-reloaded ownership observable.
+ * The retry budget is advanced with fake timers rather than wall-clock waiting.
+ */
+const OLD_PRIMARY_TIMEOUT_MS = 1_000;
+const OLD_FALLBACK_TIMEOUT_MS = 2_000;
+const INITIAL_RETRY_DELAY_MS = 25;
+const EXPLICIT_REQUEST_TIMEOUT_MS = 1_500;
+const REQUEST_HARD_TIMEOUT_MS = 20_000;
+const NEW_PRIMARY_TIMEOUT_MS = 9_000;
+const NEW_FALLBACK_TIMEOUT_MS = 8_000;
+const MUTATED_REQUEST_TIMEOUT_MS = 7_500;
+const MUTATED_CALL_DEFAULT_TIMEOUT_MS = 7_000;
+const BOUND_RETRY_DELAY_MS = 250;
 /** Step J adapters are gate-controlled; this owner timeout is configuration, never a real test wait. */
 const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
 
@@ -99,14 +113,14 @@ describe('Phase 2265 Step E: bound call execution', () => {
       'old-primary': oldPrimary, 'old-fallback': oldFallback,
       'new-primary': newPrimary, 'new-fallback': newFallback,
     };
-    const oldPrimaryDefaults = { timeoutMs: 1_000, temperature: 0.1, maxTokens: 111 };
-    const oldFallbackDefaults = { timeoutMs: 2_000, temperature: 0, maxTokens: 222 };
+    const oldPrimaryDefaults = { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 };
+    const oldFallbackDefaults = { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0, maxTokens: 222 };
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
       primary: candidate('old-primary', oldPrimaryDefaults),
       fallbacks: [candidate('old-fallback', oldFallbackDefaults)],
       maxAttempts: 2,
-      retryDelayMs: 25,
+      retryDelayMs: INITIAL_RETRY_DELAY_MS,
       events: { emit: (event: LLMEvent) => { emitted.push(event); } },
       providerFactory: legacyProviderFactory(connection => adapters[connection.providerId]!),
     };
@@ -120,8 +134,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
         temperature: 0,
         maxTokens: 321,
         model: 'explicit-request-model',
-        timeoutMs: 1_500,
-        hardTimeoutMs: 20_000,
+        timeoutMs: EXPLICIT_REQUEST_TIMEOUT_MS,
+        hardTimeoutMs: REQUEST_HARD_TIMEOUT_MS,
         onProviderObservation,
       };
       const pending = owner.call(options);
@@ -133,8 +147,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
 
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('new-primary', { timeoutMs: 9_000, temperature: 0.9, maxTokens: 999 }),
-        fallbacks: [candidate('new-fallback', { timeoutMs: 8_000, temperature: 0.8, maxTokens: 888 })],
+        primary: candidate('new-primary', { timeoutMs: NEW_PRIMARY_TIMEOUT_MS, temperature: 0.9, maxTokens: 999 }),
+        fallbacks: [candidate('new-fallback', { timeoutMs: NEW_FALLBACK_TIMEOUT_MS, temperature: 0.8, maxTokens: 888 })],
         maxAttempts: 1,
         retryDelayMs: 1,
       });
@@ -142,8 +156,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
       options.temperature = 0.75;
       options.maxTokens = 777;
       options.model = 'mutated-request-model';
-      options.timeoutMs = 7_500;
-      options.callDefaults = { timeoutMs: 7_000, temperature: 0.7 };
+      options.timeoutMs = MUTATED_REQUEST_TIMEOUT_MS;
+      options.callDefaults = { timeoutMs: MUTATED_CALL_DEFAULT_TIMEOUT_MS, temperature: 0.7 };
       releaseMeter.resolve();
 
       await expect(pending).resolves.toBe(OK);
@@ -158,11 +172,11 @@ describe('Phase 2265 Step E: bound call execution', () => {
         callDefaults: call.options.callDefaults,
       }))).toEqual([
         {
-          temperature: 0, maxTokens: 321, model: 'explicit-request-model', timeoutMs: 1_500,
+          temperature: 0, maxTokens: 321, model: 'explicit-request-model', timeoutMs: EXPLICIT_REQUEST_TIMEOUT_MS,
           callDefaults: oldPrimaryDefaults,
         },
         {
-          temperature: 0, maxTokens: 321, model: 'explicit-request-model', timeoutMs: 1_500,
+          temperature: 0, maxTokens: 321, model: 'explicit-request-model', timeoutMs: EXPLICIT_REQUEST_TIMEOUT_MS,
           callDefaults: oldFallbackDefaults,
         },
       ]);
@@ -236,9 +250,9 @@ describe('Phase 2265 Step E: bound call execution', () => {
     };
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
-      primary: candidate('retry-old', { timeoutMs: 1_000, temperature: 0.2 }),
+      primary: candidate('retry-old', { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.2 }),
       maxAttempts: 2,
-      retryDelayMs: 250,
+      retryDelayMs: BOUND_RETRY_DELAY_MS,
       events: { emit: (event: LLMEvent) => {
         emitted.push(event);
         if (event.type === 'retry_scheduled') retryScheduled.resolve(event.backoffMs);
@@ -253,16 +267,16 @@ describe('Phase 2265 Step E: bound call execution', () => {
       await meterStarted.promise;
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('retry-new', { timeoutMs: 9_000, temperature: 0.9 }),
+        primary: candidate('retry-new', { timeoutMs: NEW_PRIMARY_TIMEOUT_MS, temperature: 0.9 }),
         maxAttempts: 1,
         retryDelayMs: 1,
       });
       releaseMeter.resolve();
-      await expect(retryScheduled.promise).resolves.toBe(250);
+      await expect(retryScheduled.promise).resolves.toBe(BOUND_RETRY_DELAY_MS);
       expect(oldCalls).toHaveLength(1);
       expect(newCalls).toHaveLength(0);
 
-      await vi.advanceTimersByTimeAsync(249);
+      await vi.advanceTimersByTimeAsync(BOUND_RETRY_DELAY_MS - 1);
       expect(oldCalls).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1);
       await expect(pending).resolves.toBe(OK);
@@ -271,16 +285,16 @@ describe('Phase 2265 Step E: bound call execution', () => {
       expect(newCalls).toHaveLength(0);
       expect(meterCalls).toBe(1);
       expect(oldCalls[1]).toMatchObject({
-        timeoutMs: 1_000,
-        callDefaults: { timeoutMs: 1_000, temperature: 0.2 },
+        timeoutMs: OLD_PRIMARY_TIMEOUT_MS,
+        callDefaults: { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.2 },
       });
       expect(emitted).toContainEqual(expect.objectContaining({
-        type: 'retry_scheduled', provider: 'retry-old', maxAttempts: 2, backoffMs: 250,
+        type: 'retry_scheduled', provider: 'retry-old', maxAttempts: 2, backoffMs: BOUND_RETRY_DELAY_MS,
       }));
       const binding = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations[0]!.binding;
       expect(binding).toMatchObject({
         kind: 'bound', viewId: oldView.viewId,
-        effective: { maxAttempts: 2, retryDelayMs: 250 },
+        effective: { maxAttempts: 2, retryDelayMs: BOUND_RETRY_DELAY_MS },
       });
       expect(emitted).toContainEqual(expect.objectContaining({
         type: 'call_selection', outcome: 'selected', providerId: oldView.candidates[0]!.providerId,
@@ -307,8 +321,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
     const emitted: LLMEvent[] = [];
     const owner = new LLMOrchestratorImpl({
       lifecycle: { mode: 'ephemeral' },
-      primary: candidate('shared-primary', { timeoutMs: 1_000, temperature: 0.1 }, 'same-name'),
-      fallbacks: [candidate('shared-fallback', { timeoutMs: 2_000, temperature: 0 }, 'same-name')],
+      primary: candidate('shared-primary', { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1 }, 'same-name'),
+      fallbacks: [candidate('shared-fallback', { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0 }, 'same-name')],
       maxAttempts: 1,
       retryDelayMs: 0,
       events: { emit: (event: LLMEvent) => { emitted.push(event); } },
@@ -322,13 +336,13 @@ describe('Phase 2265 Step E: bound call execution', () => {
 
       await expect(owner.call({ messages: [] })).resolves.toBe(OK);
       expect(calls.map(options => options.callDefaults)).toEqual([
-        { timeoutMs: 1_000, temperature: 0.1 },
-        { timeoutMs: 2_000, temperature: 0 },
+        { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1 },
+        { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0 },
       ]);
-      expect(calls.map(options => options.timeoutMs)).toEqual([1_000, 2_000]);
+      expect(calls.map(options => options.timeoutMs)).toEqual([OLD_PRIMARY_TIMEOUT_MS, OLD_FALLBACK_TIMEOUT_MS]);
       expect(meterOptions).toEqual([
-        { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: 1_000, temperature: 0.1 } },
-        { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: 2_000, temperature: 0 } },
+        { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1 } },
+        { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0 } },
       ]);
       expect(emitted.filter(event => event.type === 'call_attempt_result')).toEqual([
         expect.objectContaining({ outcome: 'failure', provider: 'same-name', providerId: view.candidates[0]!.providerId }),
@@ -368,8 +382,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
     };
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
-      primary: candidate('exhaust-old-primary', { timeoutMs: 1_000 }),
-      fallbacks: [candidate('exhaust-old-fallback', { timeoutMs: 2_000 })],
+      primary: candidate('exhaust-old-primary', { timeoutMs: OLD_PRIMARY_TIMEOUT_MS }),
+      fallbacks: [candidate('exhaust-old-fallback', { timeoutMs: OLD_FALLBACK_TIMEOUT_MS })],
       maxAttempts: 3,
       retryDelayMs: 0,
       events: { emit: (event: LLMEvent) => { emitted.push(event); } },
@@ -386,7 +400,7 @@ describe('Phase 2265 Step E: bound call execution', () => {
       await meterStarted.promise;
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('next-new', { timeoutMs: 9_000 }),
+        primary: candidate('next-new', { timeoutMs: NEW_PRIMARY_TIMEOUT_MS }),
         fallbacks: [],
         maxAttempts: 1,
       });

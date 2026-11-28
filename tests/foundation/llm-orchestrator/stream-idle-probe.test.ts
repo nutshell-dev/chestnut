@@ -20,6 +20,9 @@ import { LLMAuthError, LLMNetworkError, LLMRateLimitError } from '../../../src/f
  * Derivation: = streamIdleTimeoutMs=50ms / streamIdleProbeTimeoutMs=50ms（与 it 参数一致）.
  */
 const MOCK_STREAM_HOLD_MS = 50;
+/** Bound defaults must survive reload even when the replacement uses a different budget. */
+const BOUND_IDLE_PROVIDER_TIMEOUT_MS = 1_000;
+const RELOADED_IDLE_PROVIDER_TIMEOUT_MS = 9_000;
 
 afterEach(() => {
   vi.useRealTimers();
@@ -356,7 +359,7 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
         return { content: [{ type: 'text', text: 'must not run' }], stop_reason: 'end_turn' };
       },
     );
-    const oldDefaults = { timeoutMs: 1_000, temperature: 0.1 };
+    const oldDefaults = { timeoutMs: BOUND_IDLE_PROVIDER_TIMEOUT_MS, temperature: 0.1 };
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
       primary: { ...durableProviderCandidate(connection('idle-old')), callDefaults: oldDefaults },
@@ -374,7 +377,10 @@ describe('Stream idle probe reset + done-guard + signal propagation (phase 893)'
 
       service.reloadConfig({
         ...oldConfig,
-        primary: { ...durableProviderCandidate(connection('idle-new')), callDefaults: { timeoutMs: 9_000, temperature: 0.9 } },
+        primary: {
+          ...durableProviderCandidate(connection('idle-new')),
+          callDefaults: { timeoutMs: RELOADED_IDLE_PROVIDER_TIMEOUT_MS, temperature: 0.9 },
+        },
         maxAttempts: 1,
       });
       // reload 不给退休/活动视图新增自主 probe；仍只有原 idle watchdog。

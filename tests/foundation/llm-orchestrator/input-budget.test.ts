@@ -220,26 +220,28 @@ describe('configured candidate call defaults', () => {
     });
     const owner = createLLMOrchestrator({
       lifecycle: { mode: 'ephemeral' },
-      primary: candidate('primary', 1_000, 0.1, 111),
-      fallbacks: [candidate('fallback', 2_000, 0, 222)],
+      primary: candidate('primary', TEST_PROVIDER_TIMEOUT_MS, 0.1, 111),
+      fallbacks: [candidate('fallback', TEST_FALLBACK_PROVIDER_TIMEOUT_MS, 0, 222)],
       maxAttempts: 1, retryDelayMs: 0, events: { emit: () => {} },
       providerFactory: legacyProviderFactory(connection => make(connection.providerId)),
     });
     await expect(owner.call({ messages: [{ role: 'user', content: 'hello' }] })).resolves.toBe(response);
     expect(primaryPrepare).toHaveBeenCalledTimes(1);
     expect(primaryPrepare).toHaveBeenCalledWith({
-      callDefaults: { timeoutMs: 1_000, temperature: 0.1, maxTokens: 111 },
+      callDefaults: { timeoutMs: TEST_PROVIDER_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 },
     });
     expect(fallbackPrepare).toHaveBeenCalledWith({
-      callDefaults: { timeoutMs: 2_000, temperature: 0, maxTokens: 222 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
+      callDefaults: { timeoutMs: TEST_FALLBACK_PROVIDER_TIMEOUT_MS, temperature: 0, maxTokens: 222 },
     });
     expect(received[1]?.options.temperature).toBeUndefined();
     expect(received[1]?.options.maxTokens).toBeUndefined();
     expect(received[1]?.options).toMatchObject({
-      callDefaults: { timeoutMs: 2_000, temperature: 0, maxTokens: 222 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
-      timeoutMs: 2_000, // time-fixture: configuration/payload round-trip input, not an independent wait budget
+      callDefaults: { timeoutMs: TEST_FALLBACK_PROVIDER_TIMEOUT_MS, temperature: 0, maxTokens: 222 },
+      timeoutMs: TEST_FALLBACK_PROVIDER_TIMEOUT_MS,
     });
-    expect(received[0]?.options.callDefaults).toMatchObject({ timeoutMs: 1_000, temperature: 0.1, maxTokens: 111 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    expect(received[0]?.options.callDefaults).toMatchObject({
+      timeoutMs: TEST_PROVIDER_TIMEOUT_MS, temperature: 0.1, maxTokens: 111,
+    });
     await owner.close();
   });
 });

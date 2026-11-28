@@ -20,7 +20,10 @@ type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
-const CALL = { messages: [{ role: 'user' as const, content: 'bound' }], hardTimeoutMs: 9_000 };
+/** Distinct policy fixtures prove that admission retains the complete bound budget. */
+const ADMISSION_RETRY_DELAY_MS = 17;
+const ADMISSION_HARD_TIMEOUT_MS = 9_000;
+const CALL = { messages: [{ role: 'user' as const, content: 'bound' }], hardTimeoutMs: ADMISSION_HARD_TIMEOUT_MS };
 const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 const STEP_L_RELOAD_OWNER_HARD_TIMEOUT_MS = 1;
 
@@ -36,7 +39,7 @@ function config(
   return {
     primary: durableProviderCandidate(connection(name, { model: `model-${name}`, baseUrl: `https://${name}.test` })),
     maxAttempts: 3,
-    retryDelayMs: 17,
+    retryDelayMs: ADMISSION_RETRY_DELAY_MS,
     events: { emit: event => { events.push(event); } },
     providerFactory,
     lifecycle: { mode: 'ephemeral' },
@@ -116,7 +119,11 @@ describe('Step D atomic bound admission', () => {
     expect(consumed).toBeDefined();
     expect(consumed!.view.viewId).toBe(oldViewId);
     expect(consumed!.view.candidates[0]).toMatchObject({ name: 'alpha', model: 'model-alpha' });
-    expect(consumed!.effective).toMatchObject({ maxAttempts: 3, retryDelayMs: 17, hardTimeoutMs: 9_000 });
+    expect(consumed!.effective).toMatchObject({
+      maxAttempts: 3,
+      retryDelayMs: ADMISSION_RETRY_DELAY_MS,
+      hardTimeoutMs: ADMISSION_HARD_TIMEOUT_MS,
+    });
     expect(internalsOf(owner).providerRuntime.currentView().viewId).not.toBe(oldViewId);
     const binding = internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations[0]!;
     expect(binding.binding).toMatchObject({ kind: 'bound', viewId: oldViewId });
