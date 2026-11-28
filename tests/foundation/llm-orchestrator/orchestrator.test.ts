@@ -192,8 +192,9 @@ describe('Phase 1268 Step E: provider recovery default enabled', () => {
     }));
 
     expect(service.getProviderIdentities()).toHaveLength(3);
-    // 缺失的 provider state 即 available；第一次真实失败后由 owner 统一记账。
-    expect(providerStatesOf(service)).toEqual([]);
+    // 活动视图提交时为每个候选显式初始化 available；第一次真实失败后由 owner 统一记账。
+    expect(providerStatesOf(service)).toHaveLength(3);
+    expect(providerStatesOf(service).every(provider => provider.status === 'available')).toBe(true);
     await service.call({ messages: [{ role: 'user', content: 'hi' }] });
     expect(providerState(service, 0)).toMatchObject({
       providerId: service.getProviderIdentities()[0],
