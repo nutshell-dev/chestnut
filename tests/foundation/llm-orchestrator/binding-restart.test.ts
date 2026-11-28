@@ -25,6 +25,7 @@ const CALL = { messages: [{ role: 'user' as const, content: 'step-i' }] };
 const STEP_I_ENTRY_ID = '11111111-1111-4111-8111-111111111111';
 // Fixed test policy value only; these restart cases never wait on this delay.
 const BINDING_RESTART_RETRY_DELAY_MS = 5;
+const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 const dirs: string[] = [];
 const owners: LLMOrchestratorImpl[] = [];
 
@@ -494,5 +495,108 @@ describe('Phase 2265 Step K admission-time replacement', () => {
     await expect(restarted.call(options)).rejects.toThrow(/multiple restart invocations match requestKey/);
     expect(f.read()).toEqual(before);
     expect(f.read().configurationEvidence.facts.filter(fact => fact.kind === 'replaced')).toEqual([]);
+  });
+});
+
+
+describe('Phase 2265 Step L committed recovery qualification', () => {
+  it('2265-L-1-real waiting candidate consumes the same committed admission returned to the owner', async () => {
+    const f = await fixture();
+    const originalOptions: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-original' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    const healthOptions: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-health' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    const actualCandidateCalls: string[] = [];
+    let originalCandidateId = '';
+    let releaseProvider!: () => void;
+    let providerStarted!: () => void;
+    const release = new Promise<void>(resolve => { releaseProvider = resolve; });
+    const started = new Promise<void>(resolve => { providerStarted = resolve; });
+    const providerCall: LLMProvider['call'] = async options => {
+      actualCandidateCalls.push(originalCandidateId);
+      if (options.messages === healthOptions.messages) throw new Error('step-l transient health failure');
+      providerStarted();
+      await release;
+      return OK;
+    };
+    const makeOwner = () => {
+      const owner = new LLMOrchestratorImpl({
+        primary: durableProviderCandidate(connection('step-l', {
+          model: 'model-step-l', baseUrl: 'https://step-l.test',
+        })),
+        maxAttempts: 2,
+        retryDelayMs: BINDING_RESTART_RETRY_DELAY_MS,
+        events: { emit: () => {} },
+        providerFactory: legacyProviderFactory(input => ({
+          name: input.providerId, model: input.model, call: providerCall,
+        })),
+        lifecycle: { mode: 'durable', fs: f.fs },
+      });
+      owners.push(owner);
+      return owner;
+    };
+
+    let owner = makeOwner();
+    originalCandidateId = owner.getProviderIdentities()[0]!;
+    const first = await admitted(owner, requestKeyForCall(originalOptions), originalOptions);
+    expect(first.admission).toEqual({ probeOnly: false, allowBreakerProbe: false });
+
+    await expect(owner.call(healthOptions)).rejects.toThrow();
+    const waiting = f.read();
+    const waitingProvider = waiting.providers.find(provider => provider.providerId === originalCandidateId)!;
+    expect(waitingProvider).toMatchObject({ status: 'waiting', retryAt: expect.any(Number) });
+    expect(waitingProvider.retryAt!).toBeGreaterThan(Date.now());
+    expect(waiting.configurationEvidence.invocations.find(entry =>
+      entry.admission.requestKey === requestKeyForCall(healthOptions))?.binding)
+      .toMatchObject({ kind: 'bound', viewId: first.view.viewId });
+    await owner.close();
+
+    owner = makeOwner();
+    actualCandidateCalls.length = 0;
+    const recoveredOptions: LLMCallOptions = {
+      ...originalOptions,
+      recoveryFacts: { interventionIds: ['step-l-intervention'] },
+    };
+    const begin = vi.spyOn(internalsOf(owner).recoveryController, 'beginBound');
+    const pending = owner.call(recoveredOptions);
+    await started;
+
+    const returned = await begin.mock.results[0]!.value;
+    if (returned.kind !== 'admitted') throw new Error('expected resumed admission');
+    const committed = f.read();
+    const storedBinding = committed.configurationEvidence.invocations.find(entry =>
+      entry.invocationId === first.invocationId && entry.attemptId === first.attemptId)!;
+    const activeInvocation = committed.recovery.invocations.find(entry =>
+      entry.invocationId === first.invocationId && entry.attemptId === first.attemptId)!;
+    expect(storedBinding.admission.allowBreakerProbe).toBe(true);
+    expect(activeInvocation.allowBreakerProbe).toBe(true);
+    expect(returned.bound.admission).toEqual({
+      probeOnly: storedBinding.admission.probeOnly,
+      allowBreakerProbe: storedBinding.admission.allowBreakerProbe,
+    });
+    expect(activeInvocation.allowBreakerProbe).toBe(returned.bound.admission.allowBreakerProbe);
+    expect(actualCandidateCalls).toEqual([originalCandidateId]);
+    expect(returned.bound).toMatchObject({
+      invocationId: first.invocationId,
+      attemptId: first.attemptId,
+      view: { viewId: first.view.viewId },
+    });
+    expect(returned.bound.view).toEqual(first.view);
+    expect(returned.bound.effective).toEqual(first.effective);
+    expect(committed.recovery.acceptedFactBatches).toEqual([
+      expect.objectContaining({
+        interventionIds: ['step-l-intervention'],
+        invocationId: first.invocationId,
+        attemptId: first.attemptId,
+      }),
+    ]);
+
+    releaseProvider();
+    await expect(pending).resolves.toBe(OK);
+    expect(actualCandidateCalls).toEqual([originalCandidateId]);
   });
 });

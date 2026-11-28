@@ -21,6 +21,8 @@ type LLMResponse = llmProviderCall.LLMResponse;
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 const CALL = { messages: [{ role: 'user' as const, content: 'bound' }], hardTimeoutMs: 9_000 };
+const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
+const STEP_L_RELOAD_OWNER_HARD_TIMEOUT_MS = 1;
 
 function adapter(name: string): LLMProvider {
   return { name, model: `model-${name}`, call: async () => OK };
@@ -263,4 +265,66 @@ describe('Phase 2265 Step K committed admission observation', () => {
       }),
     ]));
   });
+});
+
+
+describe('Phase 2265 Step L recovery publication reentry', () => {
+  it.each(['recovery_facts_accepted', 'recovery_attempt_admitted'] as const)(
+    '2265-L-3-%s reload returns the committed original view with merged qualification',
+    async eventType => {
+      let owner!: LLMOrchestratorImpl;
+      let reloadOnRecovery = false;
+      let originalInvocationId = '';
+      const f = await durableFixture(event => {
+        if (reloadOnRecovery && event.type === eventType
+          && 'invocationId' in event && event.invocationId === originalInvocationId) {
+          owner.reloadConfig(f.configFor('beta'));
+        }
+      });
+      const options: LLMCallOptions = {
+        messages: [{ role: 'user', content: `step-l-${eventType}` }],
+        hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      };
+      owner = f.makeOwner();
+      const initial = await internalsOf(owner).recoveryController.beginBound({
+        requestKey: requestKeyForCall(options), facts: { interventionIds: [] }, options,
+      });
+      if (initial.kind !== 'admitted') throw new Error('expected initial admission');
+      const first = initial.bound;
+      internalsOf(owner).recoveryController.noteFailure({
+        kind: 'management', view: internalsOf(owner).recoveryController.currentView(),
+      }, [{
+        providerId: owner.getProviderIdentities()[0]!, errorClass: 'transient',
+        message: 'step-l waiting before reentry', occurredAtMs: Date.now(),
+      }]);
+      await owner.close();
+
+      owner = f.makeOwner();
+      originalInvocationId = first.invocationId;
+      reloadOnRecovery = true;
+      const returned = await internalsOf(owner).recoveryController.beginBound({
+        requestKey: requestKeyForCall(options),
+        facts: { interventionIds: ['step-l-reentry'] },
+        options: { ...options, hardTimeoutMs: STEP_L_RELOAD_OWNER_HARD_TIMEOUT_MS },
+      });
+      if (returned.kind !== 'admitted') throw new Error('expected resumed admission');
+
+      const laterViewId = internalsOf(owner).recoveryController.currentView().viewId;
+      expect(laterViewId).not.toBe(first.view.viewId);
+      expect(returned.bound.invocationId).toBe(first.invocationId);
+      expect(returned.bound.attemptId).toBe(first.attemptId);
+      expect(returned.bound.view).toEqual(first.view);
+      expect(returned.bound.view.candidates[0]).toMatchObject({ name: 'alpha', model: 'model-alpha' });
+      expect(returned.bound.effective).toEqual(first.effective);
+      expect(returned.bound.admission).toEqual({ probeOnly: false, allowBreakerProbe: true });
+      const saved = f.read();
+      const stored = saved.configurationEvidence.invocations.find(entry =>
+        entry.invocationId === first.invocationId && entry.attemptId === first.attemptId)!;
+      expect(stored.binding).toMatchObject({ kind: 'bound', viewId: first.view.viewId });
+      expect(stored.admission.allowBreakerProbe).toBe(true);
+      expect(saved.recovery.invocations[0]).toMatchObject({
+        invocationId: first.invocationId, attemptId: first.attemptId, allowBreakerProbe: true,
+      });
+    },
+  );
 });

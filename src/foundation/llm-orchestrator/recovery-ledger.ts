@@ -542,34 +542,35 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     }
 
     if (active && resumableBound) {
-      const bound = resumableBound;
+      const recovering = active;
       const record = evidence.invocations.find(entry =>
-        entry.invocationId === active.invocationId && entry.attemptId === active.attemptId);
-      if (!record) throw new Error(`missing invocation binding ${active.invocationId}/${active.attemptId}`);
-      next.invocations = next.invocations.map(invocation => invocation.invocationId === active.invocationId
-        ? {
+        entry.invocationId === recovering.invocationId && entry.attemptId === recovering.attemptId);
+      if (!record) throw new Error(`missing invocation binding ${recovering.invocationId}/${recovering.attemptId}`);
+      const admission = Object.freeze({
+        probeOnly: resumableBound.admission.probeOnly,
+        allowBreakerProbe: resumableBound.admission.allowBreakerProbe
+          || hasUserQualification || hasStartupQualification,
+      });
+      const bound: BoundInvocation = Object.freeze({ ...resumableBound, admission });
+      next.invocations = next.invocations.map(invocation =>
+        invocation.invocationId === recovering.invocationId && invocation.attemptId === recovering.attemptId
+          ? {
             ...invocation,
             requestKey: input.requestKey,
             resumedFromRestart: undefined,
             interventionIds: mergeIds(invocation.interventionIds ?? [], acceptedFacts.interventionIds),
             ...(acceptedFacts.configurationRevision !== undefined
-              ? { configurationRevision: acceptedFacts.configurationRevision }
-              : invocation.configurationRevision !== undefined
-                ? { configurationRevision: invocation.configurationRevision }
-                : {}),
-            ...(acceptedFacts.startupId !== undefined
-              ? { startupId: acceptedFacts.startupId }
-              : invocation.startupId !== undefined ? { startupId: invocation.startupId } : {}),
-            allowBreakerProbe: (invocation.allowBreakerProbe ?? false) || hasUserQualification || hasStartupQualification,
-          }
-        : invocation);
+              ? { configurationRevision: acceptedFacts.configurationRevision } : {}),
+            ...(acceptedFacts.startupId !== undefined ? { startupId: acceptedFacts.startupId } : {}),
+            ...admission,
+          } : invocation);
       record.admission = {
         ...record.admission,
         interventionIds: mergeIds(record.admission.interventionIds, acceptedFacts.interventionIds),
         ...(acceptedFacts.configurationRevision !== undefined
           ? { configurationRevision: acceptedFacts.configurationRevision } : {}),
         ...(acceptedFacts.startupId !== undefined ? { startupId: acceptedFacts.startupId } : {}),
-        allowBreakerProbe: bound.admission.allowBreakerProbe || hasUserQualification || hasStartupQualification,
+        ...admission,
         revision: acceptedBatchRevision,
       };
       if (hasNewFacts) {

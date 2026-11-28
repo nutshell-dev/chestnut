@@ -52,6 +52,7 @@ const RECOVERY_TIME_JUMP_MS = 1_000_000;
 const QUOTA_CURVE_BOUNDARY_MS = 121_000;
 const TRANSIENT_CURVE_BOUNDARY_MS = 31_000;
 const FAILURE_EVIDENCE_TIME_STEP_MS = 1_000;
+const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 /** Rate-limit expectations share the production base and its 1/2/4/10/20× curve. */
 const RATE_LIMIT_BACKOFF_BASE_MS = LLM_RECOVERY_RATE_LIMIT_BACKOFF_MS[0]!;
 
@@ -1315,4 +1316,209 @@ describe('Phase 2265 Step K replacement persistence and qualification', () => {
       ]));
     },
   );
+});
+
+
+describe('Phase 2265 Step L recovery qualification controls and durability', () => {
+  async function prepareMatchingRestart(f: Fixture, options: LLMCallOptions, initialFacts = facts()) {
+    const admission = await f.controller.beginBound({
+      requestKey: requestKeyForCall(options), facts: initialFacts, options,
+    });
+    if (admission.kind !== 'admitted') throw new Error('expected initial admission');
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
+      providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient',
+      message: 'step-l future waiting', occurredAtMs: Date.now(),
+    }]);
+    await restart(f);
+    expect(f.readState().providers[0]).toMatchObject({ status: 'waiting', retryAt: expect.any(Number) });
+    expect(f.readState().providers[0]!.retryAt!).toBeGreaterThan(Date.now());
+    return admission.bound;
+  }
+
+  async function resume(f: Fixture, options: LLMCallOptions) {
+    const result = await f.controller.beginBound({
+      requestKey: requestKeyForCall(options), facts: options.recoveryFacts ?? facts(), options,
+    });
+    if (result.kind !== 'admitted') throw new Error('expected resumed admission');
+    return result.bound;
+  }
+
+  it.each([
+    { control: 'no-new-facts', recoveryFacts: facts(), seedDuplicate: false, newBatch: false },
+    {
+      control: 'duplicate-intervention',
+      recoveryFacts: facts({ interventionIds: ['step-l-duplicate'] }), seedDuplicate: true, newBatch: false,
+    },
+    {
+      control: 'configuration-only',
+      recoveryFacts: facts({ configurationRevision: 'step-l-config' }), seedDuplicate: false, newBatch: true,
+    },
+  ])('2265-L-2-$control does not invent early qualification', async ({ recoveryFacts, seedDuplicate, newBatch }) => {
+    const f = await makeFixture();
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-controls' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    if (seedDuplicate) {
+      const seed = await f.controller.begin({
+        requestKey: 'step-l-seed', facts: facts({ interventionIds: ['step-l-duplicate'] }),
+      });
+      if (seed.kind !== 'admitted') throw new Error('expected seed admission');
+      await f.controller.finish(seed.bound.invocationId, seed.bound.attemptId, 'completed');
+    }
+    const first = await prepareMatchingRestart(f, options, seedDuplicate ? recoveryFacts : facts());
+    expect(first.admission.allowBreakerProbe).toBe(false);
+    const batchesBefore = structuredClone(f.readState().recovery.acceptedFactBatches ?? []);
+
+    const bound = await resume(f, { ...options, recoveryFacts });
+    const saved = f.readState();
+    const stored = saved.configurationEvidence.invocations.find(entry =>
+      entry.invocationId === first.invocationId && entry.attemptId === first.attemptId)!;
+    const active = saved.recovery.invocations.find(entry =>
+      entry.invocationId === first.invocationId && entry.attemptId === first.attemptId)!;
+    expect(bound.admission.allowBreakerProbe).toBe(false);
+    expect(stored.admission.allowBreakerProbe).toBe(false);
+    expect(active.allowBreakerProbe).toBe(false);
+    expect(bound.effective).toEqual(first.effective);
+    expect(saved.recovery.acceptedFactBatches ?? []).toHaveLength(batchesBefore.length + (newBatch ? 1 : 0));
+    if (newBatch) {
+      expect(saved.recovery.acceptedFactBatches?.at(-1)).toEqual({
+        revision: saved.revision, interventionIds: [], configurationRevision: 'step-l-config',
+        invocationId: first.invocationId, attemptId: first.attemptId,
+      });
+    } else {
+      expect(saved.recovery.acceptedFactBatches ?? []).toEqual(batchesBefore);
+    }
+  });
+
+  it('2265-L-2-startup keeps an at hold closed and an existing true qualification never downgrades', async () => {
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-startup' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    const atHold = await makeFixture();
+    await prepareMatchingRestart(atHold, options);
+    const atBound = await resume(atHold, {
+      ...options, recoveryFacts: facts({ startupId: 'step-l-boot' }),
+    });
+    expect(atHold.controller.currentSchedule().kind).toBe('at');
+    expect(atBound.admission.allowBreakerProbe).toBe(false);
+
+    const preserve = await makeFixture();
+    const preserveFirst = await prepareMatchingRestart(
+      preserve, options, facts({ interventionIds: ['step-l-existing'] }),
+    );
+    expect(preserveFirst.admission.allowBreakerProbe).toBe(true);
+    const batches = preserve.readState().recovery.acceptedFactBatches;
+    const preserved = await resume(preserve, {
+      ...options, recoveryFacts: facts({ interventionIds: ['step-l-existing'] }),
+    });
+    expect(preserved.admission.allowBreakerProbe).toBe(true);
+    expect(preserve.readState().recovery.invocations[0]?.allowBreakerProbe).toBe(true);
+    expect(preserve.readState().configurationEvidence.invocations[0]?.admission.allowBreakerProbe).toBe(true);
+    expect(preserve.readState().recovery.acceptedFactBatches).toEqual(batches);
+  });
+
+  it('2265-L-4-public precommit write failure leaves waiting qualification untouched before retry', async () => {
+    const providerCall = vi.fn(async () => OK_RESPONSE);
+    const write = { failing: false };
+    const f = await makeFixture({ call: providerCall, wrapFs: fs => wrapWriteFailure(fs, write) });
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-write-failure' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    const first = await prepareMatchingRestart(f, options);
+    const recovered = { ...options, recoveryFacts: facts({ interventionIds: ['step-l-retry'] }) };
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    write.failing = true;
+
+    await expect(f.owner.call(recovered)).rejects.toThrow('persistence failed during begin');
+    expect(providerCall).toHaveBeenCalledTimes(0);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    expect(f.readState().configurationEvidence.invocations.find(entry =>
+      entry.invocationId === first.invocationId)?.admission.allowBreakerProbe).toBe(false);
+    expect(f.readState().recovery.acceptedInterventions).not.toContain('step-l-retry');
+
+    write.failing = false;
+    await expect(f.owner.call(recovered)).resolves.toBe(OK_RESPONSE);
+    expect(providerCall).toHaveBeenCalledTimes(1);
+    const saved = f.readState();
+    expect(saved.configurationEvidence.invocations.find(entry =>
+      entry.invocationId === first.invocationId)?.admission.allowBreakerProbe).toBe(true);
+    expect(saved.recovery.acceptedFactBatches).toEqual([
+      expect.objectContaining({
+        interventionIds: ['step-l-retry'], invocationId: first.invocationId, attemptId: first.attemptId,
+      }),
+    ]);
+  });
+
+  it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
+    '2265-L-4-%s retains committed qualification through actual provider consumption',
+    async durability => {
+      const providerCall = vi.fn(async () => OK_RESPONSE);
+      const write = { result: { kind: 'durable' } as AtomicWriteResult };
+      const f = await makeFixture({ call: providerCall, wrapFs: fs => wrapWriteDurability(fs, write) });
+      const options: LLMCallOptions = {
+        messages: [{ role: 'user', content: `step-l-${durability}` }],
+        hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      };
+      const first = await prepareMatchingRestart(f, options);
+      write.result = { kind: durability, error: new Error('step-l committed notification') };
+
+      await expect(f.owner.call({
+        ...options, recoveryFacts: facts({ interventionIds: ['step-l-committed'] }),
+      })).resolves.toBe(OK_RESPONSE);
+      expect(providerCall).toHaveBeenCalledTimes(1);
+      const saved = f.readState();
+      expect(saved.configurationEvidence.invocations.find(entry =>
+        entry.invocationId === first.invocationId)?.admission.allowBreakerProbe).toBe(true);
+      expect(saved.recovery.acceptedInterventions).toContain('step-l-committed');
+      expect(f.emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: 'instance_state_write_degraded', context: 'begin', durability }),
+      ]));
+      expect(f.emitted.filter(event => event.type === 'recovery_state_write_failed')).toEqual([]);
+    },
+  );
+
+  it('2265-L-4-notification failure retains committed facts without claiming provider consumption', async () => {
+    const providerCall = vi.fn(async () => OK_RESPONSE);
+    const notificationError = new Error('step-l facts observer failed');
+    let failNotification = false;
+    const f = await makeFixture({
+      call: providerCall,
+      wrapSink: sink => ({
+        emit: event => {
+          if (failNotification && event.type === 'recovery_facts_accepted') throw notificationError;
+          sink.emit(event);
+        },
+      }),
+    });
+    const options: LLMCallOptions = {
+      messages: [{ role: 'user', content: 'step-l-notification' }],
+      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+    };
+    const first = await prepareMatchingRestart(f, options);
+    const recovered = { ...options, recoveryFacts: facts({ interventionIds: ['step-l-notified'] }) };
+    failNotification = true;
+
+    await expect(f.owner.call(recovered)).rejects.toBe(notificationError);
+    expect(providerCall).toHaveBeenCalledTimes(0);
+    const committed = f.readState();
+    expect(committed.recovery.invocations[0]).toMatchObject({
+      invocationId: first.invocationId, attemptId: first.attemptId, allowBreakerProbe: true,
+    });
+    expect(committed.configurationEvidence.invocations[0]?.admission.allowBreakerProbe).toBe(true);
+    expect(committed.recovery.acceptedFactBatches).toEqual([
+      expect.objectContaining({
+        interventionIds: ['step-l-notified'], invocationId: first.invocationId, attemptId: first.attemptId,
+      }),
+    ]);
+
+    failNotification = false;
+    await restart(f);
+    await expect(f.owner.call(recovered)).resolves.toBe(OK_RESPONSE);
+    expect(providerCall).toHaveBeenCalledTimes(1);
+    expect(f.readState().recovery.acceptedFactBatches?.filter(batch =>
+      batch.invocationId === first.invocationId && batch.interventionIds.includes('step-l-notified'))).toHaveLength(1);
+  });
 });

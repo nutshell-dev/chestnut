@@ -7,6 +7,8 @@ import {
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { InstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
+
+const STEP_L_OWNER_HARD_TIMEOUT_MS = 45_000;
 import {
   createConfigurationView,
   createEffectivePolicy,
@@ -66,6 +68,7 @@ function fixture(
   const events: LLMEvent[] = [];
   const contexts: string[] = [];
   let failCommits = false;
+  let committedDurability: 'committed_platform_limited' | 'committed_durability_unknown' | undefined;
   const store: InstanceStateStore = {
     load: () => state,
     snapshot: () => structuredClone({
@@ -100,6 +103,17 @@ function fixture(
         providers: candidate.providers as LLMInstanceStateV5['providers'],
         configurationEvidence: nextEvidence,
       };
+      if (committedDurability) {
+        return {
+          kind: committedDurability,
+          revision: state.revision,
+          error: new Error(`injected ${committedDurability}`),
+          notifications: [{
+            type: 'instance_state_write_degraded', context, durability: committedDurability,
+            reason: `injected ${committedDurability}`,
+          }],
+        };
+      }
       return { kind: 'ephemeral', revision: state.revision, notifications: [] };
     },
     publish: result => { events.push(...result.notifications); },
@@ -116,7 +130,10 @@ function fixture(
   return {
     controller, events, contexts, initialView,
     read: () => state,
-    failCommits: () => { failCommits = true; },
+    failCommits: (failing = true) => { failCommits = failing; },
+    commitAs: (durability: 'committed_platform_limited' | 'committed_durability_unknown') => {
+      committedDurability = durability;
+    },
   };
 }
 
@@ -387,4 +404,130 @@ describe('RecoveryLedger provider facts', () => {
       { providerId: 'fallback', operationalIdentity: 'op-fallback', status: 'waiting', retryAt: 60_000, consecutiveFailures: 2 },
     ]);
   });
+});
+
+
+describe('Phase 2265 Step L private resumed binding contract', () => {
+  function resumableFixture(schedule: 'at' | 'on_change' = 'at') {
+    const initial = createEmptyLLMInstanceState('instance-a');
+    initial.providers = [{
+      providerId: 'current', operationalIdentity: 'op-current', status: 'waiting',
+      ...(schedule === 'at' ? { retryAt: 40_000 } : {}),
+    }];
+    initial.recovery.invocations = [{
+      invocationId: 'invocation-l', attemptId: 'attempt-l', started: false,
+      requestKey: 'request-l', triggerKind: 'automatic', probeOnly: true, allowBreakerProbe: false,
+    }];
+    return fixture(initial, ['current'], ['legacy'], true);
+  }
+
+  it('2265-L-2-returned bound is the unique merged admission committed to both records', async () => {
+    const f = resumableFixture();
+    const original = f.read().configurationEvidence.invocations[0]!;
+    if (original.binding.kind !== 'bound') throw new Error('expected original binding');
+    const originalEffective = structuredClone(original.binding.effective);
+    const originalViewId = f.initialView.viewId;
+
+    const admission = await f.controller.beginBound({
+      requestKey: 'request-l',
+      facts: {
+        interventionIds: ['intervention-l'], configurationRevision: 'config-l', startupId: 'startup-l',
+      },
+      options: { messages: [], hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS },
+    });
+    if (admission.kind !== 'admitted') throw new Error('expected resumed admission');
+
+    const saved = f.read();
+    const storedBinding = saved.configurationEvidence.invocations[0]!;
+    const activeInvocation = saved.recovery.invocations[0]!;
+    expect(admission.bound.invocationId).toBe('invocation-l');
+    expect(admission.bound.attemptId).toBe('attempt-l');
+    expect(admission.bound.view.viewId).toBe(originalViewId);
+    expect(admission.bound.effective).toEqual(originalEffective);
+    expect(admission.bound.effective.hardTimeoutMs).toBe(originalEffective.hardTimeoutMs);
+    expect(admission.bound.admission).toEqual({ probeOnly: true, allowBreakerProbe: true });
+    expect(admission.bound.admission).toEqual({
+      probeOnly: storedBinding.admission.probeOnly,
+      allowBreakerProbe: storedBinding.admission.allowBreakerProbe,
+    });
+    expect(activeInvocation).toMatchObject({
+      invocationId: 'invocation-l', attemptId: 'attempt-l', requestKey: 'request-l',
+      probeOnly: true, allowBreakerProbe: true,
+      interventionIds: ['intervention-l'], configurationRevision: 'config-l', startupId: 'startup-l',
+      resumedFromRestart: undefined,
+    });
+    expect(activeInvocation.allowBreakerProbe).toBe(admission.bound.admission.allowBreakerProbe);
+    expect(storedBinding.binding).toEqual(original.binding);
+    expect(storedBinding.admission).toMatchObject({
+      interventionIds: ['intervention-l'], configurationRevision: 'config-l', startupId: 'startup-l',
+    });
+    expect(saved.recovery.acceptedFactBatches).toEqual([{
+      revision: saved.revision, interventionIds: ['intervention-l'], configurationRevision: 'config-l', startupId: 'startup-l',
+      invocationId: 'invocation-l', attemptId: 'attempt-l',
+    }]);
+    expect(f.events.map(event => event.type)).toEqual(['recovery_facts_accepted', 'recovery_attempt_admitted']);
+  });
+
+  it('2265-L-2-startup grants early qualification only for the original on_change rule', async () => {
+    const onChange = resumableFixture('on_change');
+    const startup = await onChange.controller.begin({
+      requestKey: 'request-l', facts: { interventionIds: [], startupId: 'startup-l' },
+    });
+    if (startup.kind !== 'admitted') throw new Error('expected startup admission');
+    expect(startup.bound.admission.allowBreakerProbe).toBe(true);
+    expect(onChange.read().recovery.acceptedFactBatches).toEqual([
+      expect.objectContaining({
+        startupId: 'startup-l', invocationId: 'invocation-l', attemptId: 'attempt-l',
+      }),
+    ]);
+
+    const atHold = resumableFixture('at');
+    const timed = await atHold.controller.begin({
+      requestKey: 'request-l', facts: { interventionIds: [], startupId: 'startup-l' },
+    });
+    if (timed.kind !== 'admitted') throw new Error('expected resumed admission');
+    expect(timed.bound.admission.allowBreakerProbe).toBe(false);
+  });
+
+  it('2265-L-4-precommit failure preserves the old returned qualification inputs and accepts retry', async () => {
+    const f = resumableFixture();
+    const before = structuredClone(f.read());
+    f.failCommits();
+    await expect(f.controller.beginBound({
+      requestKey: 'request-l', facts: { interventionIds: ['intervention-l'] }, options: { messages: [] },
+    })).rejects.toThrow('persistence failed during begin');
+    expect(f.read()).toEqual(before);
+    expect(f.events.map(event => event.type)).toEqual([
+      'instance_state_write_failed', 'recovery_state_write_failed',
+    ]);
+
+    f.failCommits(false);
+    const retry = await f.controller.beginBound({
+      requestKey: 'request-l', facts: { interventionIds: ['intervention-l'] }, options: { messages: [] },
+    });
+    if (retry.kind !== 'admitted') throw new Error('expected resumed retry');
+    expect(retry.bound.admission.allowBreakerProbe).toBe(true);
+    expect(f.read().recovery.acceptedFactBatches).toHaveLength(1);
+  });
+
+  it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
+    '2265-L-4-%s publishes degraded notification without rolling back merged qualification',
+    async durability => {
+      const f = resumableFixture();
+      f.commitAs(durability);
+      const admission = await f.controller.beginBound({
+        requestKey: 'request-l', facts: { interventionIds: ['intervention-l'] }, options: { messages: [] },
+      });
+      if (admission.kind !== 'admitted') throw new Error('expected resumed admission');
+      expect(admission.bound.admission.allowBreakerProbe).toBe(true);
+      expect(f.read().recovery.invocations[0]?.allowBreakerProbe).toBe(true);
+      expect(f.read().configurationEvidence.invocations[0]?.admission.allowBreakerProbe).toBe(true);
+      expect(f.events).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: 'instance_state_write_degraded', context: 'begin', durability,
+        }),
+      ]));
+      expect(f.events.filter(event => event.type === 'recovery_state_write_failed')).toEqual([]);
+    },
+  );
 });
