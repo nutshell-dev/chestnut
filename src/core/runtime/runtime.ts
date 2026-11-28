@@ -171,6 +171,15 @@ function computeConfigRevision(config: LLMOrchestratorConfig): string {
   return sha256Hex(identities.join(';')).slice(0, 16);
 }
 
+function configurationRevisionFor(
+  config: LLMOrchestratorConfig,
+  reloadIdentity: string | undefined,
+): string {
+  return reloadIdentity === undefined
+    ? computeConfigRevision(config)
+    : reloadIdentity.slice(0, 16);
+}
+
 // phase 1406: extractLastTurn 迁出 → foundation/dialog-store/regime-switch.ts（per M#2 业务归属）
 
 /**
@@ -353,7 +362,7 @@ export class Runtime implements RuntimeStopPort {
    * 绝不发布未 apply 的本次快照身份。
    */
   private appliedConfigIdentity?: string;
-  /** stable auth 与 operational 的联合应用基线；用于决定是否需要 reload。 */
+  /** 完整候选视图的应用基线；生产使用 L4 applyIdentity 决定是否需要 reload。 */
   private appliedConfigReloadIdentity?: string;
   /** Phase 1945 Step C：上次发布失败待补偿标记（下一条 reload 命中 skip 时重试）。 */
   private appliedIdentityPublishPending = false;
@@ -534,7 +543,9 @@ export class Runtime implements RuntimeStopPort {
       ?? this._deriveAppliedConfigIdentity(this.options.llmConfig).identity;
     this.appliedConfigIdentity = initial;
     this.appliedConfigReloadIdentity = this.options.initialConfigReloadIdentity ?? initial;
-    this.appliedConfigRevision = initial?.slice(0, 16) ?? computeConfigRevision(this.options.llmConfig);
+    this.appliedConfigRevision = configurationRevisionFor(
+      this.options.llmConfig, this.appliedConfigReloadIdentity,
+    );
     await this._applyConfigReload(0);
   }
 
@@ -1451,10 +1462,9 @@ export class Runtime implements RuntimeStopPort {
    * Phase 1945 Step C：reloadConfig 成功后发布「已应用」身份（注入 publisher 时）；
    * 应用失败与发布失败分型——发布失败独立 audit（LLM_IDENTITY_PUBLISH_FAILED）、
    * 不伪装成 reload 失败；skip 分支仅补偿尚未成功的发布（只发 appliedConfigIdentity）。
-   * Phase 1946：skip 判定与返回的 configRevision 统一到注入投影（configIdentityOf
-   * 派生的 identity；revision = identity 短指纹），identity 可见的任一业务字段
-   * 变化都触发 apply 并进入 recovery 的新修订记账；未注入 identity 的测试/兼容
-   * 上下文回退旧 computeConfigRevision，行为与 Phase 1945 一致。
+   * Phase 2267：生产 skip 判定使用完整 L4 applyIdentity，恢复 revision 从同一
+   * 摘要截取 16 hex；ready/probe 与持久事实仍使用 operational identity。
+   * 未注入 identity 的测试/兼容上下文回退旧 computeConfigRevision。
    */
   private async _applyConfigReload(triggeredBy: number): Promise<string | undefined> {
     if (!this.options.configReloader) {
@@ -1488,9 +1498,7 @@ export class Runtime implements RuntimeStopPort {
     const derived = this._deriveAppliedConfigIdentity(newConfig);
     const identity = loadedIdentity ?? derived.identity;
     const reloadIdentity = loadedReloadIdentity ?? identity;
-    const revision = reloadIdentity !== undefined
-      ? reloadIdentity.slice(0, 16)
-      : computeConfigRevision(newConfig);
+    const revision = configurationRevisionFor(newConfig, reloadIdentity);
     const alreadyApplied = reloadIdentity !== undefined
       ? reloadIdentity === this.appliedConfigReloadIdentity
       : revision === this.appliedConfigRevision;

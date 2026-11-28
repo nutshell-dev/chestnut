@@ -221,7 +221,7 @@ export async function createRuntimeAssembly(
       }),
       revision,
       identity: snapshot.operationalIdentity,
-      reloadIdentity: `${snapshot.identity}:${snapshot.operationalIdentity}`,
+      reloadIdentity: snapshot.applyIdentity,
     };
   };
 
@@ -282,8 +282,8 @@ export async function createRuntimeAssembly(
       configReloader,
       // 生产 identity 已由初始/reload L4 snapshot 提供；Runtime 的 L2
       // configIdentityOf 仅保留给兼容/测试调用方，不在此反向适配 L4。
-      initialConfigIdentity: llmIdentities?.operational,
-      initialConfigReloadIdentity: llmIdentities?.reload,
+      initialConfigIdentity: llmIdentities.operational,
+      initialConfigReloadIdentity: llmIdentities.reload,
       configApplicationStore,
       ...(appliedLLMIdentityPublisher !== undefined ? { appliedLLMIdentityPublisher } : {}),
       dependencies,

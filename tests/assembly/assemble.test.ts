@@ -483,7 +483,12 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
   return {
     ...actual,
     resolveLLMConfig: llmConfigFn,
-    snapshotLLMConfig: vi.fn((...args: any[]) => ({ config: llmConfigFn(...args) })),
+    snapshotLLMConfig: vi.fn((...args: any[]) => ({
+      config: llmConfigFn(...args),
+      identity: 'stable-test-identity',
+      operationalIdentity: 'operational-test-identity',
+      applyIdentity: 'apply-test-identity',
+    })),
     createAuthenticationCapability: vi.fn(function () { return { describe: vi.fn() }; }),
     createLLMConfiguration: vi.fn(() => ({
       ensureEntryIds: vi.fn().mockResolvedValue(undefined),

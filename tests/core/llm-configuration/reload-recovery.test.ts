@@ -15,6 +15,16 @@ class RecoveryRuntime extends Runtime {
   recover() {
     return (this as any)._recoverConfigApplication() as Promise<void>;
   }
+  apply() {
+    return (this as any)._applyConfigReload(1) as Promise<string | undefined>;
+  }
+  applied() {
+    return {
+      revision: (this as any).appliedConfigRevision as string | undefined,
+      identity: (this as any).appliedConfigIdentity as string | undefined,
+      reloadIdentity: (this as any).appliedConfigReloadIdentity as string | undefined,
+    };
+  }
 }
 
 function config(model: string): LLMOrchestratorConfig {
@@ -159,6 +169,80 @@ describe('LLM configuration reload recovery', () => {
     expect(restarted.reload).not.toHaveBeenCalled();
   });
 
+  it('启动与重读共用完整 apply key，幂等返回同一恢复 revision', async () => {
+    const persistent = memoryStore();
+    const applyIdentity = 'a'.repeat(64);
+    const runtime = build({
+      initial: config('same'), saved: config('same'), revision: '9', store: persistent.store,
+      initialIdentity: 'operational-same', initialReloadIdentity: applyIdentity,
+      savedIdentity: 'operational-same', savedReloadIdentity: applyIdentity,
+    });
+    await runtime.runtime.recover();
+    expect(runtime.reload).not.toHaveBeenCalled();
+    expect(runtime.runtime.applied()).toEqual({
+      revision: applyIdentity.slice(0, 16),
+      identity: 'operational-same',
+      reloadIdentity: applyIdentity,
+    });
+    await expect(runtime.runtime.apply()).resolves.toBe(applyIdentity.slice(0, 16));
+    expect(runtime.reload).not.toHaveBeenCalled();
+  });
+
+  it('相同 16 hex 前缀的不同完整 apply key 仍应用，发布保持 operational identity', async () => {
+    const persistent = memoryStore();
+    const prefix = '0123456789abcdef';
+    const initialApplyIdentity = `${prefix}${'0'.repeat(48)}`;
+    const savedApplyIdentity = `${prefix}${'1'.repeat(48)}`;
+    const publish = vi.fn().mockResolvedValue({ previousFact: 'missing' as const });
+    const runtime = build({
+      initial: config('same'), saved: config('same'), revision: '10', store: persistent.store,
+      initialIdentity: 'operational-same', initialReloadIdentity: initialApplyIdentity,
+      savedIdentity: 'operational-same', savedReloadIdentity: savedApplyIdentity, publish,
+    });
+    await expect(runtime.runtime.apply()).resolves.toBe(prefix);
+    expect(runtime.reload).toHaveBeenCalledOnce();
+    expect(runtime.runtime.applied()).toEqual({
+      revision: prefix, identity: 'operational-same', reloadIdentity: savedApplyIdentity,
+    });
+    expect(publish).toHaveBeenCalledWith('operational-same');
+    expect(persistent.current()).toMatchObject({
+      revision: '10', identity: 'operational-same', outcome: 'applied', publishPending: false,
+    });
+  });
+
+  it('apply 失败保留旧完整标识，同快照重试成功后幂等', async () => {
+    const persistent = memoryStore();
+    const initialApplyIdentity = 'b'.repeat(64);
+    const savedApplyIdentity = 'c'.repeat(64);
+    const reload = vi.fn()
+      .mockImplementationOnce(() => { throw new Error('apply rejected'); })
+      .mockImplementation(() => {});
+    const publish = vi.fn().mockResolvedValue({ previousFact: 'missing' as const });
+    const runtime = build({
+      initial: config('old'), saved: config('new'), revision: '11', store: persistent.store,
+      reload, initialIdentity: 'operational-old', initialReloadIdentity: initialApplyIdentity,
+      savedIdentity: 'operational-new', savedReloadIdentity: savedApplyIdentity, publish,
+    });
+    await runtime.runtime.recover();
+    expect(runtime.runtime.applied()).toEqual({
+      revision: initialApplyIdentity.slice(0, 16),
+      identity: 'operational-old',
+      reloadIdentity: initialApplyIdentity,
+    });
+    expect(persistent.current()).toMatchObject({ outcome: 'failed', identity: 'operational-new' });
+    expect(publish).not.toHaveBeenCalled();
+
+    await expect(runtime.runtime.apply()).resolves.toBe(savedApplyIdentity.slice(0, 16));
+    expect(runtime.runtime.applied()).toEqual({
+      revision: savedApplyIdentity.slice(0, 16),
+      identity: 'operational-new',
+      reloadIdentity: savedApplyIdentity,
+    });
+    await expect(runtime.runtime.apply()).resolves.toBe(savedApplyIdentity.slice(0, 16));
+    expect(reload).toHaveBeenCalledTimes(2);
+    expect(publish).toHaveBeenCalledTimes(1);
+  });
+
   it('publisher 失败保留 pending，下一进程补偿后清除', async () => {
     const persistent = memoryStore();
     const first = build({
@@ -181,5 +265,26 @@ describe('LLM configuration reload recovery', () => {
     expect(persistent.current()).toMatchObject({
       revision: '7', identity: 'identity-new', outcome: 'applied', publishPending: false,
     });
+  });
+
+  it('发布失败后的相同快照只补偿发布，不重复 apply', async () => {
+    const persistent = memoryStore();
+    const initialApplyIdentity = 'd'.repeat(64);
+    const savedApplyIdentity = 'e'.repeat(64);
+    const publish = vi.fn()
+      .mockRejectedValueOnce(new Error('publish failed'))
+      .mockResolvedValue({ previousFact: 'missing' as const });
+    const runtime = build({
+      initial: config('old'), saved: config('new'), revision: '12', store: persistent.store,
+      initialIdentity: 'operational-old', initialReloadIdentity: initialApplyIdentity,
+      savedIdentity: 'operational-new', savedReloadIdentity: savedApplyIdentity, publish,
+    });
+    await runtime.runtime.apply();
+    expect(persistent.current()).toMatchObject({ outcome: 'applied', publishPending: true });
+    await runtime.runtime.apply();
+    expect(runtime.reload).toHaveBeenCalledOnce();
+    expect(publish).toHaveBeenCalledTimes(2);
+    expect(publish).toHaveBeenLastCalledWith('operational-new');
+    expect(persistent.current()).toMatchObject({ outcome: 'applied', publishPending: false });
   });
 });

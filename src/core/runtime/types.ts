@@ -253,7 +253,7 @@ export interface RuntimeConfigReloadSnapshot {
   revision: string;
   /** 实际 apply/probe/ready 使用的 operational identity。 */
   identity?: string;
-  /** stable auth + operational 的联合失效身份；任一变化都触发 reload。 */
+  /** 生产为 L4 完整有序候选 applyIdentity；兼容调用可沿用旧联合身份。 */
   reloadIdentity?: string;
 }
 
@@ -301,8 +301,9 @@ export interface RuntimeOptions {
    */
   configIdentityOf?: (config: LLMOrchestratorConfig) => string;
 
-  /** 初始装配 snapshot 的 operational/stable 联合基线，避免重启后误重载或漏重载。 */
+  /** 初始装配 snapshot 的 operational 身份；供 ready/probe 与持久应用事实使用。 */
   initialConfigIdentity?: string;
+  /** 初始完整 applyIdentity；兼容调用缺省时回退 initialConfigIdentity。 */
   initialConfigReloadIdentity?: string;
 
   /**
