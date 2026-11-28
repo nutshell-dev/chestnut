@@ -13,6 +13,7 @@ import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/
 import {
   deriveLLMRecoverySchedule,
   LLMRecoveryControllerImpl,
+  requestKeyForCall,
   type LLMOrchestratorOwner,
 } from '../../../src/foundation/llm-orchestrator/recovery.js';
 import { createInitialRecoveryState } from '../../../src/foundation/llm-orchestrator/recovery-state.js';
@@ -22,8 +23,8 @@ import {
   type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { legacyProviderIdentity } from '../../../src/foundation/llm-orchestrator/provider-identity.js';
-import { LLMAllProvidersFailedError, LLMOrchestratorClosedError } from '../../../src/foundation/llm-orchestrator/errors.js';
-import type { LLMEvent, LLMEventSink, LLMOrchestratorConfig, LLMRecoveryFacts } from '../../../src/foundation/llm-orchestrator/index.js';
+import { LLMAllProvidersFailedError, LLMOrchestratorClosedError, LLMRecoveryWaitRequiredError } from '../../../src/foundation/llm-orchestrator/errors.js';
+import type { LLMCallOptions, LLMEvent, LLMEventSink, LLMOrchestratorConfig, LLMRecoveryFacts } from '../../../src/foundation/llm-orchestrator/index.js';
 import { LLM_RECOVERY_RATE_LIMIT_BACKOFF_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 import {
   LLM_RECOVERY_COOLDOWN_MS,
@@ -1176,4 +1177,142 @@ describe('Phase 2245 entry-keyed scheduling', () => {
     });
     expect(changed.find(provider => provider.providerId === primaryId)).toEqual(before.find(provider => provider.providerId === primaryId));
   });
+});
+
+
+describe('Phase 2265 Step K replacement persistence and qualification', () => {
+  async function prepareInvalidatedRestart(f: Fixture, options: LLMCallOptions) {
+    const admission = await f.controller.beginBound({
+      requestKey: requestKeyForCall(options),
+      facts: options.recoveryFacts ?? facts(),
+      options,
+    });
+    if (admission.kind !== 'admitted') throw new Error('expected initial admission');
+    const first = admission.bound;
+    await f.owner.close();
+    f.owner = f.makeOwner();
+    f.controller = controllerOf(f.owner);
+    f.owner.reloadConfig({
+      ...f.config,
+      primary: durableProviderCandidate({ ...providerConfig('primary'), model: 'model-primary-step-k' }),
+    });
+    f.controller = controllerOf(f.owner);
+    return first;
+  }
+
+  it('2265-K-2-waiting commits replacement without inventing admission then consumes predecessor after retryAt', async () => {
+    const providerCall = vi.fn(async () => OK_RESPONSE);
+    const f = await makeFixture({ call: providerCall });
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-waiting' }] };
+    const first = await prepareInvalidatedRestart(f, options);
+    f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
+      providerId: f.owner.getProviderIdentities()[0]!,
+      errorClass: 'permanent',
+      message: 'step-k future retryAt',
+      occurredAtMs: Date.now(),
+    }]);
+
+    await expect(f.owner.call(options)).rejects.toBeInstanceOf(LLMRecoveryWaitRequiredError);
+    expect(providerCall).toHaveBeenCalledTimes(0);
+    const waiting = f.readState();
+    expect(waiting.recovery.invocations).toEqual([]);
+    expect(waiting.configurationEvidence.invocations).toHaveLength(1);
+    expect(waiting.configurationEvidence.invocations[0]).toMatchObject({
+      invocationId: first.invocationId,
+      attemptId: first.attemptId,
+      binding: { kind: 'bound', viewId: first.view.viewId },
+      terminal: { outcome: 'replaced' },
+    });
+    expect(waiting.configurationEvidence.facts.filter(fact =>
+      fact.invocationId === first.invocationId && fact.kind === 'replaced')).toEqual([
+      expect.objectContaining({ payload: { reason: 'configuration_unavailable' } }),
+    ]);
+
+    f.advance(LLM_RECOVERY_COOLDOWN_MS);
+    await expect(f.owner.call(options)).resolves.toBe(OK_RESPONSE);
+    expect(providerCall).toHaveBeenCalledTimes(1);
+    const saved = f.readState();
+    expect(saved.configurationEvidence.invocations.filter(entry =>
+      entry.predecessor?.invocationId === first.invocationId
+      && entry.predecessor.attemptId === first.attemptId)).toMatchObject([{
+      predecessor: {
+        invocationId: first.invocationId,
+        attemptId: first.attemptId,
+        reason: 'configuration_unavailable',
+      },
+      terminal: { outcome: 'completed' },
+    }]);
+  });
+
+  it('2265-K-4-precommit write failure leaves disk and provider untouched and can retry', async () => {
+    const providerCall = vi.fn(async () => OK_RESPONSE);
+    const write = { failing: false };
+    const f = await makeFixture({
+      call: providerCall,
+      wrapFs: fs => wrapWriteFailure(fs, write),
+    });
+    const options: LLMCallOptions = { messages: [{ role: 'user', content: 'step-k-write-failure' }] };
+    const first = await prepareInvalidatedRestart(f, options);
+    const beforeRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    write.failing = true;
+
+    await expect(f.owner.call(options)).rejects.toThrow('LLM instance state persistence failed during begin');
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(beforeRaw);
+    expect(providerCall).toHaveBeenCalledTimes(0);
+
+    write.failing = false;
+    await expect(f.owner.call(options)).resolves.toBe(OK_RESPONSE);
+    expect(providerCall).toHaveBeenCalledTimes(1);
+    const saved = f.readState();
+    expect(saved.configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId))
+      .toMatchObject({ terminal: { outcome: 'replaced' } });
+    expect(saved.configurationEvidence.invocations.filter(entry =>
+      entry.predecessor?.invocationId === first.invocationId
+      && entry.predecessor.attemptId === first.attemptId)).toHaveLength(1);
+  });
+
+  it.each(['committed_durability_unknown', 'committed_platform_limited'] as const)(
+    '2265-K-4-%s keeps the committed replacement and new identity coherent',
+    async durability => {
+      const providerCall = vi.fn(async () => OK_RESPONSE);
+      const write = { result: { kind: 'durable' } as AtomicWriteResult };
+      const f = await makeFixture({
+        call: providerCall,
+        wrapFs: fs => wrapWriteDurability(fs, write),
+      });
+      const options: LLMCallOptions = { messages: [{ role: 'user', content: `step-k-${durability}` }] };
+      const first = await prepareInvalidatedRestart(f, options);
+      write.result = { kind: durability, error: new Error('step-k durability notification') };
+
+      await expect(f.owner.call(options)).resolves.toBe(OK_RESPONSE);
+      expect(providerCall).toHaveBeenCalledTimes(1);
+      const saved = f.readState();
+      const replacement = saved.configurationEvidence.invocations.find(entry =>
+        entry.predecessor?.invocationId === first.invocationId)!;
+      expect(saved.configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId))
+        .toMatchObject({
+          binding: { kind: 'bound', viewId: first.view.viewId },
+          terminal: { outcome: 'replaced' },
+        });
+      expect(replacement).toMatchObject({
+        invocationId: expect.any(String),
+        attemptId: expect.any(String),
+        predecessor: {
+          invocationId: first.invocationId,
+          attemptId: first.attemptId,
+          reason: 'configuration_unavailable',
+        },
+        terminal: { outcome: 'completed' },
+      });
+      expect(replacement.invocationId).not.toBe(first.invocationId);
+      expect(replacement.attemptId).not.toBe(first.attemptId);
+      expect(f.emitted).toEqual(expect.arrayContaining([
+        expect.objectContaining({
+          type: 'instance_state_write_degraded',
+          context: 'begin',
+          durability,
+        }),
+      ]));
+    },
+  );
 });

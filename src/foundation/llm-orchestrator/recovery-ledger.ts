@@ -483,7 +483,6 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
     if (resumableMatches.length > 1) {
       throw new Error(`multiple restart invocations match requestKey ${input.requestKey}; refusing to guess`);
     }
-    const active = resumableMatches[0];
     const next = cloneRecovery(state);
     const evidence = cloneEvidence(snapshot.configurationEvidence);
     let stateChanged = false;
@@ -519,12 +518,34 @@ export class LLMRecoveryControllerImpl implements RecoveryLedger {
       || acceptedFacts.startupId !== undefined;
     const acceptedBatchRevision = snapshot.revision + 1;
 
+    let active: LLMInstanceInvocation | undefined = resumableMatches[0];
+    let resumableBound: BoundInvocation | undefined;
     if (active) {
+      const recovering = active;
+      const record = evidence.invocations.find(entry =>
+        entry.invocationId === recovering.invocationId && entry.attemptId === recovering.attemptId);
+      if (!record) throw new Error(`missing invocation binding ${active.invocationId}/${active.attemptId}`);
+      resumableBound = this.rebuildBound(record, view);
+      if (!resumableBound) {
+        const reason = record.binding.kind === 'legacy_unknown'
+          ? 'legacy_binding_missing' : 'configuration_unavailable';
+        record.terminal = { outcome: 'replaced', at: new Date(nowMs).toISOString() };
+        this.appendFact(evidence, record, { kind: 'replaced', payload: { reason } },
+          acceptedBatchRevision, nowMs);
+        const oldInvocationId = active.invocationId;
+        const oldAttemptId = active.attemptId;
+        next.invocations = next.invocations.filter(invocation =>
+          invocation.invocationId !== oldInvocationId || invocation.attemptId !== oldAttemptId);
+        stateChanged = true;
+        active = undefined;
+      }
+    }
+
+    if (active && resumableBound) {
+      const bound = resumableBound;
       const record = evidence.invocations.find(entry =>
         entry.invocationId === active.invocationId && entry.attemptId === active.attemptId);
       if (!record) throw new Error(`missing invocation binding ${active.invocationId}/${active.attemptId}`);
-      const bound = this.rebuildBound(record, view);
-      if (!bound) throw new Error(`restart binding is no longer rebuildable ${active.invocationId}/${active.attemptId}`);
       next.invocations = next.invocations.map(invocation => invocation.invocationId === active.invocationId
         ? {
             ...invocation,
