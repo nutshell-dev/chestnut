@@ -8,6 +8,8 @@
 
 export type {
   LLMOrchestratorConfig,
+  DurableCandidateConfig,
+  DurableOrchestratorConfig,
   LLMInstanceLifecycle,
   LLMEventSink,
   LLMEvent,
@@ -26,11 +28,12 @@ export type {
   ProbeTargetReason,
 } from './types.js';
 
-export { createLLMOrchestrator } from './orchestrator.js';
+export { createLLMOrchestrator, createDurableLLMOrchestrator } from './orchestrator.js';
 
 // 恢复只归真实 owner；调用方不持有 session/begin/finish 控制面。
 export type {
   LLMOrchestratorOwner,
+  DurableLLMOrchestratorOwner,
   RecoveryFailureInput,
   SharedRecoveryDecision,
 } from './recovery.js';

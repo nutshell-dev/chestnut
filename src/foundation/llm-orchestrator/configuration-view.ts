@@ -13,6 +13,8 @@ import type {
 } from './instance-state.js';
 export type { RecordedCandidate, RecordedView } from './instance-state.js';
 
+export type CandidateProbeLimits = Readonly<{ timeoutMs?: number; maxTokens?: number }>;
+
 export type BoundCandidate = Readonly<{
   providerId: string;
   operationalIdentity: string;
@@ -23,6 +25,7 @@ export type BoundCandidate = Readonly<{
   adapter: LLMProvider;
   input: ProviderInput;
   callDefaults: ProviderCallDefaults;
+  probeLimits: CandidateProbeLimits;
   baseTimeoutMs: number;
 }>;
 
@@ -87,7 +90,10 @@ export function createConfigurationView(
   return Object.freeze({
     viewId,
     generation,
-    candidates: Object.freeze(candidates.map(candidate => Object.freeze(candidate))),
+    candidates: Object.freeze(candidates.map(candidate => Object.freeze({
+      ...candidate,
+      probeLimits: Object.freeze({ ...candidate.probeLimits }),
+    }))),
     policy: Object.freeze({ ...policy }),
   });
 }

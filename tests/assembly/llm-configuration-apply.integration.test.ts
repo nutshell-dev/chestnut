@@ -29,8 +29,9 @@ import { RELOAD_LLM_CONFIG_MESSAGE_TYPE } from '../../src/core/runtime/inbox-mes
 import { getClawConfigPath } from '../../src/foundation/claw-identity/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type {
+  DurableLLMOrchestratorOwner,
+  DurableOrchestratorConfig,
   LLMOrchestratorConfig,
-  LLMOrchestratorOwner,
 } from '../../src/foundation/llm-orchestrator/index.js';
 import {
   loadLLMInstanceState,
@@ -98,10 +99,10 @@ interface CallReceipt extends ProviderReceipt {
 }
 
 const state = vi.hoisted(() => ({
-  owners: [] as LLMOrchestratorOwner[],
-  initialConfigs: [] as LLMOrchestratorConfig[],
-  reloadAttempts: [] as LLMOrchestratorConfig[],
-  reloadSuccesses: [] as LLMOrchestratorConfig[],
+  owners: [] as DurableLLMOrchestratorOwner[],
+  initialConfigs: [] as DurableOrchestratorConfig[],
+  reloadAttempts: [] as DurableOrchestratorConfig[],
+  reloadSuccesses: [] as DurableOrchestratorConfig[],
   providerInputs: [] as ProviderInput[],
   providerReceipts: [] as ProviderReceipt[],
   callRecords: [] as ProviderCallOptions[],
@@ -121,15 +122,17 @@ vi.mock('../../src/foundation/llm-orchestrator/index.js', async (importOriginal)
   const actual = await importOriginal<typeof import('../../src/foundation/llm-orchestrator/index.js')>();
   return {
     ...actual,
-    createLLMOrchestrator: (config: Parameters<typeof actual.createLLMOrchestrator>[0]) => {
+    createDurableLLMOrchestrator: (config: Parameters<typeof actual.createDurableLLMOrchestrator>[0]) => {
       state.initialConfigs.push(config);
-      const owner = actual.createLLMOrchestrator(config);
+      const owner = actual.createDurableLLMOrchestrator(config);
       const reload = owner.reloadConfig.bind(owner);
-      owner.reloadConfig = (next) => {
-        state.reloadAttempts.push(next);
-        reload(next);
-        state.reloadSuccesses.push(next);
-      };
+      Object.defineProperty(owner, 'reloadConfig', {
+        value: (next: DurableOrchestratorConfig) => {
+          state.reloadAttempts.push(next);
+          reload(next);
+          state.reloadSuccesses.push(next);
+        },
+      });
       state.owners.push(owner);
       return owner;
     },

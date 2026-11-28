@@ -510,3 +510,176 @@ describe('Phase 2027 selective runtime reload', () => {
       .toEqual([expect.objectContaining({ providerId: oldProviderId, status: 'waiting' })]);
   });
 });
+
+
+describe('Phase 2272 Step B complete-candidate management probes', () => {
+  const probeInput = {
+    providerId: 'primary',
+    authentication: { kind: 'api_key' as const, value: 'kp', identity: 'kp' },
+    model: 'mp', apiFormat: 'anthropic' as const,
+    defaults: { temperature: 0, timeoutMs: RELOAD_PROVIDER_TIMEOUT_MS },
+  };
+  const probeBaseConfig = (sink: LLMEventSink) => ({
+    lifecycle: { mode: 'ephemeral' as const },
+    primary: probeInput,
+    maxAttempts: 1,
+    retryDelayMs: 0,
+    events: sink,
+    providerFactory: mockProviderFactory,
+  });
+
+  it('uses the old complete candidate through synchronous reload reentry and leaves new health untouched', async () => {
+    const emitted: LLMEvent[] = [];
+    const oldRequests: LLMCallOptions[] = [];
+    const newRequests: LLMCallOptions[] = [];
+    let releaseOld!: () => void;
+    const oldAdapter = {
+      name: 'old-sdk', model: 'old-model',
+      call: (options: LLMCallOptions) => {
+        oldRequests.push(options);
+        return new Promise<LLMResponse>(resolve => { releaseOld = () => resolve({ content: [], stop_reason: 'end_turn' }); });
+      },
+    };
+    const newAdapter = {
+      name: 'new-sdk', model: 'new-model',
+      call: async (options: LLMCallOptions) => {
+        newRequests.push(options);
+        return { content: [], stop_reason: 'end_turn' } as LLMResponse;
+      },
+    };
+    const oldInput = { ...probeInput, providerId: 'old-reentry', model: 'old-model' };
+    const newInput = { ...probeInput, providerId: 'new-reentry', model: 'new-model' };
+    const oldCandidate = {
+      ...durableProviderCandidate(oldInput, providerEntryId('probe-old-reentry')),
+      callDefaults: { timeoutMs: 1_111, maxTokens: 11, temperature: 0.1 },
+      displayName: 'Old configured',
+    };
+    const newCandidate = {
+      ...durableProviderCandidate(newInput, providerEntryId('probe-new-reentry')),
+      callDefaults: { timeoutMs: 2_222, maxTokens: 22, temperature: 0.2 },
+      displayName: 'New configured',
+    };
+    let owner!: LLMOrchestratorImpl;
+    let reloaded = false;
+    const sink: LLMEventSink = {
+      emit(event) {
+        emitted.push(event);
+        if (event.type === 'probe_target_selected' && !reloaded) {
+          reloaded = true;
+          owner.reloadConfig({ ...config, primary: newCandidate });
+        }
+      },
+    };
+    const config = {
+      ...probeBaseConfig(sink),
+      primary: oldCandidate,
+      fallbacks: [],
+      providerFactory: legacyProviderFactory(connection =>
+        connection.providerId === 'old-reentry' ? oldAdapter : newAdapter),
+    };
+    owner = new LLMOrchestratorImpl(config);
+    const oldViewId = internalsOf(owner).providerRuntime.currentView().viewId;
+
+    const pending = owner.probe();
+    expect(oldRequests).toHaveLength(1);
+    expect(reloaded).toBe(true);
+    const newViewId = internalsOf(owner).providerRuntime.currentView().viewId;
+    expect(newViewId).not.toBe(oldViewId);
+    expect(oldRequests[0]).toMatchObject({
+      timeoutMs: 1_111,
+      maxTokens: 11,
+      callDefaults: { timeoutMs: 1_111, maxTokens: 11, temperature: 0.1 },
+    });
+    releaseOld();
+    await expect(pending).resolves.toMatchObject({ ok: true, provider: 'Old configured' });
+
+    const newProviderId = internalsOf(owner).providerRuntime.currentView().candidates[0]!.providerId;
+    expect(providerStatesOf(owner).find(provider => provider.providerId === newProviderId)).toMatchObject({
+      status: 'available',
+    });
+    expect(providerStatesOf(owner).find(provider => provider.providerId === newProviderId)?.lastError).toBeUndefined();
+    expect(providerStatesOf(owner).find(provider => provider.providerId === newProviderId)?.lastSuccessAt).toBeUndefined();
+
+    await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'New configured' });
+    expect(newRequests).toHaveLength(1);
+    expect(newRequests[0]).toMatchObject({
+      timeoutMs: 2_222,
+      maxTokens: 22,
+      callDefaults: { timeoutMs: 2_222, maxTokens: 22, temperature: 0.2 },
+    });
+    const selected = emitted.filter(event => event.type === 'probe_target_selected');
+    const terminals = emitted.filter(event => event.type === 'probe_result');
+    expect(selected).toEqual([
+      expect.objectContaining({ probeId: expect.any(String), viewId: oldViewId, provider: 'Old configured', model: 'old-model' }),
+      expect.objectContaining({ probeId: expect.any(String), viewId: newViewId, provider: 'New configured', model: 'new-model' }),
+    ]);
+    expect(terminals).toEqual([
+      expect.objectContaining({
+        probeId: selected[0]?.probeId, viewId: oldViewId, provider: 'Old configured', model: 'old-model',
+        outcome: 'success', viewStatus: 'retired',
+      }),
+      expect.objectContaining({
+        probeId: selected[1]?.probeId, viewId: newViewId, provider: 'New configured', model: 'new-model',
+        outcome: 'success', viewStatus: 'active',
+      }),
+    ]);
+    expect(selected[0]?.probeId).not.toBe(selected[1]?.probeId);
+    await owner.close();
+  });
+
+  it('keeps labels, limits and defaults independent for reordered candidates sharing one adapter', async () => {
+    const { sink, emitted } = createSink();
+    const requests: LLMCallOptions[] = [];
+    const shared = {
+      name: 'shared-sdk', model: 'shared-model',
+      call: async (options: LLMCallOptions) => {
+        requests.push(options);
+        return { content: [], stop_reason: 'end_turn' } as LLMResponse;
+      },
+    };
+    const entryA = {
+      input: probeInput,
+      callDefaults: { timeoutMs: 1_100, maxTokens: 11, temperature: 0.1 },
+      displayName: 'Entry A',
+    };
+    const entryB = {
+      input: probeInput,
+      callDefaults: { timeoutMs: 2_200, maxTokens: 22, temperature: 0.2 },
+      displayName: 'Entry B',
+    };
+    const config = {
+      ...probeBaseConfig(sink),
+      primary: entryA,
+      fallbacks: [entryB],
+      providerFactory: legacyProviderFactory(() => shared),
+    };
+    const owner = new LLMOrchestratorImpl(config);
+    const initialView = internalsOf(owner).providerRuntime.currentView();
+    expect(initialView.candidates.map(candidate => candidate.adapter)).toEqual([shared, shared]);
+    expect(initialView.candidates.map(candidate => candidate.probeLimits)).toEqual([
+      { timeoutMs: 1_100, maxTokens: 11 },
+      { timeoutMs: 2_200, maxTokens: 22 },
+    ]);
+
+    await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'Entry A' });
+    owner.reloadConfig({ ...config, primary: entryB, fallbacks: [entryA] });
+    await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'Entry B' });
+
+    expect(requests).toHaveLength(2);
+    expect(requests[0]).toMatchObject({
+      timeoutMs: 1_100, maxTokens: 11,
+      callDefaults: { timeoutMs: 1_100, maxTokens: 11, temperature: 0.1 },
+    });
+    expect(requests[1]).toMatchObject({
+      timeoutMs: 2_200, maxTokens: 22,
+      callDefaults: { timeoutMs: 2_200, maxTokens: 22, temperature: 0.2 },
+    });
+    expect(emitted.filter(event => event.type === 'probe_target_selected')).toEqual([
+      expect.objectContaining({ provider: 'Entry A', viewId: initialView.viewId }),
+      expect.objectContaining({ provider: 'Entry B', viewId: internalsOf(owner).providerRuntime.currentView().viewId }),
+    ]);
+    expect(owner.getProviderInfo()).toEqual({ name: 'Entry B', model: 'shared-model', isFallback: false });
+    expect(owner.snapshot().providers.map(provider => provider.provider)).toEqual(['Entry B', 'Entry A']);
+    await owner.close();
+  });
+});

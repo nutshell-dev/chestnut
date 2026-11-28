@@ -25,9 +25,12 @@ import {
   createLLMApplicationStore,
   createLLMConfiguration,
   createAuthenticationCapability,
-  snapshotLLMConfig,
+  snapshotLLMDurableConfig,
 } from '../core/llm-configuration/index.js';
-import { toOrchestratorConfig } from './llm-orchestrator-config.js';
+import {
+  assembleConfigApplication,
+  type AssembledConfigApplicationPort,
+} from './llm-orchestrator-config.js';
 import { getClawConfigPath, makeClawId } from '../foundation/claw-identity/index.js';
 import { TASKS_SYNC_EXEC_DIR } from '../foundation/command-tool/index.js';
 import { TASKS_SYNC_WRITE_DIR } from '../foundation/file-tool/index.js';
@@ -77,7 +80,7 @@ export async function createRuntimeAssembly(
   const { clawDir, identity, clawId } = config;
   const isMotion = identity === 'motion';
   const {
-    systemFs, auditWriter, llm: llmOwner, llmConfig, llmIdentities,
+    systemFs, auditWriter, llm: llmOwner, llmApplication: initialLLMApplication,
     maxSteps, toolProfile, idleTimeoutMs, toolTimeoutMs,
     skillRegistry, contractManager, fsFactory, streamWriter,
   } = core;
@@ -193,36 +196,34 @@ export async function createRuntimeAssembly(
     ...lifecycleDeps,
   };
 
-  // phase 320: configReloader — 每次调时重读磁盘 globalConfig + clawConfig，
-  // 由 Runtime._drainOwnInbox 收到 reload_llm_config 消息时调用。
-  // **不 capture 起步态 globalConfig/clawConfig**（CLOSURE 反模式：那样永远拿不到新配置）。
+  // Initial and every reload use complete durable snapshots and the same private-brand mapper.
+  // This loader deliberately captures no startup global/claw document.
   const llmConfiguration = createLLMConfiguration({ fsFactory });
-  const configReloader = async () => {
-    // The async owner boundary runs before L2 prepares any replacement handles.
-    await llmConfiguration.ensureEntryIds();
-    const fresh = llmConfiguration.loadSnapshot();
-    const revision = fresh.revision.id;
-    let freshClawCfg = isMotion
-      ? undefined
-      : loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
-    if (freshClawCfg?.llm?.primary !== undefined) {
-      await ensureClawPrimaryEntryId({ fsFactory }, getClawConfigPath(clawId));
-      freshClawCfg = loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
-    }
-    const snapshot = snapshotLLMConfig(fresh, freshClawCfg, {
-      clawId,
-      credentials: createAuthenticationCapability({ fsFactory }),
-    });
-    return {
-      config: toOrchestratorConfig(snapshot.config, {
-        providerFactory: llmConfig.providerFactory,
-        events: llmConfig.events,
-        lifecycle: llmConfig.lifecycle,
-      }),
-      revision,
-      identity: snapshot.operationalIdentity,
-      reloadIdentity: snapshot.applyIdentity,
-    };
+  const configApplication: AssembledConfigApplicationPort = {
+    initial: initialLLMApplication,
+    load: async () => {
+      // The async owner boundary runs before L2 prepares any replacement handles.
+      await llmConfiguration.ensureEntryIds();
+      const fresh = llmConfiguration.loadSnapshot();
+      let freshClawCfg = isMotion
+        ? undefined
+        : loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
+      if (freshClawCfg?.llm?.primary !== undefined) {
+        await ensureClawPrimaryEntryId({ fsFactory }, getClawConfigPath(clawId));
+        freshClawCfg = loadClawConfig({ fsFactory }, getClawConfigPath(clawId));
+      }
+      const snapshot = snapshotLLMDurableConfig(fresh, freshClawCfg, {
+        clawId,
+        credentials: createAuthenticationCapability({ fsFactory }),
+      });
+      return assembleConfigApplication(snapshot, {
+        providerFactory: initialLLMApplication.config.providerFactory,
+        events: initialLLMApplication.config.events,
+        lifecycle: initialLLMApplication.config.lifecycle,
+      });
+    },
+    // The production reload closure captures only the owner returned by the durable factory.
+    reload: config => llmOwner.reloadConfig(config),
   };
 
   // Phase 1945 Step C：热重载成功后发布「已应用」LLM 身份。daemonDir 推导与
@@ -275,15 +276,10 @@ export async function createRuntimeAssembly(
       identity: isMotion ? 'motion' : 'claw',
       clawId: isMotion ? MOTION_CLAW_ID : clawId,
       clawDir,
-      llmConfig,
+      configApplication,
       maxSteps,
       toolProfile,
       idleTimeoutMs,
-      configReloader,
-      // 生产 identity 已由初始/reload L4 snapshot 提供；Runtime 的 L2
-      // configIdentityOf 仅保留给兼容/测试调用方，不在此反向适配 L4。
-      initialConfigIdentity: llmIdentities.operational,
-      initialConfigReloadIdentity: llmIdentities.reload,
       configApplicationStore,
       ...(appliedLLMIdentityPublisher !== undefined ? { appliedLLMIdentityPublisher } : {}),
       dependencies,

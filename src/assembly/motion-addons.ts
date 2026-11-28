@@ -138,7 +138,7 @@ export async function createMotionAddons(
   const { clawDir, globalConfig } = config;
   const {
     systemFs, parentFs, auditWriter,
-    llmConfig, llm,
+    llmApplication, llm,
     toolTimeoutMs,
     toolRegistry, fsFactory,
   } = core;
@@ -332,7 +332,7 @@ export async function createMotionAddons(
           taskSystem: business.taskSystem,
           prepareSubagentInput: business.prepareSubagentInput,
           llmService: llm,
-          llmConfig,
+          llmConfig: llmApplication.config,
           maxCompressionTokens: globalConfig.cron.jobs.dream_trigger.max_compression_tokens,
           clawFsFactory: fsFactory,
           getContractProgress: clawContractBridge.getContractProgress,

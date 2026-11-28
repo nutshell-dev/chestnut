@@ -1,8 +1,6 @@
-import type { llmProviderCall } from '../llm-provider/index.js';
-type LLMProvider = llmProviderCall.LLMProvider;
 import { llmProviderAbort } from '../llm-provider/index.js';
 const { makeExternalAbortError, withCombinedAbortSignal } = llmProviderAbort;
-import { formatErr } from '../node-utils/index.js';
+import { formatErr, newUuid } from '../node-utils/index.js';
 import { DEFAULT_LLM_TIMEOUT_MS, LLM_PROVIDER_SELECTION_TTL_MS } from './defaults.js';
 import {
   classifyLLMError,
@@ -11,7 +9,8 @@ import {
   getUserActionHint,
 } from './errors.js';
 import { LLMOrchestratorClosedError } from './errors.js';
-import type { ProviderRuntime } from './provider-runtime.js';
+import type { ActiveViewReader } from './provider-runtime.js';
+import type { BoundCandidate, ConfigurationView } from './configuration-view.js';
 import type { RecoveryLedger, RecoveryLedgerSnapshot } from './recovery-ledger.js';
 import { readSharedRecoveryDecision, type SharedRecoveryDecision } from './recovery.js';
 import type {
@@ -29,24 +28,26 @@ export interface ProbeRecoveryLedger extends Pick<
 > {}
 
 export interface ProbeControllerDeps {
-  runtime: ProviderRuntime;
+  runtime: ActiveViewReader;
   ledger: ProbeRecoveryLedger;
   events: LLMEventSink;
   mode: LLMInstanceLifecycle['mode'];
 }
 
-interface ProbeTarget {
-  adapter: LLMProvider;
-  breakerIndex: number;
-  isFallback: boolean;
-  identity: string;
+const selectionBrand = Symbol('probeSelection');
+
+type ProbeTarget = Readonly<{
+  [selectionBrand]: true;
+  view: ConfigurationView;
+  candidate: BoundCandidate;
   reason: ProbeTargetReason;
   nextCursor: number;
-}
+  previousFailureAt?: number;
+}>;
 
 /** Owns autonomous provider probes and their process-local lifecycle. */
 export class LLMProbeController {
-  private readonly runtime: ProviderRuntime;
+  private readonly runtime: ActiveViewReader;
   private readonly ledger: ProbeRecoveryLedger;
   private readonly events: LLMEventSink;
   private readonly mode: LLMInstanceLifecycle['mode'];
@@ -99,7 +100,7 @@ export class LLMProbeController {
     this.scheduleTimer = setTimeout(() => {
       this.scheduleTimer = undefined;
       if (generation !== this.scheduleGeneration || this.closed) return;
-      const fireGeneration = this.runtime.configGeneration();
+      const fireGeneration = this.runtime.currentView().generation;
       const fireDecision = this.getSharedRecoveryDecision();
       if (fireDecision.kind === 'at' && fireDecision.nextProbeAt > Date.now()) {
         this.scheduleAutonomousProbe(fireDecision.nextProbeAt);
@@ -107,7 +108,7 @@ export class LLMProbeController {
       }
       const mergedIntoInflight = this.inflightProbe !== null;
       void this.probe().then(() => {
-        if (this.closed || mergedIntoInflight || fireGeneration !== this.runtime.configGeneration()) return;
+        if (this.closed || mergedIntoInflight || fireGeneration !== this.runtime.currentView().generation) return;
         const current = this.getSharedRecoveryDecision();
         if (current.kind === 'ready') {
           for (const listener of this.readyListeners) {
@@ -121,7 +122,7 @@ export class LLMProbeController {
         }
       }).catch(error => {
         this.events.emit({ type: 'instance_state_write_failed', context: 'probe_timer', reason: formatErr(error) });
-        if (!this.closed && fireGeneration === this.runtime.configGeneration()) {
+        if (!this.closed && fireGeneration === this.runtime.currentView().generation) {
           this.scheduleAutonomousProbe(this.nextAutonomousProbeAt());
         }
       });
@@ -172,7 +173,8 @@ export class LLMProbeController {
   private nextAutonomousProbeAt(): number {
     let nextFailureAt: number | undefined;
     const snapshot = this.ledger.snapshot();
-    for (const providerId of this.runtime.providerIds()) {
+    for (const candidate of this.runtime.currentView().candidates) {
+      const providerId = candidate.providerId;
       const state = this.providerState(snapshot, providerId);
       if (state?.status !== 'waiting' || state.retryAt === undefined || !Number.isFinite(state.retryAt)) continue;
       nextFailureAt = nextFailureAt === undefined ? state.retryAt : Math.min(nextFailureAt, state.retryAt);
@@ -180,52 +182,50 @@ export class LLMProbeController {
     return nextFailureAt ?? Date.now() + LLM_PROVIDER_SELECTION_TTL_MS;
   }
 
-  private pickProbeTarget(): ProbeTarget | undefined {
-    const adapters = [this.runtime.primary(), ...this.runtime.fallbacks()];
-    const providerIds = this.runtime.providerIds();
-    const snapshot = this.ledger.snapshot();
-    const entries = adapters.map((adapter, index) => {
-      const identity = providerIds[index] ?? `unknown:${adapter.name}`;
-      const state = snapshot.providers.find(provider => provider.providerId === identity);
-      return {
-        adapter,
-        breakerIndex: index,
-        isFallback: index > 0,
-        identity,
-        failed: state?.status === 'waiting',
-        state,
-      };
+  private pickProbeTarget(view: ConfigurationView, snapshot: RecoveryLedgerSnapshot): ProbeTarget | undefined {
+    const entries = view.candidates.map(candidate => {
+      const state = this.providerState(snapshot, candidate.providerId);
+      return { candidate, failed: state?.status === 'waiting', state };
     });
     if (entries.length === 0) return undefined;
+    const targetFor = (
+      entry: typeof entries[number],
+      reason: ProbeTargetReason,
+      nextCursor: number,
+    ): ProbeTarget => ({
+      [selectionBrand]: true,
+      view,
+      candidate: entry.candidate,
+      reason,
+      nextCursor,
+      previousFailureAt: entry.state?.lastError?.at,
+    });
     if (!entries.some(entry => entry.failed)) {
-      return { ...entries[0]!, reason: 'default_primary', nextCursor: 1 % entries.length };
+      return targetFor(entries[0]!, 'default_primary', 1 % entries.length);
     }
     const nowMs = Date.now();
     const canProbe = (entry: typeof entries[number]): boolean =>
-      this.ledger.canProbe(entry.identity, nowMs);
+      this.ledger.canProbe(entry.candidate.providerId, nowMs);
     const start = this.probeCursor % entries.length;
     const ordered = [...entries.slice(start), ...entries.slice(0, start)];
     const primary = entries[0]!;
-    const candidate = primary.failed && canProbe(primary)
+    const selected = primary.failed && canProbe(primary)
       ? primary
       : ordered.find(entry => entry.failed && canProbe(entry))
         ?? ordered.find(canProbe);
-    if (!candidate) return undefined;
-    return {
-      adapter: candidate.adapter,
-      breakerIndex: candidate.breakerIndex,
-      isFallback: candidate.isFallback,
-      identity: candidate.identity,
-      reason: candidate.failed ? 'expired_failure' : 'fairness_rotation',
-      nextCursor: (candidate.breakerIndex + 1) % entries.length,
-    };
+    if (!selected) return undefined;
+    return targetFor(
+      selected,
+      selected.failed ? 'expired_failure' : 'fairness_rotation',
+      (selected.candidate.ordinal + 1) % entries.length,
+    );
   }
 
   private async runProbe(): Promise<LLMProbeResult> {
     const probedAtMs = Date.now();
     const view = this.runtime.currentView();
-    const generation = view.generation;
-    const target = this.pickProbeTarget();
+    const snapshot = this.ledger.snapshot();
+    const target = this.pickProbeTarget(view, snapshot);
     if (!target) {
       return {
         ok: false,
@@ -235,20 +235,24 @@ export class LLMProbeController {
         reason: 'recovery_floor',
       };
     }
+    const { candidate } = target;
+    const probeId = newUuid();
+    const identity = {
+      probeId,
+      viewId: view.viewId,
+      providerId: candidate.providerId,
+      provider: candidate.name,
+      model: candidate.model,
+    };
     this.probeCursor = target.nextCursor;
     this.events.emit({
       type: 'probe_target_selected',
-      provider: target.adapter.name,
-      providerId: target.identity,
+      ...identity,
       reason: target.reason,
       nextCursor: target.nextCursor,
     });
-    const snapshot = this.ledger.snapshot();
-    const probeInvocationId = `probe:${snapshot.instanceId}:${probedAtMs}:${target.breakerIndex}`;
-    const failureObservedAt = this.providerState(snapshot, target.identity)?.lastError?.at;
-    const descriptor = this.runtime.descriptors()[target.breakerIndex];
-    const callDefaults = this.runtime.callDefaults?.(target.adapter, target.breakerIndex) ?? {};
-    const configuredTimeoutMs = callDefaults.timeoutMs ?? descriptor?.timeoutMs;
+    const probeInvocationId = `probe:${snapshot.instanceId}:${probedAtMs}:${candidate.ordinal}`;
+    const configuredTimeoutMs = candidate.probeLimits.timeoutMs;
     const abort = new AbortController();
     this.probeAbort = abort;
     const dynamicTimeoutMs = computeDynamicCallTimeoutMs(configuredTimeoutMs ?? DEFAULT_LLM_TIMEOUT_MS, 0);
@@ -258,21 +262,23 @@ export class LLMProbeController {
       messages: [{ role: 'user', content: 'ping' }],
       signal: hardSignal.signal,
       timeoutMs: dynamicTimeoutMs,
-      ...(Object.keys(callDefaults).length > 0 ? { callDefaults } : {}),
-      ...((callDefaults.maxTokens ?? descriptor?.maxTokens) !== undefined
-        ? { maxTokens: callDefaults.maxTokens ?? descriptor?.maxTokens }
+      ...(Object.keys(candidate.callDefaults).length > 0 ? { callDefaults: candidate.callDefaults } : {}),
+      ...(candidate.probeLimits.maxTokens !== undefined
+        ? { maxTokens: candidate.probeLimits.maxTokens }
         : {}),
     };
     try {
-      await target.adapter.call(probeOptions);
+      await candidate.adapter.call(probeOptions);
       cleanupSignal();
-      if (!this.closed && generation === this.runtime.configGeneration()) {
-        const currentFailureAt = this.providerState(this.ledger.snapshot(), target.identity)?.lastError?.at;
-        if (currentFailureAt === failureObservedAt) {
-          this.ledger.noteProviderSuccess({ kind: 'management', view }, target.identity, Date.now(), false);
+      const viewStatus = this.runtime.currentView().viewId === view.viewId ? 'active' : 'retired';
+      this.events.emit({ type: 'probe_result', ...identity, outcome: 'success', viewStatus });
+      if (!this.closed && viewStatus === 'active') {
+        const currentFailureAt = this.providerState(this.ledger.snapshot(), candidate.providerId)?.lastError?.at;
+        if (currentFailureAt === target.previousFailureAt) {
+          this.ledger.noteProviderSuccess({ kind: 'management', view }, candidate.providerId, Date.now(), false);
         }
       }
-      return { ok: true, provider: target.adapter.name, probedAtMs };
+      return { ok: true, provider: candidate.name, probedAtMs };
     } catch (error) {
       cleanupSignal();
       const observedAtMs = Date.now();
@@ -281,11 +287,11 @@ export class LLMProbeController {
         : error as Error;
       const errorClass = classifyLLMError(e);
       if (errorClass === 'context_exceeded') {
-        this.events.emit({ type: 'context_exceeded_throwthrough', provider: target.adapter.name });
+        this.events.emit({ type: 'context_exceeded_throwthrough', provider: candidate.name });
       } else if (!abort.signal.aborted && e.name !== 'AbortError') {
         this.events.emit({
           type: 'provider_attempt_failed',
-          provider: target.adapter.name,
+          provider: candidate.name,
           attempt: 0,
           maxAttempts: 1,
           error: e.message,
@@ -293,24 +299,35 @@ export class LLMProbeController {
           userActionHint: getUserActionHint(e),
           ...(getRetryAfterSec(e) !== undefined ? { retryAfterSec: getRetryAfterSec(e) } : {}),
         });
-        this.events.emit({ type: 'provider_exhausted', provider: target.adapter.name, error: e.message });
+        this.events.emit({ type: 'provider_exhausted', provider: candidate.name, error: e.message });
       }
-      if (!this.closed && generation === this.runtime.configGeneration()
+      const viewStatus = this.runtime.currentView().viewId === view.viewId ? 'active' : 'retired';
+      this.events.emit({
+        type: 'probe_result',
+        ...identity,
+        outcome: errorClass === 'abort' ? 'aborted' : 'failure',
+        errorClass,
+        viewStatus,
+      });
+      if (!this.closed && viewStatus === 'active'
         && errorClass !== 'context_exceeded' && errorClass !== 'abort') {
-        this.ledger.noteFailure({ kind: 'management', view }, [{
-          providerId: target.identity,
-          providerLabel: target.adapter.name,
-          configRevision: generation,
-          invocationId: probeInvocationId,
-          attemptId: `${probeInvocationId}:attempt`,
-          errorClass,
-          message: e.message,
-          occurredAtMs: observedAtMs,
-          ...(getRetryAfterSec(e) !== undefined ? { retryAfterSec: getRetryAfterSec(e) } : {}),
-          ...(getQuotaResetAtMs(e) !== undefined ? { resetAtMs: getQuotaResetAtMs(e) } : {}),
-        }]);
+        const currentFailureAt = this.providerState(this.ledger.snapshot(), candidate.providerId)?.lastError?.at;
+        if (currentFailureAt === target.previousFailureAt) {
+          this.ledger.noteFailure({ kind: 'management', view }, [{
+            providerId: candidate.providerId,
+            providerLabel: candidate.name,
+            configRevision: view.generation,
+            invocationId: probeInvocationId,
+            attemptId: `${probeInvocationId}:attempt`,
+            errorClass,
+            message: e.message,
+            occurredAtMs: observedAtMs,
+            ...(getRetryAfterSec(e) !== undefined ? { retryAfterSec: getRetryAfterSec(e) } : {}),
+            ...(getQuotaResetAtMs(e) !== undefined ? { resetAtMs: getQuotaResetAtMs(e) } : {}),
+          }]);
+        }
       }
-      return this.failedProbeResult(target.adapter.name, probedAtMs, e);
+      return this.failedProbeResult(candidate.name, probedAtMs, e);
     } finally {
       if (this.probeAbort === abort) this.probeAbort = null;
     }

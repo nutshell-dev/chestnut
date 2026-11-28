@@ -5,7 +5,7 @@
 
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { LLMOrchestrator, LLMRuntimeCapability, LLMFailureDisposition } from '../../foundation/llm-orchestrator/index.js';
-import type { LLMOrchestratorConfig } from '../../foundation/llm-orchestrator/index.js';
+import type { DurableOrchestratorConfig, LLMOrchestratorConfig } from '../../foundation/llm-orchestrator/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { SnapshotCommitter } from '../../foundation/snapshot/index.js';
 import type { DialogSessionLifecycle } from '../../foundation/dialog-store/index.js';
@@ -275,6 +275,21 @@ export interface StaticPromptSnapshot {
   readonly content: string;
 }
 
+/** One complete production configuration application, including all recovery and identity facts. */
+export type RuntimeConfigApplication = Readonly<{
+  config: DurableOrchestratorConfig;
+  savedRevision: string;
+  applyIdentity: Readonly<{ kind: 'apply'; value: string }>;
+  operationalIdentity: Readonly<{ kind: 'operational'; value: string }>;
+}>;
+
+/** Initial construction, disk reread and narrow durable application stay on one port. */
+export type RuntimeConfigApplicationPort = Readonly<{
+  initial: RuntimeConfigApplication;
+  load: () => Promise<RuntimeConfigApplication>;
+  reload: (config: DurableOrchestratorConfig) => void;
+}>;
+
 export interface RuntimeOptions {
   clawId: string;
   clawDir: string;
@@ -337,6 +352,17 @@ export interface RuntimeOptions {
   /** phase 1861 (CM-D1)：裁剪规则注入面——缺省项回落模块常量默认值。 */
   contextTrimPolicy?: Partial<TrimRuntimePolicy>;
 }
+
+/** Narrow production construction; legacy raw-config/reload fields are deliberately absent. */
+export type RuntimeProductionOptions = Omit<RuntimeOptions,
+  | 'llmConfig'
+  | 'configReloader'
+  | 'configIdentityOf'
+  | 'initialConfigIdentity'
+  | 'initialConfigReloadIdentity'
+> & Readonly<{
+  configApplication: RuntimeConfigApplicationPort;
+}>;
 
 /**
  * Phase 1956 Step C：失败 turn 的 step 结算事实（跨层协议，EventLoop 消费）。

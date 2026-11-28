@@ -312,6 +312,7 @@ vi.mock('../../src/foundation/llm-orchestrator/orchestrator.js', () => {
       close: vi.fn(function () { return (failNextLlmClose ? Promise.reject(new Error('llm close boom')) : Promise.resolve()); }),
       healthCheck: vi.fn(),
       getProviderInfo: vi.fn(),
+      reloadConfig: vi.fn(),
       getProviderIdentities: vi.fn(function () { return []; }),
       getLegacyProviderIdentities: vi.fn(function () { return []; }),
       // Phase 1933 Step B/E/F: mock 保真——owner 面（snapshot/probe/
@@ -326,7 +327,7 @@ vi.mock('../../src/foundation/llm-orchestrator/orchestrator.js', () => {
   });
   return {
     LLMOrchestratorImpl,
-    createLLMOrchestrator: vi.fn(function (config: any) {
+    createDurableLLMOrchestrator: vi.fn(function (config: any) {
       if (emitEarlyLlmEvent) {
         config.events.emit({ type: 'sdk_client_cache_hit', preset: 'mock', model: 'mock-model' });
       }
@@ -474,7 +475,11 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
   const llmConfigFn = vi.fn(function () {
     return {
       provider: 'mock',
-      primary: { provider: 'mock' },
+      primary: {
+        entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+        input: { provider: 'mock' },
+        callDefaults: {},
+      },
       fallbacks: [],
       retry: { maxAttempts: 1, delayMs: 0 },
     };
@@ -483,11 +488,12 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
   return {
     ...actual,
     resolveLLMConfig: llmConfigFn,
-    snapshotLLMConfig: vi.fn((...args: any[]) => ({
+    snapshotLLMDurableConfig: vi.fn((...args: any[]) => ({
       config: llmConfigFn(...args),
       identity: 'stable-test-identity',
       operationalIdentity: 'operational-test-identity',
       applyIdentity: 'apply-test-identity',
+      savedRevision: '1',
     })),
     createAuthenticationCapability: vi.fn(function () { return { describe: vi.fn() }; }),
     createLLMConfiguration: vi.fn(() => ({
@@ -517,7 +523,7 @@ import { runContractObserver } from '../../src/core/contract/jobs/contract-obser
 import { createContractSystem } from '../../src/core/contract/manager.js';
 // phase 1872 Step G: 首载失败分类断言（owner 类型化错误）
 import { SkillSystemInitialLoadError } from '../../src/foundation/skill-system/index.js';
-import { createLLMOrchestrator } from '../../src/foundation/llm-orchestrator/orchestrator.js';
+import { createDurableLLMOrchestrator } from '../../src/foundation/llm-orchestrator/orchestrator.js';
 import { STATUS_SUBDIR } from '../../src/assembly/claw-subdirs.js';
 
 
@@ -607,7 +613,7 @@ describe('assemble', () => {
   it('生产 owner 使用 Assembly 的 status stateDir，并直接注入 Runtime', async () => {
     const result = await assemble(baseConfig, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions });
 
-    expect(createLLMOrchestrator).toHaveBeenCalledWith(expect.objectContaining({
+    expect(createDurableLLMOrchestrator).toHaveBeenCalledWith(expect.objectContaining({
       lifecycle: { mode: 'durable', fs: expect.anything(), stateDir: STATUS_SUBDIR },
     }));
     const configuration = vi.mocked(createLLMConfiguration).mock.results
@@ -615,13 +621,29 @@ describe('assemble', () => {
       .find(candidate => candidate.ensureEntryIds.mock.calls.length > 0);
     expect(configuration?.ensureEntryIds).toHaveBeenCalledTimes(1);
     expect(configuration!.ensureEntryIds.mock.invocationCallOrder[0])
-      .toBeLessThan(vi.mocked(createLLMOrchestrator).mock.invocationCallOrder[0]!);
+      .toBeLessThan(vi.mocked(createDurableLLMOrchestrator).mock.invocationCallOrder[0]!);
     const owner = capturedLlmInstances.at(-1);
     const runtimeOptions = (createRuntime as unknown as ReturnType<typeof vi.fn>).mock.calls.at(-1)?.[0] as {
       dependencies: { llm: unknown; llmOrchestrator: unknown };
+      configApplication: {
+        initial: {
+          savedRevision: string;
+          applyIdentity: { kind: string; value: string };
+          operationalIdentity: { kind: string; value: string };
+          config: unknown;
+        };
+        reload: (config: any) => void;
+      };
     };
     expect(runtimeOptions.dependencies.llm).toBe(owner);
     expect(runtimeOptions.dependencies.llmOrchestrator).toBe(owner);
+    expect(runtimeOptions.configApplication.initial.savedRevision).toBe('1');
+    expect(runtimeOptions.configApplication.initial.applyIdentity)
+      .toEqual({ kind: 'apply', value: 'apply-test-identity' });
+    expect(runtimeOptions.configApplication.initial.operationalIdentity)
+      .toEqual({ kind: 'operational', value: 'operational-test-identity' });
+    runtimeOptions.configApplication.reload(runtimeOptions.configApplication.initial.config);
+    expect(owner?.reloadConfig).toHaveBeenCalledWith(runtimeOptions.configApplication.initial.config);
     await result.dispose('SIGTERM');
   });
 

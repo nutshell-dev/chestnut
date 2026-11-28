@@ -11,6 +11,7 @@ const { providerInputIdentity } = llmProviderConfigContract;
 import { sha256Hex } from '../../foundation/node-utils/index.js';
 import type { CredentialFact, CredentialSource } from './legacy-credentials/index.js';
 import type { ProviderAuthenticationCapability } from './authentication-store.js';
+import type { LLMConfigurationRevision } from './document-store.js';
 import { classifyApiKeyConfigValue } from './key-input.js';
 import {
   resolveLLMConfig,
@@ -70,6 +71,17 @@ export interface LLMConfigSnapshot {
   /** 完整、有序候选视图的应用摘要；包含调度 entry ID 与显示视图。 */
   readonly applyIdentity: string;
 }
+
+type ResolvedDurableCandidate = LLMResolvedProviderCandidate & { readonly entryId: string };
+
+export type LLMDurableConfigSnapshot = Omit<LLMConfigSnapshot, 'config'> & Readonly<{
+  /** The saved revision read from the exact same global configuration object. */
+  savedRevision: string;
+  config: Omit<LLMResolvedConfiguration, 'primary' | 'fallbacks'> & Readonly<{
+    primary: ResolvedDurableCandidate;
+    fallbacks: readonly ResolvedDurableCandidate[];
+  }>;
+}>;
 
 export interface LLMConfigSnapshotOptions {
   credentials?: ProviderAuthenticationCapability;
@@ -393,6 +405,32 @@ export function snapshotLLMConfig(
     operationalIdentity,
     applyIdentity: configurationApplyIdentity(config, identity, operationalIdentity),
   };
+}
+
+function requireEntryId(candidate: LLMResolvedProviderCandidate): ResolvedDurableCandidate {
+  if (candidate.entryId === undefined) throw new Error('Missing persisted LLM entry ID');
+  return Object.freeze({ ...candidate, entryId: candidate.entryId });
+}
+
+/** A saved configuration and all of its identities derive from one revisioned global read. */
+export function snapshotLLMDurableConfig(
+  globalConfig: LLMGlobalConfigView & { readonly revision: LLMConfigurationRevision },
+  clawConfig?: LLMClawConfigView,
+  options: Omit<LLMConfigSnapshotOptions, 'revision'> = {},
+): LLMDurableConfigSnapshot {
+  const snapshot = snapshotLLMConfig(globalConfig, clawConfig, {
+    ...options,
+    revision: globalConfig.revision,
+  });
+  return Object.freeze({
+    ...snapshot,
+    savedRevision: globalConfig.revision.id,
+    config: Object.freeze({
+      ...snapshot.config,
+      primary: requireEntryId(snapshot.config.primary),
+      fallbacks: Object.freeze(snapshot.config.fallbacks.map(requireEntryId)),
+    }),
+  });
 }
 
 /** 未落盘 draft 先经 owner schema 默认填充，再按磁盘同形配置派生身份。 */

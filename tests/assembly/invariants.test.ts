@@ -272,6 +272,7 @@ vi.mock('../../src/foundation/llm-orchestrator/orchestrator.js', () => {
     close: vi.fn(),
     healthCheck: vi.fn(),
     getProviderInfo: vi.fn(),
+    reloadConfig: vi.fn(),
     getProviderIdentities: vi.fn(function () { return []; }),
     getLegacyProviderIdentities: vi.fn(function () { return []; }),
     snapshot: vi.fn(function () { return { providers: [] }; }),
@@ -281,7 +282,7 @@ vi.mock('../../src/foundation/llm-orchestrator/orchestrator.js', () => {
   });
   return {
     LLMOrchestratorImpl: vi.fn(function () { return makeInstance(); }),
-    createLLMOrchestrator: vi.fn(function () { return makeInstance(); }),
+    createDurableLLMOrchestrator: vi.fn(function () { return makeInstance(); }),
   };
 });
 
@@ -519,7 +520,11 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
   const llmConfigFn = vi.fn(function () {
     return {
       provider: 'mock',
-      primary: { provider: 'mock' },
+      primary: {
+        entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+        input: { provider: 'mock' },
+        callDefaults: {},
+      },
       fallbacks: [],
       retry: { maxAttempts: 1, delayMs: 0 },
     };
@@ -528,11 +533,12 @@ vi.mock('../../src/core/llm-configuration/index.js', async (importOriginal) => {
   return {
     ...actual,
     resolveLLMConfig: llmConfigFn,
-    snapshotLLMConfig: vi.fn((...args: any[]) => ({
+    snapshotLLMDurableConfig: vi.fn((...args: any[]) => ({
       config: llmConfigFn(...args),
       identity: 'stable-test-identity',
       operationalIdentity: 'operational-test-identity',
       applyIdentity: 'apply-test-identity',
+      savedRevision: '1',
     })),
     createAuthenticationCapability: vi.fn(function () { return { describe: vi.fn() }; }),
     createLLMConfiguration: vi.fn(() => ({

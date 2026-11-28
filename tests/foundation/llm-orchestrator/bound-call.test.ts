@@ -344,12 +344,18 @@ describe('Phase 2265 Step E: bound call execution', () => {
         { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1 } },
         { maxTokens: undefined, temperature: undefined, callDefaults: { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0 } },
       ]);
-      expect(emitted.filter(event => event.type === 'call_attempt_result')).toEqual([
-        expect.objectContaining({ outcome: 'failure', provider: 'same-name', providerId: view.candidates[0]!.providerId }),
-        expect.objectContaining({ outcome: 'success', provider: 'same-name', providerId: view.candidates[1]!.providerId }),
+      const attemptResults = emitted.filter(event => event.type === 'call_attempt_result');
+      expect(attemptResults).toEqual([
+        expect.objectContaining({
+          outcome: 'failure', provider: 'same-name', providerId: view.candidates[0]!.providerId, attemptIndex: 0,
+        }),
+        expect.objectContaining({
+          outcome: 'success', provider: 'same-name', providerId: view.candidates[1]!.providerId, attemptIndex: 1,
+        }),
       ]);
       expect(emitted).toContainEqual(expect.objectContaining({
         type: 'call_selection', outcome: 'selected', provider: 'same-name', providerId: view.candidates[1]!.providerId,
+        attemptIndex: 1, providerAttemptId: attemptResults[1]!.providerAttemptId,
       }));
     } finally {
       await owner.close();

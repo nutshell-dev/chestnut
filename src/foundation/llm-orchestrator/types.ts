@@ -69,6 +69,9 @@ export interface ConfiguredProviderCandidate {
 
 export type ProviderCandidateConfig = ProviderInput | ConfiguredProviderCandidate;
 
+/** A persisted candidate must carry its L4-owned configuration-entry identity. */
+export type DurableCandidateConfig = ConfiguredProviderCandidate & Readonly<{ entryId: string }>;
+
 /**
  * LLM service configuration with failover
  */
@@ -91,13 +94,32 @@ export interface LLMOrchestratorConfig {
   lifecycle?: LLMInstanceLifecycle;
 }
 
+export type DurableOrchestratorConfig = Omit<
+  LLMOrchestratorConfig, 'primary' | 'fallbacks' | 'lifecycle'
+> & {
+  primary: DurableCandidateConfig;
+  fallbacks?: DurableCandidateConfig[];
+  lifecycle: Extract<LLMInstanceLifecycle, { mode: 'durable' }>;
+};
+
 /**
  * LLM event payload union — emitted by LLMOrchestrator, consumed by fan-out adapter
  */
 export type ProbeTargetReason = 'expired_failure' | 'fairness_rotation' | 'default_primary';
+export type ProbeTerminalOutcome = 'success' | 'failure' | 'aborted';
+export type ProbeViewStatus = 'active' | 'retired';
+
+type ProbeEventIdentity = Readonly<{
+  probeId: string;
+  viewId: string;
+  providerId: string;
+  provider: string;
+  model: string;
+}>;
 
 export type LLMEvent =
-  | { type: typeof STREAM_EVENT_NAMES.PROBE_TARGET_SELECTED; provider: string; providerId: string; reason: ProbeTargetReason; nextCursor: number }
+  | ({ type: typeof STREAM_EVENT_NAMES.PROBE_TARGET_SELECTED; reason: ProbeTargetReason; nextCursor: number } & ProbeEventIdentity)
+  | ({ type: typeof STREAM_EVENT_NAMES.PROBE_RESULT; outcome: ProbeTerminalOutcome; errorClass?: LLMErrorClass; viewStatus: ProbeViewStatus } & ProbeEventIdentity)
   // Phase 1268 Step C: 显式 maxAttempts + 可选 retryAfterSec；attempt 保持 owner 现有 0-based 语义，
   // 指“刚失败的 attempt”；presentation 自转 1-based，消费者不解析错误文本。
   | { type: typeof STREAM_EVENT_NAMES.PROVIDER_ATTEMPT_FAILED; provider: string; attempt: number; maxAttempts: number; error: string; errorClass: LLMErrorClass; userActionHint: UserActionHint; retryAfterSec?: number }

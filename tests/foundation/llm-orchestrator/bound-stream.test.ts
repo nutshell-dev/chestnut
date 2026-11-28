@@ -238,9 +238,23 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
       expect(observations).toEqual([expect.objectContaining({
         name: 'stream-old-fallback', model: 'stream-old-fallback-adapter-model', isFallback: true,
       })]);
+      const attemptResults = emitted.filter(event => event.type === 'call_attempt_result');
+      expect(attemptResults.map(event => ({
+        provider: event.provider, providerId: event.providerId, outcome: event.outcome, attemptIndex: event.attemptIndex,
+      }))).toEqual([
+        {
+          provider: 'stream-old-primary', providerId: oldView.candidates[0]!.providerId,
+          outcome: 'failure', attemptIndex: 0,
+        },
+        {
+          provider: 'stream-old-fallback', providerId: oldView.candidates[1]!.providerId,
+          outcome: 'success', attemptIndex: 1,
+        },
+      ]);
       expect(emitted).toContainEqual(expect.objectContaining({
         type: 'call_selection', outcome: 'selected', provider: 'stream-old-fallback',
-        providerId: oldView.candidates[1]!.providerId,
+        providerId: oldView.candidates[1]!.providerId, attemptIndex: 1,
+        providerAttemptId: attemptResults[1]!.providerAttemptId,
       }));
       const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
       expect(evidence.invocations.at(-1)).toMatchObject({

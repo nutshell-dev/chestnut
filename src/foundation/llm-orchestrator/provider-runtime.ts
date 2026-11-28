@@ -20,6 +20,7 @@ import {
   cloneConfiguredCandidate,
   createConfigurationView,
   type BoundCandidate,
+  type CandidateProbeLimits,
   type ConfigurationView,
   type PreparedView,
 } from './configuration-view.js';
@@ -100,6 +101,8 @@ export interface PreparedProviderReload extends PreparedView {
 }
 
 type PreparedViewData = Omit<PreparedProviderReload, 'baseViewId' | 'createdHandles' | 'oldKeys'>;
+
+export type ActiveViewReader = Pick<ProviderRuntime, 'currentView'>;
 
 export interface ProviderRuntime {
   primary(): LLMProvider;
@@ -247,6 +250,10 @@ export class LLMProviderRuntime implements ProviderRuntime {
         adapter: handle.provider,
         input: candidate.input,
         callDefaults: candidate.callDefaults,
+        probeLimits: Object.freeze({
+          timeoutMs: candidate.callDefaults.timeoutMs ?? handle.descriptor.timeoutMs,
+          maxTokens: candidate.callDefaults.maxTokens ?? handle.descriptor.maxTokens,
+        }) satisfies CandidateProbeLimits,
         baseTimeoutMs: candidate.callDefaults.timeoutMs
           ?? handle.descriptor.timeoutMs
           ?? DEFAULT_LLM_TIMEOUT_MS,

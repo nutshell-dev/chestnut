@@ -15,7 +15,7 @@
 import { Runtime } from './runtime.js';
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { MOTION_CLAW_ID } from '../claw-topology/index.js';
-import type { RuntimeOptions } from './types.js';
+import type { RuntimeProductionOptions } from './types.js';
 import type { ContextInjector } from './injector.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
@@ -23,7 +23,7 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import { RUNTIME_AUDIT_EVENTS } from './runtime-audit-events.js';
 import { CLAW_IDENTITY_FILE, CLAW_SOUL_FILE, CLAW_USER_FILE, CLAW_AUTH_POLICY_FILE } from '../../foundation/claw-identity/index.js';
 
-type CreateRuntimeOptions = RuntimeOptions & {
+export type CreateRuntimeOptions = RuntimeProductionOptions & {
   identity: 'motion' | 'claw';
 };
 

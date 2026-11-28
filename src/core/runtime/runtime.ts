@@ -83,6 +83,9 @@ import type {
 import type { AsyncTaskRuntimeLifecycle } from '../async-task-system/index.js';
 import {
   type RuntimeOptions,
+  type RuntimeProductionOptions,
+  type RuntimeConfigApplication,
+  type RuntimeConfigApplicationPort,
   type TurnResult,
   type TurnStepSettlement,
   type PendingTurnFacts,
@@ -178,6 +181,26 @@ function configurationRevisionFor(
   return reloadIdentity === undefined
     ? computeConfigRevision(config)
     : reloadIdentity.slice(0, 16);
+}
+
+type NormalizedRuntimeOptions = RuntimeOptions & {
+  configApplication?: RuntimeConfigApplicationPort;
+};
+
+/** Production and legacy inputs are normalized once; only legacy retains raw reload derivation. */
+function normalizeRuntimeOptions(
+  options: RuntimeOptions | RuntimeProductionOptions,
+): NormalizedRuntimeOptions {
+  if (!('configApplication' in options)) return options;
+  const { configApplication, ...common } = options;
+  const { initial } = configApplication;
+  return {
+    ...common,
+    llmConfig: initial.config,
+    initialConfigIdentity: initial.operationalIdentity.value,
+    initialConfigReloadIdentity: initial.applyIdentity.value,
+    configApplication,
+  };
 }
 
 // phase 1406: extractLastTurn 迁出 → foundation/dialog-store/regime-switch.ts（per M#2 业务归属）
@@ -366,21 +389,24 @@ export class Runtime implements RuntimeStopPort {
   private appliedConfigReloadIdentity?: string;
   /** Phase 1945 Step C：上次发布失败待补偿标记（下一条 reload 命中 skip 时重试）。 */
   private appliedIdentityPublishPending = false;
+  private readonly configApplication?: RuntimeConfigApplicationPort;
   /**
    * phase 453：上次 LLM call 完成时刻 (ms epoch)；0 = 从未调用过、第一个 turn 不触发顺手裁。
    * phase 1860 (RT-D6)：MemoryOnlyState 登记——重启归 0 为 by-design（proactive trim 判据）。
    */
   private lastLLMCallAt: number = 0;
-  constructor(options: RuntimeOptions) {
+  constructor(options: RuntimeOptions | RuntimeProductionOptions) {
     // phase 1485: ctor 不再 fallback DEFAULT_MAX_STEPS — assemble 层 undefined 直传、
     // runReact 接口接受 maxSteps?: number 并内部 fallback（运行时不变量 boundary）。
+    const normalized = normalizeRuntimeOptions(options);
+    this.configApplication = normalized.configApplication;
     this.options = {
       toolProfile: 'full',
-      ...options,
+      ...normalized,
     };
     // auditWriter now comes from dependencies (phase155B+)
-    this.auditWriter = options.dependencies.auditWriter;
-    const deps = options.dependencies;
+    this.auditWriter = normalized.dependencies.auditWriter;
+    const deps = normalized.dependencies;
     this.dialogStoreFactory = deps.dialogStoreFactory;
     this.formatterRegistry = deps.formatterRegistry;   // phase 1414: ctor-time bind（formatInboxMessage 可在 initialize 前调）
     this.guidanceCompose = deps.guidanceCompose;        // phase 27 Step D P5: callback hook
@@ -536,10 +562,12 @@ export class Runtime implements RuntimeStopPort {
   }
 
   private async _recoverConfigApplication(): Promise<void> {
-    if (!this.options.configApplicationStore || !this.options.configReloader) return;
+    if (!this.options.configApplicationStore
+      || (!this.configApplication && !this.options.configReloader)) return;
     const previous = this.options.configApplicationStore.read(this.options.clawId);
     this.appliedIdentityPublishPending = previous?.publishPending ?? false;
-    const initial = this.options.initialConfigIdentity
+    const initial = this.configApplication?.initial.operationalIdentity.value
+      ?? this.options.initialConfigIdentity
       ?? this._deriveAppliedConfigIdentity(this.options.llmConfig).identity;
     this.appliedConfigIdentity = initial;
     this.appliedConfigReloadIdentity = this.options.initialConfigReloadIdentity ?? initial;
@@ -1467,7 +1495,8 @@ export class Runtime implements RuntimeStopPort {
    * 未注入 identity 的测试/兼容上下文回退旧 computeConfigRevision。
    */
   private async _applyConfigReload(triggeredBy: number): Promise<string | undefined> {
-    if (!this.options.configReloader) {
+    const production = this.configApplication;
+    if (!production && !this.options.configReloader) {
       this.auditWriter.write(
         RUNTIME_AUDIT_EVENTS.LLM_RELOAD_SKIPPED,
         `count=${triggeredBy}`,
@@ -1480,22 +1509,33 @@ export class Runtime implements RuntimeStopPort {
     let savedRevision: string | undefined;
     let loadedIdentity: string | undefined;
     let loadedReloadIdentity: string | undefined;
+    let loaded: RuntimeConfigApplication | undefined;
     try {
-      const loaded = await this.options.configReloader();
-      if ('config' in loaded && 'revision' in loaded) {
+      if (production) {
+        loaded = await production.load();
         newConfig = loaded.config;
-        savedRevision = loaded.revision;
-        loadedIdentity = loaded.identity;
-        loadedReloadIdentity = loaded.reloadIdentity;
+        savedRevision = loaded.savedRevision;
+        loadedIdentity = loaded.operationalIdentity.value;
+        loadedReloadIdentity = loaded.applyIdentity.value;
       } else {
-        newConfig = loaded;
+        const legacyLoaded = await this.options.configReloader!();
+        if ('config' in legacyLoaded && 'revision' in legacyLoaded) {
+          newConfig = legacyLoaded.config;
+          savedRevision = legacyLoaded.revision;
+          loadedIdentity = legacyLoaded.identity;
+          loadedReloadIdentity = legacyLoaded.reloadIdentity;
+        } else {
+          newConfig = legacyLoaded;
+        }
       }
     } catch (err) {
       this.auditWriter.write(RUNTIME_AUDIT_EVENTS.LLM_RELOAD_FAILED, `reason=${formatErr(err)}`);
       return undefined;
     }
 
-    const derived = this._deriveAppliedConfigIdentity(newConfig);
+    const derived: { identity?: string; error?: unknown } = production
+      ? {}
+      : this._deriveAppliedConfigIdentity(newConfig);
     const identity = loadedIdentity ?? derived.identity;
     const reloadIdentity = loadedReloadIdentity ?? identity;
     const revision = configurationRevisionFor(newConfig, reloadIdentity);
@@ -1538,7 +1578,8 @@ export class Runtime implements RuntimeStopPort {
     }
 
     try {
-      this.llm.reloadConfig(newConfig);
+      if (production && loaded) production.reload(loaded.config);
+      else this.llm.reloadConfig(newConfig);
     } catch (err) {
       this.auditWriter.write(RUNTIME_AUDIT_EVENTS.LLM_RELOAD_FAILED, `reason=${formatErr(err)}`);
       if (applicationStore && savedRevision !== undefined && identity !== undefined) {

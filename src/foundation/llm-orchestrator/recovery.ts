@@ -4,6 +4,7 @@
  */
 import { sha256ShortHex } from '../node-utils/index.js';
 import type {
+  DurableOrchestratorConfig,
   LLMCallOptions,
   LLMFailureDisposition,
   LLMInstanceSnapshot,
@@ -67,6 +68,11 @@ export interface LLMOrchestratorOwner extends LLMOrchestrator, LLMRuntimeCapabil
   getProviderIdentities(): readonly string[];
   getLegacyProviderIdentities(): readonly string[];
 }
+
+/** Same physical owner with persisted candidates required at both creation and reload. */
+export type DurableLLMOrchestratorOwner = Omit<LLMOrchestratorOwner, 'reloadConfig'> & {
+  readonly reloadConfig: (config: DurableOrchestratorConfig) => void;
+};
 
 export type { LLMRecoveryFacts } from './types.js';
 

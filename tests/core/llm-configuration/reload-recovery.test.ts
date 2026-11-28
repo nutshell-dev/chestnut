@@ -3,10 +3,14 @@ import { legacyTestProviderFactory } from '../../helpers/llm-provider.js';
 import { describe, expect, it, vi } from 'vitest';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import type {
+  RuntimeConfigApplication,
   RuntimeConfigApplicationFact,
   RuntimeConfigApplicationStore,
 } from '../../../src/core/runtime/types.js';
-import type { LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/index.js';
+import type {
+  DurableOrchestratorConfig,
+  LLMOrchestratorConfig,
+} from '../../../src/foundation/llm-orchestrator/index.js';
 
 class RecoveryRuntime extends Runtime {
   wire(llm: { reloadConfig: ReturnType<typeof vi.fn> }) {
@@ -41,6 +45,62 @@ function config(model: string): LLMOrchestratorConfig {
     events: { emit: () => {} },
     providerFactory: legacyTestProviderFactory(() => { throw new Error('not used'); }),
   };
+}
+
+function durableConfig(model: string): DurableOrchestratorConfig {
+  const legacy = config(model);
+  if ('input' in legacy.primary) throw new Error('expected raw legacy fixture');
+  return {
+    ...legacy,
+    primary: {
+      entryId: '7f0b9273-38f2-4d5b-9f82-4a32853d228e',
+      input: legacy.primary,
+      callDefaults: {},
+    },
+    fallbacks: [],
+    lifecycle: { mode: 'durable', fs: {} as never },
+  };
+}
+
+function application(
+  value: DurableOrchestratorConfig,
+  savedRevision: string,
+  applyIdentity: string,
+  operationalIdentity: string,
+): RuntimeConfigApplication {
+  return Object.freeze({
+    config: value,
+    savedRevision,
+    applyIdentity: Object.freeze({ kind: 'apply' as const, value: applyIdentity }),
+    operationalIdentity: Object.freeze({ kind: 'operational' as const, value: operationalIdentity }),
+  });
+}
+
+function buildProduction(opts: {
+  initial: RuntimeConfigApplication;
+  saved: RuntimeConfigApplication;
+  store: RuntimeConfigApplicationStore;
+  reload?: ReturnType<typeof vi.fn>;
+  publish?: (identity: string) => Promise<{ previousFact: 'missing' }>;
+}) {
+  const reload = opts.reload ?? vi.fn();
+  const load = vi.fn(async () => opts.saved);
+  const wideReload = vi.fn();
+  const runtime = new RecoveryRuntime({
+    clawId: 'claw-a',
+    clawDir: '/unused',
+    idleTimeoutMs: 0,
+    configApplication: {
+      initial: opts.initial,
+      load,
+      reload,
+    },
+    configApplicationStore: opts.store,
+    ...(opts.publish ? { appliedLLMIdentityPublisher: opts.publish } : {}),
+    dependencies: { auditWriter: { write: vi.fn() } },
+  } as any);
+  runtime.wire({ reloadConfig: wideReload });
+  return { runtime, reload, load, wideReload };
 }
 
 function memoryStore() {
@@ -286,5 +346,61 @@ describe('LLM configuration reload recovery', () => {
     expect(publish).toHaveBeenCalledTimes(2);
     expect(publish).toHaveBeenLastCalledWith('operational-new');
     expect(persistent.current()).toMatchObject({ outcome: 'applied', publishPending: false });
+  });
+});
+
+
+describe('Runtime production config application port', () => {
+  it('uses initial facts for boot deduplication and applies only the loaded durable application', async () => {
+    const persistent = memoryStore();
+    const prefix = '0123456789abcdef';
+    const initial = application(
+      durableConfig('old'), '1', `${prefix}${'0'.repeat(48)}`, 'operational-old',
+    );
+    const saved = application(
+      durableConfig('new'), '2', `${prefix}${'1'.repeat(48)}`, 'operational-new',
+    );
+    const publish = vi.fn().mockResolvedValue({ previousFact: 'missing' as const });
+    const runtime = buildProduction({ initial, saved, store: persistent.store, publish });
+
+    await expect(runtime.runtime.recover()).resolves.toBeUndefined();
+
+    expect(runtime.reload).toHaveBeenCalledOnce();
+    expect(runtime.reload).toHaveBeenCalledWith(saved.config);
+    expect(runtime.wideReload).not.toHaveBeenCalled();
+    expect(runtime.runtime.applied()).toEqual({
+      revision: prefix,
+      identity: 'operational-new',
+      reloadIdentity: saved.applyIdentity.value,
+    });
+    expect(publish).toHaveBeenCalledWith('operational-new');
+    expect(persistent.current()).toMatchObject({
+      revision: '2', identity: 'operational-new', outcome: 'applied', publishPending: false,
+    });
+
+    await expect(runtime.runtime.apply()).resolves.toBe(prefix);
+    expect(runtime.reload).toHaveBeenCalledOnce();
+    expect(runtime.wideReload).not.toHaveBeenCalled();
+  });
+
+  it('keeps the old production baseline after load or narrow apply failure', async () => {
+    const persistent = memoryStore();
+    const initial = application(durableConfig('old'), '1', 'a'.repeat(64), 'operational-old');
+    const saved = application(durableConfig('new'), '2', 'b'.repeat(64), 'operational-new');
+    const reload = vi.fn(() => { throw new Error('narrow apply rejected'); });
+    const runtime = buildProduction({ initial, saved, store: persistent.store, reload });
+
+    await runtime.runtime.recover();
+
+    expect(runtime.reload).toHaveBeenCalledOnce();
+    expect(runtime.wideReload).not.toHaveBeenCalled();
+    expect(runtime.runtime.applied()).toEqual({
+      revision: 'a'.repeat(16),
+      identity: 'operational-old',
+      reloadIdentity: initial.applyIdentity.value,
+    });
+    expect(persistent.current()).toMatchObject({
+      revision: '2', identity: 'operational-new', outcome: 'failed',
+    });
   });
 });
