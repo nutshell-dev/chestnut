@@ -46,6 +46,9 @@ const OK_RESPONSE: LLMResponse = {
 
 const CALL = { messages: [{ role: 'user' as const, content: 'hi' }] };
 
+/** Explicit request fixture asserted identically at the provider and audit boundaries. */
+const BOUND_AUDIT_REQUEST_TIMEOUT_MS = 2_000;
+
 function okProvider(name: string): ProviderAdapter {
   return {
     name,
@@ -532,14 +535,16 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     });
 
     await h.service.call({
-      ...CALL, temperature: 0, maxTokens: 456, model: 'bound-request-model', timeoutMs: 2_000,
+      ...CALL, temperature: 0, maxTokens: 456, model: 'bound-request-model',
+      timeoutMs: BOUND_AUDIT_REQUEST_TIMEOUT_MS,
     });
 
     expect(received['kimi-year']).toHaveLength(1);
     expect(received['kimi-year2']).toHaveLength(1);
     for (const options of [received['kimi-year']![0]!, received['kimi-year2']![0]!]) {
       expect(options).toMatchObject({
-        temperature: 0, maxTokens: 456, model: 'bound-request-model', timeoutMs: 2_000,
+        temperature: 0, maxTokens: 456, model: 'bound-request-model',
+        timeoutMs: BOUND_AUDIT_REQUEST_TIMEOUT_MS,
       });
     }
     const rows = await h.readRows();

@@ -23,6 +23,19 @@ type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
 
+/** Unique fixture budgets identify the admitted candidate across every replacement view. */
+const OLD_PRIMARY_TIMEOUT_MS = 1_100;
+const OLD_FALLBACK_TIMEOUT_MS = 2_200;
+const FIRST_RELOAD_PRIMARY_TIMEOUT_MS = 9_000;
+const SECOND_RELOAD_PRIMARY_TIMEOUT_MS = 8_000;
+const SECOND_RELOAD_FALLBACK_TIMEOUT_MS = 7_000;
+const SECOND_RELOAD_EXTRA_FALLBACK_TIMEOUT_MS = 6_000;
+const POST_WIN_PRIMARY_TIMEOUT_MS = 5_000;
+const POST_WIN_FALLBACK_TIMEOUT_MS = 4_000;
+const MUTATED_REQUEST_TIMEOUT_MS = 7_777;
+const OLD_FIRST_FALLBACK_TIMEOUT_MS = 1_250;
+const OLD_SECOND_FALLBACK_TIMEOUT_MS = 2_500;
+
 /** Step J races are deferred-gated; owner values below never become real test deadlines. */
 const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
 const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
@@ -133,8 +146,8 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
     const newCalls: string[] = [];
     const emitted: LLMEvent[] = [];
     const observations: InvocationProviderObservation[] = [];
-    const oldPrimaryDefaults = { timeoutMs: 1_100, temperature: 0.1, maxTokens: 111 };
-    const oldFallbackDefaults = { timeoutMs: 2_200, temperature: 0.2, maxTokens: 222 };
+    const oldPrimaryDefaults = { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 };
+    const oldFallbackDefaults = { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0.2, maxTokens: 222 };
     const oldPrimary: LLMProvider = {
       name: 'shared-primary', model: 'old-primary-op-adapter-model',
       prepareInputMeter: async options => {
@@ -202,22 +215,26 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
 
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('shared-primary', 'new-primary-op', { timeoutMs: 9_000, temperature: 0.9 }),
+        primary: candidate('shared-primary', 'new-primary-op', {
+          timeoutMs: FIRST_RELOAD_PRIMARY_TIMEOUT_MS, temperature: 0.9,
+        }),
         fallbacks: [],
       });
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('shared-primary', 'new-primary-op', { timeoutMs: 8_000, temperature: 0.8 }),
+        primary: candidate('shared-primary', 'new-primary-op', {
+          timeoutMs: SECOND_RELOAD_PRIMARY_TIMEOUT_MS, temperature: 0.8,
+        }),
         fallbacks: [
-          candidate('new-fallback', 'new-fallback-op', { timeoutMs: 7_000 }),
-          candidate('extra-fallback', 'extra-fallback-op', { timeoutMs: 6_000 }),
+          candidate('new-fallback', 'new-fallback-op', { timeoutMs: SECOND_RELOAD_FALLBACK_TIMEOUT_MS }),
+          candidate('extra-fallback', 'extra-fallback-op', { timeoutMs: SECOND_RELOAD_EXTRA_FALLBACK_TIMEOUT_MS }),
         ],
       });
       const activeBeforeSettlement = structuredClone(providerStatesOf(owner));
       options.temperature = 0.75;
       options.maxTokens = 777;
       options.model = 'mutated-model';
-      options.timeoutMs = 7_777;
+      options.timeoutMs = MUTATED_REQUEST_TIMEOUT_MS;
       releaseMeter.resolve();
       await firstChunk.promise;
       await fallbackStarted.promise;
@@ -225,8 +242,8 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
       // Reload again after A has won the race but before its remaining stream drains.
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('shared-primary', 'new-primary-op', { timeoutMs: 5_000 }),
-        fallbacks: [candidate('new-fallback', 'new-fallback-op', { timeoutMs: 4_000 })],
+        primary: candidate('shared-primary', 'new-primary-op', { timeoutMs: POST_WIN_PRIMARY_TIMEOUT_MS }),
+        fallbacks: [candidate('new-fallback', 'new-fallback-op', { timeoutMs: POST_WIN_FALLBACK_TIMEOUT_MS })],
       });
       const activeBeforeDrain = structuredClone(providerStatesOf(owner));
       releaseDrain.resolve();
@@ -247,11 +264,11 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
         callDefaults: entry.options.callDefaults,
       }))).toEqual([
         {
-          temperature: 0, maxTokens: 333, model: 'admitted-model', timeoutMs: 1_100,
+          temperature: 0, maxTokens: 333, model: 'admitted-model', timeoutMs: OLD_PRIMARY_TIMEOUT_MS,
           callDefaults: oldPrimaryDefaults,
         },
         {
-          temperature: 0, maxTokens: 333, model: 'admitted-model', timeoutMs: 2_200,
+          temperature: 0, maxTokens: 333, model: 'admitted-model', timeoutMs: OLD_FALLBACK_TIMEOUT_MS,
           callDefaults: oldFallbackDefaults,
         },
       ]);
@@ -298,8 +315,8 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
     const newCalls: string[] = [];
     const emitted: LLMEvent[] = [];
     const observations: InvocationProviderObservation[] = [];
-    const oldFirstDefaults = { timeoutMs: 1_250, temperature: 0.15 };
-    const oldSecondDefaults = { timeoutMs: 2_500, temperature: 0.25 };
+    const oldFirstDefaults = { timeoutMs: OLD_FIRST_FALLBACK_TIMEOUT_MS, temperature: 0.15 };
+    const oldSecondDefaults = { timeoutMs: OLD_SECOND_FALLBACK_TIMEOUT_MS, temperature: 0.25 };
     const oldPrimary: LLMProvider = {
       name: 'next-old-primary', model: 'next-old-primary-model',
       call: async () => { throw new Error('not used'); },
@@ -381,7 +398,9 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
       await primaryAborted.promise;
 
       expect(calls.map(entry => entry.operation)).toEqual(['next-old-first-op', 'next-old-second-op']);
-      expect(calls.map(entry => entry.options.timeoutMs)).toEqual([1_250, 2_500]);
+      expect(calls.map(entry => entry.options.timeoutMs)).toEqual([
+        OLD_FIRST_FALLBACK_TIMEOUT_MS, OLD_SECOND_FALLBACK_TIMEOUT_MS,
+      ]);
       expect(calls.map(entry => entry.options.callDefaults)).toEqual([oldFirstDefaults, oldSecondDefaults]);
       expect(newCalls).toEqual([]);
       expect(chunks).toEqual([

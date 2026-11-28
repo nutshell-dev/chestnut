@@ -20,6 +20,9 @@ import {
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+/** Persisted policy fixture; this state round-trip never waits for the delay. */
+const RETIRED_VIEW_RETRY_DELAY_MS = 10;
+
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
@@ -64,7 +67,8 @@ function validConfigurationEvidence(): ConfigurationEvidence {
       },
       {
         viewId: 'view-old', generation: 0, createdAtMs: 50,
-        candidates: [recordedCandidate('provider-old', 'op-old', 0)], maxAttempts: 1, retryDelayMs: 10,
+        candidates: [recordedCandidate('provider-old', 'op-old', 0)], maxAttempts: 1,
+        retryDelayMs: RETIRED_VIEW_RETRY_DELAY_MS,
       },
     ],
     retiredHealth: [{

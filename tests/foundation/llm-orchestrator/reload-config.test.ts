@@ -21,6 +21,9 @@ import { internalsOf, providerStatesOf, replaceProviderStates, lastSuccessProvid
 const RELOAD_RESET_TIMEOUT_MS = 1_000;
 const CHANGED_RESET_TIMEOUT_MS = 2_000;
 const RELOAD_PROVIDER_TIMEOUT_MS = 1_000;
+const RELOAD_RETRY_DELAY_MS = 20;
+const RELOAD_OLD_CALL_TIMEOUT_MS = 1_234;
+const RELOAD_NEW_CALL_TIMEOUT_MS = 9_876;
 
 function createSink() {
   const emitted: LLMEvent[] = [];
@@ -285,7 +288,7 @@ describe('phase 320 Step A: reloadConfig', () => {
     expect(() => orch.reloadConfig({
       primary: { providerId: 'p2', authentication: { kind: 'api_key' as const, value: 'k2', identity: 'k2' }, model: 'm2', apiFormat: 'openai' },
       maxAttempts: 3,
-      retryDelayMs: 20,
+      retryDelayMs: RELOAD_RETRY_DELAY_MS,
       events: sink,
       providerFactory,
     })).toThrow('prepare failed');
@@ -450,11 +453,11 @@ describe('Phase 2027 selective runtime reload', () => {
     const newInput = { ...primary, providerId: 'new-primary', model: 'new-model' };
     const oldCandidate = {
       ...durableProviderCandidate(oldInput, providerEntryId('reload-old-primary')),
-      callDefaults: { timeoutMs: 1_234, temperature: 0.25 },
+      callDefaults: { timeoutMs: RELOAD_OLD_CALL_TIMEOUT_MS, temperature: 0.25 },
     };
     const newCandidate = {
       ...durableProviderCandidate(newInput, providerEntryId('reload-new-primary')),
-      callDefaults: { timeoutMs: 9_876, temperature: 0.75 },
+      callDefaults: { timeoutMs: RELOAD_NEW_CALL_TIMEOUT_MS, temperature: 0.75 },
     };
     const config = {
       ...baseConfig(sink),
@@ -487,8 +490,8 @@ describe('Phase 2027 selective runtime reload', () => {
       temperature: 0,
       maxTokens: 77,
       model: 'bound-request-model',
-      timeoutMs: 1_234,
-      callDefaults: { timeoutMs: 1_234, temperature: 0.25 },
+      timeoutMs: RELOAD_OLD_CALL_TIMEOUT_MS,
+      callDefaults: { timeoutMs: RELOAD_OLD_CALL_TIMEOUT_MS, temperature: 0.25 },
     });
     expect(emitted).toContainEqual(expect.objectContaining({
       type: 'call_attempt_result', outcome: 'failure', providerId: oldProviderId,

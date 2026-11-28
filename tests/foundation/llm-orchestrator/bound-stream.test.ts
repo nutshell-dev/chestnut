@@ -22,6 +22,20 @@ type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
 
+/** Distinct bound/reload budgets make sequential-stream ownership explicit; retry uses fake timers. */
+const OLD_PRIMARY_TIMEOUT_MS = 1_000;
+const OLD_FALLBACK_TIMEOUT_MS = 2_000;
+const INITIAL_RETRY_DELAY_MS = 25;
+const STREAM_HARD_TIMEOUT_MS = 20_000;
+const NEW_PRIMARY_TIMEOUT_MS = 9_000;
+const NEW_FALLBACK_TIMEOUT_MS = 8_000;
+const LATEST_PRIMARY_TIMEOUT_MS = 10_000;
+const LATEST_FALLBACK_TIMEOUT_MS = 7_000;
+const LATEST_RETRY_DELAY_MS = 2;
+const MUTATED_REQUEST_TIMEOUT_MS = 7_500;
+const MUTATED_CALL_DEFAULT_TIMEOUT_MS = 7_000;
+const BOUND_RETRY_DELAY_MS = 250;
+
 /** Step J streams use deferred gates; this owner timeout is never used as a test deadline. */
 const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
 const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
@@ -143,14 +157,14 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
       'stream-old-primary': oldPrimary, 'stream-old-fallback': oldFallback,
       'stream-new-primary': newPrimary, 'stream-new-fallback': newFallback,
     };
-    const oldPrimaryDefaults = { timeoutMs: 1_000, temperature: 0.1, maxTokens: 111 };
-    const oldFallbackDefaults = { timeoutMs: 2_000, temperature: 0, maxTokens: 222 };
+    const oldPrimaryDefaults = { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 };
+    const oldFallbackDefaults = { timeoutMs: OLD_FALLBACK_TIMEOUT_MS, temperature: 0, maxTokens: 222 };
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
       primary: candidate('stream-old-primary', oldPrimaryDefaults),
       fallbacks: [candidate('stream-old-fallback', oldFallbackDefaults)],
       maxAttempts: 2,
-      retryDelayMs: 25,
+      retryDelayMs: INITIAL_RETRY_DELAY_MS,
       events: { emit: (event: LLMEvent) => { emitted.push(event); } },
       providerFactory: legacyProviderFactory(connection => adapters[connection.providerId]!),
     };
@@ -164,7 +178,7 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
         temperature: 0,
         maxTokens: 321,
         model: 'explicit-stream-model',
-        hardTimeoutMs: 20_000,
+        hardTimeoutMs: STREAM_HARD_TIMEOUT_MS,
         onProviderObservation,
       };
       const pending = drain(owner.stream(options));
@@ -172,23 +186,23 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
 
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('stream-new-primary', { timeoutMs: 9_000, temperature: 0.9, maxTokens: 999 }),
-        fallbacks: [candidate('stream-new-fallback', { timeoutMs: 8_000, temperature: 0.8, maxTokens: 888 })],
+        primary: candidate('stream-new-primary', { timeoutMs: NEW_PRIMARY_TIMEOUT_MS, temperature: 0.9, maxTokens: 999 }),
+        fallbacks: [candidate('stream-new-fallback', { timeoutMs: NEW_FALLBACK_TIMEOUT_MS, temperature: 0.8, maxTokens: 888 })],
         maxAttempts: 1,
         retryDelayMs: 1,
       });
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('stream-new-primary', { timeoutMs: 10_000, temperature: 0.95, maxTokens: 1_000 }),
-        fallbacks: [candidate('stream-new-fallback', { timeoutMs: 7_000, temperature: 0.85, maxTokens: 889 })],
+        primary: candidate('stream-new-primary', { timeoutMs: LATEST_PRIMARY_TIMEOUT_MS, temperature: 0.95, maxTokens: 1_000 }),
+        fallbacks: [candidate('stream-new-fallback', { timeoutMs: LATEST_FALLBACK_TIMEOUT_MS, temperature: 0.85, maxTokens: 889 })],
         maxAttempts: 3,
-        retryDelayMs: 2,
+        retryDelayMs: LATEST_RETRY_DELAY_MS,
       });
       options.temperature = 0.75;
       options.maxTokens = 777;
       options.model = 'mutated-stream-model';
-      options.timeoutMs = 7_500;
-      options.callDefaults = { timeoutMs: 7_000, temperature: 0.7 };
+      options.timeoutMs = MUTATED_REQUEST_TIMEOUT_MS;
+      options.callDefaults = { timeoutMs: MUTATED_CALL_DEFAULT_TIMEOUT_MS, temperature: 0.7 };
       releaseMeter.resolve();
 
       const chunks = await pending;
@@ -204,11 +218,11 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
         onProviderObservation: entry.options.onProviderObservation,
       }))).toEqual([
         {
-          temperature: 0, maxTokens: 321, model: 'explicit-stream-model', timeoutMs: 1_000,
+          temperature: 0, maxTokens: 321, model: 'explicit-stream-model', timeoutMs: OLD_PRIMARY_TIMEOUT_MS,
           callDefaults: oldPrimaryDefaults, hardTimeoutMs: undefined, messages, onProviderObservation,
         },
         {
-          temperature: 0, maxTokens: 321, model: 'explicit-stream-model', timeoutMs: 2_000,
+          temperature: 0, maxTokens: 321, model: 'explicit-stream-model', timeoutMs: OLD_FALLBACK_TIMEOUT_MS,
           callDefaults: oldFallbackDefaults, hardTimeoutMs: undefined, messages, onProviderObservation,
         },
       ]);
@@ -325,9 +339,9 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
     const emitted: LLMEvent[] = [];
     const oldConfig = {
       lifecycle: { mode: 'ephemeral' as const },
-      primary: candidate('stream-retry-old', { timeoutMs: 1_000, temperature: 0.2 }),
+      primary: candidate('stream-retry-old', { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.2 }),
       maxAttempts: 2,
-      retryDelayMs: 250,
+      retryDelayMs: BOUND_RETRY_DELAY_MS,
       events: { emit: (event: LLMEvent) => {
         emitted.push(event);
         if (event.type === 'retry_scheduled') retryScheduled.resolve(event.backoffMs);
@@ -342,33 +356,33 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
       await meterStarted.promise;
       owner.reloadConfig({
         ...oldConfig,
-        primary: candidate('stream-retry-new', { timeoutMs: 9_000, temperature: 0.9 }),
+        primary: candidate('stream-retry-new', { timeoutMs: NEW_PRIMARY_TIMEOUT_MS, temperature: 0.9 }),
         maxAttempts: 1,
         retryDelayMs: 1,
       });
       releaseMeter.resolve();
 
-      await expect(retryScheduled.promise).resolves.toBe(250);
+      await expect(retryScheduled.promise).resolves.toBe(BOUND_RETRY_DELAY_MS);
       expect(oldOptions).toHaveLength(1);
       expect(newStreams).toHaveLength(0);
-      await vi.advanceTimersByTimeAsync(249);
+      await vi.advanceTimersByTimeAsync(BOUND_RETRY_DELAY_MS - 1);
       expect(oldOptions).toHaveLength(1);
       await vi.advanceTimersByTimeAsync(1);
       const chunks = await pending;
 
       expect(oldOptions).toHaveLength(2);
-      expect(oldOptions.map(options => options.timeoutMs)).toEqual([1_000, 1_000]);
+      expect(oldOptions.map(options => options.timeoutMs)).toEqual([OLD_PRIMARY_TIMEOUT_MS, OLD_PRIMARY_TIMEOUT_MS]);
       expect(oldOptions.map(options => options.callDefaults)).toEqual([
-        { timeoutMs: 1_000, temperature: 0.2 }, { timeoutMs: 1_000, temperature: 0.2 },
+        { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.2 }, { timeoutMs: OLD_PRIMARY_TIMEOUT_MS, temperature: 0.2 },
       ]);
       expect(newStreams).toHaveLength(0);
       expect(meterCalls).toBe(1);
       expect(chunks.map(chunk => chunk.type)).toEqual(['text_delta', 'done']);
       expect(emitted).toContainEqual(expect.objectContaining({
-        type: 'retry_scheduled', provider: 'stream-retry-old', maxAttempts: 2, backoffMs: 250,
+        type: 'retry_scheduled', provider: 'stream-retry-old', maxAttempts: 2, backoffMs: BOUND_RETRY_DELAY_MS,
       }));
       expect(internalsOf(owner).instanceStateStore.state.configurationEvidence.invocations[0]!.binding).toMatchObject({
-        kind: 'bound', viewId: oldView.viewId, effective: { maxAttempts: 2, retryDelayMs: 250 },
+        kind: 'bound', viewId: oldView.viewId, effective: { maxAttempts: 2, retryDelayMs: BOUND_RETRY_DELAY_MS },
       });
     } finally {
       await owner.close();
