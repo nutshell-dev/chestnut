@@ -197,12 +197,13 @@ describe('sequential candidate timeout estimate fallback', () => {
 describe('configured candidate call defaults', () => {
   it('delivers only the actual fallback candidate defaults to its meter and call', async () => {
     const received: Array<{ provider: string; options: LLMCallOptions }> = [];
+    const primaryPrepare = vi.fn(async () => meter('primary', 0));
     const fallbackPrepare = vi.fn(async () => meter('fallback', 0));
     const make = (host: string): LLMProvider => {
       const name = host.split('.')[0]!;
       return {
         name, model: name,
-        prepareInputMeter: name === 'fallback' ? fallbackPrepare : async () => meter('primary', 0),
+        prepareInputMeter: name === 'fallback' ? fallbackPrepare : primaryPrepare,
         call: async options => {
           received.push({ provider: name, options });
           if (name === 'primary') throw new LLMNetworkError(name, new Error('offline'));
@@ -225,6 +226,10 @@ describe('configured candidate call defaults', () => {
       providerFactory: legacyProviderFactory(connection => make(connection.providerId)),
     });
     await expect(owner.call({ messages: [{ role: 'user', content: 'hello' }] })).resolves.toBe(response);
+    expect(primaryPrepare).toHaveBeenCalledTimes(1);
+    expect(primaryPrepare).toHaveBeenCalledWith({
+      callDefaults: { timeoutMs: 1_000, temperature: 0.1, maxTokens: 111 },
+    });
     expect(fallbackPrepare).toHaveBeenCalledWith({
       callDefaults: { timeoutMs: 2_000, temperature: 0, maxTokens: 222 }, // time-fixture: configuration/payload round-trip input, not an independent wait budget
     });

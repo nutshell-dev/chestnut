@@ -505,19 +505,43 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     expect(raw).not.toContain('SECRET-KEY-B');
   });
 
-  it('primary 权限失败 + fallback 成功：实际尝试顺序与最终命中可直接读取', async () => {
+  it('primary 权限失败 + fallback 成功：实际参数、尝试顺序与最终命中可直接读取', async () => {
     const dir = await makeDir();
+    const received: Record<string, llmProviderCall.LLMCallOptions[]> = { 'kimi-year': [], 'kimi-year2': [] };
+    const primary = failProvider('kimi-year', new LLMAuthError('kimi-year', 401, 'invalid api key'));
+    const fallback = okProvider('kimi-year2');
     const h = makeHarness(dir, {
       providers: {
-        'kimi-year': failProvider('kimi-year', new LLMAuthError('kimi-year', 401, 'invalid api key')),
-        'kimi-year2': okProvider('kimi-year2'),
+        'kimi-year': {
+          ...primary,
+          call: async options => {
+            received['kimi-year']!.push(options);
+            return primary.call(options);
+          },
+        },
+        'kimi-year2': {
+          ...fallback,
+          call: async options => {
+            received['kimi-year2']!.push(options);
+            return fallback.call(options);
+          },
+        },
       },
       primaryName: 'kimi-year',
       fallbackNames: ['kimi-year2'],
     });
 
-    await h.service.call(CALL);
+    await h.service.call({
+      ...CALL, temperature: 0, maxTokens: 456, model: 'bound-request-model', timeoutMs: 2_000,
+    });
 
+    expect(received['kimi-year']).toHaveLength(1);
+    expect(received['kimi-year2']).toHaveLength(1);
+    for (const options of [received['kimi-year']![0]!, received['kimi-year2']![0]!]) {
+      expect(options).toMatchObject({
+        temperature: 0, maxTokens: 456, model: 'bound-request-model', timeoutMs: 2_000,
+      });
+    }
     const rows = await h.readRows();
     const inv = lastInvocationId(rows);
     expect(attemptRows(rows, inv)).toEqual([
