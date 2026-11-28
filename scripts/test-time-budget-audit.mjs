@@ -5,6 +5,7 @@ import ts from 'typescript';
 const TEST_CALLS = new Set(['it', 'test', 'describe', 'beforeEach', 'afterEach', 'beforeAll', 'afterAll']);
 const TIMER_CALLS = new Set(['setTimeout', 'setInterval']);
 const TIME_FIELDS = new Set([
+  'streamIdleTimeoutMs', 'streamIdleProbeTimeoutMs',
   'timeout', 'timeoutMs', 'retryDelayMs', 'resetTimeoutMs', 'cooldownMs', 'quotaDelayMs',
   'callDelayMs', 'streamDelayMs', 'idleTimeoutMs', 'probeIntervalMs', 'pollIntervalMs',
   'intervalMs', 'graceMs', 'confirmMs', 'staleMs', 'acquireTimeoutMs', 'pollMs',
