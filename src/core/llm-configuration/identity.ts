@@ -67,6 +67,8 @@ export interface LLMConfigSnapshot {
   identity: string;
   /** 含 secret 变更检测的 operational 摘要；仅供 probe/reload/adapter 失效判定。 */
   operationalIdentity: string;
+  /** 完整、有序候选视图的应用摘要；包含调度 entry ID 与显示视图。 */
+  readonly applyIdentity: string;
 }
 
 export interface LLMConfigSnapshotOptions {
@@ -89,6 +91,27 @@ function stableIdentityStringify(value: unknown): string {
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([k, v]) => `${JSON.stringify(k)}:${stableIdentityStringify(v)}`);
   return `{${entries.join(',')}}`;
+}
+
+function candidateApplyFields(candidate: LLMResolvedProviderCandidate) {
+  return {
+    entryId: candidate.entryId ?? null,
+    displayName: candidate.displayName ?? null,
+  };
+}
+
+function configurationApplyIdentity(
+  config: LLMResolvedConfiguration,
+  stableIdentity: string,
+  operationalIdentity: string,
+): string {
+  return sha256Hex(stableIdentityStringify({
+    schema: 'llm-configuration-apply-v1',
+    stableIdentity,
+    operationalIdentity,
+    primary: candidateApplyFields(config.primary),
+    fallbacks: config.fallbacks.map(candidateApplyFields),
+  }));
 }
 
 /** Operational 投影只携中性输入与 L1 给出的 opaque 非 secret 运行身份。 */
@@ -359,6 +382,7 @@ export function snapshotLLMConfig(
       legacy: entry.legacy,
     })),
   }));
+  const operationalIdentity = llmConfigIdentity(config, credentialFacts, revision);
   return {
     config,
     scope,
@@ -366,7 +390,8 @@ export function snapshotLLMConfig(
     auth,
     credentialFacts,
     identity,
-    operationalIdentity: llmConfigIdentity(config, credentialFacts, revision),
+    operationalIdentity,
+    applyIdentity: configurationApplyIdentity(config, identity, operationalIdentity),
   };
 }
 
