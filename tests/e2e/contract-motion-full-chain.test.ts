@@ -38,6 +38,11 @@ vi.mock('../../src/core/contract/verifier-job.js', async (importOriginal) => {
   };
 });
 
+vi.mock('../helpers/wait-for-file.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../helpers/wait-for-file.js')>();
+  return { ...mod, waitForPathExists: vi.fn(mod.waitForPathExists) };
+});
+
 describe('contract-motion-full-chain (phase 1168 α-5)', () => {
   let testDir: string;
   let clawDir: string;
@@ -48,6 +53,7 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
   beforeEach(async () => {
     vi.restoreAllMocks();
     mockRunContractVerifier.mockReset();
+    vi.mocked(waitForPathExists).mockClear();
 
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     testDir = path.join(os.tmpdir(), `.test-contract-motion-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
@@ -87,15 +93,9 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
     await auditHelper.waitFor((evs) => evs.some(e => e[0] === type), timeoutMs);
   }
 
-  async function waitForArchive(contractId: string, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS): Promise<boolean> {
-    const archiveDir = path.join(clawDir, 'contract/archive/completed', contractId);
+  async function waitForArchive(contractId: string, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS): Promise<void> {
     // phase 367: file-watcher 监父 dir 'addDir' 事件 替原 50ms fs.access polling
-    try {
-      await waitForPathExists(archiveDir, timeoutMs);
-      return true;
-    } catch {
-      return false;
-    }
+    await waitForPathExists(path.join(clawDir, 'contract/archive/completed', contractId), timeoutMs);
   }
 
   // ───── Case 1: happy path ─────
@@ -120,8 +120,11 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
     });
 
     await waitForAudit('contract_verification_background_done');
-    const archived = await waitForArchive(contractId);
-    expect(archived).toBe(true);
+    await waitForArchive(contractId);
+    expect(waitForPathExists).toHaveBeenCalledWith(
+      path.join(clawDir, 'contract/archive/completed', contractId),
+      WAIT_FOR_DEFAULT_BUDGET_MS,
+    );
 
     const passedEvents = auditHelper.events.filter(e => e[0] === CONTRACT_AUDIT_EVENTS.PASSED);
     expect(passedEvents.length).toBeGreaterThanOrEqual(1);
@@ -204,4 +207,44 @@ describe('contract-motion-full-chain (phase 1168 α-5)', () => {
 
     abortHandler?.();
   }, CONTRACT_MOTION_CHAIN_RUNNER_TIMEOUT_MS);
+
+  it('F02: archive wait rejects with the same ordinary Error', async () => {
+    const cause = new Error('archive watch failed');
+    vi.mocked(waitForPathExists).mockRejectedValueOnce(cause);
+
+    await expect(waitForArchive('ordinary-error')).rejects.toBe(cause);
+    expect(waitForPathExists).toHaveBeenCalledTimes(1);
+  });
+
+  it('F03: archive wait preserves an AggregateError and both child identities', async () => {
+    const primary = new Error('same failure message');
+    const close = new Error('same failure message');
+    const cause = new AggregateError([primary, close], 'archive wait and close failed');
+    vi.mocked(waitForPathExists).mockRejectedValueOnce(cause);
+
+    await expect(waitForArchive('aggregate-error')).rejects.toBe(cause);
+    expect(cause.errors[0]).toBe(primary);
+    expect(cause.errors[1]).toBe(close);
+    expect(waitForPathExists).toHaveBeenCalledTimes(1);
+  });
+
+  it('F03: archive wait preserves a non-Error rejection value', async () => {
+    const cause = 'raw archive watcher failure';
+    vi.mocked(waitForPathExists).mockRejectedValueOnce(cause);
+
+    await expect(waitForArchive('non-error')).rejects.toBe(cause);
+    expect(waitForPathExists).toHaveBeenCalledTimes(1);
+  });
+
+  it('F04: archive wait uses the real helper after consuming a one-shot rejection', async () => {
+    const cause = new Error('one-shot archive failure');
+    vi.mocked(waitForPathExists).mockRejectedValueOnce(cause);
+    await expect(waitForArchive('one-shot-error')).rejects.toBe(cause);
+
+    const contractId = 'after-one-shot-error';
+    await fs.mkdir(path.join(clawDir, 'contract/archive/completed', contractId), { recursive: true });
+    await expect(waitForArchive(contractId)).resolves.toBeUndefined();
+    expect(waitForPathExists).toHaveBeenCalledTimes(2);
+  });
+
 });
