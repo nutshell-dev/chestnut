@@ -456,6 +456,7 @@ describe('InvocationExecutor stream provider positions', () => {
 
 describe('InvocationExecutor stream cleanup', () => {
   it('closes the provider iterator and clears the current provider on consumer early return', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 60000;
     let providerFinally = 0;
     const primary = provider('primary', async () => RESPONSE);
     primary.stream = async function* () {
@@ -468,7 +469,7 @@ describe('InvocationExecutor stream cleanup', () => {
     };
     const f = fixture(primary);
     const stream = f.executor.stream({
-      options: { messages: [], streamIdleTimeoutMs: 60_000 },
+      options: { messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
       bound: f.bound,
     });
 
