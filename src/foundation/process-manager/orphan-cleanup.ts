@@ -9,14 +9,9 @@
 import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { isFileNotFound } from '../fs/index.js';
-import {
-  terminateMatchingProcesses,
-  type ProcessInfo,
-  type ProcessMatchCleanupOutcome,
-} from '../process-exec/index.js';
-import { DAEMON_SHUTDOWN_GRACE_MS } from './constants.js';
+import type { ProcessMatchCleanupOutcome } from '../process-exec/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
-import { findProcessesDetailedAsync } from './find.js';
+import { reconcileOwnedProcesses, type DispositionReceipt } from './disposition.js';
 import { STATUS_SUBDIR } from './paths.js';
 import type {
   DaemonDir,
@@ -54,8 +49,11 @@ interface OrphanCleanupOutcomeRecord {
 }
 
 export interface OrphanCleanupAdapters {
-  /** Deterministic query seam for recovery tests; production uses bounded L1 listing. */
-  list?: () => Promise<ProcessInfo[]>;
+  /** Deterministic disposition seam for recovery tests; production reads owner records only. */
+  reconcile?: (
+    ctx: ProcessManagerContext,
+    daemonDir: DaemonDir,
+  ) => Promise<DispositionReceipt>;
 }
 
 export type OrphanCleanupRun =
@@ -207,6 +205,24 @@ function serializeError(error: unknown): unknown {
   };
 }
 
+function cleanupOutcome(receipt: DispositionReceipt): ProcessMatchCleanupOutcome {
+  if (receipt.kind === 'blocked') {
+    return {
+      kind: 'blocked',
+      stage: 'verify',
+      error: new Error(receipt.summary),
+      pids: [],
+    };
+  }
+  if (receipt.targets.length === 0) return { kind: 'not_needed', skipped: [] };
+  return {
+    kind: 'clear',
+    terminated: receipt.targets.filter(target => target.outcome === 'gone').length,
+    pids: [],
+    skipped: [],
+  };
+}
+
 function outcomeRecord(
   requestId: string,
   outcome: ProcessMatchCleanupOutcome,
@@ -318,34 +334,13 @@ export async function runOrphanCleanup(
     return blocked('persist', error, [], intent.request_id, recovered);
   }
 
-  const outcome = await terminateMatchingProcesses({
-    pattern: options.args.join(' '),
-    requiredArgvToken: daemonDir,
-    requiredArgvTokens: options.args,
-    excludePid: process.pid,
-    graceMs: DAEMON_SHUTDOWN_GRACE_MS,
-    list: adapters.list ?? (() => findProcessesDetailedAsync(ctx, options.args.join(' '))),
-    signal: ctx.kill,
-  });
-  if (outcome.kind !== 'blocked') {
-    for (const pid of outcome.skipped) {
-      ctx.audit.write(
-        PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_MATCH_SKIPPED,
-        `daemon_dir=${daemonDir}`,
-        `request_id=${intent.request_id}`,
-        `pid=${pid}`,
-        `reason=argv_token_mismatch`,
-      );
-    }
-  } else if (outcome.stage === 'signal') {
-    ctx.audit.write(
-      PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_SIGTERM_FAILED,
-      `daemon_dir=${daemonDir}`,
-      `request_id=${intent.request_id}`,
-      `pids=${outcome.pids.join(',')}`,
-      `reason=${formatErr(outcome.error)}`,
-    );
-  }
+  // Candidate selection is owner-record based; argv is not an authorization.
+  const receipt = await (adapters.reconcile ?? ((ownerCtx, ownerDir) =>
+    reconcileOwnedProcesses(ownerCtx, ownerDir, {
+      cause: 'spawn_cleanup',
+      selection: 'retired',
+    })))(ctx, daemonDir);
+  const outcome = cleanupOutcome(receipt);
 
   try {
     await persistOutcome(ctx, daemonDir, outcomeRecord(intent.request_id, outcome));

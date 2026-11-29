@@ -51,6 +51,11 @@ import {
   type WriteGenerationFact,
 } from './generation.js';
 import type { EnsureRunningOutcome, LivenessResult, ProcessManagerContext, ReadinessResult, SpawnOptions, StopProcessOutcome } from './types.js';
+import {
+  reconcileOwnedProcesses,
+  type DispositionReceipt,
+  type ReconcileOptions,
+} from './disposition.js';
 // phase 1873 Step B: child activation 协议 capability（owner 内收口）
 import { activateChildGeneration, type ChildActivationInput, type ChildActivationOutcome } from './activation.js';
 
@@ -163,6 +168,16 @@ export class ProcessManager {
   }
   // phase 1769: 公开 typed StopProcessOutcome（禁 boolean 压平）
   stop(daemonDir: DaemonDir): Promise<StopProcessOutcome> { return stopProcess(this._ctx, daemonDir); }
+  /**
+   * Phase 2280 B05: owner-authorized disposition over this resource's own
+   * generation records. Targets are never selected by host argv scans.
+   */
+  reconcileProcesses(
+    daemonDir: DaemonDir,
+    options: ReconcileOptions = { cause: 'requested_stop' },
+  ): Promise<DispositionReceipt> {
+    return reconcileOwnedProcesses(this._ctx, daemonDir, options);
+  }
 
   // query
   findProcessesSyncForCli(pattern: string): number[] {

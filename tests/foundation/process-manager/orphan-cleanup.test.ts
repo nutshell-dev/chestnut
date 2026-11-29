@@ -3,13 +3,13 @@ import * as fs from 'fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { ProcessListUnavailable } from '../../../src/foundation/process-exec/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import {
   getOrphanCleanupActiveDir,
   getOrphanCleanupRetiredDir,
   runOrphanCleanup,
 } from '../../../src/foundation/process-manager/orphan-cleanup.js';
+import type { DispositionReceipt } from '../../../src/foundation/process-manager/disposition.js';
 import type {
   ProcessManagerContext,
   SpawnOptions,
@@ -18,14 +18,37 @@ import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-vi.mock('../../../src/foundation/process-manager/constants.js', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, DAEMON_SHUTDOWN_GRACE_MS: 0 };
-});
-
-const processList = vi.hoisted(() => ({
-  impl: (() => Promise.resolve([])) as () => Promise<Array<{ pid: number; command: string }>>,
+const disposition = vi.hoisted(() => ({
+  impl: (() => Promise.resolve({
+    kind: 'complete',
+    requestId: 'no-targets',
+    summary: 'no owned targets',
+    targets: [],
+  } as DispositionReceipt)) as () => Promise<DispositionReceipt>,
 }));
+
+function completeReceipt(targets: DispositionReceipt['targets']): DispositionReceipt {
+  return {
+    kind: 'complete',
+    requestId: 'disposition-request',
+    summary: `disposed ${targets.length} owned target(s)`,
+    targets,
+  };
+}
+
+function blockedReceipt(summary: string): DispositionReceipt {
+  return {
+    kind: 'blocked',
+    requestId: 'disposition-request',
+    summary,
+    targets: [{
+      generationId: 'gen-orphan',
+      outcome: 'unknown',
+      evidenceId: 'step_blocked:query_failed:gen-orphan',
+    }],
+  };
+}
+
 describe('durable orphan cleanup recovery', () => {
   let tempDir: string;
   let nodeFs: NodeFileSystem;
@@ -33,12 +56,12 @@ describe('durable orphan cleanup recovery', () => {
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('orphan-cleanup-recovery-');
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
-    processList.impl = () => Promise.resolve([]);
+    disposition.impl = () => Promise.resolve(completeReceipt([]));
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    processList.impl = () => Promise.resolve([]);
+    disposition.impl = () => Promise.resolve(completeReceipt([]));
     await cleanupTempDir(tempDir);
   });
 
@@ -67,21 +90,17 @@ describe('durable orphan cleanup recovery', () => {
     daemonDir: Parameters<typeof runOrphanCleanup>[1],
     options: SpawnOptions,
   ): ReturnType<typeof runOrphanCleanup> {
-    return runOrphanCleanup(ctx, daemonDir, options, { list: () => processList.impl() });
+    return runOrphanCleanup(ctx, daemonDir, options, {
+      reconcile: () => disposition.impl(),
+    });
   }
 
-  it('persists enumerate failure with structured evidence and resumes the same request', async () => {
+  it('persists a blocked disposition with structured evidence and resumes the same request', async () => {
     const { daemonDir, ctx, options, events } = setup();
-    const listError = new ProcessListUnavailable('query', new Error('pgrep missing'), {
-      operation: 'pgrep',
-      classification: 'spawn_error',
-      code: 'ENOENT',
-      stderr: 'not found\n',
-    });
-    processList.impl = () => Promise.reject(listError);
+    disposition.impl = () => Promise.resolve(blockedReceipt('owned targets incomplete: gen-orphan=unknown'));
 
     const first = await run(ctx, daemonDir, options);
-    expect(first).toMatchObject({ kind: 'blocked', stage: 'enumerate', error: listError });
+    expect(first).toMatchObject({ kind: 'blocked', stage: 'verify' });
     const requestId = first.kind === 'blocked' ? first.requestId : undefined;
     expect(requestId).toBeDefined();
     expect(ctx.kill).not.toHaveBeenCalled();
@@ -91,15 +110,13 @@ describe('durable orphan cleanup recovery', () => {
       schema_version: 1,
       request_id: requestId,
       outcome: 'blocked',
-      stage: 'enumerate',
-      error: { code: 'PROCESS_LIST_UNAVAILABLE', evidence: { code: 'ENOENT', stderr: 'not found\n' } },
+      stage: 'verify',
+      error: { message: 'owned targets incomplete: gen-orphan=unknown' },
     });
 
-    processList.impl = () => Promise.resolve([]);
+    disposition.impl = () => Promise.resolve(completeReceipt([]));
     const second = await run(ctx, daemonDir, options);
-    expect(second).toEqual({
-      kind: 'not_needed', requestId, recovered: true,
-    });
+    expect(second).toEqual({ kind: 'not_needed', requestId, recovered: true });
     expect(ctx.fs.existsSync(getOrphanCleanupActiveDir(daemonDir))).toBe(false);
     const retired = getOrphanCleanupRetiredDir(daemonDir, requestId!);
     expect(await readJson(path.join(retired, 'intent.json'))).toMatchObject({
@@ -110,21 +127,18 @@ describe('durable orphan cleanup recovery', () => {
     expect(events.map(event => event[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_RECOVERED);
   });
 
-  it('matches all production argv tokens literally and skips a sibling claw', async () => {
+  it('reports clear without sending host signals when owned disposition completed', async () => {
     const { daemonDir, ctx, options } = setup('claw-a');
-    let calls = 0;
-    processList.impl = () => {
-      calls++;
-      return Promise.resolve(calls === 1 ? [
-        { pid: 4101, command: 'node /fake/daemon entry.js claw-a' },
-        { pid: 4102, command: 'node /fake/daemon entry.js claw-a-sibling' },
-      ] : []);
-    };
+    disposition.impl = vi.fn(async () => completeReceipt([{
+      generationId: 'gen-owned',
+      outcome: 'gone',
+      evidenceId: 'step:gen-owned',
+    }]));
 
     const result = await run(ctx, daemonDir, options);
     expect(result).toMatchObject({ kind: 'clear', terminated: 1, recovered: false });
-    expect(ctx.kill).toHaveBeenCalledTimes(1);
-    expect(ctx.kill).toHaveBeenCalledWith(4101, 'TERM');
+    expect(disposition.impl).toHaveBeenCalledTimes(1);
+    expect(ctx.kill).not.toHaveBeenCalled();
   });
 
   it('does not finalize or report success when outcome persistence fails', async () => {
@@ -141,22 +155,19 @@ describe('durable orphan cleanup recovery', () => {
     expect(second).toMatchObject({ kind: 'not_needed', requestId: first.requestId, recovered: true });
   });
 
-  it('reconciles a persisted successful outcome after a finalize crash without re-listing', async () => {
+  it('reconciles a persisted successful outcome after a finalize crash without re-disposing', async () => {
     const { daemonDir, ctx, options } = setup();
     const moveError = new Error('simulated crash before rename');
     vi.spyOn(ctx.fs, 'moveDirSync').mockImplementationOnce(() => { throw moveError; });
 
     const first = await run(ctx, daemonDir, options);
     expect(first).toMatchObject({ kind: 'blocked', stage: 'persist', error: moveError });
-    let listCalls = 0;
-    processList.impl = () => {
-      listCalls++;
-      return Promise.resolve([]);
-    };
+    const reconcile = vi.fn(async () => completeReceipt([]));
+    disposition.impl = reconcile;
 
     const second = await run(ctx, daemonDir, options);
     expect(second).toMatchObject({ kind: 'not_needed', requestId: first.requestId, recovered: true });
-    expect(listCalls).toBe(0);
+    expect(reconcile).not.toHaveBeenCalled();
     expect(ctx.fs.existsSync(getOrphanCleanupRetiredDir(daemonDir, first.requestId!))).toBe(true);
   });
 
