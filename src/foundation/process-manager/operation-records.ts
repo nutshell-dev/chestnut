@@ -1,0 +1,622 @@
+/**
+ * @module L2a.ProcessManager.OperationRecords
+ *
+ * PM-private immutable operation journal (phase 2280 B01).
+ *
+ * Every request, target definition, step return and terminal fact is published
+ * by writing a complete staging file, fsyncing it, hard-linking it to its
+ * numbered path and fsyncing the target directory. An existing target is never
+ * replaced: identical bytes are idempotent, different bytes are a typed
+ * conflict. L1 checkpoints and evidence stay opaque; this owner only stores
+ * their raw values and never reinterprets them.
+ */
+import { createHash } from 'node:crypto';
+import * as path from 'node:path';
+import { isFileNotFound, type FileEntry, type FileSystem } from '../fs/index.js';
+import { newUuid } from '../node-utils/index.js';
+import { getOperationsDir, OPERATIONS_DIR_NAME } from './paths.js';
+
+const RECORD_VERSION = 1;
+const STAGING_DIR_NAME = 'staging';
+const REQUESTS_DIR_NAME = 'requests';
+const TARGETS_DIR_NAME = 'targets';
+const STEPS_DIR_NAME = 'steps';
+const REQUEST_FILE = 'request.json';
+const TARGET_FILE = 'target.json';
+const FINAL_FILE = 'final.json';
+const DIGEST_PREFIX = 'sha256:';
+const STEP_FILE_PATTERN = /^[1-9][0-9]*\.json$/;
+
+export interface OperationResourceIdentity {
+  readonly daemonDir: string;
+  readonly incarnationId: string;
+}
+
+export type OperationOwnershipBasis =
+  | { readonly kind: 'owned'; readonly evidenceId: string }
+  | { readonly kind: 'foreign' | 'unknown' | 'blocked'; readonly evidenceId: string };
+
+export type OperationAuthorization =
+  | { readonly decision: 'allowed' | 'denied' | 'unknown'; readonly evidenceId: string };
+
+export interface OperationRequestRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'request';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly generationId: string | null;
+  readonly actorRef: string;
+  readonly cause: string;
+  readonly previousIntentRevision: number | null;
+  readonly targets: readonly string[];
+  readonly createdAt: string;
+}
+
+export interface OperationTargetRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'target';
+  readonly requestId: string;
+  readonly targetId: string;
+  readonly attemptId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly targetRef: string;
+  readonly targetGenerationId: string | null;
+  readonly ownership: OperationOwnershipBasis;
+  readonly authorization: OperationAuthorization;
+  readonly createdAt: string;
+}
+
+export type OperationStepReturnKind = 'progress' | 'complete' | 'blocked' | 'failed';
+
+export interface OperationStepRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'step';
+  readonly requestId: string;
+  readonly targetId: string;
+  readonly attemptId: string;
+  readonly seq: number;
+  readonly resource: OperationResourceIdentity;
+  readonly returnKind: OperationStepReturnKind;
+  /** Opaque L1 checkpoint raw value. */
+  readonly checkpoint: unknown;
+  /** Opaque L1 evidence raw value. */
+  readonly evidence: unknown;
+  readonly l1Result: { readonly visible: boolean; readonly durability: 'durable' | 'unknown' };
+  readonly previousDigest: string | null;
+  readonly createdAt: string;
+}
+
+export type OperationFinalTargetOutcome = 'gone' | 'still_alive' | 'unknown' | 'foreign';
+
+export interface OperationFinalRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'final';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly outcome: 'complete' | 'blocked';
+  readonly summary: string;
+  readonly targets: readonly {
+    readonly targetId: string;
+    readonly outcome: OperationFinalTargetOutcome;
+    readonly evidenceId: string;
+  }[];
+  readonly createdAt: string;
+}
+
+export type OperationRecord =
+  | OperationRequestRecord
+  | OperationTargetRecord
+  | OperationStepRecord
+  | OperationFinalRecord;
+
+export type OperationPublishResult =
+  | { readonly kind: 'durable'; readonly recordId: string }
+  | { readonly kind: 'existing_same'; readonly recordId: string }
+  | {
+      readonly kind: 'blocked';
+      readonly stage: 'prepare' | 'publish' | 'sync';
+      readonly visible: boolean;
+      readonly cause: unknown;
+    };
+
+export class OperationRecordValidationError extends Error {
+  constructor(readonly detail: string) {
+    super(`Invalid operation record: ${detail}`);
+    this.name = 'OperationRecordValidationError';
+  }
+}
+
+export class OperationRecordConflictError extends Error {
+  constructor(readonly recordPath: string) {
+    super(`Operation record already exists with different bytes: ${recordPath}`);
+    this.name = 'OperationRecordConflictError';
+  }
+}
+
+export class OperationStepSequenceError extends Error {
+  constructor(readonly detail: string) {
+    super(`Operation step sequence is not recoverable: ${detail}`);
+    this.name = 'OperationStepSequenceError';
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
+  return Reflect.ownKeys(value).every(key => typeof key === 'string' && allowed.includes(key));
+}
+
+function nonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0;
+}
+
+function isSafeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isSafeSegment(value: string): boolean {
+  return value.length > 0 && value !== '.' && value !== '..'
+    && !value.includes('/') && !value.includes('\\');
+}
+
+function assertSegment(value: string, label: string): void {
+  if (!isSafeSegment(value)) throw new Error(`Unsafe ${label} path segment: ${JSON.stringify(value)}`);
+}
+
+function sortValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(sortValue);
+  if (isRecord(value)) {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value).sort()) sorted[key] = sortValue(value[key]);
+    return sorted;
+  }
+  return value;
+}
+
+function stableStringify(value: unknown): string {
+  return JSON.stringify(sortValue(value), null, 2);
+}
+
+export function digestOperationRecord(content: string): string {
+  return `${DIGEST_PREFIX}${createHash('sha256').update(content, 'utf8').digest('hex')}`;
+}
+
+function validateResource(value: unknown): string | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, ['daemonDir', 'incarnationId'])) {
+    return 'resource must contain daemonDir and incarnationId';
+  }
+  return nonEmptyString(value.daemonDir) && nonEmptyString(value.incarnationId)
+    ? undefined
+    : 'resource identity must be non-empty strings';
+}
+
+function validateRequest(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'resource', 'generationId', 'actorRef',
+    'cause', 'previousIntentRevision', 'targets', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'request has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'requestId is not a safe segment';
+  if (!nonEmptyString(record.actorRef)) return 'actorRef is required';
+  if (!nonEmptyString(record.cause)) return 'cause is required';
+  if (record.generationId !== null && !nonEmptyString(record.generationId)) return 'generationId must be a string or null';
+  if (record.previousIntentRevision !== null && !isSafeCount(record.previousIntentRevision)) {
+    return 'previousIntentRevision must be a safe count or null';
+  }
+  if (!Array.isArray(record.targets) || !record.targets.every(nonEmptyString)) return 'targets must be non-empty strings';
+  if (!nonEmptyString(record.createdAt)) return 'createdAt is required';
+  return validateResource(record.resource);
+}
+
+function validateTarget(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'targetId', 'attemptId', 'resource', 'targetRef',
+    'targetGenerationId', 'ownership', 'authorization', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'target has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'target requestId is not a safe segment';
+  if (!nonEmptyString(record.targetId) || !isSafeSegment(record.targetId)) return 'targetId is not a safe segment';
+  if (!nonEmptyString(record.attemptId) || !isSafeSegment(record.attemptId)) return 'attemptId is not a safe segment';
+  if (!nonEmptyString(record.targetRef)) return 'targetRef is required';
+  if (record.targetGenerationId !== null && !nonEmptyString(record.targetGenerationId)) {
+    return 'targetGenerationId must be a string or null';
+  }
+  if (!isRecord(record.ownership)) return 'ownership is required';
+  const ownershipKind = record.ownership.kind;
+  if (ownershipKind !== 'owned' && ownershipKind !== 'foreign'
+    && ownershipKind !== 'unknown' && ownershipKind !== 'blocked') {
+    return 'ownership.kind is invalid';
+  }
+  if (!nonEmptyString(record.ownership.evidenceId)) return 'ownership.evidenceId is required';
+  if (!isRecord(record.authorization)) return 'authorization is required';
+  const decision = record.authorization.decision;
+  if (decision !== 'allowed' && decision !== 'denied' && decision !== 'unknown') {
+    return 'authorization.decision is invalid';
+  }
+  if (!nonEmptyString(record.authorization.evidenceId)) return 'authorization.evidenceId is required';
+  if (!nonEmptyString(record.createdAt)) return 'createdAt is required';
+  return validateResource(record.resource);
+}
+
+function validateStep(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'targetId', 'attemptId', 'seq', 'resource',
+    'returnKind', 'checkpoint', 'evidence', 'l1Result', 'previousDigest', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'step has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'step requestId is not a safe segment';
+  if (!nonEmptyString(record.targetId) || !isSafeSegment(record.targetId)) return 'step targetId is not a safe segment';
+  if (!nonEmptyString(record.attemptId) || !isSafeSegment(record.attemptId)) return 'step attemptId is not a safe segment';
+  if (typeof record.seq !== 'number' || !Number.isSafeInteger(record.seq) || record.seq < 1) {
+    return 'step seq must be a positive integer';
+  }
+  if (record.returnKind !== 'progress' && record.returnKind !== 'complete'
+    && record.returnKind !== 'blocked' && record.returnKind !== 'failed') {
+    return 'step returnKind is invalid';
+  }
+  if (!isRecord(record.l1Result)
+    || typeof record.l1Result.visible !== 'boolean'
+    || (record.l1Result.durability !== 'durable' && record.l1Result.durability !== 'unknown')) {
+    return 'step l1Result is invalid';
+  }
+  if (record.previousDigest !== null
+    && !(typeof record.previousDigest === 'string' && record.previousDigest.startsWith(DIGEST_PREFIX))) {
+    return 'step previousDigest must be a digest or null';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'createdAt is required';
+  return validateResource(record.resource);
+}
+
+function validateFinal(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'resource', 'outcome', 'summary', 'targets', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'final has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'final requestId is not a safe segment';
+  if (record.outcome !== 'complete' && record.outcome !== 'blocked') return 'final outcome is invalid';
+  if (!nonEmptyString(record.summary)) return 'final summary is required';
+  if (!Array.isArray(record.targets)) return 'final targets must be an array';
+  for (const target of record.targets) {
+    if (!isRecord(target)) return 'final target fact must be an object';
+    if (!nonEmptyString(target.targetId) || !isSafeSegment(target.targetId)) return 'final targetId is invalid';
+    if (target.outcome !== 'gone' && target.outcome !== 'still_alive'
+      && target.outcome !== 'unknown' && target.outcome !== 'foreign') {
+      return 'final target outcome is invalid';
+    }
+    if (!nonEmptyString(target.evidenceId)) return 'final target evidenceId is required';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'createdAt is required';
+  return validateResource(record.resource);
+}
+
+export function validateOperationRecord(record: unknown): string | undefined {
+  if (!isRecord(record)) return 'record must be an object';
+  if (record.version !== RECORD_VERSION) return 'record version is not supported';
+  switch (record.kind) {
+    case 'request': return validateRequest(record);
+    case 'target': return validateTarget(record);
+    case 'step': return validateStep(record);
+    case 'final': return validateFinal(record);
+    default: return 'record kind is not supported';
+  }
+}
+
+export function getOperationRequestDir(opsDir: string, requestId: string): string {
+  assertSegment(requestId, 'requestId');
+  return path.join(opsDir, REQUESTS_DIR_NAME, requestId);
+}
+
+export function getOperationRequestPath(opsDir: string, requestId: string): string {
+  return path.join(getOperationRequestDir(opsDir, requestId), REQUEST_FILE);
+}
+
+export function getOperationTargetDir(
+  opsDir: string, requestId: string, targetId: string, attemptId: string,
+): string {
+  assertSegment(targetId, 'targetId');
+  assertSegment(attemptId, 'attemptId');
+  return path.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME, targetId, attemptId);
+}
+
+export function getOperationTargetPath(
+  opsDir: string, requestId: string, targetId: string, attemptId: string,
+): string {
+  return path.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), TARGET_FILE);
+}
+
+export function getOperationStepPath(
+  opsDir: string, requestId: string, targetId: string, attemptId: string, seq: number,
+): string {
+  if (!Number.isSafeInteger(seq) || seq < 1) throw new Error(`Invalid operation step seq: ${seq}`);
+  return path.join(
+    getOperationTargetDir(opsDir, requestId, targetId, attemptId),
+    STEPS_DIR_NAME,
+    `${seq}.json`,
+  );
+}
+
+export function getOperationFinalPath(opsDir: string, requestId: string): string {
+  return path.join(getOperationRequestDir(opsDir, requestId), FINAL_FILE);
+}
+
+export function getOperationStagingDir(opsDir: string): string {
+  return path.join(opsDir, STAGING_DIR_NAME);
+}
+
+export function publishOperationRecord(
+  fs: FileSystem,
+  opsDir: string,
+  recordPath: string,
+  record: OperationRecord,
+): OperationPublishResult {
+  const invalid = validateOperationRecord(record);
+  if (invalid !== undefined) {
+    return { kind: 'blocked', stage: 'prepare', visible: false, cause: new OperationRecordValidationError(invalid) };
+  }
+  let content: string;
+  try {
+    content = stableStringify(record);
+  } catch (error) {
+    // silent: the serialization error is returned as a typed blocked publish outcome.
+    return { kind: 'blocked', stage: 'prepare', visible: false, cause: error };
+  }
+  const stagingDir = getOperationStagingDir(opsDir);
+  const stagingPath = path.join(stagingDir, `${newUuid()}.json`);
+  try {
+    fs.ensureDirSync(stagingDir);
+    fs.writeExclusiveSync(stagingPath, content);
+  } catch (error) {
+    // silent: the staging write error is returned with the publish stage and cause.
+    return { kind: 'blocked', stage: 'prepare', visible: false, cause: error };
+  }
+
+  try {
+    fs.linkExclusiveSync(stagingPath, recordPath);
+  } catch (linkError) {
+    let existing: string | undefined;
+    try {
+      existing = fs.readSync(recordPath);
+    } catch {
+      // silent: the original link error is delivered below; an unreadable target
+      // cannot prove idempotency or conflict.
+    }
+    if (existing === content) {
+      removeStaging(fs, stagingPath);
+      return { kind: 'existing_same', recordId: recordPath };
+    }
+    if (existing !== undefined) {
+      removeStaging(fs, stagingPath);
+      return {
+        kind: 'blocked', stage: 'publish', visible: true,
+        cause: new OperationRecordConflictError(recordPath),
+      };
+    }
+    removeStaging(fs, stagingPath);
+    return { kind: 'blocked', stage: 'publish', visible: false, cause: linkError };
+  }
+
+  try {
+    fs.syncSync(path.dirname(recordPath));
+  } catch (syncError) {
+    // silent: the committed-but-not-durable fact is returned with the sync stage.
+    removeStaging(fs, stagingPath);
+    return { kind: 'blocked', stage: 'sync', visible: true, cause: syncError };
+  }
+  removeStaging(fs, stagingPath);
+  return { kind: 'durable', recordId: recordPath };
+}
+
+function removeStaging(fs: FileSystem, stagingPath: string): void {
+  try {
+    fs.deleteSync(stagingPath);
+  } catch {
+    // silent: staging files carry no authority; readers never take their
+    // presence as a committed fact.
+  }
+}
+
+export function publishRequestRecord(
+  fs: FileSystem, opsDir: string, record: OperationRequestRecord,
+): OperationPublishResult {
+  return publishOperationRecord(fs, opsDir, getOperationRequestPath(opsDir, record.requestId), record);
+}
+
+export function publishTargetRecord(
+  fs: FileSystem, opsDir: string, record: OperationTargetRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir,
+    getOperationTargetPath(opsDir, record.requestId, record.targetId, record.attemptId),
+    record,
+  );
+}
+
+export function publishStepRecord(
+  fs: FileSystem, opsDir: string, record: OperationStepRecord,
+): OperationPublishResult {
+  if (record.seq === 1) {
+    if (record.previousDigest !== null) {
+      return {
+        kind: 'blocked', stage: 'prepare', visible: false,
+        cause: new OperationStepSequenceError('seq 1 must not have a previous digest'),
+      };
+    }
+  } else {
+    const previousPath = getOperationStepPath(
+      opsDir, record.requestId, record.targetId, record.attemptId, record.seq - 1,
+    );
+    let previousContent: string;
+    try {
+      previousContent = fs.readSync(previousPath);
+    } catch (error) {
+      if (isFileNotFound(error)) {
+        return {
+          kind: 'blocked', stage: 'prepare', visible: false,
+          cause: new OperationStepSequenceError(`previous seq ${record.seq - 1} is not published`),
+        };
+      }
+      return { kind: 'blocked', stage: 'prepare', visible: false, cause: error };
+    }
+    if (record.previousDigest !== digestOperationRecord(previousContent)) {
+      return {
+        kind: 'blocked', stage: 'prepare', visible: false,
+        cause: new OperationStepSequenceError(`previous digest mismatch at seq ${record.seq - 1}`),
+      };
+    }
+  }
+  return publishOperationRecord(
+    fs, opsDir,
+    getOperationStepPath(opsDir, record.requestId, record.targetId, record.attemptId, record.seq),
+    record,
+  );
+}
+
+export function publishFinalRecord(
+  fs: FileSystem, opsDir: string, record: OperationFinalRecord,
+): OperationPublishResult {
+  return publishOperationRecord(fs, opsDir, getOperationFinalPath(opsDir, record.requestId), record);
+}
+
+export type OperationRecordRead =
+  | { readonly kind: 'ok'; readonly record: OperationRecord; readonly content: string }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'malformed'; readonly cause: unknown };
+
+export function readOperationRecord(fs: FileSystem, recordPath: string): OperationRecordRead {
+  let content: string;
+  try {
+    content = fs.readSync(recordPath);
+  } catch (error) {
+    // silent: read errors become typed none/malformed outcomes with the original cause.
+    if (isFileNotFound(error)) return { kind: 'none' };
+    return { kind: 'malformed', cause: error };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(content);
+  } catch (error) {
+    // silent: the parse error is returned as a typed malformed outcome.
+    return { kind: 'malformed', cause: error };
+  }
+  const invalid = validateOperationRecord(parsed);
+  if (invalid !== undefined) return { kind: 'malformed', cause: invalid };
+  return { kind: 'ok', record: parsed as OperationRecord, content };
+}
+
+export interface OperationStepRecovery {
+  readonly record: OperationStepRecord;
+  readonly digest: string;
+}
+
+export interface OperationAttemptRecovery {
+  readonly attemptId: string;
+  readonly target: OperationTargetRecord;
+  readonly steps: readonly OperationStepRecovery[];
+}
+
+export interface OperationTargetRecovery {
+  readonly targetId: string;
+  readonly attempts: readonly OperationAttemptRecovery[];
+}
+
+export type OperationRecovery =
+  | {
+      readonly kind: 'ok';
+      readonly request: OperationRequestRecord;
+      readonly targets: readonly OperationTargetRecovery[];
+      readonly final: OperationFinalRecord | null;
+    }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'malformed'; readonly record: string; readonly cause: unknown };
+
+function listEntries(fs: FileSystem, dir: string): FileEntry[] | undefined {
+  try {
+    return fs.listSync(dir, { includeDirs: true });
+  } catch (error) {
+    // silent: a missing directory means "no facts yet"; other errors are rethrown.
+    if (isFileNotFound(error)) return undefined;
+    throw error;
+  }
+}
+
+type AttemptRead =
+  | { readonly kind: 'ok'; readonly attempt: OperationAttemptRecovery }
+  | { readonly kind: 'malformed'; readonly record: string; readonly cause: unknown };
+
+function malformedRead(
+  read: OperationRecordRead,
+  recordPath: string,
+  expected: OperationRecord['kind'],
+): AttemptRead {
+  if (read.kind === 'malformed') {
+    return { kind: 'malformed', record: recordPath, cause: read.cause };
+  }
+  if (read.kind === 'none') return { kind: 'malformed', record: recordPath, cause: 'record is missing' };
+  return { kind: 'malformed', record: recordPath, cause: `record kind is not ${expected}` };
+}
+
+function readAttempt(
+  fs: FileSystem, opsDir: string, requestId: string, targetId: string, attemptId: string,
+): AttemptRead {
+  const targetPath = getOperationTargetPath(opsDir, requestId, targetId, attemptId);
+  const targetRead = readOperationRecord(fs, targetPath);
+  if (targetRead.kind !== 'ok' || targetRead.record.kind !== 'target') {
+    return malformedRead(targetRead, targetPath, 'target');
+  }
+  const stepsDir = path.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), STEPS_DIR_NAME);
+  const entries = listEntries(fs, stepsDir) ?? [];
+  const steps: OperationStepRecovery[] = [];
+  for (const entry of entries
+    .filter(item => item.isFile && STEP_FILE_PATTERN.test(item.name))
+    .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]))) {
+    const stepPath = path.join(stepsDir, entry.name);
+    const stepRead = readOperationRecord(fs, stepPath);
+    if (stepRead.kind !== 'ok' || stepRead.record.kind !== 'step') {
+      return malformedRead(stepRead, stepPath, 'step');
+    }
+    steps.push({ record: stepRead.record, digest: digestOperationRecord(stepRead.content) });
+  }
+  return { kind: 'ok', attempt: { attemptId, target: targetRead.record, steps } };
+}
+
+/**
+ * Rebuild the full operation view from the immutable records. The summary is
+ * derived on demand; publishing a final fact never rewrites target or step
+ * records.
+ */
+export function readOperationRecovery(
+  fs: FileSystem, opsDir: string, requestId: string,
+): OperationRecovery {
+  const requestPath = getOperationRequestPath(opsDir, requestId);
+  const requestRead = readOperationRecord(fs, requestPath);
+  if (requestRead.kind === 'none') return { kind: 'none' };
+  if (requestRead.kind !== 'ok' || requestRead.record.kind !== 'request') {
+    return {
+      kind: 'malformed', record: requestPath,
+      cause: requestRead.kind === 'malformed' ? requestRead.cause : 'record kind is not request',
+    };
+  }
+  const request = requestRead.record;
+  const targetIds = new Set<string>(request.targets);
+  const targetsDir = path.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME);
+  for (const entry of listEntries(fs, targetsDir) ?? []) {
+    if (entry.isDirectory) targetIds.add(entry.name);
+  }
+
+  const targets: OperationTargetRecovery[] = [];
+  for (const targetId of [...targetIds].sort()) {
+    const targetDir = path.join(targetsDir, targetId);
+    const attempts: OperationAttemptRecovery[] = [];
+    for (const entry of listEntries(fs, targetDir) ?? []) {
+      if (!entry.isDirectory) continue;
+      const attempt = readAttempt(fs, opsDir, requestId, targetId, entry.name);
+      if (attempt.kind === 'malformed') return attempt;
+      attempts.push(attempt.attempt);
+    }
+    targets.push({ targetId, attempts });
+  }
+
+  const finalPath = getOperationFinalPath(opsDir, requestId);
+  const finalRead = readOperationRecord(fs, finalPath);
+  if (finalRead.kind === 'malformed') {
+    return { kind: 'malformed', record: finalPath, cause: finalRead.cause };
+  }
+  const final = finalRead.kind === 'ok' && finalRead.record.kind === 'final' ? finalRead.record : null;
+  return { kind: 'ok', request, targets, final };
+}
+
+export { OPERATIONS_DIR_NAME, getOperationsDir };
