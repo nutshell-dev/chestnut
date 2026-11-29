@@ -40,8 +40,10 @@ import {
   inspectSpawningReady,
 } from './generation.js';
 import { spawnProcess } from './spawn.js';
+import { readRunIntent } from './run-intent.js';
 import {
   ProcessGenerationStateError,
+  ProcessRunIntentUnknownError,
   ProcessSpawnConflictError,
   ProcessWinnerConvergenceError,
   type DaemonDir,
@@ -66,17 +68,57 @@ export async function ensureRunning(
   daemonDir: DaemonDir,
   options: SpawnOptions,
 ): Promise<EnsureRunningOutcome> {
+  const preSuppressed = readRunIntentGate(ctx, daemonDir);
+  if (preSuppressed !== undefined) return preSuppressed;
+
   const readyPid = readyActivePid(ctx, daemonDir);
   if (readyPid !== undefined) {
-    return { kind: 'already_ready', pid: readyPid };
+    return enforceIntentAfterStart(ctx, daemonDir, { kind: 'already_ready', pid: readyPid });
   }
 
   try {
-    return { kind: 'spawned', pid: await spawnProcess(ctx, daemonDir, options) };
+    const spawned = { kind: 'spawned' as const, pid: await spawnProcess(ctx, daemonDir, options) };
+    return enforceIntentAfterStart(ctx, daemonDir, spawned);
   } catch (error) {
     if (!(error instanceof ProcessSpawnConflictError)) throw error;
-    return await joinWinner(ctx, daemonDir, error.generationId);
+    const joined = await joinWinner(ctx, daemonDir, error.generationId);
+    return enforceIntentAfterStart(ctx, daemonDir, joined);
   }
+}
+
+/**
+ * Phase 2280 C01: background ensure only consumes the current intent. A known
+ * stopped intent suppresses the spawn; an unknown intent is a typed failure.
+ */
+function readRunIntentGate(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+): EnsureRunningOutcome | undefined {
+  const intent = readRunIntent(ctx, daemonDir);
+  if (intent.kind === 'unknown') {
+    throw new ProcessRunIntentUnknownError(daemonDir, intent.reason, intent.evidenceId);
+  }
+  if (intent.kind === 'known' && intent.value.mode === 'stopped') {
+    return { kind: 'suppressed', revision: intent.value.revision, reason: 'stopped' };
+  }
+  return undefined;
+}
+
+/**
+ * Re-apply the gate after a spawn/join so a concurrent explicit stop is never
+ * reported as a successfully started resource.
+ */
+function enforceIntentAfterStart(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+  outcome: EnsureRunningOutcome,
+): EnsureRunningOutcome {
+  const suppressed = readRunIntentGate(ctx, daemonDir);
+  if (suppressed === undefined) return outcome;
+  return {
+    ...suppressed,
+    ...('pid' in outcome ? { pid: outcome.pid } : {}),
+  };
 }
 
 /**

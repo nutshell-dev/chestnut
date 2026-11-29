@@ -51,11 +51,27 @@ import {
   type WriteGenerationFact,
 } from './generation.js';
 import type { EnsureRunningOutcome, LivenessResult, ProcessManagerContext, ReadinessResult, SpawnOptions, StopProcessOutcome } from './types.js';
+export type { IntentRead, OperationReceipt, RunIntent, RunMode, RunIntentCondition, StopGenerationTarget } from './run-intent.js';
 import {
   reconcileOwnedProcesses,
   type DispositionReceipt,
   type ReconcileOptions,
 } from './disposition.js';
+import {
+  requestRunMode,
+  stopGeneration,
+  type OperationReceipt,
+  type RunIntentCondition,
+  type RunMode,
+  type StopGenerationTarget,
+} from './run-intent.js';
+import {
+  inspectLifecycle,
+  subscribeLifecycle,
+  type LifecycleObservation,
+  type LifecycleSubscription,
+  type LifecycleSubscriptionOptions,
+} from './lifecycle-observation.js';
 // phase 1873 Step B: child activation 协议 capability（owner 内收口）
 import { activateChildGeneration, type ChildActivationInput, type ChildActivationOutcome } from './activation.js';
 
@@ -177,6 +193,30 @@ export class ProcessManager {
     options: ReconcileOptions = { cause: 'requested_stop' },
   ): Promise<DispositionReceipt> {
     return reconcileOwnedProcesses(this._ctx, daemonDir, options);
+  }
+  /** Phase 2280 C01: explicit start/stop commits the durable run intent. */
+  requestRunMode(
+    daemonDir: DaemonDir,
+    mode: RunMode,
+    condition?: RunIntentCondition,
+  ): Promise<OperationReceipt> {
+    return requestRunMode(this._ctx, daemonDir, mode, condition);
+  }
+  /** Stop only the observed generation + intent revision pair. */
+  stopGeneration(
+    daemonDir: DaemonDir,
+    target: StopGenerationTarget,
+  ): Promise<StopProcessOutcome> {
+    return stopGeneration(this._ctx, daemonDir, target);
+  }
+  inspectLifecycle(daemonDir: DaemonDir): LifecycleObservation {
+    return inspectLifecycle(this._ctx, daemonDir);
+  }
+  subscribeLifecycle(
+    daemonDir: DaemonDir,
+    options?: LifecycleSubscriptionOptions,
+  ): LifecycleSubscription {
+    return subscribeLifecycle(this._ctx, daemonDir, options);
   }
 
   // query

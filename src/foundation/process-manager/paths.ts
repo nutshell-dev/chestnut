@@ -14,6 +14,9 @@ export const ARRIVALS_DIR_NAME = 'arrivals';
 /** Immutable child exit inputs; never an authorization to retire. */
 export const EXITS_DIR_NAME = 'exits';
 
+/** PM-owned cross-generation desired run mode. */
+export const RUN_INTENT_FILE = 'run-intent.json';
+
 export function getProcessStatusDir(daemonDir: string): string {
   return path.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
 }
@@ -28,4 +31,8 @@ export function getArrivalsDir(daemonDir: string): string {
 
 export function getExitsDir(daemonDir: string): string {
   return path.join(getProcessStatusDir(daemonDir), EXITS_DIR_NAME);
+}
+
+export function getRunIntentPath(daemonDir: string): string {
+  return path.join(getProcessStatusDir(daemonDir), RUN_INTENT_FILE);
 }

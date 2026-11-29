@@ -11,8 +11,8 @@
  */
 
 import * as path from 'path';
+import { isFileNotFound, type AtomicWriteResult, type FileSystem } from '../fs/index.js';
 import type { DaemonDir } from './types.js';
-import type { AtomicWriteResult, FileSystem } from '../fs/index.js';
 import type { ProcessManagerAuditSink } from './audit-sink.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 
@@ -54,4 +54,26 @@ export async function clearCleanStop(
 export function hasCleanStopIntent(fs: FileSystem, daemonDir: DaemonDir): boolean {
   const flagPath = path.join(daemonDir, 'clean-stop');
   return fs.existsSync(flagPath);
+}
+
+export type CleanStopMarkerRead =
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'present'; readonly legacy: true; readonly content: string }
+  | { readonly kind: 'malformed'; readonly cause: unknown };
+
+/**
+ * Phase 2280 C01: legacy clean-stop markers are decoded as migration input only.
+ * The production writer is retired in C02; no second intent writer is allowed.
+ */
+export function readCleanStopMarker(fs: FileSystem, daemonDir: DaemonDir): CleanStopMarkerRead {
+  const flagPath = path.join(daemonDir, 'clean-stop');
+  let content: string;
+  try {
+    content = fs.readSync(flagPath);
+  } catch (error) {
+    // silent: absence is a typed marker state; other read errors are malformed.
+    if (isFileNotFound(error)) return { kind: 'absent' };
+    return { kind: 'malformed', cause: error };
+  }
+  return { kind: 'present', legacy: true, content };
 }
