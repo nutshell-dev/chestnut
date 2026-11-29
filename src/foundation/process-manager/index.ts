@@ -48,6 +48,13 @@ export { STATUS_SUBDIR } from './paths.js';
 // phase 1873 Step B: child activation capability（协议 + typed outcome）
 export { activateChildGeneration } from './activation.js';
 export type { ChildActivationInput, ChildActivationOutcome, ChildActivationStage } from './activation.js';
+// phase 2280 B03: child arrival capability（装配前归属接入；不改变 active/spawning 槽）
+export { registerChildArrival, childIdentityDigest } from './child-admission.js';
+export type {
+  ChildAdmissionInput,
+  ChildAdmissionOutcome,
+  ChildAdmissionStage,
+} from './child-admission.js';
 export { signalCleanStop, clearCleanStop, hasCleanStopIntent } from './signal-clean-stop.js';
 
 export { getActiveDir, PID_FILE, PROCESS_GENERATION_ENV } from './generation.js';

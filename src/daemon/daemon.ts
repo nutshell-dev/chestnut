@@ -42,7 +42,14 @@ import { CLAW_SPEC_FILE } from '../foundation/claw-identity/index.js';
 import { AssemblyConstructionError } from '../assembly/index.js';
 import type { AssembleConfig, Instances } from '../assembly/index.js';
 import { PROCESS_GENERATION_ENV } from '../foundation/process-manager/index.js';
-import type { DaemonDir, ProcessManager, ProcessGenerationRecord } from '../foundation/process-manager/index.js';
+import type {
+  ChildAdmissionInput,
+  ChildAdmissionOutcome,
+  DaemonDir,
+  ProcessManager,
+  ProcessGenerationRecord,
+  registerChildArrival,
+} from '../foundation/process-manager/index.js';
 
 // phase 175: idempotent signal handler refs（mirror watchdog.ts:60-61 pattern、防 test re-entry 累 listener）
 // phase 517 B2: handler 返 Promise（Node 忽略、但测试可 await 验 dispose + exit 时序）
@@ -71,6 +78,14 @@ interface DaemonCommandDeps {
   assemble: (config: AssembleConfig) => Promise<Instances>;
   /** phase 1873 Step F: 内层 graceful handler 就绪后 shim 让位（entry 注入；缺省无 shim）。 */
   shimStandDown?: () => void;
+  /**
+   * Phase 2280 B03: explicit v2 child admission. When provided, the daemon
+   * publishes its arrival before business assembly and aborts startup when the
+   * arrival is rejected or blocked. Absent for the legacy v1 adapter.
+   */
+  childAdmission?: {
+    readonly register: typeof registerChildArrival;
+  };
   auditEvents: {
     /** 装配内部失败（Assembly owner）。 */
     assembleFailed: string;
@@ -124,6 +139,41 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       clawId,
       daemonPid: process.pid,
     });
+
+    // Phase 2280 B03: publish this child's immutable arrival before any business
+    // assembly. A rejected or blocked arrival must not reach EventLoop/Runtime.
+    let admissionIdentity: ReturnType<typeof captureCurrentProcessRef> | undefined;
+    let childAdmission: Extract<ChildAdmissionOutcome, { kind: 'registered' }> | undefined;
+    if (deps.childAdmission !== undefined) {
+      admissionIdentity = captureCurrentProcessRef();
+      const admissionInput: ChildAdmissionInput = {
+        generationId: processGenerationId,
+        pid: process.pid,
+        processRef: admissionIdentity.kind === 'captured' ? admissionIdentity.value : undefined,
+      };
+      const admission = await deps.childAdmission.register(
+        { fs: preAssembleFs, audit: preAssembleAudit },
+        daemonDir,
+        admissionInput,
+      );
+      if (admission.kind !== 'registered') {
+        try {
+          preAssembleAudit.write(
+            deps.auditEvents.preRuntimeFailed,
+            'stage=child_admission',
+            'phase=preconstruct',
+            `result=${admission.kind}`,
+            `detail_stage=${admission.stage}`,
+            `evidence=${admission.evidenceId}`,
+          );
+        } catch (auditError) {
+          console.error(`[daemon] child admission audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel before a pre-assembly abort.
+        }
+        preAssembleAudit.dispose?.();
+        process.exit(1);
+      }
+      childAdmission = admission;
+    }
 
     // Phase 1926 Step C：start 携带的已验证 LLM 配置身份复核（motion 专属协议；
     // 与下方 assemble 消费同一 globalConfig object，复核事实即装配事实）。
@@ -326,7 +376,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     let heartbeatIdentity: { generationId: string; startTime: string } | undefined;
     try {
-      const identity = captureCurrentProcessRef();
+      const identity = admissionIdentity ?? captureCurrentProcessRef();
       if (
         identity.kind === 'captured'
         && processGenerationId !== undefined
@@ -351,6 +401,14 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
         startTime: identity.kind === 'captured' ? identity.target.startTime : undefined,
         processRef: identity.kind === 'captured' ? identity.value : undefined,
         businessFact: motionBusinessFact,
+        ...(childAdmission !== undefined
+          ? {
+              admission: {
+                identityDigest: childAdmission.identityDigest,
+                evidenceId: childAdmission.evidenceId,
+              },
+            }
+          : {}),
       });
       if (activationResult.kind !== 'activated') {
         throw new Error(activationResult.reason);
