@@ -113,6 +113,17 @@ describe('termination checkpoint schema', () => {
     expect(reread.state.phase).toBe('prepared_term');
   });
 
+  it('keeps allowed failed/unknown/not_sent retry histories decodable', () => {
+    const histories = [
+      prepareTerm(resolvePending(prepareTerm(initial()), 'failed')),
+      prepareTerm(resolvePending(prepareTerm(initial()), 'unknown')),
+      prepareTerm(resolvePending(prepareTerm(initial()), 'not_sent')),
+    ];
+    for (const state of histories) {
+      expect(decodeTerminationCheckpoint(encodeTerminationCheckpoint(state)).kind).toBe('decoded');
+    }
+  });
+
   it('preserves the original input on decode failure', () => {
     const raw = '{broken json';
     const decoded = decodeTerminationCheckpoint(raw);
@@ -166,6 +177,35 @@ describe('termination checkpoint schema', () => {
     }],
     ['negative sequence', initial(), candidate => { candidate.sequence = -1; }],
     ['non-array sends', initial(), candidate => { candidate.sends = {}; }],
+    ['probe prepared/KILL contradiction', prepareTerm(initial()), candidate => {
+      candidate.sends = [
+        { signal: 'TERM', attempt: 1, result: 'unknown' },
+        { signal: 'KILL', attempt: 1, result: 'prepared' },
+      ];
+      candidate.termAttempts = 1;
+      candidate.killAttempts = 1;
+    }],
+    ['TERM fact after KILL history', waitKill(), candidate => {
+      (candidate.sends as Array<Record<string, unknown>>).push(
+        { signal: 'TERM', attempt: 2, result: 'sent' },
+      );
+      candidate.termAttempts = 2;
+    }],
+    ['grace deadline without a sent TERM', initial(), candidate => {
+      candidate.graceDeadlineAtMs = 1_000_000;
+    }],
+    ['sent TERM without a grace deadline', waitTerm(), candidate => {
+      candidate.graceDeadlineAtMs = null;
+    }],
+    ['sent KILL without a confirm deadline', waitKill(), candidate => {
+      candidate.confirmDeadlineAtMs = null;
+    }],
+    ['second fact after a sent TERM', completeWith(waitTerm(), 'gone'), candidate => {
+      (candidate.sends as Array<Record<string, unknown>>).push(
+        { signal: 'TERM', attempt: 2, result: 'not_sent' },
+      );
+      candidate.termAttempts = 2;
+    }],
   ];
 
   it.each(invalidMutations)('rejects %s', (_label, base, mutate) => {

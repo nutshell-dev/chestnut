@@ -172,6 +172,16 @@ function attemptsContinuous(
   return facts.every((fact, index) => fact.attempt === index + 1);
 }
 
+/** A sent signal ends its attempt series; the reducer never sends it again. */
+function sentIsLastForSignal(
+  sends: readonly TerminationSendFact[],
+  signal: TerminationSignal,
+): boolean {
+  const facts = sendFactsFor(sends, signal);
+  const sentIndex = facts.findIndex(fact => fact.result === 'sent');
+  return sentIndex === -1 || sentIndex === facts.length - 1;
+}
+
 function pendingFactIndex(sends: readonly TerminationSendFact[]): number {
   const index = sends.findIndex(fact => fact.result === 'prepared');
   if (index === -1) return -1;
@@ -228,8 +238,33 @@ function decodeStateCandidate(
   const pendingIndex = pendingFactIndex(sends);
   if (pendingIndex === -2) return 'prepared_fact_not_last';
   const pending = pendingIndex >= 0;
+  const pendingFact = pending ? sends[pendingIndex] : undefined;
   const lastTerm = lastFactFor(sends, 'TERM');
   const lastKill = lastFactFor(sends, 'KILL');
+  const termSent = sends.some(fact => fact.signal === 'TERM' && fact.result === 'sent');
+  const killSent = sends.some(fact => fact.signal === 'KILL' && fact.result === 'sent');
+  const firstKillIndex = sends.findIndex(fact => fact.signal === 'KILL');
+  const lastTermIndex = (() => {
+    for (let index = sends.length - 1; index >= 0; index -= 1) {
+      if (sends[index]?.signal === 'TERM') return index;
+    }
+    return -1;
+  })();
+  if (firstKillIndex !== -1 && lastTermIndex > firstKillIndex) {
+    return 'signal_order_mismatch';
+  }
+  if (firstKillIndex !== -1 && !termSent) {
+    return 'kill_history_without_sent_term';
+  }
+  if (!sentIsLastForSignal(sends, 'TERM') || !sentIsLastForSignal(sends, 'KILL')) {
+    return 'send_after_sent_history';
+  }
+  if ((graceDeadlineAtMs !== null) !== termSent) {
+    return 'grace_deadline_history_mismatch';
+  }
+  if ((confirmDeadlineAtMs !== null) !== killSent) {
+    return 'confirm_deadline_history_mismatch';
+  }
 
   switch (phase) {
     case 'initial':
@@ -238,20 +273,23 @@ function decodeStateCandidate(
       }
       break;
     case 'prepared_term':
-      if (termAttempts === 0 || graceDeadlineAtMs !== null || confirmDeadlineAtMs !== null
+      if (termAttempts === 0 || killAttempts !== 0
+          || graceDeadlineAtMs !== null || confirmDeadlineAtMs !== null
+          || (pending && pendingFact?.signal !== 'TERM')
           || lastTerm?.result === 'sent') {
         return 'prepared_term_state_mismatch';
       }
       break;
     case 'wait_term':
-      if (graceDeadlineAtMs === null || confirmDeadlineAtMs !== null
+      if (killAttempts !== 0 || graceDeadlineAtMs === null || confirmDeadlineAtMs !== null
           || lastTerm?.result !== 'sent') {
         return 'wait_term_state_mismatch';
       }
       break;
     case 'prepared_kill':
       if (killAttempts === 0 || graceDeadlineAtMs === null || confirmDeadlineAtMs !== null
-          || lastTerm?.result !== 'sent' || lastKill?.result === 'sent') {
+          || lastTerm?.result !== 'sent' || lastKill?.result === 'sent'
+          || (pending && pendingFact?.signal !== 'KILL')) {
         return 'prepared_kill_state_mismatch';
       }
       break;
