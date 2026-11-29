@@ -392,6 +392,19 @@ export function checkedTimeAdd(nowMs: number, durationMs: number): number | unde
     : undefined;
 }
 
+/**
+ * Next observation wake: at most one poll interval from now, never past the
+ * committed absolute deadline. The deadline itself is not moved.
+ */
+export function nextWaitAt(
+  nowMs: number,
+  deadlineAtMs: number,
+  pollIntervalMs: number,
+): number {
+  const pollWake = checkedTimeAdd(nowMs, pollIntervalMs);
+  return pollWake !== undefined && pollWake < deadlineAtMs ? pollWake : deadlineAtMs;
+}
+
 export function sequenceLimitReached(state: TerminationState): boolean {
   return state.sequence >= Number.MAX_SAFE_INTEGER;
 }
@@ -566,7 +579,14 @@ export function decideAfterObservation(
         }
         return { kind: 'progress', state: prepareKill(state), next: { kind: 'advance' } };
       }
-      return { kind: 'progress', state, next: { kind: 'wait', atMs } };
+      return {
+        kind: 'progress',
+        state,
+        next: {
+          kind: 'wait',
+          atMs: nextWaitAt(nowMs, atMs, state.timing.pollIntervalMs),
+        },
+      };
     }
     case 'wait_kill': {
       invariant(state.confirmDeadlineAtMs !== null, 'wait_kill requires a confirm deadline');
@@ -578,7 +598,14 @@ export function decideAfterObservation(
           outcome: 'still_alive',
         };
       }
-      return { kind: 'progress', state, next: { kind: 'wait', atMs } };
+      return {
+        kind: 'progress',
+        state,
+        next: {
+          kind: 'wait',
+          atMs: nextWaitAt(nowMs, atMs, state.timing.pollIntervalMs),
+        },
+      };
     }
     case 'complete':
       invariant(false, 'complete state must not be observed again');
@@ -601,7 +628,14 @@ export function decideAfterSend(
       ? waiting.graceDeadlineAtMs
       : waiting.confirmDeadlineAtMs;
     invariant(atMs !== null, 'waiting phase requires a committed deadline');
-    return { kind: 'progress', state: waiting, next: { kind: 'wait', atMs } };
+    return {
+      kind: 'progress',
+      state: waiting,
+      next: {
+        kind: 'wait',
+        atMs: nextWaitAt(sentAtMs, atMs, waiting.timing.pollIntervalMs),
+      },
+    };
   }
   if (result === 'esrch') {
     return { kind: 'complete', state: completeWith(resolved, 'gone'), outcome: 'gone' };

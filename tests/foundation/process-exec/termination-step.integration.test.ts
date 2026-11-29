@@ -15,6 +15,7 @@ const TIMING = { graceMs: 2000, confirmMs: 1000, pollIntervalMs: 50 };
 const SUPPORTED = process.platform === 'darwin' || process.platform === 'linux';
 // Fixture child stays alive until the engine (or cleanup) terminates it.
 const FIXTURE_KEEPALIVE_MS = 1000;
+const FIXTURE_MAX_STEPS = 100;
 const FIXTURE_TEST_TIMEOUT_MS = 15000;
 const FIXTURE_SCRIPT = [
   'process.on("SIGTERM", () => process.exit(0));',
@@ -59,7 +60,8 @@ describe('stepwise termination with an owned fixture', () => {
     owned = { ref: captured.value, pid: spawned.pid };
 
     let step = beginTermination(captured.value, TIMING);
-    for (let call = 0; call < 40; call += 1) {
+    // Poll wakes shorten each wait; the cap only bounds a misbehaving fixture.
+    for (let call = 0; call < FIXTURE_MAX_STEPS; call += 1) {
       if (step.kind === 'blocked' || step.kind === 'complete') break;
       if (step.next.kind === 'wait') {
         await sleep(Math.max(0, step.next.atMs - Date.now()));
