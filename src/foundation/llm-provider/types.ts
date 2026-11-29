@@ -152,8 +152,8 @@ export interface ProviderConfig {
   /** Maximum tokens to generate */
   maxTokens?: number;
 
-  /** Temperature (0-2) */
-  temperature: number;
+  /** Temperature (0-2); omitted values remain absent on the supplier request. */
+  temperature?: number;
 
   /** Timeout in milliseconds */
   timeoutMs: number;

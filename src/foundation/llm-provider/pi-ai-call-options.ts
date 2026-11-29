@@ -20,9 +20,10 @@ export function buildEffectiveCallOptions(
   const defaults = options.callDefaults ?? config;
   const reasoning = reasoningLevel(defaults);
   const maxTokens = maxTokensOverride ?? options.maxTokens ?? defaults.maxTokens;
+  const temperature = options.temperature ?? defaults.temperature;
   return {
     ...(maxTokens !== undefined && { maxTokens }),
-    temperature: options.temperature ?? defaults.temperature ?? 0.7,
+    ...(temperature !== undefined && { temperature }),
     ...(reasoning && { reasoning }),
     ...(reasoning && defaults.thinkingBudgetTokens !== undefined && {
       thinkingBudgets: { [reasoning]: defaults.thinkingBudgetTokens },

@@ -23,6 +23,7 @@ import {
   type SharedLLMInput,
 } from '../../../src/core/llm-configuration/index.js';
 import { createAuthenticationSetup } from '../../../src/core/llm-configuration/setup.js';
+import { resolveLLMConfig } from '../../../src/core/llm-configuration/selection.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 
@@ -212,10 +213,35 @@ describe('LLM configuration document reads', () => {
     expect(resolved.primary.api_key).toBe('resolved-primary-secret');
     expect(resolved.primary.extra_headers).toBeUndefined();
     expect(resolved.fallbacks?.[0]?.api_key).toBe('resolved-primary-secret');
-    expect(resolved.primary.temperature).toBe(0.7);
+    expect(resolved.primary).not.toHaveProperty('temperature');
+    expect(resolved.fallbacks?.[0]).not.toHaveProperty('temperature');
     expect(resolved.retry_attempts).toEqual(expect.any(Number));
     expect(resolved).toMatchObject({ schema_version: 1, revision: 1 });
-    expect(store.read().primary.api_key).toBe('${LLM_DOCUMENT_TEST_KEY}');
+    const raw = store.read();
+    expect(raw.primary.api_key).toBe('${LLM_DOCUMENT_TEST_KEY}');
+    expect(raw.primary).not.toHaveProperty('temperature');
+    expect(raw.fallbacks?.[0]).not.toHaveProperty('temperature');
+    const selected = resolveLLMConfig({ llm: resolved });
+    expect(selected.primary.callDefaults).not.toHaveProperty('temperature');
+    expect(selected.fallbacks[0]?.callDefaults).not.toHaveProperty('temperature');
+  });
+
+  it('文档中显式温度经 raw、resolved 与候选投影保持原值', () => {
+    const store = makeStore();
+    const source = referencedSource();
+    source.primary.temperature = 0;
+    source.fallbacks![0]!.temperature = 0.7;
+    store.createFromSource(source, 'explicit-temperature');
+
+    const raw = store.read();
+    const resolved = store.readResolved();
+    expect(raw.primary.temperature).toBe(0);
+    expect(raw.fallbacks?.[0]?.temperature).toBe(0.7);
+    expect(resolved.primary.temperature).toBe(0);
+    expect(resolved.fallbacks?.[0]?.temperature).toBe(0.7);
+    const selected = resolveLLMConfig({ llm: resolved });
+    expect(selected.primary.callDefaults.temperature).toBe(0);
+    expect(selected.fallbacks[0]?.callDefaults.temperature).toBe(0.7);
   });
 });
 

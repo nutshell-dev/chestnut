@@ -28,7 +28,7 @@ const providerConfigFields = {
   catalog_provider: z.string().min(1).optional(),
   catalog_model: z.string().min(1).optional(),
   max_tokens: z.number().min(1).optional(),
-  temperature: z.number().min(0).max(2).default(0.7),
+  temperature: z.number().min(0).max(2).optional(),
   timeout_ms: z.number().min(1000).max(600000).default(DEFAULT_LLM_TIMEOUT_MS),
   thinking: z.boolean().optional(),
   thinking_budget_tokens: z.number().min(1).optional(),
