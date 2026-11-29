@@ -119,6 +119,34 @@ describe('legacy preset migration capability', () => {
     expect(result.config.primary).toBe(source.primary);
   });
 
+  it('keeps OpenAI/Grok legacy directory and custom fallback behavior', () => {
+    for (const testCase of [
+      { preset: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', apiFormat: 'openai' },
+      { preset: 'grok', model: 'grok-4', providerId: 'custom:grok', apiFormat: 'openai' },
+      { preset: 'grok', model: 'grok-4.7', providerId: 'xai', apiFormat: 'openai-responses' },
+    ] as const) {
+      expect(migrateLegacyProviderConfig({
+        preset: testCase.preset, model: testCase.model, api_key: '${LEGACY_KEY}',
+      })).toMatchObject({ provider_id: testCase.providerId, api_format: testCase.apiFormat });
+    }
+    expect(() => migrateLegacyProviderConfig({
+      preset: 'openai', model: 'gpt-4o', api_format: 'openai', api_key: '${LEGACY_KEY}',
+    })).toThrowError(expect.objectContaining({ code: 'invalid_mapping' }));
+  });
+
+  it('uses legacy catalog defaults only for a single protocol and preserves failures', () => {
+    expect(migrateLegacyProviderConfig({
+      provider_id: 'mistral', model: 'codestral-latest', base_url: 'https://api.mistral.ai/v1',
+      api_key: '${LEGACY_KEY}',
+    })).toMatchObject({
+      provider_id: 'mistral', api_format: 'mistral-conversations', auth_profile: 'api_key',
+    });
+    expect(() => migrateLegacyProviderConfig({
+      provider_id: 'azure', model: 'gpt-4o', base_url: 'https://example.test/v1',
+      api_key: '${LEGACY_KEY}',
+    })).toThrowError(expect.objectContaining({ code: 'incomplete_mapping' }));
+  });
+
   it('fails closed with typed errors for unknown or incomplete presets', () => {
     for (const [source, code] of [
       [{ preset: 'not-a-preset', api_key: 'sk-not-in-error' }, 'unknown_preset'],

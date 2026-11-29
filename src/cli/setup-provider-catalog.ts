@@ -1,15 +1,20 @@
 /**
  * CLI-owned explicit LLM configuration methods.
  *
- * Normal setup never interprets legacy preset aliases. Every fixed method carries
- * its provider identity, wire protocol, endpoint, authentication and model facts;
- * legacy preset migration remains exclusively in L4's persistence read path.
+ * Normal setup never interprets legacy preset aliases. Fixed methods carry their
+ * provider identity, endpoint, authentication and model facts; LLMProvider owns
+ * OpenAI/Grok protocol selection, and legacy migration remains in L4's read path.
  */
 import { llmProviderCatalog, llmProviderConfigContract } from '../foundation/llm-provider/index.js';
 import { DEFAULT_LLM_TIMEOUT_MS } from '../foundation/llm-orchestrator/index.js';
 import type { LLMSetupDraft } from '../core/llm-configuration/index.js';
 
-const { catalogModelKnown, isCatalogProvider, resolveCatalogIdentity } = llmProviderCatalog;
+const {
+  catalogModelKnown,
+  isCatalogProvider,
+  resolveCatalogIdentity,
+  resolveOpenAICompatibleSetup,
+} = llmProviderCatalog;
 const { strictLLMProviderConfigSchema } = llmProviderConfigContract;
 type ApiFormat = llmProviderCatalog.ApiFormat;
 type AuthProfile = llmProviderCatalog.AuthProfile;
@@ -51,7 +56,6 @@ export interface SetupProviderChoice {
   readonly auth: 'api_key' | 'advanced';
   readonly providerId?: string;
   readonly apiFormat?: ApiFormat;
-  readonly catalogApiFormat?: ApiFormat;
   readonly authProfile?: AuthProfile;
   readonly defaultBaseUrl?: string;
   readonly defaultModel?: string;
@@ -152,7 +156,7 @@ export const SETUP_PROVIDER_CATALOG: readonly SetupProviderChoice[] = [
   },
   {
     id: 'openai', label: 'OpenAI', description: 'OpenAI API', auth: 'api_key',
-    providerId: 'openai', apiFormat: 'openai', catalogApiFormat: 'openai-responses', authProfile: 'api_key',
+    providerId: 'openai', authProfile: 'api_key',
     defaultBaseUrl: 'https://api.openai.com/v1', defaultModel: 'gpt-4o', envVar: 'OPENAI_API_KEY',
     thinkingDefaults: REASONING_THINKING,
   },
@@ -171,7 +175,7 @@ export const SETUP_PROVIDER_CATALOG: readonly SetupProviderChoice[] = [
   },
   {
     id: 'grok', label: 'Grok', description: 'xAI Grok API', auth: 'api_key',
-    providerId: 'xai', apiFormat: 'openai', catalogApiFormat: 'openai-responses', authProfile: 'api_key',
+    providerId: 'xai', authProfile: 'api_key',
     defaultBaseUrl: 'https://api.x.ai/v1', defaultModel: 'grok-4', envVar: 'XAI_API_KEY',
     thinkingDefaults: REASONING_THINKING,
   },
@@ -203,6 +207,18 @@ export interface ExplicitSetupDraft {
   readonly baseUrl?: string;
 }
 
+function resolveSetupOpenAIConnection(
+  choice: SetupProviderChoice,
+  model: string,
+  baseUrl?: string,
+) {
+  const { providerId } = choice;
+  if (providerId !== 'openai' && providerId !== 'xai') return undefined;
+  const endpoint = baseUrl ?? choice.defaultBaseUrl;
+  if (!endpoint) throw new Error(`Base URL is required for ${choice.label}`);
+  return resolveOpenAICompatibleSetup({ providerId, model, baseUrl: endpoint });
+}
+
 export function createExplicitSetupDraft(
   choice: SetupProviderChoice,
   input: {
@@ -213,9 +229,12 @@ export function createExplicitSetupDraft(
     authProfile?: AuthProfile;
   },
 ): ExplicitSetupDraft {
-  const apiFormat = isCustomSetupChoice(choice) ? input.apiFormat : choice.apiFormat;
+  const openAIConnection = resolveSetupOpenAIConnection(choice, input.model, input.baseUrl);
+  const apiFormat = openAIConnection?.apiFormat
+    ?? (isCustomSetupChoice(choice) ? input.apiFormat : choice.apiFormat);
   if (!apiFormat) throw new Error(`API format is required for ${choice.label}`);
-  const providerId = isCustomSetupChoice(choice) ? `custom:${apiFormat}` : choice.providerId;
+  const providerId = openAIConnection?.providerId
+    ?? (isCustomSetupChoice(choice) ? `custom:${apiFormat}` : choice.providerId);
   if (!providerId) throw new Error(`Provider identity is required for ${choice.label}`);
   return {
     choice,
@@ -236,7 +255,6 @@ function resolvedThinking(choice: SetupProviderChoice, model: string) {
     const resolution = resolveCatalogIdentity({
       name: choice.label,
       model,
-      apiFormat: choice.catalogApiFormat ?? choice.apiFormat,
       piAiProvider: choice.providerId,
     }, 'provider_id');
     if (resolution.metadata?.reasoning === false) return undefined;
@@ -269,13 +287,16 @@ export function makeExplicitSetupProvider(input: ExplicitSetupDraft & { label?: 
   const metadataOnly = choice.catalogProvider !== undefined;
   const catalogDirect = !metadataOnly && isCatalogProvider(input.providerId)
     && catalogModelKnown(input.providerId, input.model);
-  const providerId = metadataOnly || catalogDirect || input.providerId.startsWith('custom:')
-    ? input.providerId
-    : `custom:${choice.id}`;
+  const openAIConnection = resolveSetupOpenAIConnection(choice, input.model, input.baseUrl);
+  const providerId = openAIConnection?.providerId ?? (
+    metadataOnly || catalogDirect || input.providerId.startsWith('custom:')
+      ? input.providerId
+      : `custom:${choice.id}`
+  );
   const baseUrl = input.baseUrl ?? choice.defaultBaseUrl;
   return strictLLMProviderConfigSchema.parse({
     provider_id: providerId,
-    api_format: catalogDirect ? choice.catalogApiFormat ?? input.apiFormat : input.apiFormat,
+    api_format: openAIConnection?.apiFormat ?? input.apiFormat,
     auth_profile: input.authProfile,
     label: input.label ?? choice.id,
     ...(input.apiKey !== undefined && { api_key: input.apiKey }),
