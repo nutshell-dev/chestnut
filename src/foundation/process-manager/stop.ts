@@ -18,6 +18,7 @@ import {
   hasStopIntentForGeneration,
   getRetiredDirFor,
 } from './generation.js';
+import { readChildExits } from './child-exit.js';
 
 interface TargetLocation {
   source: 'spawning' | 'active';
@@ -223,6 +224,21 @@ async function handleTarget(
     return { kind: 'failed', stage: 'no_pid', reason: 'stop target has no pid' };
   }
 
+  // Phase 2280 B04: child exit facts are inputs, never a gone observation.
+  // They are consumed for evidence completeness; the terminator still requires
+  // the technical observation before retiring the generation.
+  const childExits = readChildExits(ctx, daemonDir, target.generationId);
+  if (childExits.kind === 'malformed') {
+    ctx.audit.write(
+      PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_MALFORMED,
+      `daemon_dir=${daemonDir}`,
+      `dir=child-exits`,
+      `ctx=stop`,
+      `reason=${ctx.audit.message(formatErr(childExits.cause))}`,
+    );
+  }
+  const exitFactCount = childExits.kind === 'ok' ? childExits.facts.length : 0;
+
   // 写 intent 后重读目标位置（可能在 spawning → active 之间移动）。
   const current = locateGeneration(ctx, daemonDir, target.generationId);
   if (current.kind === 'retired') {
@@ -257,6 +273,7 @@ async function handleTarget(
       `daemon_dir=${daemonDir}`,
       `target_generation=${target.generationId}`,
       `current_location=retired`,
+      `child_exit_facts=${exitFactCount}`,
     );
     return { kind: 'stopped', pid: target.pid, via: 'already_dead' };
   }
@@ -308,11 +325,12 @@ async function handleTarget(
       `pid=${current.pid}`,
       `via=already_dead`,
       `from=${current.source}`,
+      `child_exit_facts=${exitFactCount}`,
     );
     return { kind: 'stopped', pid: current.pid, via: 'already_dead' };
   }
 
-  return stopAndRetire(ctx, daemonDir, requestId, target.generationId, current);
+  return stopAndRetire(ctx, daemonDir, requestId, target.generationId, current, exitFactCount);
 }
 
 function locateGeneration(
@@ -475,6 +493,7 @@ async function stopAndRetire(
     processRef: ProcessRef | undefined;
     source: 'spawning' | 'active';
   },
+  exitFactCount: number,
 ): Promise<StopProcessOutcome> {
   const termination = await terminateProcessFact(ctx, {
     pid: current.pid,
@@ -586,6 +605,7 @@ async function stopAndRetire(
     `pid=${current.pid}`,
     `via=${via}`,
     `from=${current.source}`,
+    `child_exit_facts=${exitFactCount}`,
   );
   return { kind: 'stopped', pid: current.pid, via };
 }

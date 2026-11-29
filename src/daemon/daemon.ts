@@ -50,6 +50,7 @@ import type {
   ProcessGenerationRecord,
   registerChildArrival,
 } from '../foundation/process-manager/index.js';
+import { publishChildExit } from '../foundation/process-manager/index.js';
 
 // phase 175: idempotent signal handler refs（mirror watchdog.ts:60-61 pattern、防 test re-entry 累 listener）
 // phase 517 B2: handler 返 Promise（Node 忽略、但测试可 await 验 dispose + exit 时序）
@@ -334,6 +335,46 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       const ownsExit = !shutdownExitClaimed;
       if (ownsExit) shutdownExitClaimed = true;
       const shutdown = shutdownCoordinator.request(cause, budget);
+      // Phase 2280 B04: publish this generation's exit input without taking the
+      // operation authority. Technical gone remains the retire condition.
+      const exitSnapshot = shutdown.snapshot();
+      const exitIdentity = admissionIdentity?.kind === 'captured'
+        ? admissionIdentity
+        : captureCurrentProcessRef();
+      if (processGenerationId !== undefined && exitIdentity.kind === 'captured') {
+        try {
+          const published = await publishChildExit(
+            { fs: preAssembleFs, audit: preAssembleAudit },
+            daemonDir,
+            {
+              generationId: processGenerationId,
+              processRef: exitIdentity.value,
+              cause,
+              requestedAt: exitSnapshot.observedAt,
+              unfinishedEvidenceIds: [...exitSnapshot.pending],
+            },
+          );
+          if (published.kind !== 'published') {
+            auditWriter.write(
+              deps.auditEvents.preRuntimeFailed,
+              'stage=child_exit',
+              `result=${published.kind}`,
+              `evidence=${published.evidenceId}`,
+            );
+          }
+        } catch (error) {
+          try {
+            auditWriter.write(
+              deps.auditEvents.preRuntimeFailed,
+              'stage=child_exit',
+              'result=threw',
+              `reason=${formatErr(error)}`,
+            );
+          } catch (auditError) {
+            console.error(`[daemon] child exit audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel during shutdown.
+          }
+        }
+      }
       try {
         await shutdown.completion;
       } catch (error) {

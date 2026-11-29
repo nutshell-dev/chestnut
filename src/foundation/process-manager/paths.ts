@@ -11,6 +11,9 @@ export const OPERATIONS_DIR_NAME = 'operations';
 /** Child arrival inputs handed to PM before business assembly. */
 export const ARRIVALS_DIR_NAME = 'arrivals';
 
+/** Immutable child exit inputs; never an authorization to retire. */
+export const EXITS_DIR_NAME = 'exits';
+
 export function getProcessStatusDir(daemonDir: string): string {
   return path.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
 }
@@ -21,4 +24,8 @@ export function getOperationsDir(daemonDir: string): string {
 
 export function getArrivalsDir(daemonDir: string): string {
   return path.join(getProcessStatusDir(daemonDir), ARRIVALS_DIR_NAME);
+}
+
+export function getExitsDir(daemonDir: string): string {
+  return path.join(getProcessStatusDir(daemonDir), EXITS_DIR_NAME);
 }

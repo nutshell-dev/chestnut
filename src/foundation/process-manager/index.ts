@@ -55,6 +55,9 @@ export type {
   ChildAdmissionOutcome,
   ChildAdmissionStage,
 } from './child-admission.js';
+// phase 2280 B04: child exit input（不取操作权、不改变 generation 目录）
+export { publishChildExit, readChildExits } from './child-exit.js';
+export type { ChildExitFact, ChildExitOutcome } from './child-exit.js';
 export { signalCleanStop, clearCleanStop, hasCleanStopIntent } from './signal-clean-stop.js';
 
 export { getActiveDir, PID_FILE, PROCESS_GENERATION_ENV } from './generation.js';
