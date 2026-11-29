@@ -18,7 +18,7 @@ import {
   observationError,
   observationUnavailableReason,
 } from './process-reference.js';
-import type { ProcessInfo, ProcessTarget, ProcessUnavailableReason } from './types.js';
+import type { ProcessTarget, ProcessUnavailableReason } from './types.js';
 
 export type ProcessTargetObservation =
   | { kind: 'alive'; startTime?: ProcessStartTime; evidence: ProcessEvidence }
@@ -38,11 +38,6 @@ export interface ProcessTerminationOptions {
   graceMs?: number;
   confirmMs?: number;
   pollIntervalMs?: number;
-  /** Revalidate evidence immediately before each signal; requires a start-time identity. */
-  beforeSignal?: (
-    target: ProcessTarget,
-    signal: 'TERM' | 'KILL',
-  ) => Promise<ProcessTargetObservation>;
 }
 
 export type ProcessTerminationOutcome =
@@ -314,24 +309,6 @@ export async function terminateProcessTarget(
       throw error;
     }
   };
-  const verifyBeforeSignal = async (
-    value: 'TERM' | 'KILL',
-  ): Promise<ProcessTargetObservation | undefined> => {
-    const beforeSignal = options.beforeSignal;
-    if (beforeSignal === undefined) return undefined;
-    let recheck: ProcessTargetObservation;
-    try {
-      recheck = await beforeSignal(target, value);
-    } catch (error) {
-      recheck = unknownFromError(error, encodeProcessEvidence(Date.now(), [{
-        operation: 'before_signal', outcome: 'throw', signal: value, target, error,
-      }]));
-    }
-    lastEvidence = recheck.evidence;
-    if (recheck.kind !== 'alive') return recheck;
-    // No await between this final identity check and the synchronous signal send.
-    return observe();
-  };
   const waitGone = async (
     budgetMs: number,
   ): Promise<ProcessTargetObservation | undefined> => {
@@ -346,17 +323,6 @@ export async function terminateProcessTarget(
     }
   };
 
-  if (options.beforeSignal !== undefined && target.startTime === undefined) {
-    const invalid: ProcessTargetObservation = {
-      kind: 'unknown', reason: 'incomplete_data',
-      evidence: encodeProcessEvidence(Date.now(), [{
-        operation: 'before_signal', outcome: 'start_time_required', target,
-      }]),
-    };
-    lastEvidence = invalid.evidence;
-    return indeterminate('observe', invalid);
-  }
-
   // Plain legacy targets preserve the old fire-then-probe test seam. An argv
   // identity always requires a safe pre-signal observation, including adapters.
   if (adapters.legacyProbe === undefined || target.argvToken !== undefined) {
@@ -365,16 +331,6 @@ export async function terminateProcessTarget(
       return { kind: 'gone', via: 'already_gone', termSent, killSent, evidence: initial.evidence };
     }
     if (initial.kind === 'unknown') return indeterminate('observe', initial);
-  }
-
-  if (options.beforeSignal !== undefined) {
-    const beforeTerm = await verifyBeforeSignal('TERM');
-    if (beforeTerm?.kind === 'gone') {
-      return {
-        kind: 'gone', via: 'already_gone', termSent, killSent, evidence: beforeTerm.evidence,
-      };
-    }
-    if (beforeTerm?.kind === 'unknown') return indeterminate('sigterm', beforeTerm);
   }
 
   try {
@@ -392,14 +348,6 @@ export async function terminateProcessTarget(
     return { kind: 'gone', via: 'sigterm', termSent, killSent, evidence: afterTerm.evidence };
   }
   if (afterTerm?.kind === 'unknown') return indeterminate('observe', afterTerm);
-
-  if (options.beforeSignal !== undefined) {
-    const beforeKill = await verifyBeforeSignal('KILL');
-    if (beforeKill?.kind === 'gone') {
-      return { kind: 'gone', via: 'sigterm', termSent, killSent, evidence: beforeKill.evidence };
-    }
-    if (beforeKill?.kind === 'unknown') return indeterminate('sigkill', beforeKill);
-  }
 
   try {
     if (send('KILL') === 'gone') {
@@ -419,101 +367,7 @@ export async function terminateProcessTarget(
   return { kind: 'still_alive', termSent, killSent, evidence: lastEvidence };
 }
 
-export type ProcessMatchCleanupOutcome =
-  | { kind: 'clear'; terminated: number; pids: number[]; skipped: number[] }
-  | { kind: 'not_needed'; skipped: number[] }
-  | {
-      kind: 'blocked';
-      stage: 'enumerate' | 'signal' | 'verify';
-      error: unknown;
-      pids: number[];
-    };
-
-export interface ProcessMatchCleanupOptions {
-  pattern: string;
-  /** Legacy single-token match; structured callers should provide requiredArgvTokens. */
-  requiredArgvToken: string;
-  /** Complete literal argv tokens that must all match; no shell parsing or substring guesses. */
-  requiredArgvTokens?: readonly string[];
-  excludePid?: number;
-  graceMs?: number;
-  list: () => ProcessInfo[] | Promise<ProcessInfo[]>;
-  signal?: (pid: number, signal: 'TERM' | 'KILL') => void;
-}
-
 /** Match a daemon-dir-style token in L1; callers never split ps command text. */
 export function processCommandContainsToken(command: string, token: string): boolean {
   return commandContainsToken(command, token);
-}
-
-/**
- * Terminate exact argv-token matches and verify those same PID/token identities
- * disappeared. Missing command evidence is blocked, not silently treated as a
- * non-match. A reused PID with different argv is no longer the original match.
- */
-export async function terminateMatchingProcesses(
-  options: ProcessMatchCleanupOptions,
-): Promise<ProcessMatchCleanupOutcome> {
-  const signal = options.signal ?? kill;
-  const requiredTokens = options.requiredArgvTokens ?? [options.requiredArgvToken];
-  const matches = (command: string): boolean => requiredTokens.every(token =>
-    processCommandContainsToken(command, token));
-  let processes: ProcessInfo[];
-  try {
-    processes = await options.list();
-  } catch (error) {
-    // silent: enumeration failure is returned with its original error evidence.
-    return { kind: 'blocked', stage: 'enumerate', error, pids: [] };
-  }
-
-  const candidates: number[] = [];
-  const skipped: number[] = [];
-  for (const proc of processes) {
-    if (proc.pid === options.excludePid) continue;
-    if (!proc.command) {
-      return {
-        kind: 'blocked', stage: 'enumerate', pids: [proc.pid],
-        error: new Error(`argv evidence unavailable for pid ${proc.pid}`),
-      };
-    }
-    if (!matches(proc.command)) {
-      skipped.push(proc.pid);
-      continue;
-    }
-    candidates.push(proc.pid);
-    try {
-      signal(proc.pid, 'TERM');
-    } catch (error) {
-      // silent: signal failure is returned with candidate and original error evidence.
-      return { kind: 'blocked', stage: 'signal', error, pids: candidates };
-    }
-  }
-  if (candidates.length === 0) return { kind: 'not_needed', skipped };
-
-  await sleep(options.graceMs ?? DEFAULT_TERMINATION_GRACE_MS);
-  let remaining: ProcessInfo[];
-  try {
-    remaining = await options.list();
-  } catch (error) {
-    // silent: verification failure is returned with candidate and original error evidence.
-    return { kind: 'blocked', stage: 'verify', error, pids: candidates };
-  }
-  for (const proc of remaining) {
-    if (candidates.includes(proc.pid) && !proc.command) {
-      return {
-        kind: 'blocked', stage: 'verify', pids: [proc.pid],
-        error: new Error(`argv verification unavailable for pid ${proc.pid}`),
-      };
-    }
-  }
-  const survived = remaining
-    .filter(proc => candidates.includes(proc.pid) && matches(proc.command))
-    .map(proc => proc.pid);
-  if (survived.length > 0) {
-    return {
-      kind: 'blocked', stage: 'verify', pids: survived,
-      error: new Error(`matching processes still alive after SIGTERM: ${survived.join(', ')}`),
-    };
-  }
-  return { kind: 'clear', terminated: candidates.length, pids: candidates, skipped };
 }

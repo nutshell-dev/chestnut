@@ -85,12 +85,9 @@ export {
   observeProcessTarget,
   observeProcessTargetWithLegacyProbeForTest,
   processCommandContainsToken,
-  terminateMatchingProcesses,
   terminateProcessTarget,
 } from './process-target.js';
 export type {
-  ProcessMatchCleanupOptions,
-  ProcessMatchCleanupOutcome,
   ProcessTargetCapture,
   ProcessTargetObservation,
   ProcessTerminationAdapters,
