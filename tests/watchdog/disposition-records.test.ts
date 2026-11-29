@@ -10,6 +10,7 @@ import type {
   TerminationStep,
 } from '../../src/foundation/process-exec/index.js';
 import {
+  digestWatchdogRecord,
   getWatchdogFinalPath,
   getWatchdogRequestPath,
   getWatchdogStepPath,
@@ -115,6 +116,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   if (tempDir !== undefined) await cleanupTempDir(tempDir);
   tempDir = undefined;
@@ -257,5 +259,232 @@ describe('phase 2280 B07: watchdog disposition records', () => {
     );
     expect(faultReceipt).toMatchObject({ kind: 'blocked', stage: 'records' });
     expect(faultAdvance).not.toHaveBeenCalled();
+  });
+
+  it('resumes the persisted request and target after an interruption without a second begin', async () => {
+    const fileSystem = new NodeFileSystem({ baseDir: tempDir! });
+    const captured = makeProcessRefCaptureForTest(7401, 'Tue Nov 10 13:27:59 2026');
+    const begin = vi.fn(() => progress('cp-1', { kind: 'advance' }));
+    const interrupted = vi.fn(async () => { throw new Error('synthetic interruption'); });
+
+    await expect(driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      { begin, advance: interrupted, sleep: async () => {}, inspectDeps: probeDeps('alive') },
+    )).rejects.toThrow('synthetic interruption');
+
+    const requestPath = getWatchdogRequestPath(REQUEST_ID);
+    const targetPath = getWatchdogTargetPath(REQUEST_ID, TARGET_ID, ATTEMPT_ID);
+    const stepPath = getWatchdogStepPath(REQUEST_ID, TARGET_ID, ATTEMPT_ID, 1);
+    const originalRequest = fileSystem.readSync(requestPath);
+    const originalTarget = fileSystem.readSync(targetPath);
+    const originalStep = fileSystem.readSync(stepPath);
+
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-30T12:00:00.000Z'));
+    const recover = vi.fn(async () => complete('cp-2', 'gone'));
+    const secondBegin = vi.fn();
+    const resumed = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      { begin: secondBegin, advance: recover, sleep: async () => {}, inspectDeps: probeDeps('alive') },
+    );
+
+    expect(resumed).toMatchObject({ kind: 'complete', outcome: 'gone', steps: 2 });
+    expect(secondBegin).not.toHaveBeenCalled();
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(recover).toHaveBeenCalledWith({ kind: 'recover', stored: 'cp-1' });
+    expect(fileSystem.readSync(requestPath)).toBe(originalRequest);
+    expect(fileSystem.readSync(targetPath)).toBe(originalTarget);
+    expect(fileSystem.readSync(stepPath)).toBe(originalStep);
+
+    const terminalBegin = vi.fn();
+    const terminalAdvance = vi.fn();
+    const again = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      {
+        begin: terminalBegin,
+        advance: terminalAdvance,
+        sleep: async () => {},
+        inspectDeps: probeDeps('alive'),
+      },
+    );
+    expect(again).toMatchObject({ kind: 'complete', outcome: 'gone' });
+    expect(terminalBegin).not.toHaveBeenCalled();
+    expect(terminalAdvance).not.toHaveBeenCalled();
+  });
+
+  it('blocks a reused request id for a different action and preserves the original records', async () => {
+    const fileSystem = new NodeFileSystem({ baseDir: tempDir! });
+    const captured = makeProcessRefCaptureForTest(7411, 'Tue Nov 10 13:27:59 2026');
+    const completedOnce = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      {
+        begin: () => progress('cp-1', { kind: 'advance' }),
+        advance: async () => complete('cp-2', 'gone'),
+        sleep: async () => {},
+        inspectDeps: probeDeps('alive'),
+      },
+    );
+    expect(completedOnce.kind).toBe('complete');
+
+    const requestPath = getWatchdogRequestPath(REQUEST_ID);
+    const originalRequest = fileSystem.readSync(requestPath);
+    const begin = vi.fn();
+    const advance = vi.fn();
+    const conflicting = await driveWatchdogDisposition(
+      fileSystem,
+      { ...targetInput(captured.value), cause: 'orphan_sweep' },
+      { begin, advance, sleep: async () => {}, inspectDeps: probeDeps('alive') },
+    );
+
+    expect(conflicting).toMatchObject({ kind: 'blocked', stage: 'records' });
+    expect(conflicting.evidenceId).toContain('request_identity_conflict:cause');
+    expect(begin).not.toHaveBeenCalled();
+    expect(advance).not.toHaveBeenCalled();
+    expect(fileSystem.readSync(requestPath)).toBe(originalRequest);
+  });
+
+  it('blocks a step chain with a missing seq and keeps every surviving record', async () => {
+    const fileSystem = new NodeFileSystem({ baseDir: tempDir! });
+    const publishStep = (seq: number, previousDigest: string | null) => {
+      const stepPath = getWatchdogStepPath(REQUEST_ID, TARGET_ID, ATTEMPT_ID, seq);
+      const result = publishWatchdogRecord(fileSystem, stepPath, {
+        version: 1,
+        kind: 'step',
+        requestId: REQUEST_ID,
+        targetId: TARGET_ID,
+        attemptId: ATTEMPT_ID,
+        seq,
+        workspaceRoot: WORKSPACE_ROOT,
+        watchdogGenerationId: GENERATION_ID,
+        returnKind: 'progress',
+        checkpoint: `cp-${seq}`,
+        evidence: evidence(`cp-${seq}`),
+        previousDigest,
+        createdAt: '2026-11-29T00:00:00.000Z',
+      });
+      expect(result.kind).toBe('durable');
+      return { path: stepPath, content: fileSystem.readSync(stepPath) };
+    };
+    const first = publishStep(1, null);
+    const second = publishStep(2, digestWatchdogRecord(first.content));
+    const third = publishStep(3, digestWatchdogRecord(second.content));
+    fileSystem.deleteSync(second.path);
+
+    const captured = makeProcessRefCaptureForTest(7412, 'Tue Nov 10 13:27:59 2026');
+    const begin = vi.fn();
+    const advance = vi.fn();
+    const receipt = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      { begin, advance, sleep: async () => {}, inspectDeps: probeDeps('alive') },
+    );
+
+    expect(receipt).toMatchObject({ kind: 'blocked', stage: 'records' });
+    expect(receipt.evidenceId).toContain('step_records_malformed');
+    expect(begin).not.toHaveBeenCalled();
+    expect(advance).not.toHaveBeenCalled();
+    expect(fileSystem.readSync(first.path)).toBe(first.content);
+    expect(fileSystem.readSync(third.path)).toBe(third.content);
+  });
+
+  it('blocks a broken previous-digest chain without rewriting the records', async () => {
+    const fileSystem = new NodeFileSystem({ baseDir: tempDir! });
+    const firstPath = getWatchdogStepPath(REQUEST_ID, TARGET_ID, ATTEMPT_ID, 1);
+    const secondPath = getWatchdogStepPath(REQUEST_ID, TARGET_ID, ATTEMPT_ID, 2);
+    const base = {
+      version: 1 as const,
+      kind: 'step' as const,
+      requestId: REQUEST_ID,
+      targetId: TARGET_ID,
+      attemptId: ATTEMPT_ID,
+      workspaceRoot: WORKSPACE_ROOT,
+      watchdogGenerationId: GENERATION_ID,
+      returnKind: 'progress' as const,
+      evidence: evidence('cp'),
+      createdAt: '2026-11-29T00:00:00.000Z',
+    };
+    expect(publishWatchdogRecord(fileSystem, firstPath, {
+      ...base, seq: 1, checkpoint: 'cp-1', previousDigest: null,
+    }).kind).toBe('durable');
+    expect(publishWatchdogRecord(fileSystem, secondPath, {
+      ...base, seq: 2, checkpoint: 'cp-2', previousDigest: 'sha256:deadbeef',
+    }).kind).toBe('durable');
+    const firstContent = fileSystem.readSync(firstPath);
+    const secondContent = fileSystem.readSync(secondPath);
+
+    const captured = makeProcessRefCaptureForTest(7413, 'Tue Nov 10 13:27:59 2026');
+    const begin = vi.fn();
+    const advance = vi.fn();
+    const receipt = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      { begin, advance, sleep: async () => {}, inspectDeps: probeDeps('alive') },
+    );
+
+    expect(receipt).toMatchObject({ kind: 'blocked', stage: 'records' });
+    expect(receipt.evidenceId).toContain('step_records_malformed');
+    expect(begin).not.toHaveBeenCalled();
+    expect(advance).not.toHaveBeenCalled();
+    expect(fileSystem.readSync(firstPath)).toBe(firstContent);
+    expect(fileSystem.readSync(secondPath)).toBe(secondContent);
+  });
+
+  it('blocks on durability-unknown originals and later resumes only the original operation', async () => {
+    const fileSystem = new NodeFileSystem({ baseDir: tempDir! });
+    const captured = makeProcessRefCaptureForTest(7414, 'Tue Nov 10 13:27:59 2026');
+    await expect(driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      {
+        begin: () => progress('cp-1', { kind: 'advance' }),
+        advance: async () => { throw new Error('synthetic interruption'); },
+        sleep: async () => {},
+        inspectDeps: probeDeps('alive'),
+      },
+    )).rejects.toThrow('synthetic interruption');
+
+    class SyncFaultFs extends NodeFileSystem {
+      override syncSync(_path: string): void {
+        throw Object.assign(new Error('synthetic directory fsync failure'), { code: 'EIO' });
+      }
+    }
+    const faulty = new SyncFaultFs({ baseDir: tempDir! });
+    const blockedBegin = vi.fn();
+    const blockedAdvance = vi.fn();
+    const blocked = await driveWatchdogDisposition(
+      faulty,
+      targetInput(captured.value),
+      {
+        begin: blockedBegin,
+        advance: blockedAdvance,
+        sleep: async () => {},
+        inspectDeps: probeDeps('alive'),
+      },
+    );
+
+    expect(blocked).toMatchObject({ kind: 'blocked', stage: 'records' });
+    expect(blocked.evidenceId).toContain('request_record_not_durable');
+    expect(blockedBegin).not.toHaveBeenCalled();
+    expect(blockedAdvance).not.toHaveBeenCalled();
+
+    const recover = vi.fn(async () => complete('cp-2', 'gone'));
+    const secondBegin = vi.fn();
+    const resumed = await driveWatchdogDisposition(
+      fileSystem,
+      targetInput(captured.value),
+      {
+        begin: secondBegin,
+        advance: recover,
+        sleep: async () => {},
+        inspectDeps: probeDeps('alive'),
+      },
+    );
+    expect(resumed.kind).toBe('complete');
+    expect(secondBegin).not.toHaveBeenCalled();
+    expect(recover).toHaveBeenCalledTimes(1);
   });
 });
