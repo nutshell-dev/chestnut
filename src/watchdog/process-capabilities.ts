@@ -1,18 +1,14 @@
 /** Internal Watchdog ↔ ProcessExec typed capability boundary. */
 import {
-  kill as defaultKill,
   decodeProcessRef,
   inspectProcessRef,
   observeProcessTarget,
-  terminateProcessTarget,
   type ProcessEvidence,
   type ProcessRef,
   type ProcessRefDecode,
   type ProcessRefObservation,
   type ProcessTarget,
   type ProcessTargetObservation,
-  type ProcessTerminationOptions,
-  type ProcessTerminationOutcome,
 } from '../foundation/process-exec/index.js';
 import { WATCHDOG_AUDIT_EVENTS } from './audit-events.js';
 import { getAuditWriter } from './watchdog-context.js';
@@ -201,17 +197,3 @@ export class WatchdogProcessObservationError extends Error {
   }
 }
 
-/** Watchdog supplies timing policy; ProcessExec owns signals and confirmation. */
-export function terminateWatchdogProcess(
-  target: ProcessTarget,
-  options: ProcessTerminationOptions,
-  deps?: WatchdogProcessDeps,
-): Promise<ProcessTerminationOutcome> {
-  return deps?.terminateProcessTarget?.(target, options)
-    ?? terminateProcessTarget(target, options, {
-      signal: deps?.kill ?? defaultKill,
-      ...(deps?.observeProcessTarget !== undefined
-        ? { observeTarget: deps.observeProcessTarget }
-        : {}),
-    });
-}

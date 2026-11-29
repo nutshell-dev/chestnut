@@ -105,7 +105,7 @@ async function stopCommandWithAudit(
       WATCHDOG_AUDIT_EVENTS.STOP_CONFIRM_FAILED,
       `pid=${pid}`,
       'stage=confirm',
-      `evidence=${JSON.stringify(outcome.outcome.evidence)}`,
+      `evidence=${outcome.receipt.evidenceId}`,
     );
     throw new CliError(`Watchdog stop was not confirmed (PID: ${pid})`, 1);
   }
@@ -132,7 +132,7 @@ async function stopCommandWithAudit(
       `pid=${pid ?? 'unknown'}`,
       `stage=${outcome.stage}`,
       `error=${formatErr(error)}`,
-      ...(outcome.outcome ? [`evidence=${JSON.stringify(outcome.outcome.evidence)}`] : []),
+      ...(outcome.receipt ? [`evidence=${outcome.receipt.evidenceId}`] : []),
     );
   }
   throw new CliError(

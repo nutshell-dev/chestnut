@@ -487,49 +487,37 @@ describe('stopCommand', () => {
     logSpy.mockRestore();
   });
 
-  it('sends SIGTERM to running watchdog', async () => {
+  it('does not signal a legacy live owner identity', async () => {
     const chestnutDir = path.join(tmpDir, '.chestnut');
     const pidFile = path.join(chestnutDir, 'watchdog.pid');
     const root = process.env.CHESTNUT_ROOT ?? process.cwd();
     fs.writeFileSync(pidFile, JSON.stringify({ pid: FAKE_LIVE_PID_ALT, root }));
 
-    const killSpy = vi.spyOn(process, 'kill')
-      .mockImplementationOnce(() => true)   // first call: kill(pid, 0) → alive check
-      .mockImplementationOnce(() => true)   // second call: kill(pid, 'SIGTERM')
-      .mockImplementation(() => { throw new Error('ESRCH'); }); // subsequent 0-checks → dead
-
-    let observations = 0;
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
-    await stopCommand(fsFactory, {
+    await expect(stopCommand(fsFactory, {
       inspectProcessRef: () => ({ kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] } }),
-      observeProcessTarget: () => {
-        observations++;
-        return observations === 1
-          ? { kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] } }
-          : { kind: 'gone', reason: 'absent', evidence: { version: 1, atMs: 0, facts: [] } };
-      },
-    });
+    })).rejects.toThrow(/stop was not confirmed/);
 
-    expect(killSpy).toHaveBeenCalledWith(FAKE_LIVE_PID_ALT, 'SIGTERM');
+    expect(killSpy).not.toHaveBeenCalledWith(FAKE_LIVE_PID_ALT, 'SIGTERM');
+    expect(logSpy).not.toHaveBeenCalledWith('Watchdog stopped');
+    expect(fs.existsSync(pidFile)).toBe(true);
     logSpy.mockRestore();
   });
 
-  it('reports failure if SIGTERM send throws', async () => {
+  it('keeps the legacy evidence when a live legacy owner cannot be stopped stepwise', async () => {
     const chestnutDir = path.join(tmpDir, '.chestnut');
     const pidFile = path.join(chestnutDir, 'watchdog.pid');
     const root = process.env.CHESTNUT_ROOT ?? process.cwd();
     fs.writeFileSync(pidFile, JSON.stringify({ pid: FAKE_LIVE_PID_ALT, root }));
 
-    vi.spyOn(process, 'kill')
-      .mockImplementationOnce(() => true)           // inspectWatchdogLivenessForCli kill(0)
-      .mockImplementationOnce(() => { throw new Error('EPERM'); });  // SIGTERM fails
+    vi.spyOn(process, 'kill').mockImplementation(() => true);
 
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     await expect(stopCommand(fsFactory, {
       inspectProcessRef: () => ({ kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] } }),
       observeProcessTarget: () => ({ kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] } }),
     })).rejects.toThrow(/stop was not confirmed/);
-    expect(logSpy).toHaveBeenCalledWith(expect.stringMatching(/Failed to send SIG(?:TERM|KILL)/), expect.anything());
     expect(logSpy).not.toHaveBeenCalledWith('Watchdog stopped');
     expect(fs.existsSync(pidFile)).toBe(true);
     logSpy.mockRestore();

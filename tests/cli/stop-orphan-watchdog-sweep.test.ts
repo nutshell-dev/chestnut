@@ -20,6 +20,7 @@ const mockKill = vi.hoisted(() => vi.fn());
 const mockIsAlive = vi.hoisted(() => vi.fn());
 const mockLivePids = vi.hoisted(() => new Set<number>());
 const mockStopWatchdog = vi.hoisted(() => vi.fn());
+const mockSweepOrphanWatchdogs = vi.hoisted(() => vi.fn());
 const mockMotionStop = vi.hoisted(() => vi.fn());
 const mockClawStop = vi.hoisted(() => vi.fn());
 // phase 1879 Step D: stop.ts audit 创建经 actionAuditFor（无 scope 回落 createDirContext）——
@@ -65,6 +66,9 @@ vi.mock('../../src/cli/commands/motion.js', () => ({
 
 vi.mock('../../src/watchdog/watchdog-control.js', () => ({
   stopWatchdog: mockStopWatchdog,
+}));
+vi.mock('../../src/watchdog/orphan-sweep.js', () => ({
+  sweepOrphanWatchdogs: mockSweepOrphanWatchdogs,
 }));
 
 vi.mock('../../src/foundation/process-manager/factories.js', () => ({
@@ -152,63 +156,48 @@ describe('stop — orphan watchdog sweep (phase 1269 sub-4)', () => {
     mockFindProcesses.mockReset().mockReturnValue([]);
     mockFindProcessesAsync.mockReset().mockResolvedValue([]);
     mockStopWatchdog.mockReset().mockResolvedValue({ kind: 'not_running', reason: 'no_process' });
+    mockSweepOrphanWatchdogs.mockReset().mockResolvedValue({
+      kind: 'clear', killed: [], skipped: [], failures: [],
+    });
     mockMotionStop.mockReset().mockResolvedValue({ kind: 'stopped', pid: 12345, via: 'already_dead' });
     mockClawStop.mockReset().mockResolvedValue({ kind: 'stopped', pid: 12345, via: 'already_dead' });
     mockIsAlive.mockImplementation((pid: number) => mockLivePids.has(pid));
     mockKill.mockImplementation((pid: number) => { mockLivePids.delete(pid); });
   });
 
-  it('stopAllCommand sweeps orphan watchdogs + audits ORPHAN_SWEEP_KILLED', async () => {
-    mockFindProcesses.mockReturnValue([]);
-    mockFindProcessesAsync.mockResolvedValue([1111, 2222]);
-    [1111, 2222].forEach(pid => mockLivePids.add(pid));
-    mockCreateDirContext.mockReturnValue({ fs: {}, audit: { write: mockAuditState.write } });
+  it('stopAllCommand runs the owner-record sweep and keeps going on a clear result', async () => {
+    mockSweepOrphanWatchdogs.mockResolvedValue({
+      kind: 'clear', killed: [1111, 2222], skipped: [], failures: [],
+    });
 
-    await stopAllCommand(stopDeps, { kill: mockKill, isAlive: mockIsAlive });
+    await stopAllCommand(stopDeps);
 
-    const sweepEvents = mockAuditState.events.filter(e => e[0] === WATCHDOG_AUDIT_EVENTS.ORPHAN_SWEEP_KILLED);
-    expect(sweepEvents).toHaveLength(1);
-    expect(sweepEvents[0]).toEqual(
-      expect.arrayContaining([
-        WATCHDOG_AUDIT_EVENTS.ORPHAN_SWEEP_KILLED,
-        'count=2',
-        'pids=1111,2222',
-        'kept=none',
-      ]),
-    );
+    expect(mockSweepOrphanWatchdogs).toHaveBeenCalledTimes(1);
+    expect(mockMotionStop).toHaveBeenCalledTimes(1);
   });
 
-  it('continues sweep and read-only discovery but blocks downstream after Watchdog fails', async () => {
+  it('continues the sweep but blocks downstream after Watchdog fails', async () => {
     const sentinel = new Error('watchdog stop sentinel');
     mockStopWatchdog.mockRejectedValueOnce(sentinel);
-    mockFindProcessesAsync.mockResolvedValue([1111]);
-    mockFindProcesses.mockReturnValue([2222]);
-    mockLivePids.add(1111);
-    const terminateTarget = vi.fn();
 
-    await expect(stopAllCommand(stopDeps, {
-      kill: mockKill,
-      isAlive: mockIsAlive,
-      terminateTarget,
-    })).rejects.toThrow(/downstream blocked/);
+    await expect(stopAllCommand(stopDeps)).rejects.toThrow(/downstream blocked/);
 
-    expect(mockFindProcessesAsync).toHaveBeenCalled();
-    expect(mockFindProcesses).toHaveBeenCalled();
-    expect(mockKill).toHaveBeenCalledWith(1111, 'TERM');
+    expect(mockSweepOrphanWatchdogs).toHaveBeenCalledTimes(1);
     expect(mockMotionStop).not.toHaveBeenCalled();
     expect(mockClawStop).not.toHaveBeenCalled();
-    expect(terminateTarget).not.toHaveBeenCalled();
   });
 
-  it('blocks Motion, claws, and orphan termination when sweep is unconfirmed', async () => {
-    mockFindProcessesAsync.mockRejectedValueOnce(new Error('watchdog process list unavailable'));
-    mockFindProcesses.mockReturnValue([2222]);
-    const terminateTarget = vi.fn();
+  it('blocks Motion and claws when sweep reports unconfirmed failures', async () => {
+    mockSweepOrphanWatchdogs.mockResolvedValue({
+      kind: 'partial',
+      killed: [],
+      skipped: [],
+      failures: [{ stage: 'find', error: new Error('watchdog process list unavailable') }],
+    });
 
-    await expect(stopAllCommand(stopDeps, { terminateTarget })).rejects.toThrow(/downstream blocked/);
-    expect(mockFindProcesses).toHaveBeenCalled();
+    await expect(stopAllCommand(stopDeps)).rejects.toThrow(/downstream blocked/);
+    expect(mockSweepOrphanWatchdogs).toHaveBeenCalledTimes(1);
     expect(mockMotionStop).not.toHaveBeenCalled();
     expect(mockClawStop).not.toHaveBeenCalled();
-    expect(terminateTarget).not.toHaveBeenCalled();
   });
 });
