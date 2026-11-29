@@ -55,6 +55,13 @@ describe('Phase 2207: shared explicit LLM setup boundary', () => {
     expect(source.slice(start, end)).not.toMatch(/\bPRESETS\b|\bpresetId\b|migrateLegacyProviderConfig/);
   });
 
+  it('OpenAI/Grok 协议选择由 L1 setup capability 提供，CLI 不持有目录协议副本', () => {
+    const source = read('src/cli/setup-provider-catalog.ts');
+    expect(source).toContain('resolveOpenAICompatibleSetup');
+    expect(source).not.toContain('catalogApiFormat');
+    expect(read('src/core/llm-configuration/preset-migration.ts')).not.toContain('llmProviderCatalog');
+  });
+
   it('L4 migration owner 保留且正常 setup 不导入它', () => {
     const migration = 'src/core/llm-configuration/preset-migration.ts';
     expect(fs.existsSync(path.join(ROOT, migration))).toBe(true);

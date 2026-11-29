@@ -107,7 +107,6 @@ export const PRESETS: Record<string, ProviderPreset> = {
     defaultModel: 'gpt-4o',
     envVar: 'OPENAI_API_KEY',
     piAiProvider: 'openai',
-    catalogApiFormat: 'openai-responses',
     // Phase 1979: reasoning 默认 max（gpt-4o 等 catalog reasoning:false 时由 resolve 跳过）
     thinkingDefaults: { reasoningEffort: 'max' },
   },
@@ -191,7 +190,6 @@ export const PRESETS: Record<string, ProviderPreset> = {
     defaultModel: 'grok-4',
     envVar: 'XAI_API_KEY',
     piAiProvider: 'xai',
-    catalogApiFormat: 'openai-responses',
     thinkingDefaults: { reasoningEffort: 'max' },
   },
   'openrouter': {

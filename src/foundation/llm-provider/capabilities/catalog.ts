@@ -27,6 +27,11 @@ export type {
   CatalogConnectionCandidateInput,
   PersistedConnectionCandidate,
 } from '../catalog-strategy.js';
+export { resolveOpenAICompatibleSetup } from '../openai-connection-policy.js';
+export type {
+  OpenAIProtocolSelection,
+  OpenAISetupSelection,
+} from '../openai-connection-policy.js';
 export { catalogProviderLoginMetadata } from '../provider-login-metadata.js';
 export type { CatalogProviderLoginMetadata } from '../provider-login-metadata.js';
 export {

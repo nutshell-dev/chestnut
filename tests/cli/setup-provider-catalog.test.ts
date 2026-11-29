@@ -19,17 +19,39 @@ describe('SETUP_PROVIDER_CATALOG', () => {
     expect(SETUP_PROVIDER_CATALOG).toHaveLength(10);
   });
 
-  it('每个 fixed descriptor 直接携带显式身份、协议、端点、模型和认证', () => {
+  it('fixed descriptor 携带身份、端点、模型和认证，OpenAI/Grok 不复制目录协议', () => {
     for (const id of FIXED_METHODS) {
       const choice = findSetupProvider(id)!;
       expect(choice.providerId, id).toBeTruthy();
-      expect(choice.apiFormat, id).toBeTruthy();
       expect(choice.defaultBaseUrl, id).toBeTruthy();
       expect(choice.defaultModel, id).toBeTruthy();
       expect(choice.authProfile, id).toBe('api_key');
       expect(choice.envVar, id).toBeTruthy();
       expect(choice).not.toHaveProperty('preset');
       expect(choice).not.toHaveProperty('presetId');
+      if (id === 'openai' || id === 'grok') {
+        expect(choice).not.toHaveProperty('apiFormat');
+        expect(choice).not.toHaveProperty('catalogApiFormat');
+      } else {
+        expect(choice.apiFormat, id).toBeTruthy();
+      }
+    }
+  });
+
+  it('OpenAI/Grok 最终文档从 L1 获得目录内外的身份和协议', () => {
+    for (const testCase of [
+      { id: 'openai', model: 'gpt-4o', providerId: 'openai', apiFormat: 'openai-responses' },
+      { id: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', apiFormat: 'openai' },
+      { id: 'grok', model: 'grok-4', providerId: 'custom:grok', apiFormat: 'openai' },
+      { id: 'grok', model: 'grok-4.7', providerId: 'xai', apiFormat: 'openai-responses' },
+    ] as const) {
+      const choice = findSetupProvider(testCase.id)!;
+      const input = createExplicitSetupDraft(choice, { model: testCase.model, apiKey: 'synthetic-key' });
+      expect(makeExplicitSetupDraft(input).provider).toMatchObject({
+        provider_id: testCase.providerId,
+        api_format: testCase.apiFormat,
+        model: testCase.model,
+      });
     }
   });
 
