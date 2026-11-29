@@ -14,6 +14,7 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
 export const SCHEMA_VERSION = 1;
@@ -706,11 +707,15 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
       return null;
     }
   };
-  const presteps = ['install', 'build', 'static', 'tooling'].map(name => ({
-    name,
-    exitCode: readExitCode(name),
-    logPresent: fs.existsSync(path.join(rootDir, `${name}.log`)),
-  }));
+  const presteps = ['install', 'build', 'static', 'tooling'].map(name => {
+    const logPath = path.join(rootDir, `${name}.log`);
+    const exitPath = path.join(rootDir, `${name}.exit-code`);
+    const logPresent = fs.existsSync(logPath);
+    const exitPresent = fs.existsSync(exitPath);
+    if (!logPresent) errors.push({ label: 'prestep-missing', error: `${name}.log` });
+    if (!exitPresent) errors.push({ label: 'prestep-missing', error: `${name}.exit-code` });
+    return { name, exitCode: readExitCode(name), logPresent, exitPresent };
+  });
 
   const metadata = {
     schemaVersion: SCHEMA_VERSION,
@@ -740,11 +745,12 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
 
   const walked = walkTree(rootDir);
   const entries = walked.entries.filter(entry => !ROOT_MANIFEST_EXCLUDES.has(entry.path));
+  const allErrors = [...errors, ...walked.errors];
   const files = {
     schemaVersion: SCHEMA_VERSION,
     sealedAt: nowIso(),
-    complete: errors.length === 0 && walked.errors.length === 0,
-    errors: [...walked.errors, ...errors],
+    complete: allErrors.length === 0,
+    errors: allErrors,
     entries,
   };
   try {
@@ -752,12 +758,12 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
   } catch (error) {
     return {
       ok: false,
-      errors: [...errors, { label: 'files-write', error: encodeError(error) }],
+      errors: [...allErrors, { label: 'files-write', error: encodeError(error) }],
       metadataPath,
       filesPath,
     };
   }
-  return { ok: errors.length === 0, errors, metadataPath, filesPath };
+  return { ok: allErrors.length === 0, errors: allErrors, metadataPath, filesPath };
 }
 
 function decodeEncodedEvidence(parsed) {
@@ -889,7 +895,10 @@ function parseActionRecords(root) {
 
 function verifyActionEvidence(root) {
   const errors = [];
-  const { files, records } = parseActionRecords(root);
+  const { files, records, errors: parseErrors } = parseActionRecords(root);
+  for (const parseError of parseErrors) {
+    errors.push({ check: 'actions-parse', ...parseError });
+  }
   if (files.length === 0) {
     errors.push({ check: 'actions', error: `missing ${ACTIONS_FILE_SUFFIX}` });
     return { errors, records: [] };
@@ -924,22 +933,109 @@ function verifyActionEvidence(root) {
   return { errors, records };
 }
 
+function isNonNegativeSafeInteger(value) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isRelativeSafePath(value) {
+  if (typeof value !== 'string' || value.length === 0) return false;
+  if (path.isAbsolute(value)) return false;
+  const normalized = value.replaceAll('\\', '/');
+  if (normalized.includes('\\')) return false;
+  return normalized.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..');
+}
+
+function isSha256Text(value) {
+  return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+}
+
+function isRecordValue(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function collectErrorArray(value, check, label, errors) {
+  if (!Array.isArray(value)) {
+    errors.push({ check, error: `${label} must be an array` });
+    return;
+  }
+  for (const cause of value) {
+    errors.push({ check, error: `${label} entry`, cause });
+  }
+}
+
+function readRequiredJson(root, relative, check, errors) {
+  const full = path.join(root, relative);
+  try {
+    const stat = fs.lstatSync(full);
+    if (!stat.isFile()) {
+      errors.push({ check, error: `${relative} is not a regular file` });
+      return null;
+    }
+    return readJson(full);
+  } catch (error) {
+    errors.push({ check, error: `cannot read ${relative}`, cause: encodeError(error) });
+    return null;
+  }
+}
+
 function verifyFilesManifest(root) {
   const errors = [];
-  const filesPath = path.join(root, 'files.json');
   let manifest;
   try {
-    manifest = readJson(filesPath);
+    const stat = fs.lstatSync(path.join(root, 'files.json'));
+    if (!stat.isFile()) throw new Error('files.json is not a regular file');
+    manifest = readJson(path.join(root, 'files.json'));
   } catch (error) {
-    return { errors: [{ check: 'files', error: `cannot read files.json: ${String(error)}` }], manifest: null };
+    return {
+      errors: [{ check: 'files', error: 'cannot read files.json', cause: encodeError(error) }],
+      manifest: null,
+    };
   }
-  if (manifest?.schemaVersion !== SCHEMA_VERSION || !Array.isArray(manifest.entries)) {
-    return { errors: [{ check: 'files', error: 'invalid files.json schema' }], manifest };
+  if (!isRecordValue(manifest)) {
+    return { errors: [{ check: 'files', error: 'files.json must be an object' }], manifest };
   }
-  if (manifest.complete !== true) errors.push({ check: 'files', error: 'seal reported an incomplete manifest' });
-  const listed = new Map(manifest.entries.map(entry => [entry.path, entry]));
+  if (manifest.schemaVersion !== SCHEMA_VERSION) {
+    errors.push({ check: 'files', error: `schemaVersion=${manifest.schemaVersion}` });
+  }
+  if (manifest.complete !== true) {
+    errors.push({ check: 'files', error: 'seal reported an incomplete manifest' });
+  }
+  collectErrorArray(manifest.errors, 'files', 'files.errors', errors);
+  if (!Array.isArray(manifest.entries)) {
+    errors.push({ check: 'files', error: 'entries must be an array' });
+    return { errors, manifest };
+  }
+  const seen = new Set();
+  const listed = new Map();
+  for (const entry of manifest.entries) {
+    if (!isRecordValue(entry) || typeof entry.path !== 'string') {
+      errors.push({ check: 'files', error: 'invalid manifest entry' });
+      continue;
+    }
+    if (!isRelativeSafePath(entry.path)) {
+      errors.push({ check: 'files', error: `unsafe manifest path: ${entry.path}` });
+    }
+    if (seen.has(entry.path)) {
+      errors.push({ check: 'files', error: `duplicate manifest path: ${entry.path}` });
+    }
+    seen.add(entry.path);
+    listed.set(entry.path, entry);
+    if (!['file', 'symlink', 'fifo', 'socket', 'special'].includes(entry.type)) {
+      errors.push({ check: 'files', error: `invalid entry type: ${entry.path}` });
+    }
+    if (entry.type === 'file'
+      && (!isNonNegativeSafeInteger(entry.size) || !isSha256Text(entry.sha256))) {
+      errors.push({ check: 'files', error: `invalid file entry: ${entry.path}` });
+    }
+    if (entry.type === 'symlink' && typeof entry.target !== 'string') {
+      errors.push({ check: 'files', error: `invalid symlink entry: ${entry.path}` });
+    }
+  }
+
   const walked = walkTree(root);
-  for (const error of walked.errors) errors.push({ check: 'files', error: `walk: ${JSON.stringify(error)}` });
+  for (const walkError of walked.errors) {
+    errors.push({ check: 'files', error: `walk: ${JSON.stringify(walkError)}` });
+  }
   const current = new Map(walked.entries
     .filter(entry => !ROOT_MANIFEST_EXCLUDES.has(entry.path))
     .map(entry => [entry.path, entry]));
@@ -968,65 +1064,279 @@ function verifyFilesManifest(root) {
   return { errors, manifest };
 }
 
+function verifyBuildManifest(manifest, suite, errors) {
+  const label = suite ? `${suite}/build` : 'build';
+  if (!isRecordValue(manifest)) {
+    errors.push({ check: 'build', error: `${label} manifest missing` });
+    return;
+  }
+  if (manifest.exists !== true) errors.push({ check: 'build', error: `${label} dist missing` });
+  collectErrorArray(manifest.errors, 'build', `${label}.errors`, errors);
+  if (!Array.isArray(manifest.entries) || manifest.entries.length === 0) {
+    errors.push({ check: 'build', error: `${label} entries missing or empty` });
+    return;
+  }
+  const seen = new Set();
+  let hasCli = false;
+  for (const entry of manifest.entries) {
+    if (!isRecordValue(entry) || typeof entry.path !== 'string'
+      || !isRelativeSafePath(entry.path)) {
+      errors.push({ check: 'build', error: `${label} invalid entry path` });
+      continue;
+    }
+    if (seen.has(entry.path)) errors.push({ check: 'build', error: `${label} duplicate ${entry.path}` });
+    seen.add(entry.path);
+    if (entry.type !== 'file' && entry.type !== 'symlink') {
+      errors.push({ check: 'build', error: `${label} special entry ${entry.path}` });
+    }
+    if (entry.type === 'file'
+      && (!isNonNegativeSafeInteger(entry.size) || !isSha256Text(entry.sha256))) {
+      errors.push({ check: 'build', error: `${label} invalid file ${entry.path}` });
+    }
+    if (entry.path === 'cli.js' || entry.path.endsWith('/cli.js')) hasCli = true;
+  }
+  if (!hasCli) errors.push({ check: 'build', error: `${label} lacks cli.js` });
+}
+
+function verifyStreamDelivery(run, suite, root, errors) {
+  const delivery = run.streamDelivery;
+  if (!isRecordValue(delivery) || !isRecordValue(delivery.stdout) || !isRecordValue(delivery.stderr)) {
+    errors.push({ check: 'stream-delivery', error: `${suite} streamDelivery missing` });
+    return;
+  }
+  for (const name of ['stdout', 'stderr']) {
+    const stream = delivery[name];
+    for (const field of ['receivedBytes', 'persistedBytes', 'forwardedBytes']) {
+      if (!isNonNegativeSafeInteger(stream[field])) {
+        errors.push({ check: 'stream-delivery', error: `${suite}.${name}.${field} invalid` });
+      }
+    }
+    if (stream.receivedBytes !== stream.persistedBytes
+      || stream.receivedBytes !== stream.forwardedBytes) {
+      errors.push({ check: 'stream-delivery', error: `${suite}.${name} byte counts differ` });
+    }
+    if (stream.fileClosed !== true) {
+      errors.push({ check: 'stream-delivery', error: `${suite}.${name} fileClosed=false` });
+    }
+    if (stream.forwardSettled !== true) {
+      errors.push({ check: 'stream-delivery', error: `${suite}.${name} forwardSettled=false` });
+    }
+    const logPath = path.join(root, suite, `${name}.log`);
+    let stat;
+    try { stat = fs.lstatSync(logPath); } catch (error) {
+      errors.push({ check: 'stream-size', error: `${suite}/${name}.log missing`, cause: encodeError(error) });
+      continue;
+    }
+    if (!stat.isFile()) {
+      errors.push({ check: 'stream-size', error: `${suite}/${name}.log is not a regular file` });
+    } else if (stat.size !== stream.persistedBytes) {
+      errors.push({
+        check: 'stream-size',
+        error: `${suite}/${name}.log size=${stat.size} != persisted=${stream.persistedBytes}`,
+      });
+    }
+  }
+}
+
+function verifyRunIdentity(run, suite, sha, platform, nodeMajor, errors) {
+  const context = run.context;
+  if (!isRecordValue(context) || !isRecordValue(context.git) || !isRecordValue(context.github)) {
+    errors.push({ check: 'identity', error: `${suite} context missing` });
+    return;
+  }
+  const git = context.git;
+  const github = context.github;
+  if (typeof git.head !== 'string' || git.head.length === 0) {
+    errors.push({ check: 'identity', error: `${suite} git.head missing` });
+  } else if (git.head !== sha) {
+    errors.push({ check: 'identity', error: `${suite} git.head=${git.head} != ${sha}` });
+  }
+  if (typeof git.tree !== 'string' || git.tree.length === 0) {
+    errors.push({ check: 'identity', error: `${suite} git.tree missing` });
+  }
+  if (git.trackedStatus !== '') {
+    errors.push({ check: 'identity', error: `${suite} tracked source changes` });
+  }
+  if (github.sha !== sha) {
+    errors.push({ check: 'identity', error: `${suite} github.sha=${github.sha} != ${sha}` });
+  }
+  if (typeof github.runId !== 'string' || github.runId.length === 0
+    || typeof github.runAttempt !== 'string' || github.runAttempt.length === 0) {
+    errors.push({ check: 'identity', error: `${suite} run id/attempt missing` });
+  }
+  if (normalizePlatform(context.environment?.platform) !== normalizePlatform(platform)) {
+    errors.push({ check: 'identity', error: `${suite} platform mismatch` });
+  }
+  const node = String(context.versions?.node ?? '').replace(/^v/, '').split('.')[0];
+  if (node !== String(nodeMajor)) {
+    errors.push({ check: 'identity', error: `${suite} node=${context.versions?.node} != ${nodeMajor}` });
+  }
+  collectErrorArray(context.errors, 'identity', `${suite} context.errors`, errors);
+
+  const after = run.sourceAfter;
+  if (!isRecordValue(after)) {
+    errors.push({ check: 'identity-after', error: `${suite} sourceAfter missing` });
+  } else {
+    if (after.head !== git.head || after.tree !== git.tree) {
+      errors.push({ check: 'identity-after', error: `${suite} sourceAfter differs from context` });
+    }
+    if (after.trackedStatus !== '') {
+      errors.push({ check: 'identity-after', error: `${suite} sourceAfter tracked changes` });
+    }
+    collectErrorArray(after.errors, 'identity-after', `${suite} sourceAfter.errors`, errors);
+  }
+}
+
+function verifyRunResultShape(run, suite, errors) {
+  if (!isRecordValue(run)) {
+    errors.push({ check: 'run-result', error: `${suite} run-result missing` });
+    return;
+  }
+  if (run.state !== 'finished') errors.push({ check: 'run-result', error: `${suite} state=${run.state}` });
+  if (run.childCode !== 0) errors.push({ check: 'run-result', error: `${suite} childCode=${run.childCode}` });
+  if (run.childSignal !== null) errors.push({ check: 'run-result', error: `${suite} childSignal=${run.childSignal}` });
+  collectErrorArray(run.evidenceErrors, 'run-evidence', `${suite} evidenceErrors`, errors);
+}
+
+function verifyPresteps(metadata, root, errors) {
+  if (!Array.isArray(metadata?.presteps)) {
+    errors.push({ check: 'presteps', error: 'presteps missing' });
+    return;
+  }
+  const names = new Set(['install', 'build', 'static', 'tooling']);
+  const seen = new Set();
+  for (const step of metadata.presteps) {
+    if (!isRecordValue(step) || typeof step.name !== 'string' || !names.has(step.name)) {
+      errors.push({ check: 'presteps', error: 'unknown prestep entry' });
+      continue;
+    }
+    if (seen.has(step.name)) errors.push({ check: 'presteps', error: `duplicate ${step.name}` });
+    seen.add(step.name);
+    const logPath = path.join(root, `${step.name}.log`);
+    const exitPath = path.join(root, `${step.name}.exit-code`);
+    let logStat;
+    try { logStat = fs.lstatSync(logPath); } catch (error) {
+      errors.push({ check: 'presteps', error: `${step.name}.log missing`, cause: encodeError(error) });
+    }
+    if (logStat && (!logStat.isFile() || logStat.size === 0)) {
+      errors.push({ check: 'presteps', error: `${step.name}.log empty or not a file` });
+    }
+    let exitText;
+    try {
+      const exitStat = fs.lstatSync(exitPath);
+      if (!exitStat.isFile()) {
+        errors.push({ check: 'presteps', error: `${step.name}.exit-code is not a regular file` });
+        continue;
+      }
+      exitText = fs.readFileSync(exitPath, 'utf8');
+    } catch (error) {
+      errors.push({ check: 'presteps', error: `${step.name}.exit-code missing`, cause: encodeError(error) });
+      continue;
+    }
+    if (!/^\d+$/.test(exitText.trim())) {
+      errors.push({ check: 'presteps', error: `${step.name}.exit-code is not an integer` });
+    } else if (Number(exitText.trim()) !== 0) {
+      errors.push({ check: 'presteps', error: `${step.name}.exit-code=${exitText.trim()}` });
+    }
+  }
+  for (const name of names) {
+    if (!seen.has(name)) errors.push({ check: 'presteps', error: `${name} missing` });
+  }
+}
+
 export function verifyRoot({ root, sha, platform, nodeMajor }) {
   const rootDir = path.resolve(root);
   const errors = [];
   const checks = [];
   const fullSkips = [];
-  const addCheck = (name, ok, detail) => checks.push({ name, ok, detail });
-  const fail = (check, error) => errors.push({ check, error });
+  const fail = (check, error, extra = {}) => errors.push({ check, error, ...extra });
 
   const files = verifyFilesManifest(rootDir);
   errors.push(...files.errors);
-  addCheck('files-integrity', files.errors.length === 0, `${files.errors.length} error(s)`);
+  checks.push({ name: 'files-integrity', ok: files.errors.length === 0, detail: `${files.errors.length} error(s)` });
 
   let metadata = null;
   try {
+    const stat = fs.lstatSync(path.join(rootDir, 'metadata.json'));
+    if (!stat.isFile()) throw new Error('metadata.json is not a regular file');
     metadata = readJson(path.join(rootDir, 'metadata.json'));
   } catch (error) {
-    fail('metadata', `cannot read metadata.json: ${String(error)}`);
+    fail('metadata', 'cannot read metadata.json', { cause: encodeError(error) });
   }
-  if (metadata !== null) {
-    if (metadata.schemaVersion !== SCHEMA_VERSION) fail('metadata', 'invalid schemaVersion');
-    if (Array.isArray(metadata.errors) && metadata.errors.length > 0) {
-      fail('metadata', `seal recorded ${metadata.errors.length} error(s)`);
-    }
-    const identity = metadata.identity ?? {};
+  let identity = {};
+  if (isRecordValue(metadata)) {
+    if (metadata.schemaVersion !== SCHEMA_VERSION) fail('metadata', `schemaVersion=${metadata.schemaVersion}`);
+    collectErrorArray(metadata.errors, 'metadata', 'metadata.errors', errors);
+    if (!isRecordValue(metadata.suites)) fail('metadata', 'suites must be an object');
+    identity = isRecordValue(metadata.identity) ? metadata.identity : {};
     const identityErrors = [];
     if (identity.sha !== sha) identityErrors.push(`sha=${identity.sha} != ${sha}`);
     if (normalizePlatform(identity.platform) !== normalizePlatform(platform)) {
       identityErrors.push(`platform=${identity.platform} != ${platform}`);
     }
     const node = String(identity.node ?? '').replace(/^v/, '').split('.')[0];
-    if (node !== String(nodeMajor)) identityErrors.push(`node=${identity.node} != major ${nodeMajor}`);
-    if (!identity.runId || !identity.runAttempt) identityErrors.push('missing run id/attempt');
-    if (identity.trackedStatus) identityErrors.push('tracked source tree was dirty');
-    if (identityErrors.length > 0) fail('identity', identityErrors.join('; '));
-    addCheck('metadata-identity', identityErrors.length === 0,
-      `sha=${identity.sha} platform=${identity.platform} node=${identity.node}`);
+    if (node !== String(nodeMajor)) identityErrors.push(`node=${identity.node} != ${nodeMajor}`);
+    if (!identity.runId || !identity.runAttempt) identityErrors.push('run id/attempt missing');
+    for (const error of identityErrors) fail('identity', error);
+    checks.push({ name: 'metadata-identity', ok: identityErrors.length === 0, detail: identityErrors.join('; ') || 'ok' });
+    verifyPresteps(metadata, rootDir, errors);
+
+    for (const rel of ['build-before.json', 'build-after.json']) {
+      const original = readRequiredJson(rootDir, rel, 'build', errors);
+      const copy = rel === 'build-before.json' ? metadata.build?.before : metadata.build?.after;
+      if (original && copy && !isDeepStrictEqual(original, copy)) {
+        fail('metadata-original-mismatch', `${rel} differs from metadata snapshot`);
+      }
+    }
+    const before = metadata.build?.before ?? null;
+    const after = metadata.build?.after ?? null;
+    verifyBuildManifest(before, null, errors);
+    verifyBuildManifest(after, null, errors);
+    const presentSuites = SUITES.filter(name => metadata.suites?.[name]?.present);
+    if (presentSuites.length > 0) {
+      const first = metadata.suites[presentSuites[0]].buildBefore;
+      const last = metadata.suites[presentSuites.at(-1)].buildAfter;
+      if (first && !isDeepStrictEqual(before, first)) {
+        fail('build', 'root build-before differs from the first suite');
+      }
+      if (last && !isDeepStrictEqual(after, last)) {
+        fail('build', 'root build-after differs from the last suite');
+      }
+    }
+    const recomputedChanges = distChanged(before, after);
+    const recordedChanges = Array.isArray(metadata.build?.changed) ? metadata.build.changed : null;
+    if (!recordedChanges) fail('build', 'metadata.build.changed missing');
+    if (recomputedChanges.length > 0) fail('build', `dist changed during acceptance: ${recomputedChanges.join(',')}`);
+    if (recordedChanges && recordedChanges.length > 0) {
+      fail('build', `recorded dist changes: ${recordedChanges.join(',')}`);
+    }
     for (const name of SUITES) {
-      const runResult = metadata.suites?.[name]?.runResult;
-      if (!runResult) continue;
-      const suiteIdentityValue = suiteIdentity(runResult);
-      for (const key of ['sha', 'tree', 'platform', 'node', 'runId', 'runAttempt']) {
-        if (suiteIdentityValue[key] !== identity[key]) {
-          fail('identity', `${name}.${key}=${suiteIdentityValue[key]} != ${identity[key]}`);
-        }
+      const suite = metadata.suites[name];
+      if (!suite?.present) continue;
+      const originalRun = readRequiredJson(rootDir, `${name}/run-result.json`, 'run-result', errors);
+      const originalBefore = readRequiredJson(rootDir, `${name}/build-before.json`, 'build', errors);
+      const originalAfter = readRequiredJson(rootDir, `${name}/build-after.json`, 'build', errors);
+      if (originalRun && suite.runResult && !isDeepStrictEqual(originalRun, suite.runResult)) {
+        fail('metadata-original-mismatch', `${name}/run-result.json differs from metadata snapshot`);
       }
-      const trackedStatus = runResult.context?.git?.trackedStatus ?? '';
-      if (trackedStatus !== '') fail('identity', `${name} tracked source changes present`);
-      const githubSha = runResult.context?.github?.sha;
-      if (githubSha !== null && githubSha !== undefined && githubSha !== sha) {
-        fail('identity', `${name} GITHUB_SHA=${githubSha} != ${sha}`);
+      if (originalBefore && suite.buildBefore && !isDeepStrictEqual(originalBefore, suite.buildBefore)) {
+        fail('metadata-original-mismatch', `${name}/build-before.json differs from metadata snapshot`);
+      }
+      if (originalAfter && suite.buildAfter && !isDeepStrictEqual(originalAfter, suite.buildAfter)) {
+        fail('metadata-original-mismatch', `${name}/build-after.json differs from metadata snapshot`);
+      }
+      verifyBuildManifest(originalBefore, name, errors);
+      verifyBuildManifest(originalAfter, name, errors);
+      const suiteChanges = distChanged(originalBefore, originalAfter);
+      if (suiteChanges.length > 0) fail('build', `${name} dist changed: ${suiteChanges.join(',')}`);
+      if (originalRun) {
+        verifyRunResultShape(originalRun, name, errors);
+        verifyRunIdentity(originalRun, name, sha, platform, nodeMajor, errors);
+        verifyStreamDelivery(originalRun, name, rootDir, errors);
       }
     }
-    const badPresteps = (metadata.presteps ?? []).filter(
-      step => step.exitCode !== null && step.exitCode !== 0,
-    );
-    if (badPresteps.length > 0) {
-      fail('presteps', badPresteps.map(step => `${step.name}=${step.exitCode}`).join(','));
-    }
-    addCheck('presteps', badPresteps.length === 0, `${metadata.presteps?.length ?? 0} recorded`);
+    checks.push({ name: 'presteps', ok: !errors.some(item => item.check === 'presteps'), detail: 'four stages' });
+    checks.push({ name: 'build', ok: !errors.some(item => item.check === 'build'), detail: 'dist manifests' });
   }
 
   const suite = name => metadata?.suites?.[name];
@@ -1035,15 +1345,12 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     fail('directed', 'missing directed suite');
   } else {
     const run = directed.runResult;
-    const report = directed.reportPresent ? (() => {
-      try { return readJson(path.join(rootDir, 'directed', 'report.json')); } catch { return null; }
-    })() : null;
+    const report = readRequiredJson(rootDir, 'directed/report.json', 'directed', errors);
     if (!run) fail('directed', 'missing run-result.json');
     if (!report) fail('directed', 'missing report.json');
     if (run) {
       if (run.keepTestTmp !== true) fail('directed', 'directed run must set CHESTNUT_KEEP_TEST_TMP');
       const childOk = run.childCode === 0 && run.childSignal === null;
-      if (!childOk) fail('directed', `childCode=${run.childCode} childSignal=${run.childSignal}`);
       const commandFiles = (run.command ?? []).filter(arg => String(arg).endsWith('.test.ts'))
         .map(normalizedSuffix);
       const expected = DIRECTED_FILES.map(normalizedSuffix);
@@ -1078,8 +1385,8 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
         else if (fixture.status !== 'passed') fail('directed', `owned fixture status=${fixture.status}`);
       }
     }
-    addCheck('directed', errors.filter(item => item.check === 'directed').length === 0, 'six files + owned fixture');
   }
+  checks.push({ name: 'directed', ok: !errors.some(item => item.check === 'directed'), detail: 'six files + owned fixture' });
 
   const platformName = normalizePlatform(platform);
   const full = suite('full');
@@ -1088,14 +1395,12 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   }
   if (full?.present) {
     const run = full.runResult;
-    let report = null;
-    try { report = readJson(path.join(rootDir, 'full', 'report.json')); } catch { /* recorded below */ }
+    const report = readRequiredJson(rootDir, 'full/report.json', 'full', errors);
     if (!run) fail('full', 'missing run-result.json');
     if (!report) fail('full', 'missing report.json');
     if (run) {
       if (run.keepTestTmp !== false) fail('full', 'full run must not inherit CHESTNUT_KEEP_TEST_TMP');
       const childOk = run.childCode === 0 && run.childSignal === null;
-      if (!childOk) fail('full', `childCode=${run.childCode} childSignal=${run.childSignal}`);
       const fullArgs = run.command ?? [];
       if (!fullArgs.includes('test:run')) fail('full', 'full command does not invoke test:run');
       if (fullArgs.some(arg => String(arg).endsWith('.test.ts'))) {
@@ -1123,33 +1428,18 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
         }
       }
     }
-    addCheck('full', errors.filter(item => item.check === 'full').length === 0,
-      `full skips require review: ${fullSkips.length}`);
   }
-
-  const before = metadata?.build?.before ?? null;
-  const after = metadata?.build?.after ?? null;
-  const recordedBuildChanges = [...(metadata?.build?.changed ?? [])];
-  const recomputedBuildChanges = distChanged(before, after);
-  if (!before?.exists || (before.entries?.length ?? 0) === 0) {
-    fail('build', 'missing or empty build-before manifest');
-  }
-  if (!after?.exists || (after.entries?.length ?? 0) === 0) {
-    fail('build', 'missing or empty build-after manifest');
-  }
-  if (recomputedBuildChanges.length > 0) {
-    fail('build', `dist changed during acceptance: ${recomputedBuildChanges.join(',')}`);
-  }
-  if (recordedBuildChanges.length !== recomputedBuildChanges.length) {
-    fail('build', 'recorded and recomputed dist changes disagree');
-  }
-  addCheck('build', !errors.some(item => item.check === 'build'), 'dist before/after manifests');
+  checks.push({
+    name: 'full',
+    ok: !errors.some(item => item.check === 'full'),
+    detail: `full skips require review: ${fullSkips.length}`,
+  });
 
   const actions = verifyActionEvidence(rootDir);
   errors.push(...actions.errors);
-  addCheck('actions', actions.errors.length === 0, `${actions.records.length} record(s)`);
+  checks.push({ name: 'actions', ok: actions.errors.length === 0, detail: `${actions.records.length} record(s)` });
 
-  const result = {
+  return {
     schemaVersion: SCHEMA_VERSION,
     ok: errors.length === 0,
     generatedAt: nowIso(),
@@ -1164,7 +1454,6 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
       ...(fullSkips.length > 0 ? ['full-suite skips are listed for review; target/fixture skips are rejected.'] : []),
     ],
   };
-  return result;
 }
 
 function parseArgs(argv) {

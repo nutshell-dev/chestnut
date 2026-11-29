@@ -406,6 +406,8 @@ const INTEGRATION_PROCESS_FILES = [
   // Phase 2280 D03: real dual-workspace owner disposition with fixture sentinels.
   // Runs only in the dedicated CI isolation job (CHESTNUT_ISOLATION_JOB).
   'tests/cli/process-workspace-isolation.integration.test.ts',
+  // Phase 2279 D2: real Node verify CLI over synthetic acceptance evidence; no product processes.
+  'tests/design/process-termination-acceptance.integration.test.ts',
 ];
 
 /**
