@@ -267,6 +267,50 @@ function childCommand(suite, out) {
   return ['test:run', ...REPORTER_ARGS, `--outputFile.json=${report}`];
 }
 
+function collectSource(cwd) {
+  const errors = [];
+  const run = (label, args) => {
+    const result = runCommand('git', args, { cwd });
+    if (result.error || result.status !== 0) {
+      errors.push({ label, ...result });
+    }
+    return result.stdout.trim();
+  };
+  const head = run('source-head', ['rev-parse', 'HEAD']);
+  const tree = run('source-tree', ['rev-parse', 'HEAD^{tree}']);
+  const trackedStatus = run('source-status', ['status', '--porcelain', '--untracked-files=no']);
+  return { head, tree, trackedStatus, errors };
+}
+
+function newStreamDelivery() {
+  return {
+    receivedBytes: 0,
+    persistedBytes: 0,
+    forwardedBytes: 0,
+    fileClosed: false,
+    forwardSettled: false,
+  };
+}
+
+function writeAll(fd, bytes, writeSync, onProgress) {
+  let offset = 0;
+  while (offset < bytes.length) {
+    const n = writeSync(fd, bytes, offset, bytes.length - offset);
+    if (!Number.isInteger(n) || n <= 0 || n > bytes.length - offset) {
+      throw new Error(`invalid write progress: ${n} at ${offset}/${bytes.length}`);
+    }
+    offset += n;
+    onProgress(n);
+  }
+}
+
+function streamDeliveryComplete(delivery) {
+  return delivery.receivedBytes === delivery.persistedBytes
+    && delivery.receivedBytes === delivery.forwardedBytes
+    && delivery.fileClosed
+    && delivery.forwardSettled;
+}
+
 export function runSuite({
   suite,
   out,
@@ -274,23 +318,23 @@ export function runSuite({
   env = process.env,
   spawnImpl = spawn,
   collectContextImpl = collectContext,
+  collectSourceImpl = collectSource,
+  io = {},
 }) {
   if (!SUITES.includes(suite)) throw new Error(`Unknown suite: ${suite}`);
   const outDir = path.resolve(out);
   prepareEmptyDir(outDir);
+  const openSync = io.openSync ?? fs.openSync;
+  const writeSync = io.writeSync ?? fs.writeSync;
+  const closeSync = io.closeSync ?? fs.closeSync;
+  const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
+  const stdoutTarget = io.stdout ?? process.stdout;
+  const stderrTarget = io.stderr ?? process.stderr;
+  const now = io.now ?? nowIso;
+
   const evidenceErrors = [];
   const context = collectContextImpl(cwd);
   for (const error of context.errors) evidenceErrors.push(error);
-
-  const buildBefore = buildDistManifest(cwd);
-  try {
-    writeJson(path.join(outDir, 'build-before.json'), buildBefore);
-  } catch (error) {
-    evidenceErrors.push({ label: 'build-before-write', error: encodeError(error) });
-  }
-  if (buildBefore.errors.length > 0 || !buildBefore.exists) {
-    evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
-  }
 
   const hostTempDir = path.join(outDir, 'host-temp');
   fs.mkdirSync(hostTempDir, { recursive: true });
@@ -303,95 +347,230 @@ export function runSuite({
 
   const args = childCommand(suite, outDir);
   const command = [pnpmBinary(), ...args];
-  const startedAt = nowIso();
-  const stdoutPath = path.join(outDir, 'stdout.log');
-  const stderrPath = path.join(outDir, 'stderr.log');
-  let stdoutFd;
-  let stderrFd;
-  try {
-    stdoutFd = fs.openSync(stdoutPath, 'w');
-    stderrFd = fs.openSync(stderrPath, 'w');
-  } catch (error) {
-    evidenceErrors.push({ label: 'log-open', error: encodeError(error) });
-  }
+  const startedAt = now();
+  const stdoutDelivery = newStreamDelivery();
+  const stderrDelivery = newStreamDelivery();
+  const sourceAfter = {
+    head: context.git.head,
+    tree: context.git.tree,
+    trackedStatus: context.git.trackedStatus,
+    errors: [],
+  };
+  let state = 'not_started';
+  let childCode = null;
+  let childSignal = null;
+  let endedAt = null;
+  let finalWriteSucceeded = false;
 
-  return new Promise((resolve) => {
-    let child;
+  const resultBase = () => ({
+    schemaVersion: SCHEMA_VERSION,
+    suite,
+    outDir,
+    command,
+    keepTestTmp: childEnv.CHESTNUT_KEEP_TEST_TMP === '1',
+    hostTempDir,
+    startedAt,
+    endedAt,
+    state,
+    childCode,
+    childSignal,
+    streamDelivery: { stdout: stdoutDelivery, stderr: stderrDelivery },
+    sourceAfter,
+    evidenceErrors,
+    context,
+  });
+
+  const writeRunResult = () => {
     try {
-      child = spawnImpl(command[0], args, {
-        cwd,
-        env: childEnv,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      writeJson(path.join(outDir, 'run-result.json'), resultBase(), writeFileSync);
+      return undefined;
     } catch (error) {
-      evidenceErrors.push({ label: 'spawn', error: encodeError(error) });
-      finish(null, null);
-      return;
+      evidenceErrors.push({ label: 'run-result-write', error: encodeError(error) });
+      return error;
     }
-    const writeChunk = (fd, chunk, target, label) => {
-      if (typeof fd !== 'number') return;
-      try {
-        fs.writeSync(fd, chunk);
-      } catch (error) {
-        evidenceErrors.push({ label, error: encodeError(error) });
-      }
-      try {
-        target.write(chunk);
-      } catch (error) {
-        evidenceErrors.push({ label: `${label}-forward`, error: encodeError(error) });
-      }
-    };
-    child.stdout?.on('data', chunk => writeChunk(stdoutFd, chunk, process.stdout, 'stdout'));
-    child.stderr?.on('data', chunk => writeChunk(stderrFd, chunk, process.stderr, 'stderr'));
-    child.on('error', error => {
-      evidenceErrors.push({ label: 'child-error', error: encodeError(error) });
-    });
-    child.on('close', (code, signal) => finish(code, signal));
+  };
 
-    function finish(childCode, childSignal) {
-      const endedAt = nowIso();
-      if (typeof stdoutFd === 'number') {
-        try { fs.closeSync(stdoutFd); } catch (error) { evidenceErrors.push({ label: 'stdout-close', error: encodeError(error) }); }
-      }
-      if (typeof stderrFd === 'number') {
-        try { fs.closeSync(stderrFd); } catch (error) { evidenceErrors.push({ label: 'stderr-close', error: encodeError(error) }); }
+  const buildBefore = buildDistManifest(cwd);
+  try {
+    writeJson(path.join(outDir, 'build-before.json'), buildBefore, writeFileSync);
+  } catch (error) {
+    evidenceErrors.push({ label: 'build-before-write', error: encodeError(error) });
+  }
+  if (buildBefore.errors.length > 0 || !buildBefore.exists) {
+    evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
+  }
+  const initialStateWritten = writeRunResult() === undefined;
+  const preSpawnBlocked = !initialStateWritten
+    || context.errors.length > 0
+    || buildBefore.errors.length > 0
+    || !buildBefore.exists;
+
+  return new Promise(resolve => {
+    let stdoutFd;
+    let stderrFd;
+    let finished = false;
+
+    const finalize = async (spawned, code, signal) => {
+      if (finished) return;
+      finished = true;
+      childCode = code;
+      childSignal = signal;
+      if (spawned) state = 'finished';
+      endedAt = now();
+      const openStreams = [];
+      if (typeof stdoutFd === 'number') openStreams.push({ name: 'stdout', fd: stdoutFd, delivery: stdoutDelivery });
+      if (typeof stderrFd === 'number') openStreams.push({ name: 'stderr', fd: stderrFd, delivery: stderrDelivery });
+      for (const stream of openStreams) {
+        try {
+          closeSync(stream.fd);
+          stream.delivery.fileClosed = true;
+        } catch (error) {
+          evidenceErrors.push({ label: `${stream.name}-close`, stream: stream.name, error: encodeError(error) });
+        }
       }
       const buildAfter = buildDistManifest(cwd);
       try {
-        writeJson(path.join(outDir, 'build-after.json'), buildAfter);
+        writeJson(path.join(outDir, 'build-after.json'), buildAfter, writeFileSync);
       } catch (error) {
         evidenceErrors.push({ label: 'build-after-write', error: encodeError(error) });
       }
       if (buildAfter.errors.length > 0 || !buildAfter.exists) {
         evidenceErrors.push({ label: 'build-after', error: 'dist manifest is missing or incomplete' });
       }
-      const result = {
-        schemaVersion: SCHEMA_VERSION,
-        suite,
-        outDir,
-        command,
-        keepTestTmp: childEnv.CHESTNUT_KEEP_TEST_TMP === '1',
-        hostTempDir,
-        startedAt,
-        endedAt,
-        childCode,
-        childSignal,
-        evidenceErrors,
-        context,
-      };
-      try {
-        writeJson(path.join(outDir, 'run-result.json'), result);
-      } catch (error) {
-        evidenceErrors.push({ label: 'run-result-write', error: encodeError(error) });
+      const after = collectSourceImpl(cwd);
+      sourceAfter.head = after.head;
+      sourceAfter.tree = after.tree;
+      sourceAfter.trackedStatus = after.trackedStatus;
+      sourceAfter.errors = after.errors ?? [];
+      for (const error of sourceAfter.errors) {
+        evidenceErrors.push({ label: 'source-after', ...error });
       }
-      const exitCode = acceptanceExit({
-        childCode,
-        childSignal,
-        evidenceErrors,
-        verificationErrors: [],
-      });
-      resolve({ exitCode, result });
+      if (after.head !== context.git.head || after.tree !== context.git.tree) {
+        evidenceErrors.push({ label: 'source-changed', before: context.git, after });
+      }
+      if (after.trackedStatus !== '') {
+        evidenceErrors.push({ label: 'tracked-source-changes', status: after.trackedStatus });
+      }
+      if (!spawned) state = 'not_started';
+      const finalWriteError = writeRunResult();
+      finalWriteSucceeded = finalWriteError === undefined;
+      const complete = streamDeliveryComplete(stdoutDelivery) && streamDeliveryComplete(stderrDelivery);
+      const exitCode = spawned && state === 'finished' && complete
+        && childCode === 0 && childSignal === null
+        && evidenceErrors.length === 0 && finalWriteSucceeded ? 0 : 1;
+      resolve({ exitCode, result: resultBase() });
+    };
+
+    try {
+      stdoutFd = openSync(path.join(outDir, 'stdout.log'), 'w');
+    } catch (error) {
+      evidenceErrors.push({ label: 'stdout-open', stream: 'stdout', error: encodeError(error) });
+      stdoutFd = undefined;
     }
+    try {
+      stderrFd = openSync(path.join(outDir, 'stderr.log'), 'w');
+    } catch (error) {
+      evidenceErrors.push({ label: 'stderr-open', stream: 'stderr', error: encodeError(error) });
+      stderrFd = undefined;
+    }
+    if (preSpawnBlocked || typeof stdoutFd !== 'number' || typeof stderrFd !== 'number') {
+      if (typeof stdoutFd === 'number') {
+        try { closeSync(stdoutFd); stdoutDelivery.fileClosed = true; } catch (error) {
+          evidenceErrors.push({ label: 'stdout-close', stream: 'stdout', error: encodeError(error) });
+        }
+      }
+      if (typeof stderrFd === 'number') {
+        try { closeSync(stderrFd); stderrDelivery.fileClosed = true; } catch (error) {
+          evidenceErrors.push({ label: 'stderr-close', stream: 'stderr', error: encodeError(error) });
+        }
+      }
+      stdoutFd = undefined;
+      stderrFd = undefined;
+      void finalize(false, null, null);
+      return;
+    }
+
+    const streams = {
+      stdout: { name: 'stdout', fd: stdoutFd, target: stdoutTarget, delivery: stdoutDelivery, pending: [], listener: null, failed: false },
+      stderr: { name: 'stderr', fd: stderrFd, target: stderrTarget, delivery: stderrDelivery, pending: [], listener: null, failed: false },
+    };
+    const failForward = (stream, error) => {
+      stream.failed = true;
+      evidenceErrors.push({ label: `${stream.name}-forward-error`, stream: stream.name, error: encodeError(error) });
+      for (const entry of stream.pending) entry.settle(undefined, true);
+    };
+    for (const stream of Object.values(streams)) {
+      const listener = error => failForward(stream, error);
+      stream.listener = listener;
+      stream.target.on?.('error', listener);
+    }
+    const forward = (stream, chunk) => {
+      const entry = { settled: false, settle: null, promise: null };
+      entry.promise = new Promise(resolve => {
+        entry.settle = (error, failedByEvent = false) => {
+          if (entry.settled) return;
+          entry.settled = true;
+          if (error !== undefined && error !== null) {
+            evidenceErrors.push({
+              label: `${stream.name}-forward`, stream: stream.name,
+              error: encodeError(error),
+              receivedBytes: stream.delivery.receivedBytes,
+              persistedBytes: stream.delivery.persistedBytes,
+              forwardedBytes: stream.delivery.forwardedBytes,
+            });
+          } else if (!failedByEvent && !stream.failed) {
+            stream.delivery.forwardedBytes += chunk.length;
+          }
+          resolve();
+        };
+        try {
+          stream.target.write(chunk, error => entry.settle(error));
+        } catch (error) {
+          entry.settle(error);
+        }
+      });
+      stream.pending.push(entry);
+      return entry.promise;
+    };
+    const onChunk = (stream, chunk) => {
+      stream.delivery.receivedBytes += chunk.length;
+      try {
+        writeAll(stream.fd, chunk, writeSync, n => { stream.delivery.persistedBytes += n; });
+      } catch (error) {
+        evidenceErrors.push({
+          label: `${stream.name}-persist`, stream: stream.name,
+          error: encodeError(error),
+          receivedBytes: stream.delivery.receivedBytes,
+          persistedBytes: stream.delivery.persistedBytes,
+        });
+      }
+      void forward(stream, chunk);
+    };
+
+    let child;
+    try {
+      child = spawnImpl(command[0], args, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      evidenceErrors.push({ label: 'spawn', error: encodeError(error) });
+      void finalize(false, null, null);
+      return;
+    }
+    child.stdout?.on('data', chunk => onChunk(streams.stdout, chunk));
+    child.stderr?.on('data', chunk => onChunk(streams.stderr, chunk));
+    child.on('error', error => {
+      evidenceErrors.push({ label: 'child-error', error: encodeError(error) });
+    });
+    child.on('close', (code, signal) => {
+      void (async () => {
+        const all = Object.values(streams).flatMap(stream => stream.pending.map(entry => entry.promise));
+        await Promise.all(all);
+        for (const stream of Object.values(streams)) {
+          stream.target.off?.('error', stream.listener);
+          stream.delivery.forwardSettled = stream.pending.every(entry => entry.settled);
+        }
+        await finalize(true, code, signal);
+      })();
+    });
   });
 }
 
@@ -1003,6 +1182,16 @@ function parseArgs(argv) {
   return { command, options };
 }
 
+function writeStream(stream, text) {
+  return new Promise(resolve => {
+    try {
+      stream.write(text, () => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
+
 function usage() {
   return [
     'Usage:',
@@ -1017,18 +1206,18 @@ async function main() {
   try {
     parsed = parseArgs(process.argv.slice(2));
   } catch (error) {
-    process.stderr.write(`${error.message}\n${usage()}\n`);
+    await writeStream(process.stderr, `${error.message}\n${usage()}\n`);
     return 2;
   }
   const { command, options } = parsed;
   if (command === 'run') {
     if (!options.suite || !options.out) {
-      process.stderr.write(`${usage()}\n`);
+      await writeStream(process.stderr, `${usage()}\n`);
       return 2;
     }
     try {
       const { exitCode, result } = await runSuite({ suite: options.suite, out: options.out });
-      process.stdout.write(`${JSON.stringify({
+      await writeStream(process.stdout, `${JSON.stringify({
         schemaVersion: SCHEMA_VERSION,
         suite: options.suite,
         exitCode,
@@ -1038,23 +1227,23 @@ async function main() {
       }, null, 2)}\n`);
       return exitCode;
     } catch (error) {
-      process.stderr.write(`acceptance run failed: ${error?.stack ?? error}\n`);
+      await writeStream(process.stderr, `acceptance run failed: ${error?.stack ?? error}\n`);
       return 1;
     }
   }
   if (command === 'seal') {
     if (!options.root) {
-      process.stderr.write(`${usage()}\n`);
+      await writeStream(process.stderr, `${usage()}\n`);
       return 2;
     }
     const result = sealRoot(options.root);
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    if (!result.ok) process.stderr.write(`seal failed:\n${JSON.stringify(result.errors, null, 2)}\n`);
+    await writeStream(process.stdout, `${JSON.stringify(result, null, 2)}\n`);
+    if (!result.ok) await writeStream(process.stderr, `seal failed:\n${JSON.stringify(result.errors, null, 2)}\n`);
     return result.ok ? 0 : 1;
   }
   if (command === 'verify') {
     if (!options.root || !options.sha || !options.platform || !options['node-major']) {
-      process.stderr.write(`${usage()}\n`);
+      await writeStream(process.stderr, `${usage()}\n`);
       return 2;
     }
     const result = verifyRoot({
@@ -1063,19 +1252,19 @@ async function main() {
       platform: options.platform,
       nodeMajor: options['node-major'],
     });
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-    if (!result.ok) process.stderr.write(`verify failed with ${result.errors.length} error(s)\n`);
+    await writeStream(process.stdout, `${JSON.stringify(result, null, 2)}\n`);
+    if (!result.ok) await writeStream(process.stderr, `verify failed with ${result.errors.length} error(s)\n`);
     return result.ok ? 0 : 1;
   }
-  process.stderr.write(`${usage()}\n`);
+  await writeStream(process.stderr, `${usage()}\n`);
   return 2;
 }
 
 const isMain = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
-  main().then(code => process.exit(code)).catch(error => {
-    process.stderr.write(`acceptance command crashed: ${error?.stack ?? error}\n`);
+  main().then(code => process.exit(code)).catch(async error => {
+    await writeStream(process.stderr, `acceptance command crashed: ${error?.stack ?? error}\n`);
     process.exit(1);
   });
 }
