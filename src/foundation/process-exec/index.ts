@@ -73,6 +73,12 @@ export type {
 } from './process-reference.js';
 export { terminateProcessRef } from './process-ref-target.js';
 export type { ProcessRefTerminationAdapters } from './process-ref-target.js';
+export { beginTermination } from './termination-step.js';
+export type {
+  TerminationCheckpoint,
+  TerminationStep,
+  TerminationTiming,
+} from './termination-step.js';
 export {
   captureCurrentProcessIdentity,
   captureProcessTarget,
