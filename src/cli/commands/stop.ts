@@ -99,7 +99,6 @@ export async function stopAllCommand(
     const sweepAttempt = await attempt(async () => {
       const { sweepOrphanWatchdogs } = await import('../../watchdog/index.js');
       return sweepOrphanWatchdogs(deps.fsFactory, { excludePid: null }, {
-        kill: extraDeps?.kill,
         ...(extraDeps?.isAlive !== undefined ? {
           observeProcessTarget: (target: { pid: number }) =>
             observeProcessTargetWithLegacyProbeForTest(target, {

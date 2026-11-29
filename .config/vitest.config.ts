@@ -241,7 +241,8 @@ const VI_MOCK_FILES = [
   // 'tests/foundation/process/stop-race.test.ts',
   'tests/foundation/process-manager/stop-real-race.test.ts',  // Phase 1204 Step H: vi.mock constants
   'tests/foundation/process-manager/ensure-running.test.ts',  // phase 1282 Step A: vi.mock constants
-  'tests/foundation/process-manager/orphan-cleanup.test.ts',  // phase 2146: vi.mock constants
+  // phase 2280: orphan-cleanup uses injected disposition seams, no vi.mock constants.
+  'tests/daemon/pre-assemble-admission.test.ts',  // phase 2280 B03: vi.mock claw-identity/topology/audit
   // phase 83 (SHA 5a4ca7a9): _stateMap module-level singleton
   // 已解散为 Snapshot instance private state (ML#3 治)，cross-reassemble 走
   // disk persist 唯一路径。snapshot 4 file 移出 ISOLATED。注释保留作历史。
@@ -295,6 +296,7 @@ const VI_MOCK_FILES = [
   'tests/watchdog/watchdog-claws-dir-list-failed-audit.test.ts',
   'tests/watchdog/watchdog-claws-supervision-recovery.test.ts',
   'tests/watchdog/watchdog-cli-stop-pid-missing.test.ts',
+  'tests/watchdog/owned-disposition.test.ts',  // phase 2280 B08: vi.mock claw-identity/watchdog-pid for owner-record disposition
   'tests/cli/claw-router-root-config.test.ts',  // phase 1301 Step C: vi.mock claw/stop/ps/ensure/pid/audit factories
   // phase 1895 Step H: EventLoop 驱动迁移补登记——11 文件 vi.mock event-loop/constants
   // （缩 UNKNOWN_ERROR/INTERRUPT/CONTEXT_TRIM 退避常量；补登记，phase 316 invariant 抓漂移）

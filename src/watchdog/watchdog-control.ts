@@ -1,18 +1,9 @@
 /** Watchdog stop control. CLI consumes this business outcome, never OS signals. */
 import type { FileSystem } from '../foundation/fs/index.js';
-import { getChestnutRoot } from '../foundation/claw-identity/index.js';
-import { createProcessManagerForCLI } from '../foundation/process-manager/index.js';
-import type {
-  ProcessTarget,
-  ProcessTerminationOutcome,
-} from '../foundation/process-exec/index.js';
-import { getWatchdogEntryPath } from './watchdog-context.js';
+import { getChestnutFs } from './watchdog-context.js';
 import { inspectWatchdogOwner } from './watchdog-pid.js';
-import {
-  observeWatchdogProcess,
-  terminateWatchdogProcess,
-  watchdogProcessTarget,
-} from './process-capabilities.js';
+import { driveWatchdogDisposition, type WatchdogDispositionReceipt } from './disposition.js';
+import type { WatchdogDispositionAdapters } from './disposition.js';
 import type { WatchdogProcessDeps } from './types.js';
 
 const WATCHDOG_STOP_OPTIONS = {
@@ -21,68 +12,58 @@ const WATCHDOG_STOP_OPTIONS = {
   pollIntervalMs: 100,
 } as const;
 
+export interface WatchdogStopDeps extends WatchdogProcessDeps {
+  readonly dispositionAdapters?: WatchdogDispositionAdapters;
+}
+
 export type WatchdogStopOutcome =
   | {
       kind: 'not_running';
       pid?: number;
       reason: 'no_process' | 'already_gone' | 'identity_changed';
-      outcome?: Extract<ProcessTerminationOutcome, { kind: 'gone' }>;
+      receipt?: WatchdogDispositionReceipt;
     }
   | {
       kind: 'stopped';
       pid: number;
-      outcome: Extract<ProcessTerminationOutcome, { kind: 'gone' }>;
+      receipt: WatchdogDispositionReceipt;
     }
   | {
       kind: 'still_alive';
       pid: number;
-      outcome: Extract<ProcessTerminationOutcome, { kind: 'still_alive' }>;
+      receipt: WatchdogDispositionReceipt;
     }
   | {
       kind: 'indeterminate';
       pid?: number;
       stage: 'enumerate' | 'observe' | 'sigterm' | 'sigkill';
       error: unknown;
-      outcome?: Extract<ProcessTerminationOutcome, { kind: 'indeterminate' }>;
+      receipt?: WatchdogDispositionReceipt;
     };
 
-async function terminateTarget(
-  target: ProcessTarget,
-  deps?: WatchdogProcessDeps,
-): Promise<WatchdogStopOutcome> {
-  const outcome = await terminateWatchdogProcess(target, WATCHDOG_STOP_OPTIONS, deps);
-  if (outcome.kind === 'gone') {
-    if (outcome.via === 'already_gone') {
-      return { kind: 'not_running', pid: target.pid, reason: 'already_gone', outcome };
-    }
-    return { kind: 'stopped', pid: target.pid, outcome };
-  }
-  if (outcome.kind === 'still_alive') {
-    return { kind: 'still_alive', pid: target.pid, outcome };
-  }
-  return {
-    kind: 'indeterminate', pid: target.pid, stage: outcome.stage,
-    error: outcome.error, outcome,
-  };
-}
-
-/** Stop the recorded owner, or discover a legacy owner when its PID file is absent. */
+/**
+ * Stop the recorded watchdog owner through its full persisted ProcessRef.
+ * Owner-less candidates are diagnostic only: this path never selects a target
+ * from argv and never sends a signal without an owner record.
+ */
 export async function stopWatchdog(
   fsFactory: (baseDir: string) => FileSystem,
-  deps?: WatchdogProcessDeps,
+  deps?: WatchdogStopDeps,
 ): Promise<WatchdogStopOutcome> {
   const recorded = inspectWatchdogOwner(fsFactory, deps);
+  if (recorded.kind === 'none') {
+    // No owner fact exists. This is a not-running claim, never an adoption:
+    // owner-less processes are not enumerated or signalled by this path.
+    return { kind: 'not_running', reason: 'no_process' };
+  }
   if (recorded.kind === 'unknown' || recorded.kind === 'malformed') {
-    const error = recorded.kind === 'malformed'
-      ? recorded.cause
-      : 'cause' in recorded
-        ? recorded.cause
-        : recorded.observation ?? recorded.decoded;
     return {
       kind: 'indeterminate',
       ...('pid' in recorded ? { pid: recorded.pid } : {}),
       stage: 'observe',
-      error,
+      error: new Error(
+        'watchdog owner record is unreadable; owner-less candidates are diagnostic only',
+      ),
     };
   }
   if (recorded.kind === 'gone') {
@@ -92,29 +73,54 @@ export async function stopWatchdog(
       reason: recorded.reason === 'identity_changed' ? 'identity_changed' : 'already_gone',
     };
   }
-  if (recorded.kind === 'alive') {
-    return terminateTarget(watchdogProcessTarget(recorded.pid), deps);
+
+  if (recorded.owner === undefined || recorded.owner.schema_version !== 2) {
+    return {
+      kind: 'indeterminate',
+      pid: recorded.pid,
+      stage: 'observe',
+      error: new Error('legacy watchdog owner identity cannot drive a stepwise disposition'),
+    };
   }
 
-  let candidates: number[];
-  try {
-    const pm = createProcessManagerForCLI({ fsFactory, baseDir: getChestnutRoot() });
-    candidates = await pm.findProcessesAsync(getWatchdogEntryPath());
-  } catch (error) {
-    // silent: the original enumeration error is returned in the typed outcome.
-    return { kind: 'indeterminate', stage: 'enumerate', error };
-  }
+  const receipt = await driveWatchdogDisposition(
+    getChestnutFs(fsFactory),
+    {
+      requestId: `stop-${recorded.owner.attempt_id}`,
+      targetId: recorded.owner.attempt_id,
+      attemptId: 'attempt-1',
+      workspaceRoot: recorded.owner.workspace_root,
+      watchdogGenerationId: recorded.owner.attempt_id,
+      actorRef: `watchdog-stop:${process.pid}`,
+      cause: 'user_stop',
+      pid: recorded.pid,
+      processRefInput: recorded.owner.process_ref,
+      timing: WATCHDOG_STOP_OPTIONS,
+    },
+    deps?.dispositionAdapters,
+  );
 
-  for (const pid of candidates) {
-    const fact = observeWatchdogProcess(pid, deps);
-    if (fact.kind === 'indeterminate') {
-      return {
-        kind: 'indeterminate', pid, stage: 'observe',
-        error: fact.observation.error ?? fact.observation,
-      };
-    }
-    if (fact.kind === 'reclaimable') continue;
-    return terminateTarget(fact.target, deps);
+  if (receipt.kind === 'complete') {
+    return receipt.outcome === 'gone'
+      ? { kind: 'stopped', pid: recorded.pid, receipt }
+      : { kind: 'still_alive', pid: recorded.pid, receipt };
   }
-  return { kind: 'not_running', reason: 'no_process' };
+  if (receipt.kind === 'retained') {
+    return receipt.observation === 'gone'
+      ? { kind: 'not_running', pid: recorded.pid, reason: 'already_gone', receipt }
+      : {
+          kind: 'indeterminate',
+          pid: recorded.pid,
+          stage: 'observe',
+          error: new Error(`watchdog identity observation is ${receipt.reason}`),
+          receipt,
+        };
+  }
+  return {
+    kind: 'indeterminate',
+    pid: recorded.pid,
+    stage: 'observe',
+    error: receipt.cause ?? new Error(`watchdog disposition blocked at ${receipt.evidenceId}`),
+    receipt,
+  };
 }
