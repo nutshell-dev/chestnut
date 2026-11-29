@@ -27,14 +27,25 @@ export function resolveOpenAICompatibleProtocol(
   };
 }
 
+function isOfficialOpenAIAPI(baseUrl: string): boolean {
+  const url = URL.parse(baseUrl);
+  return url !== null
+    && url.origin === 'https://api.openai.com'
+    && (url.pathname === '/v1' || url.pathname === '/v1/')
+    && !url.username && !url.password && !url.search && !url.hash;
+}
+
 /** Resolve the identity, protocol and effective endpoint for a normal setup draft. */
 export function resolveOpenAICompatibleSetup(input: Readonly<{
   providerId: OpenAIProviderId;
   model: string;
   baseUrl: string;
 }>): OpenAISetupSelection {
+  const selection = resolveOpenAICompatibleProtocol(input.providerId, input.model);
   return {
-    ...resolveOpenAICompatibleProtocol(input.providerId, input.model),
+    ...selection,
+    ...(input.providerId === 'openai' && isOfficialOpenAIAPI(input.baseUrl)
+      && { apiFormat: 'openai-responses' as const }),
     baseUrl: input.baseUrl,
   };
 }

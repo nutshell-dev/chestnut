@@ -69,6 +69,28 @@ fallbacks:
 `);
 }
 
+function writeOfficialOpenAIRepairConfig(): void {
+  fs.writeFileSync(configPath(), `schema_version: 1
+revision: 1
+primary:
+  provider_id: custom:openai
+  api_format: openai
+  auth_profile: api_key
+  api_key: \${PHASE2221_REPAIR_MISSING}
+  model: original-model
+  label: main
+  base_url: https://api.openai.com/v1
+fallbacks:
+  - provider_id: custom:openai
+    api_format: openai
+    auth_profile: api_key
+    api_key: \${PHASE2221_REPAIR_MISSING}
+    model: fallback-model
+    label: fallback
+    base_url: https://api.openai.com/v1
+`);
+}
+
 beforeEach(() => {
   tempDir = createTrackedTempDirSync('chestnut-provider-repair-cli-');
   vi.stubEnv('CHESTNUT_ROOT', tempDir);
@@ -200,6 +222,67 @@ describe('config provider repair', () => {
     expect(thrown.commit.document.primary.model).toBe('audit-model');
     expect(thrown.cause).toBe(auditFailure);
     expect(configDeps.llmConfiguration.store.read().primary.model).toBe('audit-model');
+  });
+
+  it.each([
+    { target: 'main', role: 'primary', action: 'key' },
+    { target: 'main', role: 'primary', action: 'model' },
+    { target: 'fallback', role: 'fallback', action: 'key' },
+    { target: 'fallback', role: 'fallback', action: 'model' },
+  ] as const)('已落盘 $role 的官方地址 edit-$action 保持 Chat Completions', async testCase => {
+    writeOfficialOpenAIRepairConfig();
+    vi.stubEnv('PHASE2221_REPAIR_MISSING', 'existing-secret');
+    const originalModel = testCase.role === 'primary' ? 'original-model' : 'fallback-model';
+    const expectedModel = testCase.action === 'model' ? `repaired-${testCase.role}` : originalModel;
+    probe.mockResolvedValue({ ok: true, model: expectedModel, identity: 'probe' });
+    answers.queue = testCase.action === 'key'
+      ? ['2', `new-${testCase.role}-secret`]
+      : ['3', expectedModel];
+
+    await createConfigCommand(configDeps).parseAsync([
+      'node', 'test', 'provider', 'repair', testCase.target,
+    ]);
+
+    expect(probe).toHaveBeenCalledOnce();
+    const snapshot = probe.mock.calls[0]![0] as {
+      config: { primary: { input: { protocol: string; model: string; baseUrl: string } } };
+    };
+    expect(snapshot.config.primary.input).toMatchObject({
+      protocol: 'openai', model: expectedModel, baseUrl: 'https://api.openai.com/v1',
+    });
+    const document = configDeps.llmConfiguration.store.read();
+    const saved = testCase.role === 'primary' ? document.primary : document.fallbacks![0]!;
+    const other = testCase.role === 'primary' ? document.fallbacks![0]! : document.primary;
+    expect(saved).toMatchObject({
+      provider_id: 'custom:openai', api_format: 'openai', model: expectedModel,
+      base_url: 'https://api.openai.com/v1',
+    });
+    expect(other).toMatchObject({ provider_id: 'custom:openai', api_format: 'openai' });
+    if (testCase.action === 'key') expect(isCredentialReference(saved.api_key)).toBe(true);
+    else expect(saved.api_key).toBe('${PHASE2221_REPAIR_MISSING}');
+  });
+
+  it('edit-provider 显式重选内置 OpenAI 时应用新的官方 Responses 默认', async () => {
+    writeOfficialOpenAIRepairConfig();
+    probe.mockResolvedValue({ ok: true, model: 'gpt-6.2-sol', identity: 'probe' });
+    answers.queue = ['4', '6', 'replacement-secret', 'gpt-6.2-sol'];
+
+    await createConfigCommand(configDeps).parseAsync([
+      'node', 'test', 'provider', 'repair', 'main',
+    ]);
+
+    const snapshot = probe.mock.calls[0]![0] as {
+      config: { primary: { input: { protocol: string; model: string } } };
+    };
+    expect(snapshot.config.primary.input).toMatchObject({
+      protocol: 'openai-responses', model: 'gpt-6.2-sol',
+    });
+    const document = configDeps.llmConfiguration.store.read();
+    expect(document.primary).toMatchObject({
+      provider_id: 'custom:openai', api_format: 'openai-responses', model: 'gpt-6.2-sol',
+      base_url: 'https://api.openai.com/v1',
+    });
+    expect(document.fallbacks?.[0]).toMatchObject({ provider_id: 'custom:openai', api_format: 'openai' });
   });
 
   it('无 label 的单条 primary 可按唯一 provider_id 修复', async () => {

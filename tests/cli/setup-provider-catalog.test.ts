@@ -41,7 +41,7 @@ describe('SETUP_PROVIDER_CATALOG', () => {
   it('OpenAI/Grok 最终文档从 L1 获得目录内外的身份和协议', () => {
     for (const testCase of [
       { id: 'openai', model: 'gpt-4o', providerId: 'openai', apiFormat: 'openai-responses' },
-      { id: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', apiFormat: 'openai' },
+      { id: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', apiFormat: 'openai-responses' },
       { id: 'grok', model: 'grok-4', providerId: 'custom:grok', apiFormat: 'openai' },
       { id: 'grok', model: 'grok-4.7', providerId: 'xai', apiFormat: 'openai-responses' },
     ] as const) {

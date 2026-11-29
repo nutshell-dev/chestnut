@@ -16,7 +16,7 @@ import {
   recheckLLMSetupIdentity,
 } from '../../src/cli/setup-provider-probe.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { llmProviderConfigContract } from '../../src/foundation/llm-provider/index.js';
+import { llmProviderCall, llmProviderConfigContract } from '../../src/foundation/llm-provider/index.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
 interface CapturedRequest {
@@ -81,7 +81,7 @@ async function expectWire(
 describe('OpenAI-compatible setup protocol wire compatibility', () => {
   it.each([
     { id: 'openai', model: 'gpt-4o', providerId: 'openai', protocol: 'openai-responses', path: '/v1/responses' },
-    { id: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', protocol: 'openai', path: '/v1/chat/completions' },
+    { id: 'openai', model: 'gpt-6.2-sol', providerId: 'custom:openai', protocol: 'openai-responses', path: '/v1/responses' },
     { id: 'grok', model: 'grok-4', providerId: 'custom:grok', protocol: 'openai', path: '/v1/chat/completions' },
     { id: 'grok', model: 'grok-4.7', providerId: 'xai', protocol: 'openai-responses', path: '/v1/responses' },
   ] as const)('$id / $model keeps identity and actual path', async testCase => {
@@ -92,7 +92,13 @@ describe('OpenAI-compatible setup protocol wire compatibility', () => {
     const choice = findSetupProvider('openai')!;
     const original = createExplicitSetupDraft(choice, { model: 'gpt-4o', apiKey: key });
     await expectWire(makeExplicitSetupProvider({ ...original, model: 'gpt-6.2-sol' }), {
-      providerId: 'custom:openai', protocol: 'openai', path: '/v1/chat/completions',
+      providerId: 'custom:openai', protocol: 'openai-responses', path: '/v1/responses',
+    });
+  });
+
+  it('xAI keeps Chat Completions even when its override uses the OpenAI host', async () => {
+    await expectWire(fixedProvider('grok', 'grok-4', 'https://api.openai.com/v1'), {
+      providerId: 'custom:grok', protocol: 'openai', path: '/v1/chat/completions',
     });
   });
 
@@ -101,6 +107,28 @@ describe('OpenAI-compatible setup protocol wire compatibility', () => {
       providerId: model === 'gpt-4o' ? 'openai' : 'custom:openai',
       protocol: model === 'gpt-4o' ? 'openai-responses' : 'openai',
       path: model === 'gpt-4o' ? '/v1/responses' : '/v1/chat/completions',
+    });
+  });
+
+  it.each([
+    { baseUrl: 'https://api.openai.com/v1', protocol: 'openai-responses', path: '/v1/responses' },
+    { baseUrl: 'https://api.openai.com/v1/', protocol: 'openai-responses', path: '/v1/responses' },
+    { baseUrl: 'https://api.openai.com:443/v1', protocol: 'openai-responses', path: '/v1/responses' },
+    { baseUrl: 'http://api.openai.com/v1', protocol: 'openai', path: '/v1/chat/completions' },
+    { baseUrl: 'https://api.openai.com:444/v1', protocol: 'openai', path: '/v1/chat/completions' },
+    { baseUrl: 'https://api.openai.com.example.test/v1', protocol: 'openai', path: '/v1/chat/completions' },
+    { baseUrl: 'https://api.openai.com/v1beta', protocol: 'openai', path: '/v1beta/chat/completions' },
+    { baseUrl: 'https://user@api.openai.com/v1', protocol: 'openai', path: undefined },
+    { baseUrl: 'https://api.openai.com/v1?fixture=1', protocol: 'openai', path: undefined },
+    { baseUrl: 'https://api.openai.com/v1#fixture', protocol: 'openai', path: undefined },
+  ] as const)('unknown model at $baseUrl uses the scoped official default', async testCase => {
+    const document = fixedProvider('openai', 'gpt-6.2-sol', testCase.baseUrl);
+    expect(document).toMatchObject({ provider_id: 'custom:openai', api_format: testCase.protocol });
+    // Credentials/query/fragment are policy-only edge cases; SDKs may reject or
+    // normalize those URLs before fetch, so only well-formed endpoints go on wire.
+    if (testCase.path === undefined) return;
+    await expectWire(document, {
+      providerId: 'custom:openai', protocol: testCase.protocol, path: testCase.path,
     });
   });
 
@@ -121,7 +149,7 @@ describe('OpenAI-compatible setup protocol wire compatibility', () => {
 });
 
 describe('setup commit protocol consistency', () => {
-  it('uses the selected Responses protocol through probe, recheck and persistence', async () => {
+  it('uses Responses for an unknown official OpenAI model through probe, recheck and persistence', async () => {
     const trace: string[] = [];
     const item = {
       id: 'msg_fixture', type: 'message', role: 'assistant',
@@ -134,7 +162,7 @@ describe('setup commit protocol consistency', () => {
       {
         type: 'response.completed',
         response: {
-          id: 'resp_fixture', status: 'completed', model: 'gpt-4o', output: [item],
+          id: 'resp_fixture', status: 'completed', model: 'gpt-6.2-sol', output: [item],
           usage: { input_tokens: 4, output_tokens: 1, total_tokens: 5 },
         },
       },
@@ -151,7 +179,7 @@ describe('setup commit protocol consistency', () => {
     const store = createLLMConfigurationDocumentStore(deps);
     const probe = makeLLMSetupWorkflowProbe(deps);
     const draft = makeExplicitSetupDraft(createExplicitSetupDraft(findSetupProvider('openai')!, {
-      apiKey: '${PHASE2277_WIRE_KEY}', model: 'gpt-4o',
+      apiKey: '${PHASE2277_WIRE_KEY}', model: 'gpt-6.2-sol',
     }), { label: 'main' });
     const outcome = await executeLLMSetupAttempt({
       store,
@@ -171,6 +199,30 @@ describe('setup commit protocol consistency', () => {
       'probe:openai-responses', '/v1/responses',
       'recheck:openai-responses', 'persisted:openai-responses',
     ]);
-    expect(store.read().primary).toMatchObject({ provider_id: 'openai', model: 'gpt-4o' });
+    expect(store.read().primary).toMatchObject({ provider_id: 'custom:openai', model: 'gpt-6.2-sol' });
+  });
+});
+
+describe('official OpenAI Responses tool request', () => {
+  it('sends an unknown model and function tool through the final fixed-setup document', async () => {
+    const document = fixedProvider('openai', 'gpt-6.2-sol');
+    expect(document).toMatchObject({ provider_id: 'custom:openai', api_format: 'openai-responses' });
+    const input = llmProviderConfigContract.toProviderInput(document);
+    const { provider } = llmProviderCall.createProviderFromInput(input);
+
+    await expect(provider.call({
+      messages: [{ role: 'user', content: 'Lookup' }],
+      tools: [{
+        name: 'lookup', description: 'Read fixture',
+        input_schema: { type: 'object', properties: {} },
+      }],
+    })).rejects.toThrow();
+
+    expect(requests).toHaveLength(1);
+    const request = requests[0]!;
+    expect(request.path).toBe('/v1/responses');
+    expect(request.body.model).toBe('gpt-6.2-sol');
+    expect(request.body.tools).toEqual([expect.objectContaining({ type: 'function', name: 'lookup' })]);
+    expect(request.body).not.toHaveProperty('temperature');
   });
 });
