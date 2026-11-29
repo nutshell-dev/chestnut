@@ -120,6 +120,13 @@ const downstream = vi.hoisted(() => ({
   motionInit: vi.fn(async () => {}),
   chat: vi.fn(async () => {}),
   ensureRunning: vi.fn(async () => ({ kind: 'spawned', pid: 4242 })),
+  requestRunMode: vi.fn(async () => ({
+    kind: 'committed',
+    requestId: 'request-1',
+    intent: { revision: 1, mode: 'running', requestId: 'request-1' },
+    targetGenerationId: null,
+    evidenceId: 'intent:1',
+  })),
   // Phase 1927 Step C：ready 业务事实读取缝（默认实现见 beforeEach）
   readBusinessFact: vi.fn(),
 }));
@@ -142,6 +149,7 @@ vi.mock('../../src/foundation/process-manager/index.js', async (importOriginal) 
     ...actual,
     createProcessManagerForCLI: vi.fn(() => ({
       ensureRunning: downstream.ensureRunning,
+      requestRunMode: downstream.requestRunMode,
       readActiveBusinessFact: downstream.readBusinessFact,
     })),
   };

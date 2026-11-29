@@ -31,17 +31,23 @@ export async function chatCommand(deps: ClawCommandDeps, name: string): Promise<
       const baseDir = getChestnutRoot();
       const pm = createProcessManagerForCLI({ ...deps, baseDir });
       const clawId = target.clawId;
+      const daemonDir = resolveClawDaemonDir(
+        clawId,
+        getCapturedCliMotionAccess('start'),
+        'start',
+      );
+      // Phase 2280 C02: entering chat is an explicit start intent.
+      const intent = await pm.requestRunMode(daemonDir, 'running');
+      if (intent.kind !== 'committed') {
+        throw new Error(`running intent not committed (${intent.kind}: ${intent.evidenceId})`);
+      }
       // Phase 1936 Step C: daemon ready 的唯一 capability = ensureRunning——
       // 已有 active/spawning winner 由 ProcessManager join exact generation 收敛，
       // CLI 不再组合 isAlive+spawn（TOCTOU）、不自行解释 ProcessSpawnConflictError；
       // typed failure 原样上抛，由 viewport 呈现为系统事件（显示归 viewport owner，
       // CLI 不再向 stdout 拼接启动文案）。
       // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner
-      await pm.ensureRunning(resolveClawDaemonDir(
-        clawId,
-        getCapturedCliMotionAccess('start'),
-        'start',
-      ), createDaemonSpawnOptions({
+      await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
         clawId,
         agentDir: clawDir,
         chestnutRoot: getChestnutRoot(),

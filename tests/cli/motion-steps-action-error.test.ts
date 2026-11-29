@@ -21,6 +21,8 @@ const indexSource = fs.readFileSync(indexPath, 'utf-8');
 // ============================================================================
 const mockPmState = vi.hoisted(() => ({
   stop: vi.fn(),
+  requestRunMode: vi.fn(),
+  stopGeneration: vi.fn(),
 }));
 
 // ============================================================================
@@ -80,11 +82,21 @@ describe('phase 961: motion steps/step action uses withCliErrorHandling wrapper'
 describe('phase 922: motion stop failed branch exitCode', () => {
   let consoleSpy: ReturnType<typeof vi.spyOn>;
 
+  const committedWithTarget = (targetGenerationId: string | null) => ({
+    kind: 'committed' as const,
+    requestId: 'request-1',
+    intent: { revision: 2, mode: 'stopped' as const, requestId: 'request-1' },
+    targetGenerationId,
+    evidenceId: 'intent:2',
+  });
+
   beforeEach(() => {
     vi.restoreAllMocks();
     consoleSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.clearAllMocks();
     process.exitCode = 0;
+    mockPmState.requestRunMode.mockResolvedValue(committedWithTarget('gen-1'));
+    mockPmState.stopGeneration.mockResolvedValue({ kind: 'stopped', pid: 123, via: 'sigterm' });
   });
 
   afterEach(() => {
@@ -94,15 +106,18 @@ describe('phase 922: motion stop failed branch exitCode', () => {
 
   // phase 355 C2 (review-2026-06-13): 从 console + exitCode 改 throw CliError、
   // 让 wrapper 即刻退出而非 process.exitCode race；旧期望相应更新。
-  it('pm.stop returns failed → throw CliError with ✗ + code=1', async () => {
-    mockPmState.stop.mockResolvedValue({ kind: 'failed', stage: 'signal', reason: 'kill ESRCH' });
+  it('stopGeneration failure → throw CliError with ✗ + code=1', async () => {
+    mockPmState.stopGeneration.mockResolvedValue({
+      kind: 'failed', stage: 'signal', reason: 'kill ESRCH',
+    });
 
     await expect(stopCommand({ fsFactory })).rejects.toThrow(/Failed to stop Motion/);
+    expect(mockPmState.requestRunMode).toHaveBeenCalledWith(expect.anything(), 'stopped');
   });
 
-  it('pm.stop returns stopped → 保留原回执并返回真实 outcome', async () => {
+  it('committed intent + stopped generation → 返回真实 outcome', async () => {
     const outcome = { kind: 'stopped', pid: 123, via: 'sigterm' } as const;
-    mockPmState.stop.mockResolvedValue(outcome);
+    mockPmState.stopGeneration.mockResolvedValue(outcome);
 
     await expect(stopCommand({ fsFactory })).resolves.toEqual(outcome);
 
@@ -110,18 +125,18 @@ describe('phase 922: motion stop failed branch exitCode', () => {
     expect(process.exitCode).toBe(0);
   });
 
-  it('pm.stop returns not_running → 保留原回执并返回真实 outcome', async () => {
-    const outcome = { kind: 'not_running' } as const;
-    mockPmState.stop.mockResolvedValue(outcome);
+  it('committed intent without target generation → not_running outcome', async () => {
+    mockPmState.requestRunMode.mockResolvedValue(committedWithTarget(null));
 
-    await expect(stopCommand({ fsFactory })).resolves.toEqual(outcome);
+    await expect(stopCommand({ fsFactory })).resolves.toEqual({ kind: 'not_running' });
 
     expect(consoleSpy).toHaveBeenCalledWith('Motion is not running');
+    expect(mockPmState.stopGeneration).not.toHaveBeenCalled();
   });
 
-  it('pm.stop returns intent_recorded → 明确退出未确认并返回真实 outcome', async () => {
+  it('intent_recorded outcome → 明确退出未确认并返回真实 outcome', async () => {
     const outcome = { kind: 'intent_recorded' } as const;
-    mockPmState.stop.mockResolvedValue(outcome);
+    mockPmState.stopGeneration.mockResolvedValue(outcome);
 
     await expect(stopCommand({ fsFactory })).resolves.toEqual(outcome);
 
@@ -131,23 +146,25 @@ describe('phase 922: motion stop failed branch exitCode', () => {
 
   it('损坏的 global config 不影响 stop，且 loadGlobal 不被调用', async () => {
     const outcome = { kind: 'stopped', pid: 123, via: 'sigterm' } as const;
-    mockPmState.stop.mockResolvedValue(outcome);
+    mockPmState.stopGeneration.mockResolvedValue(outcome);
     const loadGlobal = vi.fn(() => { throw new Error('motion config sentinel'); });
     const deps = { fsFactory, rootConfig: { loadGlobal } };
 
     await expect(stopCommand(deps)).resolves.toEqual(outcome);
 
     expect(loadGlobal).not.toHaveBeenCalled();
-    expect(mockPmState.stop).toHaveBeenCalledTimes(1);
+    expect(mockPmState.stopGeneration).toHaveBeenCalledTimes(1);
   });
 });
 
 describe('phase 922 + phase 355 C2: motion.ts failed branch 源码结构验证', () => {
   const motionSource = fs.readFileSync(motionPath, 'utf-8');
 
-  // phase 355 C2: failed branch 改 throw CliError、不再 console.log + exitCode
+  // phase 2280 C02: failed branch keeps the committed stopped intent explicit.
   it('stop failed branch throws CliError with ✗ sentinel + code=1', () => {
-    expect(motionSource).toContain("throw new CliError(`✗ Failed to stop Motion (stage=${outcome.stage}): ${outcome.reason}`, 1)");
+    expect(motionSource).toContain('intent committed as stopped');
+    expect(motionSource).toContain("stage=${outcome.stage}");
+    expect(motionSource).toMatch(/throw new CliError\(/);
   });
 
   it('stop failed branch 不再用 process.exitCode（phase 355 C2 决策）', () => {

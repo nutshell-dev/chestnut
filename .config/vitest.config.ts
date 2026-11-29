@@ -297,6 +297,7 @@ const VI_MOCK_FILES = [
   'tests/watchdog/watchdog-claws-supervision-recovery.test.ts',
   'tests/watchdog/watchdog-cli-stop-pid-missing.test.ts',
   'tests/watchdog/owned-disposition.test.ts',  // phase 2280 B08: vi.mock claw-identity/watchdog-pid for owner-record disposition
+  'tests/cli/process-run-intent.test.ts',  // phase 2280 C02: vi.mock claw-identity/topology/process-manager intent wiring
   'tests/cli/claw-router-root-config.test.ts',  // phase 1301 Step C: vi.mock claw/stop/ps/ensure/pid/audit factories
   // phase 1895 Step H: EventLoop 驱动迁移补登记——11 文件 vi.mock event-loop/constants
   // （缩 UNKNOWN_ERROR/INTERRUPT/CONTEXT_TRIM 退避常量；补登记，phase 316 invariant 抓漂移）

@@ -17,6 +17,7 @@ const h = vi.hoisted(() => ({
   runChatViewport: vi.fn(),
   createViewportAudit: vi.fn(),
   ensureRunning: vi.fn(),
+  requestRunMode: vi.fn(),
   createProcessManagerForCLI: vi.fn(),
 }));
 
@@ -73,7 +74,17 @@ async function captureViewportOptions(): Promise<ChatViewportOptions> {
 describe('phase 1936 Step C — claw chat ensureDaemon 经 ensureRunning', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    h.createProcessManagerForCLI.mockReturnValue({ ensureRunning: h.ensureRunning });
+    h.requestRunMode.mockResolvedValue({
+      kind: 'committed',
+      requestId: 'request-1',
+      intent: { revision: 1, mode: 'running', requestId: 'request-1' },
+      targetGenerationId: null,
+      evidenceId: 'intent:1',
+    });
+    h.createProcessManagerForCLI.mockReturnValue({
+      ensureRunning: h.ensureRunning,
+      requestRunMode: h.requestRunMode,
+    });
   });
 
   it('ensureDaemon 以 exact daemonDir + Daemon-owned spawn options 调用 ensureRunning', async () => {

@@ -14,6 +14,7 @@ import { getRunIntentPath } from '../../../src/foundation/process-manager/paths.
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 const EVENT_TIMEOUT_MS = 2000;
+const POLL_INTERVAL_MS = 5;
 
 let tempDir: string | undefined;
 let nodeFs: NodeFileSystem;
@@ -86,7 +87,7 @@ describe('phase 2280 C01: lifecycle observation', () => {
   });
 
   it('notifies on disk changes, survives a close, and close alone never mutates intent', async () => {
-    const subscription = subscribeLifecycle(ctx, daemonDir(), { pollIntervalMs: 5 });
+    const subscription = subscribeLifecycle(ctx, daemonDir(), { pollIntervalMs: POLL_INTERVAL_MS });
     const iterator = subscription[Symbol.asyncIterator]();
     const first = await nextFor(iterator, 'initial observation');
     expect(first.intent.kind).toBe('never_requested');

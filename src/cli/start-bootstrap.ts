@@ -264,6 +264,14 @@ export async function ensureStartBootstrap(
     getCapturedCliMotionAccess('start'),
     'start',
   );
+  // Phase 2280 C02: the explicit start path commits the running intent before
+  // ensuring the daemon; a concurrent stop cannot be silently overridden.
+  const runIntent = await pm.requestRunMode(motionDaemonDir, 'running');
+  if (runIntent.kind !== 'committed') {
+    throw new Error(
+      `failed to commit running intent for Motion (${runIntent.kind}: ${runIntent.evidenceId})`,
+    );
+  }
   const daemonReady = pm.ensureRunning(motionDaemonDir, motionSpawnOptions);
   const awaitVerifiedDaemonReady = async (): Promise<void> => {
     const timeoutMs = options.daemonReadyTimeoutMs;

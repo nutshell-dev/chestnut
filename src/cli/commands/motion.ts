@@ -230,12 +230,18 @@ export async function chatCommand(deps: MotionRuntimeDeps): Promise<void> {
       const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
       // Phase 1936 Step B: ensureDaemon 改由 viewport 在 TUI 可见后后台运行，
       // 启动中/失败文案归 viewport 系统消息——本回调不再 console.log（会破坏 TUI 帧）。
-      // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner；precheck/conflict/join 归 PM。
-      await pm.ensureRunning(resolveClawDaemonDir(
+      const daemonDir = resolveClawDaemonDir(
         MOTION_CLAW_ID,
         getCapturedCliMotionAccess('start'),
         'start',
-      ), createDaemonSpawnOptions({
+      );
+      // Phase 2280 C02: entering chat is an explicit start intent.
+      const intent = await pm.requestRunMode(daemonDir, 'running');
+      if (intent.kind !== 'committed') {
+        throw new Error(`running intent not committed (${intent.kind}: ${intent.evidenceId})`);
+      }
+      // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner；precheck/conflict/join 归 PM。
+      await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
         clawId: MOTION_CLAW_ID,
         agentDir: motionDir,
         chestnutRoot: getChestnutRoot(),
@@ -291,12 +297,29 @@ export async function stopCommand(
   const pm = createProcessManagerForCLI({ ...deps, baseDir: getChestnutRoot() });
 
   console.log('Stopping Motion daemon...');
-  // phase 1769: typed outcome——按 discriminant 处理，不再由 boolean 反推终局
-  const outcome = await pm.stop(resolveClawDaemonDir(
+  const motionDaemonDir = resolveClawDaemonDir(
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('stop'),
     'stop',
-  ));
+  );
+  // Phase 2280 C02: commit the stopped intent first, then stop exactly the
+  // generation and revision observed in that commit.
+  const intent = await pm.requestRunMode(motionDaemonDir, 'stopped');
+  if (intent.kind !== 'committed') {
+    audit?.write(
+      CLI_AUDIT_EVENTS.MOTION_STOP,
+      `status=intent_${intent.kind}`,
+      `evidence=${intent.evidenceId}`,
+    );
+    throw new CliError(`Failed to commit stopped intent for Motion (${intent.kind}: ${intent.evidenceId})`, 1);
+  }
+  const outcome = intent.targetGenerationId === null
+    ? { kind: 'not_running' as const }
+    : await pm.stopGeneration(motionDaemonDir, {
+        expectedGeneration: intent.targetGenerationId,
+        expectedIntentRevision: intent.intent.revision,
+        cause: 'requested_stop',
+      });
   if (outcome.kind === 'stopped') {
     audit?.write(CLI_AUDIT_EVENTS.MOTION_STOP, `status=success`);
     console.log('✓ Stopped Motion daemon');
@@ -319,8 +342,12 @@ export async function stopCommand(
   audit?.write(
     CLI_AUDIT_EVENTS.MOTION_STOP,
     `status=failed`,
+    'stopped_intent=committed',
     `stage=${outcome.stage}`,
     `reason=${outcome.reason}`,
   );
-  throw new CliError(`✗ Failed to stop Motion (stage=${outcome.stage}): ${outcome.reason}`, 1);
+  throw new CliError(
+    `✗ Failed to stop Motion (intent committed as stopped; stage=${outcome.stage}): ${outcome.reason}`,
+    1,
+  );
 }
