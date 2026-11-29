@@ -1,0 +1,419 @@
+/**
+ * L1-private stepwise termination state.
+ *
+ * A checkpoint is a serializable, opaque v1 fact set: the persisted target
+ * reference, measured timing, technical phase, TERM/KILL attempt ordinals,
+ * absolute grace/confirm deadlines, every known or unknown send outcome and
+ * the last fact sequence. Decoding never consults the operating system and
+ * never turns a damaged or future schema into a fresh request.
+ */
+import { decodeProcessRef, processTargetFromRef, type ProcessRef } from './process-reference.js';
+import type { ProcessUnavailableReason } from './types.js';
+
+declare const terminationCheckpointBrand: unique symbol;
+
+export type TerminationCheckpoint = string & {
+  readonly [terminationCheckpointBrand]: true;
+};
+
+export interface TerminationTiming {
+  readonly graceMs: number;
+  readonly confirmMs: number;
+  readonly pollIntervalMs: number;
+}
+
+export type TerminationSignal = 'TERM' | 'KILL';
+
+export type TerminationPhase =
+  | 'initial'
+  | 'prepared_term'
+  | 'wait_term'
+  | 'prepared_kill'
+  | 'wait_kill'
+  | 'complete';
+
+export type TerminationOutcome = 'gone' | 'still_alive';
+
+export type TerminationSendResult =
+  | 'prepared'
+  | 'sent'
+  | 'esrch'
+  | 'failed'
+  | 'unknown'
+  | 'not_sent';
+
+export interface TerminationSendFact {
+  readonly signal: TerminationSignal;
+  readonly attempt: number;
+  readonly result: TerminationSendResult;
+}
+
+export interface TerminationState {
+  readonly version: 1;
+  readonly ref: ProcessRef;
+  readonly timing: TerminationTiming;
+  readonly phase: TerminationPhase;
+  readonly outcome: TerminationOutcome | null;
+  readonly graceDeadlineAtMs: number | null;
+  readonly confirmDeadlineAtMs: number | null;
+  readonly termAttempts: number;
+  readonly killAttempts: number;
+  readonly sends: readonly TerminationSendFact[];
+  readonly sequence: number;
+}
+
+export type TerminationCheckpointDecode =
+  | { kind: 'decoded'; state: TerminationState; checkpoint: TerminationCheckpoint }
+  | { kind: 'invalid'; detail: string; raw: unknown };
+
+const STATE_KEYS = [
+  'version', 'ref', 'timing', 'phase', 'outcome', 'graceDeadlineAtMs',
+  'confirmDeadlineAtMs', 'termAttempts', 'killAttempts', 'sends', 'sequence',
+] as const;
+const TIMING_KEYS = ['graceMs', 'confirmMs', 'pollIntervalMs'] as const;
+const SEND_KEYS = ['signal', 'attempt', 'result'] as const;
+const PHASES: readonly TerminationPhase[] = [
+  'initial', 'prepared_term', 'wait_term', 'prepared_kill', 'wait_kill', 'complete',
+];
+const OUTCOMES: readonly TerminationOutcome[] = ['gone', 'still_alive'];
+const SEND_RESULTS: readonly TerminationSendResult[] = [
+  'prepared', 'sent', 'esrch', 'failed', 'unknown', 'not_sent',
+];
+const MAX_SAFE_TIME = 8_640_000_000_000_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasOwn(value: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+function hasOnlyKeys(
+  value: Record<string, unknown>,
+  allowed: readonly string[],
+): boolean {
+  return Reflect.ownKeys(value).every(key =>
+    typeof key === 'string' && allowed.includes(key));
+}
+
+function isSafeCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isTimestamp(value: unknown): value is number {
+  return isSafeCount(value) && value <= MAX_SAFE_TIME;
+}
+
+function isDeadline(value: unknown): value is number | null {
+  return value === null || isTimestamp(value);
+}
+
+function includes<T extends string>(
+  values: readonly T[],
+  value: unknown,
+): value is T {
+  return typeof value === 'string' && (values as readonly string[]).includes(value);
+}
+
+export function decodeTerminationTiming(value: unknown): TerminationTiming | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, TIMING_KEYS)
+      || !hasOwn(value, 'graceMs') || !hasOwn(value, 'confirmMs')
+      || !hasOwn(value, 'pollIntervalMs')) {
+    return undefined;
+  }
+  const graceMs = value.graceMs;
+  const confirmMs = value.confirmMs;
+  const pollIntervalMs = value.pollIntervalMs;
+  if (!isSafeCount(graceMs) || !isSafeCount(confirmMs) || !isSafeCount(pollIntervalMs)
+      || graceMs > MAX_SAFE_TIME || confirmMs > MAX_SAFE_TIME
+      || pollIntervalMs === 0 || pollIntervalMs > MAX_SAFE_TIME) {
+    return undefined;
+  }
+  return { graceMs, confirmMs, pollIntervalMs };
+}
+
+function decodeSendFact(value: unknown): TerminationSendFact | undefined {
+  if (!isRecord(value) || !hasOnlyKeys(value, SEND_KEYS)
+      || !hasOwn(value, 'signal') || !hasOwn(value, 'attempt') || !hasOwn(value, 'result')) {
+    return undefined;
+  }
+  if (value.signal !== 'TERM' && value.signal !== 'KILL') return undefined;
+  if (!isSafeCount(value.attempt) || value.attempt === 0) return undefined;
+  if (!includes(SEND_RESULTS, value.result)) return undefined;
+  return { signal: value.signal, attempt: value.attempt, result: value.result };
+}
+
+function invalid(detail: string, raw: unknown): TerminationCheckpointDecode {
+  return { kind: 'invalid', detail, raw };
+}
+
+function sendFactsFor(
+  sends: readonly TerminationSendFact[],
+  signal: TerminationSignal,
+): readonly TerminationSendFact[] {
+  return sends.filter(fact => fact.signal === signal);
+}
+
+function lastFactFor(
+  sends: readonly TerminationSendFact[],
+  signal: TerminationSignal,
+): TerminationSendFact | undefined {
+  return sendFactsFor(sends, signal).at(-1);
+}
+
+function attemptsContinuous(
+  sends: readonly TerminationSendFact[],
+  signal: TerminationSignal,
+  attempts: number,
+): boolean {
+  const facts = sendFactsFor(sends, signal);
+  if (facts.length !== attempts) return false;
+  return facts.every((fact, index) => fact.attempt === index + 1);
+}
+
+function pendingFactIndex(sends: readonly TerminationSendFact[]): number {
+  const index = sends.findIndex(fact => fact.result === 'prepared');
+  if (index === -1) return -1;
+  return index === sends.length - 1 ? index : -2;
+}
+
+function decodeStateCandidate(
+  candidate: Record<string, unknown>,
+): { kind: 'decoded'; state: TerminationState } | string {
+  if (typeof candidate.version === 'number' && Number.isSafeInteger(candidate.version)
+      && candidate.version > 1) {
+    return 'unsupported_version';
+  }
+  if (candidate.version !== 1) return 'unsupported_or_missing_version';
+  if (!hasOnlyKeys(candidate, STATE_KEYS) || STATE_KEYS.some(key => !hasOwn(candidate, key))) {
+    return 'invalid_state_shape';
+  }
+  if (typeof candidate.ref !== 'string') return 'invalid_reference';
+  const target = processTargetFromRef(candidate.ref as ProcessRef);
+  if (target === undefined || target.startTime === undefined
+      || decodeProcessRef(candidate.ref).kind !== 'decoded') {
+    return 'invalid_reference';
+  }
+  const timing = decodeTerminationTiming(candidate.timing);
+  if (timing === undefined) return 'invalid_timing';
+  if (!includes(PHASES, candidate.phase)) return 'invalid_phase';
+  const phase = candidate.phase;
+  const outcome = candidate.outcome;
+  if (outcome !== null && !includes(OUTCOMES, outcome)) return 'invalid_outcome';
+  if ((phase === 'complete') !== (outcome !== null)) return 'outcome_phase_mismatch';
+  if (!isDeadline(candidate.graceDeadlineAtMs) || !isDeadline(candidate.confirmDeadlineAtMs)) {
+    return 'invalid_deadline';
+  }
+  const graceDeadlineAtMs = candidate.graceDeadlineAtMs;
+  const confirmDeadlineAtMs = candidate.confirmDeadlineAtMs;
+  if (!isSafeCount(candidate.termAttempts) || !isSafeCount(candidate.killAttempts)
+      || !isSafeCount(candidate.sequence)) {
+    return 'invalid_counters';
+  }
+  const termAttempts = candidate.termAttempts;
+  const killAttempts = candidate.killAttempts;
+  const sequence = candidate.sequence;
+  if (!Array.isArray(candidate.sends)) return 'invalid_sends';
+  const sends: TerminationSendFact[] = [];
+  for (const entry of candidate.sends) {
+    const fact = decodeSendFact(entry);
+    if (fact === undefined) return 'invalid_send_fact';
+    sends.push(fact);
+  }
+  if (!attemptsContinuous(sends, 'TERM', termAttempts)
+      || !attemptsContinuous(sends, 'KILL', killAttempts)) {
+    return 'send_attempt_mismatch';
+  }
+  const pendingIndex = pendingFactIndex(sends);
+  if (pendingIndex === -2) return 'prepared_fact_not_last';
+  const pending = pendingIndex >= 0;
+  const lastTerm = lastFactFor(sends, 'TERM');
+  const lastKill = lastFactFor(sends, 'KILL');
+
+  switch (phase) {
+    case 'initial':
+      if (sends.length !== 0 || graceDeadlineAtMs !== null || confirmDeadlineAtMs !== null) {
+        return 'initial_state_has_history';
+      }
+      break;
+    case 'prepared_term':
+      if (termAttempts === 0 || graceDeadlineAtMs !== null || confirmDeadlineAtMs !== null
+          || lastTerm?.result === 'sent') {
+        return 'prepared_term_state_mismatch';
+      }
+      break;
+    case 'wait_term':
+      if (graceDeadlineAtMs === null || confirmDeadlineAtMs !== null
+          || lastTerm?.result !== 'sent') {
+        return 'wait_term_state_mismatch';
+      }
+      break;
+    case 'prepared_kill':
+      if (killAttempts === 0 || graceDeadlineAtMs === null || confirmDeadlineAtMs !== null
+          || lastTerm?.result !== 'sent' || lastKill?.result === 'sent') {
+        return 'prepared_kill_state_mismatch';
+      }
+      break;
+    case 'wait_kill':
+      if (graceDeadlineAtMs === null || confirmDeadlineAtMs === null
+          || lastKill?.result !== 'sent') {
+        return 'wait_kill_state_mismatch';
+      }
+      break;
+    case 'complete':
+      if (outcome === 'still_alive'
+          && (confirmDeadlineAtMs === null || lastKill?.result !== 'sent')) {
+        return 'still_alive_state_mismatch';
+      }
+      break;
+  }
+  if (pending && phase !== 'prepared_term' && phase !== 'prepared_kill') {
+    return 'prepared_fact_outside_prepared_phase';
+  }
+  return {
+    kind: 'decoded',
+    state: {
+      version: 1,
+      ref: candidate.ref as ProcessRef,
+      timing,
+      phase,
+      outcome: outcome as TerminationOutcome | null,
+      graceDeadlineAtMs,
+      confirmDeadlineAtMs,
+      termAttempts,
+      killAttempts,
+      sends,
+      sequence,
+    },
+  };
+}
+
+/** Strict v1 decode of an opaque checkpoint; never consults the OS. */
+export function decodeTerminationCheckpoint(stored: unknown): TerminationCheckpointDecode {
+  let candidate: unknown = stored;
+  if (typeof stored === 'string') {
+    try {
+      candidate = JSON.parse(stored) as unknown;
+    } catch {
+      // silent: malformed JSON returns a typed invalid checkpoint with the original input.
+      return invalid('malformed_json', stored);
+    }
+  }
+  if (!isRecord(candidate)) return invalid('expected_checkpoint_object', stored);
+  const result = decodeStateCandidate(candidate);
+  if (typeof result === 'string') return invalid(result, stored);
+  const checkpoint = (typeof stored === 'string'
+    ? stored
+    : JSON.stringify(candidate)) as TerminationCheckpoint;
+  return { kind: 'decoded', state: result.state, checkpoint };
+}
+
+export function encodeTerminationCheckpoint(state: TerminationState): TerminationCheckpoint {
+  return JSON.stringify(state) as TerminationCheckpoint;
+}
+
+export function createInitialState(
+  ref: ProcessRef,
+  timing: TerminationTiming,
+): TerminationState {
+  return {
+    version: 1,
+    ref,
+    timing,
+    phase: 'initial',
+    outcome: null,
+    graceDeadlineAtMs: null,
+    confirmDeadlineAtMs: null,
+    termAttempts: 0,
+    killAttempts: 0,
+    sends: [],
+    sequence: 0,
+  };
+}
+
+function invariant(condition: boolean, detail: string): asserts condition {
+  if (!condition) throw new Error(`termination state invariant violated: ${detail}`);
+}
+
+export function bumpSequence(state: TerminationState): TerminationState {
+  return { ...state, sequence: state.sequence + 1 };
+}
+
+export function lastSendFact(state: TerminationState): TerminationSendFact | undefined {
+  return state.sends.at(-1);
+}
+
+export function pendingSignal(state: TerminationState): TerminationSignal | undefined {
+  const last = lastSendFact(state);
+  return last?.result === 'prepared' ? last.signal : undefined;
+}
+
+export function prepareTerm(state: TerminationState): TerminationState {
+  invariant(state.phase === 'initial' || state.phase === 'prepared_term',
+    `prepareTerm from ${state.phase}`);
+  const attempt = state.termAttempts + 1;
+  return {
+    ...state,
+    phase: 'prepared_term',
+    termAttempts: attempt,
+    sends: [...state.sends, { signal: 'TERM', attempt, result: 'prepared' }],
+  };
+}
+
+export function prepareKill(state: TerminationState): TerminationState {
+  invariant(state.phase === 'wait_term' || state.phase === 'prepared_kill',
+    `prepareKill from ${state.phase}`);
+  const attempt = state.killAttempts + 1;
+  return {
+    ...state,
+    phase: 'prepared_kill',
+    killAttempts: attempt,
+    sends: [...state.sends, { signal: 'KILL', attempt, result: 'prepared' }],
+  };
+}
+
+export function resolvePending(
+  state: TerminationState,
+  result: Exclude<TerminationSendResult, 'prepared'>,
+): TerminationState {
+  const last = lastSendFact(state);
+  invariant(last !== undefined && last.result === 'prepared',
+    'resolvePending without a prepared attempt');
+  return {
+    ...state,
+    sends: [
+      ...state.sends.slice(0, -1),
+      { signal: last.signal, attempt: last.attempt, result },
+    ],
+  };
+}
+
+export function enterWait(state: TerminationState, nowMs: number): TerminationState {
+  const last = lastSendFact(state);
+  invariant(last !== undefined && last.result === 'sent',
+    'enterWait without a returned send');
+  invariant(isTimestamp(nowMs), 'enterWait requires an absolute time');
+  if (last.signal === 'TERM') {
+    invariant(state.phase === 'prepared_term', `TERM wait from ${state.phase}`);
+    return { ...state, phase: 'wait_term', graceDeadlineAtMs: nowMs + state.timing.graceMs };
+  }
+  invariant(state.phase === 'prepared_kill', `KILL wait from ${state.phase}`);
+  return { ...state, phase: 'wait_kill', confirmDeadlineAtMs: nowMs + state.timing.confirmMs };
+}
+
+export function completeWith(
+  state: TerminationState,
+  outcome: TerminationOutcome,
+): TerminationState {
+  return { ...state, phase: 'complete', outcome };
+}
+
+export function sendFailureReason(error: unknown): ProcessUnavailableReason {
+  const code = typeof error === 'object' && error !== null && 'code' in error
+    ? (error as { code: unknown }).code
+    : undefined;
+  if (code === 'EPERM' || code === 'EACCES') return 'permission_denied';
+  if (code === 'ETIMEDOUT') return 'timed_out';
+  return 'query_failed';
+}

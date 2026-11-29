@@ -461,6 +461,8 @@ const ARCH_COMPILE_FILES = [
   'tests/foundation/arch/messaging-message-kind-surface.test.ts',
   'tests/foundation/arch/llm-provider-capability-surface.test.ts',
   'tests/foundation/arch/llm-complete-candidate-surface.test.ts',
+  // Phase 2279 Step B: self-compiling neutral step surface (rejects bare PID/owner inputs).
+  'tests/foundation/arch/termination-step-boundary.test.ts',
 ];
 
 /**
