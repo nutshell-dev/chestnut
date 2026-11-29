@@ -5,6 +5,8 @@ import {
   inspectProcessRef,
   observeProcessTarget,
   terminateProcessTarget,
+  type ProcessEvidence,
+  type ProcessRef,
   type ProcessRefDecode,
   type ProcessRefObservation,
   type ProcessTarget,
@@ -95,6 +97,41 @@ export function inspectWatchdogProcessRef(
     `evidence=${JSON.stringify(observation.evidence)}`,
   );
   return { kind: 'unknown', reason: observation.reason, decoded, observation };
+}
+
+export type WatchdogOwnedTerminationRef =
+  | {
+      readonly kind: 'alive';
+      readonly ref: ProcessRef;
+      readonly evidence: ProcessEvidence;
+    }
+  | {
+      readonly kind: 'retained';
+      readonly observation: 'gone' | 'unknown';
+      readonly reason: string;
+      readonly evidenceId: string;
+    };
+
+/**
+ * Phase 2280 B07: expose the full opaque ProcessRef for owner-driven stepwise
+ * termination. A missing/alive-unproven identity is retained as evidence; no
+ * pid-only authority is synthesized.
+ */
+export function watchdogOwnedTerminationRef(
+  input: unknown,
+  pid: number | undefined,
+  deps?: WatchdogProcessDeps,
+): WatchdogOwnedTerminationRef {
+  const inspection = inspectWatchdogProcessRef(input, pid, deps);
+  if (inspection.kind === 'alive') {
+    return { kind: 'alive', ref: inspection.decoded.value, evidence: inspection.observation.evidence };
+  }
+  return {
+    kind: 'retained',
+    observation: inspection.kind,
+    reason: inspection.reason,
+    evidenceId: `inspection:${inspection.kind}:${inspection.reason}`,
+  };
 }
 
 /** Schema 1 is adapted only to L1's v0 input; schema 2 stores an opaque ref. */
