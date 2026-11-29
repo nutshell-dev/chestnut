@@ -80,6 +80,7 @@ import {
 } from './claws-observation.js';
 import {
   decideMotionRestart,
+  motionObservationFromLifecycle,
   reduceMotionRestartOutcome,
   type MotionSpawnOutcome,
 } from './motion-restart-state.js';
@@ -749,9 +750,24 @@ export async function runWatchdogLoop(
 
     const intervalMs = getWatchdogConfig(fsFactory).interval_ms;
     const prior = motionRestartStateAPI.snapshot();
-    // phase 1773: restart 收窄为 dead only——absent/malformed/probe_unavailable 不按 dead 重启
-    // （probe_unavailable 下重启可能 double-spawn；frozen 设计 risk 条款）
-    const decision = decideMotionRestart(prior, status.kind !== 'dead', now, maxRestart);
+    // Phase 2280 C04: only the PM lifecycle projection authorizes a restart.
+    // waiting/pending never restarts, stopped suppresses it, and unknown is not
+    // healthy. External SIGTERM leaves the running intent intact, so the next
+    // eligible observation resumes the normal backoff path.
+    const motionLifecycle = pm.inspectLifecycle(resolveClawDaemonDir(
+      MOTION_CLAW_ID,
+      createInternalSystemMotionAccess('read'),
+    ));
+    const observation = motionObservationFromLifecycle(motionLifecycle);
+    if (observation.kind === 'unknown') {
+      auditWriter.write(
+        WATCHDOG_AUDIT_EVENTS.WATCHDOG_RESTART_DEFERRED,
+        'ctx=motion_supervision',
+        'reason=lifecycle_unknown',
+        `evidence=${observation.evidenceId}`,
+      );
+    }
+    const decision = decideMotionRestart(prior, observation, now, maxRestart, intervalMs);
     motionRestartStateAPI.replace(decision.state);
 
     let nextSleepMs = intervalMs;
