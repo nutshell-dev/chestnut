@@ -177,7 +177,7 @@ describe('stepwise termination advance', () => {
     expect(signals).toEqual([{ pid: 4242, signal: 'TERM' }]);
     expect(step.kind).toBe('progress');
     if (step.kind !== 'progress') return;
-    expect(step.next).toEqual({ kind: 'wait', atMs: T0 + 100 + TIMING.graceMs });
+    expect(step.next).toEqual({ kind: 'wait', atMs: T0 + 100 + TIMING.pollIntervalMs });
     expect(stateOf(step)).toMatchObject({
       phase: 'wait_term',
       graceDeadlineAtMs: T0 + 100 + TIMING.graceMs,
@@ -186,25 +186,35 @@ describe('stepwise termination advance', () => {
     });
   });
 
-  it('returns the same absolute grace deadline until it expires, then prepares KILL', async () => {
+  it('advances the wait wake by the poll interval without moving the deadline', async () => {
     const waiting = await waitTerm();
     const deadline = T0 + TIMING.graceMs;
     signals = [];
 
-    now = deadline - 1;
+    now = T0 + 1000;
     observations.push(alive());
     const still = await advanceTermination({
       kind: 'continue', checkpoint: checkpointOf(waiting),
     });
     expect(still.kind).toBe('progress');
     if (still.kind !== 'progress') return;
-    expect(still.next).toEqual({ kind: 'wait', atMs: deadline });
+    expect(still.next).toEqual({ kind: 'wait', atMs: T0 + 1000 + TIMING.pollIntervalMs });
+    expect(stateOf(still).graceDeadlineAtMs).toBe(deadline);
     expect(signals).toEqual([]);
+
+    now = deadline - 1;
+    observations.push(alive());
+    const capped = await advanceTermination({
+      kind: 'continue', checkpoint: checkpointOf(still),
+    });
+    expect(capped.kind).toBe('progress');
+    if (capped.kind !== 'progress') return;
+    expect(capped.next).toEqual({ kind: 'wait', atMs: deadline });
 
     now = deadline;
     observations.push(alive());
     const kill = await advanceTermination({
-      kind: 'continue', checkpoint: checkpointOf(still),
+      kind: 'continue', checkpoint: checkpointOf(capped),
     });
     expect(kill.kind).toBe('progress');
     if (kill.kind !== 'progress') return;
@@ -233,7 +243,7 @@ describe('stepwise termination advance', () => {
     expect(sent.kind).toBe('progress');
     if (sent.kind !== 'progress') return;
     const confirmDeadline = now + TIMING.confirmMs;
-    expect(sent.next).toEqual({ kind: 'wait', atMs: confirmDeadline });
+    expect(sent.next).toEqual({ kind: 'wait', atMs: now + TIMING.pollIntervalMs });
 
     now = confirmDeadline - 1;
     observations.push(alive());
@@ -410,7 +420,7 @@ describe('stepwise termination advance', () => {
     expect(step.kind).toBe('progress');
     if (step.kind !== 'progress') return;
     expect(stateOf(step).graceDeadlineAtMs).toBe(T0 + TIMING.graceMs);
-    expect(step.next).toEqual({ kind: 'wait', atMs: T0 + TIMING.graceMs });
+    expect(step.next).toEqual({ kind: 'wait', atMs: T0 + TIMING.pollIntervalMs });
     expect(JSON.stringify(step.evidence)).toContain('fallback');
   });
 
@@ -539,7 +549,11 @@ describe('stepwise termination recover', () => {
     });
     expect(before.kind).toBe('progress');
     if (before.kind !== 'progress') return;
-    expect(before.next).toEqual({ kind: 'wait', atMs: graceDeadline });
+    expect(before.next).toEqual({
+      kind: 'wait',
+      atMs: now + TIMING.pollIntervalMs,
+    });
+    expect(stateOf(before).graceDeadlineAtMs).toBe(graceDeadline);
 
     now = graceDeadline;
     observations.push(alive());
@@ -654,20 +668,27 @@ describe('stepwise termination recover', () => {
     expect(signals).toEqual([]);
   });
 
-  it('returns one wait under a frozen clock without an internal loop', async () => {
+  it('returns one poll wait per call under a frozen clock without an internal loop', async () => {
     const waiting = await waitTerm();
-    const deadline = T0 + TIMING.graceMs;
-    now = deadline - 1;
-    observations.push(alive());
+    now = T0 + 1000;
+    observations.push(alive(), alive());
     observeMock().mockClear();
     signals = [];
-    const step = await advanceTermination({
+    const first = await advanceTermination({
       kind: 'continue', checkpoint: checkpointOf(waiting),
     });
-    expect(step.kind).toBe('progress');
-    if (step.kind !== 'progress') return;
-    expect(step.next).toEqual({ kind: 'wait', atMs: deadline });
-    expect(observeMock()).toHaveBeenCalledTimes(1);
+    expect(first.kind).toBe('progress');
+    if (first.kind !== 'progress') return;
+    const wake = T0 + 1000 + TIMING.pollIntervalMs;
+    expect(first.next).toEqual({ kind: 'wait', atMs: wake });
+    const second = await advanceTermination({
+      kind: 'continue', checkpoint: checkpointOf(first),
+    });
+    expect(second.kind).toBe('progress');
+    if (second.kind !== 'progress') return;
+    expect(second.next).toEqual({ kind: 'wait', atMs: wake });
+    expect(stateOf(second).graceDeadlineAtMs).toBe(T0 + TIMING.graceMs);
+    expect(observeMock()).toHaveBeenCalledTimes(2);
     expect(signals).toEqual([]);
   });
 });

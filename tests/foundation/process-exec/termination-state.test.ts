@@ -12,6 +12,7 @@ import {
   encodeTerminationCheckpoint,
   enterWait,
   isTerminationTime,
+  nextWaitAt,
   prepareKill,
   prepareTerm,
   resolvePending,
@@ -232,6 +233,14 @@ describe('termination time and counter boundaries', () => {
     expect(checkedTimeAdd(1_000_000, -1)).toBeUndefined();
     expect(isTerminationTime(max)).toBe(true);
     expect(isTerminationTime(max + 1)).toBe(false);
+  });
+
+  it('caps the next poll wake at the committed deadline', () => {
+    expect(nextWaitAt(1000, 2000, 100)).toBe(1100);
+    expect(nextWaitAt(1999, 2000, 100)).toBe(2000);
+    expect(nextWaitAt(1000, 2000, 5000)).toBe(2000);
+    const max = 8_640_000_000_000_000;
+    expect(nextWaitAt(max - 10, max, 100)).toBe(max);
   });
 
   it('blocks before overflowing TERM or KILL attempts', () => {
