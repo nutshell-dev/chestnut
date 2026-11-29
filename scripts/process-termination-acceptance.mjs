@@ -14,10 +14,10 @@ import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 export const DIRECTED_FILES = Object.freeze([
   'tests/foundation/process-exec/termination-state.test.ts',
   'tests/foundation/process-exec/termination-step.test.ts',
@@ -257,16 +257,7 @@ function prepareEmptyDir(dir) {
   }
 }
 
-function childCommand(suite, out) {
-  const report = path.join(out, 'report.json');
-  if (suite === 'directed') {
-    return [
-      'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
-      ...DIRECTED_FILES, ...REPORTER_ARGS, `--outputFile.json=${report}`,
-    ];
-  }
-  return ['test:run', ...REPORTER_ARGS, `--outputFile.json=${report}`];
-}
+const FULL_PROJECTS = ['fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io'];
 
 function collectSource(cwd) {
   const errors = [];
@@ -312,116 +303,87 @@ function streamDeliveryComplete(delivery) {
     && delivery.forwardSettled;
 }
 
-export function runSuite({
-  suite,
-  out,
-  cwd = process.cwd(),
-  env = process.env,
-  spawnImpl = spawn,
-  collectContextImpl = collectContext,
-  collectSourceImpl = collectSource,
+function fullProjectSelection(cwd) {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
+    const script = pkg.scripts?.['test:run'];
+    if (typeof script !== 'string') return { error: 'package.json test:run is missing' };
+    if (!script.includes('vitest run --config .config/vitest.config.ts')) {
+      return { error: `unsupported test:run shape: ${script}` };
+    }
+    const projects = [...script.matchAll(/--project=([A-Za-z0-9_-]+)/g)].map(match => match[1]);
+    if (projects.join(',') !== FULL_PROJECTS.join(',')) {
+      return { error: `unsupported test:run project selection: ${projects.join(',')}` };
+    }
+    return { script, projects };
+  } catch (error) {
+    return { error: `cannot read package.json: ${error?.message ?? error}` };
+  }
+}
+
+function childCommand(suite, out) {
+  const report = path.join(out, 'report.json');
+  if (suite === 'directed') {
+    return [
+      'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
+      ...DIRECTED_FILES, '--silent=false', '--no-color',
+      ...REPORTER_ARGS, `--outputFile.json=${report}`,
+    ];
+  }
+  return [
+    'test:run', '--silent=false', '--no-color',
+    ...REPORTER_ARGS, `--outputFile.json=${report}`,
+  ];
+}
+
+function scopeCommand(suite, out, projects) {
+  const files = path.join(out, 'scope-files.json');
+  if (suite === 'directed') {
+    return [
+      'exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
+      ...DIRECTED_FILES, '--filesOnly', `--json=${files}`,
+    ];
+  }
+  return [
+    'exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
+    ...projects.map(project => `--project=${project}`),
+    '--filesOnly', `--json=${files}`,
+  ];
+}
+
+function captureChild({
+  command,
+  args,
+  cwd,
+  env,
+  outDir,
+  logPrefix,
   io = {},
+  spawnImpl = spawn,
 }) {
-  if (!SUITES.includes(suite)) throw new Error(`Unknown suite: ${suite}`);
-  const outDir = path.resolve(out);
-  prepareEmptyDir(outDir);
   const openSync = io.openSync ?? fs.openSync;
   const writeSync = io.writeSync ?? fs.writeSync;
   const closeSync = io.closeSync ?? fs.closeSync;
-  const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
   const stdoutTarget = io.stdout ?? process.stdout;
   const stderrTarget = io.stderr ?? process.stderr;
   const now = io.now ?? nowIso;
-
   const evidenceErrors = [];
-  const context = collectContextImpl(cwd);
-  for (const error of context.errors) evidenceErrors.push(error);
-
-  const hostTempDir = path.join(outDir, 'host-temp');
-  fs.mkdirSync(hostTempDir, { recursive: true });
-  const childEnv = { ...env };
-  delete childEnv.CHESTNUT_RUN_ROOT;
-  delete childEnv.CHESTNUT_INVOCATION_ID;
-  delete childEnv.CHESTNUT_KEEP_TEST_TMP;
-  childEnv.CHESTNUT_HOST_TMPDIR = hostTempDir;
-  if (suite === 'directed') childEnv.CHESTNUT_KEEP_TEST_TMP = '1';
-
-  const args = childCommand(suite, outDir);
-  const command = [pnpmBinary(), ...args];
-  const startedAt = now();
   const stdoutDelivery = newStreamDelivery();
   const stderrDelivery = newStreamDelivery();
-  const sourceAfter = {
-    head: context.git.head,
-    tree: context.git.tree,
-    trackedStatus: context.git.trackedStatus,
-    errors: [],
-  };
-  let state = 'not_started';
-  let childCode = null;
-  let childSignal = null;
-  let endedAt = null;
-  let finalWriteSucceeded = false;
-
-  const resultBase = () => ({
-    schemaVersion: SCHEMA_VERSION,
-    suite,
-    outDir,
-    command,
-    keepTestTmp: childEnv.CHESTNUT_KEEP_TEST_TMP === '1',
-    hostTempDir,
-    startedAt,
-    endedAt,
-    state,
-    childCode,
-    childSignal,
-    streamDelivery: { stdout: stdoutDelivery, stderr: stderrDelivery },
-    sourceAfter,
-    evidenceErrors,
-    context,
-  });
-
-  const writeRunResult = () => {
-    try {
-      writeJson(path.join(outDir, 'run-result.json'), resultBase(), writeFileSync);
-      return undefined;
-    } catch (error) {
-      evidenceErrors.push({ label: 'run-result-write', error: encodeError(error) });
-      return error;
-    }
-  };
-
-  const buildBefore = buildDistManifest(cwd);
-  try {
-    writeJson(path.join(outDir, 'build-before.json'), buildBefore, writeFileSync);
-  } catch (error) {
-    evidenceErrors.push({ label: 'build-before-write', error: encodeError(error) });
-  }
-  if (buildBefore.errors.length > 0 || !buildBefore.exists) {
-    evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
-  }
-  const initialStateWritten = writeRunResult() === undefined;
-  const preSpawnBlocked = !initialStateWritten
-    || context.errors.length > 0
-    || buildBefore.errors.length > 0
-    || !buildBefore.exists;
+  const startedAt = now();
 
   return new Promise(resolve => {
     let stdoutFd;
     let stderrFd;
     let finished = false;
-
     const finalize = async (spawned, code, signal) => {
       if (finished) return;
       finished = true;
-      childCode = code;
-      childSignal = signal;
-      if (spawned) state = 'finished';
-      endedAt = now();
-      const openStreams = [];
-      if (typeof stdoutFd === 'number') openStreams.push({ name: 'stdout', fd: stdoutFd, delivery: stdoutDelivery });
-      if (typeof stderrFd === 'number') openStreams.push({ name: 'stderr', fd: stderrFd, delivery: stderrDelivery });
-      for (const stream of openStreams) {
+      for (const stream of [
+        { name: 'stdout', fd: stdoutFd, delivery: stdoutDelivery },
+        { name: 'stderr', fd: stderrFd, delivery: stderrDelivery },
+      ]) {
+        if (typeof stream.fd !== 'number') continue;
         try {
           closeSync(stream.fd);
           stream.delivery.fileClosed = true;
@@ -429,52 +391,30 @@ export function runSuite({
           evidenceErrors.push({ label: `${stream.name}-close`, stream: stream.name, error: encodeError(error) });
         }
       }
-      const buildAfter = buildDistManifest(cwd);
-      try {
-        writeJson(path.join(outDir, 'build-after.json'), buildAfter, writeFileSync);
-      } catch (error) {
-        evidenceErrors.push({ label: 'build-after-write', error: encodeError(error) });
-      }
-      if (buildAfter.errors.length > 0 || !buildAfter.exists) {
-        evidenceErrors.push({ label: 'build-after', error: 'dist manifest is missing or incomplete' });
-      }
-      const after = collectSourceImpl(cwd);
-      sourceAfter.head = after.head;
-      sourceAfter.tree = after.tree;
-      sourceAfter.trackedStatus = after.trackedStatus;
-      sourceAfter.errors = after.errors ?? [];
-      for (const error of sourceAfter.errors) {
-        evidenceErrors.push({ label: 'source-after', ...error });
-      }
-      if (after.head !== context.git.head || after.tree !== context.git.tree) {
-        evidenceErrors.push({ label: 'source-changed', before: context.git, after });
-      }
-      if (after.trackedStatus !== '') {
-        evidenceErrors.push({ label: 'tracked-source-changes', status: after.trackedStatus });
-      }
-      if (!spawned) state = 'not_started';
-      const finalWriteError = writeRunResult();
-      finalWriteSucceeded = finalWriteError === undefined;
-      const complete = streamDeliveryComplete(stdoutDelivery) && streamDeliveryComplete(stderrDelivery);
-      const exitCode = spawned && state === 'finished' && complete
-        && childCode === 0 && childSignal === null
-        && evidenceErrors.length === 0 && finalWriteSucceeded ? 0 : 1;
-      resolve({ exitCode, result: resultBase() });
+      resolve({
+        state: spawned ? 'finished' : 'not_started',
+        childCode: code,
+        childSignal: signal,
+        streamDelivery: { stdout: stdoutDelivery, stderr: stderrDelivery },
+        evidenceErrors,
+        startedAt,
+        endedAt: now(),
+      });
     };
 
     try {
-      stdoutFd = openSync(path.join(outDir, 'stdout.log'), 'w');
+      stdoutFd = openSync(path.join(outDir, `${logPrefix}stdout.log`), 'w');
     } catch (error) {
       evidenceErrors.push({ label: 'stdout-open', stream: 'stdout', error: encodeError(error) });
       stdoutFd = undefined;
     }
     try {
-      stderrFd = openSync(path.join(outDir, 'stderr.log'), 'w');
+      stderrFd = openSync(path.join(outDir, `${logPrefix}stderr.log`), 'w');
     } catch (error) {
       evidenceErrors.push({ label: 'stderr-open', stream: 'stderr', error: encodeError(error) });
       stderrFd = undefined;
     }
-    if (preSpawnBlocked || typeof stdoutFd !== 'number' || typeof stderrFd !== 'number') {
+    if (typeof stdoutFd !== 'number' || typeof stderrFd !== 'number') {
       if (typeof stdoutFd === 'number') {
         try { closeSync(stdoutFd); stdoutDelivery.fileClosed = true; } catch (error) {
           evidenceErrors.push({ label: 'stdout-close', stream: 'stdout', error: encodeError(error) });
@@ -550,7 +490,7 @@ export function runSuite({
 
     let child;
     try {
-      child = spawnImpl(command[0], args, { cwd, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawnImpl(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (error) {
       evidenceErrors.push({ label: 'spawn', error: encodeError(error) });
       void finalize(false, null, null);
@@ -573,6 +513,260 @@ export function runSuite({
       })();
     });
   });
+}
+
+async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spawn }) {
+  const scopeFilesPath = path.join(outDir, 'scope-files.json');
+  const errors = [];
+  let projects = null;
+  if (suite === 'full') {
+    const selection = fullProjectSelection(cwd);
+    if (selection.error !== undefined) {
+      const result = {
+        schemaVersion: SCHEMA_VERSION,
+        suite,
+        command: [],
+        projects: null,
+        state: 'not_started',
+        startedAt: nowIso(),
+        endedAt: nowIso(),
+        childCode: null,
+        childSignal: null,
+        streamDelivery: { stdout: newStreamDelivery(), stderr: newStreamDelivery() },
+        evidenceErrors: [{ label: 'scope-selection', error: selection.error }],
+        filesPath: 'scope-files.json',
+      };
+      try { writeJson(path.join(outDir, 'scope-result.json'), result); } catch (error) {
+        errors.push({ label: 'scope-result-write', error: encodeError(error) });
+      }
+      return { ok: false, result, files: [], projects: null, errors };
+    }
+    projects = selection.projects;
+  }
+  const args = scopeCommand(suite, outDir, projects);
+  const captured = await captureChild({
+    command: pnpmBinary(),
+    args,
+    cwd,
+    env,
+    outDir,
+    logPrefix: 'scope.',
+    io,
+    spawnImpl,
+  });
+  errors.push(...captured.evidenceErrors);
+  const streamOk = streamDeliveryComplete(captured.streamDelivery.stdout)
+    && streamDeliveryComplete(captured.streamDelivery.stderr);
+  if (!streamOk) errors.push({ label: 'scope-stream', error: 'scope logging incomplete' });
+  if (captured.state !== 'finished' || captured.childCode !== 0 || captured.childSignal !== null) {
+    errors.push({
+      label: 'scope-exit', childCode: captured.childCode, childSignal: captured.childSignal,
+    });
+  }
+  let files = [];
+  try {
+    const parsed = readJson(scopeFilesPath);
+    if (!Array.isArray(parsed) || parsed.length === 0) {
+      throw new Error('scope-files.json must be a non-empty array');
+    }
+    files = parsed;
+  } catch (error) {
+    errors.push({ label: 'scope-files', error: encodeError(error) });
+  }
+  const result = {
+    schemaVersion: SCHEMA_VERSION,
+    suite,
+    command: [pnpmBinary(), ...args],
+    projects,
+    state: captured.state,
+    startedAt: captured.startedAt,
+    endedAt: captured.endedAt,
+    childCode: captured.childCode,
+    childSignal: captured.childSignal,
+    streamDelivery: captured.streamDelivery,
+    evidenceErrors: errors,
+    filesPath: 'scope-files.json',
+  };
+  try {
+    writeJson(path.join(outDir, 'scope-result.json'), result);
+  } catch (error) {
+    errors.push({ label: 'scope-result-write', error: encodeError(error) });
+  }
+  return { ok: errors.length === 0, result, files, projects, errors };
+}
+
+export async function runSuite({
+  suite,
+  out,
+  cwd = process.cwd(),
+  env = process.env,
+  spawnImpl = spawn,
+  collectContextImpl = collectContext,
+  collectSourceImpl = collectSource,
+  collectScopeImpl = collectScope,
+  io = {},
+}) {
+  if (!SUITES.includes(suite)) throw new Error(`Unknown suite: ${suite}`);
+  const outDir = path.resolve(out);
+  prepareEmptyDir(outDir);
+  const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
+  const now = io.now ?? nowIso;
+
+  const evidenceErrors = [];
+  const context = collectContextImpl(cwd);
+  context.repoRoot = cwd;
+  for (const error of context.errors) evidenceErrors.push(error);
+  let fullSelection = null;
+  if (suite === 'full') {
+    fullSelection = fullProjectSelection(cwd);
+    if (fullSelection.error !== undefined) {
+      evidenceErrors.push({ label: 'test-run-selection', error: fullSelection.error });
+    }
+  }
+
+  const hostTempDir = path.join(outDir, 'host-temp');
+  fs.mkdirSync(hostTempDir, { recursive: true });
+  const childEnv = { ...env };
+  delete childEnv.CHESTNUT_RUN_ROOT;
+  delete childEnv.CHESTNUT_INVOCATION_ID;
+  delete childEnv.CHESTNUT_KEEP_TEST_TMP;
+  childEnv.CHESTNUT_HOST_TMPDIR = hostTempDir;
+  if (suite === 'directed') childEnv.CHESTNUT_KEEP_TEST_TMP = '1';
+
+  const args = childCommand(suite, outDir);
+  const command = [pnpmBinary(), ...args];
+  const startedAt = now();
+  let stdoutDelivery = newStreamDelivery();
+  let stderrDelivery = newStreamDelivery();
+  const sourceAfter = {
+    head: context.git.head,
+    tree: context.git.tree,
+    trackedStatus: context.git.trackedStatus,
+    errors: [],
+  };
+  let state = 'not_started';
+  let childCode = null;
+  let childSignal = null;
+  let endedAt = null;
+  let finalWriteSucceeded = false;
+  let scope = null;
+
+  const resultBase = () => ({
+    schemaVersion: SCHEMA_VERSION,
+    suite,
+    outDir,
+    command,
+    keepTestTmp: childEnv.CHESTNUT_KEEP_TEST_TMP === '1',
+    hostTempDir,
+    startedAt,
+    endedAt,
+    state,
+    childCode,
+    childSignal,
+    streamDelivery: { stdout: stdoutDelivery, stderr: stderrDelivery },
+    sourceAfter,
+    scope: scope === null ? null : {
+      ok: scope.ok,
+      resultPath: 'scope-result.json',
+      filesPath: 'scope-files.json',
+      fileCount: scope.files?.length ?? 0,
+      projects: scope.projects ?? null,
+    },
+    testRun: suite === 'full'
+      ? (fullSelection ?? null)
+      : null,
+    evidenceErrors,
+    context,
+  });
+
+  const writeRunResult = () => {
+    try {
+      writeJson(path.join(outDir, 'run-result.json'), resultBase(), writeFileSync);
+      return undefined;
+    } catch (error) {
+      evidenceErrors.push({ label: 'run-result-write', error: encodeError(error) });
+      return error;
+    }
+  };
+
+  const buildBefore = buildDistManifest(cwd);
+  try {
+    writeJson(path.join(outDir, 'build-before.json'), buildBefore, writeFileSync);
+  } catch (error) {
+    evidenceErrors.push({ label: 'build-before-write', error: encodeError(error) });
+  }
+  if (buildBefore.errors.length > 0 || !buildBefore.exists) {
+    evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
+  }
+  const initialStateWritten = writeRunResult() === undefined;
+  const preSpawnBlocked = !initialStateWritten
+    || context.errors.length > 0
+    || buildBefore.errors.length > 0
+    || !buildBefore.exists
+    || (suite === 'full' && fullSelection?.error !== undefined);
+
+  let captured = null;
+  if (!preSpawnBlocked) {
+    scope = await collectScopeImpl({
+      suite, outDir, cwd, env: childEnv, io, spawnImpl,
+    });
+    for (const error of scope.result.evidenceErrors) evidenceErrors.push(error);
+    if (!scope.ok) {
+      evidenceErrors.push({ label: 'scope', error: 'scope collection failed' });
+    } else {
+      captured = await captureChild({
+        command: pnpmBinary(),
+        args,
+        cwd,
+        env: childEnv,
+        outDir,
+        logPrefix: '',
+        io,
+        spawnImpl,
+      });
+      for (const error of captured.evidenceErrors) evidenceErrors.push(error);
+      stdoutDelivery = captured.streamDelivery.stdout;
+      stderrDelivery = captured.streamDelivery.stderr;
+      state = captured.state;
+      childCode = captured.childCode;
+      childSignal = captured.childSignal;
+      endedAt = captured.endedAt;
+    }
+  }
+  if (captured === null) state = 'not_started';
+
+  endedAt = now();
+  const buildAfter = buildDistManifest(cwd);
+  try {
+    writeJson(path.join(outDir, 'build-after.json'), buildAfter, writeFileSync);
+  } catch (error) {
+    evidenceErrors.push({ label: 'build-after-write', error: encodeError(error) });
+  }
+  if (buildAfter.errors.length > 0 || !buildAfter.exists) {
+    evidenceErrors.push({ label: 'build-after', error: 'dist manifest is missing or incomplete' });
+  }
+  const after = collectSourceImpl(cwd);
+  sourceAfter.head = after.head;
+  sourceAfter.tree = after.tree;
+  sourceAfter.trackedStatus = after.trackedStatus;
+  sourceAfter.errors = after.errors ?? [];
+  for (const error of sourceAfter.errors) {
+    evidenceErrors.push({ label: 'source-after', ...error });
+  }
+  if (after.head !== context.git.head || after.tree !== context.git.tree) {
+    evidenceErrors.push({ label: 'source-changed', before: context.git, after });
+  }
+  if (after.trackedStatus !== '') {
+    evidenceErrors.push({ label: 'tracked-source-changes', status: after.trackedStatus });
+  }
+  const finalWriteError = writeRunResult();
+  finalWriteSucceeded = finalWriteError === undefined;
+  const complete = streamDeliveryComplete(stdoutDelivery) && streamDeliveryComplete(stderrDelivery);
+  const exitCode = captured !== null && scope?.ok === true
+    && state === 'finished' && complete
+    && childCode === 0 && childSignal === null
+    && evidenceErrors.length === 0 && finalWriteSucceeded ? 0 : 1;
+  return { exitCode, result: resultBase() };
 }
 
 function suiteIdentity(runResult) {
@@ -1244,6 +1438,389 @@ function verifyPresteps(metadata, root, errors) {
   }
 }
 
+function normalizeRepoRelative(repoRoot, file) {
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) return null;
+  if (typeof file !== 'string' || file.length === 0) return null;
+  const relative = path.relative(path.resolve(repoRoot), path.resolve(file))
+    .split(path.sep).join('/');
+  if (relative === '' || relative.startsWith('..') || path.isAbsolute(relative)) return null;
+  return relative;
+}
+
+function verifyDeliveryFiles(delivery, root, suite, prefix, errors) {
+  if (!isRecordValue(delivery) || !isRecordValue(delivery.stdout) || !isRecordValue(delivery.stderr)) {
+    errors.push({ check: 'stream-delivery', error: `${suite} ${prefix}streamDelivery missing` });
+    return;
+  }
+  for (const name of ['stdout', 'stderr']) {
+    const stream = delivery[name];
+    for (const field of ['receivedBytes', 'persistedBytes', 'forwardedBytes']) {
+      if (!isNonNegativeSafeInteger(stream[field])) {
+        errors.push({ check: 'stream-delivery', error: `${suite}.${prefix}${name}.${field} invalid` });
+      }
+    }
+    if (stream.receivedBytes !== stream.persistedBytes
+      || stream.receivedBytes !== stream.forwardedBytes) {
+      errors.push({ check: 'stream-delivery', error: `${suite}.${prefix}${name} byte counts differ` });
+    }
+    if (stream.fileClosed !== true || stream.forwardSettled !== true) {
+      errors.push({ check: 'stream-delivery', error: `${suite}.${prefix}${name} not closed/settled` });
+    }
+    const logPath = path.join(root, suite, `${prefix}${name}.log`);
+    let stat;
+    try { stat = fs.lstatSync(logPath); } catch (error) {
+      errors.push({ check: 'stream-size', error: `${suite}/${prefix}${name}.log missing`, cause: encodeError(error) });
+      continue;
+    }
+    if (!stat.isFile()) {
+      errors.push({ check: 'stream-size', error: `${suite}/${prefix}${name}.log is not a regular file` });
+    } else if (stat.size !== stream.persistedBytes) {
+      errors.push({
+        check: 'stream-size',
+        error: `${suite}/${prefix}${name}.log size=${stat.size} != persisted=${stream.persistedBytes}`,
+      });
+    }
+  }
+}
+
+function verifyScope(root, suite, run, errors) {
+  const result = readRequiredJson(root, `${suite}/scope-result.json`, 'scope', errors);
+  const filesRaw = readRequiredJson(root, `${suite}/scope-files.json`, 'scope', errors);
+  if (!isRecordValue(result) || !Array.isArray(filesRaw)) return null;
+  if (result.schemaVersion !== SCHEMA_VERSION) errors.push({ check: 'scope', error: `${suite} scope schemaVersion` });
+  if (result.state !== 'finished') errors.push({ check: 'scope', error: `${suite} scope state=${result.state}` });
+  if (result.childCode !== 0 || result.childSignal !== null) {
+    errors.push({ check: 'scope', error: `${suite} scope exit=${result.childCode}/${result.childSignal}` });
+  }
+  collectErrorArray(result.evidenceErrors, 'scope', `${suite} scope evidenceErrors`, errors);
+  verifyDeliveryFiles(result.streamDelivery, root, suite, 'scope.', errors);
+  if (!Array.isArray(result.command) || result.command.length === 0) {
+    errors.push({ check: 'scope', error: `${suite} scope command missing` });
+  }
+  if (typeof result.startedAt !== 'string' || typeof result.endedAt !== 'string') {
+    errors.push({ check: 'scope', error: `${suite} scope timestamps missing` });
+  }
+  if (suite === 'full') {
+    if (!isDeepStrictEqual(result.projects, FULL_PROJECTS)) {
+      errors.push({ check: 'scope', error: `${suite} scope projects mismatch` });
+    }
+    if (!isRecordValue(run.testRun) || !isDeepStrictEqual(run.testRun.projects, FULL_PROJECTS)) {
+      errors.push({ check: 'scope', error: `${suite} testRun projects missing` });
+    } else if (typeof run.testRun.script !== 'string'
+      || !FULL_PROJECTS.every(project => run.testRun.script.includes(`--project=${project}`))) {
+      errors.push({ check: 'scope', error: `${suite} testRun script mismatch` });
+    }
+    if (Array.isArray(result.command)
+      && !FULL_PROJECTS.every(project => result.command.includes(`--project=${project}`))) {
+      errors.push({ check: 'scope', error: `${suite} scope command projects missing` });
+    }
+  } else {
+    if (result.projects !== null) errors.push({ check: 'scope', error: `${suite} directed projects must be null` });
+    if (run.testRun !== null && run.testRun !== undefined) {
+      errors.push({ check: 'scope', error: `${suite} directed testRun must be null` });
+    }
+  }
+  const repoRoot = run.context?.repoRoot;
+  if (typeof repoRoot !== 'string' || repoRoot.length === 0) {
+    errors.push({ check: 'scope', error: `${suite} repoRoot missing` });
+    return null;
+  }
+  const files = new Set();
+  for (const entry of filesRaw) {
+    if (!isRecordValue(entry) || typeof entry.file !== 'string'
+      || typeof entry.projectName !== 'string' || entry.projectName.length === 0) {
+      errors.push({ check: 'scope', error: `${suite} invalid scope entry` });
+      continue;
+    }
+    const relative = normalizeRepoRelative(repoRoot, entry.file);
+    if (relative === null) {
+      errors.push({ check: 'scope', error: `${suite} scope path outside repoRoot: ${entry.file}` });
+      continue;
+    }
+    if (files.has(relative)) errors.push({ check: 'scope', error: `${suite} duplicate scope path: ${relative}` });
+    files.add(relative);
+  }
+  if (files.size === 0) errors.push({ check: 'scope', error: `${suite} empty scope` });
+  if (suite === 'directed') {
+    const expected = new Set(DIRECTED_FILES);
+    if (files.size !== expected.size || [...expected].some(file => !files.has(file))) {
+      errors.push({ check: 'scope', error: `${suite} scope is not exactly the six files` });
+    }
+  }
+  return files;
+}
+
+function verifyReportCoverage(root, suite, run, scope, errors, fullSkips) {
+  const report = readRequiredJson(root, `${suite}/report.json`, 'report', errors);
+  if (!isRecordValue(report)) return;
+  if (report.success !== true) errors.push({ check: 'report', error: `${suite} success=false` });
+  if (!isNonNegativeSafeInteger(report.numTotalTests) || report.numTotalTests <= 0) {
+    errors.push({ check: 'report', error: `${suite} zero or invalid numTotalTests` });
+  }
+  if (!isNonNegativeSafeInteger(report.numPassedTests) || report.numPassedTests <= 0) {
+    errors.push({ check: 'report', error: `${suite} zero or invalid numPassedTests` });
+  }
+  if (report.numFailedTests !== 0) errors.push({ check: 'report', error: `${suite} numFailedTests=${report.numFailedTests}` });
+  if (report.numFailedTestSuites !== 0) errors.push({ check: 'report', error: `${suite} numFailedTestSuites!=0` });
+  if (!isNonNegativeSafeInteger(report.numTotalTestSuites)) {
+    errors.push({ check: 'report', error: `${suite} numTotalTestSuites missing` });
+  }
+  if (!isNonNegativeSafeInteger(report.numPendingTests) || !isNonNegativeSafeInteger(report.numTodoTests)) {
+    errors.push({ check: 'report', error: `${suite} pending/todo counts missing` });
+  }
+  if (!Array.isArray(report.testResults)) {
+    errors.push({ check: 'report', error: `${suite} testResults missing` });
+    return;
+  }
+  const repoRoot = run.context?.repoRoot;
+  const allowed = new Set(['passed', 'failed', 'pending', 'todo', 'skipped']);
+  const files = new Set();
+  const counts = { total: 0, passed: 0, failed: 0, pending: 0, todo: 0 };
+  const fixtureMatches = [];
+  for (const result of report.testResults) {
+    if (!isRecordValue(result) || typeof result.name !== 'string') {
+      errors.push({ check: 'report', error: `${suite} invalid testResult` });
+      continue;
+    }
+    const relative = normalizeRepoRelative(repoRoot, result.name);
+    if (relative === null) {
+      errors.push({ check: 'report', error: `${suite} report path outside repoRoot: ${result.name}` });
+      continue;
+    }
+    if (files.has(relative)) errors.push({ check: 'report', error: `${suite} duplicate report path: ${relative}` });
+    files.add(relative);
+    if (result.status !== 'passed' || result.message !== '') {
+      errors.push({ check: 'report', error: `${suite} testResult ${relative} status/message invalid` });
+    }
+    if (!Array.isArray(result.assertionResults) || result.assertionResults.length === 0) {
+      errors.push({ check: 'report', error: `${suite} testResult ${relative} has no assertions` });
+      continue;
+    }
+    for (const assertion of result.assertionResults) {
+      if (!isRecordValue(assertion)) {
+        errors.push({ check: 'report', error: `${suite} invalid assertion in ${relative}` });
+        continue;
+      }
+      const name = assertion.fullName ?? assertion.title;
+      counts.total += 1;
+      if (typeof name !== 'string' || name.length === 0) {
+        errors.push({ check: 'report', error: `${suite} assertion name missing in ${relative}` });
+      }
+      if (!Array.isArray(assertion.failureMessages) || assertion.failureMessages.length !== 0) {
+        errors.push({ check: 'report', error: `${suite} failureMessages present in ${relative}` });
+      }
+      if (!allowed.has(assertion.status)) {
+        errors.push({ check: 'report', error: `${suite} unknown assertion status=${assertion.status}` });
+        continue;
+      }
+      if (assertion.status === 'passed') counts.passed += 1;
+      else if (assertion.status === 'failed') counts.failed += 1;
+      else if (assertion.status === 'todo') counts.todo += 1;
+      else counts.pending += 1;
+      if (typeof name === 'string' && name.includes(OWNED_FIXTURE_TEST)) fixtureMatches.push({ relative, status: assertion.status });
+    }
+  }
+  if (files.size !== scope.size || [...scope].some(file => !files.has(file))) {
+    errors.push({ check: 'report', error: `${suite} report files differ from collected scope` });
+  }
+  if (report.numTotalTests !== counts.total || report.numPassedTests !== counts.passed
+    || report.numFailedTests !== counts.failed || report.numPendingTests !== counts.pending
+    || report.numTodoTests !== counts.todo) {
+    errors.push({ check: 'report', error: `${suite} report counts disagree with assertions` });
+  }
+  if (counts.total !== counts.passed + counts.failed + counts.pending + counts.todo) {
+    errors.push({ check: 'report', error: `${suite} counts do not add up` });
+  }
+  if (suite === 'directed') {
+    if (counts.failed !== 0 || counts.pending !== 0 || counts.todo !== 0) {
+      errors.push({ check: 'report', error: `${suite} contains non-passed assertions` });
+    }
+    if (fixtureMatches.length !== 1 || fixtureMatches[0].relative !== OWNED_FIXTURE_FILE
+      || fixtureMatches[0].status !== 'passed') {
+      errors.push({ check: 'report', error: `${suite} owned fixture assertion mismatch` });
+    }
+    if (run.keepTestTmp !== true) errors.push({ check: 'directed', error: 'directed run must set CHESTNUT_KEEP_TEST_TMP' });
+    const commandFiles = (run.command ?? []).filter(arg => String(arg).endsWith('.test.ts'))
+      .map(normalizedSuffix);
+    const expected = DIRECTED_FILES.map(normalizedSuffix);
+    if (commandFiles.length !== expected.length || expected.some(file => !commandFiles.includes(file))) {
+      errors.push({ check: 'directed', error: 'directed command file scope mismatch' });
+    }
+    if (run.childCode !== 0 || run.childSignal !== null) {
+      errors.push({ check: 'directed', error: `child exit=${run.childCode}/${run.childSignal}` });
+    }
+  } else {
+    if (run.keepTestTmp !== false) errors.push({ check: 'full', error: 'full run inherited keep flag' });
+    const fullArgs = run.command ?? [];
+    if (!fullArgs.includes('test:run')) errors.push({ check: 'full', error: 'full command does not invoke test:run' });
+    if (fullArgs.some(arg => String(arg).endsWith('.test.ts'))) {
+      errors.push({ check: 'full', error: 'full command contains explicit test files' });
+    }
+    if (run.childCode !== 0 || run.childSignal !== null) {
+      errors.push({ check: 'full', error: `child exit=${run.childCode}/${run.childSignal}` });
+    }
+    for (const result of report.testResults) {
+      for (const assertion of result.assertionResults ?? []) {
+        if (assertion.status === 'passed') continue;
+        if (assertion.status === 'failed') {
+          errors.push({ check: 'full', error: `failed assertion in ${result.name}` });
+          continue;
+        }
+        const relative = normalizeRepoRelative(repoRoot, result.name);
+        if ((relative && DIRECTED_FILES.includes(relative))
+          || String(assertion.fullName ?? '').includes(OWNED_FIXTURE_TEST)) {
+          errors.push({ check: 'full', error: `target skip in ${result.name}` });
+        } else {
+          fullSkips.push({ file: result.name, fullName: assertion.fullName ?? '', status: assertion.status });
+        }
+      }
+    }
+  }
+}
+
+function parseActionLine(line) {
+  let parsed;
+  try {
+    parsed = JSON.parse(line);
+  } catch (error) {
+    throw new Error(`action JSON parse failed: ${error.message}`);
+  }
+  if (!isRecordValue(parsed) || parsed.version !== 1
+    || !Array.isArray(parsed.facts) || parsed.facts.length !== 1) {
+    throw new Error('action line must be ProcessEvidence v1 with exactly one fact');
+  }
+  const record = decodeEncodedEvidence(parsed);
+  if (!isRecordValue(record)) throw new Error('action fact did not decode to an object');
+  const keys = ['ownership', 'step', 'cleanup'].filter(key => Object.prototype.hasOwnProperty.call(record, key));
+  if (keys.length !== 1) throw new Error('action fact has unknown record shape');
+  return record;
+}
+
+function verifyActions(root, errors) {
+  const hostRoot = path.join(root, 'directed', 'host-temp');
+  let files = [];
+  try {
+    files = walkTree(hostRoot).entries
+      .filter(entry => entry.type === 'file' && entry.path.endsWith(ACTIONS_FILE_SUFFIX))
+      .map(entry => path.join(hostRoot, entry.path));
+  } catch (error) {
+    errors.push({ check: 'actions', error: 'cannot scan directed host-temp', cause: encodeError(error) });
+    return;
+  }
+  if (files.length !== 1) {
+    errors.push({ check: 'actions', error: `expected exactly one ${ACTIONS_FILE_SUFFIX}, found ${files.length}` });
+    return;
+  }
+  let lines;
+  try {
+    lines = fs.readFileSync(files[0], 'utf8').split('\n');
+  } catch (error) {
+    errors.push({ check: 'actions', error: 'cannot read actions file', cause: encodeError(error) });
+    return;
+  }
+  const records = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index].trim();
+    if (!line) continue;
+    try {
+      records.push(parseActionLine(line));
+    } catch (error) {
+      errors.push({ check: 'actions-parse', file: files[0], line: index + 1, error: error.message });
+    }
+  }
+  if (errors.some(error => error.check === 'actions-parse')) return;
+  const ownershipCount = records.filter(record => record.ownership !== undefined).length;
+  const cleanupIndexes = records.map((record, index) => (record.cleanup !== undefined ? index : -1)).filter(index => index >= 0);
+  if (ownershipCount !== 1 || records[0]?.ownership === undefined) {
+    errors.push({ check: 'actions', error: 'expected one leading ownership record' });
+  }
+  if (cleanupIndexes.length !== 1 || cleanupIndexes[0] !== records.length - 1) {
+    errors.push({ check: 'actions', error: 'expected exactly one trailing cleanup record' });
+  }
+  const steps = records.filter(record => record.step !== undefined).map(record => record.step);
+  if (steps.length === 0) errors.push({ check: 'actions', error: 'no step records' });
+  for (let index = 0; index < steps.length; index += 1) {
+    const step = steps[index];
+    if (!isRecordValue(step) || typeof step.checkpoint !== 'string' || step.checkpoint.length === 0) {
+      errors.push({ check: 'actions', error: `step ${index} checkpoint missing` });
+    }
+    if (typeof step.kind !== 'string') errors.push({ check: 'actions', error: `step ${index} kind missing` });
+    const last = index === steps.length - 1;
+    if (last) {
+      if (step.kind !== 'complete' || step.outcome !== 'gone') {
+        errors.push({ check: 'actions', error: 'last step must be complete/gone' });
+      }
+    } else if (step.kind !== 'progress') {
+      errors.push({ check: 'actions', error: `intermediate step ${index} must be progress` });
+    }
+  }
+  const ownership = records[0]?.ownership;
+  if (!isRecordValue(ownership) || !Number.isSafeInteger(ownership.pid) || ownership.pid <= 0
+    || typeof ownership.startedAtMs !== 'number' || !Number.isFinite(ownership.startedAtMs)) {
+    errors.push({ check: 'actions', error: 'ownership pid/startedAtMs invalid' });
+  }
+  const cleanup = records.at(-1)?.cleanup;
+  if (!isRecordValue(cleanup) || cleanup.kind !== 'confirmed_gone'
+    || cleanup.retentionState !== 'pending_completion'
+    || cleanup.completionError !== undefined || cleanup.retentionError !== undefined) {
+    errors.push({ check: 'actions', error: 'cleanup terminal facts invalid' });
+  } else {
+    collectErrorArray(cleanup.evidenceErrors, 'actions', 'cleanup.evidenceErrors', errors);
+    if (!Array.isArray(cleanup.observations) || cleanup.observations.length === 0) {
+      errors.push({ check: 'actions', error: 'cleanup observations missing' });
+    } else {
+      const lastObservation = cleanup.observations.at(-1);
+      if (!isRecordValue(lastObservation) || lastObservation.kind !== 'gone'
+        || !isRecordValue(lastObservation.observation)) {
+        errors.push({ check: 'actions', error: 'last cleanup observation must retain gone observation' });
+      }
+    }
+    if (!Array.isArray(cleanup.attempts)) errors.push({ check: 'actions', error: 'cleanup attempts missing' });
+  }
+
+  let stdout;
+  try {
+    stdout = fs.readFileSync(path.join(root, 'directed', 'stdout.log'), 'utf8');
+  } catch (error) {
+    errors.push({ check: 'actions', error: 'cannot read directed stdout', cause: encodeError(error) });
+    return;
+  }
+  const candidates = [];
+  for (const rawLine of stdout.split('\n')) {
+    const line = stripVTControlCharacters(rawLine).trim();
+    if (!line.startsWith('{')) continue;
+    let parsed;
+    try { parsed = JSON.parse(line); } catch { continue; }
+    if (!isRecordValue(parsed) || parsed.version !== 1
+      || !Array.isArray(parsed.facts) || parsed.facts.length !== 1) continue;
+    let fact;
+    try { fact = decodeEncodedEvidence(parsed); } catch { continue; }
+    if (isRecordValue(fact) && Array.isArray(fact.fixture) && isRecordValue(fact.cleanup)) {
+      candidates.push(fact);
+    }
+  }
+  if (candidates.length !== 1) {
+    errors.push({ check: 'actions', error: `expected one stdout terminal fact, found ${candidates.length}` });
+    return;
+  }
+  const final = candidates[0];
+  if (!isDeepStrictEqual(final.fixture, records)) {
+    errors.push({ check: 'actions', error: 'stdout fixture array differs from action JSONL' });
+  }
+  if (final.cleanup.kind !== 'confirmed_gone' || final.cleanup.retentionState !== 'completed'
+    || final.cleanup.completionError !== undefined || final.cleanup.retentionError !== undefined) {
+    errors.push({ check: 'actions', error: 'stdout final cleanup must be completed without errors' });
+  }
+  if (!Array.isArray(final.cleanup.evidenceErrors) || final.cleanup.evidenceErrors.length !== 0) {
+    errors.push({ check: 'actions', error: 'stdout final cleanup evidenceErrors present' });
+  }
+  if (!isRecordValue(cleanup)) return;
+  const expectedFinal = { ...cleanup, retentionState: 'completed' };
+  if (!isDeepStrictEqual(final.cleanup, expectedFinal)) {
+    errors.push({ check: 'actions', error: 'stdout final cleanup differs from JSONL cleanup' });
+  }
+}
+
 export function verifyRoot({ root, sha, platform, nodeMajor }) {
   const rootDir = path.resolve(root);
   const errors = [];
@@ -1340,101 +1917,26 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   }
 
   const suite = name => metadata?.suites?.[name];
-  const directed = suite('directed');
-  if (!directed?.present) {
-    fail('directed', 'missing directed suite');
-  } else {
-    const run = directed.runResult;
-    const report = readRequiredJson(rootDir, 'directed/report.json', 'directed', errors);
-    if (!run) fail('directed', 'missing run-result.json');
-    if (!report) fail('directed', 'missing report.json');
-    if (run) {
-      if (run.keepTestTmp !== true) fail('directed', 'directed run must set CHESTNUT_KEEP_TEST_TMP');
-      const childOk = run.childCode === 0 && run.childSignal === null;
-      const commandFiles = (run.command ?? []).filter(arg => String(arg).endsWith('.test.ts'))
-        .map(normalizedSuffix);
-      const expected = DIRECTED_FILES.map(normalizedSuffix);
-      if (commandFiles.length !== expected.length
-        || expected.some(file => !commandFiles.includes(file))) {
-        fail('directed', `command file scope mismatch: ${JSON.stringify(commandFiles)}`);
-      }
-      if (report) {
-        if (report.success !== childOk) fail('directed', 'report success disagrees with child exit');
-        if (report.numFailedTests !== 0) fail('directed', `numFailedTests=${report.numFailedTests}`);
-        if ((report.numPendingTests ?? 0) + (report.numTodoTests ?? 0) !== 0) {
-          fail('directed', 'report contains skipped tests');
-        }
-        const results = Array.isArray(report.testResults) ? report.testResults : [];
-        for (const file of DIRECTED_FILES) {
-          const result = findReportFile(results, file);
-          if (!result) {
-            fail('directed', `report missing ${file}`);
-            continue;
-          }
-          for (const assertion of assertionStatuses(result)) {
-            if (assertion.status !== 'passed') {
-              fail('directed', `non-passed ${file}: ${assertion.fullName} (${assertion.status})`);
-            }
-          }
-        }
-        const fixtureResult = findReportFile(results, OWNED_FIXTURE_FILE);
-        const fixtureAssertions = fixtureResult ? assertionStatuses(fixtureResult) : [];
-        const fixture = fixtureAssertions.find(assertion =>
-          assertion.fullName.includes(OWNED_FIXTURE_TEST));
-        if (!fixture) fail('directed', 'owned fixture test not collected');
-        else if (fixture.status !== 'passed') fail('directed', `owned fixture status=${fixture.status}`);
-      }
-    }
-  }
-  checks.push({ name: 'directed', ok: !errors.some(item => item.check === 'directed'), detail: 'six files + owned fixture' });
-
   const platformName = normalizePlatform(platform);
-  const full = suite('full');
-  if (platformName === 'linux' && !full?.present) {
+  for (const name of SUITES) {
+    const present = suite(name);
+    if (!present?.present) continue;
+    const run = present.runResult;
+    if (!run) continue;
+    const scope = verifyScope(rootDir, name, run, errors);
+    if (scope !== null) verifyReportCoverage(rootDir, name, run, scope, errors, fullSkips);
+  }
+  if (platformName === 'linux' && !suite('full')?.present) {
     fail('full', 'linux acceptance requires the full suite');
   }
-  if (full?.present) {
-    const run = full.runResult;
-    const report = readRequiredJson(rootDir, 'full/report.json', 'full', errors);
-    if (!run) fail('full', 'missing run-result.json');
-    if (!report) fail('full', 'missing report.json');
-    if (run) {
-      if (run.keepTestTmp !== false) fail('full', 'full run must not inherit CHESTNUT_KEEP_TEST_TMP');
-      const childOk = run.childCode === 0 && run.childSignal === null;
-      const fullArgs = run.command ?? [];
-      if (!fullArgs.includes('test:run')) fail('full', 'full command does not invoke test:run');
-      if (fullArgs.some(arg => String(arg).endsWith('.test.ts'))) {
-        fail('full', 'full command contains explicit test files');
-      }
-      if (report) {
-        if (report.success !== childOk) fail('full', 'report success disagrees with child exit');
-        if (report.numFailedTests !== 0) fail('full', `numFailedTests=${report.numFailedTests}`);
-        const results = Array.isArray(report.testResults) ? report.testResults : [];
-        for (const result of results) {
-          for (const assertion of assertionStatuses(result)) {
-            if (assertion.status === 'passed') continue;
-            if (assertion.status === 'failed') {
-              fail('full', `failed ${result.name}: ${assertion.fullName}`);
-              continue;
-            }
-            const file = normalizedSuffix(result.name);
-            if (DIRECTED_FILES.some(expected => file.endsWith(expected))
-              || assertion.fullName.includes(OWNED_FIXTURE_TEST)) {
-              fail('full', `target skip: ${result.name}: ${assertion.fullName} (${assertion.status})`);
-            } else {
-              fullSkips.push({ file: result.name, fullName: assertion.fullName, status: assertion.status });
-            }
-          }
-        }
-      }
-    }
-  }
   checks.push({
-    name: 'full',
-    ok: !errors.some(item => item.check === 'full'),
-    detail: `full skips require review: ${fullSkips.length}`,
+    name: 'scope-report',
+    ok: !errors.some(item => item.check === 'scope' || item.check === 'report'),
+    detail: 'collected scope and report coverage',
   });
-
+  if (suite('directed')?.runResult) {
+    verifyActions(rootDir, errors);
+  }
   const actions = verifyActionEvidence(rootDir);
   errors.push(...actions.errors);
   checks.push({ name: 'actions', ok: actions.errors.length === 0, detail: `${actions.records.length} record(s)` });

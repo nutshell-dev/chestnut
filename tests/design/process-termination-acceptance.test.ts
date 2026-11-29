@@ -22,9 +22,14 @@ import {
   directedReport as fixtureDirectedReport,
   distManifest as fixtureDistManifest,
   fullReport as fixtureFullReport,
+  FULL_PROJECTS,
+  FULL_SCOPE_FILES,
+  actionRecords,
+  archiveRecords,
   readJsonFile as readFixtureJson,
   refreshFilesManifestEntry,
   writeJsonFile as writeFixtureJson,
+  writeScope,
 } from './process-termination-acceptance.fixtures.js';
 
 const SHA = '956ef0ba3d720c73eb8ccca4cfe78d9e6cea87e3';
@@ -227,7 +232,11 @@ function stageRoot(options: StageOptions = {}): string {
     }
   }
   if (options.fullSkip !== undefined && options.fullSkip !== 'none') {
+    const skipFile = options.fullSkip === 'target'
+      ? DIRECTED_FILES[0]
+      : 'tests/other/unrelated-suite.test.ts';
     writeFixtureJson(path.join(root, 'full', 'report.json'), fixtureFullReport(options.fullSkip));
+    writeScope(root, 'full', [...FULL_SCOPE_FILES, skipFile], FULL_PROJECTS);
   }
   return root;
 }
@@ -279,11 +288,42 @@ function cleanSource() {
   return { ...fakeContext().git, errors: [] };
 }
 
+function fakeScope({ suite, outDir }: { suite: 'directed' | 'full'; outDir: string }) {
+  const files = suite === 'directed'
+    ? DIRECTED_FILES.map(file => ({ file: `/repo/${file}`, projectName: 'fast' }))
+    : [{ file: '/repo/tests/foundation/process-exec/termination-state.test.ts', projectName: 'fast' }];
+  writeFixtureJson(path.join(outDir, 'scope-files.json'), files);
+  const cleanStream = () => ({
+    receivedBytes: 0, persistedBytes: 0, forwardedBytes: 0,
+    fileClosed: true, forwardSettled: true,
+  });
+  return {
+    ok: true,
+    files,
+    projects: suite === 'full'
+      ? ['fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io']
+      : null,
+    result: {
+      schemaVersion: SCHEMA_VERSION,
+      suite,
+      state: 'finished',
+      childCode: 0,
+      childSignal: null,
+      evidenceErrors: [],
+      streamDelivery: { stdout: cleanStream(), stderr: cleanStream() },
+      startedAt: '2026-11-29T00:00:00.000Z',
+      endedAt: '2026-11-29T00:00:01.000Z',
+      command: [],
+    },
+  };
+}
+
 function makeRunCwd(): string {
   const cwd = createTrackedTempDirSync('acceptance-cwd-');
   roots.push(cwd);
   fs.mkdirSync(path.join(cwd, 'dist'));
   fs.writeFileSync(path.join(cwd, 'dist', 'index.js'), 'x');
+  fs.copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(cwd, 'package.json'));
   return cwd;
 }
 
@@ -363,6 +403,22 @@ function runResultPath(root: string, suite: 'directed' | 'full' = 'directed'): s
   return path.join(root, suite, 'run-result.json');
 }
 
+function syncStreamDelivery(root: string): void {
+  const runFile = runResultPath(root);
+  const run = readFixtureJson(runFile) as Record<string, any>;
+  for (const name of ['stdout', 'stderr']) {
+    const size = fs.statSync(path.join(root, 'directed', `${name}.log`)).size;
+    run.streamDelivery[name] = {
+      receivedBytes: size,
+      persistedBytes: size,
+      forwardedBytes: size,
+      fileClosed: true,
+      forwardSettled: true,
+    };
+  }
+  writeFixtureJson(runFile, run);
+}
+
 function actionFile(root: string): string {
   return path.join(root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl');
 }
@@ -384,6 +440,7 @@ describe('process termination acceptance evidence', () => {
     roots.push(cwd);
     fs.mkdirSync(path.join(cwd, 'dist'));
     fs.writeFileSync(path.join(cwd, 'dist', 'index.js'), 'x');
+    fs.copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(cwd, 'package.json'));
     const captured: Array<Record<string, unknown>> = [];
 
     const directed = await runSuite({
@@ -394,6 +451,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: fakeSpawn(captured),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
     });
     expect(directed.exitCode, JSON.stringify({ errors: directed.result.evidenceErrors, delivery: directed.result.streamDelivery })).toBe(0);
     expect(directed.result.childCode).toBe(0);
@@ -413,6 +471,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: fakeSpawn(captured),
       collectContextImpl: () => fakeContext('linux'),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
     });
     expect(full.exitCode).toBe(0);
     expect(full.result.keepTestTmp).toBe(false);
@@ -437,6 +496,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, spawns),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(0);
@@ -469,6 +529,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, []),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(1);
@@ -492,6 +553,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: [Buffer.from('blocked')] }, []),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(1);
@@ -525,6 +587,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl,
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(spawnImpl).not.toHaveBeenCalled();
@@ -556,6 +619,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, []),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(0);
@@ -584,6 +648,7 @@ describe('process termination acceptance evidence', () => {
         spawnImpl: controlledChild({ stdout: [Buffer.from('payload')] }, []),
         collectContextImpl: () => fakeContext(),
         collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
         io,
       });
       expect(exitCode).toBe(1);
@@ -606,6 +671,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: stdoutChunks, stderr: stderrChunks }, []),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(0);
@@ -638,6 +704,7 @@ describe('process termination acceptance evidence', () => {
       spawnImpl: controlledChild({ stdout: [Buffer.from('ok')] }, []),
       collectContextImpl: () => fakeContext(),
       collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
       io,
     });
     expect(exitCode).toBe(1);
@@ -678,7 +745,7 @@ describe('process termination acceptance evidence', () => {
     expect(verified.ok).toBe(true);
     expect(verified.fullSkips).toEqual([]);
     const actionFile = path.join(root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl');
-    const line = fs.readFileSync(actionFile, 'utf8').trim().split('\n')[2]!;
+    const line = fs.readFileSync(actionFile, 'utf8').trim().split('\n').at(-1)!;
     const decoded = decodeEvidenceRecord(line);
     expect(decoded.cleanup.kind).toBe('confirmed_gone');
     expect(decoded.cleanup.retentionState).toBe('pending_completion');
@@ -715,7 +782,7 @@ describe('process termination acceptance evidence', () => {
     expect(sealRoot(root).ok).toBe(true);
     const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
     expect(verified.ok).toBe(false);
-    expect(JSON.stringify(verified.errors)).toContain('report success disagrees');
+    expect(JSON.stringify(verified.errors)).toContain('child exit');
   });
 
   it('rejects skipped or uncollected owned fixture evidence', () => {
@@ -729,7 +796,7 @@ describe('process termination acceptance evidence', () => {
     expect(sealRoot(missing).ok).toBe(true);
     const missingResult = verifyRoot({ root: missing, sha: SHA, platform: 'macOS', nodeMajor: '22' });
     expect(missingResult.ok).toBe(false);
-    expect(JSON.stringify(missingResult.errors)).toContain('not collected');
+    expect(JSON.stringify(missingResult.errors)).toContain('owned fixture');
   });
 
   it('rejects SHA, platform and Node identity mismatches', () => {
@@ -806,7 +873,7 @@ describe('process termination acceptance evidence', () => {
     expect(sealRoot(root).ok).toBe(true);
     const verified = verifyRoot({ root, sha: SHA, platform: 'Linux', nodeMajor: '22' });
     expect(verified.ok).toBe(false);
-    expect(JSON.stringify(verified.errors)).toContain('KEEP_TEST_TMP');
+    expect(JSON.stringify(verified.errors)).toContain('keep flag');
   });
 
   it('lists unrelated full skips but rejects target skips', () => {
@@ -1015,6 +1082,240 @@ describe('process termination acceptance evidence', () => {
     } finally {
       fs.chmodSync(unreadable, 0o644);
     }
+  });
+
+  it('D3-01 rejects a full report with zero executed tests', () => {
+    const root = stageRoot({ linux: true });
+    writeFixtureJson(path.join(root, 'full', 'report.json'), {
+      numTotalTests: 0,
+      numPassedTests: 0,
+      numFailedTests: 0,
+      numFailedTestSuites: 0,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      success: true,
+      testResults: [],
+    });
+    const { sealed, verified } = sealAndVerify(root, 'Linux');
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    expect(verified.errors.some(error => error.check === 'report')).toBe(true);
+  });
+
+  it('D3-02 rejects missing, extra and duplicate collected/report entries', () => {
+    const missing = stageRoot({ linux: true });
+    const fullReportFile = path.join(missing, 'full', 'report.json');
+    const report = readFixtureJson(fullReportFile) as Record<string, any>;
+    report.testResults = report.testResults.slice(1);
+    report.numTotalTests -= 1;
+    report.numPassedTests -= 1;
+    writeFixtureJson(fullReportFile, report);
+    expect(sealAndVerify(missing, 'Linux').verified.errors.some(error => error.check === 'report')).toBe(true);
+
+    const extra = stageRoot({ linux: true });
+    const extraReportFile = path.join(extra, 'full', 'report.json');
+    const extraReport = readFixtureJson(extraReportFile) as Record<string, any>;
+    extraReport.testResults.push({
+      name: `/repo/${FULL_SCOPE_FILES[0]}.similar.test.ts`,
+      status: 'passed',
+      message: '',
+      assertionResults: [{ fullName: 'similar passes', status: 'passed', failureMessages: [] }],
+    });
+    extraReport.numTotalTests += 1;
+    extraReport.numPassedTests += 1;
+    writeFixtureJson(extraReportFile, extraReport);
+    expect(sealAndVerify(extra, 'Linux').verified.errors.some(error => error.check === 'report')).toBe(true);
+
+    const duplicate = stageRoot();
+    const scopeFile = path.join(duplicate, 'directed', 'scope-files.json');
+    const scope = JSON.parse(fs.readFileSync(scopeFile, 'utf8')) as Array<Record<string, unknown>>;
+    scope.push(scope[0]);
+    writeFixtureJson(scopeFile, scope);
+    expect(sealAndVerify(duplicate).verified.errors.some(error => error.check === 'scope')).toBe(true);
+  });
+
+  it('D3-03 and D3-04 reject empty assertions, count mismatches and unknown statuses', () => {
+    const empty = stageRoot();
+    const emptyReportFile = path.join(empty, 'directed', 'report.json');
+    const emptyReport = readFixtureJson(emptyReportFile) as Record<string, any>;
+    emptyReport.testResults[0].assertionResults = [];
+    writeFixtureJson(emptyReportFile, emptyReport);
+    expect(sealAndVerify(empty).verified.errors.some(error => error.check === 'report')).toBe(true);
+
+    const countMismatch = stageRoot();
+    const countFile = path.join(countMismatch, 'directed', 'report.json');
+    const countReport = readFixtureJson(countFile) as Record<string, any>;
+    countReport.numPassedTests -= 1;
+    writeFixtureJson(countFile, countReport);
+    expect(sealAndVerify(countMismatch).verified.errors.some(error => error.check === 'report')).toBe(true);
+
+    const unknown = stageRoot();
+    const unknownFile = path.join(unknown, 'directed', 'report.json');
+    const unknownReport = readFixtureJson(unknownFile) as Record<string, any>;
+    unknownReport.testResults[0].assertionResults[0].status = 'unknown-status';
+    writeFixtureJson(unknownFile, unknownReport);
+    expect(sealAndVerify(unknown).verified.errors.some(error => error.check === 'report')).toBe(true);
+
+    const fileFailed = stageRoot();
+    const fileFailedReportFile = path.join(fileFailed, 'directed', 'report.json');
+    const fileFailedReport = readFixtureJson(fileFailedReportFile) as Record<string, any>;
+    fileFailedReport.testResults[0].status = 'failed';
+    writeFixtureJson(fileFailedReportFile, fileFailedReport);
+    expect(sealAndVerify(fileFailed).verified.errors.some(error => error.check === 'report')).toBe(true);
+  });
+
+  it('D3-05 accepts describe-level suite counts that differ from file counts', () => {
+    const root = stageRoot();
+    const reportFile = path.join(root, 'directed', 'report.json');
+    const report = readFixtureJson(reportFile) as Record<string, any>;
+    report.numTotalTestSuites = 40;
+    writeFixtureJson(reportFile, report);
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(true);
+  });
+
+  it('D3-06 rejects extra actions after cleanup or multiple JSONL files', () => {
+    const extraAction = stageRoot();
+    const extraCleanup = {
+      cleanup: { kind: 'confirmed_gone', retentionState: 'completed', evidenceErrors: [] },
+    };
+    fs.appendFileSync(
+      actionFile(extraAction),
+      `${JSON.stringify(encodeProcessEvidence(0, [extraCleanup]))}\n`,
+    );
+    const extraResult = sealAndVerify(extraAction);
+    expect(extraResult.sealed.ok).toBe(true);
+    expect(extraResult.verified.ok).toBe(false);
+    expect(extraResult.verified.errors.some(error => error.check === 'actions')).toBe(true);
+
+    const mixed = stageRoot();
+    const secondDir = path.join(path.dirname(actionFile(mixed)), 'second');
+    fs.mkdirSync(secondDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(secondDir, 'termination-steps.jsonl'),
+      fs.readFileSync(actionFile(mixed)),
+    );
+    const mixedResult = sealAndVerify(mixed);
+    expect(mixedResult.sealed.ok).toBe(true);
+    expect(mixedResult.verified.ok).toBe(false);
+    expect(mixedResult.verified.errors.some(error => error.check === 'actions')).toBe(true);
+  });
+
+  it('D3-07 rejects missing, duplicate and non-completed stdout terminal facts', () => {
+    const missing = stageRoot();
+    const missingStdout = path.join(missing, 'directed', 'stdout.log');
+    const lines = fs.readFileSync(missingStdout, 'utf8').split('\n').filter(Boolean);
+    fs.writeFileSync(missingStdout, `${lines.slice(0, -1).join('\n')}\n`);
+    syncStreamDelivery(missing);
+    const missingResult = sealAndVerify(missing);
+    expect(missingResult.verified.ok).toBe(false);
+    expect(missingResult.verified.errors.some(error => error.check === 'actions')).toBe(true);
+
+    const duplicate = stageRoot();
+    const duplicateStdout = path.join(duplicate, 'directed', 'stdout.log');
+    const duplicateLines = fs.readFileSync(duplicateStdout, 'utf8').split('\n').filter(Boolean);
+    fs.appendFileSync(duplicateStdout, `${duplicateLines.at(-1)}\n`);
+    syncStreamDelivery(duplicate);
+    expect(sealAndVerify(duplicate).verified.errors.some(error => error.check === 'actions')).toBe(true);
+
+    const pending = stageRoot();
+    const records = actionRecords();
+    const badFinal = encodeProcessEvidence(0, [{
+      fixture: archiveRecords(records),
+      cleanup: { ...records.cleanup, retentionState: 'pending_completion' },
+    }]);
+    const pendingStdout = path.join(pending, 'directed', 'stdout.log');
+    const pendingLines = fs.readFileSync(pendingStdout, 'utf8').split('\n').filter(Boolean);
+    pendingLines[pendingLines.length - 1] = JSON.stringify(badFinal);
+    fs.writeFileSync(pendingStdout, `${pendingLines.join('\n')}\n`);
+    syncStreamDelivery(pending);
+    expect(sealAndVerify(pending).verified.errors.some(error => error.check === 'actions')).toBe(true);
+  });
+
+  it('D3-08 rejects a single differing observation evidence between JSONL and stdout fact', () => {
+    const root = stageRoot();
+    const records = actionRecords();
+    const observations = records.cleanup.observations as Array<Record<string, unknown>>;
+    observations[0] = {
+      ...observations[0],
+      observation: {
+        ...(observations[0].observation as Record<string, unknown>),
+        evidence: { version: 1, atMs: 0, facts: [{ marker: 'D3-08-DIFFERENT' }] },
+      },
+    };
+    const archive = archiveRecords(records);
+    fs.writeFileSync(
+      actionFile(root),
+      `${archive.map(record => JSON.stringify(encodeProcessEvidence(0, [record]))).join('\n')}\n`,
+    );
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    expect(verified.errors.some(error => error.check === 'actions')).toBe(true);
+  });
+
+  it('D3-10 rejects multi-fact, unresolved-ref and unknown action records', () => {
+    const multi = stageRoot();
+    fs.appendFileSync(actionFile(multi), `${JSON.stringify({ version: 1, facts: [{}, {}] })}\n`);
+    expect(sealAndVerify(multi).verified.errors.some(error => error.check === 'actions-parse')).toBe(true);
+
+    const ref = stageRoot();
+    fs.appendFileSync(actionFile(ref), `${JSON.stringify({ version: 1, facts: [{ type: 'ref', id: 999 }] })}\n`);
+    expect(sealAndVerify(ref).verified.errors.some(error => error.check === 'actions-parse')).toBe(true);
+
+    const unknown = stageRoot();
+    fs.appendFileSync(
+      actionFile(unknown),
+      `${JSON.stringify(encodeProcessEvidence(0, [{ unknownRecord: true }]))}\n`,
+    );
+    expect(sealAndVerify(unknown).verified.errors.some(error => error.check === 'actions-parse')).toBe(true);
+  });
+
+  it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {
+    const cwd = makeRunCwd();
+    const packageFile = path.join(cwd, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(packageFile, 'utf8')) as { scripts: Record<string, string> };
+    pkg.scripts['test:run'] = 'vitest run --config .config/vitest.config.ts --project=fast';
+    fs.writeFileSync(packageFile, JSON.stringify(pkg));
+    const spawnImpl = vi.fn();
+    const out = makeOutDir();
+    const failedSelection = await runSuite({
+      suite: 'full', out, cwd, env: {}, spawnImpl,
+      collectContextImpl: () => fakeContext('linux'),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
+      io: baseRunIo(),
+    });
+    expect(spawnImpl).not.toHaveBeenCalled();
+    expect(failedSelection.exitCode).toBe(1);
+    expect(JSON.stringify(failedSelection.result.evidenceErrors))
+      .toContain('unsupported test:run project selection');
+
+    const scopeCwd = makeRunCwd();
+    const scopeOut = makeOutDir();
+    const testSpawn = vi.fn();
+    const failedScope = await runSuite({
+      suite: 'directed', out: scopeOut, cwd: scopeCwd, env: {}, spawnImpl: testSpawn,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: () => ({
+        ok: false,
+        files: [],
+        projects: null,
+        result: {
+          evidenceErrors: [{ label: 'D3-11', error: 'scope collection failed' }],
+          streamDelivery: {
+            stdout: { receivedBytes: 0, persistedBytes: 0, forwardedBytes: 0, fileClosed: true, forwardSettled: true },
+            stderr: { receivedBytes: 0, persistedBytes: 0, forwardedBytes: 0, fileClosed: true, forwardSettled: true },
+          },
+        },
+      }),
+      io: baseRunIo(),
+    });
+    expect(testSpawn).not.toHaveBeenCalled();
+    expect(failedScope.exitCode).toBe(1);
+    expect(JSON.stringify(failedScope.result.evidenceErrors)).toContain('scope collection failed');
   });
 
   it('keeps the acceptance workflow matrix and archive contract', () => {

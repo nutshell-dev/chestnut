@@ -53,6 +53,7 @@ export function distManifest(label: string) {
 
 export function baseContext(platform: 'linux' | 'darwin') {
   return {
+    repoRoot: '/repo',
     git: { head: TEST_SHA, tree: TEST_TREE, trackedStatus: '' },
     environment: {
       platform,
@@ -97,8 +98,11 @@ export function suiteLogs(suite: 'directed' | 'full') {
   };
 }
 
-export function runResultFor(suite: 'directed' | 'full', platform: 'linux' | 'darwin') {
-  const logs = suiteLogs(suite);
+export function runResultFor(
+  suite: 'directed' | 'full',
+  platform: 'linux' | 'darwin',
+  logs: { stdout: string; stderr: string } = suiteLogs(suite),
+) {
   return {
     schemaVersion: SCHEMA_VERSION,
     suite,
@@ -141,6 +145,7 @@ export function directedReport(fixtureStatus: 'passed' | 'pending' | 'missing' =
             ? `stepwise termination with an owned fixture ${OWNED_FIXTURE_TEST}`
             : `${file} passes`,
           status: isFixture ? fixtureStatus : 'passed',
+          failureMessages: [],
         }];
     return {
       name: `/repo/${file}`,
@@ -153,6 +158,8 @@ export function directedReport(fixtureStatus: 'passed' | 'pending' | 'missing' =
     numTotalTests: DIRECTED_FILES.length,
     numPassedTests: fixtureStatus === 'passed' ? DIRECTED_FILES.length : DIRECTED_FILES.length - 1,
     numFailedTests: 0,
+    numFailedTestSuites: 0,
+    numTotalTestSuites: 9,
     numPendingTests: fixtureStatus === 'pending' ? 1 : 0,
     numTodoTests: 0,
     success: true,
@@ -182,6 +189,8 @@ export function fullReport(skip: 'none' | 'unrelated' | 'target' = 'none') {
     numTotalTests: results.length,
     numPassedTests: 1,
     numFailedTests: 0,
+    numFailedTestSuites: 0,
+    numTotalTestSuites: results.length,
     numPendingTests: skip === 'none' ? 0 : 1,
     numTodoTests: 0,
     success: true,
@@ -189,28 +198,126 @@ export function fullReport(skip: 'none' | 'unrelated' | 'target' = 'none') {
   };
 }
 
-export function writeHostEvidence(root: string): void {
+export interface ActionRecords {
+  ownership: { pid: number; startedAtMs: number };
+  steps: Array<Record<string, unknown>>;
+  cleanup: Record<string, unknown>;
+}
+
+export function actionRecords(): ActionRecords {
+  return {
+    ownership: { pid: 4242, startedAtMs: 1 },
+    steps: [
+      { kind: 'progress', checkpoint: 'checkpoint-1', next: { kind: 'advance' }, evidence: TEST_EVIDENCE },
+      { kind: 'complete', outcome: 'gone', checkpoint: 'checkpoint-2', evidence: TEST_EVIDENCE },
+    ],
+    cleanup: {
+      kind: 'confirmed_gone',
+      retentionState: 'pending_completion',
+      attempts: [{ signal: 'SIGKILL', sent: true }],
+      observations: [{
+        atMs: 1,
+        kind: 'gone',
+        reason: 'absent',
+        observation: { kind: 'gone', reason: 'absent', evidence: TEST_EVIDENCE },
+      }],
+      evidenceErrors: [],
+    },
+  };
+}
+
+export function completedCleanup(pending: Record<string, unknown>): Record<string, unknown> {
+  return { ...pending, retentionState: 'completed' };
+}
+
+export function archiveRecords(records: ActionRecords): Array<Record<string, unknown>> {
+  return [
+    { ownership: records.ownership },
+    ...records.steps.map(step => ({ step })),
+    { cleanup: records.cleanup },
+  ];
+}
+
+export function directedStdout(records: ActionRecords): string {
+  const finalFact = encodeProcessEvidence(0, [{
+    fixture: archiveRecords(records),
+    cleanup: completedCleanup(records.cleanup),
+  }]);
+  return `reporter: passed\n${JSON.stringify(finalFact)}\n`;
+}
+
+export function writeHostEvidence(root: string, records: ActionRecords = actionRecords()): void {
   const scope = path.join(root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope');
   fs.mkdirSync(scope, { recursive: true });
   fs.writeFileSync(path.join(scope, 'manifest.json'), JSON.stringify({ runRoot: scope }));
-  const records = [
-    { ownership: { pid: 4242, startedAtMs: 1 } },
-    { step: { kind: 'complete', outcome: 'gone', checkpoint: 'checkpoint-1', evidence: TEST_EVIDENCE } },
-    {
-      cleanup: {
-        kind: 'confirmed_gone',
-        retentionState: 'pending_completion',
-        attempts: [{ signal: 'SIGKILL', sent: true }],
-        observations: [],
-        evidenceErrors: [],
-      },
-    },
-  ];
-  fs.writeFileSync(
-    path.join(scope, 'termination-steps.jsonl'),
-    `${records.map(record => JSON.stringify(encodeProcessEvidence(0, [record]))).join('\n')}\n`,
-  );
+  const lines = archiveRecords(records)
+    .map(record => JSON.stringify(encodeProcessEvidence(0, [record])))
+    .join('\n');
+  fs.writeFileSync(path.join(scope, 'termination-steps.jsonl'), `${lines}\n`);
 }
+
+export function writeScope(
+  root: string,
+  suite: 'directed' | 'full',
+  files: string[],
+  projects: string[] | null,
+): void {
+  fs.mkdirSync(path.join(root, suite), { recursive: true });
+  const scopeFiles = files.map(file => ({ file: `/repo/${file}`, projectName: 'fast' }));
+  writeJsonFile(path.join(root, suite, 'scope-files.json'), scopeFiles);
+  const stdout = `scope ${suite}\n`;
+  const stderr = `scope ${suite} stderr\n`;
+  fs.writeFileSync(path.join(root, suite, 'scope.stdout.log'), stdout);
+  fs.writeFileSync(path.join(root, suite, 'scope.stderr.log'), stderr);
+  const args = suite === 'directed'
+    ? ['exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
+      ...DIRECTED_FILES, '--filesOnly', '--json=/repo/scope-files.json']
+    : ['exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
+      ...(projects ?? []).map(project => `--project=${project}`),
+      '--filesOnly', '--json=/repo/scope-files.json'];
+  writeJsonFile(path.join(root, suite, 'scope-result.json'), {
+    schemaVersion: SCHEMA_VERSION,
+    suite,
+    command: ['pnpm', ...args],
+    projects,
+    state: 'finished',
+    startedAt: '2026-11-29T00:00:00.000Z',
+    endedAt: '2026-11-29T00:00:01.000Z',
+    childCode: 0,
+    childSignal: null,
+    streamDelivery: {
+      stdout: streamDeliveryFor(Buffer.byteLength(stdout)),
+      stderr: streamDeliveryFor(Buffer.byteLength(stderr)),
+    },
+    evidenceErrors: [],
+    filesPath: 'scope-files.json',
+  });
+}
+
+export function fullReportFor(files: string[]) {
+  const results = files.map(file => ({
+    name: `/repo/${file}`,
+    status: 'passed',
+    message: '',
+    assertionResults: [{ fullName: `${file} passes`, status: 'passed', failureMessages: [] }],
+  }));
+  return {
+    numTotalTests: results.length,
+    numPassedTests: results.length,
+    numFailedTests: 0,
+    numFailedTestSuites: 0,
+    numTotalTestSuites: results.length,
+    numPendingTests: 0,
+    numTodoTests: 0,
+    success: true,
+    testResults: results,
+  };
+}
+
+export const FULL_SCOPE_FILES = ['tests/foundation/process-exec/termination-state.test.ts'];
+export const FULL_PROJECTS = [
+  'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',
+];
 
 export function writePresteps(root: string): void {
   for (const name of PRESTEP_NAMES) {
@@ -231,22 +338,41 @@ export function createCompleteEvidence(
   options: CompleteEvidenceOptions = {},
 ): void {
   fs.mkdirSync(root, { recursive: true });
+  const records = actionRecords();
   const suites: Array<'directed' | 'full'> = platform === 'linux' ? ['directed', 'full'] : ['directed'];
   for (const suite of suites) {
     const dir = path.join(root, suite);
     fs.mkdirSync(dir, { recursive: true });
-    const logs = suiteLogs(suite);
-    writeJsonFile(path.join(dir, 'run-result.json'), runResultFor(suite, platform));
+    const logs = suite === 'directed'
+      ? { stdout: directedStdout(records), stderr: 'directed stderr\n' }
+      : { stdout: 'full stdout\n', stderr: 'full stderr\n' };
+    const run = runResultFor(suite, platform, logs);
+    if (suite === 'full') {
+      (run as Record<string, unknown>).testRun = {
+        script: 'vitest run --config .config/vitest.config.ts '
+          + FULL_PROJECTS.map(project => `--project=${project}`).join(' '),
+        projects: FULL_PROJECTS,
+      };
+    }
+    writeJsonFile(path.join(dir, 'run-result.json'), run);
     writeJsonFile(
       path.join(dir, 'report.json'),
-      suite === 'directed' ? directedReport() : fullReport(),
+      suite === 'directed'
+        ? directedReport()
+        : fullReportFor(FULL_SCOPE_FILES),
     );
     fs.writeFileSync(path.join(dir, 'stdout.log'), logs.stdout);
     fs.writeFileSync(path.join(dir, 'stderr.log'), logs.stderr);
     writeJsonFile(path.join(dir, 'build-before.json'), distManifest('same'));
     writeJsonFile(path.join(dir, 'build-after.json'), distManifest('same'));
+    writeScope(
+      root,
+      suite,
+      suite === 'directed' ? [...DIRECTED_FILES] : FULL_SCOPE_FILES,
+      suite === 'full' ? FULL_PROJECTS : null,
+    );
   }
-  if (options.actions !== false) writeHostEvidence(root);
+  if (options.actions !== false) writeHostEvidence(root, records);
   if (options.presteps !== false) writePresteps(root);
   if (options.linux === true && platform !== 'linux') {
     throw new Error('linux option requires linux platform');
