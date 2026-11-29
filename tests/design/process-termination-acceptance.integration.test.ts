@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { sealRoot } from '../../scripts/process-termination-acceptance.mjs';
+import { archiveRoot, sealRoot } from '../../scripts/process-termination-acceptance.mjs';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/index.js';
 import { cleanupTempDirSync, createScopedTempDirSync } from '../utils/temp.js';
 import {
@@ -15,6 +15,7 @@ import {
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const SCRIPT = path.join(REPO_ROOT, 'scripts/process-termination-acceptance.mjs');
+const CI_SCRIPT = path.join(REPO_ROOT, 'scripts/process-termination-ci.sh');
 const VERIFY_TIMEOUT_MS = 60_000;
 const roots: Array<{ dir: string; retention: { complete(): void } }> = [];
 
@@ -42,6 +43,56 @@ function runVerify(
     parsed = null;
   }
   return { status: result.status, signal: result.signal, parsed, stdout: result.stdout, stderr: result.stderr };
+}
+
+function scopedDir(prefix: string): { dir: string; retention: { complete(): void } } {
+  const scoped = createScopedTempDirSync(prefix);
+  roots.push({ dir: scoped.dir, retention: scoped.retention });
+  return scoped;
+}
+
+function makeFakeBin(): string {
+  const bin = scopedDir('acceptance-bin-').dir;
+  const pnpm = path.join(bin, 'pnpm');
+  fs.writeFileSync(pnpm, [
+    '#!/usr/bin/env bash',
+    'printf "fake-pnpm %s\\n" "$*"',
+    'if [ -n "${FAKE_STATIC_TYPECHECK_FAIL:-}" ] && [[ "$*" == *typecheck* ]]; then exit 7; fi',
+    'exit "${FAKE_PNPM_EXIT:-0}"',
+    '',
+  ].join('\n'));
+  const tee = path.join(bin, 'tee');
+  fs.writeFileSync(tee, [
+    '#!/usr/bin/env bash',
+    'log=""',
+    'for arg in "$@"; do log="$arg"; done',
+    'cat >> "$log"',
+    'exit "${FAKE_TEE_EXIT:-0}"',
+    '',
+  ].join('\n'));
+  fs.chmodSync(pnpm, 0o755);
+  fs.chmodSync(tee, 0o755);
+  return bin;
+}
+
+function ciEnv(bin: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    PATH: `${bin}:${path.dirname(process.execPath)}:${process.env.PATH ?? ''}`,
+    ...extra,
+  };
+}
+
+function runCi(action: string, root: string, env: NodeJS.ProcessEnv, extraArgs: string[] = []) {
+  return spawnSync(
+    'bash',
+    ['--noprofile', '--norc', '-eo', 'pipefail', CI_SCRIPT, action, root, ...extraArgs],
+    { cwd: REPO_ROOT, env, encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS },
+  );
+}
+
+function initStage(root: string, transport: string, env: NodeJS.ProcessEnv) {
+  return runCi('init', root, env, [transport]);
 }
 
 afterEach(() => {
@@ -218,6 +269,85 @@ describe('process termination acceptance real verify CLI', () => {
     const result = runVerify(root);
     expect(result.status).toBe(1);
     expect(JSON.stringify(result.parsed?.errors)).toContain('actions-parse');
+  });
+
+  it('D4-01 records a real bash-e child failure and still finishes the stage status', () => {
+    const root = scopedDir('acceptance-stage-').dir;
+    const transport = scopedDir('acceptance-stage-transport-').dir;
+    const bin = makeFakeBin();
+    expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+    const result = runCi('install', root, ciEnv(bin, { FAKE_PNPM_EXIT: '7' }));
+    expect(result.status).toBe(1);
+    const status = readJsonFile(path.join(root, 'stage-status.json')) as Record<string, any>;
+    expect(status.stages.install.state).toBe('finished');
+    expect(status.stages.install.commands[0].childExitCode).toBe(7);
+    expect(status.stages.install.commands[0].logExitCode).toBe(0);
+    expect(fs.readFileSync(path.join(root, 'install.exit-code'), 'utf8').trim()).toBe('1');
+    expect(fs.readFileSync(path.join(root, 'install.log'), 'utf8')).toContain('fake-pnpm');
+  });
+
+  it('D4-02 keeps a tee failure separate from a successful child', () => {
+    const root = scopedDir('acceptance-stage-').dir;
+    const transport = scopedDir('acceptance-stage-transport-').dir;
+    const bin = makeFakeBin();
+    expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+    const result = runCi('build', root, ciEnv(bin, { FAKE_TEE_EXIT: '9' }));
+    expect(result.status).toBe(1);
+    const status = readJsonFile(path.join(root, 'stage-status.json')) as Record<string, any>;
+    expect(status.stages.build.commands[0].childExitCode).toBe(0);
+    expect(status.stages.build.commands[0].logExitCode).toBe(9);
+    expect(fs.readFileSync(path.join(root, 'build.exit-code'), 'utf8').trim()).toBe('1');
+  });
+
+  it('D4-03 runs all static commands even when the first one fails', () => {
+    const root = scopedDir('acceptance-stage-').dir;
+    const transport = scopedDir('acceptance-stage-transport-').dir;
+    const bin = makeFakeBin();
+    expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+    const result = runCi('static', root, ciEnv(bin, { FAKE_STATIC_TYPECHECK_FAIL: '1' }));
+    expect(result.status).toBe(1);
+    const status = readJsonFile(path.join(root, 'stage-status.json')) as Record<string, any>;
+    expect(status.stages.static.commands).toHaveLength(3);
+    expect(status.stages.static.commands.map((command: any) => command.childExitCode))
+      .toEqual([7, 0, 0]);
+    expect(fs.readFileSync(path.join(root, 'static.log'), 'utf8')).toContain('lint:arch');
+    expect(fs.readFileSync(path.join(root, 'static.log'), 'utf8')).toContain('lint:lint');
+    expect(fs.readFileSync(path.join(root, 'static.exit-code'), 'utf8').trim()).toBe('1');
+  });
+
+  it('D4-04 rejects a root that only ran init', () => {
+    const root = scopedDir('acceptance-stage-').dir;
+    const transport = scopedDir('acceptance-stage-transport-').dir;
+    const bin = makeFakeBin();
+    expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+    const sealed = sealRoot(root);
+    expect(sealed.ok).toBe(false);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('stage-status');
+  });
+
+  it('D4-05/D4-09 archives hidden files and verifies after extraction', () => {
+    const root = scopedDir('acceptance-tar-').dir;
+    createCompleteEvidence(root, 'linux');
+    fs.mkdirSync(path.join(root, '.hidden'));
+    fs.writeFileSync(path.join(root, '.hidden', 'raw.jsonl'), 'hidden evidence\n');
+    fs.mkdirSync(path.join(root, 'empty-dir'));
+    expect(sealRoot(root).ok).toBe(true);
+    const transport = scopedDir('acceptance-tar-transport-').dir;
+    const archive = archiveRoot({ root, out: transport });
+    expect(archive.ok).toBe(true);
+    const tarPath = path.join(transport, 'evidence.tar');
+    const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
+    expect(listing.status).toBe(0);
+    expect(listing.stdout).toContain('.hidden/raw.jsonl');
+    expect(listing.stdout).toContain('empty-dir');
+    const extract = scopedDir('acceptance-tar-extract-').dir;
+    const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract], { encoding: 'utf8' });
+    expect(unpack.status).toBe(0);
+    const verified = runVerify(extract);
+    expect(verified.status, verified.stderr).toBe(0);
+    expect(verified.parsed?.ok).toBe(true);
   });
 
   it('rejects a build manifest without cli.js through the real CLI', () => {

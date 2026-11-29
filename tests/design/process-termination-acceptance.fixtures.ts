@@ -319,6 +319,45 @@ export const FULL_PROJECTS = [
   'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',
 ];
 
+export const STAGE_COMMANDS = {
+  install: [['pnpm', 'install', '--frozen-lockfile']],
+  build: [['pnpm', 'run', 'build']],
+  static: [
+    ['pnpm', 'run', 'typecheck'],
+    ['pnpm', 'run', 'lint:arch'],
+    ['pnpm', 'run', 'lint:lint'],
+  ],
+  tooling: [[
+    'pnpm', 'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
+    'tests/design/process-termination-acceptance.test.ts',
+    'tests/design/process-termination-acceptance.integration.test.ts',
+    '--reporter=default',
+  ]],
+} as const;
+
+export function stageStatusFixture() {
+  const stages: Record<string, unknown> = {};
+  for (const [name, commands] of Object.entries(STAGE_COMMANDS)) {
+    stages[name] = {
+      state: 'finished',
+      commands: commands.map(command => ({
+        command: [...command],
+        state: 'finished',
+        startedAt: '2026-11-29T00:00:00.000Z',
+        endedAt: '2026-11-29T00:00:01.000Z',
+        childExitCode: 0,
+        logExitCode: 0,
+      })),
+      errors: [],
+    };
+  }
+  return { schemaVersion: SCHEMA_VERSION, stages };
+}
+
+export function writeStageStatus(root: string): void {
+  writeJsonFile(path.join(root, 'stage-status.json'), stageStatusFixture());
+}
+
 export function writePresteps(root: string): void {
   for (const name of PRESTEP_NAMES) {
     fs.writeFileSync(path.join(root, `${name}.log`), `${name} output\n`);
@@ -373,7 +412,10 @@ export function createCompleteEvidence(
     );
   }
   if (options.actions !== false) writeHostEvidence(root, records);
-  if (options.presteps !== false) writePresteps(root);
+  if (options.presteps !== false) {
+    writePresteps(root);
+    writeStageStatus(root);
+  }
   if (options.linux === true && platform !== 'linux') {
     throw new Error('linux option requires linux platform');
   }
