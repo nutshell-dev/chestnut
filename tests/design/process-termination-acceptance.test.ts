@@ -254,6 +254,80 @@ function fakeSpawn(captured: Array<Record<string, unknown>>, code = 0) {
   };
 }
 
+function cleanSource() {
+  return { ...fakeContext().git, errors: [] };
+}
+
+function makeRunCwd(): string {
+  const cwd = createTrackedTempDirSync('acceptance-cwd-');
+  roots.push(cwd);
+  fs.mkdirSync(path.join(cwd, 'dist'));
+  fs.writeFileSync(path.join(cwd, 'dist', 'index.js'), 'x');
+  return cwd;
+}
+
+function makeOutDir(): string {
+  const parent = createTrackedTempDirSync('acceptance-run-');
+  roots.push(parent);
+  return path.join(parent, 'out');
+}
+
+interface ControlledPlan {
+  stdout?: Buffer[];
+  stderr?: Buffer[];
+  code?: number | null;
+  signal?: string | null;
+}
+
+function controlledChild(
+  plan: ControlledPlan,
+  spawns: Array<Record<string, unknown>>,
+) {
+  return (command: string, args: string[], options: Record<string, unknown>) => {
+    spawns.push({ command, args, options });
+    const child = new EventEmitter() as EventEmitter & {
+      stdout: EventEmitter;
+      stderr: EventEmitter;
+    };
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    process.nextTick(() => {
+      for (const chunk of plan.stdout ?? []) child.stdout.emit('data', chunk);
+      for (const chunk of plan.stderr ?? []) child.stderr.emit('data', chunk);
+      child.emit('close', plan.code ?? 0, plan.signal ?? null);
+    });
+    return child;
+  };
+}
+
+function memoryTarget(options: {
+  write?: (chunk: Buffer, cb: (error?: Error) => void, target: EventEmitter) => boolean | void;
+} = {}) {
+  const target = new EventEmitter() as EventEmitter & {
+    bytes: Buffer[];
+    write: (chunk: Buffer, cb?: (error?: Error) => void) => boolean;
+  };
+  target.bytes = [];
+  target.write = (chunk, cb) => {
+    target.bytes.push(Buffer.from(chunk));
+    if (options.write) {
+      const result = options.write(chunk, cb ?? (() => undefined), target);
+      return result === undefined ? true : result;
+    }
+    if (cb) cb();
+    return true;
+  };
+  return target;
+}
+
+function baseRunIo(overrides: Record<string, unknown> = {}) {
+  return {
+    stdout: memoryTarget(),
+    stderr: memoryTarget(),
+    ...overrides,
+  };
+}
+
 describe('process termination acceptance evidence', () => {
   it('composes child and evidence failures without hiding either', () => {
     expect(acceptanceExit({ childCode: 0, childSignal: null, evidenceErrors: [], verificationErrors: [] })).toBe(0);
@@ -280,8 +354,9 @@ describe('process termination acceptance evidence', () => {
       env: {},
       spawnImpl: fakeSpawn(captured),
       collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
     });
-    expect(directed.exitCode).toBe(0);
+    expect(directed.exitCode, JSON.stringify({ errors: directed.result.evidenceErrors, delivery: directed.result.streamDelivery })).toBe(0);
     expect(directed.result.childCode).toBe(0);
     expect(directed.result.keepTestTmp).toBe(true);
     const directedCall = captured[0] as { args: string[]; options: { env: Record<string, string> } };
@@ -298,12 +373,261 @@ describe('process termination acceptance evidence', () => {
       env: { CHESTNUT_KEEP_TEST_TMP: '1' },
       spawnImpl: fakeSpawn(captured),
       collectContextImpl: () => fakeContext('linux'),
+      collectSourceImpl: cleanSource,
     });
     expect(full.exitCode).toBe(0);
     expect(full.result.keepTestTmp).toBe(false);
     const fullCall = captured[1] as { args: string[]; options: { env: Record<string, string> } };
     expect(fullCall.args).toContain('test:run');
     expect(fullCall.options.env.CHESTNUT_KEEP_TEST_TMP).toBeUndefined();
+  });
+
+  it('D1-01 persists short writes until the full chunk is delivered', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const spawns: Array<Record<string, unknown>> = [];
+    const io = baseRunIo({
+      writeSync: (fd: number, buffer: Buffer, offset: number, length: number) =>
+        fs.writeSync(fd, buffer, offset, Math.min(2, length)),
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, spawns),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(0);
+    expect(fs.readFileSync(path.join(out, 'stdout.log'))).toEqual(Buffer.from('0123456789abcdef'));
+    expect((io.stdout as { bytes: Buffer[] }).bytes.toString()).toBe('0123456789abcdef');
+    expect(result.streamDelivery.stdout).toMatchObject({
+      receivedBytes: 16, persistedBytes: 16, forwardedBytes: 16,
+      fileClosed: true, forwardSettled: true,
+    });
+  });
+
+  it('D1-02 keeps short persisted bytes, full forwarding and the original write error', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const io = baseRunIo({
+      writeSync: (() => {
+        let calls = 0;
+        return (fd: number, buffer: Buffer, offset: number, length: number) => {
+          calls += 1;
+          if (calls === 1) return fs.writeSync(fd, buffer, offset, Math.min(2, length));
+          throw Object.assign(new Error('EIO short write'), { code: 'EIO' });
+        };
+      })(),
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(1);
+    expect(result.childCode).toBe(0);
+    expect(result.streamDelivery.stdout).toMatchObject({
+      receivedBytes: 16, persistedBytes: 2, forwardedBytes: 16,
+    });
+    expect(JSON.stringify(result.evidenceErrors)).toContain('EIO short write');
+    expect(fs.readFileSync(path.join(out, 'stdout.log'))).toEqual(Buffer.from('01'));
+  });
+
+  it('D1-03 fails a zero-progress write without hanging', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const io = baseRunIo({ writeSync: () => 0 });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('blocked')] }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(1);
+    expect(result.streamDelivery.stdout.persistedBytes).toBe(0);
+    expect(JSON.stringify(result.evidenceErrors)).toContain('invalid write progress');
+  });
+
+  it('D1-04 does not spawn when a log cannot open and keeps both original errors', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const realOpen = fs.openSync;
+    const realClose = fs.closeSync;
+    const openError = Object.assign(new Error('stderr open failed'), { code: 'EIO' });
+    const closeError = Object.assign(new Error('stdout close failed'), { code: 'EIO' });
+    const spawnImpl = vi.fn();
+    const io = baseRunIo({
+      openSync: (file: string, flags: string) => {
+        if (String(file).endsWith('stderr.log')) throw openError;
+        return realOpen(file, flags);
+      },
+      closeSync: (fd: number) => {
+        realClose(fd);
+        throw closeError;
+      },
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(spawnImpl).not.toHaveBeenCalled();
+    expect(exitCode).toBe(1);
+    expect(result.state).toBe('not_started');
+    expect(JSON.stringify(result.evidenceErrors)).toContain('stderr open failed');
+    expect(JSON.stringify(result.evidenceErrors)).toContain('stdout close failed');
+  });
+
+  it('D1-05 waits for a backpressured forward callback without duplicating chunks', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const delivered: number[] = [];
+    const stdout = memoryTarget({
+      write: (chunk, cb) => {
+        process.nextTick(() => {
+          delivered.push(chunk.length);
+          cb();
+        });
+        return false;
+      },
+    });
+    const io = { stdout, stderr: memoryTarget() };
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('0123456789abcdef')] }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(0);
+    expect(delivered).toEqual([16]);
+    expect(stdout.bytes.toString()).toBe('0123456789abcdef');
+    expect(result.streamDelivery.stdout.forwardedBytes).toBe(16);
+    expect(result.streamDelivery.stdout.forwardSettled).toBe(true);
+  });
+
+  it('D1-06 records callback, event and sync forward errors with the independent child code', async () => {
+    const variants = [
+      (_chunk: Buffer, cb: (error?: Error) => void) => { process.nextTick(() => cb(Object.assign(new Error('forward callback failed'), { code: 'EIO' }))); return true; },
+      (_chunk: Buffer, _cb: (error?: Error) => void, target: EventEmitter) => { process.nextTick(() => target.emit('error', Object.assign(new Error('forward async failed'), { code: 'EIO' }))); return true; },
+      () => { throw Object.assign(new Error('forward sync failed'), { code: 'EIO' }); },
+    ];
+    for (const writeImpl of variants) {
+      const cwd = makeRunCwd();
+      const out = makeOutDir();
+      const stdout = memoryTarget({ write: writeImpl });
+      const io = { stdout, stderr: memoryTarget() };
+      const { exitCode, result } = await runSuite({
+        suite: 'directed',
+        out,
+        cwd,
+        env: {},
+        spawnImpl: controlledChild({ stdout: [Buffer.from('payload')] }, []),
+        collectContextImpl: () => fakeContext(),
+        collectSourceImpl: cleanSource,
+        io,
+      });
+      expect(exitCode).toBe(1);
+      expect(result.childCode).toBe(0);
+      expect(JSON.stringify(result.evidenceErrors)).toMatch(/forward (callback|async|sync) failed/);
+    }
+  });
+
+  it('D1-07 keeps stdout/stderr byte streams separate with UTF-8 chunks', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const stdoutChunks = [Buffer.from('甲'), Buffer.from('乙'), Buffer.from('abc')];
+    const stderrChunks = [Buffer.from('错误')];
+    const io = baseRunIo();
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: stdoutChunks, stderr: stderrChunks }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(0);
+    expect(fs.readFileSync(path.join(out, 'stdout.log'))).toEqual(Buffer.concat(stdoutChunks));
+    expect(fs.readFileSync(path.join(out, 'stderr.log'))).toEqual(Buffer.concat(stderrChunks));
+    expect(result.streamDelivery.stdout.receivedBytes).toBe(Buffer.concat(stdoutChunks).length);
+    expect(result.streamDelivery.stderr.receivedBytes).toBe(Buffer.concat(stderrChunks).length);
+  });
+
+  it('D1-08 delivers the final run-result write failure in the returned result', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    let runResultWrites = 0;
+    const io = baseRunIo({
+      writeFileSync: (file: string, data: string) => {
+        if (String(file).endsWith('run-result.json')) {
+          runResultWrites += 1;
+          if (runResultWrites === 2) {
+            throw Object.assign(new Error('final run-result write failed'), { code: 'EIO' });
+          }
+        }
+        fs.writeFileSync(file, data);
+      },
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('ok')] }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io,
+    });
+    expect(exitCode).toBe(1);
+    expect(JSON.stringify(result.evidenceErrors)).toContain('final run-result write failed');
+    const persisted = JSON.parse(fs.readFileSync(path.join(out, 'run-result.json'), 'utf8')) as { state: string };
+    expect(persisted.state).toBe('not_started');
+  });
+
+  it('D1-09 rejects HEAD or tracked-source changes during the run', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const after = {
+      head: 'b'.repeat(40), tree: TREE, trackedStatus: ' M src/changed.ts', errors: [],
+    };
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out,
+      cwd,
+      env: {},
+      spawnImpl: controlledChild({ stdout: [Buffer.from('ok')] }, []),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: () => after,
+      io: baseRunIo(),
+    });
+    expect(exitCode).toBe(1);
+    expect(result.sourceAfter.head).toBe(after.head);
+    expect(result.sourceAfter.trackedStatus).toBe(after.trackedStatus);
+    expect(JSON.stringify(result.evidenceErrors)).toContain('source-changed');
+    expect(JSON.stringify(result.evidenceErrors)).toContain('tracked-source-changes');
   });
 
   it('verifies a minimal macOS directed delivery and decodes its actions', () => {
