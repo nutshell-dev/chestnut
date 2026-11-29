@@ -17,6 +17,9 @@ export const EXITS_DIR_NAME = 'exits';
 /** PM-owned cross-generation desired run mode. */
 export const RUN_INTENT_FILE = 'run-intent.json';
 
+/** PM-private stable resource identity record (phase 2280 E03). */
+export const RESOURCE_STATE_FILE = 'resource.json';
+
 export function getProcessStatusDir(daemonDir: string): string {
   return path.join(daemonDir, STATUS_SUBDIR, PROCESS_DIR_NAME);
 }
@@ -35,4 +38,8 @@ export function getExitsDir(daemonDir: string): string {
 
 export function getRunIntentPath(daemonDir: string): string {
   return path.join(getProcessStatusDir(daemonDir), RUN_INTENT_FILE);
+}
+
+export function getResourceStatePath(daemonDir: string): string {
+  return path.join(getProcessStatusDir(daemonDir), RESOURCE_STATE_FILE);
 }

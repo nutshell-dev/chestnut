@@ -633,6 +633,44 @@ export function readOperationRecord(fs: FileSystem, recordPath: string): Operati
   return { kind: 'ok', record: parsed as OperationRecord, content };
 }
 
+export type OperationDurabilityResult =
+  | { readonly kind: 'durable'; readonly recordId: string }
+  | {
+      readonly kind: 'blocked';
+      readonly stage: 'publish' | 'sync';
+      readonly visible: boolean;
+      readonly cause: unknown;
+    };
+
+/**
+ * Phase 2280 E03: an existing record authorizes the next action only after its
+ * original bytes parse and its parent directory confirms durability. Recovery
+ * never rewrites the record or invents a new createdAt.
+ */
+export function confirmOperationRecordDurable(
+  fs: FileSystem,
+  recordPath: string,
+): OperationDurabilityResult {
+  const existing = readOperationRecord(fs, recordPath);
+  if (existing.kind !== 'ok') {
+    return {
+      kind: 'blocked',
+      stage: 'publish',
+      visible: existing.kind === 'malformed',
+      cause: existing.kind === 'malformed'
+        ? existing.cause
+        : new Error(`operation record disappeared before durability confirmation: ${recordPath}`),
+    };
+  }
+  try {
+    fs.syncSync(path.dirname(recordPath));
+  } catch (error) {
+    // silent: a visible record whose parent sync fails stays durability-unknown.
+    return { kind: 'blocked', stage: 'sync', visible: true, cause: error };
+  }
+  return { kind: 'durable', recordId: recordPath };
+}
+
 export interface OperationStepRecovery {
   readonly record: OperationStepRecord;
   readonly digest: string;
@@ -659,13 +697,18 @@ export type OperationRecovery =
   | { readonly kind: 'none' }
   | { readonly kind: 'malformed'; readonly record: string; readonly cause: unknown };
 
-function listEntries(fs: FileSystem, dir: string): FileEntry[] | undefined {
+type EntriesRead =
+  | { readonly kind: 'ok'; readonly entries: readonly FileEntry[] }
+  | { readonly kind: 'none' }
+  | { readonly kind: 'malformed'; readonly record: string; readonly cause: unknown };
+
+function listEntriesRead(fs: FileSystem, dir: string): EntriesRead {
   try {
-    return fs.listSync(dir, { includeDirs: true });
+    return { kind: 'ok', entries: fs.listSync(dir, { includeDirs: true }) };
   } catch (error) {
-    // silent: a missing directory means "no facts yet"; other errors are rethrown.
-    if (isFileNotFound(error)) return undefined;
-    throw error;
+    // silent: only a provable absent directory is an empty fact set.
+    if (isFileNotFound(error)) return { kind: 'none' };
+    return { kind: 'malformed', record: dir, cause: error };
   }
 }
 
@@ -685,34 +728,96 @@ function malformedRead(
   return { kind: 'malformed', record: recordPath, cause: `record kind is not ${expected}` };
 }
 
+function sameResource(left: OperationResourceIdentity, right: OperationResourceIdentity): boolean {
+  return left.daemonDir === right.daemonDir && left.incarnationId === right.incarnationId;
+}
+
 function readAttempt(
-  fs: FileSystem, opsDir: string, requestId: string, targetId: string, attemptId: string,
+  fs: FileSystem,
+  opsDir: string,
+  requestId: string,
+  targetId: string,
+  attemptId: string,
+  expectedResource: OperationResourceIdentity,
 ): AttemptRead {
   const targetPath = getOperationTargetPath(opsDir, requestId, targetId, attemptId);
   const targetRead = readOperationRecord(fs, targetPath);
   if (targetRead.kind !== 'ok' || targetRead.record.kind !== 'target') {
     return malformedRead(targetRead, targetPath, 'target');
   }
+  const target = targetRead.record;
+  if (target.requestId !== requestId || target.targetId !== targetId
+    || target.attemptId !== attemptId) {
+    return { kind: 'malformed', record: targetPath, cause: 'target identity does not match its path' };
+  }
+  if (!sameResource(target.resource, expectedResource)) {
+    return {
+      kind: 'malformed',
+      record: targetPath,
+      cause: 'target resource does not match the request resource',
+    };
+  }
   const stepsDir = path.join(getOperationTargetDir(opsDir, requestId, targetId, attemptId), STEPS_DIR_NAME);
-  const entries = listEntries(fs, stepsDir) ?? [];
+  const entriesRead = listEntriesRead(fs, stepsDir);
+  if (entriesRead.kind === 'malformed') {
+    return { kind: 'malformed', record: entriesRead.record, cause: entriesRead.cause };
+  }
+  const entries = entriesRead.kind === 'ok' ? entriesRead.entries : [];
+  const unexpected = entries.find(entry => !entry.isFile || !STEP_FILE_PATTERN.test(entry.name));
+  if (unexpected !== undefined) {
+    return {
+      kind: 'malformed',
+      record: path.join(stepsDir, unexpected.name),
+      cause: 'unexpected step directory entry',
+    };
+  }
   const steps: OperationStepRecovery[] = [];
-  for (const entry of entries
-    .filter(item => item.isFile && STEP_FILE_PATTERN.test(item.name))
-    .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]))) {
+  const ordered = [...entries]
+    .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]));
+  for (const [index, entry] of ordered.entries()) {
     const stepPath = path.join(stepsDir, entry.name);
     const stepRead = readOperationRecord(fs, stepPath);
     if (stepRead.kind !== 'ok' || stepRead.record.kind !== 'step') {
       return malformedRead(stepRead, stepPath, 'step');
     }
-    steps.push({ record: stepRead.record, digest: digestOperationRecord(stepRead.content) });
+    const record = stepRead.record;
+    if (record.requestId !== requestId || record.targetId !== targetId
+      || record.attemptId !== attemptId) {
+      return { kind: 'malformed', record: stepPath, cause: 'step identity does not match its path' };
+    }
+    const expectedSeq = index + 1;
+    if (record.seq !== expectedSeq) {
+      return {
+        kind: 'malformed',
+        record: stepPath,
+        cause: new OperationStepSequenceError(`expected seq ${expectedSeq} at ${stepPath}`),
+      };
+    }
+    if (!sameResource(record.resource, expectedResource)) {
+      return {
+        kind: 'malformed',
+        record: stepPath,
+        cause: 'step resource does not match the request resource',
+      };
+    }
+    const expectedPrevious = index === 0 ? null : steps[index - 1].digest;
+    if (record.previousDigest !== expectedPrevious) {
+      return {
+        kind: 'malformed',
+        record: stepPath,
+        cause: new OperationStepSequenceError(`previous digest chain is broken at ${stepPath}`),
+      };
+    }
+    steps.push({ record, digest: digestOperationRecord(stepRead.content) });
   }
-  return { kind: 'ok', attempt: { attemptId, target: targetRead.record, steps } };
+  return { kind: 'ok', attempt: { attemptId, target, steps } };
 }
 
 /**
  * Rebuild the full operation view from the immutable records. The summary is
  * derived on demand; publishing a final fact never rewrites target or step
- * records.
+ * records. Unknown entries, identity mismatches and sequence gaps are typed
+ * malformed outcomes; nothing is silently filtered.
  */
 export function readOperationRecovery(
   fs: FileSystem, opsDir: string, requestId: string,
@@ -727,21 +832,48 @@ export function readOperationRecovery(
     };
   }
   const request = requestRead.record;
-  const targetIds = new Set<string>(request.targets);
   const targetsDir = path.join(getOperationRequestDir(opsDir, requestId), TARGETS_DIR_NAME);
-  for (const entry of listEntries(fs, targetsDir) ?? []) {
-    if (entry.isDirectory) targetIds.add(entry.name);
+  const targetEntries = listEntriesRead(fs, targetsDir);
+  if (targetEntries.kind === 'malformed') {
+    return { kind: 'malformed', record: targetEntries.record, cause: targetEntries.cause };
+  }
+  const targetIds = new Set<string>(request.targets);
+  if (targetEntries.kind === 'ok') {
+    for (const entry of targetEntries.entries) {
+      if (!entry.isDirectory) {
+        return {
+          kind: 'malformed',
+          record: path.join(targetsDir, entry.name),
+          cause: 'unexpected targets directory entry',
+        };
+      }
+      targetIds.add(entry.name);
+    }
   }
 
   const targets: OperationTargetRecovery[] = [];
   for (const targetId of [...targetIds].sort()) {
     const targetDir = path.join(targetsDir, targetId);
+    const attemptEntries = listEntriesRead(fs, targetDir);
+    if (attemptEntries.kind === 'malformed') {
+      return { kind: 'malformed', record: attemptEntries.record, cause: attemptEntries.cause };
+    }
     const attempts: OperationAttemptRecovery[] = [];
-    for (const entry of listEntries(fs, targetDir) ?? []) {
-      if (!entry.isDirectory) continue;
-      const attempt = readAttempt(fs, opsDir, requestId, targetId, entry.name);
-      if (attempt.kind === 'malformed') return attempt;
-      attempts.push(attempt.attempt);
+    if (attemptEntries.kind === 'ok') {
+      for (const entry of attemptEntries.entries) {
+        if (!entry.isDirectory) {
+          return {
+            kind: 'malformed',
+            record: path.join(targetDir, entry.name),
+            cause: 'unexpected target directory entry',
+          };
+        }
+        const attempt = readAttempt(
+          fs, opsDir, requestId, targetId, entry.name, request.resource,
+        );
+        if (attempt.kind === 'malformed') return attempt;
+        attempts.push(attempt.attempt);
+      }
     }
     targets.push({ targetId, attempts });
   }
@@ -751,7 +883,30 @@ export function readOperationRecovery(
   if (finalRead.kind === 'malformed') {
     return { kind: 'malformed', record: finalPath, cause: finalRead.cause };
   }
-  const final = finalRead.kind === 'ok' && finalRead.record.kind === 'final' ? finalRead.record : null;
+  if (finalRead.kind === 'none') return { kind: 'ok', request, targets, final: null };
+  if (finalRead.record.kind !== 'final') {
+    return { kind: 'malformed', record: finalPath, cause: 'record kind is not final' };
+  }
+  const final = finalRead.record;
+  if (final.requestId !== requestId) {
+    return { kind: 'malformed', record: finalPath, cause: 'final requestId does not match its path' };
+  }
+  if (!sameResource(final.resource, request.resource)) {
+    return {
+      kind: 'malformed',
+      record: finalPath,
+      cause: 'final resource does not match the request resource',
+    };
+  }
+  for (const target of final.targets) {
+    if (!targetIds.has(target.targetId)) {
+      return {
+        kind: 'malformed',
+        record: finalPath,
+        cause: `final target ${target.targetId} is not part of this request`,
+      };
+    }
+  }
   return { kind: 'ok', request, targets, final };
 }
 

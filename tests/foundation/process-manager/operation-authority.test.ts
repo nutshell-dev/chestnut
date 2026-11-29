@@ -23,10 +23,10 @@ const ACTOR_B = 'actor-b';
 const ACTOR_C = 'actor-c';
 const roots: string[] = [];
 
-function workspace(): { fs: NodeFileSystem; opsDir: string } {
+function workspace(): { fs: NodeFileSystem; opsDir: string; root: string } {
   const root = createTrackedTempDirSync('operation-authority-');
   roots.push(root);
-  return { fs: new NodeFileSystem({ baseDir: root }), opsDir: path.join(root, 'operations') };
+  return { fs: new NodeFileSystem({ baseDir: root }), opsDir: path.join(root, 'operations'), root };
 }
 
 function claim(
@@ -220,5 +220,131 @@ describe('PM lifecycle operation authority', () => {
     })).toMatchObject({ kind: 'blocked', stage: 'prepare' });
     expect(readOperationRecord(fileSystem, claimPath).kind).toBe('malformed');
     expect(fs.readFileSync(claimPath, 'utf8')).toBe('{broken');
+  });
+
+  it('reuses a durable completion instead of republishing it with a new timestamp', () => {
+    const { fs: fileSystem, opsDir } = workspace();
+    const first = claim(fileSystem, opsDir, ACTOR_A, 1);
+    expect(first.kind).toBe('claimed');
+    if (first.kind !== 'claimed') return;
+    const completionPath = getOperationCompletionPath(opsDir, 1);
+    const input = {
+      authority: first.authority,
+      actorRef: ACTOR_A,
+      evidenceId: 'step-1-durable',
+    };
+
+    expect(completeOperation(fileSystem, opsDir, input)).toEqual({
+      kind: 'completed',
+      evidenceId: `completion:${completionPath}`,
+    });
+    const originalBytes = fileSystem.readSync(completionPath);
+    expect(completeOperation(fileSystem, opsDir, input)).toEqual({
+      kind: 'completed',
+      evidenceId: `completion:${completionPath}`,
+    });
+    expect(fileSystem.readSync(completionPath)).toBe(originalBytes);
+
+    expect(completeOperation(fileSystem, opsDir, {
+      ...input,
+      evidenceId: 'different-evidence',
+    })).toMatchObject({ kind: 'lost' });
+    expect(fileSystem.readSync(completionPath)).toBe(originalBytes);
+  });
+
+  it('reports a visible completion with unknown durability and completes only after confirmation', () => {
+    const { fs: fileSystem, opsDir, root } = workspace();
+    const first = claim(fileSystem, opsDir, ACTOR_A, 1);
+    expect(first.kind).toBe('claimed');
+    if (first.kind !== 'claimed') return;
+
+    class CompletionSyncFaultFs extends NodeFileSystem {
+      override syncSync(target: string): void {
+        if (String(target).includes(`${path.sep}completions`)) {
+          throw Object.assign(new Error('synthetic completion fsync failure'), { code: 'EIO' });
+        }
+        super.syncSync(target);
+      }
+    }
+    const completionPath = getOperationCompletionPath(opsDir, 1);
+    const input = {
+      authority: first.authority,
+      actorRef: ACTOR_A,
+      evidenceId: 'step-1-durable',
+    };
+    const faulty = new CompletionSyncFaultFs({ baseDir: root });
+    expect(completeOperation(faulty, opsDir, input)).toMatchObject({
+      kind: 'blocked',
+      stage: 'sync',
+    });
+    expect(fileSystem.existsSync(completionPath)).toBe(true);
+    const visibleBytes = fileSystem.readSync(completionPath);
+
+    expect(completeOperation(fileSystem, opsDir, input)).toEqual({
+      kind: 'completed',
+      evidenceId: `completion:${completionPath}`,
+    });
+    expect(fileSystem.readSync(completionPath)).toBe(visibleBytes);
+  });
+
+  it('blocks claim reuse until the existing claim directory sync is confirmed', () => {
+    const { fs: fileSystem, opsDir, root } = workspace();
+    const first = claim(fileSystem, opsDir, ACTOR_A, 1);
+    expect(first.kind).toBe('claimed');
+    const claimPath = getOperationClaimPath(opsDir, 1);
+    const originalBytes = fileSystem.readSync(claimPath);
+
+    class ClaimSyncFaultFs extends NodeFileSystem {
+      override syncSync(target: string): void {
+        if (String(target).includes(`${path.sep}claims`)) {
+          throw Object.assign(new Error('synthetic claim fsync failure'), { code: 'EIO' });
+        }
+        super.syncSync(target);
+      }
+    }
+    const faulty = new ClaimSyncFaultFs({ baseDir: root });
+    expect(claimOperation(faulty, opsDir, {
+      requestId: REQUEST_ID,
+      sequence: 1,
+      actorRef: ACTOR_A,
+      previousCompletionDigest: null,
+    })).toMatchObject({ kind: 'blocked', stage: 'sync' });
+    expect(fileSystem.readSync(claimPath)).toBe(originalBytes);
+
+    expect(claim(fileSystem, opsDir, ACTOR_A, 1).kind).toBe('claimed');
+    expect(fileSystem.readSync(claimPath)).toBe(originalBytes);
+  });
+
+  it('cannot take over a completed sequence and rejects new claims during a takeover epoch', () => {
+    const { fs: fileSystem, opsDir } = workspace();
+    const first = claim(fileSystem, opsDir, ACTOR_A, 1);
+    expect(first.kind).toBe('claimed');
+    if (first.kind !== 'claimed') return;
+    expect(completeOperation(fileSystem, opsDir, {
+      authority: first.authority,
+      actorRef: ACTOR_A,
+      evidenceId: 'done',
+    }).kind).toBe('completed');
+    const completionPath = getOperationCompletionPath(opsDir, 1);
+    const completionBytes = fileSystem.readSync(completionPath);
+
+    expect(takeoverOperation(fileSystem, opsDir, {
+      requestId: REQUEST_ID,
+      sequence: 1,
+      actorRef: ACTOR_B,
+      previousActor: gone(ACTOR_A, 'gone-a'),
+    })).toMatchObject({ kind: 'blocked', stage: 'prepare' });
+    expect(fileSystem.readSync(completionPath)).toBe(completionBytes);
+
+    const second = workspace();
+    const active = claim(second.fs, second.opsDir, ACTOR_A, 1);
+    expect(active.kind).toBe('claimed');
+    expect(takeoverOperation(second.fs, second.opsDir, {
+      requestId: REQUEST_ID,
+      sequence: 1,
+      actorRef: ACTOR_B,
+      previousActor: gone(ACTOR_A, 'gone-a'),
+    }).kind).toBe('taken_over');
+    expect(claim(second.fs, second.opsDir, ACTOR_A, 1)).toMatchObject({ kind: 'lost' });
   });
 });
