@@ -4,11 +4,14 @@ import { beginTermination } from '../../../src/foundation/process-exec/index.js'
 import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import * as processObservation from '../../../src/foundation/process-exec/process-observation.js';
 import {
+  checkedTimeAdd,
   completeWith,
   createInitialState,
+  decideAfterObservation,
   decodeTerminationCheckpoint,
   encodeTerminationCheckpoint,
   enterWait,
+  isTerminationTime,
   prepareKill,
   prepareTerm,
   resolvePending,
@@ -173,6 +176,45 @@ describe('termination checkpoint schema', () => {
     for (const raw of [null, [], 'null', '[]', '{}', 'not json']) {
       expect(decodeTerminationCheckpoint(raw).kind).toBe('invalid');
     }
+  });
+});
+
+describe('termination time and counter boundaries', () => {
+  it('only produces representable absolute times', () => {
+    const max = 8_640_000_000_000_000;
+    expect(checkedTimeAdd(max - 10, 9)).toBe(max - 1);
+    expect(checkedTimeAdd(max - 10, 10)).toBe(max);
+    expect(checkedTimeAdd(max - 10, 11)).toBeUndefined();
+    expect(checkedTimeAdd(1_000_000, max)).toBeUndefined();
+    expect(checkedTimeAdd(Number.NaN, 1)).toBeUndefined();
+    expect(checkedTimeAdd(-1, 1)).toBeUndefined();
+    expect(checkedTimeAdd(1.5, 1)).toBeUndefined();
+    expect(checkedTimeAdd(1_000_000, -1)).toBeUndefined();
+    expect(isTerminationTime(max)).toBe(true);
+    expect(isTerminationTime(max + 1)).toBe(false);
+  });
+
+  it('blocks before overflowing TERM or KILL attempts', () => {
+    const exhaustedTerms: TerminationState = {
+      ...initial(),
+      termAttempts: Number.MAX_SAFE_INTEGER,
+    };
+    expect(decideAfterObservation(exhaustedTerms, 'alive', undefined, 0)).toMatchObject({
+      kind: 'blocked', reason: 'incomplete_data', detail: 'attempt_exhausted',
+    });
+    const waiting = waitTerm();
+    const exhaustedKills: TerminationState = {
+      ...waiting,
+      killAttempts: Number.MAX_SAFE_INTEGER,
+    };
+    expect(decideAfterObservation(
+      exhaustedKills,
+      'alive',
+      undefined,
+      waiting.graceDeadlineAtMs as number,
+    )).toMatchObject({
+      kind: 'blocked', reason: 'incomplete_data', detail: 'attempt_exhausted',
+    });
   });
 });
 

@@ -336,8 +336,41 @@ function invariant(condition: boolean, detail: string): asserts condition {
   if (!condition) throw new Error(`termination state invariant violated: ${detail}`);
 }
 
+/** Whether a sampled wall-clock value can be persisted or used in deadline math. */
+export function isTerminationTime(value: unknown): value is number {
+  return isTimestamp(value);
+}
+
+/**
+ * Checked absolute-time addition. Returns undefined when the sum cannot be
+ * represented by the checkpoint schema; callers must block before signalling
+ * instead of emitting an undecodable deadline.
+ */
+export function checkedTimeAdd(nowMs: number, durationMs: number): number | undefined {
+  if (!isTimestamp(nowMs) || !isSafeCount(durationMs)) return undefined;
+  const total = nowMs + durationMs;
+  return Number.isSafeInteger(total) && total >= 0 && total <= MAX_SAFE_TIME
+    ? total
+    : undefined;
+}
+
+export function sequenceLimitReached(state: TerminationState): boolean {
+  return state.sequence >= Number.MAX_SAFE_INTEGER;
+}
+
+export function attemptLimitReached(
+  state: TerminationState,
+  signal: TerminationSignal,
+): boolean {
+  return (signal === 'TERM' ? state.termAttempts : state.killAttempts)
+    >= Number.MAX_SAFE_INTEGER;
+}
+
 export function bumpSequence(state: TerminationState): TerminationState {
-  return { ...state, sequence: state.sequence + 1 };
+  const sequence = state.sequence + 1;
+  invariant(Number.isSafeInteger(sequence),
+    `sequence overflow at ${state.sequence}`);
+  return { ...state, sequence };
 }
 
 export function lastSendFact(state: TerminationState): TerminationSendFact | undefined {
@@ -353,6 +386,7 @@ export function prepareTerm(state: TerminationState): TerminationState {
   invariant(state.phase === 'initial' || state.phase === 'prepared_term',
     `prepareTerm from ${state.phase}`);
   const attempt = state.termAttempts + 1;
+  invariant(Number.isSafeInteger(attempt), `TERM attempt overflow at ${state.termAttempts}`);
   return {
     ...state,
     phase: 'prepared_term',
@@ -365,6 +399,7 @@ export function prepareKill(state: TerminationState): TerminationState {
   invariant(state.phase === 'wait_term' || state.phase === 'prepared_kill',
     `prepareKill from ${state.phase}`);
   const attempt = state.killAttempts + 1;
+  invariant(Number.isSafeInteger(attempt), `KILL attempt overflow at ${state.killAttempts}`);
   return {
     ...state,
     phase: 'prepared_kill',
@@ -389,17 +424,31 @@ export function resolvePending(
   };
 }
 
+export function enterWaitAt(
+  state: TerminationState,
+  deadlineAtMs: number,
+): TerminationState {
+  const last = lastSendFact(state);
+  invariant(last !== undefined && last.result === 'sent',
+    'enterWaitAt without a returned send');
+  invariant(isTimestamp(deadlineAtMs), 'enterWaitAt requires a representable deadline');
+  if (last.signal === 'TERM') {
+    invariant(state.phase === 'prepared_term', `TERM wait from ${state.phase}`);
+    return { ...state, phase: 'wait_term', graceDeadlineAtMs: deadlineAtMs };
+  }
+  invariant(state.phase === 'prepared_kill', `KILL wait from ${state.phase}`);
+  return { ...state, phase: 'wait_kill', confirmDeadlineAtMs: deadlineAtMs };
+}
+
 export function enterWait(state: TerminationState, nowMs: number): TerminationState {
   const last = lastSendFact(state);
   invariant(last !== undefined && last.result === 'sent',
     'enterWait without a returned send');
-  invariant(isTimestamp(nowMs), 'enterWait requires an absolute time');
-  if (last.signal === 'TERM') {
-    invariant(state.phase === 'prepared_term', `TERM wait from ${state.phase}`);
-    return { ...state, phase: 'wait_term', graceDeadlineAtMs: nowMs + state.timing.graceMs };
-  }
-  invariant(state.phase === 'prepared_kill', `KILL wait from ${state.phase}`);
-  return { ...state, phase: 'wait_kill', confirmDeadlineAtMs: nowMs + state.timing.confirmMs };
+  const duration = last.signal === 'TERM' ? state.timing.graceMs : state.timing.confirmMs;
+  const deadlineAtMs = checkedTimeAdd(nowMs, duration);
+  invariant(deadlineAtMs !== undefined,
+    `deadline ${nowMs}+${duration} is outside the representable range`);
+  return enterWaitAt(state, deadlineAtMs);
 }
 
 export function completeWith(
@@ -436,6 +485,7 @@ export type TerminationDecision =
       readonly kind: 'blocked';
       readonly state: TerminationState;
       readonly reason: ProcessUnavailableReason;
+      readonly detail?: string;
     };
 
 /**
@@ -458,13 +508,24 @@ export function decideAfterObservation(
   switch (state.phase) {
     case 'initial':
     case 'prepared_term':
+      if (attemptLimitReached(state, 'TERM')) {
+        return { kind: 'blocked', state, reason: 'incomplete_data', detail: 'attempt_exhausted' };
+      }
       return { kind: 'progress', state: prepareTerm(state), next: { kind: 'advance' } };
     case 'prepared_kill':
+      if (attemptLimitReached(state, 'KILL')) {
+        return { kind: 'blocked', state, reason: 'incomplete_data', detail: 'attempt_exhausted' };
+      }
       return { kind: 'progress', state: prepareKill(state), next: { kind: 'advance' } };
     case 'wait_term': {
       invariant(state.graceDeadlineAtMs !== null, 'wait_term requires a grace deadline');
       const atMs = state.graceDeadlineAtMs;
       if (nowMs >= atMs) {
+        if (attemptLimitReached(state, 'KILL')) {
+          return {
+            kind: 'blocked', state, reason: 'incomplete_data', detail: 'attempt_exhausted',
+          };
+        }
         return { kind: 'progress', state: prepareKill(state), next: { kind: 'advance' } };
       }
       return { kind: 'progress', state, next: { kind: 'wait', atMs } };
@@ -490,12 +551,14 @@ export function decideAfterObservation(
 export function decideAfterSend(
   state: TerminationState,
   result: 'sent' | 'esrch' | 'failed',
-  nowMs: number,
+  sentAtMs: number,
+  deadlineAtMs: number,
   reason?: ProcessUnavailableReason,
 ): TerminationDecision {
   const resolved = resolvePending(state, result);
   if (result === 'sent') {
-    const waiting = enterWait(resolved, nowMs);
+    invariant(isTimestamp(sentAtMs), 'sent send requires a valid observation time');
+    const waiting = enterWaitAt(resolved, deadlineAtMs);
     const atMs = waiting.phase === 'wait_term'
       ? waiting.graceDeadlineAtMs
       : waiting.confirmDeadlineAtMs;
