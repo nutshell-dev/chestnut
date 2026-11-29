@@ -11,15 +11,17 @@
  * further driving of that target.
  */
 import * as path from 'node:path';
-import { formatErr, newUuid } from '../node-utils/index.js';
+import { newUuid } from '../node-utils/index.js';
 import type { ProcessEvidence, ProcessRef } from '../process-exec/index.js';
 import {
   advanceTermination,
   beginTermination,
+  encodeProcessEvidence,
   type TerminationCheckpoint,
   type TerminationStep,
   type TerminationTiming,
 } from '../process-exec/index.js';
+import { isFileNotFound } from '../fs/index.js';
 import { DAEMON_SHUTDOWN_GRACE_MS, PROCESS_STOP_POLL_INTERVAL_MS, SIGKILL_DEAD_VERIFY_GRACE_MS } from './constants.js';
 import {
   getActiveDir,
@@ -40,9 +42,9 @@ import {
   type OperationResourceIdentity,
   type OperationStepReturnKind,
 } from './operation-records.js';
-import { decodeProcessFact } from './process-facts.js';
+import { decodeProcessFact, readPersistentPidFact } from './process-facts.js';
 import { PROCESS_DIR_NAME } from './paths.js';
-import type { DaemonDir, ProcessManagerContext, ProcessPidRecord } from './types.js';
+import type { DaemonDir, ProcessManagerContext } from './types.js';
 
 const RECONCILE_ACTOR = 'pm-owned-disposition';
 const RETIRED_DIR = 'retired';
@@ -65,9 +67,24 @@ export interface OwnedDispositionTarget {
   readonly ownershipEvidenceId: string;
 }
 
+export interface DispositionProblem {
+  readonly source: string;
+  readonly reason:
+    | 'root_missing'
+    | 'list_failed'
+    | 'retired_not_directory'
+    | 'generation_read_failed'
+    | 'generation_malformed'
+    | 'pid_missing'
+    | 'pid_mismatch'
+    | 'pid_read_failed';
+  readonly evidenceId: string;
+  readonly evidence: ProcessEvidence;
+}
+
 export interface OwnedTargets {
   readonly targets: readonly OwnedDispositionTarget[];
-  readonly malformed: readonly string[];
+  readonly problems: readonly DispositionProblem[];
 }
 
 export type DispositionTargetOutcome = 'gone' | 'still_alive' | 'unknown' | 'foreign';
@@ -83,6 +100,7 @@ export interface DispositionReceipt {
   readonly requestId: string;
   readonly summary: string;
   readonly targets: readonly DispositionTargetResult[];
+  readonly problems?: readonly DispositionProblem[];
 }
 
 export interface ReconcileOptions {
@@ -93,45 +111,71 @@ export interface ReconcileOptions {
   readonly selection?: 'retired' | 'all';
 }
 
-function isPidRecord(value: unknown): value is ProcessPidRecord {
-  if (typeof value !== 'object' || value === null) return false;
-  const record = value as Partial<ProcessPidRecord>;
-  return record.schema_version === 1
-    && typeof record.generation_id === 'string' && record.generation_id.length > 0
-    && typeof record.pid === 'number' && Number.isSafeInteger(record.pid) && record.pid > 0
-    && (record.process_ref === undefined || typeof record.process_ref === 'string')
-    && (record.start_time === undefined || typeof record.start_time === 'string')
-    && typeof record.created_at === 'string';
+function candidateProblem(
+  source: string,
+  reason: DispositionProblem['reason'],
+  evidence: ProcessEvidence,
+): DispositionProblem {
+  return {
+    source,
+    reason,
+    evidenceId: `candidate:${source}:${reason}`,
+    evidence,
+  };
 }
 
-function readPidRecord(ctx: ProcessManagerContext, dir: string): ProcessPidRecord | undefined {
-  try {
-    const parsed: unknown = JSON.parse(ctx.fs.readSync(path.join(dir, PID_FILE)));
-    return isPidRecord(parsed) ? parsed : undefined;
-  } catch (error) {
-    // silent: missing or malformed pid facts are surfaced as malformed target evidence.
-    void error;
-    return undefined;
+function readProblem(
+  source: string,
+  reason: DispositionProblem['reason'],
+  detail: unknown,
+): DispositionProblem {
+  return candidateProblem(source, reason, encodeProcessEvidence(Date.now(), [{
+    operation: 'candidate_read', outcome: reason, source, detail,
+  }]));
+}
+
+function generationProblem(
+  generationId: string,
+  generation: ReturnType<typeof inspectRetiredGeneration>,
+): DispositionProblem {
+  if (generation.status === 'malformed') {
+    return readProblem(
+      `retired:${generationId}`,
+      generation.source === 'read' ? 'generation_read_failed' : 'generation_malformed',
+      generation.cause,
+    );
   }
+  return readProblem(
+    `retired:${generationId}`,
+    'generation_malformed',
+    generation.status === 'none' ? 'generation_missing' : 'generation_identity_mismatch',
+  );
 }
 
 function activeTarget(
   ctx: ProcessManagerContext,
   daemonDir: DaemonDir,
-  malformed: string[],
+  problems: DispositionProblem[],
 ): OwnedDispositionTarget | undefined {
   const active = inspectActive(ctx, daemonDir);
   if (active.status === 'none') return undefined;
   if (active.status === 'malformed') {
-    malformed.push(`active:${formatErr(active.cause)}`);
+    problems.push(readProblem('active:generation', 'generation_malformed', active.cause));
     return undefined;
   }
-  const pid = readPidRecord(ctx, getActiveDir(daemonDir));
-  if (pid === undefined || pid.generation_id !== active.record.generation_id) {
-    malformed.push(`active-pid:${active.record.generation_id}`);
+  const pidPath = path.join(getActiveDir(daemonDir), PID_FILE);
+  const pid = readPersistentPidFact(ctx, pidPath);
+  if (pid.kind !== 'ok') {
+    problems.push(pid.kind === 'missing'
+      ? readProblem(pidPath, 'pid_missing', active.record.generation_id)
+      : readProblem(pidPath, 'pid_read_failed', { stage: pid.stage, evidence: pid.evidence }));
     return undefined;
   }
-  const decoded = decodeProcessFact(pid);
+  if (pid.record.generation_id !== active.record.generation_id) {
+    problems.push(readProblem(pidPath, 'pid_mismatch', active.record.generation_id));
+    return undefined;
+  }
+  const decoded = decodeProcessFact(pid.record);
   return {
     targetId: active.record.generation_id,
     generationId: active.record.generation_id,
@@ -144,15 +188,30 @@ function activeTarget(
 function retiredTargets(
   ctx: ProcessManagerContext,
   daemonDir: DaemonDir,
-  malformed: string[],
+  problems: DispositionProblem[],
 ): OwnedDispositionTarget[] {
   const retiredRoot = path.join(daemonDir, 'status', PROCESS_DIR_NAME, RETIRED_DIR);
   let entries;
   try {
     entries = ctx.fs.listSync(retiredRoot, { includeDirs: true });
   } catch (error) {
-    // silent: an absent retired root means this resource never retired a generation.
-    void error;
+    // E01: only a provable absent optional directory under a live resource root
+    // is an empty candidate set. Every other outcome keeps its source and cause.
+    if (!isFileNotFound(error)) {
+      problems.push(readProblem(retiredRoot, 'list_failed', error));
+      return [];
+    }
+    // NodeFileSystem reports both ENOENT and non-directories as
+    // FileNotFoundError; a missing root or a non-directory path is unknown,
+    // never "no owned targets".
+    if (!ctx.fs.existsSync(daemonDir)) {
+      problems.push(readProblem(daemonDir, 'root_missing', error));
+      return [];
+    }
+    if (ctx.fs.existsSync(retiredRoot)) {
+      problems.push(readProblem(retiredRoot, 'retired_not_directory', error));
+      return [];
+    }
     return [];
   }
   const targets: OwnedDispositionTarget[] = [];
@@ -161,15 +220,22 @@ function retiredTargets(
     const generationDir = getRetiredDirFor(daemonDir, entry.name);
     const generation = inspectRetiredGeneration(ctx, daemonDir, entry.name);
     if (generation.status !== 'ok' || generation.record.generation_id !== entry.name) {
-      malformed.push(`retired:${entry.name}`);
+      problems.push(generationProblem(entry.name, generation));
       continue;
     }
-    const pid = readPidRecord(ctx, generationDir);
-    if (pid === undefined || pid.generation_id !== entry.name) {
-      malformed.push(`retired-pid:${entry.name}`);
+    const pidPath = path.join(generationDir, PID_FILE);
+    const pid = readPersistentPidFact(ctx, pidPath);
+    if (pid.kind !== 'ok') {
+      problems.push(pid.kind === 'missing'
+        ? readProblem(pidPath, 'pid_missing', entry.name)
+        : readProblem(pidPath, 'pid_read_failed', { stage: pid.stage, evidence: pid.evidence }));
       continue;
     }
-    const decoded = decodeProcessFact(pid);
+    if (pid.record.generation_id !== entry.name) {
+      problems.push(readProblem(pidPath, 'pid_mismatch', entry.name));
+      continue;
+    }
+    const decoded = decodeProcessFact(pid.record);
     targets.push({
       targetId: entry.name,
       generationId: entry.name,
@@ -191,14 +257,14 @@ export function collectOwnedDispositionTargets(
   daemonDir: DaemonDir,
   selection: 'retired' | 'all' = 'all',
 ): OwnedTargets {
-  const malformed: string[] = [];
+  const problems: DispositionProblem[] = [];
   const targets: OwnedDispositionTarget[] = [];
   if (selection === 'all') {
-    const active = activeTarget(ctx, daemonDir, malformed);
+    const active = activeTarget(ctx, daemonDir, problems);
     if (active !== undefined) targets.push(active);
   }
-  targets.push(...retiredTargets(ctx, daemonDir, malformed));
-  return { targets, malformed };
+  targets.push(...retiredTargets(ctx, daemonDir, problems));
+  return { targets, problems };
 }
 
 function timingFrom(options: ReconcileOptions): DispositionTiming {
@@ -351,13 +417,30 @@ export async function reconcileOwnedProcesses(
   const collected = collectOwnedDispositionTargets(ctx, daemonDir, options.selection ?? 'all');
   const resource: OperationResourceIdentity = { daemonDir, incarnationId: requestId };
   const targets: DispositionTargetResult[] = [];
-  if (collected.malformed.length > 0) {
-    for (const malformed of collected.malformed) {
-      targets.push({ generationId: malformed, outcome: 'unknown', evidenceId: `malformed:${malformed}` });
+
+  if (collected.problems.length > 0) {
+    // A failed candidate read means the selection is incomplete: no new signal
+    // may be driven. Already-read targets are preserved as not-started facts,
+    // not reset into "no targets".
+    for (const target of collected.targets) {
+      targets.push({
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `not_started:candidate_read_failed:${target.generationId}`,
+      });
     }
+    return {
+      kind: 'blocked',
+      requestId,
+      summary: `candidate read failed: ${
+        collected.problems.map(problem => `${problem.source}=${problem.reason}`).join(', ')
+      }`,
+      targets,
+      problems: collected.problems,
+    };
   }
 
-  if (collected.targets.length === 0 && collected.malformed.length === 0) {
+  if (collected.targets.length === 0) {
     return {
       kind: 'complete',
       requestId,

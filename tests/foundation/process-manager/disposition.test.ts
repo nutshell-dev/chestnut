@@ -157,7 +157,7 @@ describe('phase 2280 B05: owned disposition', () => {
     expect(retired.targets.map(target => target.generationId).sort())
       .toEqual(['gen-retired-a', 'gen-retired-legacy']);
     expect(retired.targets.every(target => target.location === 'retired')).toBe(true);
-    expect(retired.malformed).toEqual([]);
+    expect(retired.problems).toEqual([]);
 
     await writeActiveGeneration(workspace, 'gen-active', 4104);
     const all = collectOwnedDispositionTargets(workspace.ctx, workspace.daemonDir, 'all');
@@ -319,5 +319,187 @@ describe('phase 2280 B05: owned disposition', () => {
       receipt.requestId,
     ))).toBe(false);
     expect(workspace.nodeFs.existsSync(getRetiredDirFor(workspace.daemonDir, 'gen-active'))).toBe(false);
+  });
+
+  it.each([
+    ['EACCES', 'permission denied'],
+    ['EIO', 'synthetic io failure'],
+    ['ENOTDIR', 'not a directory'],
+  ] as const)('blocks on candidate list failure %s and preserves the original source and error', async (code, message) => {
+    const workspace = await makeWorkspace(`candidate-${code.toLowerCase()}`);
+    class ListFaultFs extends NodeFileSystem {
+      override listSync(
+        target: string,
+        options?: Parameters<NodeFileSystem['listSync']>[1],
+      ): ReturnType<NodeFileSystem['listSync']> {
+        if (String(target).includes(`${path.sep}retired`)) {
+          throw Object.assign(new Error(message), {
+            code,
+            path: String(target),
+          });
+        }
+        return super.listSync(target, options);
+      }
+    }
+    const faultFs = new ListFaultFs({ baseDir: workspace.tempDir });
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(
+      { fs: faultFs, audit: workspace.ctx.audit },
+      workspace.daemonDir,
+      {
+        cause: 'spawn_cleanup',
+        selection: 'retired',
+        adapters: { begin },
+      },
+    );
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.targets).toEqual([]);
+    expect(receipt.problems).toHaveLength(1);
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'list_failed',
+      source: expect.stringContaining('retired'),
+      evidenceId: expect.stringContaining('candidate:'),
+    });
+    expect(JSON.stringify(receipt.problems?.[0].evidence)).toContain(code);
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('treats a missing resource root as unknown instead of an empty candidate set', async () => {
+    const workspace = await makeWorkspace('root-missing');
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(workspace.ctx, workspace.daemonDir, {
+      cause: 'requested_stop',
+      adapters: { begin },
+    });
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.problems).toHaveLength(1);
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'root_missing',
+      source: workspace.daemonDir,
+    });
+    expect(receipt.targets).toEqual([]);
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('reports a retired path that is not a directory as unknown', async () => {
+    const workspace = await makeWorkspace('retired-file');
+    const retiredRoot = path.dirname(getRetiredDirFor(workspace.daemonDir, 'placeholder'));
+    await fsPromises.mkdir(path.dirname(retiredRoot), { recursive: true });
+    await fsPromises.writeFile(retiredRoot, 'not a directory', 'utf8');
+
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(workspace.ctx, workspace.daemonDir, {
+      cause: 'spawn_cleanup',
+      selection: 'retired',
+      adapters: { begin },
+    });
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'retired_not_directory',
+      source: retiredRoot,
+    });
+    expect(begin).not.toHaveBeenCalled();
+  });
+
+  it('reports an unreadable pid fact as unknown without sending a signal', async () => {
+    const workspace = await makeWorkspace('pid-malformed');
+    const ref = makeProcessRefCaptureForTest(4801, 'Tue Nov 10 13:27:59 2026').value;
+    await retireOwnedGeneration(workspace, 'gen-bad-pid', 4801, ref);
+    const pidPath = path.join(getRetiredDirFor(workspace.daemonDir, 'gen-bad-pid'), PID_FILE);
+    await fsPromises.writeFile(pidPath, '{not-json', 'utf8');
+
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(workspace.ctx, workspace.daemonDir, {
+      cause: 'spawn_cleanup',
+      selection: 'retired',
+      adapters: { begin },
+    });
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.problems?.[0]).toMatchObject({ reason: 'pid_read_failed', source: pidPath });
+    expect(JSON.stringify(receipt.problems?.[0].evidence)).toContain('parse_failed');
+    expect(receipt.targets).toEqual([]);
+    expect(begin).not.toHaveBeenCalled();
+    expect(workspace.nodeFs.readSync(pidPath)).toBe('{not-json');
+  });
+
+  it('keeps a valid target untouched while another generation read fails with EIO', async () => {
+    const workspace = await makeWorkspace('candidate-eio-partial');
+    const ref = makeProcessRefCaptureForTest(4751, 'Tue Nov 10 13:27:59 2026').value;
+    await retireOwnedGeneration(workspace, 'gen-valid-a', 4751, ref);
+    const validPidPath = path.join(
+      getRetiredDirFor(workspace.daemonDir, 'gen-valid-a'),
+      PID_FILE,
+    );
+    const beforeBytes = workspace.nodeFs.readSync(validPidPath);
+
+    const brokenDir = getRetiredDirFor(workspace.daemonDir, 'gen-broken-b');
+    await fsPromises.mkdir(brokenDir, { recursive: true });
+    await fsPromises.writeFile(path.join(brokenDir, GENERATION_FILE), '{}', 'utf8');
+
+    class GenerationReadFaultFs extends NodeFileSystem {
+      override readSync(relativePath: string): string {
+        if (String(relativePath).includes('gen-broken-b')
+          && String(relativePath).endsWith(GENERATION_FILE)) {
+          throw Object.assign(new Error('synthetic EIO'), {
+            code: 'EIO',
+            path: String(relativePath),
+          });
+        }
+        return super.readSync(relativePath);
+      }
+    }
+    const faultFs = new GenerationReadFaultFs({ baseDir: workspace.tempDir });
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(
+      { fs: faultFs, audit: workspace.ctx.audit },
+      workspace.daemonDir,
+      { cause: 'spawn_cleanup', selection: 'retired', adapters: { begin } },
+    );
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'generation_read_failed',
+      source: expect.stringContaining('gen-broken-b'),
+    });
+    expect(JSON.stringify(receipt.problems?.[0].evidence)).toContain('EIO');
+    expect(receipt.targets.find(target => target.generationId === 'gen-valid-a'))
+      .toMatchObject({ outcome: 'unknown', evidenceId: expect.stringContaining('not_started') });
+    expect(begin).not.toHaveBeenCalled();
+    expect(workspace.nodeFs.readSync(validPidPath)).toBe(beforeBytes);
+  });
+
+  it('keeps a valid target untouched while another candidate is malformed', async () => {
+    const workspace = await makeWorkspace('candidate-partial');
+    const ref = makeProcessRefCaptureForTest(4701, 'Tue Nov 10 13:27:59 2026').value;
+    await retireOwnedGeneration(workspace, 'gen-valid', 4701, ref);
+    const validPidPath = path.join(
+      getRetiredDirFor(workspace.daemonDir, 'gen-valid'),
+      PID_FILE,
+    );
+    const beforeBytes = workspace.nodeFs.readSync(validPidPath);
+
+    const brokenDir = getRetiredDirFor(workspace.daemonDir, 'gen-broken');
+    await fsPromises.mkdir(brokenDir, { recursive: true });
+
+    const begin = vi.fn();
+    const receipt = await reconcileOwnedProcesses(workspace.ctx, workspace.daemonDir, {
+      cause: 'spawn_cleanup',
+      selection: 'retired',
+      adapters: { begin },
+    });
+
+    expect(receipt.kind).toBe('blocked');
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'generation_malformed',
+      source: expect.stringContaining('gen-broken'),
+    });
+    expect(receipt.targets.find(target => target.generationId === 'gen-valid'))
+      .toMatchObject({ outcome: 'unknown', evidenceId: expect.stringContaining('not_started') });
+    expect(begin).not.toHaveBeenCalled();
+    expect(workspace.nodeFs.readSync(validPidPath)).toBe(beforeBytes);
   });
 });

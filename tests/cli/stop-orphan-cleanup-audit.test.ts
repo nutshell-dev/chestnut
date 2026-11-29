@@ -175,6 +175,43 @@ describe('stop — owner-based daemon disposition', () => {
     expect(mockReconcile).toHaveBeenCalledTimes(1);
   });
 
+  it('surfaces structured candidate-read evidence from the owner receipt', async () => {
+    const source = '/tmp/test/claws/claw-a/status/process/retired';
+    mockReconcile.mockResolvedValue({
+      kind: 'blocked',
+      requestId: 'request-2',
+      summary: `candidate read failed: ${source}=list_failed`,
+      targets: [],
+      problems: [{
+        source,
+        reason: 'list_failed',
+        evidenceId: `candidate:${source}:list_failed`,
+        evidence: {
+          version: 1,
+          atMs: 1,
+          facts: [{
+            operation: 'candidate_read',
+            outcome: 'list_failed',
+            source,
+            detail: { code: 'EACCES', syscall: 'stat', path: source },
+          }],
+        },
+      }],
+    });
+
+    await expect(stopAllCommand(stopDeps)).rejects.toThrow(
+      /owner disposition blocked for claw-a: candidate read failed: .*retired=list_failed/,
+    );
+    const blockedEvents = mockAuditState.events.filter(
+      event => event[0] === 'cli_daemon_stop' && event.includes('owner_disposition=blocked'),
+    );
+    expect(blockedEvents).toHaveLength(1);
+    expect(blockedEvents[0]).toEqual(expect.arrayContaining([
+      `sources=${source}:list_failed`,
+      expect.stringContaining('EACCES'),
+    ]));
+  });
+
   it('continues claw stop and reconcile when Motion fails', async () => {
     mockMotionStop.mockResolvedValue({
       kind: 'failed', stage: 'signal', reason: 'motion unavailable',

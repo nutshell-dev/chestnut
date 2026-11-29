@@ -45,9 +45,12 @@ describe('phase 2280 B05: public lifecycle mutations are owner-record constraine
 
     const receipt = await manager.reconcileProcesses(daemonDir, { cause: 'requested_stop' });
     expect(receipt).toMatchObject({
-      kind: 'complete',
+      kind: 'blocked',
       targets: [],
-      summary: 'no owned targets',
+    });
+    expect(receipt.problems?.[0]).toMatchObject({
+      reason: 'root_missing',
+      source: daemonDir,
     });
     expect(nodeFs.existsSync(`${daemonDir}/status/process/spawning`)).toBe(false);
     expect(nodeFs.existsSync(`${daemonDir}/status/process/active`)).toBe(false);
