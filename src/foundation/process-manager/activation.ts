@@ -25,6 +25,7 @@ import {
 import type { ProcessManagerContext, DaemonDir } from './types.js';
 import type { ProcessRef, ProcessStartTime } from '../process-exec/index.js';
 import { observeProcessFact } from './process-facts.js';
+import { readChildArrival } from './child-admission.js';
 
 /** 激活失败阶段（typed 分类，与既有 reason 文案并存——caller 不做语义展开）。 */
 export type ChildActivationStage =
@@ -34,6 +35,8 @@ export type ChildActivationStage =
   | 'spawning_pid_not_found'
   | 'pid_mismatch'
   | 'start_time_mismatch'
+  | 'arrival_missing'
+  | 'arrival_mismatch'
   | 'stop_intent'
   | 'business_fact_write_failed'
   | 'ready_write_failed'
@@ -52,6 +55,12 @@ export interface ChildActivationInput {
   readonly startTime: ProcessStartTime | undefined;
   /** Opaque current-process identity captured through ProcessExec. */
   readonly processRef?: ProcessRef;
+  /**
+   * Phase 2280 B03: explicit admission fact published before business assembly.
+   * When present, activation verifies the immutable arrival instead of trusting
+   * a freshly scanned identity.
+   */
+  readonly admission?: { readonly identityDigest: string; readonly evidenceId: string };
   /**
    * Phase 1927 Step C：opaque 业务事实（PM 不解析不解释；业务 owner 的
    * ready 伴随事实，如 motion 已消费的 LLM 配置身份摘要）。写于 ready 事实
@@ -93,6 +102,24 @@ export async function activateChildGeneration(
   }
   if (persistedIdentity.kind !== 'alive') {
     return { kind: 'failed', stage: 'start_time_mismatch', reason: 'spawning process identity mismatch' };
+  }
+  if (input.admission !== undefined) {
+    const arrival = readChildArrival(ctx, daemonDir, generationId, input.admission.identityDigest);
+    if (arrival.kind !== 'ok') {
+      return {
+        kind: 'failed',
+        stage: 'arrival_missing',
+        reason: `child arrival is not readable: ${arrival.kind === 'malformed' ? String(arrival.cause) : 'missing'}`,
+      };
+    }
+    if (arrival.record.pid !== pid
+      || (input.processRef !== undefined && arrival.record.processRef !== input.processRef)) {
+      return {
+        kind: 'failed',
+        stage: 'arrival_mismatch',
+        reason: 'child arrival identity does not match activation',
+      };
+    }
   }
   // Step F barrier：child 在写 ready / activate 前检查是否有绑定本 generation 的 stop intent。
   if (hasStopIntentForGeneration(ctx, daemonDir, generationId)) {

@@ -29,6 +29,8 @@ import {
   type ProcessGenerationRecord,
 } from '../../../src/foundation/process-manager/generation.js';
 import { activateChildGeneration } from '../../../src/foundation/process-manager/index.js';
+import { registerChildArrival } from '../../../src/foundation/process-manager/child-admission.js';
+import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
 
@@ -324,5 +326,60 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
     });
     expect(outcome.kind).toBe('activated');
     expect(inspectBusinessFact(ctx, daemonDir, 'gen-other').status).toBe('none');
+  });
+
+  it('v2 admission：写 ready/activate 前核验已发布的 arrival 事实', async () => {
+    const record = await makeSpawning('gen-admitted');
+    const processRef = 'child-ref-admitted' as unknown as ProcessRef;
+    const registered = await registerChildArrival(ctx, daemonDir, {
+      generationId: record.generation_id,
+      pid: CHILD_PID,
+      processRef,
+    });
+    expect(registered.kind).toBe('registered');
+    if (registered.kind !== 'registered') return;
+
+    const outcome = await activateChildGeneration(ctx, daemonDir, {
+      generationId: record.generation_id,
+      pid: CHILD_PID,
+      startTime: undefined,
+      admission: { identityDigest: registered.identityDigest, evidenceId: registered.evidenceId },
+    });
+    expect(outcome.kind).toBe('activated');
+    expect(exists(path.join(getActiveDir(daemonDir), READY_FILE))).toBe(true);
+  });
+
+  it('v2 admission：缺失 arrival 时失败且不写 ready/不迁 active', async () => {
+    const record = await makeSpawning('gen-unadmitted');
+    const outcome = await activateChildGeneration(ctx, daemonDir, {
+      generationId: record.generation_id,
+      pid: CHILD_PID,
+      startTime: undefined,
+      admission: { identityDigest: '0'.repeat(64), evidenceId: 'arrival:missing' },
+    });
+    expect(outcome).toMatchObject({ kind: 'failed', stage: 'arrival_missing' });
+    expect(exists(path.join(getSpawningDir(daemonDir), READY_FILE))).toBe(false);
+    expect(exists(getActiveDir(daemonDir))).toBe(false);
+  });
+
+  it('v2 admission：arrival 的 pid 与激活身份不一致时失败', async () => {
+    const record = await makeSpawning('gen-arrival-mismatch');
+    const processRef = 'child-ref-mismatch' as unknown as ProcessRef;
+    const registered = await registerChildArrival(ctx, daemonDir, {
+      generationId: record.generation_id,
+      pid: CHILD_PID + 1,
+      processRef,
+    });
+    expect(registered.kind).toBe('registered');
+    if (registered.kind !== 'registered') return;
+
+    const outcome = await activateChildGeneration(ctx, daemonDir, {
+      generationId: record.generation_id,
+      pid: CHILD_PID,
+      startTime: undefined,
+      admission: { identityDigest: registered.identityDigest, evidenceId: registered.evidenceId },
+    });
+    expect(outcome).toMatchObject({ kind: 'failed', stage: 'arrival_mismatch' });
+    expect(exists(path.join(getSpawningDir(daemonDir), READY_FILE))).toBe(false);
   });
 });
