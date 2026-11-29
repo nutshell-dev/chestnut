@@ -403,6 +403,9 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/utils/vitest-worker-cap.integration.test.ts',
   // Phase 2223 Step D: real cost samples must report resolved project worker facts.
   'tests/utils/test-cost-workers.integration.test.ts',
+  // Phase 2280 D03: real dual-workspace owner disposition with fixture sentinels.
+  // Runs only in the dedicated CI isolation job (CHESTNUT_ISOLATION_JOB).
+  'tests/cli/process-workspace-isolation.integration.test.ts',
 ];
 
 /**

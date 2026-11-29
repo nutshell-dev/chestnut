@@ -6,10 +6,9 @@
  * is a complete staging write, a no-replace link and a parent-directory sync.
  * L1 checkpoints and evidence stay opaque raw values.
  */
-import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { isFileNotFound, type FileSystem } from '../foundation/fs/index.js';
-import { newUuid } from '../foundation/node-utils/index.js';
+import { newUuid, sha256Hex } from '../foundation/node-utils/index.js';
 import { WATCHDOG_PATHS } from './layout.js';
 
 const RECORD_VERSION = 1;
@@ -236,7 +235,7 @@ function sortValue(value: unknown): unknown {
 }
 
 export function digestWatchdogRecord(content: string): string {
-  return `${DIGEST_PREFIX}${createHash('sha256').update(content, 'utf8').digest('hex')}`;
+  return `${DIGEST_PREFIX}${sha256Hex(content)}`;
 }
 
 export function getWatchdogOperationsDir(): string {

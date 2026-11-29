@@ -295,10 +295,16 @@ describe('CI workflow runs-on + setup-node cache invariant (phase 643)', () => {
       // Phase 2140: only the dedicated real Windows host-script evidence job may
       // use a non-Linux runner. Remove that exact job header before the ratchet;
       // any additional Windows job or a changed runs-on value remains an offender.
-      const text = rawText.replace(
-        '  windows-host-scripts:\n    runs-on: windows-latest\n',
-        '',
-      );
+      const text = rawText
+        .replace('  windows-host-scripts:\n    runs-on: windows-latest\n', '')
+        // Phase 2280 D03: the dedicated real-signal isolation job is the only
+        // matrix job; its matrix explicitly includes ubuntu-latest (checked below).
+        .replace('    runs-on: ${{ matrix.os }}\n', '');
+      if (f === 'ci.yml') {
+        const isolationJob = rawText.match(/process-workspace-isolation:[\s\S]*?\n  \w/);
+        expect(isolationJob?.[0]).toContain('ubuntu-latest');
+        expect(isolationJob?.[0]).toContain('macos-latest');
+      }
       let m: RegExpExecArray | null;
       while ((m = runsOnRe.exec(text)) !== null) {
         if (m[1] !== 'ubuntu-latest' && !crossPlatformAcceptance.get(f)?.has(m[1])) {
