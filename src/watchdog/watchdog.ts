@@ -528,6 +528,7 @@ async function attemptMotionRestart(
  */
 export async function runWatchdogLoop(
   fsFactory: (baseDir: string) => FileSystem,
+  processDeps?: WatchdogProcessDeps,
 ): Promise<void> {
   log(fsFactory, '[watchdog] Daemon starting...');
 
@@ -629,6 +630,7 @@ export async function runWatchdogLoop(
         ownerToken: currentOwnership!.ownerToken,
         pid: currentOwnership!.pid,
       },
+      processDeps,
     );
     if (runtimeAuthority.kind !== 'owned') {
       auditWriter.write(

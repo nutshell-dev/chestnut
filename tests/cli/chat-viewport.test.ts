@@ -75,12 +75,14 @@ describe('chat-viewport Phase 72', () => {
   describe('Step 6: daemon 死亡时 flush buffer', () => {
     it('daemon 死亡处理应调用 turnTracker.abort()', () => {
       // 找到 daemon 死亡处理逻辑
+      // Phase 2280 C05: the lifecycle projection handler owns abort on recovery.
       const daemonDeadSection = sourceCode.slice(
-        sourceCode.indexOf('// 进程不存在'),
-        sourceCode.indexOf("appendOutput('\\x1b[31m', '✗ Daemon 已停止')")
+        sourceCode.indexOf('const onDaemonLifecycle'),
+        sourceCode.indexOf('const daemonLivenessWatcher'),
       );
-      
+
       expect(daemonDeadSection).toContain('turnTracker.abort()');
+      expect(daemonDeadSection).toContain("presentation.key === 'recovering'");
     });
 
     it('cleanupUI 应包含 flushStreaming 和 flushThinking，且 flush 在 clearPreview 之前', () => {

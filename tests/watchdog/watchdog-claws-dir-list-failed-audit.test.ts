@@ -27,6 +27,7 @@ import {
   clawsSupervisionStateAPI,
 } from '../../src/watchdog/watchdog-context.js';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
+import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 import { saveWatchdogState } from '../../src/watchdog/watchdog-state.js';
 import { WATCHDOG_PATHS } from '../../src/watchdog/layout.js';
 
@@ -126,6 +127,7 @@ describe('watchdog claws dir listSync audit + recovery (phase 149)', () => {
       isAlive: vi.fn().mockReturnValue(true),
       spawn: vi.fn().mockResolvedValue(9999),
       stop: vi.fn().mockResolvedValue(undefined),
+      inspectLifecycle: vi.fn(() => lifecycleForLiveness(aliveLiveness())),
     } as unknown as import('../../src/foundation/process-manager/index.js').ProcessManager;
     vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
 
@@ -150,7 +152,7 @@ describe('watchdog claws dir listSync audit + recovery (phase 149)', () => {
       }
     });
     try {
-      await runWatchdogLoop(fsFactory);
+      await runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
     } catch {
       // process.exit mock may throw — expected only after the final timer fired.
     }

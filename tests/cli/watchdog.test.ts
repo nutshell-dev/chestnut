@@ -118,6 +118,7 @@ import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { aliveLiveness, deadLiveness } from '../helpers/liveness-fixtures.js';
+import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
@@ -550,6 +551,9 @@ describe('runWatchdogLoop', () => {
       isAlive: vi.fn().mockReturnValue(false),
       spawn: vi.fn().mockResolvedValue(9999),
       stop: vi.fn().mockResolvedValue(undefined),
+      // Phase 2280 C04: supervision consumes the structured lifecycle projection.
+      inspectLifecycle: vi.fn((_dir: string) =>
+        lifecycleForLiveness(vi.mocked(mockPm.liveness)())),
     } as unknown as ProcessManager;
     vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
 
@@ -576,7 +580,7 @@ describe('runWatchdogLoop', () => {
       exitSpy.mockRestore();
     });
     try {
-      await runWatchdogLoop(fsFactory);
+      await runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
     } catch {
       // process.exit mock may throw — expected
     }

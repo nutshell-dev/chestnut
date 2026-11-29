@@ -17,6 +17,7 @@ import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { setTimeout as setTimeoutP } from 'timers/promises';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
+import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 
 vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
@@ -86,6 +87,7 @@ describe('watchdog-shutdown-guard', () => {
         isAlive: vi.fn().mockReturnValue(true),
         spawn: vi.fn().mockResolvedValue(9999),
         stop: vi.fn().mockResolvedValue(undefined),
+        inspectLifecycle: vi.fn(() => lifecycleForLiveness(aliveLiveness())),
       } as unknown as import('../../src/foundation/process-manager/index.js').ProcessManager;
       vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
 
@@ -107,7 +109,7 @@ describe('watchdog-shutdown-guard', () => {
         exitSpy.mockRestore();
       });
       try {
-        await runWatchdogLoop(fsFactory);
+        await runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
       } catch {
         // process.exit mock may throw — expected
       }
@@ -158,6 +160,7 @@ describe('handler-idempotent-install', () => {
         isAlive: vi.fn().mockReturnValue(true),
         spawn: vi.fn().mockResolvedValue(9999),
         stop: vi.fn().mockResolvedValue(undefined),
+        inspectLifecycle: vi.fn(() => lifecycleForLiveness(aliveLiveness())),
       } as unknown as import('../../src/foundation/process-manager/index.js').ProcessManager;
       vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
 
@@ -179,7 +182,7 @@ describe('handler-idempotent-install', () => {
         exitSpy.mockRestore();
       });
       try {
-        await runWatchdogLoop(fsFactory);
+        await runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
       } catch {
         // process.exit mock may throw — expected
       }
@@ -218,7 +221,7 @@ describe('handler-idempotent-install', () => {
         exitSpy.mockRestore();
       });
 
-      const loop2 = runWatchdogLoop(fsFactory);
+      const loop2 = runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
       await new Promise((resolve) => setImmediate(resolve));
       const duringLoop2Sigterm = process.listenerCount('SIGTERM');
       const duringLoop2Sigint = process.listenerCount('SIGINT');

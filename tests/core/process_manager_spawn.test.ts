@@ -79,7 +79,7 @@ afterEach(async () => {
 });
 
 describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
-  it('should query the async process-list capability with options.args pattern', async () => {
+  it('does not scan host argv for orphan cleanup', async () => {
     const { audit } = makeAudit();
     const pm = new ProcessManager(nodeFs, audit);
     const clawId = 'p19-claw';
@@ -93,24 +93,17 @@ describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
       logFile,
     });
 
-    expect(orphanQuery.calls).toEqual([`/fake/daemon-entry.js ${clawId}`]);
+    // Phase 2280 B05/B08: candidates come from owner records, never argv scans.
+    expect(orphanQuery.calls).toEqual([]);
+    expect(spawn).toHaveBeenCalledTimes(1);
   });
 
-  it('should SIGTERM orphaned processes found by pgrep', async () => {
-    const orphanPid = 99991;
+  it('does not signal an argv-matching host process outside its owner records', async () => {
+    const unrelatedPid = 99991;
     const clawId = 'orphan-claw';
 
-    // The typed cleanup enumerates complete argv evidence, then verifies the
-    // same identity disappeared before permitting the replacement spawn.
-    let queries = 0;
-    orphanQuery.impl = () => {
-      queries++;
-      return queries === 1
-        ? [{ pid: orphanPid, command: `node /fake/daemon-entry.js ${clawId}` }]
-        : [];
-    };
+    orphanQuery.impl = () => [{ pid: unrelatedPid, command: `node /fake/daemon-entry.js ${clawId}` }];
     vi.mocked(spawn).mockImplementation(() => makeFakeSpawnedChild(process.pid) as any);
-
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
 
     const { audit } = makeAudit();
@@ -125,7 +118,8 @@ describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
       logFile,
     });
 
-    expect(killSpy).toHaveBeenCalledWith(orphanPid, 'SIGTERM');
+    expect(killSpy).not.toHaveBeenCalledWith(unrelatedPid, 'SIGTERM');
+    expect(spawn).toHaveBeenCalledTimes(1);
   });
 
   it('ignores stale empty legacy PID file and spawns successfully', async () => {
