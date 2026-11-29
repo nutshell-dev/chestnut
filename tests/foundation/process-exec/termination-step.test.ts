@@ -599,6 +599,29 @@ describe('stepwise termination recover', () => {
     expect(signals).toEqual([]);
   });
 
+  it('rejects contradictory phase/signal checkpoints without OS access', async () => {
+    const candidate = JSON.parse(initialCheckpoint()) as Record<string, unknown>;
+    candidate.phase = 'prepared_term';
+    candidate.termAttempts = 1;
+    candidate.killAttempts = 1;
+    candidate.sends = [
+      { signal: 'TERM', attempt: 1, result: 'unknown' },
+      { signal: 'KILL', attempt: 1, result: 'prepared' },
+    ];
+    observeMock().mockClear();
+    signals = [];
+    const step = await advanceTermination({
+      kind: 'recover', stored: JSON.stringify(candidate),
+    });
+    expect(step).toMatchObject({
+      kind: 'blocked', checkpoint: null, reason: 'invalid_checkpoint',
+    });
+    expect(observeMock()).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+    expect(JSON.stringify(step.evidence)).toContain('prepared_term');
+    expect(JSON.stringify(step.evidence)).toContain('KILL');
+  });
+
   it('blocks invalid and future checkpoints without OS access', async () => {
     observeMock().mockClear();
     signals = [];
