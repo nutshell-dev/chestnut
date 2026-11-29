@@ -7,7 +7,10 @@
  */
 
 import type { MotionRestartState } from './watchdog-context.js';
-import type { ProcessSpawnConflictReason } from '../foundation/process-manager/index.js';
+import type {
+  LifecycleObservation,
+  ProcessSpawnConflictReason,
+} from '../foundation/process-manager/index.js';
 
 type MotionRestartDecision =
   | { action: 'healthy'; state: MotionRestartState; recoveredAttempts: number }
@@ -15,13 +18,53 @@ type MotionRestartDecision =
   | { action: 'circuit_open'; state: MotionRestartState; justOpened: boolean }
   | { action: 'attempt'; state: MotionRestartState };
 
+/**
+ * Phase 2280 C04: supervision input is the PM lifecycle projection, not a
+ * boolean liveness verdict. Only `eligible` (running + dead/absent) may spawn;
+ * waiting/pending, stopped and unknown observations never restart.
+ */
+export type MotionSupervisionObservation =
+  | { readonly kind: 'healthy' }
+  | { readonly kind: 'eligible'; readonly evidenceId: string }
+  | { readonly kind: 'waiting'; readonly evidenceId: string }
+  | { readonly kind: 'suppressed'; readonly revision: number; readonly evidenceId: string }
+  | { readonly kind: 'unknown'; readonly evidenceId: string };
+
+export function motionObservationFromLifecycle(
+  view: LifecycleObservation,
+): MotionSupervisionObservation {
+  if (view.admission.kind === 'suppressed') {
+    return {
+      kind: 'suppressed',
+      revision: view.intent.kind === 'known' ? view.intent.value.revision : 0,
+      evidenceId: view.admission.evidenceId,
+    };
+  }
+  if (view.process.kind === 'ready') return { kind: 'healthy' };
+  if (view.admission.kind === 'eligible') {
+    return { kind: 'eligible', evidenceId: `admission:${view.admission.revision}` };
+  }
+  if (view.admission.kind === 'unknown' || view.process.kind === 'unknown') {
+    return { kind: 'unknown', evidenceId: view.admission.evidenceId };
+  }
+  if (view.admission.kind === 'waiting') {
+    return { kind: 'waiting', evidenceId: view.admission.evidenceId };
+  }
+  return { kind: 'waiting', evidenceId: 'intent:never_requested' };
+}
+
 export function decideMotionRestart(
   state: MotionRestartState,
-  motionAlive: boolean,
+  observation: boolean | MotionSupervisionObservation,
   now: number,
   maxAttempts: number,
+  waitIntervalMs = 0,
 ): MotionRestartDecision {
-  if (motionAlive) {
+  const structured: MotionSupervisionObservation = typeof observation === 'boolean'
+    ? (observation ? { kind: 'healthy' } : { kind: 'eligible', evidenceId: 'legacy:alive_probe' })
+    : observation;
+
+  if (structured.kind === 'healthy') {
     const recoveredAttempts =
       state.status === 'closed' ? 0 : state.consecutiveAttempts;
     return {
@@ -29,6 +72,12 @@ export function decideMotionRestart(
       state: { status: 'closed', consecutiveAttempts: 0 },
       recoveredAttempts,
     };
+  }
+
+  if (structured.kind !== 'eligible') {
+    // waiting / suppressed / unknown: never spawn. Keep the durable state so a
+    // later eligible observation still follows the same backoff/circuit.
+    return { action: 'defer', state, waitMs: Math.max(0, waitIntervalMs) };
   }
 
   if (state.status === 'open') {

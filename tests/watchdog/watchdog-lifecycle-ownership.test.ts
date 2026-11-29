@@ -311,6 +311,15 @@ describe('runWatchdogLoop ownership 门', () => {
       isAlive: vi.fn().mockReturnValue(true),
       spawn: vi.fn().mockResolvedValue(9999),
       stop: vi.fn().mockResolvedValue(undefined),
+      // Phase 2280 C04: motion supervision consumes the structured lifecycle
+      // projection; the test motion is healthy and must not restart.
+      inspectLifecycle: vi.fn().mockReturnValue({
+        observedAt: new Date().toISOString(),
+        revision: 1,
+        intent: { kind: 'known', value: { revision: 1, mode: 'running', requestId: 'request-1' } },
+        process: { kind: 'ready', generationId: 'generation-1', evidenceId: 'ready:generation-1' },
+        admission: { kind: 'waiting', evidenceId: 'intent:1:running' },
+      }),
     } as unknown as ProcessManager;
     vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
     capturedHandlers = {};

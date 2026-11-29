@@ -285,6 +285,18 @@ async function ensureOne(
     return;
   }
 
+  if (outcome.kind === 'suppressed') {
+    // Phase 2280 C04: a stopped run intent suppresses recovery. Do not clear
+    // the durable recovery state; a later explicit start will be evaluated.
+    writeAudit(
+      ctx, rawClawId, EV.SKIPPED,
+      `claw=${rawClawId}`,
+      'reason=intent_stopped',
+      `revision=${outcome.revision}`,
+    );
+    return;
+  }
+
   writeAudit(
     ctx, rawClawId, EV.ENSURED,
     `claw=${rawClawId}`,
