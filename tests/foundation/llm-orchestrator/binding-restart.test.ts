@@ -149,6 +149,49 @@ describe('Step D restart binding lifecycle', () => {
     });
   });
 
+  it('preserves a recorded temperature when restart configuration still matches', async () => {
+    const f = await fixture();
+    let owner = f.makeOwner('alpha', { callDefaults: { temperature: 0.7 } });
+    const first = await admitted(owner, 'same-temperature-request');
+    await owner.close();
+    owner = f.makeOwner('alpha', { callDefaults: { temperature: 0.7 } });
+
+    const restarted = await admitted(owner, 'same-temperature-request');
+    expect(restarted.invocationId).toBe(first.invocationId);
+    expect(restarted.attemptId).toBe(first.attemptId);
+    expect(restarted.effective).toEqual(first.effective);
+    expect(restarted.effective.candidates[0]?.callDefaults.temperature).toBe(0.7);
+  });
+
+  it('replaces an unstarted binding when a recorded temperature becomes absent', async () => {
+    const f = await fixture();
+    let owner = f.makeOwner('alpha', { callDefaults: { temperature: 0.7 } });
+    const first = await admitted(owner, 'absent-temperature-request');
+    const originalEffective = structuredClone(first.effective);
+    await owner.close();
+    owner = f.makeOwner('alpha', { callDefaults: {} });
+
+    const old = f.read().configurationEvidence.invocations.find(entry => entry.invocationId === first.invocationId)!;
+    expect(old.terminal).toMatchObject({ outcome: 'replaced' });
+    expect(old.binding).toMatchObject({
+      kind: 'bound',
+      effective: { candidates: [{ callDefaults: { temperature: 0.7 } }] },
+    });
+    if (old.binding.kind !== 'bound') throw new Error('expected bound original invocation');
+    expect(old.binding.effective).toEqual(originalEffective);
+
+    const replacement = await admitted(owner, 'absent-temperature-request');
+    expect(replacement.invocationId).not.toBe(first.invocationId);
+    expect(replacement.attemptId).not.toBe(first.attemptId);
+    expect(replacement.effective.candidates[0]?.callDefaults).not.toHaveProperty('temperature');
+    const record = f.read().configurationEvidence.invocations.find(entry => entry.invocationId === replacement.invocationId)!;
+    expect(record.predecessor).toEqual({
+      invocationId: first.invocationId,
+      attemptId: first.attemptId,
+      reason: 'configuration_unavailable',
+    });
+  });
+
   it('marks unavailable and legacy bindings replaced without reusing their attempts', async () => {
     const f = await fixture();
     let owner = f.makeOwner();

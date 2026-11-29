@@ -284,7 +284,6 @@ export function makeExplicitSetupProvider(input: ExplicitSetupDraft & { label?: 
     ...(choice.catalogProvider !== undefined && { catalog_provider: choice.catalogProvider }),
     ...(choice.catalogModel !== undefined && { catalog_model: choice.catalogModel }),
     ...resolvedThinking(choice, input.model),
-    temperature: 0.7,
     timeout_ms: DEFAULT_LLM_TIMEOUT_MS,
   });
 }

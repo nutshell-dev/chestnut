@@ -186,7 +186,7 @@ export function toInternalProviderConfig(connection: ProviderConnection): Provid
     apiFormat: connection.apiFormat as ApiFormat,
     ...(auth.kind === 'api_key' ? { apiKey: auth.value } : {}),
     authProfile: auth.profile,
-    temperature: connection.defaults?.temperature ?? 0.7,
+    ...(connection.defaults?.temperature !== undefined && { temperature: connection.defaults.temperature }),
     timeoutMs: connection.defaults?.timeoutMs ?? DEFAULT_LLM_TIMEOUT_MS,
     ...(connection.defaults?.maxTokens !== undefined ? { maxTokens: connection.defaults.maxTokens } : {}),
     ...(connection.defaults?.extraHeaders !== undefined
