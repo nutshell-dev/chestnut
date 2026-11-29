@@ -17,15 +17,18 @@ import type { ProcessTargetObservation } from './process-target.js';
 import type { ProcessUnavailableReason } from './types.js';
 import {
   bumpSequence,
+  checkedTimeAdd,
   createInitialState,
   decideAfterObservation,
   decideAfterSend,
   decodeTerminationCheckpoint,
   decodeTerminationTiming,
   encodeTerminationCheckpoint,
+  isTerminationTime,
   lastSendFact,
   resolvePending,
   sendFailureReason,
+  sequenceLimitReached,
   type TerminationCheckpoint,
   type TerminationDecision,
   type TerminationSignal,
@@ -179,7 +182,12 @@ function decisionFact(decision: TerminationDecision): Record<string, unknown> {
   if (decision.kind === 'complete') {
     return { operation: 'decision', outcome: 'complete', terminal: decision.outcome };
   }
-  return { operation: 'decision', outcome: 'blocked', reason: decision.reason };
+  return {
+    operation: 'decision',
+    outcome: 'blocked',
+    reason: decision.reason,
+    ...(decision.detail !== undefined ? { detail: decision.detail } : {}),
+  };
 }
 
 function stepFromDecision(
@@ -196,6 +204,23 @@ function stepFromDecision(
     return { kind: 'complete', checkpoint, outcome: decision.outcome, evidence };
   }
   return { kind: 'blocked', checkpoint, reason: decision.reason, evidence };
+}
+
+function blockedFromState(
+  state: TerminationState,
+  detail: string,
+  atMs: number,
+  facts: readonly unknown[],
+): TerminationStep {
+  return {
+    kind: 'blocked',
+    checkpoint: encodeTerminationCheckpoint(state),
+    reason: 'incomplete_data',
+    evidence: encodeProcessEvidence(atMs, [
+      ...facts,
+      { operation: 'decision', outcome: 'blocked', reason: 'incomplete_data', detail },
+    ]),
+  };
 }
 
 function completeFromState(
@@ -236,6 +261,28 @@ function advancePrepared(state: TerminationState, atMs: number): TerminationStep
   if (last === undefined || last.result !== 'prepared') {
     return advanceWithObservation(state, observeRef(state.ref, atMs), atMs);
   }
+  const duration = last.signal === 'TERM' ? state.timing.graceMs : state.timing.confirmMs;
+  const attemptAtMs = Date.now();
+  const attemptDeadline = checkedTimeAdd(attemptAtMs, duration);
+  if (attemptDeadline === undefined) {
+    return stepFromDecision(
+      {
+        kind: 'blocked',
+        state: resolvePending(state, 'not_sent'),
+        reason: 'incomplete_data',
+        detail: 'deadline_unrepresentable',
+      },
+      atMs,
+      [{
+        operation: 'deadline',
+        outcome: 'unrepresentable',
+        signal: last.signal,
+        attempt: last.attempt,
+        now: attemptAtMs,
+        durationMs: duration,
+      }],
+    );
+  }
   const target = decodeTerminationRefTarget(state.ref);
   if (target.kind === 'invalid') {
     return stepFromDecision(
@@ -258,13 +305,29 @@ function advancePrepared(state: TerminationState, atMs: number): TerminationStep
     target: target.target,
   };
   if (sent.error !== undefined) sendFact.error = sent.error;
+  const afterSample = Date.now();
+  const observedDeadline = checkedTimeAdd(afterSample, duration);
+  const clockFacts: unknown[] = observedDeadline === undefined
+    ? [{
+        operation: 'clock',
+        outcome: 'fallback',
+        phase: 'after_send',
+        sample: afterSample,
+        deadlineAtMs: attemptDeadline,
+      }]
+    : [];
   const decision = decideAfterSend(
     state,
     sent.outcome,
-    Date.now(),
+    isTerminationTime(afterSample) ? afterSample : attemptAtMs,
+    observedDeadline ?? attemptDeadline,
     sent.outcome === 'failed' ? sendFailureReason(sent.error) : undefined,
   );
-  return stepFromDecision(decision, atMs, [...observationFacts(observation), sendFact]);
+  return stepFromDecision(decision, atMs, [
+    ...observationFacts(observation),
+    sendFact,
+    ...clockFacts,
+  ]);
 }
 
 function recoverStep(state: TerminationState, atMs: number): TerminationStep {
@@ -308,24 +371,9 @@ export async function advanceTermination(input:
   | { readonly kind: 'recover'; readonly stored: unknown }
 ): Promise<TerminationStep> {
   const atMs = Date.now();
-  if (input.kind === 'recover') {
-    const decoded = decodeTerminationCheckpoint(input.stored);
-    if (decoded.kind === 'invalid') {
-      return {
-        kind: 'blocked',
-        checkpoint: null,
-        reason: 'invalid_checkpoint',
-        evidence: encodeProcessEvidence(atMs, [{
-          operation: 'decode',
-          outcome: 'invalid_checkpoint',
-          detail: decoded.detail,
-          input: decoded.raw,
-        }]),
-      };
-    }
-    return recoverStep(decoded.state, atMs);
-  }
-  const decoded = decodeTerminationCheckpoint(input.checkpoint);
+  const decoded = decodeTerminationCheckpoint(
+    input.kind === 'recover' ? input.stored : input.checkpoint,
+  );
   if (decoded.kind === 'invalid') {
     return {
       kind: 'blocked',
@@ -339,5 +387,30 @@ export async function advanceTermination(input:
       }]),
     };
   }
-  return continueStep(decoded.state, atMs);
+  if (decoded.state.phase === 'complete') {
+    return completeFromState(decoded.state, atMs, input.kind);
+  }
+  if (sequenceLimitReached(decoded.state)) {
+    return blockedFromState(
+      decoded.state,
+      'sequence_exhausted',
+      atMs,
+      [{ operation: 'advance', outcome: 'blocked', detail: 'sequence_exhausted' }],
+    );
+  }
+  if (!isTerminationTime(atMs)) {
+    return stepFromDecision(
+      {
+        kind: 'blocked',
+        state: decoded.state,
+        reason: 'incomplete_data',
+        detail: 'invalid_clock_sample',
+      },
+      atMs,
+      [{ operation: 'clock', outcome: 'invalid', phase: 'entry', sample: atMs }],
+    );
+  }
+  return input.kind === 'recover'
+    ? recoverStep(decoded.state, atMs)
+    : continueStep(decoded.state, atMs);
 }

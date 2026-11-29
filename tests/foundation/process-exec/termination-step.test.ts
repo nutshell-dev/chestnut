@@ -18,8 +18,15 @@ import {
 const TIMING: TerminationTiming = { graceMs: 5000, confirmMs: 500, pollIntervalMs: 100 };
 // Window that would expose any accidental background timer between persisted steps.
 const PAUSED_CALLER_WINDOW_MS = 20;
+const MAX_TIME_MS = 8_640_000_000_000_000;
+const UNREPRESENTABLE_GRACE_MS = MAX_TIME_MS;
+const UNREPRESENTABLE_CONFIRM_MS = MAX_TIME_MS;
 const T0 = 1_000_000;
 const START = 'Tue Nov 10 13:27:59 2026';
+
+function timingWith(overrides: Partial<TerminationTiming>): TerminationTiming {
+  return { ...TIMING, ...overrides };
+}
 
 function reference(): ProcessRef {
   return JSON.stringify({
@@ -309,6 +316,148 @@ describe('stepwise termination advance', () => {
     expect(signals).toHaveLength(1);
     expect(stateOf(step).sends).toEqual([{ signal: 'TERM', attempt: 1, result: 'esrch' }]);
     expect(JSON.stringify(step.evidence)).toContain('ESRCH');
+  });
+
+  it('blocks before signalling when the grace deadline is unrepresentable', async () => {
+    const begin = beginTermination(reference(), timingWith({
+      graceMs: UNREPRESENTABLE_GRACE_MS,
+    }));
+    expect(begin.kind).toBe('progress');
+    if (begin.kind !== 'progress') return;
+    observations.push(alive());
+    const prepared = await advanceTermination({
+      kind: 'continue', checkpoint: begin.checkpoint,
+    });
+    expect(prepared.kind).toBe('progress');
+    if (prepared.kind !== 'progress') return;
+    observeMock().mockClear();
+    signals = [];
+    const step = await advanceTermination({
+      kind: 'continue', checkpoint: prepared.checkpoint,
+    });
+    expect(step.kind).toBe('blocked');
+    if (step.kind !== 'blocked') return;
+    expect(step.reason).toBe('incomplete_data');
+    expect(stateOf(step).sends).toEqual([{ signal: 'TERM', attempt: 1, result: 'not_sent' }]);
+    expect(decodeTerminationCheckpoint(checkpointOf(step)).kind).toBe('decoded');
+    expect(JSON.stringify(step.evidence)).toContain('deadline_unrepresentable');
+    expect(observeMock()).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+  });
+
+  it('blocks before signalling when the KILL confirm deadline is unrepresentable', async () => {
+    const begin = beginTermination(reference(), timingWith({
+      confirmMs: UNREPRESENTABLE_CONFIRM_MS,
+    }));
+    expect(begin.kind).toBe('progress');
+    if (begin.kind !== 'progress') return;
+    observations.push(alive());
+    const prepared = await advanceTermination({
+      kind: 'continue', checkpoint: begin.checkpoint,
+    });
+    expect(prepared.kind).toBe('progress');
+    if (prepared.kind !== 'progress') return;
+    observations.push(alive());
+    const waiting = await advanceTermination({
+      kind: 'continue', checkpoint: prepared.checkpoint,
+    });
+    expect(waiting.kind).toBe('progress');
+    if (waiting.kind !== 'progress') return;
+    now = T0 + TIMING.graceMs;
+    observations.push(alive());
+    const killPrepared = await advanceTermination({
+      kind: 'continue', checkpoint: waiting.checkpoint,
+    });
+    expect(killPrepared.kind).toBe('progress');
+    if (killPrepared.kind !== 'progress') return;
+    observeMock().mockClear();
+    signals = [];
+    const step = await advanceTermination({
+      kind: 'continue', checkpoint: killPrepared.checkpoint,
+    });
+    expect(step.kind).toBe('blocked');
+    if (step.kind !== 'blocked') return;
+    const state = stateOf(step);
+    expect(state.sends.at(-1)).toEqual({ signal: 'KILL', attempt: 1, result: 'not_sent' });
+    expect(decodeTerminationCheckpoint(checkpointOf(step)).kind).toBe('decoded');
+    expect(JSON.stringify(step.evidence)).toContain('deadline_unrepresentable');
+    expect(observeMock()).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+  });
+
+  it('blocks an invalid entry clock sample without observation or signal', async () => {
+    const prepared = await preparedTerm();
+    observeMock().mockClear();
+    signals = [];
+    vi.mocked(Date.now).mockReturnValue(Number.NaN);
+    const step = await advanceTermination({ kind: 'continue', checkpoint: prepared });
+    expect(step.kind).toBe('blocked');
+    if (step.kind !== 'blocked') return;
+    expect(decodeTerminationCheckpoint(checkpointOf(step)).kind).toBe('decoded');
+    expect(JSON.stringify(step.evidence)).toContain('invalid_clock_sample');
+    expect(observeMock()).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+  });
+
+  it('falls back to the pre-send clock when the post-send sample is invalid', async () => {
+    const prepared = await preparedTerm();
+    signals = [];
+    observations.push(alive());
+    const samples = [T0, T0, T0, Number.NaN];
+    vi.mocked(Date.now).mockImplementation(() => samples.shift() ?? Number.NaN);
+    const step = await advanceTermination({ kind: 'continue', checkpoint: prepared });
+    expect(signals).toEqual([{ pid: 4242, signal: 'TERM' }]);
+    expect(step.kind).toBe('progress');
+    if (step.kind !== 'progress') return;
+    expect(stateOf(step).graceDeadlineAtMs).toBe(T0 + TIMING.graceMs);
+    expect(step.next).toEqual({ kind: 'wait', atMs: T0 + TIMING.graceMs });
+    expect(JSON.stringify(step.evidence)).toContain('fallback');
+  });
+
+  it('blocks sequence exhaustion with the original decodable checkpoint', async () => {
+    const candidate = JSON.parse(initialCheckpoint()) as Record<string, unknown>;
+    candidate.sequence = Number.MAX_SAFE_INTEGER;
+    const exhausted = JSON.stringify(candidate) as TerminationCheckpoint;
+    observeMock().mockClear();
+    signals = [];
+    const step = await advanceTermination({ kind: 'continue', checkpoint: exhausted });
+    expect(step.kind).toBe('blocked');
+    if (step.kind !== 'blocked') return;
+    const decoded = decodeTerminationCheckpoint(checkpointOf(step));
+    expect(decoded.kind).toBe('decoded');
+    if (decoded.kind === 'decoded') {
+      expect(decoded.state.sequence).toBe(Number.MAX_SAFE_INTEGER);
+    }
+    expect(JSON.stringify(step.evidence)).toContain('sequence_exhausted');
+    expect(observeMock()).not.toHaveBeenCalled();
+    expect(signals).toEqual([]);
+  });
+
+  it('emits only checkpoints that decode again across the full path', async () => {
+    const steps: TerminationStep[] = [];
+    let step = beginTermination(reference(), TIMING);
+    steps.push(step);
+    observations.push(alive());
+    step = await advanceTermination({ kind: 'continue', checkpoint: checkpointOf(step) });
+    steps.push(step);
+    observations.push(alive());
+    step = await advanceTermination({ kind: 'continue', checkpoint: checkpointOf(step) });
+    steps.push(step);
+    now = T0 + TIMING.graceMs;
+    observations.push(alive());
+    step = await advanceTermination({ kind: 'continue', checkpoint: checkpointOf(step) });
+    steps.push(step);
+    observations.push(alive());
+    step = await advanceTermination({ kind: 'continue', checkpoint: checkpointOf(step) });
+    steps.push(step);
+    now = T0 + TIMING.graceMs + TIMING.confirmMs;
+    observations.push(alive());
+    step = await advanceTermination({ kind: 'continue', checkpoint: checkpointOf(step) });
+    steps.push(step);
+    for (const item of steps) {
+      expect(decodeTerminationCheckpoint(checkpointOf(item)).kind).toBe('decoded');
+    }
+    expect(step.kind).toBe('complete');
   });
 
   it('delivers a thrown observation as typed unknown evidence without signalling', async () => {
