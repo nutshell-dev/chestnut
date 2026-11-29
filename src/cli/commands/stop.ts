@@ -247,10 +247,24 @@ export async function stopAllCommand(
             selection: 'retired',
           });
           if (receipt.kind === 'blocked') {
-            const error = new Error(`owner disposition blocked for ${name}: ${receipt.summary}`);
+            // E01: surface the owner's structured candidate-read evidence without
+            // reading PM private paths from the CLI.
+            const problemDetails = (receipt.problems ?? [])
+              .map(problem => `${problem.source}:${problem.reason}`)
+              .join('; ');
+            const error = new Error(
+              `owner disposition blocked for ${name}: ${receipt.summary}` +
+              (problemDetails.length > 0 ? `; ${problemDetails}` : ''),
+            );
             cleanupFailures.push(error.message);
             stopErrors.push(error);
-            audit?.write(CLI_AUDIT_EVENTS.DAEMON_STOP, `name=${name}`, `owner_disposition=blocked`);
+            audit?.write(
+              CLI_AUDIT_EVENTS.DAEMON_STOP,
+              `name=${name}`,
+              'owner_disposition=blocked',
+              `sources=${problemDetails || 'none'}`,
+              `evidence=${JSON.stringify((receipt.problems ?? []).map(problem => problem.evidence))}`,
+            );
           }
         } catch (error) {
           // One resource's owner failure must not suppress another resource.

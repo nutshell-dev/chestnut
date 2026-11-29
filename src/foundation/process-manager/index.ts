@@ -82,6 +82,7 @@ export type {
   DispositionReceipt,
   DispositionTargetResult,
   DispositionTargetOutcome,
+  DispositionProblem,
   ReconcileOptions,
 } from './disposition.js';
 export { signalCleanStop, clearCleanStop, hasCleanStopIntent } from './signal-clean-stop.js';
