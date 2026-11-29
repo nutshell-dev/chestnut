@@ -25,6 +25,7 @@ jobs:
           - { os: macos-latest, node: '22.x', full: false }
     env:
       EVIDENCE_ROOT: ${{ runner.temp }}/termination-evidence
+      TRANSPORT_ROOT: ${{ runner.temp }}/termination-transport
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -40,62 +41,35 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: 'pnpm'
 
-      - name: Prepare evidence root
+      - name: Initialize acceptance evidence
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p "$EVIDENCE_ROOT"
           node_major=$(node -p "process.versions.node.split('.')[0]")
           printf 'NODE_MAJOR=%s\n' "$node_major" >> "$GITHUB_ENV"
+          bash scripts/process-termination-ci.sh init "$EVIDENCE_ROOT" "$TRANSPORT_ROOT"
 
       - name: Install dependencies
         id: install
         shell: bash
-        run: |
-          set -uo pipefail
-          pnpm install --frozen-lockfile 2>&1 | tee "$EVIDENCE_ROOT/install.log"
-          status=${PIPESTATUS[0]}
-          printf '%s\n' "$status" > "$EVIDENCE_ROOT/install.exit-code"
-          exit "$status"
+        run: bash scripts/process-termination-ci.sh install "$EVIDENCE_ROOT"
 
       - name: Build
         id: build
         shell: bash
-        run: |
-          set -uo pipefail
-          pnpm run build 2>&1 | tee "$EVIDENCE_ROOT/build.log"
-          status=${PIPESTATUS[0]}
-          printf '%s\n' "$status" > "$EVIDENCE_ROOT/build.exit-code"
-          exit "$status"
+        run: bash scripts/process-termination-ci.sh build "$EVIDENCE_ROOT"
 
       - name: Static checks
         id: static
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
-        run: |
-          set -uo pipefail
-          fail=0
-          for command in "pnpm run typecheck" "pnpm run lint:arch" "pnpm run lint:lint"; do
-            printf '== %s ==\n' "$command" | tee -a "$EVIDENCE_ROOT/static.log"
-            $command 2>&1 | tee -a "$EVIDENCE_ROOT/static.log"
-            status=${PIPESTATUS[0]}
-            printf '%s exit=%s\n' "$command" "$status" | tee -a "$EVIDENCE_ROOT/static.log"
-            if [ "$status" -ne 0 ]; then fail=$status; fi
-          done
-          printf '%s\n' "$fail" > "$EVIDENCE_ROOT/static.exit-code"
-          exit "$fail"
+        run: bash scripts/process-termination-ci.sh static "$EVIDENCE_ROOT"
 
       - name: Acceptance tooling tests
         id: tooling
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         shell: bash
-        run: |
-          set -uo pipefail
-          pnpm exec vitest run --config .config/vitest.config.ts \
-            tests/design/process-termination-acceptance.test.ts \
-            --reporter=default 2>&1 | tee "$EVIDENCE_ROOT/tooling.log"
-          status=${PIPESTATUS[0]}
-          printf '%s\n' "$status" > "$EVIDENCE_ROOT/tooling.exit-code"
-          exit "$status"
+        run: bash scripts/process-termination-ci.sh tooling "$EVIDENCE_ROOT"
 
       - name: Directed L1 acceptance
         id: directed
@@ -117,29 +91,96 @@ jobs:
         if: always()
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
+          write_status() {
+            node --input-type=module -e '
+          import fs from "node:fs";
+          const [file, kind, state, root, child, log, started, ended] = process.argv.slice(1);
+          const command = kind === "seal"
+            ? ["node", "scripts/process-termination-acceptance.mjs", "seal", "--root", root]
+            : ["node", "scripts/process-termination-acceptance.mjs", "verify", "--root", root,
+               "--sha", process.env.GITHUB_SHA, "--platform", process.env.RUNNER_OS,
+               "--node-major", process.env.NODE_MAJOR];
+          fs.writeFileSync(file, JSON.stringify({
+            schemaVersion: 2,
+            command,
+            state,
+            startedAt: started,
+            endedAt: ended === "" ? null : ended,
+            childExitCode: child === "" ? null : Number(child),
+            logExitCode: log === "" ? null : Number(log),
+            errors: [],
+          }, null, 2) + "\n");
+          ' "$@"
+          }
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          write_status "$TRANSPORT_ROOT/seal-status.json" seal started "$EVIDENCE_ROOT" "" "" "$started" ""
+          set +e
           node scripts/process-termination-acceptance.mjs seal --root "$EVIDENCE_ROOT" \
-            2>&1 | tee "$RUNNER_TEMP/termination-seal.log"
-          exit "${PIPESTATUS[0]}"
+            2>"$TRANSPORT_ROOT/seal.stderr.log" | tee "$TRANSPORT_ROOT/seal.stdout.log"
+          seal_status=("${PIPESTATUS[@]}")
+          set -e
+          ended=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          write_status "$TRANSPORT_ROOT/seal-status.json" seal finished "$EVIDENCE_ROOT" \
+            "${seal_status[0]:-1}" "${seal_status[1]:-1}" "$started" "$ended"
+          if [ "${seal_status[0]:-1}" -ne 0 ]; then exit "${seal_status[0]:-1}"; fi
+          exit "${seal_status[1]:-1}"
 
       - name: Verify delivered evidence
         if: always()
         shell: bash
         run: |
-          set -uo pipefail
+          set -euo pipefail
+          write_status() {
+            node --input-type=module -e '
+          import fs from "node:fs";
+          const [file, kind, state, root, child, log, started, ended] = process.argv.slice(1);
+          const command = kind === "seal"
+            ? ["node", "scripts/process-termination-acceptance.mjs", "seal", "--root", root]
+            : ["node", "scripts/process-termination-acceptance.mjs", "verify", "--root", root,
+               "--sha", process.env.GITHUB_SHA, "--platform", process.env.RUNNER_OS,
+               "--node-major", process.env.NODE_MAJOR];
+          fs.writeFileSync(file, JSON.stringify({
+            schemaVersion: 2,
+            command,
+            state,
+            startedAt: started,
+            endedAt: ended === "" ? null : ended,
+            childExitCode: child === "" ? null : Number(child),
+            logExitCode: log === "" ? null : Number(log),
+            errors: [],
+          }, null, 2) + "\n");
+          ' "$@"
+          }
+          started=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          write_status "$TRANSPORT_ROOT/verify-status.json" verify started "$EVIDENCE_ROOT" "" "" "$started" ""
+          set +e
           node scripts/process-termination-acceptance.mjs verify \
             --root "$EVIDENCE_ROOT" \
             --sha "$GITHUB_SHA" \
             --platform "$RUNNER_OS" \
             --node-major "$NODE_MAJOR" \
-            | tee "$EVIDENCE_ROOT/verification.json"
-          exit "${PIPESTATUS[0]}"
+            2>"$TRANSPORT_ROOT/verify.stderr.log" | tee "$EVIDENCE_ROOT/verification.json"
+          verify_status=("${PIPESTATUS[@]}")
+          set -e
+          ended=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          write_status "$TRANSPORT_ROOT/verify-status.json" verify finished "$EVIDENCE_ROOT" \
+            "${verify_status[0]:-1}" "${verify_status[1]:-1}" "$started" "$ended"
+          if [ "${verify_status[0]:-1}" -ne 0 ]; then exit "${verify_status[0]:-1}"; fi
+          exit "${verify_status[1]:-1}"
+
+      - name: Archive acceptance evidence
+        if: always()
+        shell: bash
+        run: |
+          node scripts/process-termination-acceptance.mjs archive \
+            --root "$EVIDENCE_ROOT" --out "$TRANSPORT_ROOT"
 
       - name: Upload acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: process-termination-${{ runner.os }}-node${{ matrix.node }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
-          path: ${{ runner.temp }}/termination-evidence
+          path: ${{ runner.temp }}/termination-transport
           if-no-files-found: error
           retention-days: 7

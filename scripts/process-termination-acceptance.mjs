@@ -911,6 +911,12 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
     return { name, exitCode: readExitCode(name), logPresent, exitPresent };
   });
 
+  let stageStatus = null;
+  try {
+    stageStatus = readJson(path.join(rootDir, 'stage-status.json'));
+  } catch (error) {
+    errors.push({ label: 'stage-status', error: 'cannot read stage-status.json', cause: encodeError(error) });
+  }
   const metadata = {
     schemaVersion: SCHEMA_VERSION,
     sealedAt: nowIso(),
@@ -918,6 +924,7 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
     identity: firstIdentity,
     suites,
     presteps,
+    stageStatus,
     build: {
       suites: buildSuites,
       before: rootBefore,
@@ -1821,6 +1828,78 @@ function verifyActions(root, errors) {
   }
 }
 
+function verifyStageStatus(metadata, root, errors) {
+  const original = readRequiredJson(root, 'stage-status.json', 'stage-status', errors);
+  if (!isRecordValue(original)) return;
+  if (metadata.stageStatus !== undefined && !isDeepStrictEqual(original, metadata.stageStatus)) {
+    errors.push({ check: 'metadata-original-mismatch', error: 'stage-status.json differs from metadata snapshot' });
+  }
+  if (original.schemaVersion !== SCHEMA_VERSION) {
+    errors.push({ check: 'stage-status', error: `schemaVersion=${original.schemaVersion}` });
+  }
+  const stages = original.stages;
+  if (!isRecordValue(stages)) {
+    errors.push({ check: 'stage-status', error: 'stages missing' });
+    return;
+  }
+  const expectedStages = {
+    install: [['pnpm', 'install', '--frozen-lockfile']],
+    build: [['pnpm', 'run', 'build']],
+    static: [
+      ['pnpm', 'run', 'typecheck'],
+      ['pnpm', 'run', 'lint:arch'],
+      ['pnpm', 'run', 'lint:lint'],
+    ],
+    tooling: [[
+      'pnpm', 'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
+      'tests/design/process-termination-acceptance.test.ts',
+      'tests/design/process-termination-acceptance.integration.test.ts',
+      '--reporter=default',
+    ]],
+  };
+  const names = Object.keys(expectedStages);
+  if (Object.keys(stages).length !== names.length
+    || names.some(name => !Object.prototype.hasOwnProperty.call(stages, name))) {
+    errors.push({ check: 'stage-status', error: 'stage set mismatch' });
+  }
+  for (const name of names) {
+    const stage = stages[name];
+    if (!isRecordValue(stage) || stage.state !== 'finished') {
+      errors.push({ check: 'stage-status', error: `${name} not finished` });
+      continue;
+    }
+    if (!Array.isArray(stage.errors)) {
+      errors.push({ check: 'stage-status', error: `${name} errors missing` });
+    } else {
+      for (const cause of stage.errors) errors.push({ check: 'stage-status', error: `${name} error`, cause });
+    }
+    if (!Array.isArray(stage.commands) || stage.commands.length !== expectedStages[name].length) {
+      errors.push({ check: 'stage-status', error: `${name} command count mismatch` });
+      continue;
+    }
+    for (let index = 0; index < stage.commands.length; index += 1) {
+      const command = stage.commands[index];
+      const expected = expectedStages[name][index];
+      if (!isRecordValue(command) || !Array.isArray(command.command)
+        || !isDeepStrictEqual(command.command, expected)) {
+        errors.push({ check: 'stage-status', error: `${name} command ${index} argv mismatch` });
+        continue;
+      }
+      if (command.state !== 'finished') {
+        errors.push({ check: 'stage-status', error: `${name} command ${index} not finished` });
+      }
+      const started = Date.parse(command.startedAt);
+      const ended = Date.parse(command.endedAt);
+      if (Number.isNaN(started) || Number.isNaN(ended) || ended < started) {
+        errors.push({ check: 'stage-status', error: `${name} command ${index} invalid time` });
+      }
+      if (command.childExitCode !== 0 || command.logExitCode !== 0) {
+        errors.push({ check: 'stage-status', error: `${name} command ${index} exit codes` });
+      }
+    }
+  }
+}
+
 export function verifyRoot({ root, sha, platform, nodeMajor }) {
   const rootDir = path.resolve(root);
   const errors = [];
@@ -1857,6 +1936,7 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     for (const error of identityErrors) fail('identity', error);
     checks.push({ name: 'metadata-identity', ok: identityErrors.length === 0, detail: identityErrors.join('; ') || 'ok' });
     verifyPresteps(metadata, rootDir, errors);
+    verifyStageStatus(metadata, rootDir, errors);
 
     for (const rel of ['build-before.json', 'build-after.json']) {
       const original = readRequiredJson(rootDir, rel, 'build', errors);
@@ -1958,6 +2038,163 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   };
 }
 
+function snapshotArchiveTree(root) {
+  const entries = [];
+  const excluded = [];
+  const errors = [];
+  const visit = relative => {
+    if (relative !== '') entries.push({ path: relative, type: 'dir' });
+    const full = path.join(root, relative);
+    let dirents;
+    try {
+      dirents = fs.readdirSync(full, { withFileTypes: true })
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch (error) {
+      errors.push({ path: relative || '.', error: encodeError(error) });
+      return;
+    }
+    for (const entry of dirents) {
+      const child = relative ? `${relative}/${entry.name}` : entry.name;
+      if (!isRelativeSafePath(child)) {
+        errors.push({ path: child, error: 'unsafe archive path' });
+        continue;
+      }
+      const childFull = path.join(root, child);
+      let stat;
+      try { stat = fs.lstatSync(childFull); } catch (error) {
+        errors.push({ path: child, error: encodeError(error) });
+        continue;
+      }
+      if (stat.isDirectory()) {
+        visit(child);
+      } else if (stat.isFile()) {
+        try {
+          entries.push({ path: child, type: 'file', size: stat.size, sha256: sha256File(childFull) });
+        } catch (error) {
+          errors.push({ path: child, error: encodeError(error) });
+        }
+      } else if (stat.isSymbolicLink()) {
+        let target = null;
+        try { target = fs.readlinkSync(childFull); } catch (error) {
+          errors.push({ path: child, error: encodeError(error) });
+        }
+        excluded.push({ path: child, type: 'symlink', target });
+        errors.push({ path: child, type: 'symlink', error: 'links are not archived; target retained' });
+      } else {
+        const type = stat.isFIFO() ? 'fifo' : stat.isSocket() ? 'socket' : 'special';
+        excluded.push({ path: child, type });
+        errors.push({ path: child, type, error: 'special files are not archived' });
+      }
+    }
+  };
+  visit('');
+  entries.sort((a, b) => a.path.localeCompare(b.path));
+  return { entries, excluded, errors };
+}
+
+function archiveFingerprint(entries) {
+  return entries.map(entry => `${entry.path}:${entry.type}:${entry.size ?? ''}:${entry.sha256 ?? ''}`).join('\n');
+}
+
+export function archiveRoot({
+  root,
+  out,
+  spawnSyncImpl = spawnSync,
+  writeFileSyncImpl = fs.writeFileSync,
+}) {
+  const rootDir = path.resolve(root);
+  const outDir = path.resolve(out);
+  const errors = [];
+  const startedAt = nowIso();
+  if (rootDir === outDir || outDir.startsWith(`${rootDir}${path.sep}`)
+    || rootDir.startsWith(`${outDir}${path.sep}`)) {
+    return {
+      ok: false,
+      errors: [{ label: 'archive', error: 'root and transport directories must be separate' }],
+    };
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  const archivePath = path.join(outDir, 'evidence.tar');
+  const listPath = path.join(outDir, 'archive-files.nul');
+  const shaPath = path.join(outDir, 'evidence.tar.sha256');
+  const resultPath = path.join(outDir, 'archive-result.json');
+
+  const beforeSnapshot = snapshotArchiveTree(rootDir);
+  errors.push(...beforeSnapshot.errors);
+  const listContent = beforeSnapshot.entries.map(entry => entry.path).join('\0')
+    + (beforeSnapshot.entries.length > 0 ? '\0' : '');
+  try {
+    writeFileSyncImpl(listPath, listContent);
+  } catch (error) {
+    errors.push({ label: 'archive-list-write', error: encodeError(error) });
+  }
+
+  let tarResult = null;
+  if (errors.length === 0) {
+    tarResult = spawnSyncImpl(
+      'tar',
+      ['-cf', archivePath, '--no-recursion', '-C', rootDir, '--null', '-T', listPath],
+      { env: { ...process.env, COPYFILE_DISABLE: '1' }, encoding: 'utf8' },
+    );
+    if (tarResult.error) errors.push({ label: 'tar-error', error: encodeError(tarResult.error) });
+    if (tarResult.signal !== null && tarResult.signal !== undefined) {
+      errors.push({ label: 'tar-signal', signal: tarResult.signal });
+    }
+    if (tarResult.status !== 0) {
+      errors.push({
+        label: 'tar-exit',
+        status: tarResult.status,
+        stderr: tarResult.stderr ?? '',
+        stdout: tarResult.stdout ?? '',
+      });
+    }
+  }
+
+  const afterSnapshot = snapshotArchiveTree(rootDir);
+  if (archiveFingerprint(beforeSnapshot.entries) !== archiveFingerprint(afterSnapshot.entries)) {
+    errors.push({ label: 'archive-unstable', error: 'source entries changed during archiving' });
+  }
+  let sha256 = null;
+  let bytes = null;
+  if (errors.length === 0) {
+    try {
+      const content = fs.readFileSync(archivePath);
+      if (content.length === 0) throw new Error('archive is empty');
+      sha256 = sha256Buffer(content);
+      bytes = content.length;
+    } catch (error) {
+      errors.push({ label: 'archive-hash', error: encodeError(error) });
+    }
+  }
+  if (sha256 !== null) {
+    try {
+      writeFileSyncImpl(shaPath, `${sha256}  evidence.tar\n`);
+    } catch (error) {
+      errors.push({ label: 'archive-digest-write', error: encodeError(error) });
+    }
+  }
+  const result = {
+    schemaVersion: SCHEMA_VERSION,
+    root: rootDir,
+    transport: outDir,
+    startedAt,
+    endedAt: nowIso(),
+    tarCode: tarResult?.status ?? null,
+    tarSignal: tarResult?.signal ?? null,
+    sha256,
+    bytes,
+    errors,
+    entries: beforeSnapshot.entries.length,
+    excluded: beforeSnapshot.excluded,
+  };
+  try {
+    writeJson(resultPath, result, writeFileSyncImpl);
+  } catch (error) {
+    errors.push({ label: 'archive-result-write', error: encodeError(error) });
+  }
+  return { ok: errors.length === 0 && sha256 !== null, errors, result, archivePath, shaPath };
+}
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const options = {};
@@ -1989,6 +2226,7 @@ function usage() {
     '  node scripts/process-termination-acceptance.mjs run --suite directed|full --out <dir>',
     '  node scripts/process-termination-acceptance.mjs seal --root <dir>',
     '  node scripts/process-termination-acceptance.mjs verify --root <dir> --sha <sha> --platform <Linux|macOS> --node-major <n>',
+    '  node scripts/process-termination-acceptance.mjs archive --root <dir> --out <transport>',
   ].join('\n');
 }
 
@@ -2030,6 +2268,16 @@ async function main() {
     const result = sealRoot(options.root);
     await writeStream(process.stdout, `${JSON.stringify(result, null, 2)}\n`);
     if (!result.ok) await writeStream(process.stderr, `seal failed:\n${JSON.stringify(result.errors, null, 2)}\n`);
+    return result.ok ? 0 : 1;
+  }
+  if (command === 'archive') {
+    if (!options.root || !options.out) {
+      await writeStream(process.stderr, `${usage()}\n`);
+      return 2;
+    }
+    const result = archiveRoot({ root: options.root, out: options.out });
+    await writeStream(process.stdout, `${JSON.stringify(result.result, null, 2)}\n`);
+    if (!result.ok) await writeStream(process.stderr, `archive failed with ${result.errors.length} error(s)\n`);
     return result.ok ? 0 : 1;
   }
   if (command === 'verify') {

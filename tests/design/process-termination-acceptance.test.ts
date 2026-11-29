@@ -11,6 +11,7 @@ import {
   OWNED_FIXTURE_TEST,
   SCHEMA_VERSION,
   acceptanceExit,
+  archiveRoot,
   decodeEvidenceRecord,
   runSuite,
   sealRoot,
@@ -1318,6 +1319,131 @@ describe('process termination acceptance evidence', () => {
     expect(JSON.stringify(failedScope.result.evidenceErrors)).toContain('scope collection failed');
   });
 
+  it('D4-04 rejects incomplete or contradictory stage-status facts', () => {
+    const mutations: Array<[string, (status: Record<string, any>) => void]> = [
+      ['stage not finished', status => { status.stages.install.state = 'started'; }],
+      ['missing command', status => { status.stages.static.commands.pop(); }],
+      ['child exit non-zero', status => { status.stages.install.commands[0].childExitCode = 1; }],
+      ['log exit non-zero', status => { status.stages.build.commands[0].logExitCode = 1; }],
+      ['stage errors', status => { status.stages.tooling.errors = [{ label: 'D4-04' }]; }],
+      ['invalid time', status => { status.stages.tooling.commands[0].endedAt = 'not-a-time'; }],
+      ['argv mismatch', status => { status.stages.static.commands[0].command.pop(); }],
+      ['missing stage', status => { delete status.stages.build; }],
+    ];
+    for (const [label, mutate] of mutations) {
+      const root = stageRoot();
+      const statusFile = path.join(root, 'stage-status.json');
+      const status = readFixtureJson(statusFile) as Record<string, any>;
+      mutate(status);
+      writeFixtureJson(statusFile, status);
+      const { sealed, verified } = sealAndVerify(root);
+      expect(sealed.ok, label).toBe(true);
+      expect(verified.ok, label).toBe(false);
+      expect(verified.errors.some(error => error.check === 'stage-status'), label).toBe(true);
+    }
+  });
+
+  function archiveFixtureRoot() {
+    const root = createTrackedTempDirSync('archive-root-');
+    roots.push(root);
+    fs.mkdirSync(path.join(root, '.hidden'));
+    fs.writeFileSync(path.join(root, '.hidden', 'raw.jsonl'), 'hidden\n');
+    fs.mkdirSync(path.join(root, 'empty-dir'));
+    fs.writeFileSync(path.join(root, 'top.txt'), 'top\n');
+    return root;
+  }
+
+  function archiveTransport() {
+    const transport = createTrackedTempDirSync('archive-transport-');
+    roots.push(transport);
+    return transport;
+  }
+
+  function fakeTar(mutate?: (args: string[]) => void) {
+    return (command: string, args: string[]) => {
+      mutate?.(args);
+      fs.writeFileSync(args[1], Buffer.from('synthetic-tar'));
+      return { status: 0, signal: null, stdout: '', stderr: '' };
+    };
+  }
+
+  it('D4-05 archives hidden files and empty directories with a stable digest', () => {
+    const root = archiveFixtureRoot();
+    const transport = archiveTransport();
+    const result = archiveRoot({ root, out: transport, spawnSyncImpl: fakeTar() });
+    expect(result.ok).toBe(true);
+    expect(fs.existsSync(path.join(transport, 'evidence.tar'))).toBe(true);
+    expect(fs.readFileSync(path.join(transport, 'evidence.tar.sha256'), 'utf8'))
+      .toMatch(/^[a-f0-9]{64}  evidence\.tar\n$/);
+    const resultJson = readFixtureJson(path.join(transport, 'archive-result.json')) as Record<string, any>;
+    expect(resultJson.entries).toBeGreaterThan(0);
+    const list = fs.readFileSync(path.join(transport, 'archive-files.nul'), 'utf8')
+      .split('\0').filter(Boolean);
+    expect(list).toContain('.hidden/raw.jsonl');
+    expect(list).toContain('empty-dir');
+  });
+
+  it('D4-06 rejects tar failures, source changes and digest write failures', () => {
+    const failedRoot = archiveFixtureRoot();
+    const failedTransport = archiveTransport();
+    const failed = archiveRoot({
+      root: failedRoot,
+      out: failedTransport,
+      spawnSyncImpl: () => ({ status: 7, signal: null, stdout: '', stderr: 'tar failed' }),
+    });
+    expect(failed.ok).toBe(false);
+    expect(JSON.stringify(failed.errors)).toContain('tar failed');
+    expect(fs.existsSync(path.join(failedTransport, 'evidence.tar.sha256'))).toBe(false);
+
+    const changedRoot = archiveFixtureRoot();
+    const changedTransport = archiveTransport();
+    const changed = archiveRoot({
+      root: changedRoot,
+      out: changedTransport,
+      spawnSyncImpl: fakeTar(() => {
+        fs.writeFileSync(path.join(changedRoot, 'top.txt'), 'changed during tar\n');
+      }),
+    });
+    expect(changed.ok).toBe(false);
+    expect(JSON.stringify(changed.errors)).toContain('archive-unstable');
+
+    const digestRoot = archiveFixtureRoot();
+    const digestTransport = archiveTransport();
+    const digest = archiveRoot({
+      root: digestRoot,
+      out: digestTransport,
+      spawnSyncImpl: fakeTar(),
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('.sha256')) throw new Error('digest write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(digest.ok).toBe(false);
+    expect(JSON.stringify(digest.errors)).toContain('digest write failed');
+
+    const overlap = archiveRoot({
+      root: digestRoot,
+      out: path.join(digestRoot, 'transport'),
+      spawnSyncImpl: fakeTar(),
+    });
+    expect(overlap.ok).toBe(false);
+  });
+
+  it('D4-07 retains link/special facts and refuses incomplete archives', () => {
+    const root = archiveFixtureRoot();
+    const linkTarget = path.join(createTrackedTempDirSync('acceptance-link-target-'), 'external-target');
+    roots.push(path.dirname(linkTarget));
+    fs.writeFileSync(linkTarget, 'outside');
+    fs.symlinkSync(linkTarget, path.join(root, 'outside-link'));
+    const transport = archiveTransport();
+    const result = archiveRoot({ root, out: transport, spawnSyncImpl: fakeTar() });
+    expect(result.ok).toBe(false);
+    const resultJson = readFixtureJson(path.join(transport, 'archive-result.json')) as Record<string, any>;
+    expect(JSON.stringify(resultJson.excluded)).toContain('symlink');
+    expect(JSON.stringify(resultJson.excluded)).toContain('outside-link');
+    expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
+  });
+
   it('keeps the acceptance workflow matrix and archive contract', () => {
     const workflowPath = path.join(REPO_ROOT, '.github/workflows/process-termination-acceptance.yml');
     const workflow = loadYaml(fs.readFileSync(workflowPath, 'utf8')) as {
@@ -1336,5 +1462,19 @@ describe('process termination acceptance evidence', () => {
     expect(serialized).toContain('if-no-files-found');
     expect(serialized).toContain('retention-days');
     expect(serialized).toContain('cancel-in-progress');
+    expect(serialized).toContain('scripts/process-termination-ci.sh');
+    expect(serialized).toContain('Archive acceptance evidence');
+    expect(serialized).toContain('termination-transport');
+    expect(serialized).not.toContain('continue-on-error');
+    const steps = job?.steps as Array<Record<string, unknown>>;
+    for (const name of ['Seal evidence', 'Verify delivered evidence', 'Archive acceptance evidence', 'Upload acceptance evidence']) {
+      const step = steps.find(item => item.name === name);
+      expect(step?.if, name).toBe('always()'.includes(String(step?.if)) ? step?.if : '${{ always() }}');
+    }
+    const ciScript = fs.readFileSync(path.join(REPO_ROOT, 'scripts/process-termination-ci.sh'), 'utf8');
+    expect(ciScript).toContain('tests/design/process-termination-acceptance.integration.test.ts');
+    expect(ciScript).toContain('pnpm run typecheck');
+    expect(ciScript).toContain('pnpm run lint:arch');
+    expect(ciScript).toContain('pnpm run lint:lint');
   });
 });
