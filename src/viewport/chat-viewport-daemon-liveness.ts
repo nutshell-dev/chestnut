@@ -1,41 +1,95 @@
 /**
- * Daemon liveness monitor — PID file unlink event 驱动替 setInterval polling.
+ * Daemon lifecycle monitor — consumes the PM owner's public projection.
  *
- * viewport 监听 daemon PID file 的 'unlink' 事件、daemon shutdown 时清理 PID
- * 即触发 onDead. 替原 setInterval(checkDaemonAlive, 3000ms) 走事件驱动路径。
- *
- * daemon SIGKILL 不清 PID 的情形由 watchdog 已有 stale PID 清理逻辑覆盖（会触 unlink）.
- *
- * Per 项目设计原则「事件驱动、避免预灌上下文」.
+ * Phase 2280 C05: the viewport no longer reads active/pid files. It subscribes
+ * to the ProcessManager lifecycle stream and re-reads on every notification;
+ * a missed event is harmless because each render is derived from the durable
+ * projection, and closing the subscription never changes the resource intent.
  */
+import type {
+  DaemonDir,
+  LifecycleObservation,
+  LifecycleSubscription,
+  ProcessManager,
+} from '../foundation/process-manager/index.js';
 
-import { createWatcher, type Watcher } from '../foundation/file-watcher/index.js';
+export interface DaemonLifecycleMonitorDeps {
+  readonly pm: Pick<ProcessManager, 'inspectLifecycle' | 'subscribeLifecycle'>;
+  readonly daemonDir: DaemonDir;
+  readonly onObservation: (view: LifecycleObservation) => void;
+  readonly onError?: (err: Error) => void;
+  readonly pollIntervalMs?: number;
+}
 
-interface DaemonLivenessMonitorDeps {
-  pidFilePath: string;        // abs path to daemon PID file
-  onDead: () => void;         // caller: 标 daemonDead + abort + display + observability
-  onError?: (err: Error) => void;  // watcher 内部错误
+export interface DaemonLifecycleMonitor {
+  close(): Promise<void>;
+}
+
+export interface LifecyclePresentation {
+  readonly key: 'ready' | 'starting' | 'recovering' | 'stopped' | 'unknown' | 'absent';
+  readonly color: string;
+  readonly text: string;
 }
 
 /**
- * Create file watcher that triggers onDead when PID file 被 unlink.
- *
- * stability='immediate' 因 daemon shutdown 是 latency-sensitive UX、要立刻显示.
- *
- * Returns Watcher; caller responsible for close() in cleanup path.
+ * Pure presentation of the structured lifecycle projection. Message commit
+ * state is rendered separately; this function only describes the consumer.
  */
-export function createDaemonLivenessMonitor(deps: DaemonLivenessMonitorDeps): Watcher {
-  return createWatcher(
-    deps.pidFilePath,
-    (event) => {
-      if (event.type === 'unlink') {
-        deps.onDead();
+export function describeLifecycleStatus(view: LifecycleObservation): LifecyclePresentation {
+  if (view.admission.kind === 'unknown') {
+    return {
+      key: 'unknown',
+      color: '\x1b[33m',
+      text: `? Daemon lifecycle unknown (${view.admission.evidenceId})`,
+    };
+  }
+  if (view.intent.kind === 'unknown') {
+    return {
+      key: 'unknown',
+      color: '\x1b[33m',
+      text: `? Daemon lifecycle unknown (${view.intent.evidenceId})`,
+    };
+  }
+  if (view.admission.kind === 'suppressed') {
+    return {
+      key: 'stopped',
+      color: '\x1b[2m',
+      text: `Daemon stopped by user intent (revision ${view.revision})`,
+    };
+  }
+  if (view.process.kind === 'ready') {
+    return { key: 'ready', color: '\x1b[32m', text: 'Daemon ready' };
+  }
+  if (view.process.kind === 'starting') {
+    return { key: 'starting', color: '\x1b[36m', text: 'Daemon starting…' };
+  }
+  if (view.process.kind === 'dead' || view.process.kind === 'absent') {
+    if (view.admission.kind === 'eligible') {
+      return { key: 'recovering', color: '\x1b[31m', text: 'Daemon lost; recovery is eligible' };
+    }
+    return { key: 'absent', color: '\x1b[31m', text: 'Daemon not running' };
+  }
+  return { key: 'unknown', color: '\x1b[33m', text: 'Daemon lifecycle unknown' };
+}
+
+export function createDaemonLifecycleMonitor(
+  deps: DaemonLifecycleMonitorDeps,
+): DaemonLifecycleMonitor {
+  const subscription: LifecycleSubscription = deps.pm.subscribeLifecycle(deps.daemonDir, {
+    ...(deps.pollIntervalMs !== undefined ? { pollIntervalMs: deps.pollIntervalMs } : {}),
+  });
+  void (async () => {
+    try {
+      for await (const view of subscription) {
+        deps.onObservation(view);
       }
+    } catch (err) {
+      deps.onError?.(err instanceof Error ? err : new Error(String(err)));
+    }
+  })();
+  return {
+    async close() {
+      await subscription.close();
     },
-    {
-      stability: 'immediate',
-      persistent: false,
-      onError: (err) => deps.onError?.(err),
-    },
-  );
+  };
 }
