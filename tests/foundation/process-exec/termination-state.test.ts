@@ -16,7 +16,17 @@ import {
   type TerminationTiming,
 } from '../../../src/foundation/process-exec/termination-state.js';
 
-const TIMING: TerminationTiming = { graceMs: 5000, confirmMs: 500, pollIntervalMs: 100 };
+// Owner-supplied budgets for the checkpoint fixtures; mirrors the documented example.
+const STATE_GRACE_MS = 5000;
+const STATE_CONFIRM_MS = 500;
+const STATE_POLL_MS = 100;
+// Deliberately fractional to prove timing validation rejects non-integral budgets.
+const FRACTIONAL_CONFIRM_MS = 1.5;
+const TIMING: TerminationTiming = {
+  graceMs: STATE_GRACE_MS,
+  confirmMs: STATE_CONFIRM_MS,
+  pollIntervalMs: STATE_POLL_MS,
+};
 const START = 'Tue Nov 10 13:27:59 2026';
 
 function reference(overrides: Record<string, unknown> = {}): ProcessRef {
@@ -115,7 +125,9 @@ describe('termination checkpoint schema', () => {
     }],
     ['damaged reference', initial(), candidate => { candidate.ref = '{broken'; }],
     ['invalid timing', initial(), candidate => {
-      candidate.timing = { graceMs: 5000, confirmMs: 500, pollIntervalMs: 0 };
+      candidate.timing = {
+        graceMs: STATE_GRACE_MS, confirmMs: STATE_CONFIRM_MS, pollIntervalMs: 0,
+      };
     }],
     ['invalid phase', initial(), candidate => { candidate.phase = 'observing'; }],
     ['outcome phase mismatch', initial(), candidate => { candidate.outcome = 'gone'; }],
@@ -188,7 +200,7 @@ describe('beginTermination', () => {
       null,
       {},
       { graceMs: -1, confirmMs: 1, pollIntervalMs: 1 },
-      { graceMs: 1, confirmMs: 1.5, pollIntervalMs: 1 },
+      { graceMs: 1, confirmMs: FRACTIONAL_CONFIRM_MS, pollIntervalMs: 1 },
       { graceMs: 1, confirmMs: 1, pollIntervalMs: 0 },
       { graceMs: 1, confirmMs: 1 },
       { graceMs: 1, confirmMs: 1, pollIntervalMs: 1, ownerJournal: 'x' },
