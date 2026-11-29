@@ -9,7 +9,6 @@
 import * as path from 'path';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import { isFileNotFound } from '../fs/index.js';
-import type { ProcessMatchCleanupOutcome } from '../process-exec/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 import { reconcileOwnedProcesses, type DispositionReceipt } from './disposition.js';
 import { STATUS_SUBDIR } from './paths.js';
@@ -205,7 +204,17 @@ function serializeError(error: unknown): unknown {
   };
 }
 
-function cleanupOutcome(receipt: DispositionReceipt): ProcessMatchCleanupOutcome {
+type CleanupOutcome =
+  | { kind: 'clear'; terminated: number; pids: number[]; skipped: number[] }
+  | { kind: 'not_needed'; skipped: number[] }
+  | {
+      kind: 'blocked';
+      stage: 'enumerate' | 'signal' | 'verify';
+      error: unknown;
+      pids: number[];
+    };
+
+function cleanupOutcome(receipt: DispositionReceipt): CleanupOutcome {
   if (receipt.kind === 'blocked') {
     return {
       kind: 'blocked',
@@ -225,7 +234,7 @@ function cleanupOutcome(receipt: DispositionReceipt): ProcessMatchCleanupOutcome
 
 function outcomeRecord(
   requestId: string,
-  outcome: ProcessMatchCleanupOutcome,
+  outcome: CleanupOutcome,
 ): OrphanCleanupOutcomeRecord {
   const base = {
     schema_version: 1 as const,
