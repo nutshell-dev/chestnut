@@ -417,3 +417,94 @@ export function sendFailureReason(error: unknown): ProcessUnavailableReason {
   if (code === 'ETIMEDOUT') return 'timed_out';
   return 'query_failed';
 }
+
+export type TerminationObservationKind = 'alive' | 'gone' | 'unknown';
+
+export type TerminationDecision =
+  | {
+      readonly kind: 'progress';
+      readonly state: TerminationState;
+      readonly next: { readonly kind: 'advance' }
+        | { readonly kind: 'wait'; readonly atMs: number };
+    }
+  | {
+      readonly kind: 'complete';
+      readonly state: TerminationState;
+      readonly outcome: TerminationOutcome;
+    }
+  | {
+      readonly kind: 'blocked';
+      readonly state: TerminationState;
+      readonly reason: ProcessUnavailableReason;
+    };
+
+/**
+ * Convert one technical observation into the next persistable state. No signal
+ * is implied: a prepared phase only becomes send-ready by returning `advance`.
+ */
+export function decideAfterObservation(
+  state: TerminationState,
+  observation: TerminationObservationKind,
+  reason: ProcessUnavailableReason | undefined,
+  nowMs: number,
+): TerminationDecision {
+  if (observation === 'gone') {
+    return { kind: 'complete', state: completeWith(state, 'gone'), outcome: 'gone' };
+  }
+  if (observation === 'unknown') {
+    invariant(reason !== undefined, 'unknown observation requires a reason');
+    return { kind: 'blocked', state, reason };
+  }
+  switch (state.phase) {
+    case 'initial':
+    case 'prepared_term':
+      return { kind: 'progress', state: prepareTerm(state), next: { kind: 'advance' } };
+    case 'prepared_kill':
+      return { kind: 'progress', state: prepareKill(state), next: { kind: 'advance' } };
+    case 'wait_term': {
+      invariant(state.graceDeadlineAtMs !== null, 'wait_term requires a grace deadline');
+      const atMs = state.graceDeadlineAtMs;
+      if (nowMs >= atMs) {
+        return { kind: 'progress', state: prepareKill(state), next: { kind: 'advance' } };
+      }
+      return { kind: 'progress', state, next: { kind: 'wait', atMs } };
+    }
+    case 'wait_kill': {
+      invariant(state.confirmDeadlineAtMs !== null, 'wait_kill requires a confirm deadline');
+      const atMs = state.confirmDeadlineAtMs;
+      if (nowMs >= atMs) {
+        return {
+          kind: 'complete',
+          state: completeWith(state, 'still_alive'),
+          outcome: 'still_alive',
+        };
+      }
+      return { kind: 'progress', state, next: { kind: 'wait', atMs } };
+    }
+    case 'complete':
+      invariant(false, 'complete state must not be observed again');
+  }
+}
+
+/** Convert one synchronous send return into the next persistable state. */
+export function decideAfterSend(
+  state: TerminationState,
+  result: 'sent' | 'esrch' | 'failed',
+  nowMs: number,
+  reason?: ProcessUnavailableReason,
+): TerminationDecision {
+  const resolved = resolvePending(state, result);
+  if (result === 'sent') {
+    const waiting = enterWait(resolved, nowMs);
+    const atMs = waiting.phase === 'wait_term'
+      ? waiting.graceDeadlineAtMs
+      : waiting.confirmDeadlineAtMs;
+    invariant(atMs !== null, 'waiting phase requires a committed deadline');
+    return { kind: 'progress', state: waiting, next: { kind: 'wait', atMs } };
+  }
+  if (result === 'esrch') {
+    return { kind: 'complete', state: completeWith(resolved, 'gone'), outcome: 'gone' };
+  }
+  invariant(reason !== undefined, 'failed send requires a reason');
+  return { kind: 'blocked', state: resolved, reason };
+}

@@ -12,12 +12,24 @@ import {
   processTargetFromRef,
   type ProcessRef,
 } from './process-reference.js';
+import { decodeTerminationRefTarget, observeTerminationRef } from './process-ref-target.js';
+import type { ProcessTargetObservation } from './process-target.js';
 import type { ProcessUnavailableReason } from './types.js';
 import {
+  bumpSequence,
   createInitialState,
+  decideAfterObservation,
+  decideAfterSend,
+  decodeTerminationCheckpoint,
   decodeTerminationTiming,
   encodeTerminationCheckpoint,
+  lastSendFact,
+  resolvePending,
+  sendFailureReason,
   type TerminationCheckpoint,
+  type TerminationDecision,
+  type TerminationSignal,
+  type TerminationState,
   type TerminationTiming,
 } from './termination-state.js';
 
@@ -110,4 +122,222 @@ export function beginTermination(
       operation: 'begin', outcome: 'initial', ref: decoded.value, timing: validTiming,
     }]),
   };
+}
+
+interface SendReturn {
+  readonly outcome: 'sent' | 'esrch' | 'failed';
+  readonly error?: unknown;
+}
+
+function sendSignal(pid: number, signal: TerminationSignal): SendReturn {
+  try {
+    process.kill(pid, signal === 'TERM' ? 'SIGTERM' : 'SIGKILL');
+    return { outcome: 'sent' };
+  } catch (error) {
+    // silent: the original error is returned with the typed send outcome.
+    if (typeof error === 'object' && error !== null && 'code' in error
+        && (error as { code: unknown }).code === 'ESRCH') {
+      return { outcome: 'esrch', error };
+    }
+    return { outcome: 'failed', error };
+  }
+}
+
+function observeRef(ref: ProcessRef, atMs: number): ProcessTargetObservation {
+  try {
+    return observeTerminationRef(ref);
+  } catch (error) {
+    // silent: an observation throw is delivered as typed unknown evidence, never a signal.
+    return {
+      kind: 'unknown',
+      reason: 'query_failed',
+      evidence: encodeProcessEvidence(atMs, [{
+        operation: 'observe', outcome: 'throw', error,
+      }]),
+    };
+  }
+}
+
+function observationFacts(observation: ProcessTargetObservation): readonly unknown[] {
+  const summary: Record<string, unknown> = {
+    operation: 'observation',
+    outcome: observation.kind,
+  };
+  if (observation.kind !== 'alive') summary.reason = observation.reason;
+  return [...observation.evidence.facts, summary];
+}
+
+function decisionFact(decision: TerminationDecision): Record<string, unknown> {
+  if (decision.kind === 'progress') {
+    return {
+      operation: 'decision',
+      outcome: 'progress',
+      phase: decision.state.phase,
+      next: decision.next,
+    };
+  }
+  if (decision.kind === 'complete') {
+    return { operation: 'decision', outcome: 'complete', terminal: decision.outcome };
+  }
+  return { operation: 'decision', outcome: 'blocked', reason: decision.reason };
+}
+
+function stepFromDecision(
+  decision: TerminationDecision,
+  atMs: number,
+  facts: readonly unknown[],
+): TerminationStep {
+  const checkpoint = encodeTerminationCheckpoint(bumpSequence(decision.state));
+  const evidence = encodeProcessEvidence(atMs, [...facts, decisionFact(decision)]);
+  if (decision.kind === 'progress') {
+    return { kind: 'progress', checkpoint, next: decision.next, evidence };
+  }
+  if (decision.kind === 'complete') {
+    return { kind: 'complete', checkpoint, outcome: decision.outcome, evidence };
+  }
+  return { kind: 'blocked', checkpoint, reason: decision.reason, evidence };
+}
+
+function completeFromState(
+  state: TerminationState,
+  atMs: number,
+  operation: 'continue' | 'recover',
+): TerminationStep {
+  const outcome = state.outcome;
+  if (outcome === null) {
+    throw new Error('termination state invariant violated: complete outcome missing');
+  }
+  return {
+    kind: 'complete',
+    checkpoint: encodeTerminationCheckpoint(state),
+    outcome,
+    evidence: encodeProcessEvidence(atMs, [{
+      operation, outcome: 'complete', terminal: outcome,
+    }]),
+  };
+}
+
+function advanceWithObservation(
+  state: TerminationState,
+  observation: ProcessTargetObservation,
+  atMs: number,
+): TerminationStep {
+  const decision = decideAfterObservation(
+    state,
+    observation.kind,
+    observation.kind === 'unknown' ? observation.reason : undefined,
+    atMs,
+  );
+  return stepFromDecision(decision, atMs, observationFacts(observation));
+}
+
+function advancePrepared(state: TerminationState, atMs: number): TerminationStep {
+  const last = lastSendFact(state);
+  if (last === undefined || last.result !== 'prepared') {
+    return advanceWithObservation(state, observeRef(state.ref, atMs), atMs);
+  }
+  const target = decodeTerminationRefTarget(state.ref);
+  if (target.kind === 'invalid') {
+    return stepFromDecision(
+      { kind: 'blocked', state: resolvePending(state, 'not_sent'), reason: 'identity_unverifiable' },
+      atMs,
+      [{ operation: 'termination_target', outcome: 'invalid' }, ...target.evidence.facts],
+    );
+  }
+  // No await or upper-layer call may sit between this observation and the send.
+  const observation = observeRef(state.ref, atMs);
+  if (observation.kind !== 'alive') {
+    return advanceWithObservation(resolvePending(state, 'not_sent'), observation, atMs);
+  }
+  const sent = sendSignal(target.target.pid, last.signal);
+  const sendFact: Record<string, unknown> = {
+    operation: 'signal',
+    outcome: sent.outcome,
+    signal: last.signal,
+    attempt: last.attempt,
+    target: target.target,
+  };
+  if (sent.error !== undefined) sendFact.error = sent.error;
+  const decision = decideAfterSend(
+    state,
+    sent.outcome,
+    Date.now(),
+    sent.outcome === 'failed' ? sendFailureReason(sent.error) : undefined,
+  );
+  return stepFromDecision(decision, atMs, [...observationFacts(observation), sendFact]);
+}
+
+function recoverStep(state: TerminationState, atMs: number): TerminationStep {
+  if (state.phase === 'complete') return completeFromState(state, atMs, 'recover');
+  const last = lastSendFact(state);
+  const recovered = last?.result === 'prepared' ? resolvePending(state, 'unknown') : state;
+  const observation = observeRef(recovered.ref, atMs);
+  const decision = decideAfterObservation(
+    recovered,
+    observation.kind,
+    observation.kind === 'unknown' ? observation.reason : undefined,
+    atMs,
+  );
+  return stepFromDecision(decision, atMs, [
+    {
+      operation: 'recover',
+      phase: recovered.phase,
+      pending: last?.result === 'prepared' ? 'prepared_unknown' : 'none',
+    },
+    ...observationFacts(observation),
+  ]);
+}
+
+function continueStep(state: TerminationState, atMs: number): TerminationStep {
+  if (state.phase === 'complete') return completeFromState(state, atMs, 'continue');
+  if (state.phase === 'prepared_term' || state.phase === 'prepared_kill') {
+    return advancePrepared(state, atMs);
+  }
+  return advanceWithObservation(state, observeRef(state.ref, atMs), atMs);
+}
+
+/**
+ * Advance exactly one technical step. `continue` sends at most one TERM/KILL
+ * and only from a persisted prepared checkpoint; `recover` decodes and observes
+ * without sending and records an unreturned prepared attempt as unknown. The
+ * next wait time is an absolute fact for the owner's own scheduler; L1 never
+ * keeps a background timer.
+ */
+export async function advanceTermination(input:
+  | { readonly kind: 'continue'; readonly checkpoint: TerminationCheckpoint }
+  | { readonly kind: 'recover'; readonly stored: unknown }
+): Promise<TerminationStep> {
+  const atMs = Date.now();
+  if (input.kind === 'recover') {
+    const decoded = decodeTerminationCheckpoint(input.stored);
+    if (decoded.kind === 'invalid') {
+      return {
+        kind: 'blocked',
+        checkpoint: null,
+        reason: 'invalid_checkpoint',
+        evidence: encodeProcessEvidence(atMs, [{
+          operation: 'decode',
+          outcome: 'invalid_checkpoint',
+          detail: decoded.detail,
+          input: decoded.raw,
+        }]),
+      };
+    }
+    return recoverStep(decoded.state, atMs);
+  }
+  const decoded = decodeTerminationCheckpoint(input.checkpoint);
+  if (decoded.kind === 'invalid') {
+    return {
+      kind: 'blocked',
+      checkpoint: null,
+      reason: 'invalid_checkpoint',
+      evidence: encodeProcessEvidence(atMs, [{
+        operation: 'decode',
+        outcome: 'invalid_checkpoint',
+        detail: decoded.detail,
+        input: decoded.raw,
+      }]),
+    };
+  }
+  return continueStep(decoded.state, atMs);
 }
