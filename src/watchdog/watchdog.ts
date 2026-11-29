@@ -64,7 +64,7 @@ import {
 import {
   newWatchdogAttempt, prepareCandidate, commitOwnership, retireOwnership,
   writeCandidateOutcome, inspectActive, recordGenerationTerminal, WATCHDOG_ACTIVE_DIR,
-  currentLegacyParentRoot, legacyParentMatchesInstance,
+  currentLegacyParentRoot, legacyParentMatchesInstance, inspectWatchdogRuntimeAuthority,
   type WatchdogOwnership, type WatchdogOwnerRecord, type WatchdogGenerationTerminal,
 } from './watchdog-ownership.js';
 import {
@@ -617,6 +617,28 @@ export async function runWatchdogLoop(
 
   while (!stopped) {
     const now = Date.now();
+    // Phase 2280 C03: start-up authority is not permanent. Before any new
+    // supervision action or shared-state write, re-check that this process is
+    // still the exact active owner; otherwise stop side effects and return.
+    const runtimeAuthority = inspectWatchdogRuntimeAuthority(
+      getChestnutFs(fsFactory),
+      {
+        attemptId: currentOwnership!.record.attempt_id,
+        ownerToken: currentOwnership!.ownerToken,
+        pid: currentOwnership!.pid,
+      },
+    );
+    if (runtimeAuthority.kind !== 'owned') {
+      auditWriter.write(
+        WATCHDOG_AUDIT_EVENTS.OWNERSHIP_LOST,
+        'ctx=runtime_authority',
+        `kind=${runtimeAuthority.kind}`,
+        `reason=${runtimeAuthority.reason}`,
+        `evidence=${runtimeAuthority.evidenceId}`,
+      );
+      auditWriter.dispose?.();
+      return;
+    }
     // 1. Check motion liveness
     const status = pm.liveness(resolveClawDaemonDir(
       MOTION_CLAW_ID,
