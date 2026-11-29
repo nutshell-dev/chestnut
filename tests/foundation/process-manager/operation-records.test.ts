@@ -12,6 +12,7 @@ import {
   publishRequestRecord,
   publishStepRecord,
   publishTargetRecord,
+  readOperationRecord,
   readOperationRecovery,
   type OperationFinalRecord,
   type OperationRequestRecord,
@@ -278,5 +279,88 @@ describe('PM operation record publication', () => {
     expect(recovery.kind).toBe('malformed');
     if (recovery.kind !== 'malformed') return;
     expect(recovery.record).toBe(targetPath);
+  });
+
+  it('rejects a target or step bound to another resource incarnation', () => {
+    const { fs: fileSystem, root, opsDir } = workspace();
+    expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
+    const otherResource: OperationResourceIdentity = {
+      daemonDir: resource(root).daemonDir,
+      incarnationId: 'incarnation-other',
+    };
+    const targetPath = getOperationTargetPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID);
+    expect(publishTargetRecord(fileSystem, opsDir,
+      targetRecord(root, TARGET_A, { resource: otherResource })).kind).toBe('durable');
+    const targetRecovery = readOperationRecovery(fileSystem, opsDir, REQUEST_ID);
+    expect(targetRecovery).toMatchObject({ kind: 'malformed', record: targetPath });
+
+    const second = workspace();
+    expect(publishRequestRecord(second.fs, second.opsDir, requestRecord(second.root)).kind).toBe('durable');
+    expect(publishTargetRecord(second.fs, second.opsDir, targetRecord(second.root, TARGET_A)).kind)
+      .toBe('durable');
+    const stepPath = getOperationStepPath(second.opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 1);
+    expect(publishStepRecord(second.fs, second.opsDir,
+      stepRecord(second.root, 1, null, { resource: otherResource })).kind).toBe('durable');
+    const stepRecovery = readOperationRecovery(second.fs, second.opsDir, REQUEST_ID);
+    expect(stepRecovery).toMatchObject({ kind: 'malformed', record: stepPath });
+  });
+
+  it('blocks a step sequence gap during recovery and keeps the surviving records', () => {
+    const { fs: fileSystem, root, opsDir } = workspace();
+    expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
+    expect(publishTargetRecord(fileSystem, opsDir, targetRecord(root, TARGET_A)).kind).toBe('durable');
+    const publish = (seq: number, previousDigest: string | null): string => {
+      expect(publishStepRecord(fileSystem, opsDir, stepRecord(root, seq, previousDigest)).kind)
+        .toBe('durable');
+      return digestOperationRecord(fileSystem.readSync(
+        getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, seq),
+      ));
+    };
+    const firstDigest = publish(1, null);
+    const secondDigest = publish(2, firstDigest);
+    publish(3, secondDigest);
+    const secondPath = getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 2);
+    const thirdPath = getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 3);
+    fs.unlinkSync(secondPath);
+    const firstBytes = fileSystem.readSync(
+      getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 1),
+    );
+    const thirdBytes = fileSystem.readSync(thirdPath);
+
+    const recovery = readOperationRecovery(fileSystem, opsDir, REQUEST_ID);
+    expect(recovery).toMatchObject({ kind: 'malformed', record: thirdPath });
+    expect(fileSystem.readSync(
+      getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 1),
+    )).toBe(firstBytes);
+    expect(fileSystem.readSync(thirdPath)).toBe(thirdBytes);
+    expect(readOperationRecord(fileSystem, thirdPath).kind).toBe('ok');
+  });
+
+  it('classifies an unexpected step directory entry as malformed', () => {
+    const { fs: fileSystem, root, opsDir } = workspace();
+    expect(publishRequestRecord(fileSystem, opsDir, requestRecord(root)).kind).toBe('durable');
+    expect(publishTargetRecord(fileSystem, opsDir, targetRecord(root, TARGET_A)).kind).toBe('durable');
+    expect(publishStepRecord(fileSystem, opsDir, stepRecord(root, 1, null)).kind).toBe('durable');
+    const stepsDir = path.dirname(getOperationStepPath(opsDir, REQUEST_ID, TARGET_A, ATTEMPT_ID, 1));
+    const strayPath = path.join(stepsDir, 'notes.txt');
+    fs.writeFileSync(strayPath, 'stray', 'utf8');
+
+    const recovery = readOperationRecovery(fileSystem, opsDir, REQUEST_ID);
+    expect(recovery).toMatchObject({ kind: 'malformed', record: strayPath });
+    expect(fileSystem.readSync(strayPath)).toBe('stray');
+  });
+
+  it('rejects an unsupported record version without overwriting it', () => {
+    const { fs: fileSystem, root, opsDir } = workspace();
+    const requestPath = getOperationRequestPath(opsDir, REQUEST_ID);
+    fs.mkdirSync(path.dirname(requestPath), { recursive: true });
+    const future = JSON.stringify({ ...requestRecord(root), version: 2 }, null, 2);
+    fs.writeFileSync(requestPath, future, 'utf8');
+
+    const recovery = readOperationRecovery(fileSystem, opsDir, REQUEST_ID);
+    expect(recovery).toMatchObject({ kind: 'malformed', record: requestPath });
+    if (recovery.kind !== 'malformed') return;
+    expect(String(recovery.cause)).toContain('version');
+    expect(fileSystem.readSync(requestPath)).toBe(future);
   });
 });

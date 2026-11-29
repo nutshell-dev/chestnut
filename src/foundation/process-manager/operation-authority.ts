@@ -12,6 +12,7 @@
  */
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import {
+  confirmOperationRecordDurable,
   digestOperationRecord,
   getOperationClaimPath,
   getOperationCompletionPath,
@@ -184,7 +185,7 @@ export function checkOperationAuthority(
 }
 
 function completionDigest(
-  fs: FileSystem, opsDir: string, sequence: number, requestId: string,
+  fs: FileSystem, opsDir: string, sequence: number,
 ): { kind: 'ok'; digest: string } | { kind: 'missing' } | { kind: 'unknown'; evidenceId: string } {
   const completionPath = getOperationCompletionPath(opsDir, sequence);
   const read = readOperationRecord(fs, completionPath);
@@ -195,9 +196,8 @@ function completionDigest(
   if (read.record.sequence !== sequence) {
     return { kind: 'unknown', evidenceId: `completion-sequence-mismatch:${completionPath}` };
   }
-  if (read.record.requestId !== requestId) {
-    return { kind: 'unknown', evidenceId: `completion-request-mismatch:${completionPath}` };
-  }
+  // The previous completion belongs to the previous request; only its sequence
+  // and cited digest bind it. The session layer validates the full chain.
   return { kind: 'ok', digest: digestOperationRecord(read.content) };
 }
 
@@ -245,7 +245,7 @@ export function claimOperation(
         cause: new OperationAuthorityInputError(`seq ${input.sequence} requires the previous completion digest`),
       };
     }
-    const completion = completionDigest(fs, opsDir, input.sequence - 1, input.requestId);
+    const completion = completionDigest(fs, opsDir, input.sequence - 1);
     if (completion.kind === 'missing') {
       return {
         kind: 'blocked', stage: 'prepare',
@@ -264,6 +264,35 @@ export function claimOperation(
         cause: new OperationAuthorityInputError(`previous completion digest mismatch at seq ${input.sequence - 1}`),
       };
     }
+  }
+
+  const claimPath = getOperationClaimPath(opsDir, input.sequence);
+  const existing = readOperationRecord(fs, claimPath);
+  if (existing.kind === 'malformed') {
+    return {
+      kind: 'blocked', stage: 'prepare',
+      cause: new OperationAuthorityStateError(
+        `malformed-claim:${claimPath}`, 'claim state is unknown',
+      ),
+    };
+  }
+  if (existing.kind === 'ok') {
+    if (existing.record.kind !== 'claim') {
+      return {
+        kind: 'blocked', stage: 'prepare',
+        cause: new OperationAuthorityStateError(
+          `claim-kind:${claimPath}`, 'claim state is unknown',
+        ),
+      };
+    }
+    const holder = existing.record;
+    if (holder.requestId !== input.requestId
+      || holder.sequence !== input.sequence
+      || holder.actorRef !== input.actorRef
+      || holder.previousCompletionDigest !== input.previousCompletionDigest) {
+      return { kind: 'lost', evidenceId: `claim:${claimPath}` };
+    }
+    return acceptExistingClaim(fs, opsDir, claimPath, input);
   }
 
   const snapshot = readAuthoritySnapshot(fs, opsDir, input.sequence);
@@ -288,7 +317,6 @@ export function claimOperation(
     createdAt: new Date().toISOString(),
   };
   const published = publishClaimRecord(fs, opsDir, claim);
-  const claimPath = getOperationClaimPath(opsDir, input.sequence);
   if (published.kind === 'durable') {
     return {
       kind: 'claimed',
@@ -297,28 +325,63 @@ export function claimOperation(
     };
   }
   if (published.kind === 'existing_same') {
-    return {
-      kind: 'claimed',
-      authority: { requestId: input.requestId, sequence: input.sequence, epoch: 0 },
-      evidenceId: `claim:${claimPath}`,
-    };
+    return acceptExistingClaim(fs, opsDir, claimPath, input);
   }
   if (published.stage === 'publish' && published.visible) {
-    const existing = readOperationRecord(fs, claimPath);
-    if (existing.kind === 'ok' && existing.record.kind === 'claim'
-      && existing.record.requestId === input.requestId
-      && existing.record.sequence === input.sequence
-      && existing.record.actorRef === input.actorRef
-      && existing.record.previousCompletionDigest === input.previousCompletionDigest) {
-      return {
-        kind: 'claimed',
-        authority: { requestId: input.requestId, sequence: input.sequence, epoch: 0 },
-        evidenceId: `claim:${claimPath}`,
-      };
+    const winner = readOperationRecord(fs, claimPath);
+    if (winner.kind === 'ok' && winner.record.kind === 'claim'
+      && winner.record.requestId === input.requestId
+      && winner.record.sequence === input.sequence
+      && winner.record.actorRef === input.actorRef
+      && winner.record.previousCompletionDigest === input.previousCompletionDigest) {
+      return acceptExistingClaim(fs, opsDir, claimPath, input);
     }
     return { kind: 'lost', evidenceId: `claim:${claimPath}` };
   }
   return { kind: 'blocked', stage: published.stage, cause: published.cause };
+}
+
+/**
+ * Phase 2280 E03: a claim found on disk authorizes work only after the latest
+ * epoch is still zero and its original bytes are durability-confirmed.
+ */
+function acceptExistingClaim(
+  fs: FileSystem,
+  opsDir: string,
+  claimPath: string,
+  input: ClaimOperationInput,
+): ClaimOperationResult {
+  const snapshot = readAuthoritySnapshot(fs, opsDir, input.sequence);
+  if (snapshot.kind === 'unknown') {
+    return {
+      kind: 'blocked', stage: 'prepare',
+      cause: new OperationAuthorityStateError(snapshot.evidenceId, 'claim state is unknown'),
+    };
+  }
+  if (snapshot.kind === 'none') {
+    return {
+      kind: 'blocked', stage: 'prepare',
+      cause: new OperationAuthorityStateError(
+        `missing-claim:${claimPath}`, 'claim disappeared before durability confirmation',
+      ),
+    };
+  }
+  if (snapshot.epoch > 0) {
+    return { kind: 'lost', evidenceId: `authority:${snapshot.digest}` };
+  }
+  const durable = confirmOperationRecordDurable(fs, claimPath);
+  if (durable.kind !== 'durable') {
+    return {
+      kind: 'blocked',
+      stage: durable.stage === 'sync' ? 'sync' : 'prepare',
+      cause: durable.cause,
+    };
+  }
+  return {
+    kind: 'claimed',
+    authority: { requestId: input.requestId, sequence: input.sequence, epoch: 0 },
+    evidenceId: `claim:${claimPath}`,
+  };
 }
 
 export interface CompleteOperationInput {
@@ -353,6 +416,23 @@ export function completeOperation(
   if (check.kind === 'unknown') return { kind: 'unknown', evidenceId: check.evidenceId };
   if (check.kind === 'foreign') return { kind: 'lost', evidenceId: check.evidenceId };
 
+  const completionPath = getOperationCompletionPath(opsDir, input.authority.sequence);
+  const existing = readOperationRecord(fs, completionPath);
+  if (existing.kind === 'malformed') {
+    return { kind: 'blocked', stage: 'prepare', cause: existing.cause };
+  }
+  if (existing.kind === 'ok') {
+    if (existing.record.kind !== 'completion') {
+      return {
+        kind: 'blocked', stage: 'prepare',
+        cause: new OperationAuthorityStateError(
+          `completion-kind:${completionPath}`, 'completion state is unknown',
+        ),
+      };
+    }
+    return acceptExistingCompletion(existing.record, fs, completionPath, input);
+  }
+
   const completion: OperationCompletionRecord = {
     version: 1,
     kind: 'completion',
@@ -364,23 +444,54 @@ export function completeOperation(
     createdAt: new Date().toISOString(),
   };
   const published = publishCompletionRecord(fs, opsDir, completion);
-  const completionPath = getOperationCompletionPath(opsDir, input.authority.sequence);
-  if (published.kind === 'durable' || published.kind === 'existing_same') {
+  if (published.kind === 'durable') {
     return { kind: 'completed', evidenceId: `completion:${completionPath}` };
   }
+  if (published.kind === 'existing_same') {
+    return acceptExistingCompletion(completion, fs, completionPath, input);
+  }
   if (published.stage === 'publish' && published.visible) {
-    const existing = readOperationRecord(fs, completionPath);
-    if (existing.kind === 'ok' && existing.record.kind === 'completion'
-      && existing.record.requestId === input.authority.requestId
-      && existing.record.sequence === input.authority.sequence
-      && existing.record.epoch === input.authority.epoch
-      && existing.record.actorRef === input.actorRef
-      && existing.record.evidenceId === input.evidenceId) {
-      return { kind: 'completed', evidenceId: `completion:${completionPath}` };
+    const winner = readOperationRecord(fs, completionPath);
+    if (winner.kind === 'ok' && winner.record.kind === 'completion'
+      && winner.record.requestId === input.authority.requestId
+      && winner.record.sequence === input.authority.sequence
+      && winner.record.epoch === input.authority.epoch
+      && winner.record.actorRef === input.actorRef
+      && winner.record.evidenceId === input.evidenceId) {
+      return acceptExistingCompletion(winner.record, fs, completionPath, input);
     }
     return { kind: 'lost', evidenceId: `completion:${completionPath}` };
   }
   return { kind: 'blocked', stage: published.stage, cause: published.cause };
+}
+
+/**
+ * Phase 2280 E03: only a durability-confirmed completion unlocks the next
+ * sequence. The original bytes are re-used; a visible-but-unsynced record stays
+ * blocked with its original error until a later confirmation succeeds.
+ */
+function acceptExistingCompletion(
+  record: OperationCompletionRecord,
+  fs: FileSystem,
+  completionPath: string,
+  input: CompleteOperationInput,
+): CompleteOperationResult {
+  if (record.requestId !== input.authority.requestId
+    || record.sequence !== input.authority.sequence
+    || record.epoch !== input.authority.epoch
+    || record.actorRef !== input.actorRef
+    || record.evidenceId !== input.evidenceId) {
+    return { kind: 'lost', evidenceId: `completion:${completionPath}` };
+  }
+  const durable = confirmOperationRecordDurable(fs, completionPath);
+  if (durable.kind !== 'durable') {
+    return {
+      kind: 'blocked',
+      stage: durable.stage === 'sync' ? 'sync' : 'prepare',
+      cause: durable.cause,
+    };
+  }
+  return { kind: 'completed', evidenceId: `completion:${completionPath}` };
 }
 
 export interface TakeoverOperationInput {
@@ -438,6 +549,20 @@ export function takeoverOperation(
       cause: new OperationAuthorityStateError(snapshot.evidenceId, 'takeover base is unknown'),
     };
   }
+  const completionPath = getOperationCompletionPath(opsDir, input.sequence);
+  const completionRead = readOperationRecord(fs, completionPath);
+  if (completionRead.kind === 'malformed') {
+    return { kind: 'blocked', stage: 'prepare', cause: completionRead.cause };
+  }
+  if (completionRead.kind !== 'none') {
+    return {
+      kind: 'blocked', stage: 'prepare',
+      cause: new OperationAuthorityStateError(
+        `completed-operation:${completionPath}`,
+        'a completed sequence cannot be taken over',
+      ),
+    };
+  }
   if (snapshot.requestId !== input.requestId) {
     return {
       kind: 'blocked', stage: 'prepare',
@@ -465,12 +590,15 @@ export function takeoverOperation(
   };
   const published = publishTakeoverRecord(fs, opsDir, takeover);
   const takeoverPath = getOperationTakeoverPath(opsDir, input.sequence, takeover.epoch);
-  if (published.kind === 'durable' || published.kind === 'existing_same') {
+  if (published.kind === 'durable') {
     return {
       kind: 'taken_over',
       authority: { requestId: input.requestId, sequence: input.sequence, epoch: takeover.epoch },
       evidenceId: `takeover:${takeoverPath}`,
     };
+  }
+  if (published.kind === 'existing_same') {
+    return confirmTakeover(fs, takeoverPath, input, takeover.epoch);
   }
   if (published.stage === 'publish' && published.visible) {
     const existing = readOperationRecord(fs, takeoverPath);
@@ -479,13 +607,30 @@ export function takeoverOperation(
       && existing.record.previousActorRef === input.previousActor.actorRef
       && existing.record.goneEvidenceId === input.previousActor.evidenceId
       && existing.record.previousClaimDigest === snapshot.digest) {
-      return {
-        kind: 'taken_over',
-        authority: { requestId: input.requestId, sequence: input.sequence, epoch: takeover.epoch },
-        evidenceId: `takeover:${takeoverPath}`,
-      };
+      return confirmTakeover(fs, takeoverPath, input, takeover.epoch);
     }
     return { kind: 'lost', evidenceId: `takeover:${takeoverPath}` };
   }
   return { kind: 'blocked', stage: published.stage, cause: published.cause };
+}
+
+function confirmTakeover(
+  fs: FileSystem,
+  takeoverPath: string,
+  input: TakeoverOperationInput,
+  epoch: number,
+): TakeoverOperationResult {
+  const durable = confirmOperationRecordDurable(fs, takeoverPath);
+  if (durable.kind !== 'durable') {
+    return {
+      kind: 'blocked',
+      stage: durable.stage === 'sync' ? 'sync' : 'prepare',
+      cause: durable.cause,
+    };
+  }
+  return {
+    kind: 'taken_over',
+    authority: { requestId: input.requestId, sequence: input.sequence, epoch },
+    evidenceId: `takeover:${takeoverPath}`,
+  };
 }
