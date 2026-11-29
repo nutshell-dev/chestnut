@@ -19,6 +19,11 @@ import {
   createScopedTempDirSync,
 } from '../utils/temp.js';
 import type { RetentionScope } from '../utils/resource-retention.js';
+import {
+  archiveRunEvidence,
+  readRunIdentity,
+  recordProcessAction,
+} from '../utils/process-action-evidence.js';
 
 export const cliPath = path.resolve(__dirname, '../../dist/cli.js');
 export const CONFIG_REPAIR_REF = 'PHASE2221_INTEGRATION_KEY';
@@ -120,6 +125,13 @@ export async function finishConfigRepairCase<T>(
     }
   }, async () => {
     if (completionFailed) return;
+    const identity = readRunIdentity();
+    if (identity !== undefined) {
+      const archived = archiveRunEvidence(identity);
+      if (archived.kind === 'blocked') {
+        return retainAndThrow(new Error('process evidence archive incomplete', { cause: archived.error }));
+      }
+    }
     try {
       await cleanupTempDir(workspace.root);
     } catch (cleanup) {
@@ -973,9 +985,26 @@ export async function runConfigRepairSession(
   // deadline; output already received before this point is part of the result.
   child.stdout.off('data', onStdout);
   child.stderr.off('data', onStderr);
+  const runIdentity = readRunIdentity();
+  let processEvidenceError: unknown;
+  if (runIdentity !== undefined) {
+    try {
+      for (const attempt of attempts) {
+        recordProcessAction(runIdentity, {
+          action: `${attempt.resource}.${attempt.operation}`,
+          target: { kind: 'workspace', root: workspace.root },
+          outcome: typeof attempt.outcome === 'string' ? attempt.outcome : 'recorded',
+          evidence: attempt.outcome,
+        });
+      }
+    } catch (error) {
+      processEvidenceError = error;
+      recordError('process_evidence.write', error);
+    }
+  }
   const result = makeResult();
   finalized = true;
-  let evidenceError: unknown;
+  let evidenceError: unknown = processEvidenceError;
   try {
     writeSessionEvidence(result);
   } catch (error) {
