@@ -13,6 +13,14 @@
 import * as path from 'node:path';
 import { isFileNotFound, type FileEntry, type FileSystem } from '../fs/index.js';
 import { newUuid, sha256Hex } from '../node-utils/index.js';
+import {
+  isLifecycleEffectKind,
+  validateLifecycleAction,
+  validateLifecycleReceiptPayload,
+  type LifecycleAction,
+  type LifecycleEffectKind,
+  type LifecycleReceiptPayload,
+} from './operation-types.js';
 import { getOperationsDir, OPERATIONS_DIR_NAME } from './paths.js';
 
 const RECORD_VERSION = 1;
@@ -26,8 +34,15 @@ const FINAL_FILE = 'final.json';
 const CLAIMS_DIR_NAME = 'claims';
 const COMPLETIONS_DIR_NAME = 'completions';
 const TAKEOVERS_DIR_NAME = 'takeovers';
+const PROPOSAL_FILE = 'proposal.json';
+const INTENT_COMMIT_FILE = 'intent-commit.json';
+const EFFECTS_DIR_NAME = 'effects';
+const PREPARED_FILE = 'prepared.json';
+const EFFECT_RESULT_FILE = 'result.json';
+const ACTION_RESULT_FILE = 'action-result.json';
 const DIGEST_PREFIX = 'sha256:';
 const STEP_FILE_PATTERN = /^[1-9][0-9]*\.json$/;
+const EFFECT_ID_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export interface OperationResourceIdentity {
   readonly daemonDir: string;
@@ -51,6 +66,68 @@ export interface OperationRequestRecord {
   readonly cause: string;
   readonly previousIntentRevision: number | null;
   readonly targets: readonly string[];
+  readonly createdAt: string;
+  /** Phase 2280 E04: frozen business action for lifecycle operations. */
+  readonly action?: LifecycleAction;
+}
+
+export interface OperationProposalRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'proposal';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly oldRevision: number | null;
+  readonly newRevision: number;
+  readonly mode: 'running' | 'stopped';
+  readonly targetGenerationId: string | null;
+  readonly condition: 'never_requested' | null;
+  readonly decision: 'commit' | 'unchanged';
+  readonly createdAt: string;
+}
+
+export interface OperationIntentCommitRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'intent_commit';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly revision: number;
+  readonly mode: 'running' | 'stopped';
+  readonly targetGenerationId: string | null;
+  readonly projectionDurability: 'durable' | 'visible_unknown';
+  readonly evidenceId: string;
+  readonly createdAt: string;
+}
+
+export interface OperationEffectPreparedRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'os_prepared';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly effectId: string;
+  readonly effectKind: LifecycleEffectKind;
+  readonly payload: unknown;
+  readonly createdAt: string;
+}
+
+export interface OperationEffectResultRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'os_result';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly effectId: string;
+  readonly effectKind: LifecycleEffectKind;
+  readonly visible: boolean;
+  readonly durability: 'durable' | 'unknown';
+  readonly payload: unknown;
+  readonly createdAt: string;
+}
+
+export interface OperationActionResultRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'action_result';
+  readonly requestId: string;
+  readonly resource: OperationResourceIdentity;
+  readonly receipt: LifecycleReceiptPayload;
   readonly createdAt: string;
 }
 
@@ -147,7 +224,12 @@ export type OperationRecord =
   | OperationFinalRecord
   | OperationClaimRecord
   | OperationCompletionRecord
-  | OperationTakeoverRecord;
+  | OperationTakeoverRecord
+  | OperationProposalRecord
+  | OperationIntentCommitRecord
+  | OperationEffectPreparedRecord
+  | OperationEffectResultRecord
+  | OperationActionResultRecord;
 
 export type OperationPublishResult =
   | { readonly kind: 'durable'; readonly recordId: string }
@@ -234,7 +316,7 @@ function validateResource(value: unknown): string | undefined {
 
 function validateRequest(record: Record<string, unknown>): string | undefined {
   const keys = ['version', 'kind', 'requestId', 'resource', 'generationId', 'actorRef',
-    'cause', 'previousIntentRevision', 'targets', 'createdAt'];
+    'cause', 'previousIntentRevision', 'targets', 'createdAt', 'action'];
   if (!hasOnlyKeys(record, keys)) return 'request has unknown keys';
   if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'requestId is not a safe segment';
   if (!nonEmptyString(record.actorRef)) return 'actorRef is required';
@@ -245,6 +327,10 @@ function validateRequest(record: Record<string, unknown>): string | undefined {
   }
   if (!Array.isArray(record.targets) || !record.targets.every(nonEmptyString)) return 'targets must be non-empty strings';
   if (!nonEmptyString(record.createdAt)) return 'createdAt is required';
+  if (record.action !== undefined) {
+    const invalid = validateLifecycleAction(record.action);
+    if (invalid !== undefined) return invalid;
+  }
   return validateResource(record.resource);
 }
 
@@ -370,6 +456,105 @@ function validateTakeover(record: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+function validateProposal(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'resource', 'oldRevision', 'newRevision',
+    'mode', 'targetGenerationId', 'condition', 'decision', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'proposal has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) {
+    return 'proposal requestId is invalid';
+  }
+  if (record.oldRevision !== null && !isSafeCount(record.oldRevision)) {
+    return 'proposal oldRevision is invalid';
+  }
+  if (!isSafeCount(record.newRevision) || record.newRevision < 1) {
+    return 'proposal newRevision must be positive';
+  }
+  if (record.mode !== 'running' && record.mode !== 'stopped') return 'proposal mode is invalid';
+  if (record.targetGenerationId !== null && !nonEmptyString(record.targetGenerationId)) {
+    return 'proposal targetGenerationId is invalid';
+  }
+  if (record.condition !== null && record.condition !== 'never_requested') {
+    return 'proposal condition is invalid';
+  }
+  if (record.decision !== 'commit' && record.decision !== 'unchanged') {
+    return 'proposal decision is invalid';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'proposal createdAt is required';
+  return validateResource(record.resource);
+}
+
+function validateIntentCommit(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'resource', 'revision', 'mode',
+    'targetGenerationId', 'projectionDurability', 'evidenceId', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'intent_commit has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) {
+    return 'intent_commit requestId is invalid';
+  }
+  if (!isSafeCount(record.revision) || record.revision < 1) {
+    return 'intent_commit revision must be positive';
+  }
+  if (record.mode !== 'running' && record.mode !== 'stopped') return 'intent_commit mode is invalid';
+  if (record.targetGenerationId !== null && !nonEmptyString(record.targetGenerationId)) {
+    return 'intent_commit targetGenerationId is invalid';
+  }
+  if (record.projectionDurability !== 'durable'
+    && record.projectionDurability !== 'visible_unknown') {
+    return 'intent_commit durability is invalid';
+  }
+  if (!nonEmptyString(record.evidenceId) || !nonEmptyString(record.createdAt)) {
+    return 'intent_commit evidence/createdAt are required';
+  }
+  return validateResource(record.resource);
+}
+
+function effectIdentity(record: Record<string, unknown>): string | undefined {
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) {
+    return 'effect requestId is invalid';
+  }
+  if (!nonEmptyString(record.effectId) || !EFFECT_ID_PATTERN.test(record.effectId)) {
+    return 'effectId is invalid';
+  }
+  if (!isLifecycleEffectKind(record.effectKind)) return 'effectKind is invalid';
+  if (!nonEmptyString(record.createdAt)) return 'effect createdAt is required';
+  return validateResource(record.resource);
+}
+
+function validateEffectPrepared(record: Record<string, unknown>): string | undefined {
+  if (!hasOnlyKeys(record, ['version', 'kind', 'requestId', 'resource', 'effectId',
+    'effectKind', 'payload', 'createdAt'])) {
+    return 'os_prepared has unknown keys';
+  }
+  return effectIdentity(record);
+}
+
+function validateEffectResult(record: Record<string, unknown>): string | undefined {
+  if (!hasOnlyKeys(record, ['version', 'kind', 'requestId', 'resource', 'effectId',
+    'effectKind', 'visible', 'durability', 'payload', 'createdAt'])) {
+    return 'os_result has unknown keys';
+  }
+  if (typeof record.visible !== 'boolean') return 'os_result visible must be a boolean';
+  if (record.durability !== 'durable' && record.durability !== 'unknown') {
+    return 'os_result durability is invalid';
+  }
+  return effectIdentity(record);
+}
+
+function validateActionResult(record: Record<string, unknown>): string | undefined {
+  if (!hasOnlyKeys(record, ['version', 'kind', 'requestId', 'resource', 'receipt', 'createdAt'])) {
+    return 'action_result has unknown keys';
+  }
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) {
+    return 'action_result requestId is invalid';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'action_result createdAt is required';
+  const invalid = validateLifecycleReceiptPayload(record.receipt);
+  if (invalid !== undefined) return invalid;
+  if (isRecord(record.receipt) && record.receipt.requestId !== record.requestId) {
+    return 'action_result receipt request does not match';
+  }
+  return validateResource(record.resource);
+}
+
 export function validateOperationRecord(record: unknown): string | undefined {
   if (!isRecord(record)) return 'record must be an object';
   if (record.version !== RECORD_VERSION) return 'record version is not supported';
@@ -381,6 +566,11 @@ export function validateOperationRecord(record: unknown): string | undefined {
     case 'claim': return validateClaim(record);
     case 'completion': return validateCompletion(record);
     case 'takeover': return validateTakeover(record);
+    case 'proposal': return validateProposal(record);
+    case 'intent_commit': return validateIntentCommit(record);
+    case 'os_prepared': return validateEffectPrepared(record);
+    case 'os_result': return validateEffectResult(record);
+    case 'action_result': return validateActionResult(record);
     default: return 'record kind is not supported';
   }
 }
@@ -421,6 +611,37 @@ export function getOperationStepPath(
 
 export function getOperationFinalPath(opsDir: string, requestId: string): string {
   return path.join(getOperationRequestDir(opsDir, requestId), FINAL_FILE);
+}
+
+export function getOperationProposalPath(opsDir: string, requestId: string): string {
+  return path.join(getOperationRequestDir(opsDir, requestId), PROPOSAL_FILE);
+}
+
+export function getOperationIntentCommitPath(opsDir: string, requestId: string): string {
+  return path.join(getOperationRequestDir(opsDir, requestId), INTENT_COMMIT_FILE);
+}
+
+export function getOperationEffectDir(
+  opsDir: string, requestId: string, effectId: string,
+): string {
+  assertSegment(effectId, 'effectId');
+  return path.join(getOperationRequestDir(opsDir, requestId), EFFECTS_DIR_NAME, effectId);
+}
+
+export function getOperationEffectPreparedPath(
+  opsDir: string, requestId: string, effectId: string,
+): string {
+  return path.join(getOperationEffectDir(opsDir, requestId, effectId), PREPARED_FILE);
+}
+
+export function getOperationEffectResultPath(
+  opsDir: string, requestId: string, effectId: string,
+): string {
+  return path.join(getOperationEffectDir(opsDir, requestId, effectId), EFFECT_RESULT_FILE);
+}
+
+export function getOperationActionResultPath(opsDir: string, requestId: string): string {
+  return path.join(getOperationRequestDir(opsDir, requestId), ACTION_RESULT_FILE);
 }
 
 export function getOperationStagingDir(opsDir: string): string {
@@ -583,6 +804,44 @@ export function publishFinalRecord(
   fs: FileSystem, opsDir: string, record: OperationFinalRecord,
 ): OperationPublishResult {
   return publishOperationRecord(fs, opsDir, getOperationFinalPath(opsDir, record.requestId), record);
+}
+
+export function publishProposalRecord(
+  fs: FileSystem, opsDir: string, record: OperationProposalRecord,
+): OperationPublishResult {
+  return publishOperationRecord(fs, opsDir, getOperationProposalPath(opsDir, record.requestId), record);
+}
+
+export function publishIntentCommitRecord(
+  fs: FileSystem, opsDir: string, record: OperationIntentCommitRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir, getOperationIntentCommitPath(opsDir, record.requestId), record,
+  );
+}
+
+export function publishEffectPreparedRecord(
+  fs: FileSystem, opsDir: string, record: OperationEffectPreparedRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir, getOperationEffectPreparedPath(opsDir, record.requestId, record.effectId), record,
+  );
+}
+
+export function publishEffectResultRecord(
+  fs: FileSystem, opsDir: string, record: OperationEffectResultRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir, getOperationEffectResultPath(opsDir, record.requestId, record.effectId), record,
+  );
+}
+
+export function publishActionResultRecord(
+  fs: FileSystem, opsDir: string, record: OperationActionResultRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir, getOperationActionResultPath(opsDir, record.requestId), record,
+  );
 }
 
 export function publishClaimRecord(
