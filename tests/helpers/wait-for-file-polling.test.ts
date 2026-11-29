@@ -24,7 +24,6 @@ const POLLING_KINDS: readonly PollingKind[] = ['CompleteFile', 'AnyFile'];
 const FAKE_TIMEOUT_MS = 20; // fake timer 立即推进；20ms 足以设置独立 timeout 与 interval 顺序。
 const TIMEOUT_POLL_MARGIN_MS = 100; // poll 晚于 timeout 100ms，推进 timeout 时不会发起真实 IO。
 const NO_WATCHER_POLL_MS = 10; // event-loop tick 1–5ms ×2，避免真实轮询测试 busy-spin。
-const NO_WATCHER_INITIAL_DELAY_MS = NO_WATCHER_POLL_MS * 3; // 三个轮询窗口，确保写入发生在 initial check 后。
 const REPEATED_POLL_WINDOWS = 3; // 推进三个旧轮询窗口即可证明 interval 已撤销。
 
 interface PollingWatchHarness {
@@ -168,13 +167,101 @@ describe('polling watcher close barrier and error fidelity', () => {
       expect(factory).not.toHaveBeenCalled();
     });
 
-    it(`C01 ${kind}: polling succeeds without a watcher or close`, async () => {
-      const promise = startPollingWait(kind, tempDir);
-      await new Promise<void>((resolve) => setTimeout(resolve, NO_WATCHER_INITIAL_DELAY_MS));
-      const expected = await createMatchingFile(kind, tempDir);
-
-      await expect(promise).resolves.toBe(expected);
-    });
+    for (const delayedInitial of [false, true]) {
+      it(`C01 ${kind}: polling succeeds without a watcher or close; delayed initial=${delayedInitial}`, async () => {
+        const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+        const gate = () => {
+          let release!: () => void;
+          const promise = new Promise<void>(resolve => { release = resolve; });
+          return { promise, release };
+        };
+        const initialGates = Array.from({ length: delayedInitial ? (kind === 'AnyFile' ? 2 : 1) : 0 }, () => ({ entered: gate(), released: gate() }));
+        let readIndex = 0;
+        const beforeRead = async () => {
+          const initial = initialGates[readIndex++];
+          if (initial) {
+            initial.entered.release();
+            await initial.released.promise;
+          }
+        };
+        if (kind === 'CompleteFile') vi.mocked(readFile).mockImplementation(async (...args) => {
+          await beforeRead();
+          return Reflect.apply(actual.readFile, undefined, args);
+        });
+        else vi.mocked(readdir).mockImplementation(async (...args) => {
+          await beforeRead();
+          return Reflect.apply(actual.readdir, undefined, args);
+        });
+        const pollingStarted = gate();
+        let registered = false;
+        const nativeInterval = globalThis.setInterval;
+        const nativeTimeout = globalThis.setTimeout;
+        const intervals: Array<ReturnType<typeof setInterval>> = [];
+        const deadlines: Array<ReturnType<typeof setTimeout>> = [];
+        const intervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation((callback, delay, ...args) => {
+          const handle = nativeInterval(callback, delay, ...args);
+          if (delay === NO_WATCHER_POLL_MS) {
+            intervals.push(handle);
+            registered = true;
+            pollingStarted.release();
+          }
+          return handle;
+        });
+        const timeoutSpy = vi.spyOn(globalThis, 'setTimeout').mockImplementation((callback, delay, ...args) => {
+          const handle = nativeTimeout(callback, delay, ...args);
+          if (delay === WAIT_FOR_DEFAULT_BUDGET_MS) deadlines.push(handle);
+          return handle;
+        });
+        const tracked = trackSettlement(startPollingWait(kind, tempDir));
+        const settled = tracked.result.then(outcome => ({ stage: 'settled' as const, outcome }));
+        const failures: unknown[] = [];
+        let resultAsserted = false;
+        try {
+          for (const initial of initialGates) {
+            const first = await Promise.race([
+              initial.entered.promise.then(() => ({ stage: 'initial-read' as const })), settled,
+            ]);
+            expect(first).toEqual({ stage: 'initial-read' });
+            expect(registered).toBe(false);
+            expect(tracked.isSettled()).toBe(false);
+            expect(await actual.readdir(tempDir)).toEqual([]);
+            initial.released.release();
+          }
+          const stage = await Promise.race([
+            pollingStarted.promise.then(() => ({ stage: 'polling' as const })), settled,
+          ]);
+          expect(stage).toEqual({ stage: 'polling' });
+          expect(registered).toBe(true);
+          expect(tracked.isSettled()).toBe(false);
+          const expected = await createMatchingFile(kind, tempDir);
+          const outcome = await tracked.result;
+          resultAsserted = true;
+          expect(outcome).toEqual({ kind: 'success', value: expected });
+        } catch (error) {
+          failures.push(error);
+        } finally {
+          for (const initial of initialGates) initial.released.release();
+          try {
+            const finalOutcome = await tracked.result;
+            if (!resultAsserted && finalOutcome.kind === 'failure') failures.push(finalOutcome.error);
+          } catch (error) {
+            failures.push(error);
+          } finally {
+            const releases = [
+              ...intervals.map(handle => () => clearInterval(handle)),
+              ...deadlines.map(handle => () => clearTimeout(handle)),
+              () => intervalSpy.mockRestore(),
+              () => timeoutSpy.mockRestore(),
+            ];
+            for (const release of releases) {
+              try { release(); } catch (error) { failures.push(error); }
+            }
+          }
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length > 1) throw new AggregateError(failures, 'C01 body and cleanup failures');
+      });
+    }
 
     it(`C02 ${kind}: a matching result stays pending until close resolves`, async () => {
       const harness = createPollingWatchHarness();
