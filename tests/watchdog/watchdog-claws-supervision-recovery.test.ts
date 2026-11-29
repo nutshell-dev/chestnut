@@ -22,6 +22,7 @@ import { createProcessManagerForCLI } from '../../src/foundation/process-manager
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { setTimeout as setTimeoutP } from 'timers/promises';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
+import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 
 vi.mock('../../src/foundation/process-manager/index.js', async (importOriginal) => {
@@ -157,6 +158,7 @@ describe('watchdog claws supervision recovery', () => {
       isAlive: vi.fn().mockReturnValue(true),
       spawn: vi.fn().mockResolvedValue(9999),
       stop: vi.fn().mockResolvedValue(undefined),
+      inspectLifecycle: vi.fn(() => lifecycleForLiveness(aliveLiveness())),
     } as unknown as import('../../src/foundation/process-manager/index.js').ProcessManager;
     vi.mocked(createProcessManagerForCLI).mockReturnValue(mockPm);
     const auditWrite = vi.spyOn(AuditWriter.prototype, 'write').mockImplementation(() => {});
@@ -174,7 +176,7 @@ describe('watchdog claws supervision recovery', () => {
     });
 
     try {
-      await runWatchdogLoop(fsFactory);
+      await runWatchdogLoop(fsFactory, aliveWatchdogProcessDeps());
     } catch (error) {
       if ((error as Error).message !== 'exit') throw error;
     }

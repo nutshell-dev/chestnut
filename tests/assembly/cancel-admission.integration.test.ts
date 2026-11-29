@@ -83,7 +83,10 @@ function deferred<T = void>(): Deferred<T> {
   return { promise, resolve, reject };
 }
 
-type SupervisorProcessPorts = Pick<ProcessManager, 'liveness' | 'stop' | 'ensureRunning'>;
+type SupervisorProcessPorts = Pick<
+  ProcessManager,
+  'liveness' | 'stop' | 'ensureRunning' | 'requestRunMode' | 'inspectLifecycle' | 'stopGeneration'
+>;
 
 interface AuditRecord {
   readonly event: string;
@@ -101,6 +104,9 @@ interface FixtureOptions {
   readonly liveness?: SupervisorProcessPorts['liveness'];
   readonly stop?: SupervisorProcessPorts['stop'];
   readonly ensureRunning?: SupervisorProcessPorts['ensureRunning'];
+  readonly requestRunMode?: SupervisorProcessPorts['requestRunMode'];
+  readonly inspectLifecycle?: SupervisorProcessPorts['inspectLifecycle'];
+  readonly stopGeneration?: SupervisorProcessPorts['stopGeneration'];
   readonly loadGate?: Gate;
   readonly clearGate?: Gate;
   readonly writeError?: { readonly clawId: string; readonly error: Error };
@@ -220,7 +226,30 @@ async function createAssemblyFixture(options: FixtureOptions = {}) {
     ensureRunning: options.ensureRunning ?? vi.fn(async (): Promise<EnsureRunningOutcome> => ({
       kind: 'spawned', pid: 4343,
     })),
-  };
+    // Phase 2280 C02: explicit first demand commits running before ensure.
+    requestRunMode: options.requestRunMode ?? vi.fn(async () => ({
+      kind: 'committed' as const,
+      requestId: 'request-1',
+      intent: { revision: 1, mode: 'running' as const, requestId: 'request-1' },
+      targetGenerationId: null,
+      evidenceId: 'intent:1',
+    })),
+    // No generation id keeps the legacy stop fallback for these composition
+    // tests; the dedicated bindings test covers exact-generation replacement.
+    inspectLifecycle: options.inspectLifecycle ?? vi.fn(() => ({
+      observedAt: new Date().toISOString(),
+      revision: 1,
+      intent: {
+        kind: 'known' as const,
+        value: { revision: 1, mode: 'running' as const, requestId: 'request-1' },
+      },
+      process: { kind: 'ready' as const, evidenceId: 'ready:test' },
+      admission: { kind: 'waiting' as const, evidenceId: 'intent:1:running' },
+    })),
+    stopGeneration: options.stopGeneration ?? vi.fn(async (): Promise<StopProcessOutcome> => ({
+      kind: 'stopped', pid: 4242, via: 'sigterm',
+    })),
+  } as unknown as SupervisorProcessPorts;
   const topology = createClawTopology({
     fs: fsFactory(chestnutRoot),
     chestnutRoot,
