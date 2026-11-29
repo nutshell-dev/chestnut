@@ -108,7 +108,12 @@ export class ProcessGenerationStateError extends Error {
 export type EnsureRunningOutcome =
   | { kind: 'spawned'; pid: number }
   | { kind: 'already_ready'; pid: number }
-  | { kind: 'joined'; pid: number; generationId: string };
+  | { kind: 'joined'; pid: number; generationId: string }
+  /**
+   * Phase 2280 C01: the durable intent says stopped. A background ensure must
+   * not override it; explicit start must commit a higher revision first.
+   */
+  | { kind: 'suppressed'; revision: number; reason: 'stopped'; pid?: number };
 
 /**
  * phase 1769 (Phase 1768 冻结设计): ProcessManager stop 的公开 typed outcome。
@@ -292,6 +297,23 @@ export class ProcessWinnerConvergenceError extends Error {
   }
 }
 
+/**
+ * Phase 2280 C01: a damaged intent record is unknown, never a fresh permission
+ * to run. Callers must surface this instead of spawning.
+ */
+export class ProcessRunIntentUnknownError extends Error {
+  readonly daemonDir: DaemonDir;
+  readonly reason: string;
+  readonly evidenceId: string;
+  constructor(daemonDir: DaemonDir, reason: string, evidenceId: string) {
+    super(`Run intent for "${daemonDir}" is unknown (${reason})`);
+    this.name = 'ProcessRunIntentUnknownError';
+    this.daemonDir = daemonDir;
+    this.reason = reason;
+    this.evidenceId = evidenceId;
+  }
+}
+
 export interface ProcessPidRecord {
   schema_version: number;
   generation_id: string;
@@ -336,4 +358,21 @@ export interface ProcessManagerContext {
   kill?: typeof defaultKill;
   /** Typed persistent-identity termination seam; TERM/KILL scheduling stays in L1. */
   terminateProcessRef?: typeof defaultTerminateProcessRef;
+  /**
+   * Phase 2280 B05: owner-disposition seam for executable fixture tests. The
+   * production path always selects candidates from PM's own generation records.
+   */
+  reconcileOrphans?: (
+    ctx: ProcessManagerContext,
+    daemonDir: DaemonDir,
+  ) => Promise<{
+    readonly kind: 'complete' | 'blocked';
+    readonly requestId: string;
+    readonly summary: string;
+    readonly targets: readonly {
+      readonly generationId: string;
+      readonly outcome: 'gone' | 'still_alive' | 'unknown' | 'foreign';
+      readonly evidenceId: string;
+    }[];
+  }>;
 }

@@ -380,46 +380,48 @@ describe('spawn lifecycle invariants (Phase 914 / 1204 Step B)', () => {
 
   // ----- phase 1779: cleanup 后 identity/liveness 边界 -----
 
-  it('phase 1779: verify 复核按 command identity 判定——pid 复用（同 pid 不同 command）不算存活 → clear 放行', async () => {
+  it('phase 2280: blocked owner disposition rejects spawn without any signal', async () => {
     const { audit, events } = makeAudit();
-    const clawId = `test-claw-pid-reuse-${randomUUID()}`;
+    const clawId = `test-claw-owner-blocked-${randomUUID()}`;
     const daemonDir = testClawDaemonDir(tempDir, clawId);
-    const REUSED_PID = 4321;
-    let calls = 0;
-    orphanFind.impl = () => {
-      calls++;
-      if (calls === 1) {
-        // enumerate：真 orphan（完整 daemon entry 与 claw id argv token 均匹配）
-        return [{ pid: REUSED_PID, command: `node /fake/daemon-entry.js ${clawId}` }];
-      }
-      // verify 复列：同 pid 已被复用为无关进程（完整 argv 不匹配）→ identity 不匹配 = 已退场
-      return [{ pid: REUSED_PID, command: 'node /unrelated/worker.js' }];
-    };
 
     const killSpy = vi.fn();
-    const ctx = makeCtx({ kill: killSpy }, audit);
+    const ctx = makeCtx({
+      kill: killSpy,
+      reconcileOrphans: async () => ({
+        kind: 'blocked',
+        requestId: 'request-legacy-owner',
+        summary: 'legacy watchdog owner identity cannot drive a stepwise disposition',
+        targets: [{ generationId: 'legacy-owner', outcome: 'unknown', evidenceId: 'legacy' }],
+      }),
+    }, audit);
 
-    const pid = await spawnProcess(ctx, daemonDir, {
+    await expect(spawnProcess(ctx, daemonDir, {
       command: 'node',
       args: ['/fake/daemon-entry.js', clawId],
       logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    });
+    })).rejects.toThrow(/Orphan cleanup/);
 
-    expect(pid).toBe(FAKE_LIVE_PID);
-    expect(killSpy).toHaveBeenCalledWith(REUSED_PID, 'TERM');
-    expect(events.map((e) => e[0])).not.toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_BLOCKED);
-    orphanFind.impl = () => [];  // 恢复默认（确定性空列表）
+    expect(killSpy).not.toHaveBeenCalled();
+    expect(ctx.spawnDetached).not.toHaveBeenCalled();
+    expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_BLOCKED);
   });
 
-  it('phase 1779: command 无 daemonDir token 的进程不 kill 不 verify（sibling 误伤边界）→ not_needed 放行', async () => {
+  it('phase 2280: no owned records means not_needed and spawns without touching siblings', async () => {
     const { audit, events } = makeAudit();
     const clawId = `test-claw-sibling-${randomUUID()}`;
     const daemonDir = testClawDaemonDir(tempDir, clawId);
-    // 只返回 sibling 形态进程（command 无 daemonDir token）：枚举命中但二次过滤 skip
-    orphanFind.impl = () => [{ pid: 4321, command: 'node /fake/daemon-entry.js /other/claw-dir' }];
 
     const killSpy = vi.fn();
-    const ctx = makeCtx({ kill: killSpy }, audit);
+    const ctx = makeCtx({
+      kill: killSpy,
+      reconcileOrphans: async () => ({
+        kind: 'complete',
+        requestId: 'request-no-owned',
+        summary: 'no owned targets',
+        targets: [],
+      }),
+    }, audit);
 
     const pid = await spawnProcess(ctx, daemonDir, {
       command: 'node',
@@ -428,9 +430,7 @@ describe('spawn lifecycle invariants (Phase 914 / 1204 Step B)', () => {
     });
 
     expect(pid).toBe(FAKE_LIVE_PID);
-    expect(killSpy).not.toHaveBeenCalled();  // sibling 未被误杀
-    expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_MATCH_SKIPPED);
+    expect(killSpy).not.toHaveBeenCalled();
     expect(events.map((e) => e[0])).not.toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_BLOCKED);
-    orphanFind.impl = () => [];  // 恢复默认（确定性空列表）
   });
 });

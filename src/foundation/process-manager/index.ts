@@ -17,6 +17,25 @@ export { ProcessManager } from './manager.js';
 export { describeLiveness } from './alive.js';
 export { ProcessSpawnConflictError } from './types.js';
 export type { ProcessSpawnConflictReason } from './types.js';
+// phase 2280 C01: 运行意图与 lifecycle 观察最小公开面
+export { requestRunMode, stopGeneration } from './run-intent.js';
+export type {
+  RunIntent,
+  RunMode,
+  IntentRead,
+  OperationReceipt,
+  RunIntentCondition,
+  StopGenerationTarget,
+} from './run-intent.js';
+export { inspectLifecycle, subscribeLifecycle } from './lifecycle-observation.js';
+export type {
+  LifecycleObservation,
+  LifecycleAdmission,
+  LifecycleProcessProjection,
+  LifecycleSubscription,
+  LifecycleSubscriptionOptions,
+} from './lifecycle-observation.js';
+export { ProcessRunIntentUnknownError } from './types.js';
 // phase 1852 Step B: barrel 一次性开放最小失败协议（真实 caller 可命名；
 // src 跨模块禁止 deep import types.js —— 反向锁见 arch/process-manager-failure-surface）
 export { ProcessGenerationStateError, ProcessOrphanCleanupError, ProcessWinnerConvergenceError } from './types.js';

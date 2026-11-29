@@ -335,11 +335,13 @@ export async function runOrphanCleanup(
   }
 
   // Candidate selection is owner-record based; argv is not an authorization.
-  const receipt = await (adapters.reconcile ?? ((ownerCtx, ownerDir) =>
-    reconcileOwnedProcesses(ownerCtx, ownerDir, {
-      cause: 'spawn_cleanup',
-      selection: 'retired',
-    })))(ctx, daemonDir);
+  const receipt = await (adapters.reconcile
+    ?? ctx.reconcileOrphans
+    ?? ((ownerCtx: ProcessManagerContext, ownerDir: DaemonDir) =>
+      reconcileOwnedProcesses(ownerCtx, ownerDir, {
+        cause: 'spawn_cleanup',
+        selection: 'retired',
+      })))(ctx, daemonDir);
   const outcome = cleanupOutcome(receipt);
 
   try {
