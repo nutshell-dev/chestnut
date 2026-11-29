@@ -1,0 +1,145 @@
+name: Process termination acceptance
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: process-termination-acceptance-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, node: '22.x', full: true }
+          - { os: ubuntu-latest, node: '24.x', full: true }
+          - { os: macos-latest, node: '22.x', full: false }
+    env:
+      EVIDENCE_ROOT: ${{ runner.temp }}/termination-evidence
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v2
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: 'pnpm'
+
+      - name: Prepare evidence root
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE_ROOT"
+          node_major=$(node -p "process.versions.node.split('.')[0]")
+          printf 'NODE_MAJOR=%s\n' "$node_major" >> "$GITHUB_ENV"
+
+      - name: Install dependencies
+        id: install
+        shell: bash
+        run: |
+          set -uo pipefail
+          pnpm install --frozen-lockfile 2>&1 | tee "$EVIDENCE_ROOT/install.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$EVIDENCE_ROOT/install.exit-code"
+          exit "$status"
+
+      - name: Build
+        id: build
+        shell: bash
+        run: |
+          set -uo pipefail
+          pnpm run build 2>&1 | tee "$EVIDENCE_ROOT/build.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$EVIDENCE_ROOT/build.exit-code"
+          exit "$status"
+
+      - name: Static checks
+        id: static
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          for command in "pnpm run typecheck" "pnpm run lint:arch" "pnpm run lint:lint"; do
+            printf '== %s ==\n' "$command" | tee -a "$EVIDENCE_ROOT/static.log"
+            $command 2>&1 | tee -a "$EVIDENCE_ROOT/static.log"
+            status=${PIPESTATUS[0]}
+            printf '%s exit=%s\n' "$command" "$status" | tee -a "$EVIDENCE_ROOT/static.log"
+            if [ "$status" -ne 0 ]; then fail=$status; fi
+          done
+          printf '%s\n' "$fail" > "$EVIDENCE_ROOT/static.exit-code"
+          exit "$fail"
+
+      - name: Acceptance tooling tests
+        id: tooling
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          pnpm exec vitest run --config .config/vitest.config.ts \
+            tests/design/process-termination-acceptance.test.ts \
+            --reporter=default 2>&1 | tee "$EVIDENCE_ROOT/tooling.log"
+          status=${PIPESTATUS[0]}
+          printf '%s\n' "$status" > "$EVIDENCE_ROOT/tooling.exit-code"
+          exit "$status"
+
+      - name: Directed L1 acceptance
+        id: directed
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          node scripts/process-termination-acceptance.mjs run \
+            --suite directed --out "$EVIDENCE_ROOT/directed"
+
+      - name: Full suite (Linux only)
+        id: full
+        if: ${{ !cancelled() && matrix.full && steps.build.outcome == 'success' }}
+        shell: bash
+        run: |
+          node scripts/process-termination-acceptance.mjs run \
+            --suite full --out "$EVIDENCE_ROOT/full"
+
+      - name: Seal evidence
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          node scripts/process-termination-acceptance.mjs seal --root "$EVIDENCE_ROOT" \
+            2>&1 | tee "$RUNNER_TEMP/termination-seal.log"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Verify delivered evidence
+        if: always()
+        shell: bash
+        run: |
+          set -uo pipefail
+          node scripts/process-termination-acceptance.mjs verify \
+            --root "$EVIDENCE_ROOT" \
+            --sha "$GITHUB_SHA" \
+            --platform "$RUNNER_OS" \
+            --node-major "$NODE_MAJOR" \
+            | tee "$EVIDENCE_ROOT/verification.json"
+          exit "${PIPESTATUS[0]}"
+
+      - name: Upload acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-termination-${{ runner.os }}-node${{ matrix.node }}-run${{ github.run_id }}-attempt${{ github.run_attempt }}
+          path: ${{ runner.temp }}/termination-evidence
+          if-no-files-found: error
+          retention-days: 7

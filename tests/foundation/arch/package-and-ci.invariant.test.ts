@@ -283,6 +283,12 @@ describe('CI workflow runs-on + setup-node cache invariant (phase 643)', () => {
     const cacheOffenders: string[] = [];
     const runsOnRe = /runs-on:\s+(\S+)/g;
     const setupNodeCacheRe = /uses:\s+actions\/setup-node@v\d+[\s\S]*?cache:\s+['"]?([^'"\s]+)['"]?/g;
+    // Phase 2279 Step D: the dedicated process-termination acceptance workflow
+    // intentionally spans Linux + macOS. Keep the Linux-only ratchet for every
+    // other workflow; its matrix is validated by the acceptance tooling test.
+    const crossPlatformAcceptance = new Map([
+      ['process-termination-acceptance.yml', new Set(['${{'])],
+    ]);
 
     for (const f of files) {
       const rawText = fs.readFileSync(path.join(wfDir, f), 'utf-8');
@@ -295,7 +301,7 @@ describe('CI workflow runs-on + setup-node cache invariant (phase 643)', () => {
       );
       let m: RegExpExecArray | null;
       while ((m = runsOnRe.exec(text)) !== null) {
-        if (m[1] !== 'ubuntu-latest') {
+        if (m[1] !== 'ubuntu-latest' && !crossPlatformAcceptance.get(f)?.has(m[1])) {
           runsOnOffenders.push(`${f}: runs-on=${m[1]}`);
         }
       }
