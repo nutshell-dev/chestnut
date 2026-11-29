@@ -17,6 +17,15 @@ import {
   verifyRoot,
 } from '../../scripts/process-termination-acceptance.mjs';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
+import {
+  createCompleteEvidence,
+  directedReport as fixtureDirectedReport,
+  distManifest as fixtureDistManifest,
+  fullReport as fixtureFullReport,
+  readJsonFile as readFixtureJson,
+  refreshFilesManifestEntry,
+  writeJsonFile as writeFixtureJson,
+} from './process-termination-acceptance.fixtures.js';
 
 const SHA = '956ef0ba3d720c73eb8ccca4cfe78d9e6cea87e3';
 const TREE = 'a'.repeat(40);
@@ -176,38 +185,50 @@ interface StageOptions {
   fullSkip?: 'none' | 'unrelated' | 'target';
 }
 
+function mutateJson(file: string, mutate: (value: Record<string, unknown>) => void): void {
+  const value = readFixtureJson(file) as Record<string, unknown>;
+  mutate(value);
+  writeFixtureJson(file, value);
+}
+
 function stageRoot(options: StageOptions = {}): string {
   const root = createTrackedTempDirSync('acceptance-root-');
   roots.push(root);
   const platform = options.linux ? 'linux' : 'darwin';
-  const suites: Array<'directed' | 'full'> = options.linux ? ['directed', 'full'] : ['directed'];
-  for (const suite of suites) {
-    const dir = path.join(root, suite);
-    fs.mkdirSync(dir, { recursive: true });
-    const overrides = suite === 'directed'
-      ? { childCode: options.childCode ?? 0, keepTestTmp: true }
-      : { keepTestTmp: options.keepFull === true };
-    writeJson(path.join(dir, 'run-result.json'), runResult(suite, platform, overrides, {
-      git: { head: SHA, tree: TREE, trackedStatus: options.trackedStatus ?? '' },
-      ...(suite === 'full' && options.mixedRunId
-        ? { github: { ...runResult('full', platform).context.github, runId: 'other-run' } }
-        : {}),
-    }));
-    writeJson(
-      path.join(dir, 'report.json'),
-      suite === 'directed'
-        ? directedReport(options.fixtureStatus ?? 'passed')
-        : fullReport(options.fullSkip ?? 'none'),
-    );
-    fs.writeFileSync(path.join(dir, 'stdout.log'), `${suite} stdout\n`);
-    fs.writeFileSync(path.join(dir, 'stderr.log'), `${suite} stderr\n`);
-    writeJson(path.join(dir, 'build-before.json'), distManifest('same'));
-    writeJson(
-      path.join(dir, 'build-after.json'),
-      distManifest(suite === 'directed' ? (options.buildAfter ?? 'same') : 'same'),
-    );
+  createCompleteEvidence(root, platform, { actions: options.actions !== false });
+  if (options.fixtureStatus !== undefined && options.fixtureStatus !== 'passed') {
+    writeFixtureJson(path.join(root, 'directed', 'report.json'), fixtureDirectedReport(options.fixtureStatus));
   }
-  if (options.actions !== false) writeHostEvidence(root);
+  if (options.childCode !== undefined && options.childCode !== 0) {
+    mutateJson(path.join(root, 'directed', 'run-result.json'), value => { value.childCode = options.childCode; });
+  }
+  if (options.buildAfter === 'changed') {
+    writeFixtureJson(path.join(root, 'directed', 'build-after.json'), fixtureDistManifest('changed'));
+  }
+  if (options.keepFull === true) {
+    mutateJson(path.join(root, 'full', 'run-result.json'), value => { value.keepTestTmp = true; });
+  }
+  if (options.mixedRunId === true) {
+    mutateJson(path.join(root, 'full', 'run-result.json'), value => {
+      const context = value.context as Record<string, unknown>;
+      const github = context.github as Record<string, unknown>;
+      github.runId = 'other-run';
+    });
+  }
+  if (options.trackedStatus !== undefined) {
+    for (const suite of options.linux ? ['directed', 'full'] : ['directed']) {
+      mutateJson(path.join(root, suite, 'run-result.json'), value => {
+        const context = value.context as Record<string, unknown>;
+        const git = context.git as Record<string, unknown>;
+        git.trackedStatus = options.trackedStatus;
+        const after = value.sourceAfter as Record<string, unknown>;
+        after.trackedStatus = options.trackedStatus;
+      });
+    }
+  }
+  if (options.fullSkip !== undefined && options.fullSkip !== 'none') {
+    writeFixtureJson(path.join(root, 'full', 'report.json'), fixtureFullReport(options.fullSkip));
+  }
   return root;
 }
 
@@ -326,6 +347,24 @@ function baseRunIo(overrides: Record<string, unknown> = {}) {
     stderr: memoryTarget(),
     ...overrides,
   };
+}
+
+function sealAndVerify(
+  root: string,
+  platform: 'macOS' | 'Linux' = 'macOS',
+  nodeMajor = '22',
+) {
+  const sealed = sealRoot(root);
+  const verified = verifyRoot({ root, sha: SHA, platform, nodeMajor });
+  return { sealed, verified };
+}
+
+function runResultPath(root: string, suite: 'directed' | 'full' = 'directed'): string {
+  return path.join(root, suite, 'run-result.json');
+}
+
+function actionFile(root: string): string {
+  return path.join(root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl');
 }
 
 describe('process termination acceptance evidence', () => {
@@ -782,6 +821,200 @@ describe('process termination acceptance evidence', () => {
     const targetResult = verifyRoot({ root: target, sha: SHA, platform: 'Linux', nodeMajor: '22' });
     expect(targetResult.ok).toBe(false);
     expect(JSON.stringify(targetResult.errors)).toContain('target skip');
+  });
+
+  it('D2-01 rejects recorded evidence errors from run, context and sourceAfter', () => {
+    const variants: Array<[string, (run: Record<string, any>) => void, string]> = [
+      ['evidenceErrors', run => {
+        run.evidenceErrors = [{ label: 'D2-01', error: { message: 'run marker' } }];
+      }, 'run-evidence'],
+      ['context.errors', run => {
+        run.context.errors = [{ label: 'D2-01', error: 'context marker' }];
+      }, 'identity'],
+      ['sourceAfter.errors', run => {
+        run.sourceAfter.errors = [{ label: 'D2-01', error: 'after marker' }];
+      }, 'identity-after'],
+    ];
+    for (const [name, mutate, check] of variants) {
+      const root = stageRoot();
+      const run = readFixtureJson(runResultPath(root)) as Record<string, any>;
+      mutate(run);
+      writeFixtureJson(runResultPath(root), run);
+      const { sealed, verified } = sealAndVerify(root);
+      expect(sealed.ok, name).toBe(true);
+      expect(verified.ok, name).toBe(false);
+      expect(JSON.stringify(verified.errors), name).toContain('marker');
+      expect(verified.errors.some(error => error.check === check), name).toBe(true);
+    }
+  });
+
+  it('D2-02 rejects missing or wrongly typed required error arrays', () => {
+    const mutations: Array<[string, (run: Record<string, any>) => void]> = [
+      ['missing evidenceErrors', run => { delete run.evidenceErrors; }],
+      ['null evidenceErrors', run => { run.evidenceErrors = null; }],
+      ['string context.errors', run => { run.context.errors = 'not-an-array'; }],
+      ['object sourceAfter.errors', run => { run.sourceAfter.errors = {}; }],
+    ];
+    for (const [name, mutate] of mutations) {
+      const root = stageRoot();
+      const run = readFixtureJson(runResultPath(root)) as Record<string, any>;
+      mutate(run);
+      writeFixtureJson(runResultPath(root), run);
+      const { sealed, verified } = sealAndVerify(root);
+      expect(sealed.ok, name).toBe(true);
+      expect(verified.ok, name).toBe(false);
+      expect(JSON.stringify(verified.errors), name).toContain('must be an array');
+    }
+  });
+
+  it('D2-03 reports a malformed action line with file, line and parse error', () => {
+    const root = stageRoot();
+    fs.appendFileSync(actionFile(root), '{"broken":\n');
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    const parseError = verified.errors.find(error => error.check === 'actions-parse');
+    expect(parseError).toBeDefined();
+    expect(JSON.stringify(parseError)).toContain('termination-steps.jsonl');
+    expect(JSON.stringify(parseError)).toContain('line');
+  });
+
+  it('D2-04 rejects every malformed prestep log/exit-code combination', () => {
+    const names = ['install', 'build', 'static', 'tooling'];
+    const mutations: Array<[string, (root: string, name: string) => void, boolean]> = [
+      ['missing log', (root, name) => { fs.rmSync(path.join(root, `${name}.log`)); }, false],
+      ['missing exit-code', (root, name) => { fs.rmSync(path.join(root, `${name}.exit-code`)); }, false],
+      ['garbage exit-code', (root, name) => { fs.writeFileSync(path.join(root, `${name}.exit-code`), '0garbage\n'); }, true],
+      ['nonzero exit-code', (root, name) => { fs.writeFileSync(path.join(root, `${name}.exit-code`), '1\n'); }, true],
+    ];
+    for (const name of names) {
+      for (const [label, mutate, sealShouldPass] of mutations) {
+        const root = stageRoot();
+        mutate(root, name);
+        const { sealed, verified } = sealAndVerify(root);
+        expect(sealed.ok, `${name} ${label}`).toBe(sealShouldPass);
+        expect(verified.ok, `${name} ${label}`).toBe(false);
+        expect(JSON.stringify(verified.errors), `${name} ${label}`).toContain(name);
+      }
+    }
+  });
+
+  it('D2-05 rejects metadata/original snapshot mismatches in both directions', () => {
+    const originalChanged = stageRoot();
+    expect(sealRoot(originalChanged).ok).toBe(true);
+    const run = readFixtureJson(runResultPath(originalChanged)) as Record<string, any>;
+    run.outDir = '/evidence/other';
+    writeFixtureJson(runResultPath(originalChanged), run);
+    refreshFilesManifestEntry(originalChanged, 'directed/run-result.json');
+    const originalVerified = verifyRoot({ root: originalChanged, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(originalVerified.ok).toBe(false);
+    expect(originalVerified.errors.some(error => error.check === 'metadata-original-mismatch')).toBe(true);
+
+    const copyChanged = stageRoot();
+    expect(sealRoot(copyChanged).ok).toBe(true);
+    const metadata = readFixtureJson(path.join(copyChanged, 'metadata.json')) as Record<string, any>;
+    metadata.suites.directed.runResult.outDir = '/evidence/other';
+    writeFixtureJson(path.join(copyChanged, 'metadata.json'), metadata);
+    refreshFilesManifestEntry(copyChanged, 'metadata.json');
+    const copyVerified = verifyRoot({ root: copyChanged, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(copyVerified.ok).toBe(false);
+    expect(copyVerified.errors.some(error => error.check === 'metadata-original-mismatch')).toBe(true);
+  });
+
+  it('D2-06 rejects build errors, empty entries, missing cli.js and intermediate changes', () => {
+    const buildMutations: Array<[string, (root: string) => void]> = [
+      ['errors', root => {
+        const file = path.join(root, 'directed', 'build-before.json');
+        const manifest = readFixtureJson(file) as Record<string, any>;
+        manifest.errors = [{ label: 'D2-06' }];
+        writeFixtureJson(file, manifest);
+      }],
+      ['empty entries', root => {
+        const file = path.join(root, 'directed', 'build-before.json');
+        const manifest = readFixtureJson(file) as Record<string, any>;
+        manifest.entries = [];
+        writeFixtureJson(file, manifest);
+      }],
+      ['missing cli.js', root => {
+        const file = path.join(root, 'directed', 'build-before.json');
+        const manifest = readFixtureJson(file) as Record<string, any>;
+        manifest.entries = (manifest.entries as Array<Record<string, unknown>>)
+          .filter(entry => entry.path !== 'cli.js');
+        writeFixtureJson(file, manifest);
+      }],
+    ];
+    for (const [label, mutate] of buildMutations) {
+      const root = stageRoot();
+      mutate(root);
+      const { sealed, verified } = sealAndVerify(root);
+      expect(sealed.ok, label).toBe(true);
+      expect(verified.ok, label).toBe(false);
+      expect(verified.errors.some(error => error.check === 'build'), label).toBe(true);
+    }
+
+    const middle = stageRoot({ linux: true });
+    writeFixtureJson(
+      path.join(middle, 'directed', 'build-after.json'),
+      fixtureDistManifest('changed'),
+    );
+    const { sealed, verified } = sealAndVerify(middle, 'Linux');
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    expect(verified.errors.some(error => error.check === 'build')).toBe(true);
+  });
+
+  it('D2-07 rejects stream size and closure inconsistencies', () => {
+    const sizeRoot = stageRoot();
+    fs.appendFileSync(path.join(sizeRoot, 'directed', 'stdout.log'), 'x');
+    const sizeResult = sealAndVerify(sizeRoot);
+    expect(sizeResult.sealed.ok).toBe(true);
+    expect(sizeResult.verified.ok).toBe(false);
+    expect(sizeResult.verified.errors.some(error => error.check === 'stream-size')).toBe(true);
+
+    const closedRoot = stageRoot();
+    const run = readFixtureJson(runResultPath(closedRoot)) as Record<string, any>;
+    run.streamDelivery.stdout.fileClosed = false;
+    writeFixtureJson(runResultPath(closedRoot), run);
+    const closedResult = sealAndVerify(closedRoot);
+    expect(closedResult.sealed.ok).toBe(true);
+    expect(closedResult.verified.ok).toBe(false);
+    expect(closedResult.verified.errors.some(error => error.check === 'stream-delivery')).toBe(true);
+  });
+
+  it('D2-08 fails seal on unwritable metadata/files and unreadable walk entries', () => {
+    const metadataRoot = stageRoot();
+    const metadataSealed = sealRoot(metadataRoot, {
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('metadata.json')) throw new Error('metadata write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(metadataSealed.ok).toBe(false);
+    expect(JSON.stringify(metadataSealed.errors)).toContain('metadata write failed');
+    expect(fs.existsSync(path.join(metadataRoot, 'directed', 'stdout.log'))).toBe(true);
+
+    const filesRoot = stageRoot();
+    const filesSealed = sealRoot(filesRoot, {
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('files.json')) throw new Error('files write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(filesSealed.ok).toBe(false);
+    expect(JSON.stringify(filesSealed.errors)).toContain('files write failed');
+    expect(fs.existsSync(path.join(filesRoot, 'directed', 'stdout.log'))).toBe(true);
+
+    const walkRoot = stageRoot();
+    const unreadable = path.join(walkRoot, 'unreadable.bin');
+    fs.writeFileSync(unreadable, 'secret');
+    fs.chmodSync(unreadable, 0o000);
+    try {
+      const walkSealed = sealRoot(walkRoot);
+      expect(walkSealed.ok).toBe(false);
+      expect(JSON.stringify(walkSealed.errors)).toContain('unreadable.bin');
+    } finally {
+      fs.chmodSync(unreadable, 0o644);
+    }
   });
 
   it('keeps the acceptance workflow matrix and archive contract', () => {
