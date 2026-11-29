@@ -9,6 +9,15 @@ import type {
   ProcessTerminationOutcome,
 } from '../foundation/process-exec/index.js';
 
+/**
+ * Phase 2280 B07/B08: owner-driven disposition exposes only timing seams.
+ * No upper-layer callback or verification closure is accepted on this path.
+ */
+export interface WatchdogDispositionDeps {
+  readonly sleep?: (ms: number) => Promise<void>;
+  readonly now?: () => number;
+}
+
 export interface WatchdogProcessDeps {
   /** Typed capture seam for new persisted owner records. */
   captureOwnedProcessRef?: typeof defaultCaptureOwnedProcessRef;
