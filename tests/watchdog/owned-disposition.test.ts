@@ -252,4 +252,142 @@ describe('phase 2280 B08: watchdog owned disposition', () => {
     expect(legacy).toMatchObject({ kind: 'blocked', killed: [] });
     expect(legacy.failures[0]).toMatchObject({ pid: PID, stage: 'observe' });
   });
+
+  it('resumes an interrupted stop through the original request without republishing', async () => {
+    const captured = makeProcessRefCaptureForTest(PID, 'Tue Nov 10 13:27:59 2026');
+    const owner = ownerRecord(2, captured.value);
+    mocks.ownerInspection = aliveInspection(owner, captured.value);
+    const begin = vi.fn(() => progress('cp-1'));
+    const interrupted = vi.fn(async () => { throw new Error('synthetic interruption'); });
+
+    await expect(stopWatchdog(fsFactory, {
+      dispositionAdapters: {
+        begin,
+        advance: interrupted,
+        inspectDeps: aliveProbe(),
+        sleep: async () => {},
+      },
+    })).rejects.toThrow('synthetic interruption');
+
+    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const requestId = `stop-${ATTEMPT_ID}`;
+    const requestPath = getWatchdogRequestPath(requestId);
+    const targetPath = getWatchdogTargetPath(requestId, ATTEMPT_ID, 'attempt-1');
+    const originalRequest = chestnutFs.readSync(requestPath);
+    const originalTarget = chestnutFs.readSync(targetPath);
+
+    const recover = vi.fn(async () => completeGone());
+    const secondBegin = vi.fn();
+    const outcome = await stopWatchdog(fsFactory, {
+      dispositionAdapters: {
+        begin: secondBegin,
+        advance: recover,
+        inspectDeps: aliveProbe(),
+        sleep: async () => {},
+      },
+    });
+
+    expect(outcome).toMatchObject({ kind: 'stopped', pid: PID });
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(secondBegin).not.toHaveBeenCalled();
+    expect(recover).toHaveBeenCalledWith({ kind: 'recover', stored: 'cp-1' });
+    expect(chestnutFs.readSync(requestPath)).toBe(originalRequest);
+    expect(chestnutFs.readSync(targetPath)).toBe(originalTarget);
+
+    const terminalAdvance = vi.fn();
+    const again = await stopWatchdog(fsFactory, {
+      dispositionAdapters: {
+        begin: vi.fn(),
+        advance: terminalAdvance,
+        inspectDeps: aliveProbe(),
+      },
+    });
+    expect(again).toMatchObject({ kind: 'stopped', pid: PID });
+    expect(terminalAdvance).not.toHaveBeenCalled();
+  });
+
+  it('resumes an interrupted sweep through the same request and keeps the outcome', async () => {
+    const captured = makeProcessRefCaptureForTest(PID, 'Tue Nov 10 13:27:59 2026');
+    writeOwnershipRecord(mocks.chestnutRoot, 'retired', ATTEMPT_ID, ownerRecord(2, captured.value));
+    const begin = vi.fn(() => progress('cp-1'));
+    const interrupted = vi.fn(async () => { throw new Error('synthetic interruption'); });
+
+    await expect(sweepOrphanWatchdogs(fsFactory, {}, {
+      dispositionAdapters: {
+        begin,
+        advance: interrupted,
+        inspectDeps: aliveProbe(),
+        sleep: async () => {},
+      },
+    })).rejects.toThrow('synthetic interruption');
+
+    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const requestId = `sweep-${ATTEMPT_ID}`;
+    const requestPath = getWatchdogRequestPath(requestId);
+    const originalRequest = chestnutFs.readSync(requestPath);
+
+    const recover = vi.fn(async () => completeGone());
+    const secondBegin = vi.fn();
+    const result = await sweepOrphanWatchdogs(fsFactory, {}, {
+      dispositionAdapters: {
+        begin: secondBegin,
+        advance: recover,
+        inspectDeps: aliveProbe(),
+        sleep: async () => {},
+      },
+    });
+
+    expect(result).toMatchObject({ kind: 'clear', killed: [PID], failures: [] });
+    expect(secondBegin).not.toHaveBeenCalled();
+    expect(recover).toHaveBeenCalledTimes(1);
+    expect(chestnutFs.readSync(requestPath)).toBe(originalRequest);
+  });
+
+  it('keeps the old request blocked when the owner ref changes before the next step', async () => {
+    const refA = makeProcessRefCaptureForTest(PID, 'Tue Nov 10 13:27:59 2026');
+    const refB = makeProcessRefCaptureForTest(PID + 1, 'Tue Nov 10 13:28:30 2026');
+    mocks.ownerInspection = aliveInspection(ownerRecord(2, refA.value), refA.value);
+    const begin = vi.fn(() => progress('cp-1'));
+    const interrupted = vi.fn(async () => { throw new Error('synthetic interruption'); });
+
+    await expect(stopWatchdog(fsFactory, {
+      dispositionAdapters: {
+        begin,
+        advance: interrupted,
+        inspectDeps: aliveProbe(),
+        sleep: async () => {},
+      },
+    })).rejects.toThrow('synthetic interruption');
+
+    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const requestId = `stop-${ATTEMPT_ID}`;
+    const requestPath = getWatchdogRequestPath(requestId);
+    const targetPath = getWatchdogTargetPath(requestId, ATTEMPT_ID, 'attempt-1');
+    const originalRequest = chestnutFs.readSync(requestPath);
+    const originalTarget = chestnutFs.readSync(targetPath);
+
+    const replacementOwner = { ...ownerRecord(2, refB.value), pid: PID + 1 };
+    mocks.ownerInspection = {
+      kind: 'alive',
+      pid: PID + 1,
+      source: 'active',
+      workspaceRoot: tempRoot,
+      owner: replacementOwner,
+      decoded: { kind: 'decoded', value: refB.value },
+      observation: { kind: 'alive', evidence: evidence('replacement-alive') },
+    };
+    const advance = vi.fn();
+    const blocked = await stopWatchdog(fsFactory, {
+      dispositionAdapters: { begin: vi.fn(), advance, inspectDeps: aliveProbe() },
+    });
+
+    expect(blocked.kind).toBe('indeterminate');
+    expect(blocked.receipt?.kind).toBe('blocked');
+    if (blocked.receipt?.kind === 'blocked') {
+      expect(blocked.receipt.evidenceId).toContain('target_identity_conflict:process_ref');
+    }
+    expect(advance).not.toHaveBeenCalled();
+    expect(chestnutFs.readSync(requestPath)).toBe(originalRequest);
+    expect(chestnutFs.readSync(targetPath)).toBe(originalTarget);
+  });
 });

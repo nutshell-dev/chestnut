@@ -348,6 +348,44 @@ export type WatchdogRecordRead =
   | { readonly kind: 'none' }
   | { readonly kind: 'malformed'; readonly cause: unknown };
 
+export type WatchdogDurabilityResult =
+  | { readonly kind: 'durable'; readonly recordId: string }
+  | {
+      readonly kind: 'blocked';
+      readonly stage: 'publish' | 'sync';
+      readonly visible: boolean;
+      readonly cause: unknown;
+    };
+
+/**
+ * Phase 2280 E02: an already-published record is usable for recovery only after
+ * its bytes parse and its parent directory confirms durability. Confirmation
+ * never rewrites the record, so original bytes and timestamps stay authoritative.
+ */
+export function confirmWatchdogRecordDurable(
+  fs: FileSystem,
+  recordPath: string,
+): WatchdogDurabilityResult {
+  const existing = readWatchdogRecord(fs, recordPath);
+  if (existing.kind !== 'ok') {
+    return {
+      kind: 'blocked',
+      stage: 'publish',
+      visible: existing.kind === 'malformed',
+      cause: existing.kind === 'malformed'
+        ? existing.cause
+        : new Error(`watchdog record disappeared before durability confirmation: ${recordPath}`),
+    };
+  }
+  try {
+    fs.syncSync(path.dirname(recordPath));
+  } catch (error) {
+    // silent: a visible record whose parent sync fails stays durability-unknown.
+    return { kind: 'blocked', stage: 'sync', visible: true, cause: error };
+  }
+  return { kind: 'durable', recordId: recordPath };
+}
+
 export function readWatchdogRecord(fs: FileSystem, recordPath: string): WatchdogRecordRead {
   let content: string;
   try {
@@ -394,19 +432,47 @@ export function readWatchdogSteps(
     if (isFileNotFound(error)) return { kind: 'none' };
     return { kind: 'malformed', record: stepsDir, cause: error };
   }
+  const unexpected = entries.find(entry => !entry.isFile || !STEP_FILE_PATTERN.test(entry.name));
+  if (unexpected !== undefined) {
+    return {
+      kind: 'malformed',
+      record: path.join(stepsDir, unexpected.name),
+      cause: 'unexpected step directory entry',
+    };
+  }
   const steps: WatchdogStepRecovery[] = [];
-  for (const entry of entries
-    .filter(item => item.isFile && STEP_FILE_PATTERN.test(item.name))
-    .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]))) {
+  const ordered = [...entries]
+    .sort((left, right) => Number(left.name.split('.')[0]) - Number(right.name.split('.')[0]));
+  for (const [index, entry] of ordered.entries()) {
     const stepPath = path.join(stepsDir, entry.name);
     const read = readWatchdogRecord(fs, stepPath);
-    if (read.kind !== 'ok' || read.record.kind !== 'step') {
+    if (read.kind === 'none') {
+      return { kind: 'malformed', record: stepPath, cause: 'step missing' };
+    }
+    if (read.kind === 'malformed') {
+      return { kind: 'malformed', record: stepPath, cause: read.cause };
+    }
+    if (read.record.kind !== 'step') {
+      return { kind: 'malformed', record: stepPath, cause: 'record kind is not step' };
+    }
+    const record = read.record;
+    const expectedSeq = index + 1;
+    if (record.seq !== expectedSeq) {
       return {
-        kind: 'malformed', record: stepPath,
-        cause: read.kind === 'ok' ? 'record kind is not step' : read.kind === 'none' ? 'step missing' : read.cause,
+        kind: 'malformed',
+        record: stepPath,
+        cause: `step sequence gap: expected ${expectedSeq}`,
       };
     }
-    steps.push({ record: read.record, digest: digestWatchdogRecord(read.content) });
+    if (record.requestId !== requestId || record.targetId !== targetId
+      || record.attemptId !== attemptId) {
+      return { kind: 'malformed', record: stepPath, cause: 'step identity does not match this target' };
+    }
+    const expectedPrevious = index === 0 ? null : steps[index - 1].digest;
+    if (record.previousDigest !== expectedPrevious) {
+      return { kind: 'malformed', record: stepPath, cause: 'step previous digest chain is broken' };
+    }
+    steps.push({ record, digest: digestWatchdogRecord(read.content) });
   }
   return steps.length === 0 ? { kind: 'none' } : { kind: 'ok', steps };
 }
