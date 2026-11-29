@@ -12,9 +12,11 @@ import { createLauncherUiSemantics, isUiActionEnabled } from '../cli-protocol/in
 
 import { createDirContext } from '../foundation/audit/index.js';
 import { createProcessManagerForCLI } from '../foundation/process-manager/index.js';
-import { getActiveDir, PID_FILE } from '../foundation/process-manager/index.js';
 
-import { createDaemonLivenessMonitor } from './chat-viewport-daemon-liveness.js';
+import {
+  createDaemonLifecycleMonitor,
+  describeLifecycleStatus,
+} from './chat-viewport-daemon-liveness.js';
 import {  DEFAULT_TERMINAL_WIDTH  } from './terminal-text.js';
 import type { AuditLog } from '../foundation/audit/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
@@ -431,24 +433,33 @@ export async function runChatViewport(options: ChatViewportOptions): Promise<voi
   }, STATUS_BAR_REFRESH_MS);
   statusBarRefreshInterval.unref();
 
-  // Daemon 存活检测（事件驱动：PID file unlink 触发、phase 361 替原 setInterval polling）
-  // daemon SIGKILL 不清 PID 的情形由 watchdog stale PID 清理覆盖（会触 'unlink'）.
+  // Phase 2280 C05: derive daemon status from the PM lifecycle projection.
+  // Transitions re-render; a recovered generation can become ready again and
+  // an unknown/stopped state never becomes a healthy claim.
   let daemonDead = false;
-  const onDaemonDead = (): void => {
-    if (daemonDead) return;
-    daemonDead = true;
-    // 进程不存在
-    turnTracker.abort();
-    displayWithHolder.appendOutput('\x1b[31m', '✗ Daemon stopped');
-    observability.recordShutdown('daemon_dead');
+  let lastLifecycleKey = '';
+  const onDaemonLifecycle = (view: Parameters<typeof describeLifecycleStatus>[0]): void => {
+    const presentation = describeLifecycleStatus(view);
+    if (presentation.key !== lastLifecycleKey) {
+      lastLifecycleKey = presentation.key;
+      displayWithHolder.appendOutput(presentation.color, presentation.text, true);
+      if (presentation.key === 'recovering' && !daemonDead) {
+        daemonDead = true;
+        turnTracker.abort();
+        observability.recordShutdown('daemon_dead');
+      }
+      if (presentation.key === 'ready') daemonDead = false;
+      tui.requestRender();
+    }
   };
-  const daemonLivenessWatcher = createDaemonLivenessMonitor({
-    pidFilePath: path.join(getActiveDir(resolveClawDaemonDir(
+  const daemonLivenessWatcher = createDaemonLifecycleMonitor({
+    pm,
+    daemonDir: resolveClawDaemonDir(
       options.clawId,
       createInternalSystemMotionAccess('read'),
-    )), PID_FILE),
-    onDead: onDaemonDead,
-    onError: (err) => process.stderr.write(`[viewport] daemon liveness watcher error: ${err.message}\n`),
+    ),
+    onObservation: onDaemonLifecycle,
+    onError: (err) => process.stderr.write(`[viewport] daemon lifecycle monitor error: ${err.message}\n`),
   });
 
   // Stale task stream cleanup: phase 367 改 per-task lazy check (handleTaskEvent 内 inline 上方)
