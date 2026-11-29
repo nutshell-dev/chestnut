@@ -5,7 +5,7 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/process-evidence.js';
 import type { WatchdogProcessDeps } from '../../src/watchdog/types.js';
-import { inspectWatchdogRuntimeAuthority } from '../../src/watchdog/watchdog-ownership.js';
+import { inspectWatchdogRuntimeAuthority } from '../../src/watchdog/process-capabilities.js';
 import { createTrackedTempDirSync, untrackTempDir } from '../utils/temp.js';
 
 const ATTEMPT_ID = 'attempt-runtime';

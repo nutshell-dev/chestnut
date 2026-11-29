@@ -23,7 +23,6 @@ import {
   type ProcessRefCapture,
 } from '../foundation/process-exec/index.js';
 import { WATCHDOG_AUDIT_EVENTS } from './audit-events.js';
-import { inspectWatchdogOwnerRecord } from './process-capabilities.js';
 import type { WatchdogProcessDeps } from './types.js';
 import { WATCHDOG_PATHS } from './layout.js';
 import { getAuditWriter } from './watchdog-context.js';
@@ -262,60 +261,6 @@ export function prepareCandidate(fs: FileSystem, record: WatchdogOwnerRecord): v
 // === Active inspection ===
 
 /** 读 active owner；不猜错误码 —— 读不到/畸形都显式分型。 */
-export type WatchdogRuntimeAuthority =
-  | { readonly kind: 'owned'; readonly evidenceId: string }
-  | {
-      readonly kind: 'lost' | 'unknown';
-      readonly reason: string;
-      readonly evidenceId: string;
-    };
-
-/**
- * Phase 2280 C03: re-check that this process is still the exact active owner
- * before a supervision action or shared-state write. A newer generation, a
- * retired token, an unreadable record or an unverified process identity stops
- * new side effects; it never rewrites the new owner's state.
- */
-export function inspectWatchdogRuntimeAuthority(
-  fs: FileSystem,
-  expected: { readonly attemptId: string; readonly ownerToken: string; readonly pid: number },
-  deps?: WatchdogProcessDeps,
-): WatchdogRuntimeAuthority {
-  const active = inspectActive(fs);
-  if (active.status === 'malformed') {
-    return { kind: 'unknown', reason: 'active_malformed', evidenceId: 'active:malformed' };
-  }
-  if (active.status !== 'ok') {
-    const retiredPath = `${WATCHDOG_RETIRED_DIR}/${expected.ownerToken}`;
-    if (fs.existsSync(retiredPath)) {
-      return { kind: 'lost', reason: 'retired', evidenceId: `retired:${expected.ownerToken}` };
-    }
-    return { kind: 'lost', reason: 'absent', evidenceId: `active:absent:${expected.ownerToken}` };
-  }
-  const owner = active.owner;
-  if (owner.attempt_id !== expected.attemptId
-    || owner.owner_token !== expected.ownerToken
-    || owner.pid !== expected.pid) {
-    return { kind: 'lost', reason: 'superseded', evidenceId: `active:${owner.attempt_id}` };
-  }
-  const observation = inspectWatchdogOwnerRecord(owner, deps);
-  if (observation.kind === 'alive') {
-    return { kind: 'owned', evidenceId: `active:${owner.attempt_id}:alive` };
-  }
-  if (observation.kind === 'gone') {
-    return {
-      kind: 'lost',
-      reason: observation.reason,
-      evidenceId: `active:${owner.attempt_id}:gone`,
-    };
-  }
-  return {
-    kind: 'unknown',
-    reason: observation.reason,
-    evidenceId: `active:${owner.attempt_id}:unknown`,
-  };
-}
-
 export function inspectActive(fs: FileSystem): ActiveInspection {
   let content: string;
   try {

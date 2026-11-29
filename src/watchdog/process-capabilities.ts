@@ -1,4 +1,5 @@
 /** Internal Watchdog ↔ ProcessExec typed capability boundary. */
+import type { FileSystem } from '../foundation/fs/index.js';
 import {
   decodeProcessRef,
   inspectProcessRef,
@@ -13,7 +14,11 @@ import {
 import { WATCHDOG_AUDIT_EVENTS } from './audit-events.js';
 import { getAuditWriter } from './watchdog-context.js';
 import type { WatchdogProcessDeps } from './types.js';
-import type { WatchdogOwnerRecord } from './watchdog-ownership.js';
+import {
+  inspectActive,
+  WATCHDOG_RETIRED_DIR,
+  type WatchdogOwnerRecord,
+} from './watchdog-ownership.js';
 
 export const WATCHDOG_ARGV_TOKEN = 'watchdog-entry';
 
@@ -93,6 +98,60 @@ export function inspectWatchdogProcessRef(
     `evidence=${JSON.stringify(observation.evidence)}`,
   );
   return { kind: 'unknown', reason: observation.reason, decoded, observation };
+}
+
+export type WatchdogRuntimeAuthority =
+  | { readonly kind: 'owned'; readonly evidenceId: string }
+  | {
+      readonly kind: 'lost' | 'unknown';
+      readonly reason: string;
+      readonly evidenceId: string;
+    };
+
+/**
+ * Phase 2280 C03: re-check that this process is still the exact active owner
+ * before a supervision action or shared-state write. A newer generation, a
+ * retired token, an unreadable record or an unverified process identity stops
+ * new side effects; it never rewrites the new owner's state.
+ */
+export function inspectWatchdogRuntimeAuthority(
+  fs: FileSystem,
+  expected: { readonly attemptId: string; readonly ownerToken: string; readonly pid: number },
+  deps?: WatchdogProcessDeps,
+): WatchdogRuntimeAuthority {
+  const active = inspectActive(fs);
+  if (active.status === 'malformed') {
+    return { kind: 'unknown', reason: 'active_malformed', evidenceId: 'active:malformed' };
+  }
+  if (active.status !== 'ok') {
+    const retiredPath = `${WATCHDOG_RETIRED_DIR}/${expected.ownerToken}`;
+    if (fs.existsSync(retiredPath)) {
+      return { kind: 'lost', reason: 'retired', evidenceId: `retired:${expected.ownerToken}` };
+    }
+    return { kind: 'lost', reason: 'absent', evidenceId: `active:absent:${expected.ownerToken}` };
+  }
+  const owner = active.owner;
+  if (owner.attempt_id !== expected.attemptId
+    || owner.owner_token !== expected.ownerToken
+    || owner.pid !== expected.pid) {
+    return { kind: 'lost', reason: 'superseded', evidenceId: `active:${owner.attempt_id}` };
+  }
+  const observation = inspectWatchdogOwnerRecord(owner, deps);
+  if (observation.kind === 'alive') {
+    return { kind: 'owned', evidenceId: `active:${owner.attempt_id}:alive` };
+  }
+  if (observation.kind === 'gone') {
+    return {
+      kind: 'lost',
+      reason: observation.reason,
+      evidenceId: `active:${owner.attempt_id}:gone`,
+    };
+  }
+  return {
+    kind: 'unknown',
+    reason: observation.reason,
+    evidenceId: `active:${owner.attempt_id}:unknown`,
+  };
 }
 
 export type WatchdogOwnedTerminationRef =

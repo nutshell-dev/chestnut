@@ -19,7 +19,7 @@ import {
   type TerminationCheckpoint,
   type TerminationStep,
   type TerminationTiming,
-} from '../process-exec/termination-step.js';
+} from '../process-exec/index.js';
 import { DAEMON_SHUTDOWN_GRACE_MS, PROCESS_STOP_POLL_INTERVAL_MS, SIGKILL_DEAD_VERIFY_GRACE_MS } from './constants.js';
 import {
   getActiveDir,

@@ -64,9 +64,10 @@ import {
 import {
   newWatchdogAttempt, prepareCandidate, commitOwnership, retireOwnership,
   writeCandidateOutcome, inspectActive, recordGenerationTerminal, WATCHDOG_ACTIVE_DIR,
-  currentLegacyParentRoot, legacyParentMatchesInstance, inspectWatchdogRuntimeAuthority,
+  currentLegacyParentRoot, legacyParentMatchesInstance,
   type WatchdogOwnership, type WatchdogOwnerRecord, type WatchdogGenerationTerminal,
 } from './watchdog-ownership.js';
+import { inspectWatchdogRuntimeAuthority } from './process-capabilities.js';
 import {
   log, logWithAudit, writeWatchdogRawFallback,
 } from './watchdog-log.js';
