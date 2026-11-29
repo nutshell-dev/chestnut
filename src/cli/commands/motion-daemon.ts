@@ -23,6 +23,7 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import type { DaemonPM } from './claw-daemon.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
+import { CliError } from '../errors.js';
 
 interface MotionDaemonDeps {
   fsFactory: (baseDir: string) => FileSystem;
@@ -40,12 +41,21 @@ export async function motionDaemonCommand(deps: MotionDaemonDeps, extraDeps?: { 
   const systemAudit = actionAuditFor(baseDir, deps);
   const pm: DaemonPM = deps.processManager
     ?? createAgentProcessManager({ fsFactory: deps.fsFactory, baseDir }, systemAudit);
-  // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner
-  const outcome = await pm.ensureRunning(resolveClawDaemonDir(
+  const motionDaemonDir = resolveClawDaemonDir(
     MOTION_CLAW_ID,
     getCapturedCliMotionAccess('start'),
     'start',
-  ), createDaemonSpawnOptions({
+  );
+  // Phase 2280 C02: explicit start commits running before ensuring the daemon.
+  const intent = await pm.requestRunMode(motionDaemonDir, 'running');
+  if (intent.kind !== 'committed') {
+    throw new CliError(
+      `Failed to commit running intent for Motion (${intent.kind}: ${intent.evidenceId})`,
+      1,
+    );
+  }
+  // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner
+  const outcome = await pm.ensureRunning(motionDaemonDir, createDaemonSpawnOptions({
     clawId: MOTION_CLAW_ID,
     agentDir: motionDir,
     chestnutRoot: getChestnutRoot(),

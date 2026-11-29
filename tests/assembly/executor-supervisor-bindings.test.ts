@@ -77,9 +77,29 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       motionDir: 'motion',
     });
     const calls: string[] = [];
+    const runningIntent = {
+      kind: 'known' as const,
+      value: { revision: 1, mode: 'running' as const, requestId: 'request-1' },
+    };
     const processManager = {
       liveness: vi.fn(() => aliveLiveness(4242, 'start', 'generation')),
-      stop: vi.fn(async (daemonDir: string) => {
+      inspectLifecycle: vi.fn(() => ({
+        observedAt: new Date().toISOString(),
+        revision: 1,
+        intent: runningIntent,
+        process: { kind: 'ready' as const, generationId: 'generation', evidenceId: 'ready:generation' },
+        admission: { kind: 'waiting' as const, evidenceId: 'intent:1' },
+      })),
+      requestRunMode: vi.fn(async () => ({
+        kind: 'unchanged' as const,
+        requestId: 'request-1',
+        intent: runningIntent,
+        evidenceId: 'intent:1',
+      })),
+      stop: vi.fn(async () => {
+        throw new Error('legacy stop must not be used for a known generation');
+      }),
+      stopGeneration: vi.fn(async (daemonDir: string, _target: unknown) => {
         calls.push(`stop:${daemonDir}`);
         return { kind: 'failed' as const, stage: 'signal' as const, reason: 'kill EPERM' };
       }),
@@ -154,7 +174,17 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       await expect(supervisor!.handler()).resolves.toBeUndefined();
 
       expect(calls).toEqual([`stop:${clawDir}`, `ensure:${clawDir}`]);
-      expect(processManager.stop).toHaveBeenCalledTimes(1);
+      expect(processManager.requestRunMode).toHaveBeenCalledWith(
+        clawDir,
+        'running',
+        { onlyIf: 'never_requested' },
+      );
+      expect(processManager.stopGeneration).toHaveBeenCalledWith(clawDir, {
+        expectedGeneration: 'generation',
+        expectedIntentRevision: 1,
+        cause: 'replace',
+      });
+      expect(processManager.stop).not.toHaveBeenCalled();
       expect(processManager.ensureRunning).toHaveBeenCalledTimes(1);
       expect(spawnInputs).toEqual([{
         clawId: 'clawA',

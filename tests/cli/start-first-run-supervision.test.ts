@@ -73,6 +73,13 @@ vi.mock('../../src/foundation/process-manager/index.js', async (importOriginal) 
     // phase 1282 Step B: start 只消费 ensureRunning（ready-winner convergence），
     // 不再组合 isAlive+spawn。
     createProcessManagerForCLI: vi.fn(() => ({
+      requestRunMode: vi.fn(async () => ({
+        kind: 'committed',
+        requestId: 'request-1',
+        intent: { revision: 1, mode: 'running', requestId: 'request-1' },
+        targetGenerationId: null,
+        evidenceId: 'intent:1',
+      })),
       ensureRunning: vi.fn(async () => {
         h.order.push('daemon-spawn');
         return { kind: 'spawned', pid: 4242 };

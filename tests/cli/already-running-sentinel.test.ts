@@ -60,9 +60,20 @@ describe('already-running sentinel (phase 981 E-α3 / phase 1421 DI)', () => {
     fs.writeFileSync(path.join(clawDir, 'config.yaml'), `name: ${name}\n`);
   }
 
+  function committedRunning() {
+    return {
+      kind: 'committed' as const,
+      requestId: 'request-1',
+      intent: { revision: 1, mode: 'running' as const, requestId: 'request-1' },
+      targetGenerationId: null,
+      evidenceId: 'intent:1',
+    };
+  }
+
   /** Fake pm that converges to an existing ready daemon. */
   function aliveFakePM(): DaemonPM {
     return {
+      requestRunMode: () => Promise.resolve(committedRunning()),
       ensureRunning: () => Promise.resolve({ kind: 'already_ready', pid: 1234 }),
     };
   }
@@ -70,6 +81,7 @@ describe('already-running sentinel (phase 981 E-α3 / phase 1421 DI)', () => {
   /** Fake pm for the spawned path (phase 1452 Step B audit emit tests). */
   function deadFakePM(pid = 4321): DaemonPM {
     return {
+      requestRunMode: () => Promise.resolve(committedRunning()),
       ensureRunning: () => Promise.resolve({ kind: 'spawned', pid }),
     };
   }

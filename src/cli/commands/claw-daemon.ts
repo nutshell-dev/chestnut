@@ -18,10 +18,12 @@ import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import { createDaemonSpawnOptions } from '../../daemon/index.js';
 import type { ClawCommandDeps } from './claw-command-deps.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
+import { CliError } from '../errors.js';
 import type { RootConfigAdmin } from '../../assembly/index.js';
 
 // 启动由 PM 单一能力封装 precheck/spawn/conflict/join，CLI 不再组合 liveness + spawn。
-export type DaemonPM = Pick<ProcessManager, 'ensureRunning'>;
+// Phase 2280 C02: the explicit start command also commits the running intent first.
+export type DaemonPM = Pick<ProcessManager, 'ensureRunning' | 'requestRunMode'>;
 
 export interface ClawDaemonDeps extends ClawCommandDeps {
   rootConfig: ClawCommandDeps['rootConfig'] & Partial<Pick<
@@ -50,12 +52,21 @@ export async function clawDaemonCommand(
   const pm: DaemonPM = deps.processManager
     ?? createAgentProcessManager({ fsFactory: deps.fsFactory, baseDir }, systemAudit);
   const clawId = target.clawId;
-  // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner，CLI 只提交 identity/agentDir/chestnutRoot
-  const outcome = await pm.ensureRunning(resolveClawDaemonDir(
+  const daemonDir = resolveClawDaemonDir(
     clawId,
     getCapturedCliMotionAccess('start'),
     'start',
-  ), createDaemonSpawnOptions({
+  );
+  // Phase 2280 C02: explicit start commits running before ensuring the daemon.
+  const intent = await pm.requestRunMode(daemonDir, 'running');
+  if (intent.kind !== 'committed') {
+    throw new CliError(
+      `Failed to commit running intent for Claw "${name}" (${intent.kind}: ${intent.evidenceId})`,
+      1,
+    );
+  }
+  // Phase 1464 Step B: spawn specification 归 Daemon 唯一 owner，CLI 只提交 identity/agentDir/chestnutRoot
+  const outcome = await pm.ensureRunning(daemonDir, createDaemonSpawnOptions({
     clawId,
     agentDir: clawDir,
     chestnutRoot: getChestnutRoot(),

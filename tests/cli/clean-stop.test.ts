@@ -84,28 +84,22 @@ describe('Phase 86: clean stop 生命周期修复', () => {
   });
 
   // ==========================================================================
-  // Step 2: stop.ts 写入 clean-stop 标记
+  // Step 2 (phase 2280 C02): stop.ts no longer writes clean-stop markers
   // ==========================================================================
-  describe('Step 2: stop.ts 写入 clean-stop 标记', () => {
-    it('应写入名为 clean-stop 的文件', () => {
-      expect(stopSource).toContain('clean-stop');
+  describe('Step 2: stop.ts commits the PM run intent instead of clean-stop', () => {
+    it('does not write legacy clean-stop markers', () => {
+      expect(stopSource).not.toContain("writeAtomicSync('clean-stop'");
+      expect(stopSource).not.toContain('commitCleanStopMarker');
     });
 
-    it('应使用 atomic write 写入标记', () => {
-      expect(stopSource).toContain("write: () => baseFs.writeAtomicSync('clean-stop'");
-    });
-
-    it('应在 claws 停止后、Done 输出前写入标记', () => {
-      const allClawsStoppedIdx = stopSource.indexOf('All claws stopped');
-      const cleanStopIdx = stopSource.indexOf("write: () => baseFs.writeAtomicSync('clean-stop'");
+    it('commits a stopped intent before targeting an exact generation', () => {
+      const intentIdx = stopSource.indexOf("requestRunMode(daemonDir, 'stopped')");
+      const stopIdx = stopSource.indexOf('pm.stopGeneration(daemonDir');
       const doneIdx = stopSource.indexOf("console.log('Done.')");
 
-      expect(allClawsStoppedIdx).toBeGreaterThan(-1);
-      expect(cleanStopIdx).toBeGreaterThan(-1);
-      expect(doneIdx).toBeGreaterThan(-1);
-
-      expect(cleanStopIdx).toBeGreaterThan(allClawsStoppedIdx);
-      expect(cleanStopIdx).toBeLessThan(doneIdx);
+      expect(intentIdx).toBeGreaterThan(-1);
+      expect(stopIdx).toBeGreaterThan(intentIdx);
+      expect(doneIdx).toBeGreaterThan(stopIdx);
     });
   });
 

@@ -23,6 +23,8 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 const pmMocks = vi.hoisted(() => ({
   liveness: vi.fn(() => ({ kind: 'absent', reason: 'missing_active' })),
   ensureRunning: vi.fn(),
+  requestRunMode: vi.fn(),
+  stopGeneration: vi.fn(),
   stop: vi.fn(),
 }));
 
@@ -66,6 +68,14 @@ describe('claw motion gates (phase 1986 Step H)', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     pmMocks.liveness.mockClear().mockReturnValue({ kind: 'absent', reason: 'missing_active' });
     pmMocks.ensureRunning.mockClear().mockResolvedValue({ kind: 'spawned', pid: 123 });
+    pmMocks.requestRunMode.mockClear().mockResolvedValue({
+      kind: 'committed',
+      requestId: 'request-1',
+      intent: { revision: 1, mode: 'stopped', requestId: 'request-1' },
+      targetGenerationId: null,
+      evidenceId: 'intent:1',
+    });
+    pmMocks.stopGeneration.mockClear().mockResolvedValue({ kind: 'not_running' });
     pmMocks.stop.mockClear().mockResolvedValue({ kind: 'not_running' });
     vi.mocked(runChatViewport).mockClear();
   });
@@ -105,7 +115,10 @@ describe('claw motion gates (phase 1986 Step H)', () => {
 
     const daemonDeps = {
       ...deps(),
-      processManager: { ensureRunning: pmMocks.ensureRunning } as unknown as DaemonPM,
+      processManager: {
+        requestRunMode: pmMocks.requestRunMode,
+        ensureRunning: pmMocks.ensureRunning,
+      } as unknown as DaemonPM,
     };
     await clawDaemonCommand(daemonDeps, 'motion');
 

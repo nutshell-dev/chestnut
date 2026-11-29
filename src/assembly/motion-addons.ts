@@ -416,17 +416,50 @@ export async function createMotionAddons(
               recoveryStateFactory: createSupervisorRecoveryStore,
               audit: auditWriter,
               liveness: (rawId) => core.processManager.liveness(resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read'))),
-              ensureDaemon: (rawId) => core.processManager.ensureRunning(
-                resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read')),
-                executorProtocol.createSpawnOptions({
-                  clawId: makeClawId(rawId),
-                  agentDir: getClawDir(rawId),
-                  chestnutRoot: makeChestnutRoot(core.chestnutRoot),
-                }),
-              ),
-              stopDaemon: (rawId) => core.processManager.stop(
-                resolveClawDaemonDir(makeClawId(rawId), createInternalSystemMotionAccess('read')),
-              ),
+              ensureDaemon: async (rawId) => {
+                const daemonDir = resolveClawDaemonDir(
+                  makeClawId(rawId),
+                  createInternalSystemMotionAccess('read'),
+                );
+                // Phase 2280 C02: only a first business demand initializes
+                // running. A known stopped intent is preserved; ensureRunning
+                // then suppresses the spawn instead of overriding the user.
+                const intent = await core.processManager.requestRunMode(
+                  daemonDir,
+                  'running',
+                  { onlyIf: 'never_requested' },
+                );
+                if (intent.kind === 'blocked' || intent.kind === 'pending') {
+                  throw new Error(
+                    `executor run intent ${intent.kind} for ${rawId}: ${intent.evidenceId}`,
+                  );
+                }
+                return core.processManager.ensureRunning(
+                  daemonDir,
+                  executorProtocol.createSpawnOptions({
+                    clawId: makeClawId(rawId),
+                    agentDir: getClawDir(rawId),
+                    chestnutRoot: makeChestnutRoot(core.chestnutRoot),
+                  }),
+                );
+              },
+              stopDaemon: (rawId) => {
+                const daemonDir = resolveClawDaemonDir(
+                  makeClawId(rawId),
+                  createInternalSystemMotionAccess('read'),
+                );
+                // Phase 2280 C02: heartbeat-stale replacement stops exactly the
+                // observed generation and intent revision without changing mode.
+                const view = core.processManager.inspectLifecycle(daemonDir);
+                if (view.intent.kind === 'known' && view.process.generationId !== undefined) {
+                  return core.processManager.stopGeneration(daemonDir, {
+                    expectedGeneration: view.process.generationId,
+                    expectedIntentRevision: view.intent.value.revision,
+                    cause: 'replace',
+                  });
+                }
+                return core.processManager.stop(daemonDir);
+              },
               readHeartbeat: (rawId) =>
                 executorProtocol.readHeartbeat(fsFactory(getClawDir(rawId))),
               heartbeatStaleTimeoutMs: globalConfig.cron.jobs.executor_supervisor.heartbeat_stale_timeout_ms,

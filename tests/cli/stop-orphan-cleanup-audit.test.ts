@@ -74,6 +74,14 @@ vi.mock('../../src/foundation/process-manager/factories.js', () => ({
   createProcessManagerForCLI: vi.fn(() => ({
     stop: mockStop,
     reconcileProcesses: mockReconcile,
+    requestRunMode: vi.fn().mockResolvedValue({
+      kind: 'committed',
+      requestId: 'request-1',
+      intent: { revision: 1, mode: 'stopped', requestId: 'request-1' },
+      targetGenerationId: 'gen-1',
+      evidenceId: 'intent:1',
+    }),
+    stopGeneration: vi.fn().mockResolvedValue({ kind: 'stopped', pid: 12345, via: 'already_dead' }),
   })),
 }));
 vi.mock('../../src/foundation/audit/index.js', async (importOriginal) => {
@@ -172,7 +180,6 @@ describe('stop — owner-based daemon disposition', () => {
       kind: 'failed', stage: 'signal', reason: 'motion unavailable',
     });
     await expect(stopAllCommand(stopDeps)).rejects.toThrow(/motion failed: failed: signal: motion unavailable/);
-    expect(mockStop).toHaveBeenCalledTimes(1);
     expect(mockReconcile).toHaveBeenCalledTimes(1);
   });
 

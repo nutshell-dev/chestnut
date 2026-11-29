@@ -2,10 +2,8 @@
  * stop command - Stop all chestnut processes
  */
 
-import * as path from 'path';
 import { formatErr } from "../../foundation/node-utils/index.js";
-import { getChestnutRoot, getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
-import { getRelativeClawDir, type ClawId } from '../../foundation/claw-identity/index.js';
+import { getChestnutRoot, getNamedSubrootDir, type ClawId } from '../../foundation/claw-identity/index.js';
 import {
   resolveClawDaemonDir,
   enumerateOrdinaryClaws,
@@ -30,10 +28,6 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
-import {
-  commitCleanStopMarker,
-  type CleanStopMarkerOutcome,
-} from './clean-stop-marker.js';
 
 interface StopCommandDeps {
   fsFactory(baseDir: string): FileSystem;
@@ -82,8 +76,6 @@ export async function stopAllCommand(
   const baseDir = getChestnutRoot();
   const stopErrors: unknown[] = [];
   const cleanupFailures: string[] = [];
-  const markerOutcomes: CleanStopMarkerOutcome[] = [];
-  const markerFailures: string[] = [];
   let disposeError: unknown;
   let disposeFailed = false;
 
@@ -188,41 +180,31 @@ export async function stopAllCommand(
     const stopFailed: string[] = [];
     const clawIntents: string[] = [];
     const clawOutcomes = new Map<string, StopProcessOutcome['kind']>();
-    const recordMarkerOutcome = (
-      outcome: CleanStopMarkerOutcome,
-      label: string,
-      event: string,
-      columns: string[],
-    ): void => {
-      markerOutcomes.push(outcome);
-      if (outcome.kind === 'committed') return;
-      const markerError = outcome.kind === 'not_attempted'
-        ? { name: 'Error', message: 'marker write was not attempted' }
-        : outcome.error;
-      markerFailures.push(
-        `${label} ${outcome.kind}: ${markerError.name}: ${markerError.message}`,
-      );
-      stopErrors.push(markerError);
-      try {
-        audit?.write(
-          event,
-          ...columns,
-          `status=clean_stop_marker_${outcome.kind}`,
-          `path=${outcome.path}`,
-          `operation_id=${outcome.operationId}`,
-          `error=${markerError.name}: ${markerError.message}`,
-        );
-      } catch (err) {
-        markerFailures.push(`${label} marker audit failed: ${formatErr(err)}`);
-        stopErrors.push(err);
-      }
-    };
 
     if (running.length > 0 && !downstreamBlocked) {
       console.log(`Stopping ${running.length} claw(s): ${running.join(', ')}...`);
       await Promise.all(running.map(async name => {
+        const daemonDir = resolveClawDaemonDir(name);
         try {
-          const outcome = await pm.stop(resolveClawDaemonDir(name));
+          // Phase 2280 C02: each stop commits the owner intent first, then
+          // targets only the generation + revision observed in that commit.
+          const intent = await pm.requestRunMode(daemonDir, 'stopped');
+          if (intent.kind !== 'committed') {
+            const error = new Error(
+              `stop intent ${intent.kind} for ${name}: ${intent.evidenceId}`,
+            );
+            clawOutcomes.set(name, 'failed');
+            stopFailed.push(name);
+            stopErrors.push(error);
+            return;
+          }
+          const outcome = intent.targetGenerationId === null
+            ? { kind: 'not_running' as const }
+            : await pm.stopGeneration(daemonDir, {
+                expectedGeneration: intent.targetGenerationId,
+                expectedIntentRevision: intent.intent.revision,
+                cause: 'requested_stop',
+              });
           clawOutcomes.set(name, outcome.kind);
           if (outcome.kind === 'failed') {
             const error = new Error(
@@ -250,27 +232,6 @@ export async function stopAllCommand(
       } else {
         console.log('All claws stopped');
       }
-    }
-
-    // Marker success never cancels a target or supervision failure.
-    const baseFs = deps.fsFactory(baseDir);
-    const globalMarker = await commitCleanStopMarker({
-      scope: 'global',
-      path: path.join(baseDir, 'clean-stop'),
-      write: () => baseFs.writeAtomicSync('clean-stop', String(Date.now())),
-    });
-    recordMarkerOutcome(globalMarker, 'global', CLI_AUDIT_EVENTS.DAEMON_STOP, ['scope=all']);
-
-    for (const [name, outcome] of clawOutcomes) {
-      if (outcome !== 'stopped' && outcome !== 'not_running') continue;
-      const clawDir = path.join(baseDir, getRelativeClawDir(name));
-      const clawFs = deps.fsFactory(clawDir);
-      const marker = await commitCleanStopMarker({
-        scope: 'claw',
-        path: path.join(clawDir, 'clean-stop'),
-        write: () => clawFs.writeAtomicSync('clean-stop', String(Date.now())),
-      });
-      recordMarkerOutcome(marker, name, CLI_AUDIT_EVENTS.CLAW_STOP, [`name=${name}`]);
     }
 
     audit?.write(CLI_AUDIT_EVENTS.DAEMON_STOP, `scope=all`);
@@ -305,7 +266,6 @@ export async function stopAllCommand(
       || stopFailed.length > 0
       || clawIntents.length > 0
       || orphanSweep.failures.length > 0
-      || markerFailures.length > 0
       || cleanupFailures.length > 0
     ) {
       const details = [
@@ -318,7 +278,6 @@ export async function stopAllCommand(
         ...(orphanSweep.failures.length > 0
           ? [`orphan watchdogs: ${orphanSweep.failures.map(f => f.pid ?? 'discovery').join(', ')}`]
           : []),
-        ...(markerFailures.length > 0 ? [`clean-stop markers: ${markerFailures.join(', ')}`] : []),
         ...(cleanupFailures.length > 0 ? [`cleanup: ${cleanupFailures.join(', ')}`] : []),
       ];
       throw new CliError(`Failed to stop ${details.join('; ')}`, {
