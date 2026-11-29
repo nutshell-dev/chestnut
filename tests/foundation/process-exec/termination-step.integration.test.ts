@@ -5,6 +5,7 @@ import {
   advanceTermination,
   beginTermination,
   captureOwnedProcessRef,
+  encodeProcessEvidence,
   inspectProcessRef,
   spawnDetached,
   type TerminationCheckpoint,
@@ -39,10 +40,29 @@ function requireCheckpoint(step: TerminationStep): TerminationCheckpoint {
   return step.checkpoint;
 }
 
+function asError(value: unknown): Error {
+  return value instanceof Error ? value : new Error(String(value));
+}
+
 function cleanupFailure(cleanup: FixtureCleanup): Error {
   return new Error(
-    `owned fixture cleanup did not confirm gone: ${JSON.stringify(cleanup)}`,
+    `owned fixture cleanup did not confirm gone: ${
+      JSON.stringify(encodeProcessEvidence(Date.now(), [cleanup]))
+    }`,
   );
+}
+
+function cleanupErrors(cleanup: FixtureCleanup): Error[] {
+  if (cleanup.kind === 'not_started') return [];
+  if (cleanup.kind === 'retained') return [cleanupFailure(cleanup)];
+  const errors: Error[] = [];
+  if (cleanup.completionError !== undefined) errors.push(asError(cleanup.completionError));
+  if (cleanup.retentionError !== undefined) errors.push(asError(cleanup.retentionError));
+  for (const error of cleanup.evidenceErrors) errors.push(asError(error));
+  if (cleanup.retentionState !== 'completed' && cleanup.retentionState !== 'not_configured') {
+    errors.push(new Error(`owned fixture retention state is ${cleanup.retentionState}`));
+  }
+  return errors;
 }
 
 describe('stepwise termination with an owned fixture', () => {
@@ -69,7 +89,10 @@ describe('stepwise termination with an owned fixture', () => {
       pollIntervalMs: FIXTURE_CONFIRM_POLL_MS,
       retention,
       writeEvidence: record => {
-        appendFileSync(artifactPath, `${JSON.stringify(record)}\n`);
+        appendFileSync(
+          artifactPath,
+          `${JSON.stringify(encodeProcessEvidence(Date.now(), [record]))}\n`,
+        );
       },
     });
 
@@ -103,18 +126,30 @@ describe('stepwise termination with an owned fixture', () => {
     }
 
     const cleanup = await fixture.cleanup();
-    // Success also leaves the stepwise facts in the reporter output.
-    console.log(JSON.stringify({ fixture: fixture.archive(), cleanup }));
+    // Success also leaves the stepwise facts in the reporter output. Use the
+    // existing evidence encoder so Error objects are not flattened by JSON.stringify.
+    console.log(JSON.stringify(encodeProcessEvidence(
+      Date.now(),
+      [{ fixture: fixture.archive(), cleanup }],
+    )));
+    const cleanupProblems = cleanupErrors(cleanup);
     if (bodyFailure !== undefined) {
-      if (cleanup.kind === 'confirmed_gone') throw bodyFailure;
+      if (cleanupProblems.length === 0) throw bodyFailure;
       throw new AggregateError(
-        [bodyFailure, cleanupFailure(cleanup)],
+        [bodyFailure, ...cleanupProblems],
         'owned fixture test and cleanup both failed; original body failure is the cause',
         { cause: bodyFailure },
       );
     }
+    if (cleanupProblems.length > 0) {
+      throw new AggregateError(
+        cleanupProblems,
+        'owned fixture cleanup did not deliver context-complete evidence',
+      );
+    }
     expect(cleanup.kind).toBe('confirmed_gone');
     if (cleanup.kind === 'confirmed_gone') {
+      expect(cleanup.retentionState).toBe('completed');
       expect(cleanup.completionError).toBeUndefined();
       expect(cleanup.evidenceErrors).toEqual([]);
     }

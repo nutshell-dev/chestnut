@@ -27,8 +27,20 @@ export interface FixtureObservationRecord {
   readonly atMs: number;
   readonly kind: ProcessRefObservation['kind'] | 'throw';
   readonly reason?: string;
+  /** Full L1 observation, including its evidence facts, retained losslessly. */
+  readonly observation?: ProcessRefObservation;
   readonly error?: unknown;
 }
+
+export type FixtureRetentionState =
+  | 'completed'
+  | 'completion_failed'
+  | 'preserved_evidence_failure'
+  | 'retain_failed'
+  | 'pending_completion'
+  | 'not_configured';
+
+export type FixtureRetainedState = 'retained' | 'retain_failed' | 'not_configured';
 
 export interface FixtureRetention {
   retain(reason: { code: string; error?: unknown; evidence?: unknown }): void;
@@ -54,7 +66,9 @@ export type FixtureCleanup =
       readonly attempts: readonly FixtureSignalAttempt[];
       readonly observations: readonly FixtureObservationRecord[];
       readonly evidenceErrors: readonly unknown[];
+      readonly retentionState: FixtureRetentionState;
       readonly completionError?: unknown;
+      readonly retentionError?: unknown;
     }
   | {
       readonly kind: 'retained';
@@ -64,6 +78,7 @@ export type FixtureCleanup =
       readonly observations: readonly FixtureObservationRecord[];
       readonly evidenceErrors: readonly unknown[];
       readonly errors: readonly unknown[];
+      readonly retentionState: FixtureRetainedState;
       readonly retentionError?: unknown;
     }
   | {
@@ -113,13 +128,15 @@ export function createOwnedTerminationFixture(
   const attempts: FixtureSignalAttempt[] = [];
   const observations: FixtureObservationRecord[] = [];
 
-  const recordEvidence = (record: unknown): void => {
+  const recordEvidence = (record: unknown): unknown | undefined => {
     archive.push(record);
-    if (adapters.writeEvidence === undefined) return;
+    if (adapters.writeEvidence === undefined) return undefined;
     try {
       adapters.writeEvidence(record);
+      return undefined;
     } catch (error) {
       evidenceErrors.push(error);
+      return error;
     }
   };
 
@@ -130,6 +147,7 @@ export function createOwnedTerminationFixture(
         atMs: adapters.now(),
         kind: observation.kind,
         ...(observation.kind === 'alive' ? {} : { reason: observation.reason }),
+        observation,
       });
       return observation;
     } catch (error) {
@@ -144,6 +162,7 @@ export function createOwnedTerminationFixture(
   ): Extract<FixtureCleanup, { kind: 'retained' }> => {
     const collected = [...errors, ...evidenceErrors];
     let retentionError: unknown;
+    let retentionState: FixtureRetainedState = 'not_configured';
     if (adapters.retention !== undefined) {
       try {
         adapters.retention.retain({
@@ -158,11 +177,13 @@ export function createOwnedTerminationFixture(
             errors: collected,
           },
         });
+        retentionState = 'retained';
       } catch (error) {
         retentionError = error;
+        retentionState = 'retain_failed';
       }
     }
-    const result: Extract<FixtureCleanup, { kind: 'retained' }> = {
+    const provisional: Extract<FixtureCleanup, { kind: 'retained' }> = {
       kind: 'retained',
       reason,
       ...(owned !== undefined ? { pid: owned.pid } : {}),
@@ -170,10 +191,16 @@ export function createOwnedTerminationFixture(
       observations: [...observations],
       evidenceErrors: [...evidenceErrors],
       errors: collected,
+      retentionState,
       ...(retentionError !== undefined ? { retentionError } : {}),
     };
-    recordEvidence({ cleanup: result });
-    return result;
+    const finalWriteError = recordEvidence({ cleanup: provisional });
+    if (finalWriteError === undefined) return provisional;
+    return {
+      ...provisional,
+      evidenceErrors: [...provisional.evidenceErrors, finalWriteError],
+      errors: [...provisional.errors, finalWriteError],
+    };
   };
 
   return {
@@ -211,14 +238,18 @@ export function createOwnedTerminationFixture(
 
     async cleanup(): Promise<FixtureCleanup> {
       if (owned === undefined) {
-        const result: Extract<FixtureCleanup, { kind: 'not_started' }> = {
+        const provisional: Extract<FixtureCleanup, { kind: 'not_started' }> = {
           kind: 'not_started',
           attempts: [...attempts],
           observations: [...observations],
           evidenceErrors: [...evidenceErrors],
         };
-        recordEvidence({ cleanup: result });
-        return result;
+        const finalWriteError = recordEvidence({ cleanup: provisional });
+        if (finalWriteError === undefined) return provisional;
+        return {
+          ...provisional,
+          evidenceErrors: [...provisional.evidenceErrors, finalWriteError],
+        };
       }
       const ref = owned.ref;
       if (ref === undefined) {
@@ -231,23 +262,61 @@ export function createOwnedTerminationFixture(
       for (;;) {
         const observation = observeOnce(ref);
         if (observation?.kind === 'gone') {
-          let completionError: unknown;
-          if (adapters.retention !== undefined) {
-            try {
-              adapters.retention.complete();
-            } catch (error) {
-              completionError = error;
-            }
-          }
-          const result: Extract<FixtureCleanup, { kind: 'confirmed_gone' }> = {
+          const provisional: Extract<FixtureCleanup, { kind: 'confirmed_gone' }> = {
             kind: 'confirmed_gone',
             attempts: [...attempts],
             observations: [...observations],
             evidenceErrors: [...evidenceErrors],
+            retentionState: 'pending_completion',
+          };
+          // Deliver the cleanup facts before completing retention so a failed
+          // artifact write cannot be hidden by a completed (and then cleaned) scope.
+          const finalWriteError = recordEvidence({ cleanup: provisional });
+          if (finalWriteError !== undefined) {
+            let retentionError: unknown;
+            let retentionState: FixtureRetentionState = 'not_configured';
+            if (adapters.retention !== undefined) {
+              try {
+                adapters.retention.retain({
+                  code: 'owned_fixture_evidence_failed',
+                  error: finalWriteError,
+                  evidence: {
+                    pid,
+                    resourceOutcome: 'gone',
+                    attempts,
+                    observations,
+                    evidenceErrors: [...provisional.evidenceErrors, finalWriteError],
+                  },
+                });
+                retentionState = 'preserved_evidence_failure';
+              } catch (error) {
+                retentionError = error;
+                retentionState = 'retain_failed';
+              }
+            }
+            return {
+              ...provisional,
+              evidenceErrors: [...provisional.evidenceErrors, finalWriteError],
+              retentionState,
+              ...(retentionError !== undefined ? { retentionError } : {}),
+            };
+          }
+          let completionError: unknown;
+          let retentionState: FixtureRetentionState = 'not_configured';
+          if (adapters.retention !== undefined) {
+            try {
+              adapters.retention.complete();
+              retentionState = 'completed';
+            } catch (error) {
+              completionError = error;
+              retentionState = 'completion_failed';
+            }
+          }
+          return {
+            ...provisional,
+            retentionState,
             ...(completionError !== undefined ? { completionError } : {}),
           };
-          recordEvidence({ cleanup: result });
-          return result;
         }
         if (observation === undefined || observation.kind === 'unknown') {
           return retained('identity_unknown', []);
