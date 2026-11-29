@@ -16,6 +16,8 @@ import {
 } from '../../../src/foundation/process-exec/termination-state.js';
 
 const TIMING: TerminationTiming = { graceMs: 5000, confirmMs: 500, pollIntervalMs: 100 };
+// Window that would expose any accidental background timer between persisted steps.
+const PAUSED_CALLER_WINDOW_MS = 20;
 const T0 = 1_000_000;
 const START = 'Tue Nov 10 13:27:59 2026';
 
@@ -476,7 +478,7 @@ describe('stepwise termination recover', () => {
     const prepared = await preparedTerm();
     expect(prepared.length).toBeGreaterThan(0);
     expect(signals).toEqual([]);
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await new Promise(resolve => setTimeout(resolve, PAUSED_CALLER_WINDOW_MS));
     expect(signals).toEqual([]);
   });
 

@@ -13,6 +13,14 @@ import {
 
 const TIMING = { graceMs: 2000, confirmMs: 1000, pollIntervalMs: 50 };
 const SUPPORTED = process.platform === 'darwin' || process.platform === 'linux';
+// Fixture child stays alive until the engine (or cleanup) terminates it.
+const FIXTURE_KEEPALIVE_MS = 1000;
+const FIXTURE_TEST_TIMEOUT_MS = 15000;
+const FIXTURE_SCRIPT = [
+  'process.on("SIGTERM", () => process.exit(0));',
+  `const KEEPALIVE_MS = ${FIXTURE_KEEPALIVE_MS};`,
+  'setInterval(() => {}, KEEPALIVE_MS);',
+].join(' ');
 
 const sleep = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
 
@@ -41,11 +49,7 @@ describe('stepwise termination with an owned fixture', () => {
   it.skipIf(!SUPPORTED)('terminates only its own captured child', async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     const cwd = os.tmpdir();
-    const spawned = await spawnDetached(
-      process.execPath,
-      ['-e', 'process.on("SIGTERM", () => process.exit(0)); setInterval(() => {}, 1000);'],
-      { cwd },
-    );
+    const spawned = await spawnDetached(process.execPath, ['-e', FIXTURE_SCRIPT], { cwd });
     expect(spawned.kind).toBe('spawned');
     if (spawned.kind !== 'spawned') return;
 
@@ -70,5 +74,5 @@ describe('stepwise termination with an owned fixture', () => {
     if (step.kind !== 'complete') return;
     expect(step.outcome).toBe('gone');
     owned = undefined;
-  }, 15000);
+  }, FIXTURE_TEST_TIMEOUT_MS);
 });
