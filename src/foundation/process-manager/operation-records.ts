@@ -24,6 +24,9 @@ const STEPS_DIR_NAME = 'steps';
 const REQUEST_FILE = 'request.json';
 const TARGET_FILE = 'target.json';
 const FINAL_FILE = 'final.json';
+const CLAIMS_DIR_NAME = 'claims';
+const COMPLETIONS_DIR_NAME = 'completions';
+const TAKEOVERS_DIR_NAME = 'takeovers';
 const DIGEST_PREFIX = 'sha256:';
 const STEP_FILE_PATTERN = /^[1-9][0-9]*\.json$/;
 
@@ -103,11 +106,49 @@ export interface OperationFinalRecord {
   readonly createdAt: string;
 }
 
+export interface OperationClaimRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'claim';
+  readonly requestId: string;
+  readonly sequence: number;
+  readonly epoch: 0;
+  readonly actorRef: string;
+  readonly previousCompletionDigest: string | null;
+  readonly createdAt: string;
+}
+
+export interface OperationCompletionRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'completion';
+  readonly requestId: string;
+  readonly sequence: number;
+  readonly epoch: number;
+  readonly actorRef: string;
+  readonly evidenceId: string;
+  readonly createdAt: string;
+}
+
+export interface OperationTakeoverRecord {
+  readonly version: typeof RECORD_VERSION;
+  readonly kind: 'takeover';
+  readonly requestId: string;
+  readonly sequence: number;
+  readonly epoch: number;
+  readonly actorRef: string;
+  readonly previousActorRef: string;
+  readonly goneEvidenceId: string;
+  readonly previousClaimDigest: string;
+  readonly createdAt: string;
+}
+
 export type OperationRecord =
   | OperationRequestRecord
   | OperationTargetRecord
   | OperationStepRecord
-  | OperationFinalRecord;
+  | OperationFinalRecord
+  | OperationClaimRecord
+  | OperationCompletionRecord
+  | OperationTakeoverRecord;
 
 export type OperationPublishResult =
   | { readonly kind: 'durable'; readonly recordId: string }
@@ -283,6 +324,53 @@ function validateFinal(record: Record<string, unknown>): string | undefined {
   return validateResource(record.resource);
 }
 
+function validateClaim(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'sequence', 'epoch', 'actorRef',
+    'previousCompletionDigest', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'claim has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'claim requestId is invalid';
+  if (!isSafeCount(record.sequence) || record.sequence === 0) return 'claim sequence must be positive';
+  if (record.epoch !== 0) return 'claim epoch must be zero';
+  if (!nonEmptyString(record.actorRef)) return 'claim actorRef is required';
+  if (record.previousCompletionDigest !== null
+    && !(typeof record.previousCompletionDigest === 'string'
+      && record.previousCompletionDigest.startsWith(DIGEST_PREFIX))) {
+    return 'claim previousCompletionDigest must be a digest or null';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'claim createdAt is required';
+  return undefined;
+}
+
+function validateCompletion(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'sequence', 'epoch', 'actorRef', 'evidenceId', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'completion has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'completion requestId is invalid';
+  if (!isSafeCount(record.sequence) || record.sequence === 0) return 'completion sequence must be positive';
+  if (!isSafeCount(record.epoch)) return 'completion epoch must be a safe count';
+  if (!nonEmptyString(record.actorRef)) return 'completion actorRef is required';
+  if (!nonEmptyString(record.evidenceId)) return 'completion evidenceId is required';
+  if (!nonEmptyString(record.createdAt)) return 'completion createdAt is required';
+  return undefined;
+}
+
+function validateTakeover(record: Record<string, unknown>): string | undefined {
+  const keys = ['version', 'kind', 'requestId', 'sequence', 'epoch', 'actorRef',
+    'previousActorRef', 'goneEvidenceId', 'previousClaimDigest', 'createdAt'];
+  if (!hasOnlyKeys(record, keys)) return 'takeover has unknown keys';
+  if (!nonEmptyString(record.requestId) || !isSafeSegment(record.requestId)) return 'takeover requestId is invalid';
+  if (!isSafeCount(record.sequence) || record.sequence === 0) return 'takeover sequence must be positive';
+  if (!isSafeCount(record.epoch) || record.epoch === 0) return 'takeover epoch must be positive';
+  if (!nonEmptyString(record.actorRef)) return 'takeover actorRef is required';
+  if (!nonEmptyString(record.previousActorRef)) return 'takeover previousActorRef is required';
+  if (!nonEmptyString(record.goneEvidenceId)) return 'takeover goneEvidenceId is required';
+  if (!nonEmptyString(record.previousClaimDigest)
+    || !record.previousClaimDigest.startsWith(DIGEST_PREFIX)) {
+    return 'takeover previousClaimDigest is invalid';
+  }
+  if (!nonEmptyString(record.createdAt)) return 'takeover createdAt is required';
+  return undefined;
+}
+
 export function validateOperationRecord(record: unknown): string | undefined {
   if (!isRecord(record)) return 'record must be an object';
   if (record.version !== RECORD_VERSION) return 'record version is not supported';
@@ -291,6 +379,9 @@ export function validateOperationRecord(record: unknown): string | undefined {
     case 'target': return validateTarget(record);
     case 'step': return validateStep(record);
     case 'final': return validateFinal(record);
+    case 'claim': return validateClaim(record);
+    case 'completion': return validateCompletion(record);
+    case 'takeover': return validateTakeover(record);
     default: return 'record kind is not supported';
   }
 }
@@ -335,6 +426,30 @@ export function getOperationFinalPath(opsDir: string, requestId: string): string
 
 export function getOperationStagingDir(opsDir: string): string {
   return path.join(opsDir, STAGING_DIR_NAME);
+}
+
+export function getOperationClaimsDir(opsDir: string): string {
+  return path.join(opsDir, CLAIMS_DIR_NAME);
+}
+
+export function getOperationClaimPath(opsDir: string, sequence: number): string {
+  if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid claim sequence: ${sequence}`);
+  return path.join(getOperationClaimsDir(opsDir), `${sequence}.json`);
+}
+
+export function getOperationCompletionPath(opsDir: string, sequence: number): string {
+  if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid completion sequence: ${sequence}`);
+  return path.join(opsDir, COMPLETIONS_DIR_NAME, `${sequence}.json`);
+}
+
+export function getOperationTakeoverDir(opsDir: string, sequence: number): string {
+  if (!Number.isSafeInteger(sequence) || sequence < 1) throw new Error(`Invalid takeover sequence: ${sequence}`);
+  return path.join(opsDir, TAKEOVERS_DIR_NAME, String(sequence));
+}
+
+export function getOperationTakeoverPath(opsDir: string, sequence: number, epoch: number): string {
+  if (!Number.isSafeInteger(epoch) || epoch < 1) throw new Error(`Invalid takeover epoch: ${epoch}`);
+  return path.join(getOperationTakeoverDir(opsDir, sequence), `${epoch}.json`);
 }
 
 export function publishOperationRecord(
@@ -469,6 +584,28 @@ export function publishFinalRecord(
   fs: FileSystem, opsDir: string, record: OperationFinalRecord,
 ): OperationPublishResult {
   return publishOperationRecord(fs, opsDir, getOperationFinalPath(opsDir, record.requestId), record);
+}
+
+export function publishClaimRecord(
+  fs: FileSystem, opsDir: string, record: OperationClaimRecord,
+): OperationPublishResult {
+  return publishOperationRecord(fs, opsDir, getOperationClaimPath(opsDir, record.sequence), record);
+}
+
+export function publishCompletionRecord(
+  fs: FileSystem, opsDir: string, record: OperationCompletionRecord,
+): OperationPublishResult {
+  return publishOperationRecord(fs, opsDir, getOperationCompletionPath(opsDir, record.sequence), record);
+}
+
+export function publishTakeoverRecord(
+  fs: FileSystem, opsDir: string, record: OperationTakeoverRecord,
+): OperationPublishResult {
+  return publishOperationRecord(
+    fs, opsDir,
+    getOperationTakeoverPath(opsDir, record.sequence, record.epoch),
+    record,
+  );
 }
 
 export type OperationRecordRead =
