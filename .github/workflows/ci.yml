@@ -151,6 +151,76 @@ jobs:
           path: dist/
           retention-days: 7
 
+  process-workspace-isolation:
+    # Phase 2280 D03: real dual-workspace signal isolation runs only here.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm run build
+
+      - name: Prepare isolation evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p test-evidence
+          {
+            printf 'git_sha=%s\n' "${GITHUB_SHA:-unknown}"
+            printf 'runner_os=%s\n' "${RUNNER_OS:-unknown}"
+            printf 'runner_arch=%s\n' "${RUNNER_ARCH:-unknown}"
+            printf 'runner_name=%s\n' "${RUNNER_NAME:-unknown}"
+            printf 'runner_environment=%s\n' "${RUNNER_ENVIRONMENT:-unknown}"
+            printf 'github_workflow=%s\n' "${GITHUB_WORKFLOW:-unknown}"
+            printf 'github_job=%s\n' "${GITHUB_JOB:-unknown}"
+            printf 'github_run_id=%s\n' "${GITHUB_RUN_ID:-unknown}"
+            printf 'github_run_attempt=%s\n' "${GITHUB_RUN_ATTEMPT:-unknown}"
+            printf 'node_version=%s\n' "$(node --version)"
+            printf 'test_file=%s\n' 'tests/cli/process-workspace-isolation.integration.test.ts'
+          } > test-evidence/metadata.txt
+          printf 'not_started\n' > test-evidence/test.status
+
+      - name: Run dual-workspace isolation
+        shell: bash
+        run: |
+          set +e
+          printf 'started\n' > test-evidence/test.status
+          CHESTNUT_ISOLATION_JOB=process-workspace-isolation \
+            pnpm exec vitest run tests/cli/process-workspace-isolation.integration.test.ts \
+              --config .config/vitest.config.ts 2>&1 | tee test-evidence/test.log
+          pipeline_status=("${PIPESTATUS[@]}")
+          printf '%s\n' "${pipeline_status[0]}" > test-evidence/test.exit-code
+          printf '%s\n' "${pipeline_status[1]}" > test-evidence/log.exit-code
+          printf 'finished\n' > test-evidence/test.status
+          if [ "${pipeline_status[0]}" -ne 0 ]; then exit "${pipeline_status[0]}"; fi
+          exit "${pipeline_status[1]}"
+
+      - name: Upload isolation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-workspace-isolation-${{ matrix.os }}
+          path: test-evidence/
+          if-no-files-found: warn
+          retention-days: 7
+
   windows-host-scripts:
     runs-on: windows-latest
     steps:

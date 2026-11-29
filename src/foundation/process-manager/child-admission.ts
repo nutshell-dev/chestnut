@@ -8,9 +8,9 @@
  * longer spawning is rejected, and conflicting identities under the same
  * generation block instead of creating a second child.
  */
-import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { sha256Hex } from '../node-utils/index.js';
 import type { ProcessRef } from '../process-exec/index.js';
 import { inspectSpawning } from './generation.js';
 import { getArrivalsDir } from './paths.js';
@@ -63,7 +63,7 @@ export interface ChildAdmissionInput {
 }
 
 export function childIdentityDigest(processRef: ProcessRef): string {
-  return createHash('sha256').update(processRef, 'utf8').digest('hex');
+  return sha256Hex(processRef);
 }
 
 function getGenerationArrivalsDir(daemonDir: DaemonDir, generationId: string): string {

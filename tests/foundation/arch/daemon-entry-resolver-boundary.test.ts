@@ -56,12 +56,11 @@ function collectDefinitions(dir: string): string[] {
 // Phase 1464 Step B：7 个 spawn 调用点（claw-daemon/claw-chat/motion-daemon/motion/start
 // + watchdog executor-recovery/watchdog）改经 createDaemonSpawnOptions 消费 entry；
 // Phase 1974 Step C：watchdog executor-recovery 退役（监督迁 ContractSystem
-// executor-supervisor cron job，经同一 createDaemonSpawnOptions 消费）；
-// 仅剩 status/stop 两个非 spawn 查询消费方。
-// src/daemon/spawn-options.ts 是 owner internal consumer（同模块相对 import、不走 barrel）。
+// executor-supervisor cron job，经同一 createDaemonSpawnOptions 消费）。
+// Phase 2280 B06：CLI stop 不再按 argv 枚举 daemon，旧 resolver 消费方退役；
+// 仅剩 status 非 spawn 查询消费方 + daemon owner internal consumer。
 const EXPECTED_CONSUMERS = [
   'src/cli/commands/status.ts',
-  'src/cli/commands/stop.ts',
   'src/daemon/spawn-options.ts',
 ];
 

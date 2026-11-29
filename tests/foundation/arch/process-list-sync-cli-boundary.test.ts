@@ -23,8 +23,9 @@ const syncOwners = new Set([
   'foundation/process-manager/find.ts',
   'foundation/process-manager/manager.ts',
 ]);
+// Phase 2280 B06: CLI stop no longer enumerates processes; only the status
+// forum still uses a synchronous process-list read.
 const cliSyncAllowlist = [
-  'cli/commands/stop.ts',
   'core/status-service/forum-aggregators.ts',
 ];
 
@@ -58,11 +59,14 @@ describe('Phase 2146 B8 process-list synchronization boundary', () => {
     expect(consumers).toEqual(cliSyncAllowlist);
   });
 
-  it('keeps Watchdog enumeration awaited on the async PM facade', () => {
-    for (const file of ['watchdog/orphan-sweep.ts', 'watchdog/watchdog-control.ts']) {
-      const source = readFileSync(path.join(SRC_ROOT, file), 'utf8');
-      expect(source).toContain('await pm.findProcessesAsync(');
-      expect(source).not.toMatch(/\bfindProcessesSyncForCli\s*\(/);
-    }
+  it('keeps Watchdog disposition on owner records without synchronous enumeration', () => {
+    // Read-only inspection may still await the async facade; disposition itself
+    // never enumerates host processes (phase 2280 B08).
+    const sweep = readFileSync(path.join(SRC_ROOT, 'watchdog/orphan-sweep.ts'), 'utf8');
+    expect(sweep).toContain('findProcessesAsync(');
+    expect(sweep).not.toMatch(/\bfindProcessesSyncForCli\s*\(/);
+
+    const control = readFileSync(path.join(SRC_ROOT, 'watchdog/watchdog-control.ts'), 'utf8');
+    expect(control).not.toMatch(/\bfindProcesses(?:Async|Sync|SyncForCli)?\s*\(/);
   });
 });

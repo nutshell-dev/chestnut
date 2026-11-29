@@ -10,10 +10,9 @@
  * conflict. L1 checkpoints and evidence stay opaque; this owner only stores
  * their raw values and never reinterprets them.
  */
-import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { isFileNotFound, type FileEntry, type FileSystem } from '../fs/index.js';
-import { newUuid } from '../node-utils/index.js';
+import { newUuid, sha256Hex } from '../node-utils/index.js';
 import { getOperationsDir, OPERATIONS_DIR_NAME } from './paths.js';
 
 const RECORD_VERSION = 1;
@@ -221,7 +220,7 @@ function stableStringify(value: unknown): string {
 }
 
 export function digestOperationRecord(content: string): string {
-  return `${DIGEST_PREFIX}${createHash('sha256').update(content, 'utf8').digest('hex')}`;
+  return `${DIGEST_PREFIX}${sha256Hex(content)}`;
 }
 
 function validateResource(value: unknown): string | undefined {
