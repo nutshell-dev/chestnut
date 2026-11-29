@@ -19,6 +19,8 @@ import {
   type ProcessTerminationOutcome,
 } from './process-target.js';
 import { kill } from './process-control.js';
+import { encodeProcessEvidence, type ProcessEvidence } from './process-evidence.js';
+import type { ProcessTarget } from './types.js';
 
 export interface ProcessRefTerminationAdapters {
   inspect?: (ref: ProcessRef) => ProcessRefObservation;
@@ -31,6 +33,40 @@ function targetObservation(observation: ProcessRefObservation): ProcessTargetObs
     return { kind: 'gone', reason: observation.reason, evidence: observation.evidence };
   }
   return { kind: 'unknown', reason: observation.reason, evidence: observation.evidence };
+}
+
+export type TerminationRefTargetDecode =
+  | { kind: 'decoded'; target: ProcessTarget; evidence: ProcessEvidence }
+  | { kind: 'invalid'; evidence: ProcessEvidence };
+
+/**
+ * @internal Reuse the ref→target bridge for the stepwise engine. Only a v1
+ * identity is decoded; legacy v0 never acquires signal-capable target facts.
+ */
+export function decodeTerminationRefTarget(ref: ProcessRef): TerminationRefTargetDecode {
+  const decoded = decodeProcessRef(ref);
+  if (decoded.kind !== 'decoded') return { kind: 'invalid', evidence: decoded.evidence };
+  const target = processTargetFromRef(decoded.value);
+  if (target === undefined || target.startTime === undefined) {
+    return {
+      kind: 'invalid',
+      evidence: encodeProcessEvidence(Date.now(), [{
+        operation: 'termination_target', outcome: 'unsupported_reference', reference: ref,
+      }]),
+    };
+  }
+  return {
+    kind: 'decoded',
+    target,
+    evidence: encodeProcessEvidence(Date.now(), [{
+      operation: 'termination_target', outcome: 'decoded', target,
+    }]),
+  };
+}
+
+/** @internal Observe through the same ref→target bridge used by the legacy entry. */
+export function observeTerminationRef(ref: ProcessRef): ProcessTargetObservation {
+  return targetObservation(inspectL1ProcessRef(ref));
 }
 
 /** Terminate only an identity that inspect proves alive; unknown never signals. */

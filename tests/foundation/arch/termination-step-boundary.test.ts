@@ -30,7 +30,7 @@ describe('stepwise termination public boundary', () => {
   it('exports the neutral entry point through the owner barrel only', () => {
     const barrel = readFileSync(barrelUrl, 'utf8');
     expect(barrel).toMatch(
-      /export\s*\{\s*beginTermination\s*\}\s*from\s*'\.\/termination-step\.js';/,
+      /export\s*\{[^}]*\badvanceTermination\b[^}]*\bbeginTermination\b[^}]*\}\s*from\s*'\.\/termination-step\.js';/,
     );
     expect(barrel).toMatch(/TerminationCheckpoint/);
     expect(barrel).toMatch(/TerminationTiming/);
