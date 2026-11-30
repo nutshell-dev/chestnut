@@ -1,15 +1,28 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { archiveRoot, sealRoot } from '../../scripts/process-termination-acceptance.mjs';
+import {
+  DIRECTED_FILES,
+  archiveRoot,
+  runSuite,
+  sealRoot,
+} from '../../scripts/process-termination-acceptance.mjs';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/index.js';
 import { cleanupTempDirSync, createScopedTempDirSync } from '../utils/temp.js';
 import {
   TEST_SHA,
+  TEST_TREE,
+  FULL_SCOPE_FILES,
   FULL_TEST_RUN_SCRIPT,
+  actionRecords,
+  archiveRecords,
+  baseContext,
   createCompleteEvidence,
+  directedReport,
+  directedStdout,
+  fullReportFor,
   readJsonFile,
   refreshFilesManifestEntry,
   shaOf,
@@ -96,6 +109,112 @@ function runCi(action: string, root: string, env: NodeJS.ProcessEnv, extraArgs: 
 
 function initStage(root: string, transport: string, env: NodeJS.ProcessEnv) {
   return runCi('init', root, env, [transport]);
+}
+
+const WORKER = path.join(REPO_ROOT, 'tests/fixtures/process-termination-acceptance-worker.mjs');
+
+function subCwd(value: unknown, cwd: string): unknown {
+  return JSON.parse(JSON.stringify(value).split('/repo/').join(`${cwd}/`)) as unknown;
+}
+
+function actionsTextFor(records: ReturnType<typeof actionRecords>): string {
+  return `${archiveRecords(records)
+    .map(record => JSON.stringify(encodeProcessEvidence(0, [record])))
+    .join('\n')}\n`;
+}
+
+function roundtripCwd(): string {
+  const cwd = scopedDir('acceptance-worker-cwd-').dir;
+  fs.mkdirSync(path.join(cwd, 'dist'));
+  fs.writeFileSync(path.join(cwd, 'dist', 'index.js'), 'x');
+  fs.writeFileSync(path.join(cwd, 'dist', 'cli.js'), 'x');
+  fs.writeFileSync(path.join(cwd, 'package.json'), `${JSON.stringify({
+    name: 'acceptance-worker-fixture',
+    private: true,
+    scripts: { 'test:run': FULL_TEST_RUN_SCRIPT },
+  }, null, 2)}\n`);
+  return cwd;
+}
+
+function workerSample(
+  suite: 'directed' | 'full',
+  cwd: string,
+  records: ReturnType<typeof actionRecords>,
+  overrides: Record<string, unknown> = {},
+) {
+  const base = suite === 'directed' ? {
+    suite,
+    scopeFiles: DIRECTED_FILES.map(file => ({ file: `${cwd}/${file}`, projectName: 'fast' })),
+    report: subCwd(directedReport(), cwd),
+    actionsText: actionsTextFor(records),
+    stdoutText: `\u001b[32mreporter: passed\u001b[0m\n${directedStdout(records).split('\n')[1]}\n`,
+    stderrText: 'directed stderr\n',
+    childExitCode: 0,
+  } : {
+    suite,
+    scopeFiles: FULL_SCOPE_FILES.map(file => ({ file: `${cwd}/${file}`, projectName: 'fast' })),
+    report: subCwd(fullReportFor(FULL_SCOPE_FILES), cwd),
+    stdoutText: 'full stdout\n',
+    stderrText: 'full stderr\n',
+    childExitCode: 0,
+  };
+  return { ...base, ...overrides };
+}
+
+function workerSpawn(samplePath: string, calls: Array<{ args: string[] }>) {
+  return (command: string, args: string[], options: Record<string, unknown>) => {
+    calls.push({ args });
+    return spawn(process.execPath, [WORKER, samplePath, ...args], options);
+  };
+}
+
+function runStages(root: string, transport: string): void {
+  const bin = makeFakeBin();
+  expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+  for (const stage of ['install', 'build', 'static', 'tooling']) {
+    const result = runCi(stage, root, ciEnv(bin));
+    expect(result.status, `${stage}: ${result.stderr}`).toBe(0);
+  }
+}
+
+interface RoundtripOptions {
+  platform?: 'linux' | 'darwin';
+  overrides?: { directed?: Record<string, unknown>; full?: Record<string, unknown> };
+  mutateBeforeSeal?: (root: string) => void;
+}
+
+async function buildRoundtrip(options: RoundtripOptions = {}) {
+  const platform = options.platform ?? 'linux';
+  const root = scopedDir('acceptance-worker-root-').dir;
+  const stageTransport = scopedDir('acceptance-worker-stage-transport-').dir;
+  runStages(root, stageTransport);
+  const cwd = roundtripCwd();
+  const records = actionRecords();
+  const suites: Array<'directed' | 'full'> = platform === 'linux' ? ['directed', 'full'] : ['directed'];
+  for (const suite of suites) {
+    const sample = workerSample(suite, cwd, records, options.overrides?.[suite] ?? {});
+    const sampleDir = scopedDir('acceptance-worker-sample-').dir;
+    const samplePath = path.join(sampleDir, 'sample.json');
+    fs.writeFileSync(samplePath, JSON.stringify(sample));
+    const calls: Array<{ args: string[] }> = [];
+    const { exitCode, result } = await runSuite({
+      suite,
+      out: path.join(root, suite),
+      cwd,
+      env: {},
+      spawnImpl: workerSpawn(samplePath, calls),
+      collectContextImpl: () => baseContext(platform),
+      collectSourceImpl: () => ({ head: TEST_SHA, tree: TEST_TREE, trackedStatus: '', errors: [] }),
+      io: {},
+    });
+    expect(exitCode, `${platform} ${suite} exit`).toBe(0);
+    expect(calls, `${platform} ${suite} calls`).toHaveLength(2);
+    expect(calls[0].args, `${platform} ${suite} scope`).toContain('list');
+    expect(result.state).toBe('finished');
+    expect(result.testRun === null, `${suite} testRun`).toBe(suite === 'directed');
+  }
+  options.mutateBeforeSeal?.(root);
+  return { root, cwd, platform };
 }
 
 afterEach(() => {
@@ -488,6 +607,226 @@ describe('process termination acceptance real verify CLI', () => {
     expect(unpack.status).toBe(0);
     expect(fs.readFileSync(path.join(extract, 'notes.log'), 'utf8')).toBe('normal log entry\n');
     expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
+  });
+
+  it('D10-00 keeps the worker fixture outside the test entrypoints', () => {
+    expect(WORKER.endsWith('.test.ts')).toBe(false);
+    const source = fs.readFileSync(WORKER, 'utf8');
+    expect(source).not.toContain('src/foundation');
+    expect(source).toContain('CHESTNUT_HOST_TMPDIR');
+  });
+
+  it('D10-01 completes the Linux worker roundtrip and verifies after relocation', async () => {
+    const { root } = await buildRoundtrip({ platform: 'linux' });
+    expect(fs.existsSync(path.join(root, 'full', 'package-before.json'))).toBe(true);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status, JSON.stringify(verified.parsed?.errors)).toBe(0);
+    expect(verified.parsed?.ok).toBe(true);
+    const transport = scopedDir('acceptance-worker-archive-').dir;
+    const archive = archiveRoot({ root, out: transport });
+    expect(archive.ok).toBe(true);
+    expect(archive.result.archiveState).toBe('complete');
+    expect(archive.result.errors).toEqual([]);
+    const extract = scopedDir('acceptance-worker-extract-').dir;
+    const unpack = spawnSync('tar', ['-xf', path.join(transport, 'evidence.tar'), '-C', extract]);
+    expect(unpack.status).toBe(0);
+    const relocated = runVerify(extract);
+    expect(relocated.status, relocated.stderr).toBe(0);
+    expect(relocated.parsed?.ok).toBe(true);
+  });
+
+  it('D10-02 completes the macOS worker roundtrip with directed only', async () => {
+    const { root } = await buildRoundtrip({ platform: 'darwin' });
+    expect(fs.existsSync(path.join(root, 'full'))).toBe(false);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root, { platform: 'macOS' });
+    expect(verified.status, verified.stderr).toBe(0);
+    expect(verified.parsed?.ok).toBe(true);
+  });
+
+  it('D10-03 keeps failing after relocation when directed is missing', async () => {
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      mutateBeforeSeal: dir => fs.renameSync(
+        path.join(dir, 'directed'), path.join(dir, 'retained-directed-raw'),
+      ),
+    });
+    expect(sealRoot(root).ok).toBe(true);
+    const before = runVerify(root);
+    expect(before.status).toBe(1);
+    expect(JSON.stringify(before.parsed?.errors)).toContain('required-suite');
+    const transport = scopedDir('acceptance-worker-partial-archive-').dir;
+    const archive = archiveRoot({ root, out: transport });
+    expect(archive.result.archiveState).toBe('complete');
+    const extract = scopedDir('acceptance-worker-extract-').dir;
+    const unpack = spawnSync('tar', ['-xf', path.join(transport, 'evidence.tar'), '-C', extract]);
+    expect(unpack.status).toBe(0);
+    const relocated = runVerify(extract);
+    expect(relocated.status).toBe(1);
+    expect(JSON.stringify(relocated.parsed?.errors)).toContain('required-suite');
+  });
+
+  it('D10-04 rejects a worker-produced nested dangling ref with self-consistent hashes', async () => {
+    const records = actionRecords();
+    const lines = actionsTextFor(records).split('\n').filter(Boolean);
+    const stepIndex = lines.findIndex(line => (JSON.parse(line).facts[0].properties as Array<Record<string, any>>)
+      .some(property => property.key === 'step'));
+    const stepParsed = JSON.parse(lines[stepIndex]) as Record<string, any>;
+    const stepNode = stepParsed.facts[0].properties
+      .find((property: Record<string, any>) => property.key === 'step').descriptor.value;
+    stepNode.properties.push({
+      key: 'dangling', enumerable: false, configurable: true,
+      descriptor: { kind: 'data', writable: true, value: { type: 'ref', id: 991199 } },
+    });
+    lines[stepIndex] = JSON.stringify(stepParsed);
+    const finalParsed = JSON.parse(directedStdout(records).split('\n')[1]) as Record<string, any>;
+    finalParsed.facts[0].properties.push({
+      key: 'dangling', enumerable: false, configurable: true,
+      descriptor: { kind: 'data', writable: true, value: { type: 'ref', id: 991199 } },
+    });
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: {
+        directed: {
+          actionsText: `${lines.join('\n')}\n`,
+          stdoutText: `reporter: passed\n${JSON.stringify(finalParsed)}\n`,
+        },
+      },
+    });
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    const serialized = JSON.stringify(verified.parsed?.errors);
+    expect(serialized).toContain('missing_ref');
+    expect(serialized).toContain('991199');
+    expect(serialized).toContain('facts[0]');
+    expect(serialized).not.toContain('tampered file');
+  });
+
+  it('D10-05 blocks every worker call when preflight publication fails', async () => {
+    const cwd = roundtripCwd();
+    const root = scopedDir('acceptance-worker-preflight-').dir;
+    let calls = 0;
+    const eio = Object.assign(new Error('build-before EIO'), { code: 'EIO' });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed',
+      out: path.join(root, 'directed'),
+      cwd,
+      env: {},
+      spawnImpl: () => { calls += 1; throw new Error('worker must not spawn'); },
+      collectContextImpl: () => baseContext('linux'),
+      collectSourceImpl: () => ({ head: TEST_SHA, tree: TEST_TREE, trackedStatus: '', errors: [] }),
+      io: {
+        writeFileSync: (file: string, data: string) => {
+          if (String(file).endsWith('build-before.json')) throw eio;
+          fs.writeFileSync(file, data);
+        },
+      },
+    });
+    expect(exitCode).toBe(1);
+    expect(calls).toBe(0);
+    expect(result.state).toBe('not_started');
+    const persisted = readJsonFile(path.join(root, 'directed', 'run-result.json')) as Record<string, any>;
+    expect(JSON.stringify(persisted.evidenceErrors)).toContain('build-before EIO');
+  });
+
+  it('D10-06 blocks the worker for an unsupported full selection', async () => {
+    const cwd = roundtripCwd();
+    const packagePath = path.join(cwd, 'package.json');
+    const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as Record<string, any>;
+    const unsupported = `${FULL_TEST_RUN_SCRIPT} --testNamePattern=owned`;
+    pkg.scripts['test:run'] = unsupported;
+    fs.writeFileSync(packagePath, JSON.stringify(pkg));
+    const root = scopedDir('acceptance-worker-selection-').dir;
+    let calls = 0;
+    const { exitCode, result } = await runSuite({
+      suite: 'full',
+      out: path.join(root, 'full'),
+      cwd,
+      env: {},
+      spawnImpl: () => { calls += 1; throw new Error('worker must not spawn'); },
+      collectContextImpl: () => baseContext('linux'),
+      collectSourceImpl: () => ({ head: TEST_SHA, tree: TEST_TREE, trackedStatus: '', errors: [] }),
+      io: {},
+    });
+    expect(exitCode).toBe(1);
+    expect(calls).toBe(0);
+    expect(result.state).toBe('not_started');
+    const selectionError = result.evidenceErrors.find(entry => entry.label === 'selection_unsupported');
+    expect(selectionError).toBeDefined();
+    expect(JSON.stringify(selectionError)).toContain(unsupported);
+  });
+
+  it('D10-07 archives safe originals but fails verification after relocation', async () => {
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      mutateBeforeSeal: dir => {
+        fs.writeFileSync(path.join(dir, 'notes.log'), 'normal log entry\n');
+        const targetDir = scopedDir('acceptance-worker-link-target-').dir;
+        const linkTarget = path.join(targetDir, 'external-target');
+        fs.writeFileSync(linkTarget, 'outside');
+        fs.symlinkSync(linkTarget, path.join(dir, 'outside-link'));
+      },
+    });
+    const sealed = sealRoot(root);
+    expect(sealed.ok).toBe(true);
+    const originalVerify = runVerify(root);
+    expect(originalVerify.status, originalVerify.stderr).toBe(0);
+    const transport = scopedDir('acceptance-worker-link-transport-').dir;
+    const cli = spawnSync(
+      process.execPath,
+      [SCRIPT, 'archive', '--root', root, '--out', transport],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS },
+    );
+    expect(cli.status).toBe(1);
+    const parsed = JSON.parse(cli.stdout) as Record<string, any>;
+    expect(parsed.archiveState).toBe('partial');
+    expect(JSON.stringify(parsed.errors)).toContain('outside-link');
+    const tarPath = path.join(transport, 'evidence.tar');
+    const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
+    expect(listing.status).toBe(0);
+    expect(listing.stdout).toContain('notes.log');
+    expect(listing.stdout).not.toContain('outside-link');
+    const extract = scopedDir('acceptance-worker-link-extract-').dir;
+    const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract]);
+    expect(unpack.status).toBe(0);
+    expect(fs.readFileSync(path.join(extract, 'notes.log'), 'utf8')).toBe('normal log entry\n');
+    const relocated = runVerify(extract);
+    expect(relocated.status).toBe(1);
+    expect(JSON.stringify(relocated.parsed?.errors)).toContain('outside-link');
+  });
+
+  it('D10-08 fails final verification when the worker omits the terminal fact', async () => {
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { directed: { stdoutText: 'reporter: passed\n' } },
+    });
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('stdout terminal fact');
+  });
+
+  it('D10-09 fails final verification for a zero-test full report', async () => {
+    const zeroReport = {
+      numTotalTests: 0,
+      numPassedTests: 0,
+      numFailedTests: 0,
+      numFailedTestSuites: 0,
+      numPendingTests: 0,
+      numTodoTests: 0,
+      success: true,
+      testResults: [],
+    };
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { full: { report: zeroReport } },
+    });
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('report');
   });
 
   it('rejects a build manifest without cli.js through the real CLI', () => {
