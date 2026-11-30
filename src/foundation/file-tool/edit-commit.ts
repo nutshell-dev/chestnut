@@ -49,7 +49,6 @@ type EditCommitResult =
       afterHash: string;
       backupPath: string;
       backupNotice: BackupDurabilityNotice | null;
-      mtime: number;
     }
   | {
       ok: false;
@@ -144,11 +143,9 @@ export async function editCommit(
     } as EditCommitResult;
   }
 
-  // 6. Record state + audit.
-  const newStat = await ctx.fs.stat(resolved);
-  const mtime = newStat.mtime.getTime();
-  // phase 1437: recordEditResult preserves inherited isFullRead.
-  recordEditResult(ctx, resolved, committed, mtime);
+  // 6. Record the verified committed text + audit; no post-write stat.
+  // phase 1437: recordEditResult preserves inherited isFullRead (Step D owns any tightening).
+  recordEditResult(ctx, resolved, committed);
 
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.FILE_EDIT_COMMITTED,
@@ -169,6 +166,5 @@ export async function editCommit(
     afterHash: committedHash,
     backupPath,
     backupNotice,
-    mtime,
   } as EditCommitResult;
 }

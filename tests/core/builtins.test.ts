@@ -344,7 +344,7 @@ describe('Builtin Tools', () => {
       }, ctx);
 
       expect(result.success).toBe(false);
-      expect(result.content).toContain('not been fully read');
+      expect(result.content).toContain('Read the whole file with read before retrying');
     });
 
     it('should allow overwrite after fully read', async () => {
@@ -396,7 +396,7 @@ describe('Builtin Tools', () => {
       }, ctx);
 
       expect(writeResult.success).toBe(false);
-      expect(writeResult.content).toMatch(/modified since/);
+      expect(writeResult.content).toContain('have changed. This operation did not modify the file.');
     });
 
     // phase 1430: partial-range read never qualifies as full-read (silent X 治理)
@@ -414,7 +414,7 @@ describe('Builtin Tools', () => {
       }, ctx);
 
       expect(writeResult.success).toBe(false);
-      expect(writeResult.content).toMatch(/not been fully read/);
+      expect(writeResult.content).toContain('Read the whole file with read before retrying');
     });
 
     // phase 1437: edit/multi_edit 不能 unconditionally 升 isFullRead=true
@@ -438,7 +438,7 @@ describe('Builtin Tools', () => {
         content: 'totally new',
       }, ctx);
       expect(writeResult.success).toBe(false);
-      expect(writeResult.content).toMatch(/not been fully read/);
+      expect(writeResult.content).toContain('Read the whole file with read before retrying');
 
       const state = ctx.readFileState.get('clawspace/edit-gate.txt');
       expect(state?.isFullRead).toBe(false);
@@ -464,7 +464,7 @@ describe('Builtin Tools', () => {
         content: 'wipe',
       }, ctx);
       expect(writeResult.success).toBe(false);
-      expect(writeResult.content).toMatch(/not been fully read/);
+      expect(writeResult.content).toContain('Read the whole file with read before retrying');
     });
 
     it('phase 1437: edit after full read preserves isFullRead=true (allows subsequent overwrite)', async () => {
@@ -508,7 +508,7 @@ describe('Builtin Tools', () => {
         content: 'replaced',
       }, ctx);
       expect(writeResult.success).toBe(false);
-      expect(writeResult.content).toMatch(/not been fully read/);
+      expect(writeResult.content).toContain('Read the whole file with read before retrying');
     });
 
     it('should allow append without fully-read gate', async () => {

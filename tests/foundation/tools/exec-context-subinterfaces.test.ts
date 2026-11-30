@@ -91,7 +91,7 @@ describe('phase 1459 ExecContext ISP α-1 decomposition', () => {
   it('(6) tool execute can declare narrow sub-interface dependency', async () => {
     const ctx = await makeCtx();
     function auditOnlyTool(ctx: ClawIdentity & ExecutionAudit): string {
-      ctx.readFileState.set('/tmp/x', { hash: 'h', timestamp: 0, isFullRead: true });
+      ctx.readFileState.set('/tmp/x', { hash: 'h', isFullRead: true });
       return ctx.clawId;
     }
     expect(auditOnlyTool(ctx)).toBe('test-claw');

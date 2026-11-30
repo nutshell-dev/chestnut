@@ -4,11 +4,11 @@
  *
  * Features (MVP aligned):
  * - Auto-backups to clawDir/tasks/sync/ (turn-scoped / cleaned by Snapshot commit)
- * - Overwrite gate (phase 1430, semantic 1444): uses `readFileState` Map (hash + mtime + isFullRead).
+ * - Overwrite gate (phase 2281 Step C): uses `readFileState` Map (content hash + isFullRead).
  *   - L1 not-read / partial: reject "File not fully read; read it first before overwriting."
  *     (phase 1444: "fully read" = read covered every current line + no byte-cap truncation;
  *      explicit `limit >= totalLines` counts.)
- *   - L2 stale: reject "File modified since read; read it again before overwriting."
+ *   - L2 stale: reject after the current content hash differs from the recorded observation.
  */
 
 import { z } from 'zod';
@@ -33,7 +33,7 @@ const WriteInputSchema = z.object({
   ),
   content: z.string().describe('Content to write'),
   append: z.boolean().optional().describe(
-    'If true, append to file instead of overwriting (bypasses the overwrite gate).'
+    'If true, add content to the end of the file instead of replacing it.'
   ),
 }).strict();
 
@@ -42,7 +42,7 @@ type WriteInput = z.infer<typeof WriteInputSchema>;
 export const writeTool: Tool = {
   name: WRITE_TOOL_NAME,
   profiles: ['full', 'subagent', 'miner'],
-  description: 'Write a file. Path resolves against your clawspace; use "../" to access claw root (e.g. "../MEMORY.md", "../memory/notes.md"). Set append: true to append. Overwrite (no append) requires a prior `read` that covered every current line of the file (no byte-cap truncation) and the file unchanged since that read.',
+  description: 'Write a file. Path resolves against your clawspace; use "../" to access claw root (e.g. "../MEMORY.md", "../memory/notes.md"). Set append: true only to add content at the end. To overwrite an existing file, first read the whole file; the write is refused if its contents have changed.',
   schema: defineFileToolSchema(WriteInputSchema),
   readonly: false,
   idempotent: false,
@@ -85,7 +85,7 @@ export const writeTool: Tool = {
     }
     const guarded = await checker.prepareWrite(resolved);
 
-    // overwrite gate — phase 1430 hash + mtime + isFullRead, granular reason since phase 1457 followup
+    // overwrite gate — full-read qualification + pure content-hash verification
     // phase 2093 Step B: 记录「覆盖前是否已存在」——用于区分备份结果 absent 的两种语义
     // （确定新建 vs 已确认存在但备份前消失）。
     let targetExistedBeforeBackup = false;
@@ -103,10 +103,7 @@ export const writeTool: Tool = {
             `path=${resolved}`,
             `reason=${gate.reason}`,
           );
-          return {
-            success: false,
-            content: gate.result.content + ` For files where the response would exceed 100 KB, use edit/multi_edit, or write with append:true.`,
-          };
+          return gate.result;
         }
       }
     }
@@ -149,9 +146,8 @@ export const writeTool: Tool = {
         await guarded.append(content);
       } else {
         await guarded.write(content);
-        // overwrite 写成功 → 更新 readFileState（写入的就是新全文、isFullRead=true）
-        const newStat = await ctx.fs.stat(resolved);
-        recordWriteResult(ctx, resolved, content, newStat.mtime.getTime());
+        // The explicitly submitted complete content is the new credential; no post-write stat.
+        recordWriteResult(ctx, resolved, content);
       }
 
       const backupHint = backupPath ? ` (backup: ${backupPath})` : '';

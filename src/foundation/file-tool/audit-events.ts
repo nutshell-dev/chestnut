@@ -25,16 +25,13 @@ export const FILE_TOOL_AUDIT_EVENTS = {
   READ_OVERFLOW_PERSIST_FAILED: 'read_overflow_persist_failed',
   READ_OVERFLOW_FOOTER_TOO_LONG: 'read_overflow_footer_too_long',
 
-  /** read stat failure invalidates one path、payload: claw_dir path invalidated previous_* reason (phase 2099) */
-  READ_FILE_STAT_FAILED: 'read_file_stat_failed',
-
-  /** readFileState mutation emit、payload: op=read|write|edit path=<resolved> isFullRead=<bool> (phase 1443) */
+  /** readFileState mutation emit、payload: op=read|write|edit path=<resolved> hash=<sha256> isFullRead=<bool> */
   READ_FILE_STATE_RECORDED: 'read_file_state_recorded',
 
-  /** Runtime.initialize() 加载 readFileState、payload: result=ok|failed|parse_failed|skipped_unknown_version entry_count=<N> (phase 1443) */
+  /** v2 load / untrusted legacy, unknown, or damaged evidence; includes result/version/path/reason as applicable. */
   READ_FILE_STATE_LOADED: 'read_file_state_loaded',
 
-  /** persist atomic write 失败 / clear delete 失败、payload: op=write|clear reason=<msg> (phase 1443) */
+  /** persist/read/archive/clear failure; payload includes op/stage/path/cause-or-reason/commit as applicable. */
   READ_FILE_STATE_PERSIST_FAILED: 'read_file_state_persist_failed',
 
   /** write 工具 overwrite gate 拒绝、payload: path=<resolved> reason=not-read|partial|stale|verify-failed (phase 1443) */

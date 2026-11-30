@@ -35,7 +35,7 @@ const EditInputSchema = z.object({
   ),
   newText: z.string().describe('Replacement text (empty string deletes the matched range)'),
   replaceAll: z.boolean().optional().describe(
-    'If true, replace all occurrences instead of just the first'
+    'If true, replace every occurrence. Read the whole file first; the operation is refused if its contents have changed.'
   ),
 }).strict();
 
@@ -44,7 +44,7 @@ type EditInput = z.infer<typeof EditInputSchema>;
 export const editTool: Tool = {
   name: EDIT_TOOL_NAME,
   profiles: ['full', 'subagent', 'miner'],
-  description: 'Edit a file by exact string replace. Path resolves against your clawspace; use "../" to access claw root (e.g. "../MEMORY.md"). oldText must uniquely match by default; set replaceAll=true for batch. File must exist (use write to create).',
+  description: 'Edit an existing file by exact string replacement. Path resolves against your clawspace; use "../" to access claw root (e.g. "../MEMORY.md"). oldText must match exactly once unless replaceAll is true. replaceAll requires reading the whole file first; the edit is refused if its contents have changed. Use write to create a file.',
   schema: defineFileToolSchema(EditInputSchema),
   readonly: false,
   idempotent: false,
@@ -148,10 +148,7 @@ export const editTool: Tool = {
       const gate = await enforceFullReadGate(ctx, resolved, filePath);
       throwIfFileToolAborted(ctx.signal);
       if (!gate.ok) {
-        return {
-          success: false,
-          content: gate.result.content + ` This is required because replaceAll=true rewrites every match, including contexts you may not have seen. Alternatively, set replaceAll=false with a uniquely-matching oldText to scope the change.`,
-        };
+        return gate.result;
       }
     }
 

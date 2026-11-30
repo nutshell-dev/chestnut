@@ -981,13 +981,14 @@ describe('phase 2092 B: cross-claw overflow output ownership', () => {
     expect(await fs.readFile(path.resolve(caller.workspaceDir, rel!), 'utf-8')).toContain('MARKER-E');
   });
 
-  it('phase 2099：target stat 失败留审计，caller 同相对路径状态不变且 target 不落 read-state', async () => {
+  it('Phase 2281 C03：跨目标读取无需 stat，caller 凭据不污染且 target 不落 read-state', async () => {
     const caller = makeClawRoot('caller-2099');
     const target = makeClawRoot('target-2099');
     await fs.writeFile(path.join(caller.workspaceDir, 'note.txt'), 'CALLER-CONTENT');
     await fs.writeFile(path.join(target.workspaceDir, 'note.txt'), 'TARGET-CONTENT');
     const callerAudit = makeMockAudit();
     const targetError = Object.assign(new Error('synthetic target stat EIO'), { code: 'EIO' });
+    let targetStatCalls = 0;
     const callerCtx = makeRealCtx(caller, 'caller-claw', {
       auditWriter: callerAudit,
       fsFactory: (baseDir: string) => {
@@ -997,7 +998,10 @@ describe('phase 2092 B: cross-claw overflow output ownership', () => {
           get(t, prop) {
             if (prop === 'stat') {
               return async (p: string) => {
-                if (p === 'clawspace/note.txt') throw targetError;
+                if (p === 'clawspace/note.txt') {
+                  targetStatCalls++;
+                  throw targetError;
+                }
                 return t.stat(p);
               };
             }
@@ -1021,15 +1025,11 @@ describe('phase 2092 B: cross-claw overflow output ownership', () => {
     expect(result).toEqual({ success: true, content: 'TARGET-CONTENT' });
     expect(callerCtx.readFileState).toEqual(callerStateBefore);
     expect(await listDirSafe(target.clawDir)).not.toContain('read-state.json');
+    expect(targetStatCalls).toBe(0);
     const calls = (callerAudit.write as unknown as {
       mock: { calls: Array<[string, ...(string | number)[]]> };
     }).mock.calls;
-    const event = calls.find((entry) => entry[0] === 'read_file_stat_failed');
-    expect(event).toBeDefined();
-    expect(event).toContain(`claw_dir=${target.clawDir}`);
-    expect(event).toContain('path=clawspace/note.txt');
-    expect(event).toContain('invalidated=false');
-    expect(event?.join(' ')).toContain('EIO');
+    expect(calls.some((entry) => entry[0] === 'read_file_stat_failed')).toBe(false);
   });
 
   describe('phase 2095 B: committed result remains caller-visible', () => {

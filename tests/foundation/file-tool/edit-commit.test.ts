@@ -71,10 +71,60 @@ describe('edit-commit coordinator', () => {
     expect(result.afterHash).toHaveLength(64);
     expect(result.afterHash).not.toBe(result.beforeHash);
     expect(result.backupPath).toContain('tasks/sync/write/');
-    expect(result.mtime).toBeGreaterThan(0);
+    expect(result).not.toHaveProperty('mtime');
+    expect(ctx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: result.afterHash,
+      isFullRead: false,
+    });
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hi world');
+  });
+
+  it('Phase 2281 C11: committed edit succeeds from verified text when target stat throws', async () => {
+    await mockFs.ensureDir('clawspace');
+    await mockFs.writeAtomic('clawspace/file.txt', 'hello world');
+    let statCalls = 0;
+    const noStatFs = new Proxy(mockFs, {
+      get(target, prop, receiver) {
+        if (prop === 'stat') {
+          return async () => {
+            statCalls++;
+            throw Object.assign(new Error('synthetic stat EIO'), { code: 'EIO' });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    }) as FileSystem;
+    const testCtx = new ExecContextImpl({
+      clawId: 'test-claw',
+      clawDir: tempDir,
+      workspaceDir: path.join(tempDir, 'clawspace'),
+      syncDir: path.join(tempDir, 'tasks', 'sync'),
+      profile: 'subagent',
+      fs: noStatFs,
+      permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
+    });
+
+    const result = await editCommit({
+      ctx: testCtx,
+      tool: 'edit',
+      path: 'file.txt',
+      resolved: 'clawspace/file.txt',
+      guardedWrite: await testCtx.permissionChecker!.prepareWrite('clawspace/file.txt'),
+      original: 'hello world',
+      candidate: 'hi world',
+      backupSource: 'edit_backup',
+      replaced: 1,
+      editCount: 1,
+    });
+
+    expect(result.ok).toBe(true);
+    expect(statCalls).toBe(0);
+    expect(await mockFs.read('clawspace/file.txt')).toBe('hi world');
+    if (result.ok) {
+      expect(testCtx.readFileState.get('clawspace/file.txt')?.hash).toBe(result.afterHash);
+    }
   });
 
   it('detects content-hash conflict and writes nothing', async () => {

@@ -263,7 +263,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     await seedNote(caller, 'subagent needle');
     const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
     const ctx = makeCtx(caller, 'task-123', fsFactory);
-    ctx.readFileState.set('sentinel', { hash: 'before', timestamp: 1, isFullRead: true });
+    ctx.readFileState.set('sentinel', { hash: 'before', isFullRead: true });
     const before = new Map(ctx.readFileState);
     const executor = makeExecutor(makeTopology({ owner: caller.clawDir }));
 
@@ -300,7 +300,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     await seedNote(target, 'target needle');
     const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
     const ctx = makeCtx(caller, 'owner', fsFactory);
-    ctx.readFileState.set('sentinel', { hash: 'before', timestamp: 1, isFullRead: true });
+    ctx.readFileState.set('sentinel', { hash: 'before', isFullRead: true });
     const before = new Map(ctx.readFileState);
     const executor = makeExecutor(makeTopology({ owner: caller.clawDir, target: target.clawDir }));
 

@@ -283,10 +283,10 @@ describe('Runtime read-state step boundary (Phase 1229 Step A)', () => {
     vi.spyOn(loopModule, 'runReact').mockImplementation(async (options) => {
       // Simulate parallel readonly tool calls updating the same Map.
       (runtime as any).execContext.readFileState.set('x.md', {
-        hash: 'hx', timestamp: 1, isFullRead: true,
+        hash: 'hx', isFullRead: true,
       });
       (runtime as any).execContext.readFileState.set('y.md', {
-        hash: 'hy', timestamp: 2, isFullRead: true,
+        hash: 'hy', isFullRead: true,
       });
       await options.onStepComplete(1);
       return { finalText: 'ok', stepsUsed: 1, stopReason: 'end_turn' } as ReactResult;

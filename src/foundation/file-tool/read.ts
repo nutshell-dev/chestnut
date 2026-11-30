@@ -32,7 +32,7 @@ import {
   formatHeadTailReadHint,
   truncateHeadTailWithinBudget,
 } from './truncate-head-tail.js';
-import { recordReadResult, recordReadStatFailure } from './file-state-manager.js';
+import { recordReadResult } from './file-state-manager.js';
 import { FILE_TOOL_AUDIT_EVENTS } from './audit-events.js';
 import { defineFileToolSchema } from './_zod-helper.js';
 import { isFileToolAbortError, throwIfFileToolAborted } from './abort.js';
@@ -143,7 +143,7 @@ export const readTool: Tool = {
     '',
     'If the response would exceed 100 KB: only the head and tail are returned, the full content is saved to disk, and the saved path is in the response. Read that saved path with offset/limit to view ranges of it.',
     '',
-    'Overwrite via `write` is rejected unless this read covered every current line of the file (start at line 1 with limit >= totalLines, no byte-cap truncation) and the file is unchanged since. For files where one read can\'t cover everything (>100 KB output), modify via `edit`/`multi_edit` (range-based, no full-read requirement) or use `write` with `append: true` (bypasses the gate).',
+    'Before overwriting an existing file with write or using replaceAll in edit/multi_edit, read the whole file. The system checks for content changes before the operation. Use offset: 1 and a limit covering all lines. If one response cannot include the whole file, use edit/multi_edit without replaceAll for local changes.',
   ].join('\n'),
   schema: defineFileToolSchema(ReadInputSchema),
   readonly: true,
@@ -194,17 +194,6 @@ export const readTool: Tool = {
 
       // Capture full file content for hash + future FileState write before slicing mutates it.
       const fullFileContent = rawContent;
-
-      // Stat for mtime (used in FileState)
-      let fileMtime: number | undefined;
-      try {
-        const stat = await ctx.fs.stat(resolved);
-        fileMtime = stat.mtime.getTime();
-      } catch (error) {
-        // No valid version credential can be formed without stat; revoke only this path and audit the failure.
-        recordReadStatFailure(ctx, resolved, error);
-      }
-      throwIfFileToolAborted(ctx.signal);
 
       const totalLines = fullFileContent.split('\n').length;
 
@@ -281,16 +270,11 @@ export const readTool: Tool = {
         }
       }
 
-      // readFileState write — same-claw only
-      if (fileMtime !== undefined) {
-        throwIfFileToolAborted(ctx.signal);
-        // phase 1444: isFullRead = "this read covered every current line of the file".
-        // Decoupled from rangeRequested — an explicit `limit >= totalLines` read also counts.
-        // (Removes the 200-line cliff that effectively banned overwrite of larger files.)
-        const sawAllLines = start === 0 && end >= totalLines;
-        const isFullRead = sawAllLines && !byteCapTriggered;
-        recordReadResult(ctx, resolved, fullFileContent, fileMtime, isFullRead);
-      }
+      // readFileState write — same-claw only. Hash the same full text used to derive the result.
+      throwIfFileToolAborted(ctx.signal);
+      const sawAllLines = start === 0 && end >= totalLines;
+      const isFullRead = sawAllLines && !byteCapTriggered;
+      recordReadResult(ctx, resolved, fullFileContent, isFullRead);
 
       return readResult(
         !overflowPersistFailed && !overflowFooterFailed,
