@@ -130,6 +130,17 @@ export function runResultFor(
       trackedStatus: '',
       errors: [],
     },
+    testRun: suite === 'full'
+      ? {
+          script: FULL_TEST_RUN_SCRIPT,
+          projects: [...FULL_PROJECTS],
+          packageJson: {
+            path: 'package.json',
+            beforeSha256: shaOf(FULL_PACKAGE_TEXT),
+            afterSha256: shaOf(FULL_PACKAGE_TEXT),
+          },
+        }
+      : null,
     evidenceErrors: [],
     context: baseContext(platform),
   };
@@ -280,6 +291,13 @@ export function writeScope(
     suite,
     command: ['pnpm', ...args],
     projects,
+    selection: suite === 'full'
+      ? {
+          script: FULL_TEST_RUN_SCRIPT,
+          projects,
+          packageJsonSha256: shaOf(FULL_PACKAGE_TEXT),
+        }
+      : null,
     state: 'finished',
     startedAt: '2026-11-29T00:00:00.000Z',
     endedAt: '2026-11-29T00:00:01.000Z',
@@ -318,6 +336,13 @@ export const FULL_SCOPE_FILES = ['tests/foundation/process-exec/termination-stat
 export const FULL_PROJECTS = [
   'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',
 ];
+export const FULL_TEST_RUN_SCRIPT = 'vitest run --config .config/vitest.config.ts '
+  + FULL_PROJECTS.map(project => `--project=${project}`).join(' ');
+export const FULL_PACKAGE_TEXT = `${JSON.stringify({
+  name: 'chestnut-acceptance-fixture',
+  private: true,
+  scripts: { 'test:run': FULL_TEST_RUN_SCRIPT },
+}, null, 2)}\n`;
 
 export const STAGE_COMMANDS = {
   install: [['pnpm', 'install', '--frozen-lockfile']],
@@ -386,14 +411,11 @@ export function createCompleteEvidence(
       ? { stdout: directedStdout(records), stderr: 'directed stderr\n' }
       : { stdout: 'full stdout\n', stderr: 'full stderr\n' };
     const run = runResultFor(suite, platform, logs);
-    if (suite === 'full') {
-      (run as Record<string, unknown>).testRun = {
-        script: 'vitest run --config .config/vitest.config.ts '
-          + FULL_PROJECTS.map(project => `--project=${project}`).join(' '),
-        projects: FULL_PROJECTS,
-      };
-    }
     writeJsonFile(path.join(dir, 'run-result.json'), run);
+    if (suite === 'full') {
+      fs.writeFileSync(path.join(dir, 'package-before.json'), FULL_PACKAGE_TEXT);
+      fs.writeFileSync(path.join(dir, 'package-after.json'), FULL_PACKAGE_TEXT);
+    }
     writeJsonFile(
       path.join(dir, 'report.json'),
       suite === 'directed'

@@ -25,6 +25,7 @@ import {
   fullReport as fixtureFullReport,
   FULL_PROJECTS,
   FULL_SCOPE_FILES,
+  FULL_TEST_RUN_SCRIPT,
   actionRecords,
   archiveRecords,
   readJsonFile as readFixtureJson,
@@ -1779,6 +1780,203 @@ describe('process termination acceptance evidence', () => {
     expect(spawns).toHaveLength(1);
   });
 
+  it('D8-01 accepts the exact full selection and whitespace-only variation', async () => {
+    const variants: Array<[string, string]> = [
+      ['exact', FULL_TEST_RUN_SCRIPT],
+      ['whitespace', `  ${FULL_TEST_RUN_SCRIPT.split(' ').join('   ')}\n`],
+    ];
+    for (const [label, script] of variants) {
+      const cwd = makeRunCwd();
+      const packagePath = path.join(cwd, 'package.json');
+      const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as Record<string, any>;
+      pkg.scripts['test:run'] = script;
+      const packageBytes = Buffer.from(`${JSON.stringify(pkg, null, 2)}\n`);
+      fs.writeFileSync(packagePath, packageBytes);
+      const out = makeOutDir();
+      const scopeCalls = vi.fn(fakeScope as never);
+      const spawns: Array<Record<string, unknown>> = [];
+      const { exitCode, result } = await runSuite({
+        suite: 'full', out, cwd, env: {}, spawnImpl: fakeSpawn(spawns),
+        collectContextImpl: () => fakeContext('linux'),
+        collectSourceImpl: cleanSource,
+        collectScopeImpl: scopeCalls,
+        io: baseRunIo(),
+      });
+      expect(exitCode, label).toBe(0);
+      expect(scopeCalls, label).toHaveBeenCalledTimes(1);
+      expect(spawns, label).toHaveLength(1);
+      expect(fs.readFileSync(path.join(out, 'package-before.json')), label).toEqual(packageBytes);
+      expect(fs.readFileSync(path.join(out, 'package-after.json')), label).toEqual(packageBytes);
+      const run = readFixtureJson(path.join(out, 'run-result.json')) as Record<string, any>;
+      expect(run.testRun.script, label).toBe(script);
+      expect(run.testRun.packageJson.beforeSha256, label)
+        .toBe(run.testRun.packageJson.afterSha256);
+      expect(result.testRun?.packageJson?.beforeSha256, label)
+        .toBe(shaOf(packageBytes.toString('utf8')));
+    }
+  });
+
+  it('D8-02 blocks unsupported selection options and records the original script', async () => {
+    const variants: Array<[string, string]> = [
+      ['testNamePattern', `${FULL_TEST_RUN_SCRIPT} --testNamePattern=owned`],
+      ['exclude', `${FULL_TEST_RUN_SCRIPT} --exclude=tests/a.test.ts`],
+      ['file-argument', `${FULL_TEST_RUN_SCRIPT} tests/foo.test.ts`],
+      ['shard', `${FULL_TEST_RUN_SCRIPT} --shard=1/2`],
+      ['shell-chain', `${FULL_TEST_RUN_SCRIPT} && echo done`],
+      ['env-assignment', `FOO=1 ${FULL_TEST_RUN_SCRIPT}`],
+      ['duplicate-project', `${FULL_TEST_RUN_SCRIPT} --project=fast`],
+      ['reordered-project', FULL_TEST_RUN_SCRIPT.replace(
+        '--project=fast --project=resource', '--project=resource --project=fast',
+      )],
+    ];
+    for (const [label, script] of variants) {
+      const cwd = makeRunCwd();
+      const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8')) as Record<string, any>;
+      pkg.scripts['test:run'] = script;
+      fs.writeFileSync(path.join(cwd, 'package.json'), JSON.stringify(pkg));
+      const out = makeOutDir();
+      const scopeCalls = vi.fn(fakeScope as never);
+      const testSpawn = vi.fn();
+      const { exitCode, result } = await runSuite({
+        suite: 'full', out, cwd, env: {}, spawnImpl: testSpawn,
+        collectContextImpl: () => fakeContext('linux'),
+        collectSourceImpl: cleanSource,
+        collectScopeImpl: scopeCalls,
+        io: baseRunIo(),
+      });
+      expect(exitCode, label).toBe(1);
+      expect(scopeCalls, label).not.toHaveBeenCalled();
+      expect(testSpawn, label).not.toHaveBeenCalled();
+      expect(result.state, label).toBe('not_started');
+      const selectionError = result.evidenceErrors.find(entry => entry.label === 'selection_unsupported');
+      expect(selectionError, label).toBeDefined();
+      expect(JSON.stringify(selectionError), label).toContain(script);
+      expect(result.testRun?.script, label).toBe(script);
+    }
+  });
+
+  it('D8-03 blocks the test spawn when the package changes during scope', async () => {
+    const cwd = makeRunCwd();
+    const packagePath = path.join(cwd, 'package.json');
+    const scopeCalls = vi.fn((options: never) => {
+      const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as Record<string, any>;
+      pkg.scripts['test:run'] = `${FULL_TEST_RUN_SCRIPT} --testNamePattern=late`;
+      fs.writeFileSync(packagePath, JSON.stringify(pkg));
+      return (fakeScope as (value: never) => unknown)(options);
+    });
+    const out = makeOutDir();
+    const testSpawn = vi.fn();
+    const { exitCode, result } = await runSuite({
+      suite: 'full', out, cwd, env: {}, spawnImpl: testSpawn,
+      collectContextImpl: () => fakeContext('linux'),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: scopeCalls,
+      io: baseRunIo(),
+    });
+    expect(exitCode).toBe(1);
+    expect(testSpawn).not.toHaveBeenCalled();
+    expect(result.state).toBe('not_started');
+    expect(result.childCode).toBeNull();
+    expect(result.evidenceErrors.some(entry => entry.label === 'selection_changed_before_test')).toBe(true);
+    expect(result.evidenceErrors.some(entry => entry.label === 'selection_changed_after_test')).toBe(true);
+    expect(result.testRun?.packageJson?.beforeSha256)
+      .not.toBe(result.testRun?.packageJson?.afterSha256);
+  });
+
+  it('D8-04 keeps the real child result but fails when the package changes after scope', async () => {
+    const cwd = makeRunCwd();
+    const packagePath = path.join(cwd, 'package.json');
+    const spawns: Array<Record<string, unknown>> = [];
+    const baseSpawn = fakeSpawn(spawns);
+    const spawnImpl = (command: string, args: string[], options: Record<string, unknown>) => {
+      const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf8')) as Record<string, any>;
+      pkg.scripts['test:run'] = `${FULL_TEST_RUN_SCRIPT} --testNamePattern=late`;
+      fs.writeFileSync(packagePath, JSON.stringify(pkg));
+      return baseSpawn(command, args, options);
+    };
+    const out = makeOutDir();
+    const { exitCode, result } = await runSuite({
+      suite: 'full', out, cwd, env: {}, spawnImpl,
+      collectContextImpl: () => fakeContext('linux'),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
+      io: baseRunIo(),
+    });
+    expect(exitCode).toBe(1);
+    expect(spawns).toHaveLength(1);
+    expect(result.state).toBe('finished');
+    expect(result.childCode).toBe(0);
+    expect(result.evidenceErrors.some(entry => entry.label === 'selection_changed_before_test')).toBe(false);
+    expect(result.evidenceErrors.some(entry => entry.label === 'selection_changed_after_test')).toBe(true);
+    expect(result.testRun?.packageJson?.beforeSha256)
+      .not.toBe(result.testRun?.packageJson?.afterSha256);
+  });
+
+  it('D8-05 rejects self-consistent package originals with an unsupported selection', () => {
+    const root = stageRoot({ linux: true });
+    const tamperedScript = `${FULL_TEST_RUN_SCRIPT} --testNamePattern=owned`;
+    const tamperedText = `${JSON.stringify({
+      name: 'chestnut-acceptance-fixture',
+      private: true,
+      scripts: { 'test:run': tamperedScript },
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(root, 'full', 'package-before.json'), tamperedText);
+    fs.writeFileSync(path.join(root, 'full', 'package-after.json'), tamperedText);
+    mutateJson(path.join(root, 'full', 'run-result.json'), value => {
+      const testRun = value.testRun as Record<string, any>;
+      testRun.script = tamperedScript;
+      testRun.packageJson.beforeSha256 = shaOf(tamperedText);
+      testRun.packageJson.afterSha256 = shaOf(tamperedText);
+    });
+    mutateJson(path.join(root, 'full', 'scope-result.json'), value => {
+      const selection = value.selection as Record<string, any>;
+      selection.script = tamperedScript;
+      selection.packageJsonSha256 = shaOf(tamperedText);
+    });
+    const { sealed, verified } = sealAndVerify(root, 'Linux');
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    const error = verified.errors.find(item => item.check === 'selection');
+    expect(JSON.stringify(error)).toContain('unsupported test:run shape');
+  });
+
+  it('D8-06 rejects package hash, script and scope-selection mismatches', () => {
+    const hashMismatch = stageRoot({ linux: true });
+    const otherText = `${JSON.stringify({
+      name: 'other-fixture',
+      private: true,
+      scripts: { 'test:run': FULL_TEST_RUN_SCRIPT },
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(hashMismatch, 'full', 'package-after.json'), otherText);
+    const hashResult = sealAndVerify(hashMismatch, 'Linux');
+    expect(hashResult.verified.ok).toBe(false);
+    expect(hashResult.verified.errors.some(
+      item => item.check === 'selection' && item.error.includes('package-after.json'),
+    )).toBe(true);
+
+    const scopeMismatch = stageRoot({ linux: true });
+    mutateJson(path.join(scopeMismatch, 'full', 'scope-result.json'), value => {
+      const selection = value.selection as Record<string, any>;
+      selection.script = `${FULL_TEST_RUN_SCRIPT} --exclude=none`;
+    });
+    const scopeResult = sealAndVerify(scopeMismatch, 'Linux');
+    expect(scopeResult.verified.ok).toBe(false);
+    expect(scopeResult.verified.errors.some(
+      item => item.check === 'scope' && item.error.includes('scope selection mismatch'),
+    )).toBe(true);
+
+    const changedDuringRun = stageRoot({ linux: true });
+    mutateJson(path.join(changedDuringRun, 'full', 'run-result.json'), value => {
+      const testRun = value.testRun as Record<string, any>;
+      testRun.packageJson.afterSha256 = shaOf('other-bytes');
+    });
+    const changedResult = sealAndVerify(changedDuringRun, 'Linux');
+    expect(changedResult.verified.ok).toBe(false);
+    expect(changedResult.verified.errors.some(
+      item => item.check === 'selection' && item.error.includes('changed during acceptance'),
+    )).toBe(true);
+  });
+
   it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {
     const cwd = makeRunCwd();
     const packageFile = path.join(cwd, 'package.json');
@@ -1797,7 +1995,9 @@ describe('process termination acceptance evidence', () => {
     expect(spawnImpl).not.toHaveBeenCalled();
     expect(failedSelection.exitCode).toBe(1);
     expect(JSON.stringify(failedSelection.result.evidenceErrors))
-      .toContain('unsupported test:run project selection');
+      .toContain('unsupported test:run shape');
+    expect(JSON.stringify(failedSelection.result.evidenceErrors))
+      .toContain('--project=fast');
 
     const scopeCwd = makeRunCwd();
     const scopeOut = makeOutDir();

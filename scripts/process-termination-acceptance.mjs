@@ -303,22 +303,46 @@ function streamDeliveryComplete(delivery) {
     && delivery.forwardSettled;
 }
 
+function expectedTestRunTokens() {
+  return [
+    'vitest', 'run', '--config', '.config/vitest.config.ts',
+    ...FULL_PROJECTS.map(project => `--project=${project}`),
+  ];
+}
+
+function testRunShape(script) {
+  if (typeof script !== 'string') return { error: 'test:run script must be a string' };
+  const expected = expectedTestRunTokens();
+  const tokens = script.trim().split(/[ \t\r\n]+/);
+  const supported = tokens.length === expected.length
+    && tokens.every((token, index) => token === expected[index]);
+  if (!supported) return { error: `unsupported test:run shape: ${script}` };
+  return { script, tokens, projects: [...FULL_PROJECTS] };
+}
+
 function fullProjectSelection(cwd) {
+  let bytes;
   try {
-    const pkg = JSON.parse(fs.readFileSync(path.join(cwd, 'package.json'), 'utf8'));
-    const script = pkg.scripts?.['test:run'];
-    if (typeof script !== 'string') return { error: 'package.json test:run is missing' };
-    if (!script.includes('vitest run --config .config/vitest.config.ts')) {
-      return { error: `unsupported test:run shape: ${script}` };
-    }
-    const projects = [...script.matchAll(/--project=([A-Za-z0-9_-]+)/g)].map(match => match[1]);
-    if (projects.join(',') !== FULL_PROJECTS.join(',')) {
-      return { error: `unsupported test:run project selection: ${projects.join(',')}` };
-    }
-    return { script, projects };
+    bytes = fs.readFileSync(path.join(cwd, 'package.json'));
   } catch (error) {
     return { error: `cannot read package.json: ${error?.message ?? error}` };
   }
+  const beforeSha256 = sha256Buffer(bytes);
+  let pkg;
+  try {
+    pkg = JSON.parse(bytes.toString('utf8'));
+  } catch (error) {
+    return { error: `cannot parse package.json: ${error?.message ?? error}`, bytes, beforeSha256 };
+  }
+  const script = pkg?.scripts?.['test:run'];
+  if (typeof script !== 'string') {
+    return { error: 'package.json test:run is missing', bytes, beforeSha256 };
+  }
+  const shape = testRunShape(script);
+  if (shape.error !== undefined) {
+    return { error: shape.error, script, bytes, beforeSha256 };
+  }
+  return { script, projects: shape.projects, bytes, beforeSha256 };
 }
 
 function childCommand(suite, out) {
@@ -515,26 +539,30 @@ function captureChild({
   });
 }
 
-async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spawn }) {
+async function collectScope({
+  suite, outDir, cwd, env, io = {}, spawnImpl = spawn, selection = undefined,
+}) {
   const scopeFilesPath = path.join(outDir, 'scope-files.json');
   const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
   const errors = [];
   let projects = null;
+  let chosen = null;
   if (suite === 'full') {
-    const selection = fullProjectSelection(cwd);
-    if (selection.error !== undefined) {
+    chosen = selection ?? fullProjectSelection(cwd);
+    if (chosen.error !== undefined) {
       const result = {
         schemaVersion: SCHEMA_VERSION,
         suite,
         command: [],
         projects: null,
+        selection: null,
         state: 'not_started',
         startedAt: nowIso(),
         endedAt: nowIso(),
         childCode: null,
         childSignal: null,
         streamDelivery: { stdout: newStreamDelivery(), stderr: newStreamDelivery() },
-        evidenceErrors: [{ label: 'scope-selection', error: selection.error }],
+        evidenceErrors: [{ label: 'scope-selection', error: chosen.error }],
         filesPath: 'scope-files.json',
       };
       try {
@@ -544,7 +572,7 @@ async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spaw
       }
       return { ok: false, result, files: [], projects: null, errors };
     }
-    projects = selection.projects;
+    projects = chosen.projects;
   }
   const args = scopeCommand(suite, outDir, projects);
   const captured = await captureChild({
@@ -581,6 +609,13 @@ async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spaw
     suite,
     command: [pnpmBinary(), ...args],
     projects,
+    selection: suite === 'full'
+      ? {
+          script: chosen.script,
+          projects,
+          packageJsonSha256: chosen.beforeSha256,
+        }
+      : null,
     state: captured.state,
     startedAt: captured.startedAt,
     endedAt: captured.endedAt,
@@ -621,10 +656,15 @@ export async function runSuite({
   context.repoRoot = cwd;
   for (const error of context.errors) evidenceErrors.push(error);
   let fullSelection = null;
+  let packageAfterSha256 = null;
   if (suite === 'full') {
     fullSelection = fullProjectSelection(cwd);
     if (fullSelection.error !== undefined) {
-      evidenceErrors.push({ label: 'test-run-selection', error: fullSelection.error });
+      evidenceErrors.push({
+        label: 'selection_unsupported',
+        error: fullSelection.error,
+        script: fullSelection.script ?? null,
+      });
     }
   }
 
@@ -659,6 +699,20 @@ export async function runSuite({
   let finalWriteSucceeded = false;
   let scope = null;
 
+  const testRunRecord = () => {
+    if (suite !== 'full' || fullSelection === null) return null;
+    return {
+      script: fullSelection.script ?? null,
+      projects: fullSelection.projects ?? null,
+      packageJson: {
+        path: 'package.json',
+        beforeSha256: fullSelection.beforeSha256 ?? null,
+        afterSha256: packageAfterSha256,
+      },
+      ...(fullSelection.error !== undefined ? { error: fullSelection.error } : {}),
+    };
+  };
+
   const resultBase = () => ({
     schemaVersion: SCHEMA_VERSION,
     suite,
@@ -680,9 +734,7 @@ export async function runSuite({
       fileCount: scope.files?.length ?? 0,
       projects: scope.projects ?? null,
     },
-    testRun: suite === 'full'
-      ? (fullSelection ?? null)
-      : null,
+    testRun: testRunRecord(),
     evidenceErrors,
     context,
   });
@@ -706,6 +758,13 @@ export async function runSuite({
   if (buildBefore.errors.length > 0 || !buildBefore.exists) {
     evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
   }
+  if (suite === 'full' && fullSelection !== null && fullSelection.bytes !== undefined) {
+    try {
+      writeFileSync(path.join(outDir, 'package-before.json'), fullSelection.bytes);
+    } catch (error) {
+      evidenceErrors.push({ label: 'package-before-write', error: encodeError(error) });
+    }
+  }
   // Every attempted prerequisite publication failure has been appended to
   // evidenceErrors by this point; this is the single gate for execution.
   const initialStateWritten = writeRunResult() === undefined;
@@ -714,32 +773,75 @@ export async function runSuite({
   let captured = null;
   if (preflightOk) {
     scope = await collectScopeImpl({
-      suite, outDir, cwd, env: childEnv, io, spawnImpl,
+      suite, outDir, cwd, env: childEnv, io, spawnImpl, selection: fullSelection,
     });
     for (const error of scope.result.evidenceErrors) evidenceErrors.push(error);
     if (!scope.ok) {
       evidenceErrors.push({ label: 'scope', error: 'scope collection failed' });
     } else {
-      captured = await captureChild({
-        command: pnpmBinary(),
-        args,
-        cwd,
-        env: childEnv,
-        outDir,
-        logPrefix: '',
-        io,
-        spawnImpl,
-      });
-      for (const error of captured.evidenceErrors) evidenceErrors.push(error);
-      stdoutDelivery = captured.streamDelivery.stdout;
-      stderrDelivery = captured.streamDelivery.stderr;
-      state = captured.state;
-      childCode = captured.childCode;
-      childSignal = captured.childSignal;
-      endedAt = captured.endedAt;
+      let selectionIntact = true;
+      if (suite === 'full') {
+        try {
+          const currentSha256 = sha256Buffer(
+            fs.readFileSync(path.join(cwd, 'package.json')),
+          );
+          if (currentSha256 !== fullSelection.beforeSha256) {
+            selectionIntact = false;
+            evidenceErrors.push({
+              label: 'selection_changed_before_test',
+              beforeSha256: fullSelection.beforeSha256,
+              currentSha256,
+            });
+          }
+        } catch (error) {
+          selectionIntact = false;
+          evidenceErrors.push({ label: 'package-before-reread', error: encodeError(error) });
+        }
+      }
+      if (selectionIntact) {
+        captured = await captureChild({
+          command: pnpmBinary(),
+          args,
+          cwd,
+          env: childEnv,
+          outDir,
+          logPrefix: '',
+          io,
+          spawnImpl,
+        });
+        for (const error of captured.evidenceErrors) evidenceErrors.push(error);
+        stdoutDelivery = captured.streamDelivery.stdout;
+        stderrDelivery = captured.streamDelivery.stderr;
+        state = captured.state;
+        childCode = captured.childCode;
+        childSignal = captured.childSignal;
+        endedAt = captured.endedAt;
+      }
     }
   }
   if (captured === null) state = 'not_started';
+
+  if (suite === 'full' && fullSelection !== null && fullSelection.beforeSha256 !== undefined) {
+    try {
+      const afterBytes = fs.readFileSync(path.join(cwd, 'package.json'));
+      const afterSha256 = sha256Buffer(afterBytes);
+      try {
+        writeFileSync(path.join(outDir, 'package-after.json'), afterBytes);
+        packageAfterSha256 = afterSha256;
+      } catch (error) {
+        evidenceErrors.push({ label: 'package-after-write', error: encodeError(error) });
+      }
+      if (afterSha256 !== fullSelection.beforeSha256) {
+        evidenceErrors.push({
+          label: 'selection_changed_after_test',
+          beforeSha256: fullSelection.beforeSha256,
+          afterSha256,
+        });
+      }
+    } catch (error) {
+      evidenceErrors.push({ label: 'package-after-read', error: encodeError(error) });
+    }
+  }
 
   endedAt = now();
   const buildAfter = buildDistManifest(cwd);
@@ -1572,6 +1674,42 @@ function verifyDeliveryFiles(delivery, root, suite, prefix, errors) {
   }
 }
 
+function verifyFullPackageOriginals(root, run, errors) {
+  const testRun = run?.testRun;
+  if (!isRecordValue(testRun)) return;
+  const recorded = isRecordValue(testRun.packageJson) ? testRun.packageJson : null;
+  for (const name of ['package-before.json', 'package-after.json']) {
+    const rel = `full/${name}`;
+    let bytes;
+    try {
+      bytes = fs.readFileSync(path.join(root, rel));
+    } catch (error) {
+      errors.push({ check: 'selection', error: `cannot read ${rel}`, cause: encodeError(error) });
+      continue;
+    }
+    const expectedSha = name === 'package-before.json'
+      ? recorded?.beforeSha256
+      : recorded?.afterSha256;
+    if (!isSha256Text(expectedSha) || sha256Buffer(bytes) !== expectedSha) {
+      errors.push({ check: 'selection', error: `${rel} sha256 differs from testRun.packageJson` });
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(bytes.toString('utf8'));
+    } catch (error) {
+      errors.push({ check: 'selection', error: `${rel} is not valid JSON`, cause: encodeError(error) });
+      continue;
+    }
+    const script = parsed?.scripts?.['test:run'];
+    const shape = testRunShape(script);
+    if (shape.error !== undefined) {
+      errors.push({ check: 'selection', error: `${rel} ${shape.error}` });
+    } else if (script !== testRun.script) {
+      errors.push({ check: 'selection', error: `${rel} script differs from testRun.script` });
+    }
+  }
+}
+
 function verifyScope(root, suite, run, errors) {
   const result = readRequiredJson(root, `${suite}/scope-result.json`, 'scope', errors);
   const filesRaw = readRequiredJson(root, `${suite}/scope-files.json`, 'scope', errors);
@@ -1595,9 +1733,25 @@ function verifyScope(root, suite, run, errors) {
     }
     if (!isRecordValue(run.testRun) || !isDeepStrictEqual(run.testRun.projects, FULL_PROJECTS)) {
       errors.push({ check: 'scope', error: `${suite} testRun projects missing` });
-    } else if (typeof run.testRun.script !== 'string'
-      || !FULL_PROJECTS.every(project => run.testRun.script.includes(`--project=${project}`))) {
-      errors.push({ check: 'scope', error: `${suite} testRun script mismatch` });
+    } else {
+      const shape = testRunShape(run.testRun.script);
+      if (shape.error !== undefined) {
+        errors.push({ check: 'scope', error: `${suite} testRun ${shape.error}` });
+      }
+      const packageJson = run.testRun.packageJson;
+      if (!isRecordValue(packageJson) || packageJson.path !== 'package.json'
+        || !isSha256Text(packageJson.beforeSha256) || !isSha256Text(packageJson.afterSha256)) {
+        errors.push({ check: 'selection', error: `${suite} testRun.packageJson invalid` });
+      } else if (packageJson.beforeSha256 !== packageJson.afterSha256) {
+        errors.push({ check: 'selection', error: `${suite} package.json changed during acceptance` });
+      }
+      if (!isRecordValue(result.selection)
+        || result.selection.script !== run.testRun.script
+        || !isDeepStrictEqual(result.selection.projects, FULL_PROJECTS)
+        || !isRecordValue(packageJson)
+        || result.selection.packageJsonSha256 !== packageJson.beforeSha256) {
+        errors.push({ check: 'scope', error: `${suite} scope selection mismatch` });
+      }
     }
     if (Array.isArray(result.command)
       && !FULL_PROJECTS.every(project => result.command.includes(`--project=${project}`))) {
@@ -1605,6 +1759,9 @@ function verifyScope(root, suite, run, errors) {
     }
   } else {
     if (result.projects !== null) errors.push({ check: 'scope', error: `${suite} directed projects must be null` });
+    if (result.selection !== null) {
+      errors.push({ check: 'scope', error: `${suite} directed selection must be null` });
+    }
     if (run.testRun !== null && run.testRun !== undefined) {
       errors.push({ check: 'scope', error: `${suite} directed testRun must be null` });
     }
@@ -2125,6 +2282,7 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
         verifyRunResultShape(originalRun, name, errors);
         verifyRunIdentity(originalRun, name, sha, platform, nodeMajor, errors);
         verifyStreamDelivery(originalRun, name, rootDir, errors);
+        if (name === 'full') verifyFullPackageOriginals(rootDir, originalRun, errors);
       }
     }
     checks.push({ name: 'presteps', ok: !errors.some(item => item.check === 'presteps'), detail: 'four stages' });
