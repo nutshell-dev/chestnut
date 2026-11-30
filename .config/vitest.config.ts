@@ -239,10 +239,11 @@ const VI_MOCK_FILES = [
   // 'tests/foundation/process-manager/spawn-remove-pid-audit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — kill mock remains but isAlive vi.mock removed.
   // 'tests/foundation/process/stop-race.test.ts',
-  'tests/foundation/process-manager/stop-real-race.test.ts',  // Phase 1204 Step H: vi.mock constants
+  // phase 2280 E05: stop-real-race no longer uses vi.mock; the list follows real sites.
   'tests/foundation/process-manager/ensure-running.test.ts',  // phase 1282 Step A: vi.mock constants
   // phase 2280: orphan-cleanup uses injected disposition seams, no vi.mock constants.
   'tests/daemon/pre-assemble-admission.test.ts',  // phase 2280 B03: vi.mock claw-identity/topology/audit
+  'tests/daemon/daemon-entry-admission.test.ts',  // phase 2280 E05: vi.mock daemon/assembly entry seams
   // phase 83 (SHA 5a4ca7a9): _stateMap module-level singleton
   // 已解散为 Snapshot instance private state (ML#3 治)，cross-reassemble 走
   // disk persist 唯一路径。snapshot 4 file 移出 ISOLATED。注释保留作历史。
@@ -406,6 +407,8 @@ const INTEGRATION_PROCESS_FILES = [
   // Phase 2280 D03: real dual-workspace owner disposition with fixture sentinels.
   // Runs only in the dedicated CI isolation job (CHESTNUT_ISOLATION_JOB).
   'tests/cli/process-workspace-isolation.integration.test.ts',
+  // Phase 2280 E07: real Watchdog/PM recovery combinations (same isolation job).
+  'tests/watchdog/process-owner-recovery.integration.test.ts',
   // Phase 2279 D2: real Node verify CLI over synthetic acceptance evidence; no product processes.
   'tests/design/process-termination-acceptance.integration.test.ts',
 ];
