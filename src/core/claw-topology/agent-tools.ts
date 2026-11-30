@@ -86,25 +86,119 @@ function buildTargetCtx(
   };
 }
 
+type TargetSelection =
+  | { kind: 'self' }
+  | { kind: 'other'; clawId: ClawId; clawDir: string }
+  | { kind: 'broadcast' }
+  | { kind: 'rejected'; result: ToolResult };
+
 function stripClaw(args: Record<string, unknown>): Record<string, unknown> {
-  const { claw: _claw, ...rest } = args;
-  return rest;
+  const { claw: _claw, ...fileArgs } = args;
+  return fileArgs;
 }
 
-function validateClawParam(clawParam: string): ToolResult | null {
-  if (
-    clawParam.includes('/') ||
-    clawParam.includes('..') ||
-    clawParam === '' ||
-    clawParam === '.' ||
-    clawParam.startsWith('.')
-  ) {
+function noClawNamed(claw: string): ToolResult {
+  return { success: false, content: `Error: No claw named ${JSON.stringify(claw)}.` };
+}
+
+function couldNotAccessClaw(claw: string, error: unknown): ToolResult {
+  return {
+    success: false,
+    content: `Error: Could not access claw ${JSON.stringify(claw)}. Cause: ${JSON.stringify(formatErr(error))}`,
+  };
+}
+
+function rethrowAbort(error: unknown, ctx: ExecContext): void {
+  if ((error instanceof Error && error.name === 'AbortError') || ctx.signal?.aborted) {
+    throw makeExternalAbortError(ctx.signal?.reason);
+  }
+}
+
+function auditResolveFailure(ctx: ExecContext, claw: string, error: unknown): void {
+  ctx.auditWriter?.write(
+    CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED,
+    `clawId=${claw}`,
+    `reason=${String(error)}`,
+  );
+}
+
+function selectTarget(
+  toolName: 'read' | 'ls' | 'search',
+  args: Record<string, unknown>,
+  ctx: ExecContext,
+  deps: CrossClawToolDeps,
+): TargetSelection {
+  if (!Object.hasOwn(args, 'claw')) return { kind: 'self' };
+  const { claw } = args;
+  if (typeof claw !== 'string') {
     return {
-      success: false,
-      content: `Error: Invalid claw ID: "${clawParam}"`,
+      kind: 'rejected',
+      result: {
+        success: false,
+        content: `Invalid input for tool '${toolName}': Field "claw" should be string, got ${typeof claw}`,
+      },
     };
   }
-  return null;
+  if (claw === '*') {
+    if (toolName === 'search') return { kind: 'broadcast' };
+    return {
+      kind: 'rejected',
+      result: {
+        success: false,
+        content: `Error: claw: "*" broadcast is not supported by ${toolName} (only search supports it).`,
+      },
+    };
+  }
+
+  let clawId: ClawId;
+  try {
+    clawId = makeClawId(claw);
+  } catch (error) {
+    auditResolveFailure(ctx, claw, error);
+    return { kind: 'rejected', result: noClawNamed(claw) };
+  }
+
+  let location: ReturnType<ClawTopology['resolve']>;
+  try {
+    location = deps.topology.resolve(clawId);
+  } catch (error) {
+    rethrowAbort(error, ctx);
+    auditResolveFailure(ctx, claw, error);
+    return {
+      kind: 'rejected',
+      result: error instanceof ClawIdResolveError
+        ? noClawNamed(claw)
+        : couldNotAccessClaw(claw, error),
+    };
+  }
+
+  if (path.resolve(location.clawDir) === path.resolve(ctx.clawDir)) {
+    return {
+      kind: 'rejected',
+      result: {
+        success: false,
+        content: `Error: ${JSON.stringify(claw)} is the current claw. Omit the claw parameter to access your own files.`,
+      },
+    };
+  }
+  return { kind: 'other', clawId, clawDir: location.clawDir };
+}
+
+function executeOtherTarget(
+  tool: Tool,
+  target: Extract<TargetSelection, { kind: 'other' }>,
+  fileArgs: Record<string, unknown>,
+  ctx: ExecContext,
+  deps: CrossClawToolDeps,
+): Promise<ToolResult> {
+  try {
+    const targetCtx = buildTargetCtx(ctx, target.clawDir, deps.crossTargetAccess);
+    return tool.execute(fileArgs, targetCtx);
+  } catch (error) {
+    rethrowAbort(error, ctx);
+    auditResolveFailure(ctx, target.clawId, error);
+    return Promise.resolve(couldNotAccessClaw(target.clawId, error));
+  }
 }
 
 export function createCrossClawReadTool(deps: CrossClawToolDeps): Tool {
@@ -116,47 +210,18 @@ export function createCrossClawReadTool(deps: CrossClawToolDeps): Tool {
         ...readTool.schema.properties,
         claw: {
           type: 'string',
-          description: 'Cross-claw target claw ID. Omit for same-claw read. "*" not supported by read.',
+          description: 'Name of another claw to read from. Omit to read your own files; do not pass your own claw name. "*" is not supported.',
         },
       },
     },
     async execute(args, ctx) {
-      const clawParam = args.claw as string | undefined;
-      if (!clawParam) {
-        return readTool.execute(args, ctx);
+      const selection = selectTarget('read', args, ctx, deps);
+      if (selection.kind === 'rejected') return selection.result;
+      if (selection.kind === 'self') return readTool.execute(args, ctx);
+      if (selection.kind === 'other') {
+        return executeOtherTarget(readTool, selection, stripClaw(args), ctx, deps);
       }
-      if (clawParam === '*') {
-        return {
-          success: false,
-          content: 'Error: claw: "*" broadcast is not supported by read (only search supports it).',
-        };
-      }
-      const validation = validateClawParam(clawParam);
-      if (validation) return validation;
-      try {
-        const location = deps.topology.resolve(makeClawId(clawParam));
-        const targetCtx = buildTargetCtx(ctx, location.clawDir, deps.crossTargetAccess);
-        return readTool.execute(stripClaw(args), targetCtx);
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError' || ctx.signal?.aborted) {
-          throw makeExternalAbortError(ctx.signal?.reason);
-        }
-        ctx.auditWriter?.write(
-          CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED,
-          `clawId=${clawParam}`,
-          `reason=${String(err)}`,
-        );
-        // Only ClawIdResolveError means the claw genuinely doesn't exist.
-        // All other errors (EACCES, fsFactory failure, tool execution error)
-        // must preserve their actual cause so the agent can reason about the failure.
-        const isNotFound = err instanceof ClawIdResolveError;
-        return {
-          success: false,
-          content: isNotFound
-            ? `Error: claw "${clawParam}" not found.`
-            : `Error accessing claw "${clawParam}": ${formatErr(err)}`,
-        };
-      }
+      throw new Error('Unreachable read broadcast selection');
     },
   };
 }
@@ -170,44 +235,18 @@ export function createCrossClawLsTool(deps: CrossClawToolDeps): Tool {
         ...lsTool.schema.properties,
         claw: {
           type: 'string',
-          description: 'Cross-claw target claw ID. Omit for same-claw ls. "*" not supported by ls.',
+          description: 'Name of another claw to list. Omit to list your own files; do not pass your own claw name. "*" is not supported.',
         },
       },
     },
     async execute(args, ctx) {
-      const clawParam = args.claw as string | undefined;
-      if (!clawParam) {
-        return lsTool.execute(args, ctx);
+      const selection = selectTarget('ls', args, ctx, deps);
+      if (selection.kind === 'rejected') return selection.result;
+      if (selection.kind === 'self') return lsTool.execute(args, ctx);
+      if (selection.kind === 'other') {
+        return executeOtherTarget(lsTool, selection, stripClaw(args), ctx, deps);
       }
-      if (clawParam === '*') {
-        return {
-          success: false,
-          content: 'Error: claw: "*" broadcast is not supported by ls (only search supports it).',
-        };
-      }
-      const validation = validateClawParam(clawParam);
-      if (validation) return validation;
-      try {
-        const location = deps.topology.resolve(makeClawId(clawParam));
-        const targetCtx = buildTargetCtx(ctx, location.clawDir, deps.crossTargetAccess);
-        return lsTool.execute(stripClaw(args), targetCtx);
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError' || ctx.signal?.aborted) {
-          throw makeExternalAbortError(ctx.signal?.reason);
-        }
-        ctx.auditWriter?.write(
-          CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED,
-          `clawId=${clawParam}`,
-          `reason=${String(err)}`,
-        );
-        const isNotFound = err instanceof ClawIdResolveError;
-        return {
-          success: false,
-          content: isNotFound
-            ? `Error: claw "${clawParam}" not found.`
-            : `Error accessing claw "${clawParam}": ${formatErr(err)}`,
-        };
-      }
+      throw new Error('Unreachable ls broadcast selection');
     },
   };
 }
@@ -248,83 +287,58 @@ export function createCrossClawSearchTool(deps: CrossClawToolDeps): Tool {
         ...searchTool.schema.properties,
         claw: {
           type: 'string',
-          description: 'Target claw ID (specific target: any agent; "*" broadcast: Motion only). Both prefix matches with [clawId]. Example: { text: "error", path: "logs/", claw: "*" }',
+          description: 'Name of another claw to search. Omit to search your own files; do not pass your own claw name. "*" searches other claws and is available only to Motion.',
         },
       },
     },
     async execute(args, ctx) {
-      const clawParam = args.claw as string | undefined;
-      if (!clawParam) {
-        return searchTool.execute(args, ctx);
+      const selection = selectTarget('search', args, ctx, deps);
+      if (selection.kind === 'rejected') return selection.result;
+      if (selection.kind === 'self') return searchTool.execute(args, ctx);
+      if (selection.kind === 'other') {
+        return executeOtherTarget(searchTool, selection, stripClaw(args), ctx, deps);
       }
-      if (clawParam === '*') {
-        // DP11 enforce: Motion-only —— 授权经构造期 capability 表达；
-        // 运行期 ctx.clawId 复核保留（registry 复用场景的第二道，防伪主体）。
-        if (!deps.broadcast || ctx.clawId !== deps.broadcast.grantedTo) {
-          ctx.auditWriter?.write(
-            CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_BROADCAST_MOTION_ONLY_VIOLATION,
-            `callerClawId=${ctx.clawId}`,
-            deps.broadcast ? 'reason=runtime_claw_not_motion' : 'reason=not_motion_chain',
-          );
-          return {
-            success: false,
-            content: 'Error: claw: "*" broadcast is Motion-only. Use claw: "<id>" for specific claw access.',
-          };
-        }
-        // fan-out 所有 claws、聚合结果
-        const clawIds = deps.topology.enumerate().filter(id => id !== MOTION_CLAW_ID);
-        const results: { clawId: string; result: ToolResult }[] = [];
-        const rawText = args.text as string;
-        for (const clawId of clawIds) {
-          if (ctx.signal?.aborted) {
-            throw makeExternalAbortError(ctx.signal.reason);
-          }
-          try {
-            const location = deps.topology.resolve(clawId);
-            const targetCtx = buildTargetCtx(ctx, location.clawDir, deps.crossTargetAccess);
-            const result = await searchTool.execute(stripClaw(args), targetCtx);
-            results.push({ clawId, result });
-          } catch (err) {
-            if (err instanceof Error && err.name === 'AbortError' || ctx.signal?.aborted) {
-              throw makeExternalAbortError(ctx.signal?.reason);
-            }
-            ctx.auditWriter?.write(
-              CLAW_TOPOLOGY_AUDIT_EVENTS.BROADCAST_CLAW_SKIPPED,
-              `claw=${clawId}`,
-              `reason=${String(err)}`,
-            );
-            results.push({
-              clawId,
-              result: { success: false, content: `Error: ${String(err)}` },
-            });
-          }
-        }
-        return aggregateBroadcastResults(results, rawText);
-      }
-      // single target cross-claw
-      const validation = validateClawParam(clawParam);
-      if (validation) return validation;
-      try {
-        const location = deps.topology.resolve(makeClawId(clawParam));
-        const targetCtx = buildTargetCtx(ctx, location.clawDir, deps.crossTargetAccess);
-        return searchTool.execute(stripClaw(args), targetCtx);
-      } catch (err) {
-        if (err instanceof Error && err.name === 'AbortError' || ctx.signal?.aborted) {
-          throw makeExternalAbortError(ctx.signal?.reason);
-        }
+
+      // DP11 enforce: Motion-only —— 授权经构造期 capability 表达；
+      // 运行期 ctx.clawId 复核保留（registry 复用场景的第二道，防伪主体）。
+      if (!deps.broadcast || ctx.clawId !== deps.broadcast.grantedTo) {
         ctx.auditWriter?.write(
-          CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED,
-          `clawId=${clawParam}`,
-          `reason=${String(err)}`,
+          CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_BROADCAST_MOTION_ONLY_VIOLATION,
+          `callerClawId=${ctx.clawId}`,
+          deps.broadcast ? 'reason=runtime_claw_not_motion' : 'reason=not_motion_chain',
         );
-        const isNotFound = err instanceof ClawIdResolveError;
         return {
           success: false,
-          content: isNotFound
-            ? `Error: claw "${clawParam}" not found.`
-            : `Error accessing claw "${clawParam}": ${formatErr(err)}`,
+          content: 'Error: claw: "*" broadcast is Motion-only. Use claw: "<id>" for specific claw access.',
         };
       }
+      // fan-out 所有 claws、聚合结果
+      const clawIds = deps.topology.enumerate().filter(id => id !== MOTION_CLAW_ID);
+      const results: { clawId: string; result: ToolResult }[] = [];
+      const rawText = args.text as string;
+      for (const clawId of clawIds) {
+        if (ctx.signal?.aborted) {
+          throw makeExternalAbortError(ctx.signal.reason);
+        }
+        try {
+          const location = deps.topology.resolve(clawId);
+          const targetCtx = buildTargetCtx(ctx, location.clawDir, deps.crossTargetAccess);
+          const result = await searchTool.execute(stripClaw(args), targetCtx);
+          results.push({ clawId, result });
+        } catch (err) {
+          rethrowAbort(err, ctx);
+          ctx.auditWriter?.write(
+            CLAW_TOPOLOGY_AUDIT_EVENTS.BROADCAST_CLAW_SKIPPED,
+            `claw=${clawId}`,
+            `reason=${String(err)}`,
+          );
+          results.push({
+            clawId,
+            result: { success: false, content: `Error: ${String(err)}` },
+          });
+        }
+      }
+      return aggregateBroadcastResults(results, rawText);
     },
   };
 }

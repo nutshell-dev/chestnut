@@ -109,4 +109,23 @@ describe('cross-claw read-state persistence ratchet (Phase 1229 Step B)', () => 
     // Caller Map must remain empty; the transient target Map is discarded.
     expect(ctx.readFileState.size).toBe(0);
   });
+
+  it('Phase 2281 B03: explicit current claw is rejected without read-state changes', async () => {
+    const topology: TestTopology = {
+      resolve: () => ({ kind: 'local', clawDir: motionDir }),
+      enumerate: () => ['motion', 'target'],
+    };
+    const tool = createCrossClawReadTool({ topology, crossTargetAccess });
+    const { ctx } = makeCallerCtx();
+
+    const result = await tool.execute({ path: 'note.md', claw: 'motion' }, ctx);
+
+    expect(result).toEqual({
+      success: false,
+      content: 'Error: "motion" is the current claw. Omit the claw parameter to access your own files.',
+    });
+    expect(ctx.readFileState.size).toBe(0);
+    await expect(fs.access(path.join(motionDir, READ_STATE_FILE))).rejects.toThrow();
+    await expect(fs.access(path.join(targetDir, READ_STATE_FILE))).rejects.toThrow();
+  });
 });
