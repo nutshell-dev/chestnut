@@ -1066,74 +1066,6 @@ function assertionStatuses(reportFile) {
   }));
 }
 
-function parseActionRecords(root) {
-  const files = walkTree(root).entries
-    .filter(entry => entry.type === 'file' && entry.path.endsWith(ACTIONS_FILE_SUFFIX))
-    .map(entry => entry.path);
-  const records = [];
-  const errors = [];
-  for (const file of files) {
-    const full = path.join(root, file);
-    let lines;
-    try {
-      lines = fs.readFileSync(full, 'utf8').split('\n');
-    } catch (error) {
-      errors.push({ file, error: encodeError(error) });
-      continue;
-    }
-    for (let index = 0; index < lines.length; index += 1) {
-      const line = lines[index].trim();
-      if (!line) continue;
-      try {
-        records.push({ file, line: index + 1, record: decodeEvidenceRecord(line) });
-      } catch (error) {
-        errors.push({ file, line: index + 1, error: encodeError(error) });
-      }
-    }
-  }
-  return { files, records, errors };
-}
-
-function verifyActionEvidence(root) {
-  const errors = [];
-  const { files, records, errors: parseErrors } = parseActionRecords(root);
-  for (const parseError of parseErrors) {
-    errors.push({ check: 'actions-parse', ...parseError });
-  }
-  if (files.length === 0) {
-    errors.push({ check: 'actions', error: `missing ${ACTIONS_FILE_SUFFIX}` });
-    return { errors, records: [] };
-  }
-  const ownership = records.find(item => item.record && typeof item.record === 'object' && item.record.ownership);
-  if (!ownership || typeof ownership.record.ownership.pid !== 'number') {
-    errors.push({ check: 'actions', error: 'missing ownership record with numeric pid' });
-  }
-  const complete = records.find(item => item.record?.step?.kind === 'complete'
-    && item.record.step.outcome === 'gone');
-  if (!complete) errors.push({ check: 'actions', error: 'missing complete/gone step record' });
-  const cleanup = records.find(item => item.record?.cleanup?.kind === 'confirmed_gone');
-  if (!cleanup) {
-    errors.push({ check: 'actions', error: 'missing confirmed_gone cleanup record' });
-  } else {
-    const value = cleanup.record.cleanup;
-    // The artifact record is written before retention.complete; the returned
-    // fixture result (and its passed assertion) proves the final completed state.
-    if (value.retentionState !== 'completed' && value.retentionState !== 'pending_completion') {
-      errors.push({ check: 'actions', error: `cleanup retentionState=${value.retentionState}` });
-    }
-    if (value.completionError !== undefined) {
-      errors.push({ check: 'actions', error: 'cleanup completionError present' });
-    }
-    if (value.retentionError !== undefined) {
-      errors.push({ check: 'actions', error: 'cleanup retentionError present' });
-    }
-    if (!Array.isArray(value.evidenceErrors) || value.evidenceErrors.length !== 0) {
-      errors.push({ check: 'actions', error: 'cleanup evidenceErrors present' });
-    }
-  }
-  return { errors, records };
-}
-
 function isNonNegativeSafeInteger(value) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
@@ -1703,27 +1635,31 @@ function parseActionLine(line) {
   return record;
 }
 
-function verifyActions(root, errors) {
+function verifyActions(root) {
+  const errors = [];
   const hostRoot = path.join(root, 'directed', 'host-temp');
-  let files = [];
-  try {
-    files = walkTree(hostRoot).entries
-      .filter(entry => entry.type === 'file' && entry.path.endsWith(ACTIONS_FILE_SUFFIX))
-      .map(entry => path.join(hostRoot, entry.path));
-  } catch (error) {
-    errors.push({ check: 'actions', error: 'cannot scan directed host-temp', cause: encodeError(error) });
-    return;
+  const walked = walkTree(hostRoot);
+  for (const item of walked.errors) {
+    errors.push({
+      check: 'actions',
+      path: item.path === '.' ? 'directed/host-temp' : `directed/host-temp/${item.path}`,
+      error: 'cannot scan directed host-temp',
+      cause: item.error,
+    });
   }
+  const files = walked.entries
+    .filter(entry => entry.type === 'file' && entry.path.endsWith(ACTIONS_FILE_SUFFIX))
+    .map(entry => path.join(hostRoot, entry.path));
   if (files.length !== 1) {
     errors.push({ check: 'actions', error: `expected exactly one ${ACTIONS_FILE_SUFFIX}, found ${files.length}` });
-    return;
+    return { errors, recordCount: 0 };
   }
   let lines;
   try {
     lines = fs.readFileSync(files[0], 'utf8').split('\n');
   } catch (error) {
     errors.push({ check: 'actions', error: 'cannot read actions file', cause: encodeError(error) });
-    return;
+    return { errors, recordCount: 0 };
   }
   const records = [];
   for (let index = 0; index < lines.length; index += 1) {
@@ -1735,7 +1671,7 @@ function verifyActions(root, errors) {
       errors.push({ check: 'actions-parse', file: files[0], line: index + 1, error: error.message });
     }
   }
-  if (errors.some(error => error.check === 'actions-parse')) return;
+  if (errors.some(error => error.check === 'actions-parse')) return { errors, recordCount: records.length };
   const ownershipCount = records.filter(record => record.ownership !== undefined).length;
   const cleanupIndexes = records.map((record, index) => (record.cleanup !== undefined ? index : -1)).filter(index => index >= 0);
   if (ownershipCount !== 1 || records[0]?.ownership === undefined) {
@@ -1790,7 +1726,7 @@ function verifyActions(root, errors) {
     stdout = fs.readFileSync(path.join(root, 'directed', 'stdout.log'), 'utf8');
   } catch (error) {
     errors.push({ check: 'actions', error: 'cannot read directed stdout', cause: encodeError(error) });
-    return;
+    return { errors, recordCount: records.length };
   }
   const candidates = [];
   for (const rawLine of stdout.split('\n')) {
@@ -1808,7 +1744,7 @@ function verifyActions(root, errors) {
   }
   if (candidates.length !== 1) {
     errors.push({ check: 'actions', error: `expected one stdout terminal fact, found ${candidates.length}` });
-    return;
+    return { errors, recordCount: records.length };
   }
   const final = candidates[0];
   if (!isDeepStrictEqual(final.fixture, records)) {
@@ -1821,11 +1757,21 @@ function verifyActions(root, errors) {
   if (!Array.isArray(final.cleanup.evidenceErrors) || final.cleanup.evidenceErrors.length !== 0) {
     errors.push({ check: 'actions', error: 'stdout final cleanup evidenceErrors present' });
   }
-  if (!isRecordValue(cleanup)) return;
+  if (!isRecordValue(cleanup)) return { errors, recordCount: records.length };
   const expectedFinal = { ...cleanup, retentionState: 'completed' };
   if (!isDeepStrictEqual(final.cleanup, expectedFinal)) {
     errors.push({ check: 'actions', error: 'stdout final cleanup differs from JSONL cleanup' });
   }
+  return { errors, recordCount: records.length };
+}
+
+function outsideDirectedActionFiles(root) {
+  const prefix = 'directed/host-temp/';
+  return walkTree(root).entries
+    .filter(entry => entry.type === 'file'
+      && entry.path.endsWith(ACTIONS_FILE_SUFFIX)
+      && !entry.path.startsWith(prefix))
+    .map(entry => ({ path: entry.path, code: 'outside-directed-scope' }));
 }
 
 function verifyStageStatus(metadata, root, errors) {
@@ -1906,6 +1852,13 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   const checks = [];
   const fullSkips = [];
   const fail = (check, error, extra = {}) => errors.push({ check, error, ...extra });
+  const platformName = normalizePlatform(platform);
+  const requiredSuites = platformName === 'linux'
+    ? ['directed', 'full']
+    : platformName === 'darwin' ? ['directed'] : [];
+  if (requiredSuites.length === 0) {
+    fail('platform', `unsupported platform for required suites: ${platform}`);
+  }
 
   const files = verifyFilesManifest(rootDir);
   errors.push(...files.errors);
@@ -1918,6 +1871,20 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     metadata = readJson(path.join(rootDir, 'metadata.json'));
   } catch (error) {
     fail('metadata', 'cannot read metadata.json', { cause: encodeError(error) });
+  }
+  for (const name of requiredSuites) {
+    if (metadata?.suites?.[name]?.present !== true) {
+      fail('required-suite', 'missing-or-not-present', { suite: name });
+    }
+    let stat = null;
+    try {
+      stat = fs.lstatSync(path.join(rootDir, name));
+    } catch (error) {
+      fail('required-suite', 'suite directory missing', { suite: name, cause: encodeError(error) });
+    }
+    if (stat && (!stat.isDirectory() || stat.isSymbolicLink())) {
+      fail('required-suite', 'suite path is not a real directory', { suite: name });
+    }
   }
   let identity = {};
   if (isRecordValue(metadata)) {
@@ -1970,6 +1937,9 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     for (const name of SUITES) {
       const suite = metadata.suites[name];
       if (!suite?.present) continue;
+      if (!isRecordValue(suite.runResult)) {
+        fail('run-result', 'metadata run-result snapshot missing', { suite: name });
+      }
       const originalRun = readRequiredJson(rootDir, `${name}/run-result.json`, 'run-result', errors);
       const originalBefore = readRequiredJson(rootDir, `${name}/build-before.json`, 'build', errors);
       const originalAfter = readRequiredJson(rootDir, `${name}/build-after.json`, 'build', errors);
@@ -1997,7 +1967,6 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   }
 
   const suite = name => metadata?.suites?.[name];
-  const platformName = normalizePlatform(platform);
   for (const name of SUITES) {
     const present = suite(name);
     if (!present?.present) continue;
@@ -2006,20 +1975,15 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     const scope = verifyScope(rootDir, name, run, errors);
     if (scope !== null) verifyReportCoverage(rootDir, name, run, scope, errors, fullSkips);
   }
-  if (platformName === 'linux' && !suite('full')?.present) {
-    fail('full', 'linux acceptance requires the full suite');
-  }
   checks.push({
     name: 'scope-report',
     ok: !errors.some(item => item.check === 'scope' || item.check === 'report'),
     detail: 'collected scope and report coverage',
   });
-  if (suite('directed')?.runResult) {
-    verifyActions(rootDir, errors);
-  }
-  const actions = verifyActionEvidence(rootDir);
+  const actions = verifyActions(rootDir);
   errors.push(...actions.errors);
-  checks.push({ name: 'actions', ok: actions.errors.length === 0, detail: `${actions.records.length} record(s)` });
+  checks.push({ name: 'actions', ok: actions.errors.length === 0, detail: `${actions.recordCount} record(s)` });
+  const diagnostics = outsideDirectedActionFiles(rootDir);
 
   return {
     schemaVersion: SCHEMA_VERSION,
@@ -2031,6 +1995,7 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     checks,
     errors,
     fullSkips,
+    diagnostics,
     notes: [
       'verify checks delivery facts only; Step E still reviews platform provenance and action semantics.',
       ...(fullSkips.length > 0 ? ['full-suite skips are listed for review; target/fixture skips are rejected.'] : []),

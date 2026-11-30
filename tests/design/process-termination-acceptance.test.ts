@@ -1273,6 +1273,123 @@ describe('process termination acceptance evidence', () => {
     expect(sealAndVerify(unknown).verified.errors.some(error => error.check === 'actions-parse')).toBe(true);
   });
 
+  it('D5-01 requires the directed suite and keeps full optional outside Linux', () => {
+    const mac = stageRoot();
+    const macResult = sealAndVerify(mac);
+    expect(macResult.sealed.ok).toBe(true);
+    expect(macResult.verified.ok).toBe(true);
+    expect(macResult.verified.errors.some(error => error.check === 'required-suite')).toBe(false);
+    expect(macResult.verified.diagnostics).toEqual([]);
+
+    const linux = stageRoot({ linux: true });
+    const linuxResult = sealAndVerify(linux, 'Linux');
+    expect(linuxResult.sealed.ok).toBe(true);
+    expect(linuxResult.verified.ok).toBe(true);
+    expect(linuxResult.verified.errors.some(error => error.check === 'required-suite')).toBe(false);
+
+    const unsupported = verifyRoot({ root: mac, sha: SHA, platform: 'windows', nodeMajor: '22' });
+    expect(unsupported.ok).toBe(false);
+    expect(unsupported.errors.some(error => error.check === 'platform')).toBe(true);
+  });
+
+  it('D5-02 rejects a root whose directed suite was moved aside despite retained actions', () => {
+    const root = stageRoot({ linux: true });
+    const originalBytes = fs.readFileSync(actionFile(root));
+    const retained = path.join(root, 'retained-directed-raw');
+    fs.renameSync(path.join(root, 'directed'), retained);
+    const sealed = sealRoot(root);
+    expect(sealed.ok).toBe(true);
+    const verified = verifyRoot({ root, sha: SHA, platform: 'Linux', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    const required = verified.errors.find(error => error.check === 'required-suite' && error.suite === 'directed');
+    expect(required).toBeDefined();
+    expect(JSON.stringify(required)).toContain('missing-or-not-present');
+    expect(verified.errors.some(error => error.check === 'actions')).toBe(true);
+    expect(verified.errors.some(error => error.check === 'full')).toBe(false);
+    expect(verified.diagnostics).toEqual(expect.arrayContaining([{
+      path: 'retained-directed-raw/host-temp/chestnut-run-fixture/scope/termination-steps.jsonl',
+      code: 'outside-directed-scope',
+    }]));
+    const retainedAction = path.join(
+      retained, 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl',
+    );
+    expect(fs.readFileSync(retainedAction)).toEqual(originalBytes);
+  });
+
+  it('D5-03 rejects missing originals and a null run-result snapshot', () => {
+    const missingOriginal = stageRoot();
+    fs.rmSync(path.join(missingOriginal, 'directed', 'report.json'));
+    const sealed = sealRoot(missingOriginal);
+    expect(sealed.ok).toBe(false);
+    const missingResult = verifyRoot({ root: missingOriginal, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(missingResult.ok).toBe(false);
+    const reportError = missingResult.errors.find(error => error.check === 'report');
+    expect(JSON.stringify(reportError)).toContain('directed/report.json');
+
+    const nullRunResult = stageRoot();
+    expect(sealRoot(nullRunResult).ok).toBe(true);
+    const metadata = readFixtureJson(path.join(nullRunResult, 'metadata.json')) as Record<string, any>;
+    metadata.suites.directed.runResult = null;
+    writeFixtureJson(path.join(nullRunResult, 'metadata.json'), metadata);
+    refreshFilesManifestEntry(nullRunResult, 'metadata.json');
+    const nullResult = verifyRoot({ root: nullRunResult, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(nullResult.ok).toBe(false);
+    const snapshotError = nullResult.errors.find(error => error.check === 'run-result' && error.suite === 'directed');
+    expect(snapshotError).toBeDefined();
+    expect(snapshotError?.error).toContain('snapshot missing');
+  });
+
+  it('D5-04 keeps directed scan and parse causes even with good records elsewhere', () => {
+    const parseRoot = stageRoot();
+    const outside = path.join(parseRoot, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.copyFileSync(actionFile(parseRoot), path.join(outside, 'termination-steps.jsonl'));
+    fs.appendFileSync(actionFile(parseRoot), '{"broken":\n');
+    const parseResult = sealAndVerify(parseRoot);
+    expect(parseResult.sealed.ok).toBe(true);
+    expect(parseResult.verified.ok).toBe(false);
+    const parseError = parseResult.verified.errors.find(error => error.check === 'actions-parse');
+    expect(JSON.stringify(parseError)).toContain('termination-steps.jsonl');
+    expect(JSON.stringify(parseError)).toContain('line');
+    expect(parseResult.verified.checks.find(check => check.name === 'actions')?.ok).toBe(false);
+    expect(parseResult.verified.diagnostics).toEqual(expect.arrayContaining([{
+      path: 'outside/termination-steps.jsonl',
+      code: 'outside-directed-scope',
+    }]));
+
+    const scanRoot = stageRoot();
+    const locked = path.join(scanRoot, 'directed', 'host-temp', 'locked-dir');
+    fs.mkdirSync(locked);
+    fs.writeFileSync(path.join(locked, 'secret'), 'x');
+    fs.chmodSync(locked, 0o000);
+    try {
+      const scanResult = sealAndVerify(scanRoot);
+      expect(scanResult.verified.ok).toBe(false);
+      const scanError = scanResult.verified.errors.find(
+        error => error.check === 'actions' && error.path === 'directed/host-temp/locked-dir',
+      );
+      expect(scanError?.cause?.code).toBe('EACCES');
+      expect(scanResult.verified.checks.find(check => check.name === 'actions')?.ok).toBe(false);
+    } finally {
+      fs.chmodSync(locked, 0o755);
+    }
+  });
+
+  it('D5-05 reports outside action artifacts without treating them as this run', () => {
+    const root = stageRoot();
+    const outside = path.join(root, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.copyFileSync(actionFile(root), path.join(outside, 'termination-steps.jsonl'));
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.errors).toEqual([]);
+    expect(verified.ok).toBe(true);
+    expect(verified.diagnostics).toEqual([{
+      path: 'outside/termination-steps.jsonl',
+      code: 'outside-directed-scope',
+    }]);
+  });
+
   it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {
     const cwd = makeRunCwd();
     const packageFile = path.join(cwd, 'package.json');
