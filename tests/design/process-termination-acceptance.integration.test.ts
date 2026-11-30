@@ -640,6 +640,33 @@ describe('process termination acceptance real verify CLI', () => {
     expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
   });
 
+  it('D9-NR2 keeps non-UTF-8 tar log bytes through a real child process', () => {
+    const root = scopedDir('acceptance-rawlog-').dir;
+    createCompleteEvidence(root, 'linux');
+    const transport = scopedDir('acceptance-rawlog-transport-').dir;
+    const script = [
+      'const fs = require("node:fs");',
+      'fs.writeFileSync(process.argv[1], "raw-tar");',
+      'process.stdout.write(Buffer.from([0x61, 0xff, 0x00, 0xfe, 0x0a]));',
+      'process.stderr.write(Buffer.from([0x62, 0x80, 0x0a]));',
+    ].join('');
+    const result = archiveRoot({
+      root,
+      out: transport,
+      spawnSyncImpl: (_command: string, args: string[], options: Record<string, any>) => spawnSync(
+        process.execPath,
+        ['-e', script, args[1]],
+        { env: options.env },
+      ),
+    });
+    expect(result.ok).toBe(true);
+    expect(result.result.archiveState).toBe('complete');
+    expect(fs.readFileSync(path.join(transport, 'tar.stdout.log')))
+      .toEqual(Buffer.from([0x61, 0xff, 0x00, 0xfe, 0x0a]));
+    expect(fs.readFileSync(path.join(transport, 'tar.stderr.log')))
+      .toEqual(Buffer.from([0x62, 0x80, 0x0a]));
+  });
+
   it('D10-00 keeps the worker fixture outside the test entrypoints', () => {
     expect(WORKER.endsWith('.test.ts')).toBe(false);
     const source = fs.readFileSync(WORKER, 'utf8');

@@ -2409,6 +2409,12 @@ function archiveFingerprint(entries) {
   return entries.map(entry => `${entry.path}:${entry.type}:${entry.size ?? ''}:${entry.sha256 ?? ''}`).join('\n');
 }
 
+function toEvidenceBytes(value) {
+  if (Buffer.isBuffer(value)) return value;
+  if (value === undefined || value === null) return Buffer.alloc(0);
+  return Buffer.from(String(value), 'utf8');
+}
+
 export function archiveRoot({
   root,
   out,
@@ -2488,8 +2494,10 @@ export function archiveRoot({
     tarResult = spawnSyncImpl(
       'tar',
       ['-cf', archivePath, '--no-recursion', '-C', rootDir, '--null', '-T', listPath],
-      { env: { ...process.env, COPYFILE_DISABLE: '1' }, encoding: 'utf8' },
+      { env: { ...process.env, COPYFILE_DISABLE: '1' } },
     );
+    const stdoutBytes = toEvidenceBytes(tarResult.stdout);
+    const stderrBytes = toEvidenceBytes(tarResult.stderr);
     if (tarResult.error) tarErrors.push({ label: 'tar-error', error: encodeError(tarResult.error) });
     if (tarResult.signal !== null && tarResult.signal !== undefined) {
       tarErrors.push({ label: 'tar-signal', signal: tarResult.signal });
@@ -2498,19 +2506,21 @@ export function archiveRoot({
       tarErrors.push({
         label: 'tar-exit',
         status: tarResult.status,
-        stderr: tarResult.stderr ?? '',
-        stdout: tarResult.stdout ?? '',
+        stdoutBytes: stdoutBytes.length,
+        stderrBytes: stderrBytes.length,
+        stdoutText: stdoutBytes.toString('utf8'),
+        stderrText: stderrBytes.toString('utf8'),
       });
     }
     tarSucceeded = !tarResult.error
       && (tarResult.signal === null || tarResult.signal === undefined)
       && tarResult.status === 0;
     for (const [name, content] of [
-      ['tar.stdout.log', tarResult.stdout],
-      ['tar.stderr.log', tarResult.stderr],
+      ['tar.stdout.log', stdoutBytes],
+      ['tar.stderr.log', stderrBytes],
     ]) {
       try {
-        writeFileSyncImpl(path.join(outDir, name), content ?? '');
+        writeFileSyncImpl(path.join(outDir, name), content);
       } catch (error) {
         tarErrors.push({ label: `archive-${name}-write`, error: encodeError(error) });
       }

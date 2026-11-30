@@ -2412,6 +2412,45 @@ describe('process termination acceptance evidence', () => {
     expect(digestFailure.result.sha256).toBe(shaOf('digest-tar'));
   });
 
+  it('D9-NR2 persists tar stdout/stderr logs as original bytes', () => {
+    const root = archiveFixtureRoot();
+    const transport = archiveTransport();
+    const rawStdout = Buffer.from([0x61, 0xff, 0x00, 0xfe, 0x0a]);
+    const rawStderr = Buffer.from([0x62, 0x80, 0x0a]);
+    const result = archiveRoot({
+      root,
+      out: transport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('raw-tar'));
+        return { status: 0, signal: null, stdout: rawStdout, stderr: rawStderr };
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(result.result.archiveState).toBe('complete');
+    expect(fs.readFileSync(path.join(transport, 'tar.stdout.log'))).toEqual(rawStdout);
+    expect(fs.readFileSync(path.join(transport, 'tar.stderr.log'))).toEqual(rawStderr);
+
+    const failedRoot = archiveFixtureRoot();
+    const failedTransport = archiveTransport();
+    const failed = archiveRoot({
+      root: failedRoot,
+      out: failedTransport,
+      spawnSyncImpl: () => ({
+        status: 7,
+        signal: null,
+        stdout: Buffer.from([0x61, 0xff]),
+        stderr: Buffer.from([0x62, 0xff, 0x0a]),
+      }),
+    });
+    expect(failed.result.archiveState).toBe('not_created');
+    const exitError = failed.result.errors.find(entry => entry.label === 'tar-exit');
+    expect(exitError).toMatchObject({ stdoutBytes: 2, stderrBytes: 3 });
+    expect(fs.readFileSync(path.join(failedTransport, 'tar.stdout.log')))
+      .toEqual(Buffer.from([0x61, 0xff]));
+    expect(fs.readFileSync(path.join(failedTransport, 'tar.stderr.log')))
+      .toEqual(Buffer.from([0x62, 0xff, 0x0a]));
+  });
+
   it('keeps the acceptance workflow matrix and archive contract', () => {
     const workflowPath = path.join(REPO_ROOT, '.github/workflows/process-termination-acceptance.yml');
     const workflow = loadYaml(fs.readFileSync(workflowPath, 'utf8')) as {
