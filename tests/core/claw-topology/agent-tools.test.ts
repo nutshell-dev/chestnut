@@ -91,9 +91,12 @@ describe('createCrossClawReadTool', () => {
     vi.restoreAllMocks();
   });
 
-  it('schema 含 claw 属性', () => {
+  it('schema 含 claw 属性及 Phase 2281 B-S01 固定说明', () => {
     const tool = createCrossClawReadTool({ topology: mockTopology, broadcast: { grantedTo: makeClawId('motion') }, crossTargetAccess });
-    expect(tool.schema.properties).toHaveProperty('claw');
+    expect(tool.schema.properties.claw).toEqual({
+      type: 'string',
+      description: 'Name of another claw to read from. Omit to read your own files; do not pass your own claw name. "*" is not supported.',
+    });
     expect(tool.name).toBe(readTool.name);
   });
 
@@ -106,7 +109,7 @@ describe('createCrossClawReadTool', () => {
     expect(spy).toHaveBeenCalledWith({ path: 'test.txt' }, ctx);
   });
 
-  it('args.claw === "<id>" → 改 ctx 调 base、readFileState 不污染 caller、persist 显式 false', async () => {
+  it('args.claw 为真正其他目标 → 改 ctx 调 base、readFileState 不污染 caller、persist 显式 false', async () => {
     const callerReadFileState = new Map();
     const spy = vi.spyOn(readTool, 'execute').mockImplementation(async (_args, passedCtx) => {
       expect(passedCtx.clawDir).toBe('/chestnut/claws/claw1');
@@ -176,12 +179,38 @@ describe('createCrossClawReadTool', () => {
     expect(result.content).toContain('broadcast is not supported by read');
   });
 
-  it('args.claw 无效 → 返回错误', async () => {
+  it('Phase 2281 B-M01：args.claw 无效 → 按原输入返回不存在', async () => {
     const tool = createCrossClawReadTool({ topology: mockTopology, broadcast: { grantedTo: makeClawId('motion') }, crossTargetAccess });
     const ctx = makeBaseCtx();
     const result = await tool.execute({ path: 'test.txt', claw: '../bad' }, ctx);
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('Invalid claw ID');
+    expect(result).toEqual({ success: false, content: 'Error: No claw named "../bad".' });
+  });
+
+  it('Phase 2281 B-M02：显式所属 claw 拒绝且不调用 FileTool', async () => {
+    const spy = vi.spyOn(readTool, 'execute');
+    const tool = createCrossClawReadTool({ topology: mockTopology, crossTargetAccess });
+    const result = await tool.execute({ path: 'test.txt', claw: 'motion' }, makeBaseCtx());
+    expect(result).toEqual({
+      success: false,
+      content: 'Error: "motion" is the current claw. Omit the claw parameter to access your own files.',
+    });
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['null', null, 'object'],
+    ['number', 7, 'number'],
+    ['array', ['motion'], 'object'],
+    ['object', { id: 'motion' }, 'object'],
+  ])('Phase 2281 B-M07：直接调用拒绝非字符串 claw（%s）', async (_label, claw, type) => {
+    const spy = vi.spyOn(readTool, 'execute');
+    const tool = createCrossClawReadTool({ topology: mockTopology, crossTargetAccess });
+    const result = await tool.execute({ path: 'test.txt', claw }, makeBaseCtx());
+    expect(result).toEqual({
+      success: false,
+      content: `Invalid input for tool 'read': Field "claw" should be string, got ${type}`,
+    });
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('resolve 失败 → emit audit + 返回错误', async () => {
@@ -248,8 +277,10 @@ describe('createCrossClawReadTool', () => {
     });
     const result = await tool.execute({ path: 'x.md', claw: 'claw1' }, ctx);
     expect(result.success).toBe(false);
-    expect(result.content).not.toContain('Error: claw "claw1" not found.');
-    expect(result.content).toContain('Error accessing claw');
+    expect(result).toEqual({
+      success: false,
+      content: 'Error: Could not access claw "claw1". Cause: "file not found: x.md"',
+    });
     expect(auditSpy).toHaveBeenCalledWith(
       CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_RESOLVE_FAILED,
       expect.any(String),
