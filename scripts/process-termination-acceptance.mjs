@@ -2686,14 +2686,21 @@ function verifyWorkspaceFixtureEvidence(root, run, errors) {
       const deliveryPath = path.join(evidenceDir, `${fixtureId}-delivery.jsonl`);
       try {
         const delivery = readJsonLines(deliveryPath);
-        const archive = delivery.find(item => item.action === 'archive' && item.outcome === 'durable');
-        const retention = delivery.find(item => item.action === 'retention' && item.outcome === 'ok');
-        const removed = delivery.find(item => item.action === 'remove_source' && item.outcome === 'removed');
-        if (!archive || !retention || !removed) {
-          errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger incomplete` });
+        const archiveIndex = delivery.findIndex(item => item.action === 'archive' && item.outcome === 'durable');
+        const retentionIndex = delivery.findIndex(item => item.action === 'retention' && item.outcome === 'ok');
+        const removedIndex = delivery.findIndex(item => item.action === 'remove_source' && item.outcome === 'removed');
+        if (archiveIndex < 0 || retentionIndex <= archiveIndex || removedIndex <= retentionIndex
+          || removedIndex !== delivery.length - 1) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger order incomplete` });
         }
         if (delivery.some(item => isRecordValue(item) && item.error !== undefined)) {
           errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger contains errors` });
+        }
+        const lastDelivery = delivery.at(-1);
+        if (typeof report.closedAt === 'string' && isRecordValue(lastDelivery)
+          && typeof lastDelivery.recordedAt === 'string'
+          && report.closedAt < lastDelivery.recordedAt) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: final report predates the delivery` });
         }
       } catch (error) {
         errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger unreadable`, cause: encodeError(error) });
