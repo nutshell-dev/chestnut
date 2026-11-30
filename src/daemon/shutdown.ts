@@ -44,8 +44,9 @@ export interface ShutdownPersistenceObservation {
   readonly retentionFailures?: readonly string[];
 }
 
-export interface ShutdownRetireObservation {
-  readonly kind: 'not_registered' | 'completed' | 'threw';
+export interface ShutdownExitObservation {
+  /** Phase 2280 E05: exit publication replaces live-process retirement. */
+  readonly kind: 'pending' | 'not_registered' | 'completed' | 'threw';
   readonly result?: string;
   readonly error?: string;
 }
@@ -79,7 +80,7 @@ export interface ShutdownResult {
   readonly summary: DaemonShutdownSummary;
   readonly writes: readonly ShutdownAuditWrite[];
   readonly finalWrite: ShutdownAuditWrite;
-  readonly retire: ShutdownRetireObservation;
+  readonly exit: ShutdownExitObservation;
   readonly auditDispose: AuditDisposeOutcome | { readonly kind: 'threw'; readonly error: unknown };
 }
 
@@ -98,7 +99,11 @@ interface ShutdownCoordinatorDeps {
   readonly instances: Pick<Instances, 'requestDispose' | 'dispose' | 'auditWriter'>;
   readonly driver: () => DriverHandle | null;
   readonly generation: string | null;
-  readonly retire: () => unknown;
+  readonly exit: (snapshot: {
+    readonly firstCause: string;
+    readonly requestedAt: string;
+    readonly pending: readonly string[];
+  }) => Promise<unknown>;
   readonly reportError?: (message: string) => void;
   readonly shutdownId?: string;
 }
@@ -212,6 +217,8 @@ export function createShutdownCoordinator(deps: ShutdownCoordinatorDeps): Shutdo
   let sessionRequestFailed = false;
   let latestResult: ShutdownResult | null = null;
   let settled = false;
+  let exitObservation: ShutdownExitObservation = { kind: 'pending' };
+  let exitPromise: Promise<void> | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let resolveCompletion!: (result: ShutdownResult) => void;
   const completion = new Promise<ShutdownResult>(resolve => { resolveCompletion = resolve; });
@@ -376,22 +383,7 @@ export function createShutdownCoordinator(deps: ShutdownCoordinatorDeps): Shutdo
       `summary=${JSON.stringify(finalSummary)}`,
     );
 
-    let retire: ShutdownRetireObservation;
-    try {
-      const result = deps.retire();
-      retire = result === undefined
-        ? { kind: 'not_registered' }
-        : { kind: 'completed', result: formatUnknown(result) };
-    } catch (error) {
-      retire = { kind: 'threw', error: formatErr(error) };
-      safeWrite(
-        'retire_generation',
-        DAEMON_AUDIT_EVENTS.CLEANUP_PID_FAILED,
-        'context=retire_generation',
-        `shutdown_id=${finalSummary.shutdownId}`,
-        `reason=${formatErr(error)}`,
-      );
-    }
+
 
     let auditDispose: ShutdownResult['auditDispose'];
     try {
@@ -401,7 +393,7 @@ export function createShutdownCoordinator(deps: ShutdownCoordinatorDeps): Shutdo
       auditDispose = { kind: 'threw', error };
       reportError(`[daemon] audit flush failed before exit: ${formatErr(error)}`);
     }
-    latestResult = { summary: finalSummary, writes: [...writes], finalWrite, retire, auditDispose };
+    latestResult = { summary: finalSummary, writes: [...writes], finalWrite, exit: exitObservation, auditDispose };
     resolveCompletion(latestResult);
     return latestResult;
   }
@@ -417,6 +409,7 @@ export function createShutdownCoordinator(deps: ShutdownCoordinatorDeps): Shutdo
   }
 
   async function compose(): Promise<CompositionObservation> {
+    if (exitPromise !== null) await exitPromise;
     const driver = await (async (): Promise<ShutdownDriverObservation> => {
       if (!driverHandle) return driverObservation ?? notStartedDriver();
       try {
@@ -565,6 +558,29 @@ export function createShutdownCoordinator(deps: ShutdownCoordinatorDeps): Shutdo
         failures: [{ stage: 'session:request', error: 'request or completion failed; see coordinator failures' }],
       };
     }
+
+    const requestedSummary = summary('in_progress');
+    exitPromise = (async () => {
+      try {
+        const result = await deps.exit({
+          firstCause: requestedSummary.firstCause,
+          requestedAt: requestedSummary.requestedAt,
+          pending: [...requestedSummary.pending],
+        });
+        exitObservation = result === undefined
+          ? { kind: 'not_registered' }
+          : { kind: 'completed', result: formatUnknown(result) };
+      } catch (error) {
+        exitObservation = { kind: 'threw', error: formatErr(error) };
+        safeWrite(
+          'exit_publication',
+          DAEMON_AUDIT_EVENTS.CLEANUP_PID_FAILED,
+          'context=exit_publication',
+          `shutdown_id=${shutdownId}`,
+          `reason=${formatErr(error)}`,
+        );
+      }
+    })();
 
     const operation = compose();
     void operation.then(

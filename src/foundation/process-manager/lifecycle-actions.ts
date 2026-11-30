@@ -16,6 +16,9 @@ import { formatErr } from '../node-utils/index.js';
 import {
   advanceTermination,
   beginTermination,
+  decodeProcessRef,
+  inspectProcessRef,
+  sameProcessRefIdentity,
   spawnDetached,
   type ProcessRef,
   type TerminationCheckpoint,
@@ -25,6 +28,7 @@ import {
 import {
   acquireOperationSession,
   completeOperationSession,
+  inspectOperationChain,
   verifyOperationSession,
   type OperationSessionInput,
 } from './operation-session.js';
@@ -73,6 +77,7 @@ import {
   type LifecycleReceiptPayload,
   type LifecycleStopResult,
 } from './operation-types.js';
+import type { GoneEvidence } from './operation-authority.js';
 import {
   activateGeneration,
   commitSpawning,
@@ -85,11 +90,16 @@ import {
   newProcessGeneration,
   prepareGeneration,
   PROCESS_GENERATION_ENV,
+  hasStopIntentForGeneration,
   retireGeneration,
   updateActiveBusinessFact,
   writeChildPid,
+  writeFailureFact,
+  writeStopIntent,
 } from './generation.js';
 import { captureProcessFactRef, decodeProcessFact, observeProcessFact } from './process-facts.js';
+import { readChildExits } from './child-exit.js';
+import { PROCESS_MANAGER_AUDIT_EVENTS } from './audit-events.js';
 import { getArrivalsDir, getOperationsDir, getRunIntentPath } from './paths.js';
 import { DAEMON_SHUTDOWN_GRACE_MS, PROCESS_STOP_POLL_INTERVAL_MS, SIGKILL_DEAD_VERIFY_GRACE_MS } from './constants.js';
 import type { DaemonDir, ProcessManagerContext } from './types.js';
@@ -119,6 +129,37 @@ type IntentRead =
   | { readonly kind: 'unknown'; readonly evidenceId: string; readonly cause: unknown };
 
 type ReceiptDraft = Omit<LifecycleReceiptPayload, 'requestId' | 'actionKind'>;
+
+/**
+ * Blocked receipts for provably pre-effect validation failures are terminal:
+ * nothing was written or signalled, so the claim is completed to unlock the next
+ * request. Partial-effect or unknown outcomes stay blocked.
+ */
+const PRE_EFFECT_TERMINAL_PREFIXES: readonly string[] = [
+  'spawn_in_progress:',
+  'spawn_active_owner:',
+  'spawn_commit_lost:',
+  'spawn_active_malformed',
+  'spawn_spawning_malformed',
+  'spawn_commit_blocked:',
+  'activate_not_spawning:',
+  'activate_pid_missing:',
+  'activate_pid_mismatch:',
+  'activate_spawning_malformed:',
+  'activate_active_malformed:',
+  'fact_no_active:',
+  'fact_generation_not_active:',
+  'fact_generation_moved:',
+  'fact_active_malformed:',
+  'fact_pid_missing:',
+  'fact_pid_mismatch:',
+  'fact_malformed:',
+  'stop_self_target:',
+];
+
+function isPreEffectTerminal(evidenceId: string): boolean {
+  return PRE_EFFECT_TERMINAL_PREFIXES.some(prefix => evidenceId.startsWith(prefix));
+}
 
 function receipt(
   draft: ReceiptDraft,
@@ -446,6 +487,81 @@ function replayCompletedAction(
   return stored;
 }
 
+export type UnfinishedRecovery =
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'resumed' }
+  | { readonly kind: 'blocked'; readonly evidenceId: string; readonly cause?: unknown };
+
+/**
+ * Complete the latest unfinished operation before any new public mutation.
+ * The original request id and frozen payload are reused; a different actor may
+ * proceed only after the recorded holder is observed gone.
+ */
+export async function recoverUnfinishedOperation(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+  actorRef: string,
+  sourceEvidence: unknown,
+): Promise<UnfinishedRecovery> {
+  const inspection = inspectOperationChain(ctx.fs, daemonDir);
+  if (inspection.kind === 'clear') return { kind: 'clear' };
+  if (inspection.kind === 'blocked') {
+    return { kind: 'blocked', evidenceId: inspection.evidenceId, cause: inspection.cause };
+  }
+  const opsDir = getOperationsDir(daemonDir);
+  const requestRead = readOperationRecord(
+    ctx.fs,
+    getOperationRequestPath(opsDir, inspection.requestId),
+  );
+  if (requestRead.kind !== 'ok' || requestRead.record.kind !== 'request'
+    || requestRead.record.action === undefined) {
+    return {
+      kind: 'blocked',
+      evidenceId: `unfinished_request_unreadable:${inspection.requestId}`,
+      ...(requestRead.kind === 'malformed' ? { cause: requestRead.cause } : {}),
+    };
+  }
+  let takeover: GoneEvidence | undefined;
+  if (!sameProcessRefIdentity(inspection.holderActorRef, actorRef)) {
+    const decoded = decodeProcessRef(inspection.holderActorRef);
+    if (decoded.kind !== 'decoded') {
+      return {
+        kind: 'blocked',
+        evidenceId: `unfinished_holder_unverifiable:${inspection.evidenceId}`,
+        cause: decoded.evidence,
+      };
+    }
+    const observation = (ctx.inspectProcessRef ?? inspectProcessRef)(decoded.value);
+    if (observation.kind !== 'gone') {
+      return {
+        kind: 'blocked',
+        evidenceId: `unfinished_holder_not_gone:${inspection.evidenceId}`,
+        cause: new Error(`the unfinished holder is ${observation.kind}`),
+      };
+    }
+    takeover = {
+      kind: 'gone',
+      actorRef: inspection.holderActorRef,
+      evidenceId: `holder_gone:${inspection.evidenceId}`,
+    };
+  }
+  const receipt = await executeLifecycleAction(ctx, daemonDir, {
+    requestId: inspection.requestId,
+    actorRef,
+    sourceEvidence,
+    ...(takeover !== undefined ? { takeover } : {}),
+  }, requestRead.record.action);
+  if (receipt.receiptKind === 'committed' || receipt.receiptKind === 'unchanged'
+    || receipt.receiptKind === 'completed') {
+    return { kind: 'resumed' };
+  }
+  return {
+    kind: 'blocked',
+    evidenceId: receipt.evidenceId,
+    ...(receipt.causeText !== undefined ? { cause: receipt.causeText } : {}),
+  };
+}
+
 // === executeLifecycleAction ===
 
 /**
@@ -560,9 +676,9 @@ export async function executeLifecycleAction(
     ctx, daemonDir, held, sessionInput.actorRef, action, adapters, opsDir, resource,
   );
   const payload = receipt(draft, action.kind, sessionInput.requestId);
-  if (payload.receiptKind === 'pending' || payload.receiptKind === 'blocked') {
-    // No terminal effect set yet; the claim stays open so no later request can
-    // proceed past a possibly-partial external action.
+  if (payload.receiptKind === 'pending') return payload;
+  if (payload.receiptKind === 'blocked' && !isPreEffectTerminal(payload.evidenceId)) {
+    // A possibly-partial external action keeps the claim open.
     return payload;
   }
   return finalizeReceipt(ctx, daemonDir, held, sessionInput.actorRef, action.kind, payload);
@@ -819,10 +935,15 @@ function returnKindOf(step: TerminationStep): OperationStepReturnKind {
   return 'blocked';
 }
 
-function sleepUntil(atMs: number, adapters: LifecycleActionAdapters): Promise<void> {
+function sleepUntil(
+  atMs: number,
+  adapters: LifecycleActionAdapters,
+  ctx: ProcessManagerContext,
+): Promise<void> {
   const now = adapters.now?.() ?? Date.now();
   const delay = Math.max(0, atMs - now);
-  const sleep = adapters.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
+  const sleep = adapters.sleep ?? ctx.sleep
+    ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)));
   return sleep(delay);
 }
 
@@ -861,9 +982,10 @@ async function driveExactStop(
   if (intent.kind === 'unknown') {
     return blockedDraft(`intent_unknown:${intent.evidenceId}`, intent.cause);
   }
+  const requireStopped = action.cause === 'requested_stop';
   if (intent.kind !== 'known'
     || intent.value.revision !== action.intentRevision
-    || intent.value.mode !== 'stopped') {
+    || (requireStopped && intent.value.mode !== 'stopped')) {
     return completedDraft(`stop_stale:${held.requestId}`, { kind: 'stop', result: 'stale' });
   }
   const target = action.generationId;
@@ -877,30 +999,61 @@ async function driveExactStop(
   if (active.status === 'malformed') {
     return blockedDraft(`stop_active_malformed:${target}`, active.cause);
   }
-  if (active.status === 'none' || active.record.generation_id !== target) {
+  let source: 'active' | 'spawning';
+  let pidFact: ReturnType<typeof inspectActivePid>;
+  if (active.status === 'ok' && active.record.generation_id === target) {
+    source = 'active';
+    pidFact = inspectActivePid(ctx, daemonDir);
+  } else {
     const spawning = inspectSpawning(ctx, daemonDir);
     if (spawning.status === 'malformed') {
       return blockedDraft(`stop_spawning_malformed:${target}`, spawning.cause);
     }
-    if (spawning.status === 'ok' && spawning.record.generation_id === target) {
-      // A not-yet-arrived generation owns no process; never signal a sibling.
+    if (spawning.status !== 'ok' || spawning.record.generation_id !== target) {
+      return completedDraft(
+        `stop_no_current_generation:${target}`,
+        { kind: 'stop', result: 'no_current_generation' },
+      );
+    }
+    const spawningPid = inspectSpawningPid(ctx, daemonDir);
+    if (spawningPid.status === 'malformed') {
+      return blockedDraft(`stop_pid_malformed:${target}`, spawningPid.cause);
+    }
+    if (spawningPid.status === 'none') {
+      // A not-yet-arrived generation owns no process. Record the immutable stop
+      // intent so the parent's spawn barrier aborts this exact generation; a
+      // sibling generation is never signalled.
+      const marker = writeStopIntent(ctx, daemonDir, held.requestId, target, 'spawning');
+      if (marker.kind !== 'written') {
+        return blockedDraft(
+          `stop_intent_write_${marker.kind}:${target}`,
+          'cause' in marker ? marker.cause : marker,
+        );
+      }
       return completedDraft(`stop_not_started:${target}`, { kind: 'stop', result: 'not_started' });
     }
-    return completedDraft(
-      `stop_no_current_generation:${target}`,
-      { kind: 'stop', result: 'no_current_generation' },
-    );
+    source = 'spawning';
+    pidFact = spawningPid;
   }
-
-  const pidFact = inspectActivePid(ctx, daemonDir);
   if (pidFact.status !== 'ok' || pidFact.record.generation_id !== target) {
     return blockedDraft(
       `stop_pid_missing:${target}`,
-      pidFact.status === 'malformed' ? pidFact.cause : 'active pid fact is missing or mismatched',
+      pidFact.status === 'malformed'
+        ? pidFact.cause
+        : `${source} pid fact is missing or mismatched`,
     );
   }
   const decoded = decodeProcessFact(pidFact.record);
   const targetRef = decoded.kind === 'decoded' ? decoded.value : null;
+  if (pidFact.record.pid === process.pid
+    && adapters.begin === undefined && adapters.advance === undefined
+    && ctx.beginTermination === undefined && ctx.advanceTermination === undefined) {
+    // Never signal the owner process itself through the real L1 path.
+    return blockedDraft(
+      `stop_self_target:${target}`,
+      new Error('refusing to signal the current process as a termination target'),
+    );
+  }
 
   const attemptId = 'attempt-1';
   const targetPath = getOperationTargetPath(opsDir, held.requestId, target, attemptId);
@@ -919,7 +1072,7 @@ async function driveExactStop(
       resource,
       targetRef: targetRef ?? LEGACY_REF_UNREADABLE,
       targetGenerationId: target,
-      ownership: { kind: 'owned', evidenceId: `active:${target}` },
+      ownership: { kind: 'owned', evidenceId: `${source}:${target}` },
       authorization: { decision: 'allowed', evidenceId: `authorization:${target}` },
       createdAt: new Date().toISOString(),
     };
@@ -951,7 +1104,26 @@ async function driveExactStop(
     const result: LifecycleStopResult = targetOutcome === 'gone' || targetOutcome === 'still_alive'
       ? targetOutcome
       : 'unknown';
-    return completedDraft(`stop_final:${held.requestId}`, { kind: 'stop', result });
+    if (result === 'gone' && action.cause !== 'failed_start') {
+      const retireBlocked = retireGoneGeneration(ctx, daemonDir, target);
+      if (retireBlocked !== undefined) return retireBlocked;
+    }
+    ctx.audit.write(
+      result === 'gone'
+        ? PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_STOPPED
+        : PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_STOP_FAILED,
+      `daemon_dir=${daemonDir}`,
+      `pid=${pidFact.record.pid}`,
+      `via=${result === 'gone' ? 'confirmed_gone' : result}`,
+      `from=${source}`,
+      `child_exit_facts=${exitFactCount(ctx, daemonDir, target)}`,
+    );
+    return completedDraft(`stop_final:${held.requestId}`, {
+      kind: 'stop',
+      result,
+      pid: pidFact.record.pid,
+      ...(result === 'gone' ? { via: 'confirmed_gone' as const } : {}),
+    });
   }
   if (targetRef === null) {
     const blockedFinal: OperationFinalRecord = finalRecordOf(held, resource, target, 'unknown', 0);
@@ -962,8 +1134,8 @@ async function driveExactStop(
     return completedDraft(`stop_identity_unavailable:${target}`, { kind: 'stop', result: 'unknown' });
   }
 
-  const begin = adapters.begin ?? beginTermination;
-  const advance = adapters.advance ?? advanceTermination;
+  const begin = adapters.begin ?? ctx.beginTermination ?? beginTermination;
+  const advance = adapters.advance ?? ctx.advanceTermination ?? advanceTermination;
   const last = steps.at(-1);
   let previousDigest = last?.digest ?? null;
   let seq = steps.length;
@@ -971,7 +1143,7 @@ async function driveExactStop(
   if (last === undefined) {
     step = begin(targetRef as ProcessRef, timingFrom(adapters));
   } else {
-    const current = sessionStillCurrent(ctx, daemonDir, held, actorRef, action.intentRevision, true);
+    const current = sessionStillCurrent(ctx, daemonDir, held, actorRef, action.intentRevision, requireStopped);
     if (!current.ok) {
       return blockedDraft(`stop_stale_before_recover:${target}`, current.cause);
     }
@@ -1016,7 +1188,26 @@ async function driveExactStop(
       if (finalPublished.kind === 'blocked') {
         return blockedDraft(`stop_final_blocked:${finalPublished.stage}`, finalPublished.cause);
       }
-      return completedDraft(`stop_step:${stepPath}`, { kind: 'stop', result: step.outcome });
+      if (step.outcome === 'gone' && action.cause !== 'failed_start') {
+        const retireBlocked = retireGoneGeneration(ctx, daemonDir, target);
+        if (retireBlocked !== undefined) return retireBlocked;
+      }
+      ctx.audit.write(
+        step.outcome === 'gone'
+          ? PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_STOPPED
+          : PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_STOP_FAILED,
+        `daemon_dir=${daemonDir}`,
+        `pid=${pidFact.record.pid}`,
+        `via=${step.outcome === 'gone' ? 'confirmed_gone' : step.outcome}`,
+        `from=${source}`,
+        `child_exit_facts=${exitFactCount(ctx, daemonDir, target)}`,
+      );
+      return completedDraft(`stop_step:${stepPath}`, {
+        kind: 'stop',
+        result: step.outcome,
+        pid: pidFact.record.pid,
+        ...(step.outcome === 'gone' ? { via: 'confirmed_gone' as const } : {}),
+      });
     }
     if (step.kind === 'blocked') {
       const final = finalRecordOf(held, resource, target, 'unknown', seq);
@@ -1024,10 +1215,18 @@ async function driveExactStop(
       if (finalPublished.kind === 'blocked') {
         return blockedDraft(`stop_final_blocked:${finalPublished.stage}`, finalPublished.cause);
       }
+      ctx.audit.write(
+        PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_STOP_FAILED,
+        `daemon_dir=${daemonDir}`,
+        `pid=${pidFact.record.pid}`,
+        `via=blocked:${step.reason}`,
+        `from=${source}`,
+        `child_exit_facts=${exitFactCount(ctx, daemonDir, target)}`,
+      );
       return completedDraft(`stop_step_blocked:${step.reason}:${stepPath}`, { kind: 'stop', result: 'unknown' });
     }
-    if (step.next.kind === 'wait') await sleepUntil(step.next.atMs, adapters);
-    const current = sessionStillCurrent(ctx, daemonDir, held, actorRef, action.intentRevision, true);
+    if (step.next.kind === 'wait') await sleepUntil(step.next.atMs, adapters, ctx);
+    const current = sessionStillCurrent(ctx, daemonDir, held, actorRef, action.intentRevision, requireStopped);
     if (!current.ok) {
       return blockedDraft(`stop_stale_before_signal:${target}:${seq}`, current.cause);
     }
@@ -1039,6 +1238,48 @@ async function driveExactStop(
     return blockedDraft(`stop_final_blocked:${exhaustedPublished.stage}`, exhaustedPublished.cause);
   }
   return completedDraft(`stop_budget_exhausted:${target}`, { kind: 'stop', result: 'unknown' });
+}
+
+/**
+ * Retire the frozen generation at whichever owned slot currently holds its
+ * exact id. Relocation between spawning and active is tolerated; a different
+ * generation is never touched.
+ */
+function retireGoneGeneration(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+  target: string,
+): ReceiptDraft | undefined {
+  if (ctx.fs.existsSync(getRetiredDirFor(daemonDir, target))) return undefined;
+  const activeNow = inspectActive(ctx, daemonDir);
+  let sourceNow: 'active' | 'spawning' | null = null;
+  if (activeNow.status === 'ok' && activeNow.record.generation_id === target) {
+    sourceNow = 'active';
+  } else {
+    const spawningNow = inspectSpawning(ctx, daemonDir);
+    if (spawningNow.status === 'ok' && spawningNow.record.generation_id === target) {
+      sourceNow = 'spawning';
+    }
+  }
+  if (sourceNow === null) return undefined;
+  const retired = retireGeneration(ctx, daemonDir, { generationId: target }, 'stopped', sourceNow);
+  if (retired.kind === 'retired' || retired.kind === 'no_generation'
+    || retired.kind === 'collision') {
+    return undefined;
+  }
+  return blockedDraft(
+    `stop_retire_${retired.kind}:${target}`,
+    'cause' in retired ? retired.cause : retired.record,
+  );
+}
+
+function exitFactCount(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+  generationId: string,
+): string {
+  const read = readChildExits(ctx, daemonDir, generationId);
+  return read.kind === 'ok' ? String(read.facts.length) : 'unknown';
 }
 
 function finalRecordOf(
@@ -1215,6 +1456,12 @@ async function driveSpawn(
   }
   prepareGeneration(ctx, record);
   const commit = commitSpawning(ctx, record);
+  if (commit.kind === 'foreign_spawning') {
+    return blockedDraft(
+      `spawn_commit_lost:${commit.winner.generation_id}`,
+      new Error('another generation owns the spawning slot'),
+    );
+  }
   if (commit.kind !== 'committed') {
     return blockedDraft(
       `spawn_commit_blocked:${commit.kind}`,
@@ -1227,10 +1474,39 @@ async function driveSpawn(
   );
   if (!prepared.ok) return blockedDraft(prepared.evidenceId ?? 'spawn_prepare_failed', prepared.cause);
 
+  // Spawn barrier: a stop intent bound to this exact generation aborts before
+  // the OS spawn; the generation is retired with its failure fact retained.
+  if (hasStopIntentForGeneration(ctx, daemonDir, record.generation_id)) {
+    const failure = await writeFailureFact(
+      ctx, record, 'stop intent recorded before child spawned',
+    );
+    if (failure.kind !== 'written') {
+      return blockedDraft(
+        `spawn_stop_intent_failure_${failure.kind}:${held.requestId}`,
+        'cause' in failure ? failure.cause : failure,
+      );
+    }
+    const retired = retireGeneration(
+      ctx, daemonDir, { generationId: record.generation_id }, 'stopped', 'spawning',
+    );
+    if (retired.kind !== 'retired' && retired.kind !== 'no_generation'
+      && retired.kind !== 'collision') {
+      return blockedDraft(
+        `spawn_stop_intent_retire_${retired.kind}:${held.requestId}`,
+        'cause' in retired ? retired.cause : retired,
+      );
+    }
+    return completedDraft(`spawn_stop_intent:${held.requestId}`, {
+      kind: 'spawn_skipped',
+      reason: 'stop_intent',
+    });
+  }
+
   const childEnv = {
     ...(action.options.env ?? {}),
     [PROCESS_GENERATION_ENV]: record.generation_id,
   };
+  ctx.fs.ensureDirSync(path.dirname(action.options.logFile));
   let spawnOutcome;
   try {
     spawnOutcome = await (ctx.spawnDetached ?? spawnDetached)(
@@ -1365,6 +1641,10 @@ async function driveActivate(
     return blockedDraft(`activate_pid_missing:${action.generationId}`,
       pidFact.status === 'malformed' ? pidFact.cause : 'spawning pid fact is missing');
   }
+  if (action.pid !== undefined && action.pid !== pidFact.record.pid) {
+    return blockedDraft(`activate_pid_mismatch:${action.generationId}`,
+      new Error('the spawning pid fact does not match the frozen activation pid'));
+  }
   const outcome = activateGeneration(ctx, daemonDir, {
     generationId: action.generationId,
     pid: pidFact.record.pid,
@@ -1441,6 +1721,19 @@ async function driveRetire(
       new Error(`generation is ${observation.kind}; retire requires confirmed gone`),
     );
   }
+  if (action.failureReason !== undefined && source === 'spawning') {
+    const current = inspectSpawning(ctx, daemonDir);
+    if (current.status !== 'ok' || current.record.generation_id !== action.generationId) {
+      return blockedDraft(`retire_failure_source_moved:${action.generationId}`);
+    }
+    const failure = await writeFailureFact(ctx, current.record, action.failureReason);
+    if (failure.kind !== 'written') {
+      return blockedDraft(
+        `retire_failure_fact_${failure.kind}:${action.generationId}`,
+        'cause' in failure ? failure.cause : failure,
+      );
+    }
+  }
   const outcome = retireGeneration(
     ctx, daemonDir, { generationId: action.generationId }, 'confirmed_dead', source,
   );
@@ -1475,7 +1768,10 @@ async function driveUpdateFact(
   if (active.status === 'malformed') {
     return blockedDraft(`fact_active_malformed:${action.generationId}`, active.cause);
   }
-  if (active.status !== 'ok' || active.record.generation_id !== action.generationId) {
+  if (active.status !== 'ok') {
+    return blockedDraft(`fact_no_active:${action.generationId}`);
+  }
+  if (active.record.generation_id !== action.generationId) {
     return blockedDraft(
       `fact_generation_not_active:${action.generationId}`,
       new Error('the frozen generation is not active; a fact never targets another generation'),
@@ -1487,6 +1783,7 @@ async function driveUpdateFact(
       kind: 'fact',
       generationId: action.generationId,
       result: 'already_applied',
+      previousRaw: existingFact.raw,
     });
   }
   if (existingFact.status === 'malformed') {
@@ -1502,6 +1799,10 @@ async function driveUpdateFact(
     return blockedDraft(`fact_pid_missing:${action.generationId}`,
       pidFact.status === 'malformed' ? pidFact.cause : 'active pid fact is missing');
   }
+  if (action.pid !== undefined && action.pid !== pidFact.record.pid) {
+    return blockedDraft(`fact_pid_mismatch:${action.generationId}`,
+      new Error('the active pid fact does not match the frozen update pid'));
+  }
   const outcome = await updateActiveBusinessFact(ctx, daemonDir, {
     generationId: action.generationId,
     pid: pidFact.record.pid,
@@ -1516,6 +1817,7 @@ async function driveUpdateFact(
       kind: 'fact',
       generationId: action.generationId,
       result: 'written',
+      ...(outcome.previousRaw !== undefined ? { previousRaw: outcome.previousRaw } : {}),
     });
   }
   const cause = 'cause' in outcome ? outcome.cause : outcome;

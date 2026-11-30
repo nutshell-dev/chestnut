@@ -2,6 +2,8 @@ import type { FileSystem } from '../fs/index.js';
 import type { ProcessManagerAuditSink } from './audit-sink.js';
 
 import type {
+  advanceTermination as defaultAdvanceTermination,
+  beginTermination as defaultBeginTermination,
   captureOwnedProcessRef as defaultCaptureProcessRef,
   inspectProcessRef as defaultInspectProcessRef,
   kill as defaultKill,
@@ -126,7 +128,15 @@ export type EnsureRunningOutcome =
  * - failed:          失败携带 stage（内部阶段不丢失）与原始错误 evidence
  */
 export type StopProcessOutcome =
-  | { kind: 'stopped'; pid: number; via: 'sigterm' | 'sigkill' | 'already_dead' }
+  | {
+      kind: 'stopped';
+      pid: number;
+      /**
+       * Phase 2280 E05: stepwise L1 termination reports the confirmed outcome
+       * without claiming which signal ended the process (`confirmed_gone`).
+       */
+      via: 'sigterm' | 'sigkill' | 'already_dead' | 'confirmed_gone';
+    }
   | { kind: 'intent_recorded' }
   | { kind: 'not_running' }
   | { kind: 'failed'; stage: StopFailureStage; reason: string; error?: unknown };
@@ -190,6 +200,35 @@ export class ProcessOrphanCleanupError extends Error {
     this.pids = pids;
     this.requestId = recovery.requestId;
     this.recoveryPending = recovery.recoveryPending ?? false;
+  }
+}
+
+/**
+ * Phase 2280 E05: a spawn/stop request needs an established running intent. The
+ * owner never invents a revision or falls back to an implicit start.
+ */
+export class ProcessRunIntentNotRunningError extends Error {
+  constructor(readonly daemonDir: DaemonDir, readonly reason: string) {
+    super(`Process spawn for "${daemonDir}" requires a running run intent: ${reason}`);
+    this.name = 'ProcessRunIntentNotRunningError';
+  }
+}
+
+/**
+ * Phase 2280 E05: an owner action returned a non-terminal receipt. Callers get
+ * the stable evidence id and the original structured cause text.
+ */
+export class ProcessOwnedActionError extends Error {
+  constructor(
+    readonly action: string,
+    readonly evidenceId: string,
+    readonly detail?: unknown,
+  ) {
+    super(
+      `Owner action "${action}" did not complete: ${evidenceId}`
+      + (detail !== undefined ? ` (${String(detail)})` : ''),
+    );
+    this.name = 'ProcessOwnedActionError';
   }
 }
 
@@ -358,6 +397,10 @@ export interface ProcessManagerContext {
   kill?: typeof defaultKill;
   /** Typed persistent-identity termination seam; TERM/KILL scheduling stays in L1. */
   terminateProcessRef?: typeof defaultTerminateProcessRef;
+  /** Phase 2280 E05: stepwise termination seams are fixed at construction. */
+  beginTermination?: typeof defaultBeginTermination;
+  advanceTermination?: typeof defaultAdvanceTermination;
+  sleep?: (ms: number) => Promise<void>;
   /**
    * Phase 2280 B05: owner-disposition seam for executable fixture tests. The
    * production path always selects candidates from PM's own generation records.

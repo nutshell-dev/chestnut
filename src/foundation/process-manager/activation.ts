@@ -13,19 +13,20 @@
  * 均视为成功）。
  */
 import {
-  activateGeneration,
   hasStopIntentForGeneration,
   inspectSpawning,
   inspectSpawningPid,
-  retireGeneration,
   writeBusinessFact,
   writeReadyFact,
   type ProcessGenerationRecord,
 } from './generation.js';
 import type { ProcessManagerContext, DaemonDir } from './types.js';
 import type { ProcessRef, ProcessStartTime } from '../process-exec/index.js';
-import { observeProcessFact } from './process-facts.js';
+import { captureProcessFactRef, observeProcessFact } from './process-facts.js';
 import { readChildArrival } from './child-admission.js';
+import { executeLifecycleAction } from './lifecycle-actions.js';
+import { readRunIntent } from './run-intent.js';
+import { newUuid } from '../node-utils/index.js';
 
 /** 激活失败阶段（typed 分类，与既有 reason 文案并存——caller 不做语义展开）。 */
 export type ChildActivationStage =
@@ -56,11 +57,11 @@ export interface ChildActivationInput {
   /** Opaque current-process identity captured through ProcessExec. */
   readonly processRef?: ProcessRef;
   /**
-   * Phase 2280 B03: explicit admission fact published before business assembly.
-   * When present, activation verifies the immutable arrival instead of trusting
-   * a freshly scanned identity.
+   * Phase 2280 E05: the immutable arrival published before business assembly.
+   * Required: activation verifies this exact arrival instead of trusting a
+   * freshly scanned identity.
    */
-  readonly admission?: { readonly identityDigest: string; readonly evidenceId: string };
+  readonly admission: { readonly identityDigest: string; readonly evidenceId: string };
   /**
    * Phase 1927 Step C：opaque 业务事实（PM 不解析不解释；业务 owner 的
    * ready 伴随事实，如 motion 已消费的 LLM 配置身份摘要）。写于 ready 事实
@@ -103,27 +104,26 @@ export async function activateChildGeneration(
   if (persistedIdentity.kind !== 'alive') {
     return { kind: 'failed', stage: 'start_time_mismatch', reason: 'spawning process identity mismatch' };
   }
-  if (input.admission !== undefined) {
-    const arrival = readChildArrival(ctx, daemonDir, generationId, input.admission.identityDigest);
-    if (arrival.kind !== 'ok') {
-      return {
-        kind: 'failed',
-        stage: 'arrival_missing',
-        reason: `child arrival is not readable: ${arrival.kind === 'malformed' ? String(arrival.cause) : 'missing'}`,
-      };
-    }
-    if (arrival.record.pid !== pid
-      || (input.processRef !== undefined && arrival.record.processRef !== input.processRef)) {
-      return {
-        kind: 'failed',
-        stage: 'arrival_mismatch',
-        reason: 'child arrival identity does not match activation',
-      };
-    }
+  const arrival = readChildArrival(ctx, daemonDir, generationId, input.admission.identityDigest);
+  if (arrival.kind !== 'ok') {
+    return {
+      kind: 'failed',
+      stage: 'arrival_missing',
+      reason: `child arrival is not readable: ${arrival.kind === 'malformed' ? String(arrival.cause) : 'missing'}`,
+    };
+  }
+  if (arrival.record.pid !== pid
+    || (input.processRef !== undefined && arrival.record.processRef !== input.processRef)) {
+    return {
+      kind: 'failed',
+      stage: 'arrival_mismatch',
+      reason: 'child arrival identity does not match activation',
+    };
   }
   // Step F barrier：child 在写 ready / activate 前检查是否有绑定本 generation 的 stop intent。
+  // Phase 2280 E05: the child never retires its own live generation; the PM
+  // disposer retires after L1 confirms gone.
   if (hasStopIntentForGeneration(ctx, daemonDir, generationId)) {
-    retireGeneration(ctx, daemonDir, { generationId }, 'stopped', 'spawning');
     return { kind: 'failed', stage: 'stop_intent', reason: 'stop intent recorded before activation' };
   }
   // Phase 1927 Step C：opaque 业务事实先于 ready 写入（ready 可见 ⇒ 事实存在）
@@ -137,13 +137,36 @@ export async function activateChildGeneration(
   if (ready.kind !== 'written') {
     return { kind: 'failed', stage: 'ready_write_failed', reason: `ready fact write failed: ${ready.kind}` };
   }
-  const activation = activateGeneration(ctx, daemonDir, {
-    generationId,
-    pid,
-    ...(input.processRef !== undefined ? { processRef: input.processRef } : {}),
-  });
-  if (activation.kind === 'activated' || activation.kind === 'already_active') {
-    return { kind: 'activated', record: activation.record };
+  const intent = readRunIntent(ctx, daemonDir);
+  if (intent.kind !== 'known' || intent.value.mode !== 'running') {
+    return {
+      kind: 'failed',
+      stage: 'activate_failed',
+      reason: intent.kind === 'unknown'
+        ? `run intent is unknown: ${intent.evidenceId}`
+        : 'run intent is not running',
+    };
   }
-  return { kind: 'failed', stage: 'activate_failed', reason: `generation activation failed: ${activation.kind}` };
+  const actor = captureProcessFactRef(ctx, process.pid);
+  if (actor.kind !== 'captured') {
+    return { kind: 'failed', stage: 'activate_failed', reason: 'process identity unavailable' };
+  }
+  const activation = await executeLifecycleAction(ctx, daemonDir, {
+    requestId: newUuid(),
+    actorRef: actor.value,
+    sourceEvidence: { caller: 'activateChildGeneration' },
+  }, {
+    kind: 'activate',
+    generationId,
+    intentRevision: intent.value.revision,
+    pid,
+  });
+  if (activation.receiptKind === 'completed' && activation.outcome?.kind === 'activate') {
+    return { kind: 'activated', record: spawning.record };
+  }
+  return {
+    kind: 'failed',
+    stage: 'activate_failed',
+    reason: `generation activation failed: ${activation.evidenceId}`,
+  };
 }

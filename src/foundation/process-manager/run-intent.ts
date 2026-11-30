@@ -8,33 +8,19 @@
  * re-read inside the held claim and the write happens before the claim is
  * completed. A stopped intent is never overwritten by background ensure.
  */
-import * as path from 'node:path';
 import { isFileNotFound } from '../fs/index.js';
 import { newUuid } from '../node-utils/index.js';
+import { captureProcessFactRef } from './process-facts.js';
 import {
-  claimOperation,
-  completeOperation,
-  type OperationAuthority,
-} from './operation-authority.js';
-import {
-  digestOperationRecord,
-  getOperationCompletionPath,
-  readOperationRecord,
-} from './operation-records.js';
-import { inspectActive } from './generation.js';
-import { getOperationsDir, getRunIntentPath } from './paths.js';
-import { stopProcess } from './stop.js';
+  executeLifecycleAction,
+  recoverUnfinishedOperation,
+  type LifecycleReceipt,
+} from './lifecycle-actions.js';
+import { getRunIntentPath } from './paths.js';
 import type { DaemonDir, ProcessManagerContext, StopProcessOutcome } from './types.js';
 
 const RUN_INTENT_VERSION = 1;
 const RUN_INTENT_KIND = 'run_intent';
-const MAX_COMMIT_ATTEMPTS = 5;
-const RUN_INTENT_ACTOR = `pm-run-intent:${process.pid}`;
-/**
- * The claim sequence is one durable intent stream, not one caller request: the
- * completion of seq N is cited by the new request that publishes seq N+1.
- */
-const RUN_INTENT_CLAIM_REQUEST_ID = 'run-intent';
 
 export type RunMode = 'running' | 'stopped';
 
@@ -77,6 +63,9 @@ export type OperationReceipt =
       readonly kind: 'pending' | 'blocked';
       readonly requestId: string;
       readonly evidenceId: string;
+      /** Phase 2280 E05: an already-visible intent the caller may inspect. */
+      readonly visibleIntent?: RunIntent;
+      readonly cause?: unknown;
     };
 
 export interface RunIntentCondition {
@@ -128,62 +117,77 @@ export function readRunIntent(ctx: ProcessManagerContext, daemonDir: DaemonDir):
   };
 }
 
-function nextClaimSequence(
+const RUN_INTENT_SOURCE = 'pm-run-intent';
+
+function captureActorRef(
   ctx: ProcessManagerContext,
-  opsDir: string,
-): { kind: 'ok'; sequence: number } | { kind: 'unknown'; evidenceId: string } {
-  let entries;
-  try {
-    entries = ctx.fs.listSync(`${opsDir}/claims`, { includeDirs: false });
-  } catch (error) {
-    // silent: an absent claims directory means this is the first operation.
-    if (isFileNotFound(error)) return { kind: 'ok', sequence: 1 };
-    return { kind: 'unknown', evidenceId: `claims:${opsDir}` };
-  }
-  let max = 0;
-  for (const entry of entries) {
-    const match = /^([1-9][0-9]*)\.json$/.exec(entry.name);
-    if (!match) return { kind: 'unknown', evidenceId: `claims-entry:${entry.name}` };
-    max = Math.max(max, Number(match[1]));
-  }
-  return { kind: 'ok', sequence: max + 1 };
+): { readonly kind: 'ok'; readonly value: string } | { readonly kind: 'blocked' } {
+  const captured = captureProcessFactRef(ctx, process.pid);
+  return captured.kind === 'captured'
+    ? { kind: 'ok', value: captured.value }
+    : { kind: 'blocked' };
 }
 
-function previousCompletionDigest(
-  ctx: ProcessManagerContext,
-  opsDir: string,
-  sequence: number,
-): { kind: 'ok'; digest: string | null } | { kind: 'unknown'; evidenceId: string } {
-  if (sequence === 1) return { kind: 'ok', digest: null };
-  const completionPath = getOperationCompletionPath(opsDir, sequence - 1);
-  const read = readOperationRecord(ctx.fs, completionPath);
-  if (read.kind !== 'ok' || read.record.kind !== 'completion') {
-    return { kind: 'unknown', evidenceId: `completion:${completionPath}` };
-  }
-  return { kind: 'ok', digest: digestOperationRecord(read.content) };
+function visibleIntent(receipt: LifecycleReceipt): RunIntent | undefined {
+  if (receipt.intent === undefined) return undefined;
+  return {
+    revision: receipt.intent.revision,
+    mode: receipt.intent.mode,
+    requestId: receipt.intent.requestId,
+  };
 }
 
-function completeClaim(
-  ctx: ProcessManagerContext,
-  opsDir: string,
-  authority: OperationAuthority,
-  evidenceId: string,
-): void {
-  completeOperation(ctx.fs, opsDir, {
-    authority,
-    actorRef: RUN_INTENT_ACTOR,
+function mapIntentReceipt(receipt: LifecycleReceipt): OperationReceipt {
+  if (receipt.receiptKind === 'committed' && receipt.intent !== undefined) {
+    return {
+      kind: 'committed',
+      requestId: receipt.requestId,
+      intent: {
+        revision: receipt.intent.revision,
+        mode: receipt.intent.mode,
+        requestId: receipt.intent.requestId,
+      },
+      targetGenerationId: receipt.intent.targetGenerationId,
+      evidenceId: receipt.evidenceId,
+    };
+  }
+  if (receipt.receiptKind === 'unchanged' && receipt.intent !== undefined) {
+    return {
+      kind: 'unchanged',
+      requestId: receipt.requestId,
+      intent: {
+        kind: 'known',
+        value: {
+          revision: receipt.intent.revision,
+          mode: receipt.intent.mode,
+          requestId: receipt.intent.requestId,
+        },
+      },
+      evidenceId: receipt.evidenceId,
+    };
+  }
+  return {
+    kind: receipt.receiptKind === 'pending' ? 'pending' : 'blocked',
+    requestId: receipt.requestId,
+    evidenceId: receipt.evidenceId,
+    ...(receipt.intent !== undefined ? { visibleIntent: visibleIntent(receipt) } : {}),
+    ...(receipt.causeText !== undefined ? { cause: receipt.causeText } : {}),
+  };
+}
+
+function blockedReceipt(requestId: string, evidenceId: string, cause?: unknown): OperationReceipt {
+  return {
+    kind: 'blocked',
+    requestId,
     evidenceId,
-  });
-}
-
-function blocked(receiptRequestId: string, evidenceId: string): OperationReceipt {
-  return { kind: 'blocked', requestId: receiptRequestId, evidenceId };
+    ...(cause !== undefined ? { cause } : {}),
+  };
 }
 
 /**
- * Commit an explicit run-mode request. `onlyIf: never_requested` is evaluated
- * inside the held claim; a failed condition returns unchanged without bumping
- * the revision. Unknown intent and unknown claim state block the request.
+ * Commit an explicit run-mode request through the owner session. Any unfinished
+ * operation is completed from its original facts first; committed is returned
+ * only when the intent projection and the operation completion are both durable.
  */
 export async function requestRunMode(
   ctx: ProcessManagerContext,
@@ -191,75 +195,31 @@ export async function requestRunMode(
   mode: RunMode,
   condition?: RunIntentCondition,
 ): Promise<OperationReceipt> {
-  const opsDir = getOperationsDir(daemonDir);
   const requestId = newUuid();
-  for (let attempt = 0; attempt < MAX_COMMIT_ATTEMPTS; attempt += 1) {
-    const sequence = nextClaimSequence(ctx, opsDir);
-    if (sequence.kind === 'unknown') return blocked(requestId, sequence.evidenceId);
-    const previous = previousCompletionDigest(ctx, opsDir, sequence.sequence);
-    if (previous.kind === 'unknown') return blocked(requestId, previous.evidenceId);
-
-    const claim = claimOperation(ctx.fs, opsDir, {
-      requestId: RUN_INTENT_CLAIM_REQUEST_ID,
-      sequence: sequence.sequence,
-      actorRef: RUN_INTENT_ACTOR,
-      previousCompletionDigest: previous.digest,
-    });
-    if (claim.kind === 'blocked') {
-      return blocked(requestId, `claim_blocked:${claim.stage}`);
-    }
-    if (claim.kind === 'lost') continue;
-
-    const intent = readRunIntent(ctx, daemonDir);
-    if (intent.kind === 'unknown') {
-      completeClaim(ctx, opsDir, claim.authority, `intent_unknown:${intent.evidenceId}`);
-      return blocked(requestId, intent.evidenceId);
-    }
-    if (condition?.onlyIf === 'never_requested' && intent.kind !== 'never_requested') {
-      completeClaim(ctx, opsDir, claim.authority, 'condition_not_met');
-      return {
-        kind: 'unchanged',
-        requestId,
-        intent,
-        evidenceId: `intent:${getRunIntentPath(daemonDir)}`,
-      };
-    }
-
-    const active = inspectActive(ctx, daemonDir);
-    const targetGenerationId = active.status === 'ok' ? active.record.generation_id : null;
-    const revision = intent.kind === 'known' ? intent.value.revision + 1 : 1;
-    const record: RunIntentRecord = {
-      schema_version: RUN_INTENT_VERSION,
-      kind: RUN_INTENT_KIND,
-      revision,
-      mode,
-      request_id: requestId,
-      target_generation_id: targetGenerationId,
-      updated_at: new Date().toISOString(),
-    };
-    let write;
-    try {
-      ctx.fs.ensureDirSync(path.dirname(getRunIntentPath(daemonDir)));
-      write = ctx.fs.writeAtomicSync(getRunIntentPath(daemonDir), JSON.stringify(record, null, 2));
-    } catch (error) {
-      // silent: the intent write failure is surfaced as a blocked receipt with
-      // its evidence; the claim is completed so a later request is not stuck.
-      completeClaim(ctx, opsDir, claim.authority, `intent_write_failed:${revision}`);
-      return blocked(requestId, `intent_write_failed:${String(error)}`);
-    }
-    completeClaim(ctx, opsDir, claim.authority, `intent_committed:${revision}`);
-    const value: RunIntent = { revision, mode, requestId };
-    return {
-      kind: 'committed',
-      requestId,
-      intent: value,
-      targetGenerationId,
-      evidenceId: write.kind === 'durable'
-        ? `intent:${getRunIntentPath(daemonDir)}:${revision}`
-        : `intent_durability_unknown:${getRunIntentPath(daemonDir)}:${revision}`,
-    };
+  const actor = captureActorRef(ctx);
+  if (actor.kind === 'blocked') {
+    return blockedReceipt(requestId, 'actor_ref_unavailable');
   }
-  return { kind: 'pending', requestId, evidenceId: 'claim_retries_exhausted' };
+  const recovery = await recoverUnfinishedOperation(ctx, daemonDir, actor.value, {
+    caller: RUN_INTENT_SOURCE,
+  });
+  if (recovery.kind === 'blocked') {
+    return blockedReceipt(
+      requestId,
+      `unfinished_operation:${recovery.evidenceId}`,
+      recovery.cause,
+    );
+  }
+  const receipt = await executeLifecycleAction(ctx, daemonDir, {
+    requestId,
+    actorRef: actor.value,
+    sourceEvidence: { caller: RUN_INTENT_SOURCE },
+  }, {
+    kind: 'set_intent',
+    mode,
+    ...(condition?.onlyIf === 'never_requested' ? { onlyIf: 'never_requested' } : {}),
+  });
+  return mapIntentReceipt(receipt);
 }
 
 export interface StopGenerationTarget {
@@ -270,29 +230,76 @@ export interface StopGenerationTarget {
 
 /**
  * Stop only the generation and intent revision the caller observed. A stale
- * stop never signals a newer generation, even when the generation id matches
- * but the intent revision has advanced.
+ * stop never signals a newer generation, and a null target is expressed by the
+ * caller not issuing this action at all. All effects run inside the owner
+ * session after the original operation (if any) is recovered.
  */
 export async function stopGeneration(
   ctx: ProcessManagerContext,
   daemonDir: DaemonDir,
   target: StopGenerationTarget,
 ): Promise<StopProcessOutcome> {
-  const intent = readRunIntent(ctx, daemonDir);
-  if (intent.kind !== 'known' || intent.value.revision !== target.expectedIntentRevision) {
+  const actor = captureActorRef(ctx);
+  if (actor.kind === 'blocked') {
     return {
       kind: 'failed',
       stage: 'target_lookup',
-      reason: 'stop request is stale: intent revision changed or is unknown',
+      reason: 'cannot capture an opaque process identity for the stop request',
     };
   }
-  const active = inspectActive(ctx, daemonDir);
-  if (active.status === 'ok' && active.record.generation_id !== target.expectedGeneration) {
+  const recovery = await recoverUnfinishedOperation(ctx, daemonDir, actor.value, {
+    caller: `${RUN_INTENT_SOURCE}:stop`,
+  });
+  if (recovery.kind === 'blocked') {
     return {
       kind: 'failed',
       stage: 'target_lookup',
-      reason: 'stop request is stale: active generation changed',
+      reason: `unfinished operation recovery blocked: ${recovery.evidenceId}`,
+      ...(recovery.cause !== undefined ? { error: recovery.cause } : {}),
     };
   }
-  return stopProcess(ctx, daemonDir);
+  const receipt = await executeLifecycleAction(ctx, daemonDir, {
+    requestId: newUuid(),
+    actorRef: actor.value,
+    sourceEvidence: { caller: `${RUN_INTENT_SOURCE}:stop` },
+  }, {
+    kind: 'stop_generation',
+    generationId: target.expectedGeneration,
+    intentRevision: target.expectedIntentRevision,
+    cause: target.cause,
+  });
+  if (receipt.receiptKind === 'completed' && receipt.outcome?.kind === 'stop') {
+    const outcome = receipt.outcome;
+    if (outcome.result === 'gone' && outcome.pid !== undefined) {
+      return { kind: 'stopped', pid: outcome.pid, via: outcome.via ?? 'confirmed_gone' };
+    }
+    if (outcome.result === 'already_gone' || outcome.result === 'no_target'
+      || outcome.result === 'no_current_generation') {
+      return { kind: 'not_running' };
+    }
+    if (outcome.result === 'not_started') {
+      // The immutable stop intent is durable; the parent's spawn barrier aborts
+      // this exact generation before a child exists.
+      return { kind: 'intent_recorded' };
+    }
+    if (outcome.result === 'still_alive') {
+      return {
+        kind: 'failed',
+        stage: 'survived_sigkill',
+        reason: 'the frozen generation survived termination',
+      };
+    }
+    return {
+      kind: 'failed',
+      stage: 'target_lookup',
+      reason: `stop did not complete (${outcome.result})`,
+      ...(receipt.causeText !== undefined ? { error: receipt.causeText } : {}),
+    };
+  }
+  return {
+    kind: 'failed',
+    stage: 'target_lookup',
+    reason: `stop blocked: ${receipt.evidenceId}`,
+    ...(receipt.causeText !== undefined ? { error: receipt.causeText } : {}),
+  };
 }

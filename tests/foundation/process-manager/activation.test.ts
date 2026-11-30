@@ -33,6 +33,7 @@ import { registerChildArrival } from '../../../src/foundation/process-manager/ch
 import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+import { seedOwnerIntent } from '../../helpers/process-owner.js';
 
 describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）', () => {
   let tempDir: string;
@@ -49,6 +50,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
     daemonDir = testClawDaemonDir(tempDir, 'gen-a');
     ({ audit } = makeAudit());
     ctx = installLegacyProcessRefInspector({ fs: nodeFs, audit, getProcessStartTime: () => undefined });
+    seedOwnerIntent(ctx, daemonDir, 'running');
   });
 
   afterEach(async () => {
@@ -70,12 +72,24 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
     return nodeFs.existsSync(absPath);
   }
 
+  async function admit(generationId: string, pid = CHILD_PID) {
+    const registered = await registerChildArrival(ctx, daemonDir, {
+      generationId,
+      pid,
+      processRef: `test-ref-${generationId}` as unknown as ProcessRef,
+    });
+    expect(registered.kind).toBe('registered');
+    if (registered.kind !== 'registered') throw new Error('test admission failed');
+    return { identityDigest: registered.identityDigest, evidenceId: registered.evidenceId };
+  }
+
   it('happy path：ready 事实 + active 目录 + activated outcome', async () => {
     const record = await makeSpawning();
     const outcome = await activateChildGeneration(ctx, daemonDir, {
       generationId: record.generation_id,
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit(record.generation_id),
     });
 
     expect(outcome).toMatchObject({ kind: 'activated' });
@@ -179,12 +193,14 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: 'gen-stop',
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit('gen-stop'),
     });
     expect(outcome.kind === 'failed' && outcome.stage).toBe('stop_intent');
     expect(outcome.kind === 'failed' && outcome.reason).toBe('stop intent recorded before activation');
-    // spawning 已 retire（目录迁 retired）、active 无该 generation
-    expect(exists(getSpawningDir(daemonDir))).toBe(false);
-    expect(exists(getRetiredDirFor(daemonDir, 'gen-stop'))).toBe(true);
+    // Phase 2280 E05: the child never retires its own live generation; the PM
+    // disposer retires after L1 confirms gone, so the spawning directory stays.
+    expect(exists(getSpawningDir(daemonDir))).toBe(true);
+    expect(exists(getRetiredDirFor(daemonDir, 'gen-stop'))).toBe(false);
     expect(inspectActive(ctx, daemonDir).status).toBe('none');
   });
 
@@ -208,6 +224,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: 'gen-readyfail',
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit('gen-readyfail'),
     });
     expect(outcome.kind === 'failed' && outcome.stage).toBe('ready_write_failed');
     expect(outcome.kind === 'failed' && outcome.reason).toMatch(/ready fact write failed: retryable_failure/);
@@ -219,6 +236,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: 'gen-holder',
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit('gen-holder'),
     });
     expect(holder.kind).toBe('activated');
 
@@ -232,6 +250,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: 'gen-late',
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit('gen-late'),
     });
     expect(outcome.kind === 'failed' && outcome.stage).toBe('activate_failed');
     expect(outcome.kind === 'failed' && outcome.reason).toMatch(/generation activation failed: /);
@@ -243,6 +262,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: 'gen-re',
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit('gen-re'),
     });
     expect(first.kind).toBe('activated');
     const second = await activateChildGeneration(ctx, daemonDir, {
@@ -264,6 +284,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       pid: CHILD_PID,
       startTime: undefined,
       businessFact: '{"opaque":true}',
+      admission: await admit(record.generation_id),
     });
 
     expect(outcome.kind).toBe('activated');
@@ -281,6 +302,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       generationId: record.generation_id,
       pid: CHILD_PID,
       startTime: undefined,
+      admission: await admit(record.generation_id),
     });
 
     expect(outcome.kind).toBe('activated');
@@ -309,6 +331,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       pid: CHILD_PID,
       startTime: undefined,
       businessFact: 'x',
+      admission: await admit(record.generation_id),
     });
     expect(outcome.kind === 'failed' && outcome.stage).toBe('business_fact_write_failed');
     expect(outcome.kind === 'failed' && outcome.reason).toMatch(/business fact write failed: retryable_failure/);
@@ -323,6 +346,7 @@ describe('phase 1873 Step B: activateChildGeneration（PM 协议 capability）',
       pid: CHILD_PID,
       startTime: undefined,
       businessFact: 'mine',
+      admission: await admit(record.generation_id),
     });
     expect(outcome.kind).toBe('activated');
     expect(inspectBusinessFact(ctx, daemonDir, 'gen-other').status).toBe('none');

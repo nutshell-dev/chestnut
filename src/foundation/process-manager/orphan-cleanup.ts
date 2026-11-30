@@ -350,6 +350,7 @@ export async function runOrphanCleanup(
       reconcileOwnedProcesses(ownerCtx, ownerDir, {
         cause: 'spawn_cleanup',
         selection: 'retired',
+        requestId: intent.request_id,
       })))(ctx, daemonDir);
   const outcome = cleanupOutcome(receipt);
 

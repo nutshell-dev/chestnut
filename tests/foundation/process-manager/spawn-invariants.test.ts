@@ -17,6 +17,7 @@ import { makeAudit } from '../../helpers/audit.js';
 import { FAKE_LIVE_PID } from '../../helpers/test-pids.js';
 import { DEAD_PID } from '../../helpers/dead-pid.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+import { ownerComplete, ownerProgress, seedOwnerIntent } from '../../helpers/process-owner.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import { ProcessGenerationStateError, ProcessSpawnConflictError } from '../../../src/foundation/process-manager/index.js';
 import { ProcessOrphanCleanupError } from '../../../src/foundation/process-manager/types.js';
@@ -60,6 +61,15 @@ vi.mock('../../../src/foundation/process-manager/find.js', async (importOriginal
 
 
 
+function spawnWithIntent(
+  ctx: ProcessManagerContext,
+  daemonDir: ReturnType<typeof testClawDaemonDir>,
+  options: Parameters<typeof spawnProcess>[2],
+): Promise<number> {
+  seedOwnerIntent(ctx, daemonDir);
+  return spawnProcess(ctx, daemonDir, options);
+}
+
 function defaultCtx(
   nodeFs: NodeFileSystem,
   audit: ProcessManagerContext['audit'],
@@ -72,6 +82,9 @@ function defaultCtx(
     l1IsAlive: vi.fn().mockReturnValue(true),
     spawnDetached: vi.fn().mockResolvedValue({ kind: 'spawned', pid: process.pid }),
     getProcessStartTime: vi.fn().mockReturnValue(undefined),
+    beginTermination: vi.fn(() => ownerProgress()),
+    advanceTermination: vi.fn(async () => ownerComplete('gone')),
+    sleep: async () => {},
     ...overrides,
   });
 }
@@ -102,7 +115,7 @@ describe('spawn', () => {
 
       const ctx = defaultCtx(nodeFs, audit);
 
-      const err = await spawnProcess(ctx, daemonDir, {
+      const err = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -128,7 +141,7 @@ describe('spawn', () => {
 
       const ctx = defaultCtx(nodeFs, audit);
 
-      const err = await spawnProcess(ctx, daemonDir, {
+      const err = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -168,7 +181,7 @@ describe('spawn', () => {
 
       const ctx = defaultCtx(nodeFs, audit);
 
-      const err = await spawnProcess(ctx, daemonDir, {
+      const err = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -219,7 +232,7 @@ describe('spawn', () => {
       });
 
       await expect(
-        spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+        spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
           command: 'node',
           args: ['/fake/daemon-entry.js', clawId],
           logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -239,7 +252,7 @@ describe('spawn', () => {
         },
       });
 
-      const result = await spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+      const result = await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -280,7 +293,7 @@ describe('spawn', () => {
         },
       });
 
-      const result = await spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+      const result = await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -300,7 +313,7 @@ describe('spawn', () => {
       });
 
       await expect(
-        spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+        spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
           command: 'node',
           args: ['/fake/daemon-entry.js', clawId],
           logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -350,7 +363,7 @@ describe('spawn', () => {
       const clawId = 'test-claw';
       const ctx = defaultCtx(nodeFs, audit, { isReady: () => true });
 
-      await spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+      await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -378,7 +391,7 @@ describe('spawn', () => {
 
       const start = Date.now();
       await expect(
-        spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+        spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
           command: 'node',
           args: ['/fake/daemon-entry.js', clawId],
           logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -409,7 +422,7 @@ describe('spawn', () => {
         },
       });
 
-      await spawnProcess(ctx, testClawDaemonDir(tempDir, clawId), {
+      await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -451,7 +464,7 @@ describe('spawn', () => {
       const daemonDir = testClawDaemonDir(tempDir, clawId);
       const ctx = defaultCtx(nodeFs, audit, { isReady: () => true });
 
-      const pid = await spawnProcess(ctx, daemonDir, {
+      const pid = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -486,7 +499,7 @@ describe('spawn', () => {
       process.env[PROCESS_GENERATION_ENV] = 'host-generation-must-not-win';
 
       try {
-        await spawnProcess(ctx, daemonDir, {
+        await spawnWithIntent(ctx, daemonDir, {
           command: 'node',
           args: ['/fake/daemon-entry.js', clawId],
           logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -528,7 +541,7 @@ describe('spawn', () => {
 
       const ctx = defaultCtx(nodeFs, audit);
 
-      const err = await spawnProcess(ctx, daemonDir, {
+      const err = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -579,7 +592,7 @@ describe('spawn', () => {
 
       const ctx = defaultCtx(nodeFs, audit);
 
-      const err = await spawnProcess(ctx, daemonDir, {
+      const err = await spawnWithIntent(ctx, daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', clawId],
         logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -626,7 +639,7 @@ describe('spawn', () => {
       });
 
       await expect(
-        spawnProcess(ctx, daemonDir, {
+        spawnWithIntent(ctx, daemonDir, {
           command: 'node',
           args: ['/fake/daemon-entry.js', clawId],
           logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
@@ -701,7 +714,7 @@ describe('spawn', () => {
           targets: [{ generationId: 'orphan', outcome: 'unknown', evidenceId: 'step_blocked' }],
         }),
       });
-      const err = await spawnProcess(ctx, daemonDir, gateOpts(clawId)).catch((e) => e);
+      const err = await spawnWithIntent(ctx, daemonDir, gateOpts(clawId)).catch((e) => e);
 
       expect(err).toBeInstanceOf(ProcessOrphanCleanupError);
       expect(err.stage).toBe('verify');
@@ -725,7 +738,7 @@ describe('spawn', () => {
           targets: [{ generationId: 'orphan', outcome: 'still_alive', evidenceId: 'step_survived' }],
         }),
       });
-      const err = await spawnProcess(ctx, daemonDir, gateOpts(clawId)).catch((e) => e);
+      const err = await spawnWithIntent(ctx, daemonDir, gateOpts(clawId)).catch((e) => e);
 
       expect(err).toBeInstanceOf(ProcessOrphanCleanupError);
       expect(err.stage).toBe('verify');
@@ -747,7 +760,7 @@ describe('spawn', () => {
           targets: [{ generationId: 'orphan', outcome: 'gone', evidenceId: 'step_gone' }],
         }),
       });
-      const pid = await spawnProcess(ctx, daemonDir, gateOpts(clawId));
+      const pid = await spawnWithIntent(ctx, daemonDir, gateOpts(clawId));
 
       expect(pid).toBe(process.pid);
       expect(ctx.spawnDetached).toHaveBeenCalledTimes(1);
@@ -760,7 +773,7 @@ describe('spawn', () => {
       const daemonDir = testClawDaemonDir(tempDir, clawId);
 
       const ctx = gateCtx(audit);
-      const pid = await spawnProcess(ctx, daemonDir, gateOpts(clawId));
+      const pid = await spawnWithIntent(ctx, daemonDir, gateOpts(clawId));
 
       expect(pid).toBe(process.pid);
       expect(ctx.kill).not.toHaveBeenCalled();

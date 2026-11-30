@@ -12,6 +12,13 @@
  */
 import * as path from 'node:path';
 import { newUuid } from '../node-utils/index.js';
+import {
+  acquireOperationSession,
+  completeOperationSession,
+  type OperationSessionInput,
+} from './operation-session.js';
+import { readResourceState, verifyResourceBinding } from './resource-state.js';
+import { captureProcessFactRef } from './process-facts.js';
 import type { ProcessEvidence, ProcessRef } from '../process-exec/index.js';
 import {
   advanceTermination,
@@ -39,14 +46,15 @@ import {
   publishRequestRecord,
   publishStepRecord,
   publishTargetRecord,
+  readOperationRecovery,
   type OperationResourceIdentity,
+  type OperationStepRecovery,
   type OperationStepReturnKind,
 } from './operation-records.js';
 import { decodeProcessFact, readPersistentPidFact } from './process-facts.js';
 import { PROCESS_DIR_NAME } from './paths.js';
 import type { DaemonDir, ProcessManagerContext } from './types.js';
 
-const RECONCILE_ACTOR = 'pm-owned-disposition';
 const RETIRED_DIR = 'retired';
 const LEGACY_REF_UNREADABLE = 'process_identity_unavailable';
 
@@ -70,6 +78,9 @@ export interface OwnedDispositionTarget {
 export interface DispositionProblem {
   readonly source: string;
   readonly reason:
+    | 'resource_missing'
+    | 'resource_path_mismatch'
+    | 'actor_unavailable'
     | 'root_missing'
     | 'list_failed'
     | 'retired_not_directory'
@@ -103,12 +114,19 @@ export interface DispositionReceipt {
   readonly problems?: readonly DispositionProblem[];
 }
 
+/** Public reconcile options: no per-call technical adapters. */
 export interface ReconcileOptions {
   readonly cause: string;
   readonly timing?: DispositionTiming;
-  readonly adapters?: DispositionAdapters;
   /** `retired` is the spawn-cleanup selection; `all` also includes the active owner. */
   readonly selection?: 'retired' | 'all';
+  /** Stable owner request id: re-entry with the same id recovers the original operation. */
+  readonly requestId?: string;
+}
+
+/** Private owner-module options for controlled tests (not exported from the barrel). */
+export interface OwnedReconcileOptions extends ReconcileOptions {
+  readonly adapters?: DispositionAdapters;
 }
 
 function candidateProblem(
@@ -267,7 +285,7 @@ export function collectOwnedDispositionTargets(
   return { targets, problems };
 }
 
-function timingFrom(options: ReconcileOptions): DispositionTiming {
+function timingFrom(options: OwnedReconcileOptions): DispositionTiming {
   return options.timing ?? {
     graceMs: DAEMON_SHUTDOWN_GRACE_MS,
     confirmMs: SIGKILL_DEAD_VERIFY_GRACE_MS,
@@ -297,6 +315,7 @@ const MAX_STEPS_PER_TARGET = 100;
 /**
  * Drive one owned target until L1 reports a terminal step. Every technical step
  * is published before the next call; a blocked publication stops this target.
+ * Re-entry continues from the last durable checkpoint via L1 recover.
  */
 async function driveTarget(
   ctx: ProcessManagerContext,
@@ -306,42 +325,96 @@ async function driveTarget(
   target: OwnedDispositionTarget,
   timing: DispositionTiming,
   adapters: DispositionAdapters,
-  previousDigestRef: { value: string | null },
+  resumeSteps: readonly OperationStepRecovery[],
 ): Promise<DispositionTargetResult> {
   const opsDir = getOperationsDir(daemonDir);
   const begin = adapters.begin ?? beginTermination;
   const advance = adapters.advance ?? advanceTermination;
+  const attemptId = 'attempt-1';
 
-  const targetRecord = publishTargetRecord(ctx.fs, opsDir, {
-    version: 1,
-    kind: 'target',
-    requestId,
-    targetId: target.targetId,
-    attemptId: 'attempt-1',
-    resource,
-    targetRef: target.processRef ?? LEGACY_REF_UNREADABLE,
-    targetGenerationId: target.generationId,
-    ownership: { kind: 'owned', evidenceId: target.ownershipEvidenceId },
-    authorization: { decision: 'allowed', evidenceId: `authorization:${target.ownershipEvidenceId}` },
-    createdAt: new Date().toISOString(),
-  });
-  if (targetRecord.kind !== 'durable' && targetRecord.kind !== 'existing_same') {
-    return {
-      generationId: target.generationId,
-      outcome: 'unknown',
-      evidenceId: `target_record_blocked:${targetRecord.stage}`,
-    };
-  }
-  if (target.processRef === null) {
-    return {
-      generationId: target.generationId,
-      outcome: 'unknown',
-      evidenceId: `identity_unavailable:${target.generationId}`,
-    };
-  }
-
-  let step: TerminationStep = begin(target.processRef as ProcessRef, timing);
+  let previousDigest: string | null = null;
   let seq = 0;
+  let step: TerminationStep;
+
+  if (resumeSteps.length > 0) {
+    const targetPath = path.join(
+      opsDir, 'requests', requestId, 'targets', target.targetId, attemptId, 'target.json',
+    );
+    const existing = readOperationRecovery(ctx.fs, opsDir, requestId);
+    const attempt = existing.kind === 'ok'
+      ? existing.targets.find(entry => entry.targetId === target.targetId)?.attempts[0]
+      : undefined;
+    if (attempt === undefined) {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `resume_target_missing:${target.generationId}:${targetPath}`,
+      };
+    }
+    const targetRef = attempt.target.targetRef;
+    if (targetRef === LEGACY_REF_UNREADABLE) {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `identity_unavailable:${target.generationId}`,
+      };
+    }
+    const last = resumeSteps.at(-1);
+    if (last === undefined) {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `resume_step_missing:${target.generationId}`,
+      };
+    }
+    previousDigest = last.digest;
+    seq = resumeSteps.length;
+    if (last.record.returnKind === 'blocked') {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `step_blocked:recovered:${target.generationId}`,
+      };
+    }
+    if (last.record.checkpoint === null) {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `step_checkpoint_missing:${target.generationId}`,
+      };
+    }
+    step = await advance({ kind: 'recover', stored: last.record.checkpoint });
+  } else {
+    const targetRecord = publishTargetRecord(ctx.fs, opsDir, {
+      version: 1,
+      kind: 'target',
+      requestId,
+      targetId: target.targetId,
+      attemptId,
+      resource,
+      targetRef: target.processRef ?? LEGACY_REF_UNREADABLE,
+      targetGenerationId: target.generationId,
+      ownership: { kind: 'owned', evidenceId: target.ownershipEvidenceId },
+      authorization: { decision: 'allowed', evidenceId: `authorization:${target.ownershipEvidenceId}` },
+      createdAt: new Date().toISOString(),
+    });
+    if (targetRecord.kind !== 'durable' && targetRecord.kind !== 'existing_same') {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `target_record_blocked:${targetRecord.stage}`,
+      };
+    }
+    if (target.processRef === null) {
+      return {
+        generationId: target.generationId,
+        outcome: 'unknown',
+        evidenceId: `identity_unavailable:${target.generationId}`,
+      };
+    }
+    step = begin(target.processRef as ProcessRef, timing);
+  }
+
   for (let iteration = 0; iteration < MAX_STEPS_PER_TARGET; iteration += 1) {
     seq += 1;
     const returnKind = returnKindOf(step);
@@ -350,7 +423,7 @@ async function driveTarget(
       kind: 'step',
       requestId,
       targetId: target.targetId,
-      attemptId: 'attempt-1',
+      attemptId,
       seq,
       resource,
       returnKind,
@@ -359,14 +432,12 @@ async function driveTarget(
       // The L1 step and its evidence are in hand before publication; durability
       // of the owner record is checked separately below.
       l1Result: { visible: true, durability: 'durable' },
-      previousDigest: previousDigestRef.value,
+      previousDigest,
       createdAt: new Date().toISOString(),
     });
-    const stepPath = getOperationStepPath(opsDir, requestId, target.targetId, 'attempt-1', seq);
-    if (published.kind === 'durable') {
-      previousDigestRef.value = digestOperationRecord(ctx.fs.readSync(stepPath));
-    } else if (published.kind === 'existing_same') {
-      previousDigestRef.value = digestOperationRecord(ctx.fs.readSync(stepPath));
+    const stepPath = getOperationStepPath(opsDir, requestId, target.targetId, attemptId, seq);
+    if (published.kind === 'durable' || published.kind === 'existing_same') {
+      previousDigest = digestOperationRecord(ctx.fs.readSync(stepPath));
     } else {
       return {
         generationId: target.generationId,
@@ -402,80 +473,188 @@ async function driveTarget(
   };
 }
 
+function frozenTargets(
+  recovery: Extract<ReturnType<typeof readOperationRecovery>, { kind: 'ok' }>,
+): OwnedTargets {
+  const targets: OwnedDispositionTarget[] = [];
+  const problems: DispositionProblem[] = [];
+  for (const targetId of recovery.request.targets) {
+    const attempt = recovery.targets
+      .find(entry => entry.targetId === targetId)?.attempts[0];
+    if (attempt === undefined) {
+      problems.push(readProblem(
+        `request:${targetId}`, 'generation_malformed', 'frozen target record is missing',
+      ));
+      continue;
+    }
+    const record = attempt.target;
+    targets.push({
+      targetId,
+      generationId: record.targetGenerationId ?? targetId,
+      location: record.ownership.evidenceId.startsWith('active:') ? 'active' : 'retired',
+      processRef: record.targetRef === LEGACY_REF_UNREADABLE ? null : record.targetRef,
+      ownershipEvidenceId: record.ownership.evidenceId,
+    });
+  }
+  return { targets, problems };
+}
+
 /**
- * Reconcile this resource's owned targets and return a lossless per-target
- * receipt. The request, target, each step and the final summary are separate
- * immutable records.
+ * Reconcile this resource's owned targets under the owner claim session.
+ * Re-entry with the same requestId reuses the original request/targets/steps;
+ * terminal results are completed before the claim unlocks.
  */
 export async function reconcileOwnedProcesses(
   ctx: ProcessManagerContext,
   daemonDir: DaemonDir,
-  options: ReconcileOptions,
+  options: OwnedReconcileOptions,
 ): Promise<DispositionReceipt> {
-  const requestId = newUuid();
+  const requestId = options.requestId ?? newUuid();
   const opsDir = getOperationsDir(daemonDir);
-  const collected = collectOwnedDispositionTargets(ctx, daemonDir, options.selection ?? 'all');
-  const resource: OperationResourceIdentity = { daemonDir, incarnationId: requestId };
-  const targets: DispositionTargetResult[] = [];
+  const blockedReceipt = (
+    summary: string,
+    problems?: readonly DispositionProblem[],
+    targets: readonly DispositionTargetResult[] = [],
+  ): DispositionReceipt => ({
+    kind: 'blocked',
+    requestId,
+    summary,
+    targets,
+    ...(problems !== undefined ? { problems } : {}),
+  });
+
+  const resourceState = readResourceState(ctx.fs, daemonDir);
+  if (resourceState.kind === 'none') {
+    return blockedReceipt(`resource identity missing for ${daemonDir}`, [
+      readProblem(daemonDir, 'resource_missing', 'resource.json is missing'),
+    ]);
+  }
+  if (resourceState.kind === 'blocked') {
+    return blockedReceipt(`resource identity unreadable: ${resourceState.evidenceId}`, [
+      readProblem(resourceState.evidenceId, 'resource_missing', resourceState.cause),
+    ]);
+  }
+  const binding = verifyResourceBinding(ctx.fs, daemonDir, resourceState.record);
+  if (binding.kind === 'blocked') {
+    return blockedReceipt(`resource binding mismatch: ${binding.evidenceId}`, [
+      readProblem(binding.evidenceId, 'resource_path_mismatch', binding.cause),
+    ]);
+  }
+  const resource: OperationResourceIdentity = {
+    daemonDir,
+    incarnationId: resourceState.record.incarnationId,
+  };
+  const actor = captureProcessFactRef(ctx, process.pid);
+  if (actor.kind !== 'captured') {
+    return blockedReceipt('owner actor identity unavailable', [
+      readProblem('actor', 'actor_unavailable', actor),
+    ]);
+  }
+  const sessionInput: OperationSessionInput = {
+    requestId,
+    actorRef: actor.value,
+    sourceEvidence: { caller: 'pm-owned-disposition', cause: options.cause },
+  };
+  const session = acquireOperationSession(ctx.fs, daemonDir, sessionInput);
+  if (session.kind === 'blocked') {
+    return blockedReceipt(`owner session blocked: ${session.evidence.evidenceId}`);
+  }
+  const held = session.authority;
+  const finish = (receipt: DispositionReceipt, evidenceId: string): DispositionReceipt => {
+    const completion = completeOperationSession(ctx.fs, daemonDir, held, {
+      actorRef: actor.value,
+      evidenceId,
+    });
+    if (completion.kind === 'completed') return receipt;
+    return {
+      ...receipt,
+      kind: 'blocked',
+      summary: `${receipt.summary}; completion blocked: ${completion.evidence.evidenceId}`,
+    };
+  };
+
+  const recovery = readOperationRecovery(ctx.fs, opsDir, requestId);
+  if (recovery.kind === 'malformed') {
+    return finish(
+      blockedReceipt(`operation recovery malformed: ${recovery.record}`, [
+        readProblem(recovery.record, 'generation_malformed', recovery.cause),
+      ]),
+      `disposition_malformed:${requestId}`,
+    );
+  }
+  if (recovery.kind === 'ok' && recovery.final !== null) {
+    const final = recovery.final;
+    return finish({
+      kind: final.outcome,
+      requestId,
+      summary: final.summary,
+      targets: final.targets.map(target => ({
+        generationId: target.targetId,
+        outcome: target.outcome,
+        evidenceId: target.evidenceId,
+      })),
+    }, `disposition_final:${getOperationFinalPath(opsDir, requestId)}`);
+  }
+
+  const collected = recovery.kind === 'ok'
+    ? frozenTargets(recovery)
+    : collectOwnedDispositionTargets(ctx, daemonDir, options.selection ?? 'all');
 
   if (collected.problems.length > 0) {
     // A failed candidate read means the selection is incomplete: no new signal
     // may be driven. Already-read targets are preserved as not-started facts,
     // not reset into "no targets".
-    for (const target of collected.targets) {
-      targets.push({
-        generationId: target.generationId,
-        outcome: 'unknown',
-        evidenceId: `not_started:candidate_read_failed:${target.generationId}`,
-      });
-    }
-    return {
-      kind: 'blocked',
-      requestId,
-      summary: `candidate read failed: ${
-        collected.problems.map(problem => `${problem.source}=${problem.reason}`).join(', ')
-      }`,
-      targets,
-      problems: collected.problems,
-    };
+    const targets = collected.targets.map(target => ({
+      generationId: target.generationId,
+      outcome: 'unknown' as const,
+      evidenceId: `not_started:candidate_read_failed:${target.generationId}`,
+    }));
+    return finish(
+      blockedReceipt(
+        `candidate read failed: ${
+          collected.problems.map(problem => `${problem.source}=${problem.reason}`).join(', ')
+        }`,
+        collected.problems,
+        targets,
+      ),
+      `disposition_candidate_failed:${requestId}`,
+    );
   }
 
   if (collected.targets.length === 0) {
-    return {
-      kind: 'complete',
-      requestId,
-      summary: 'no owned targets',
-      targets: [],
-    };
+    return finish(
+      { kind: 'complete', requestId, summary: 'no owned targets', targets: [] },
+      `disposition_empty:${requestId}`,
+    );
   }
 
-  const request = publishRequestRecord(ctx.fs, opsDir, {
-    version: 1,
-    kind: 'request',
-    requestId,
-    resource,
-    generationId: collected.targets[0]?.generationId ?? null,
-    actorRef: RECONCILE_ACTOR,
-    cause: options.cause,
-    previousIntentRevision: null,
-    targets: collected.targets.map(target => target.targetId),
-    createdAt: new Date().toISOString(),
-  });
-  if (request.kind !== 'durable' && request.kind !== 'existing_same') {
-    return {
-      kind: 'blocked',
+  if (recovery.kind === 'none') {
+    const request = publishRequestRecord(ctx.fs, opsDir, {
+      version: 1,
+      kind: 'request',
       requestId,
-      summary: `request record blocked at ${request.stage}`,
-      targets: [...targets],
-    };
+      resource,
+      generationId: collected.targets[0]?.generationId ?? null,
+      actorRef: actor.value,
+      cause: options.cause,
+      previousIntentRevision: null,
+      targets: collected.targets.map(target => target.targetId),
+      createdAt: new Date().toISOString(),
+    });
+    if (request.kind !== 'durable' && request.kind !== 'existing_same') {
+      return blockedReceipt(`request record blocked at ${request.stage}`);
+    }
   }
 
   const timing = timingFrom(options);
   const adapters = options.adapters ?? {};
+  const targets: DispositionTargetResult[] = [];
   for (const target of collected.targets) {
-    const previousDigestRef = { value: null as string | null };
+    const attempt = recovery.kind === 'ok'
+      ? recovery.targets.find(entry => entry.targetId === target.targetId)?.attempts[0]
+      : undefined;
     targets.push(await driveTarget(
-      ctx, daemonDir, requestId, resource, target, timing, adapters, previousDigestRef,
+      ctx, daemonDir, requestId, resource, target, timing, adapters, attempt?.steps ?? [],
     ));
   }
 
@@ -499,14 +678,12 @@ export async function reconcileOwnedProcesses(
     createdAt: new Date().toISOString(),
   });
   if (final.kind !== 'durable' && final.kind !== 'existing_same') {
-    return {
-      kind: 'blocked',
-      requestId,
-      summary: `final record blocked at ${final.stage}; ${summary}`,
-      targets,
-    };
+    return blockedReceipt(`final record blocked at ${final.stage}; ${summary}`, undefined, targets);
   }
-  return { kind, requestId, summary, targets };
+  return finish(
+    { kind, requestId, summary, targets },
+    `disposition_final:${getOperationFinalPath(opsDir, requestId)}`,
+  );
 }
 
 /** Exposes the final record path for diagnostics; not part of the public barrel. */

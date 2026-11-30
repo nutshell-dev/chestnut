@@ -43,7 +43,7 @@ export type ChildExitOutcome =
     }
   | {
       readonly kind: 'blocked';
-      readonly stage: 'conflict' | 'exit_write';
+      readonly stage: 'conflict' | 'exit_write' | 'exit_sync';
       readonly evidenceId: string;
       readonly cause?: unknown;
     };
@@ -127,6 +127,16 @@ export async function publishChildExit(
   if (existingContent.kind === 'ok') {
     const existing = decodeExit(existingContent.content);
     if (existing !== undefined && sameFact(existing, fact, fact.generationId)) {
+      try {
+        ctx.fs.syncSync(path.dirname(exitPath));
+      } catch (error) {
+        // silent: a visible exit whose directory sync fails stays unconfirmed.
+        return {
+          kind: 'blocked', stage: 'exit_sync',
+          evidenceId: `exit_not_durable:${exitPath}`,
+          cause: error,
+        };
+      }
       return {
         kind: 'published', generationId: fact.generationId, identityDigest,
         evidenceId: `exit:${exitPath}`,
@@ -149,12 +159,21 @@ export async function publishChildExit(
   try {
     ctx.fs.ensureDirSync(path.dirname(exitPath));
     ctx.fs.writeExclusiveSync(exitPath, JSON.stringify(record, null, 2));
-    ctx.fs.syncSync(path.dirname(exitPath));
   } catch (error) {
     // silent: the write failure is delivered as a typed blocked outcome.
     return {
       kind: 'blocked', stage: 'exit_write',
       evidenceId: `exit_write_failed:${exitPath}`,
+      cause: error,
+    };
+  }
+  try {
+    ctx.fs.syncSync(path.dirname(exitPath));
+  } catch (error) {
+    // silent: a visible exit whose directory sync fails is never reported published.
+    return {
+      kind: 'blocked', stage: 'exit_sync',
+      evidenceId: `exit_not_durable:${exitPath}`,
       cause: error,
     };
   }

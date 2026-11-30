@@ -51,7 +51,7 @@ export type ChildAdmissionOutcome =
     }
   | {
       readonly kind: 'blocked';
-      readonly stage: 'conflict' | 'arrival_write';
+      readonly stage: 'conflict' | 'arrival_write' | 'arrival_sync';
       readonly evidenceId: string;
       readonly cause?: unknown;
     };
@@ -219,6 +219,16 @@ export async function registerChildArrival(
   const existing = readChildArrival(ctx, daemonDir, generationId, identityDigest);
   if (existing.kind === 'ok') {
     if (existing.record.processRef === input.processRef && existing.record.pid === input.pid) {
+      try {
+        ctx.fs.syncSync(path.dirname(arrivalPath));
+      } catch (error) {
+        // silent: a visible arrival whose directory sync fails stays unconfirmed.
+        return {
+          kind: 'blocked', stage: 'arrival_sync',
+          evidenceId: `arrival_not_durable:${arrivalPath}`,
+          cause: error,
+        };
+      }
       return {
         kind: 'registered', generationId, identityDigest,
         evidenceId: `arrival:${arrivalPath}`,
@@ -241,13 +251,22 @@ export async function registerChildArrival(
   try {
     ctx.fs.ensureDirSync(path.dirname(arrivalPath));
     ctx.fs.writeExclusiveSync(arrivalPath, arrivalContent(record));
-    ctx.fs.syncSync(path.dirname(arrivalPath));
   } catch (error) {
-    // silent: the write failure is re-thrown as a typed blocked outcome; an
-    // already-published identical arrival is the only idempotent success.
+    // silent: the write failure is delivered as a typed blocked outcome unless
+    // an identical arrival is already visible AND its directory sync succeeds.
     const reread = readChildArrival(ctx, daemonDir, generationId, identityDigest);
     if (reread.kind === 'ok'
       && reread.record.processRef === input.processRef && reread.record.pid === input.pid) {
+      try {
+        ctx.fs.syncSync(path.dirname(arrivalPath));
+      } catch (syncError) {
+        // silent: the earlier sync failure is not swallowed by the reread.
+        return {
+          kind: 'blocked', stage: 'arrival_sync',
+          evidenceId: `arrival_not_durable:${arrivalPath}`,
+          cause: syncError,
+        };
+      }
       return {
         kind: 'registered', generationId, identityDigest,
         evidenceId: `arrival:${arrivalPath}`,
@@ -256,6 +275,16 @@ export async function registerChildArrival(
     return {
       kind: 'blocked', stage: 'arrival_write',
       evidenceId: `arrival_write_failed:${arrivalPath}`,
+      cause: error,
+    };
+  }
+  try {
+    ctx.fs.syncSync(path.dirname(arrivalPath));
+  } catch (error) {
+    // silent: a visible arrival whose directory sync fails is never registered.
+    return {
+      kind: 'blocked', stage: 'arrival_sync',
+      evidenceId: `arrival_not_durable:${arrivalPath}`,
       cause: error,
     };
   }

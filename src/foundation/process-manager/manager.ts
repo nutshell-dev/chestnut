@@ -19,13 +19,14 @@ import type { FileSystem } from '../fs/index.js';
 import type { DaemonDir } from './types.js';
 import type { ProcessManagerAuditSink } from './audit-sink.js';
 import type {
+  advanceTermination as defaultAdvanceTermination,
+  beginTermination as defaultBeginTermination,
   captureOwnedProcessRef as defaultCaptureProcessRef,
   inspectProcessRef as defaultInspectProcessRef,
   kill as defaultKill,
   spawnDetached as defaultSpawnDetached,
   terminateProcessRef as defaultTerminateProcessRef,
   ProcessRef,
-  ProcessStartTime,
 } from '../process-exec/index.js';
 
 import * as aliveOps from './alive.js';
@@ -35,20 +36,12 @@ import { ensureRunning as ensureRunningOp } from './ensure-running.js';
 import { stopProcess } from './stop.js';
 import { findProcessesAsync, findProcessesSyncForCli } from './find.js';
 import {
-  activateGeneration,
-  retireGeneration,
-  updateActiveBusinessFact,
-  writeReadyFact,
   inspectActive,
   inspectBusinessFact,
   inspectSpawning,
   inspectSpawningPid,
   hasStopIntentForGeneration,
-  type ActivateGeneration,
-  type RetireGeneration,
-  type ProcessGenerationRecord,
   type UpdateActiveBusinessFact,
-  type WriteGenerationFact,
 } from './generation.js';
 import type { EnsureRunningOutcome, LivenessResult, ProcessManagerContext, ReadinessResult, SpawnOptions, StopProcessOutcome } from './types.js';
 export type { IntentRead, OperationReceipt, RunIntent, RunMode, RunIntentCondition, StopGenerationTarget } from './run-intent.js';
@@ -58,6 +51,7 @@ import {
   type ReconcileOptions,
 } from './disposition.js';
 import {
+  readRunIntent,
   requestRunMode,
   stopGeneration,
   type OperationReceipt,
@@ -65,6 +59,9 @@ import {
   type RunMode,
   type StopGenerationTarget,
 } from './run-intent.js';
+import { captureProcessFactRef } from './process-facts.js';
+import { executeLifecycleAction, type LifecycleReceipt } from './lifecycle-actions.js';
+import { newUuid } from '../node-utils/index.js';
 import {
   inspectLifecycle,
   subscribeLifecycle,
@@ -75,6 +72,16 @@ import {
 // phase 1873 Step B: child activation 协议 capability（owner 内收口）
 import { activateChildGeneration, type ChildActivationInput, type ChildActivationOutcome } from './activation.js';
 
+/** Phase 2280 E05: owner-session activation outcome (no raw generation writes). */
+export type ManagerActivateOutcome =
+  | { readonly kind: 'activated'; readonly generationId: string }
+  | { readonly kind: 'failed'; readonly evidenceId: string; readonly cause?: unknown };
+
+/** Phase 2280 E05: owner-session retirement outcome. */
+export type ManagerRetireOutcome =
+  | { readonly kind: 'retired' | 'already_retired'; readonly generationId: string }
+  | { readonly kind: 'no_generation' }
+  | { readonly kind: 'failed'; readonly evidenceId: string; readonly cause?: unknown };
 
 export class ProcessManager {
   private readonly _ctx: ProcessManagerContext;
@@ -88,6 +95,9 @@ export class ProcessManager {
     inspectProcessRef?: typeof defaultInspectProcessRef,
     kill?: typeof defaultKill,
     terminateProcessRef?: typeof defaultTerminateProcessRef,
+    beginTermination?: typeof defaultBeginTermination,
+    advanceTermination?: typeof defaultAdvanceTermination,
+    sleep?: (ms: number) => Promise<void>,
   ) {
     this.fs = fs;
     this._ctx = {
@@ -99,6 +109,9 @@ export class ProcessManager {
       inspectProcessRef,
       kill,
       terminateProcessRef,
+      beginTermination,
+      advanceTermination,
+      sleep,
     };
   }
 
@@ -132,33 +145,133 @@ export class ProcessManager {
     return { kind: 'ok', generationId: active.record.generation_id, raw: fact.raw };
   }
   /**
-   * Phase 1945 Step B：exact active generation/PID 的 opaque 业务事实更新
-   * capability（原子写 + 旧 raw 交还；PM 不解释内容）。
+   * Phase 2280 E05: the exact active generation fact update runs inside the
+   * resource owner session with the observed intent revision and frozen PID.
    */
-  updateActiveBusinessFact(
+  async updateActiveBusinessFact(
     daemonDir: DaemonDir,
     expected: { generationId: string; pid: number },
     raw: string,
   ): Promise<UpdateActiveBusinessFact> {
-    return updateActiveBusinessFact(this._ctx, daemonDir, expected, raw);
+    const actorRef = this.captureSessionActor();
+    const intent = readRunIntent(this._ctx, daemonDir);
+    if (actorRef === undefined) {
+      return { kind: 'retryable_failure', cause: 'actor identity unavailable' };
+    }
+    if (intent.kind !== 'known' || intent.value.mode !== 'running') {
+      return {
+        kind: 'retryable_failure',
+        cause: intent.kind === 'unknown' ? intent.evidenceId : 'run intent is not running',
+      };
+    }
+    const receipt = await executeLifecycleAction(this._ctx, daemonDir, {
+      requestId: newUuid(),
+      actorRef,
+      sourceEvidence: { caller: 'pm.updateActiveBusinessFact' },
+    }, {
+      kind: 'update_fact',
+      generationId: expected.generationId,
+      intentRevision: intent.value.revision,
+      fact: raw,
+      pid: expected.pid,
+    });
+    if (receipt.receiptKind === 'completed' && receipt.outcome?.kind === 'fact') {
+      return {
+        kind: 'written',
+        previousRaw: receipt.outcome.previousRaw,
+      };
+    }
+    return this.mapFactFailure(receipt);
   }
-  writeGenerationReady(
-    _daemonDir: DaemonDir,
-    record: ProcessGenerationRecord,
-    pid: number,
-    startTime?: ProcessStartTime,
-    processRef?: ProcessRef,
-  ): Promise<WriteGenerationFact> {
-    return writeReadyFact(this._ctx, record, pid, startTime, processRef);
-  }
-  activateGeneration(
+  /** Phase 2280 E05: child activation inside the resource owner session. */
+  async activateGeneration(
     daemonDir: DaemonDir,
     identity: { generationId: string; pid: number; processRef?: ProcessRef },
-  ): ActivateGeneration {
-    return activateGeneration(this._ctx, daemonDir, identity);
+  ): Promise<ManagerActivateOutcome> {
+    const actorRef = this.captureSessionActor();
+    if (actorRef === undefined) {
+      return { kind: 'failed', evidenceId: 'actor_ref_unavailable' };
+    }
+    const intent = readRunIntent(this._ctx, daemonDir);
+    if (intent.kind !== 'known' || intent.value.mode !== 'running') {
+      return {
+        kind: 'failed',
+        evidenceId: intent.kind === 'unknown' ? intent.evidenceId : 'run_intent_not_running',
+      };
+    }
+    const receipt = await executeLifecycleAction(this._ctx, daemonDir, {
+      requestId: newUuid(),
+      actorRef,
+      sourceEvidence: { caller: 'pm.activateGeneration' },
+    }, {
+      kind: 'activate',
+      generationId: identity.generationId,
+      intentRevision: intent.value.revision,
+      pid: identity.pid,
+    });
+    if (receipt.receiptKind === 'completed' && receipt.outcome?.kind === 'activate') {
+      return { kind: 'activated', generationId: receipt.outcome.generationId };
+    }
+    return {
+      kind: 'failed',
+      evidenceId: receipt.evidenceId,
+      ...(receipt.causeText !== undefined ? { cause: receipt.causeText } : {}),
+    };
   }
-  retireGeneration(daemonDir: DaemonDir, expected: { generationId: string }, reason: Parameters<typeof retireGeneration>[3], source: Parameters<typeof retireGeneration>[4]): RetireGeneration {
-    return retireGeneration(this._ctx, daemonDir, expected, reason, source);
+  /** Phase 2280 E05: retire only after the owner confirmed the generation gone. */
+  async retireGeneration(
+    daemonDir: DaemonDir,
+    expected: { generationId: string },
+  ): Promise<ManagerRetireOutcome> {
+    const actorRef = this.captureSessionActor();
+    if (actorRef === undefined) {
+      return { kind: 'failed', evidenceId: 'actor_ref_unavailable' };
+    }
+    const intent = readRunIntent(this._ctx, daemonDir);
+    if (intent.kind !== 'known') {
+      return {
+        kind: 'failed',
+        evidenceId: intent.kind === 'unknown' ? intent.evidenceId : 'run_intent_missing',
+      };
+    }
+    const receipt = await executeLifecycleAction(this._ctx, daemonDir, {
+      requestId: newUuid(),
+      actorRef,
+      sourceEvidence: { caller: 'pm.retireGeneration' },
+    }, {
+      kind: 'retire',
+      generationId: expected.generationId,
+      intentRevision: intent.value.revision,
+    });
+    if (receipt.receiptKind === 'completed' && receipt.outcome?.kind === 'retire') {
+      return receipt.outcome.result === 'no_generation'
+        ? { kind: 'no_generation' }
+        : { kind: receipt.outcome.result, generationId: receipt.outcome.generationId };
+    }
+    return {
+      kind: 'failed',
+      evidenceId: receipt.evidenceId,
+      ...(receipt.causeText !== undefined ? { cause: receipt.causeText } : {}),
+    };
+  }
+  private captureSessionActor(): string | undefined {
+    const captured = captureProcessFactRef(this._ctx, process.pid);
+    return captured.kind === 'captured' ? captured.value : undefined;
+  }
+  private mapFactFailure(receipt: LifecycleReceipt): UpdateActiveBusinessFact {
+    const evidence = receipt.evidenceId;
+    const cause = receipt.causeText;
+    if (evidence.startsWith('fact_no_active')) return { kind: 'no_active' };
+    if (evidence.startsWith('fact_generation_not_active')
+      || evidence.startsWith('fact_pid_mismatch')
+      || evidence.startsWith('fact_pid_missing')) {
+      return { kind: 'generation_mismatch' };
+    }
+    if (evidence.startsWith('fact_generation_moved')) return { kind: 'generation_moved' };
+    if (evidence.startsWith('fact_active_malformed')) {
+      return { kind: 'malformed_active', cause: cause ?? evidence };
+    }
+    return { kind: 'retryable_failure', cause: cause ?? evidence };
   }
   hasStopIntentForGeneration(daemonDir: DaemonDir, generationId: string): boolean {
     return hasStopIntentForGeneration(this._ctx, daemonDir, generationId);

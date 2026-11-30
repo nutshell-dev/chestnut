@@ -38,7 +38,13 @@ export type {
 export { ProcessRunIntentUnknownError } from './types.js';
 // phase 1852 Step B: barrel 一次性开放最小失败协议（真实 caller 可命名；
 // src 跨模块禁止 deep import types.js —— 反向锁见 arch/process-manager-failure-surface）
-export { ProcessGenerationStateError, ProcessOrphanCleanupError, ProcessWinnerConvergenceError } from './types.js';
+export {
+  ProcessGenerationStateError,
+  ProcessOrphanCleanupError,
+  ProcessWinnerConvergenceError,
+  ProcessRunIntentNotRunningError,
+  ProcessOwnedActionError,
+} from './types.js';
 export type {
   ProcessWinnerConvergenceReason,
   EnsureRunningOutcome,

@@ -101,17 +101,23 @@ export type LifecycleAction =
       readonly kind: 'activate';
       readonly generationId: string;
       readonly intentRevision: number;
+      /** Caller-frozen child PID; must match the spawning pid fact. */
+      readonly pid?: number;
     }
   | {
       readonly kind: 'retire';
       readonly generationId: string;
       readonly intentRevision: number;
+      /** Spawn-failure cleanup records this reason before retiring spawning. */
+      readonly failureReason?: string;
     }
   | {
       readonly kind: 'update_fact';
       readonly generationId: string;
       readonly intentRevision: number;
       readonly fact: string;
+      /** Caller-frozen active PID; must match the persisted pid fact. */
+      readonly pid?: number;
     };
 
 export interface LifecycleIntentProjection {
@@ -150,9 +156,14 @@ export type LifecycleOutcome =
   | { readonly kind: 'spawn'; readonly pid: number; readonly generationId: string }
   | {
       readonly kind: 'spawn_skipped';
-      readonly reason: 'revision_mismatch' | 'mode_not_running';
+      readonly reason: 'revision_mismatch' | 'mode_not_running' | 'stop_intent';
     }
-  | { readonly kind: 'stop'; readonly result: LifecycleStopResult }
+  | {
+      readonly kind: 'stop';
+      readonly result: LifecycleStopResult;
+      readonly pid?: number;
+      readonly via?: 'sigterm' | 'sigkill' | 'already_dead' | 'confirmed_gone';
+    }
   | { readonly kind: 'activate'; readonly generationId: string }
   | {
       readonly kind: 'retire';
@@ -163,6 +174,8 @@ export type LifecycleOutcome =
       readonly kind: 'fact';
       readonly generationId: string;
       readonly result: 'written' | 'already_applied';
+      /** Opaque previous fact, preserved for the daemon's identity comparison. */
+      readonly previousRaw?: string;
     };
 
 /** Durable, JSON-safe receipt association stored before session completion. */
@@ -257,22 +270,40 @@ export function validateLifecycleAction(value: unknown): string | undefined {
       if (!isSafeCount(value.intentRevision)) return 'spawn revision is invalid';
       return validateSpawnPayload(value.options);
     }
-    case 'activate':
-    case 'retire': {
-      if (!hasOnlyKeys(value, ['kind', 'generationId', 'intentRevision'])) {
-        return `${String(value.kind)} has unknown keys`;
+    case 'activate': {
+      if (!hasOnlyKeys(value, ['kind', 'generationId', 'intentRevision', 'pid'])) {
+        return 'activate has unknown keys';
       }
       if (!isNonEmpty(value.generationId)) return 'generationId is required';
       if (!isSafeCount(value.intentRevision)) return 'intentRevision is invalid';
+      if (value.pid !== undefined
+        && (typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0)) {
+        return 'activate pid is invalid';
+      }
+      return undefined;
+    }
+    case 'retire': {
+      if (!hasOnlyKeys(value, ['kind', 'generationId', 'intentRevision', 'failureReason'])) {
+        return 'retire has unknown keys';
+      }
+      if (!isNonEmpty(value.generationId)) return 'generationId is required';
+      if (!isSafeCount(value.intentRevision)) return 'intentRevision is invalid';
+      if (value.failureReason !== undefined && typeof value.failureReason !== 'string') {
+        return 'retire failureReason must be a string';
+      }
       return undefined;
     }
     case 'update_fact': {
-      if (!hasOnlyKeys(value, ['kind', 'generationId', 'intentRevision', 'fact'])) {
+      if (!hasOnlyKeys(value, ['kind', 'generationId', 'intentRevision', 'fact', 'pid'])) {
         return 'update_fact has unknown keys';
       }
       if (!isNonEmpty(value.generationId)) return 'generationId is required';
       if (!isSafeCount(value.intentRevision)) return 'intentRevision is invalid';
       if (typeof value.fact !== 'string') return 'fact must be a string';
+      if (value.pid !== undefined
+        && (typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0)) {
+        return 'update_fact pid is invalid';
+      }
       return undefined;
     }
     default:
@@ -312,7 +343,8 @@ function validateOutcome(value: unknown): string | undefined {
       return hasOnlyKeys(value, ['kind']) ? undefined : 'unchanged outcome has unknown keys';
     case 'spawn_skipped': {
       if (!hasOnlyKeys(value, ['kind', 'reason'])) return 'spawn_skipped outcome has unknown keys';
-      if (value.reason !== 'revision_mismatch' && value.reason !== 'mode_not_running') {
+      if (value.reason !== 'revision_mismatch' && value.reason !== 'mode_not_running'
+        && value.reason !== 'stop_intent') {
         return 'spawn_skipped reason is invalid';
       }
       return undefined;
@@ -326,11 +358,21 @@ function validateOutcome(value: unknown): string | undefined {
       return undefined;
     }
     case 'stop': {
-      if (!hasOnlyKeys(value, ['kind', 'result'])) return 'stop outcome has unknown keys';
+      if (!hasOnlyKeys(value, ['kind', 'result', 'pid', 'via'])) {
+        return 'stop outcome has unknown keys';
+      }
       const results = ['gone', 'already_gone', 'no_target', 'not_started',
         'no_current_generation', 'still_alive', 'unknown', 'stale'];
       if (typeof value.result !== 'string' || !results.includes(value.result)) {
         return 'stop outcome result is invalid';
+      }
+      if (value.pid !== undefined
+        && (typeof value.pid !== 'number' || !Number.isSafeInteger(value.pid) || value.pid <= 0)) {
+        return 'stop outcome pid is invalid';
+      }
+      if (value.via !== undefined && value.via !== 'sigterm' && value.via !== 'sigkill'
+        && value.via !== 'already_dead' && value.via !== 'confirmed_gone') {
+        return 'stop outcome via is invalid';
       }
       return undefined;
     }
@@ -351,11 +393,15 @@ function validateOutcome(value: unknown): string | undefined {
       return undefined;
     }
     case 'fact': {
-      if (!hasOnlyKeys(value, ['kind', 'generationId', 'result']) || !isNonEmpty(value.generationId)) {
+      if (!hasOnlyKeys(value, ['kind', 'generationId', 'result', 'previousRaw'])
+        || !isNonEmpty(value.generationId)) {
         return 'fact outcome is invalid';
       }
       if (value.result !== 'written' && value.result !== 'already_applied') {
         return 'fact outcome result is invalid';
+      }
+      if (value.previousRaw !== undefined && typeof value.previousRaw !== 'string') {
+        return 'fact outcome previousRaw must be a string';
       }
       return undefined;
     }

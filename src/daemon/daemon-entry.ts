@@ -1,4 +1,5 @@
 import { NodeFileSystem } from '../foundation/fs/index.js';
+import { registerChildArrival } from '../foundation/process-manager/index.js';
 import { constructShimAudit, registerShimHandlers } from './daemon-handlers.js';
 import { createDaemonCommand } from './daemon.js';
 import { assemble, createRootConfig } from '../assembly/index.js';
@@ -28,6 +29,9 @@ const daemonCommand = createDaemonCommand({
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),
   assemble: assembleWithDaemonContributions,
+  // Phase 2280 E05: the real daemon entry always publishes its immutable
+  // arrival through PM before any business assembly.
+  childAdmission: { register: registerChildArrival },
   // phase 1873 Step F: 内层 graceful handler 就绪后让位（移除 shim 监听 + dispose shimAudit）。
   shimStandDown: () => shimHandle.standDown(),
   auditEvents: {

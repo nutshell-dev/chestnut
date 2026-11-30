@@ -44,6 +44,8 @@ import {
   installLegacyProcessRefInspector,
   makeProcessRefCaptureForTest,
 } from '../helpers/process-ref-inspector.js';
+import { seedOwnerIntent } from '../helpers/process-owner.js';
+import { registerChildArrival } from '../../src/foundation/process-manager/child-admission.js';
 
 const DAEMON_DIR: DaemonDir = makeDaemonDir('/tmp/test/motion/.daemon');
 
@@ -218,17 +220,27 @@ describe('createMotionLLMReadyFactPublisher（Phase 1945 Step C）', () => {
       const ctx = installLegacyProcessRefInspector({ fs: nodeFs, audit, getProcessStartTime: () => undefined });
       const identity = makeProcessRefCaptureForTest(BINDING.pid);
       const pm = new ProcessManager(nodeFs, audit, undefined, undefined, ctx.inspectProcessRef);
+      nodeFs.ensureDirSync(daemonDir);
+      seedOwnerIntent(ctx, daemonDir, 'running');
 
       // 出生：spawning 协议 + activation 携带身份 A 的业务事实
       const record: ProcessGenerationRecord = newProcessGeneration(ctx, daemonDir);
       prepareGeneration(ctx, record);
       expect(commitSpawning(ctx, record).kind).toBe('committed');
       expect((await writeChildPid(ctx, record, BINDING.pid, undefined, identity.value)).kind).toBe('written');
+      const arrival = await registerChildArrival(ctx, daemonDir, {
+        generationId: record.generation_id,
+        pid: BINDING.pid,
+        processRef: identity.value,
+      });
+      expect(arrival.kind).toBe('registered');
+      if (arrival.kind !== 'registered') throw new Error('test admission failed');
       const birth = await pm.activateChildGeneration(daemonDir, {
         generationId: record.generation_id,
         pid: BINDING.pid,
         startTime: undefined,
         processRef: identity.value,
+        admission: { identityDigest: arrival.identityDigest, evidenceId: arrival.evidenceId },
         businessFact: encodeMotionLLMReadyFact({
           generationId: record.generation_id,
           llmIdentity: FACT.llmIdentity,

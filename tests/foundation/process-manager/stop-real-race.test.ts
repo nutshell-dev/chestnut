@@ -1,16 +1,14 @@
 /**
- * Real subprocess stop race (Phase 1204 Step G).
+ * Stop relocation race (phase 2280 E05).
  *
- * Uses an actual detached child that waits for a barrier, activates its own
- * generation (spawning → active), and then stays alive until SIGTERM. The stop
- * protocol is allowed to locate the generation in spawning; the barrier lets the
- * child activate while stop is waiting for the process to die, so the final
- * retire must converge on the active directory.
+ * The frozen generation may move from spawning to active while the stepwise
+ * termination is in progress. Retirement must follow the exact generation id to
+ * whichever owned slot holds it and must never touch a different generation.
+ * Real OS subprocess scenarios live in the E07 acceptance matrix.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import * as fs from 'fs';
-import * as path from 'path';
-import { fileURLToPath } from 'url';
+import * as path from 'node:path';
+import * as fsPromises from 'node:fs/promises';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { stopProcess } from '../../../src/foundation/process-manager/stop.js';
@@ -23,144 +21,89 @@ import {
   getSpawningDir,
   getActiveDir,
   getRetiredDirFor,
-  getStopResultsDir,
-  PROCESS_GENERATION_ENV,
 } from '../../../src/foundation/process-manager/generation.js';
 import {
-  spawnDetached as defaultSpawnDetached,
-  kill as defaultKill,
-} from '../../../src/foundation/process-exec/index.js';
-import { isAlive as defaultL1IsAlive } from '../../../src/foundation/process-exec/process-control.js';
-import { getProcessStartTime as defaultGetProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
+  getOperationFinalPath,
+  getOperationRequestPath,
+  readOperationRecord,
+} from '../../../src/foundation/process-manager/operation-records.js';
+import { getOperationsDir } from '../../../src/foundation/process-manager/paths.js';
 import { makeAudit } from '../../helpers/audit.js';
-import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
-import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { ownerComplete, ownerProgress, primeIntent } from '../../helpers/process-owner.js';
+import { makeProcessRefCaptureForTest } from '../../helpers/process-ref-inspector.js';
+import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
 
-vi.mock('../../../src/foundation/process-manager/constants.js', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return {
-    ...actual,
-    DAEMON_SHUTDOWN_GRACE_MS: 0,
-    PROCESS_STOP_POLL_INTERVAL_MS: 10,
-    // 保留生产 SIGKILL_DEAD_VERIFY_GRACE_MS(1000)：真实 kernel reap 在满载下可能超过 50ms。
-  };
-});
+const CHILD_PID = 523100;
 
-const CHILD_SCRIPT = fileURLToPath(new URL('../../helpers/daemon-race-child.cjs', import.meta.url));
-
-describe('stop real process race (Phase 1204 Step G)', () => {
+describe('stop relocation race (phase 2280 E05)', () => {
   let tempDir: string;
   let nodeFs: NodeFileSystem;
-  const childPids: number[] = [];
 
   beforeEach(async () => {
-    tempDir = await createTrackedTempDir('stop-real-');
-    await fs.promises.mkdir(tempDir, { recursive: true });
+    tempDir = await createTrackedTempDir('stop-relocate-');
+    await fsPromises.mkdir(tempDir, { recursive: true });
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
-    childPids.length = 0;
   });
 
   afterEach(async () => {
-    for (const pid of childPids) {
-      try {
-        defaultKill(pid, 'KILL');
-      } catch {
-        // already dead
-      }
-    }
     await cleanupTempDir(tempDir);
   });
 
-  it('retires generation in active after child activates during stop', async () => {
+  it('retires the frozen generation from active after relocation during stop', async () => {
     const { audit } = makeAudit();
-    const clawId = 'stop-real-race';
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
+    const daemonDir = testClawDaemonDir(tempDir, 'stop-relocate');
+    nodeFs.ensureDirSync(daemonDir);
+    await primeIntent({ fs: nodeFs, audit }, daemonDir, 'stopped');
 
-    const ctx = installLegacyProcessRefInspector({
+    const ref = makeProcessRefCaptureForTest(CHILD_PID, 'Tue Nov 10 13:27:59 2026').value;
+    const record = newProcessGeneration({ fs: nodeFs, audit }, daemonDir);
+    const generationId = record.generation_id;
+    prepareGeneration({ fs: nodeFs, audit }, record);
+    expect(commitSpawning({ fs: nodeFs, audit }, record).kind).toBe('committed');
+    expect((await writeChildPid({ fs: nodeFs, audit }, record, CHILD_PID, undefined, ref)).kind)
+      .toBe('written');
+
+    // The child activates while the termination step is in progress.
+    const advance = vi.fn(async () => {
+      await fsPromises.rename(getSpawningDir(daemonDir), getActiveDir(daemonDir));
+      return ownerComplete('gone');
+    });
+    const ctx: ProcessManagerContext = {
       fs: nodeFs,
       audit,
-      l1IsAlive: defaultL1IsAlive,
-      kill: defaultKill,
-      spawnDetached: defaultSpawnDetached,
-      getProcessStartTime: defaultGetProcessStartTime,
-    });
-
-    // Parent prepares the generation and commits it to spawning.
-    const record = newProcessGeneration(ctx, daemonDir);
-    const generationId = record.generation_id;
-    prepareGeneration(ctx, record);
-    expect(commitSpawning(ctx, record).kind).toBe('committed');
-
-    // Spawn the real child that will activate on demand.
-    const logFile = path.join(daemonDir, 'logs', 'child.log');
-    nodeFs.ensureDirSync(path.dirname(logFile));
-    // phase 1763: spawnDetached 返回 typed outcome（Promise），提交点 = spawn 事件
-    const { pid } = await defaultSpawnDetached(process.execPath, [CHILD_SCRIPT, daemonDir], {
-      logFile,
-      env: { [PROCESS_GENERATION_ENV]: generationId, NODE_ENV: 'test' },
-    });
-    childPids.push(pid);
-
-    const childStartTime = defaultGetProcessStartTime(pid);
-    expect((await writeChildPid(ctx, record, pid, childStartTime)).kind).toBe('written');
-
-    // Barrier: let stop locate the generation in spawning, then let the child
-    // activate before the process actually dies.
-    const barrierPath = path.join(daemonDir, 'status', 'process', 'child-go');
-    let barrierWritten = false;
-    const CHILD_ACTIVATION_WAIT_BUDGET_MS = 5_000;
-    const l1IsAlive = (checkedPid: number, startTime?: string): boolean => {
-      if (!barrierWritten) {
-        barrierWritten = true;
-        nodeFs.ensureDirSync(path.dirname(barrierPath));
-        nodeFs.writeAtomicSync(barrierPath, 'go');
-        // Deterministically wait for the child to finish activating.
-        const deadline = Date.now() + CHILD_ACTIVATION_WAIT_BUDGET_MS;
-        while (!nodeFs.existsSync(getActiveDir(daemonDir)) && Date.now() < deadline) {
-          // spin
-        }
-      }
-      return defaultL1IsAlive(checkedPid, startTime);
+      beginTermination: vi.fn(() => ownerProgress()),
+      advanceTermination: advance,
+      sleep: async () => {},
     };
 
-    const result = await stopProcess(
-      installLegacyProcessRefInspector({ ...ctx, l1IsAlive }),
-      daemonDir,
-    );
-
-    expect(result).toMatchObject({ kind: 'stopped' });
-    expect(defaultL1IsAlive(pid, childStartTime)).toBe(false);
+    const result = await stopProcess(ctx, daemonDir);
+    expect(result).toEqual({ kind: 'stopped', pid: CHILD_PID, via: 'confirmed_gone' });
+    expect(advance).toHaveBeenCalledTimes(1);
     expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
     expect(nodeFs.existsSync(getActiveDir(daemonDir))).toBe(false);
     const retired = inspectRetiredGeneration({ fs: nodeFs, audit }, daemonDir, generationId);
     expect(retired.status).toBe('ok');
-    expect(retired.record.generation_id).toBe(generationId);
-    expect(getRetiredDirFor(daemonDir, generationId)).toEqual(expect.any(String));
-    const requestIds = await fs.promises.readdir(getStopResultsDir(daemonDir));
-    expect(requestIds).toHaveLength(1);
-    const resultDir = path.join(getStopResultsDir(daemonDir), requestIds[0]);
-    const termination = JSON.parse(await fs.promises.readFile(path.join(resultDir, 'termination.json'), 'utf8'));
-    const confirmation = JSON.parse(await fs.promises.readFile(path.join(resultDir, 'confirmation.json'), 'utf8'));
-    expect(termination).toMatchObject({
-      schema_version: 1,
-      record_kind: 'termination',
-      request_id: requestIds[0],
-      target_generation_id: generationId,
-      pid,
-      outcome: { kind: 'gone' },
-      evidence: { version: 1 },
+    expect(retired.status === 'ok' && retired.record.generation_id).toBe(generationId);
+    expect(nodeFs.existsSync(getRetiredDirFor(daemonDir, generationId))).toBe(true);
+
+    // The owner journal is the stop evidence; no legacy stop-results sidecars.
+    const opsDir = getOperationsDir(daemonDir);
+    const requestIds = await fsPromises.readdir(path.join(opsDir, 'requests'));
+    const stopRequestId = requestIds.find(id => {
+      const read = readOperationRecord(nodeFs, getOperationRequestPath(opsDir, id));
+      return read.kind === 'ok' && read.record.kind === 'request'
+        && read.record.action?.kind === 'stop_generation'
+        && read.record.action.generationId === generationId;
     });
-    expect(['sigterm', 'sigkill']).toContain(termination.outcome.via);
-    expect(confirmation).toMatchObject({
-      schema_version: 1,
-      record_kind: 'gone_confirmation',
-      request_id: requestIds[0],
-      target_generation_id: generationId,
-      pid,
-      outcome: 'gone',
-      evidence: { version: 1 },
-    });
+    expect(stopRequestId).toBeDefined();
+    const finalRead = readOperationRecord(nodeFs, getOperationFinalPath(opsDir, stopRequestId!));
+    expect(finalRead.kind).toBe('ok');
+    if (finalRead.kind !== 'ok' || finalRead.record.kind !== 'final') throw new Error('missing final');
+    expect(finalRead.record.outcome).toBe('complete');
+    expect(finalRead.record.targets).toEqual([
+      expect.objectContaining({ targetId: generationId, outcome: 'gone' }),
+    ]);
   });
 });

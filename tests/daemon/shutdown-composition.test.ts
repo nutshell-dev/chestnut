@@ -120,16 +120,16 @@ function coordinatorFixture(options: {
   const driver = driverFixture();
   const session = sessionFixture();
   const errors: string[] = [];
-  const retire = vi.fn(() => ({ kind: 'retired' }));
+  const exit = vi.fn(async () => ({ kind: 'published' }));
   const coordinator = createShutdownCoordinator({
     instances: { ...session, auditWriter: audit.audit },
     driver: () => driver.driver,
     generation: 'generation-j',
-    retire,
+    exit,
     reportError: message => { errors.push(message); },
     shutdownId: 'shutdown-j',
   });
-  return { audit, driver, session, errors, retire, coordinator };
+  return { audit, driver, session, errors, exit, coordinator };
 }
 
 async function flushMicrotasks(count = 8): Promise<void> {
@@ -206,7 +206,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
     expect(results[1]).toBe(results[0]);
     expect(results[2]).toBe(results[0]);
     expect(fixture.session.dispose).toHaveBeenCalledTimes(1);
-    expect(fixture.retire).toHaveBeenCalledTimes(1);
+    expect(fixture.exit).toHaveBeenCalledTimes(1);
     expect(fixture.audit.disposeWithOutcome).toHaveBeenCalledTimes(1);
   });
 
@@ -218,7 +218,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
       instances: { ...real.session, auditWriter: audit.audit },
       driver: () => driver.driver,
       generation: 'generation-j2',
-      retire: () => undefined,
+      exit: async () => undefined,
       reportError: () => { throw new Error('unexpected persistence error'); },
     });
 
@@ -248,7 +248,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
         instances: { ...real.session, auditWriter: audit.audit },
         driver: () => driver.driver,
         generation: 'generation-j3',
-        retire: () => undefined,
+        exit: async () => undefined,
         reportError: message => { errors.push(message); },
       });
 
@@ -340,7 +340,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
         instances: { ...session, auditWriter: audit.audit },
         driver: () => driver,
         generation: 'generation-j5',
-        retire: () => undefined,
+        exit: async () => undefined,
       });
       const eventLoop = {
         run: vi.fn(async () => { throw new Error('fatal'); }),
@@ -399,7 +399,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
       instances: { ...session, auditWriter: audit.audit },
       driver: () => driver.driver,
       generation: 'generation-j6',
-      retire: () => undefined,
+      exit: async () => undefined,
     });
     const handle = coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS });
     driver.complete();

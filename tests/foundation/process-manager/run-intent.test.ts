@@ -10,11 +10,15 @@ import {
   stopGeneration,
 } from '../../../src/foundation/process-manager/run-intent.js';
 import { getRunIntentPath } from '../../../src/foundation/process-manager/paths.js';
+import { ensureResourceState } from '../../../src/foundation/process-manager/resource-state.js';
 import {
   GENERATION_FILE,
   PID_FILE,
   READY_FILE,
   getActiveDir,
+  getRetiredDirFor,
+  getSpawningDir,
+  retireGeneration,
 } from '../../../src/foundation/process-manager/generation.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -49,6 +53,12 @@ beforeEach(async () => {
   nodeFs = new NodeFileSystem({ baseDir: tempDir });
   const { audit } = makeAudit();
   ctx = { fs: nodeFs, audit };
+  await nodeFs.ensureDir(daemonDir());
+  // Production initializes the resource identity before any generation or
+  // intent write; the tests mirror that entry ordering.
+  expect(ensureResourceState(nodeFs, daemonDir(), {
+    sourceEvidence: { suite: 'run-intent' },
+  })).toMatchObject({ kind: 'ready' });
 });
 
 afterEach(async () => {
@@ -145,6 +155,114 @@ describe('phase 2280 C01: PM run intent', () => {
     expect(readRunIntent(ctx, daemonDir())).toMatchObject({
       kind: 'known',
       value: { revision: 1, mode: 'stopped' },
+    });
+  });
+
+  it('recovers the original request after the last completion failure (R4)', async () => {
+    class CompletionLinkFaultFs extends NodeFileSystem {
+      override linkExclusiveSync(from: string, to: string): void {
+        if (String(to).includes(`${path.sep}completions${path.sep}`)) {
+          throw Object.assign(new Error('synthetic completion link failure'), { code: 'EIO' });
+        }
+        super.linkExclusiveSync(from, to);
+      }
+    }
+    const faultyCtx: ProcessManagerContext = {
+      ...ctx,
+      fs: new CompletionLinkFaultFs({ baseDir: tempDir! }),
+    };
+    const first = await requestRunMode(faultyCtx, daemonDir(), 'running');
+    expect(first).toMatchObject({
+      kind: 'blocked',
+      visibleIntent: { revision: 1, mode: 'running' },
+    });
+    if (first.kind === 'blocked') expect(String(first.cause)).toContain('EIO');
+
+    const next = await requestRunMode(ctx, daemonDir(), 'stopped');
+    expect(next).toMatchObject({ kind: 'committed', intent: { revision: 2, mode: 'stopped' } });
+    expect(readRunIntent(ctx, daemonDir())).toMatchObject({
+      kind: 'known',
+      value: { revision: 2, mode: 'stopped' },
+    });
+  });
+
+  it('recovers an intent whose durability was unknown without duplicating the revision (R4)', async () => {
+    class IntentUnknownFs extends NodeFileSystem {
+      override writeAtomicSync(relativePath: string, content: string) {
+        const result = super.writeAtomicSync(relativePath, content);
+        if (String(relativePath).includes('run-intent.json')) {
+          return {
+            kind: 'committed_durability_unknown' as const,
+            error: Object.assign(new Error('synthetic intent fsync failure'), { code: 'EIO' }),
+          };
+        }
+        return result;
+      }
+    }
+    const faultyCtx: ProcessManagerContext = {
+      ...ctx,
+      fs: new IntentUnknownFs({ baseDir: tempDir! }),
+    };
+    const first = await requestRunMode(faultyCtx, daemonDir(), 'running');
+    expect(first).toMatchObject({ kind: 'pending', visibleIntent: { revision: 1 } });
+    if (first.kind === 'pending') expect(String(first.cause)).toContain('EIO');
+
+    const next = await requestRunMode(ctx, daemonDir(), 'running');
+    expect(next).toMatchObject({ kind: 'committed', intent: { revision: 2 } });
+    expect(readRunIntent(ctx, daemonDir())).toMatchObject({
+      kind: 'known',
+      value: { revision: 2, mode: 'running' },
+    });
+  });
+
+  it('never redirects an old stop to a newly spawning generation (R3)', async () => {
+    await writeActiveGeneration('gen-old', 515151);
+    const stopped = await requestRunMode(ctx, daemonDir(), 'stopped');
+    expect(stopped).toMatchObject({
+      kind: 'committed',
+      intent: { revision: 1, mode: 'stopped' },
+      targetGenerationId: 'gen-old',
+    });
+    expect(retireGeneration(ctx, daemonDir(), { generationId: 'gen-old' }, 'stopped', 'active').kind)
+      .toBe('retired');
+    const spawningDir = getSpawningDir(daemonDir());
+    nodeFs.ensureDirSync(spawningDir);
+    nodeFs.writeAtomicSync(path.join(spawningDir, GENERATION_FILE), JSON.stringify({
+      schema_version: 1,
+      generation_id: 'gen-new',
+      daemon_dir: daemonDir(),
+      parent_pid: process.pid,
+      created_at: new Date().toISOString(),
+    }));
+    const spawningBytes = nodeFs.readSync(path.join(spawningDir, GENERATION_FILE));
+    const intentBytes = nodeFs.readSync(getRunIntentPath(daemonDir()));
+
+    const outcome = await stopGeneration(ctx, daemonDir(), {
+      expectedGeneration: 'gen-old',
+      expectedIntentRevision: 1,
+      cause: 'requested_stop',
+    });
+    expect(outcome).toEqual({ kind: 'not_running' });
+    expect(nodeFs.readSync(path.join(spawningDir, GENERATION_FILE))).toBe(spawningBytes);
+    expect(nodeFs.readSync(getRunIntentPath(daemonDir()))).toBe(intentBytes);
+    expect(nodeFs.existsSync(getRetiredDirFor(daemonDir(), 'gen-new'))).toBe(false);
+  });
+
+  it('rejects an old stop when the intent revision advanced for the same generation (R3)', async () => {
+    await writeActiveGeneration('gen-same', 525252);
+    await requestRunMode(ctx, daemonDir(), 'stopped');
+    await requestRunMode(ctx, daemonDir(), 'running');
+
+    const outcome = await stopGeneration(ctx, daemonDir(), {
+      expectedGeneration: 'gen-same',
+      expectedIntentRevision: 1,
+      cause: 'requested_stop',
+    });
+    expect(outcome).toMatchObject({ kind: 'failed', stage: 'target_lookup' });
+    expect(nodeFs.existsSync(getActiveDir(daemonDir()))).toBe(true);
+    expect(readRunIntent(ctx, daemonDir())).toMatchObject({
+      kind: 'known',
+      value: { revision: 2, mode: 'running' },
     });
   });
 });

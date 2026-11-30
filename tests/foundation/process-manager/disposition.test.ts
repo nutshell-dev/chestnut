@@ -35,6 +35,7 @@ import {
 } from '../../../src/foundation/process-manager/operation-records.js';
 import { getOperationsDir } from '../../../src/foundation/process-manager/paths.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { ensureResourceState } from '../../../src/foundation/process-manager/resource-state.js';
 
 const TIMING = { graceMs: 10, confirmMs: 10, pollIntervalMs: 1 };
 
@@ -77,6 +78,10 @@ async function makeWorkspace(label: string): Promise<Workspace> {
   const nodeFs = new NodeFileSystem({ baseDir: tempDir });
   const daemonDir = testClawDaemonDir(tempDir, label);
   const { audit } = makeAudit();
+  nodeFs.ensureDirSync(daemonDir);
+  expect(ensureResourceState(nodeFs, daemonDir, {
+    sourceEvidence: { suite: 'disposition' },
+  })).toMatchObject({ kind: 'ready' });
   const workspace = { tempDir, nodeFs, daemonDir, ctx: { fs: nodeFs, audit } };
   current = workspace;
   return workspace;
@@ -365,8 +370,9 @@ describe('phase 2280 B05: owned disposition', () => {
     expect(begin).not.toHaveBeenCalled();
   });
 
-  it('treats a missing resource root as unknown instead of an empty candidate set', async () => {
+  it('treats a missing resource identity/root as unknown instead of an empty candidate set', async () => {
     const workspace = await makeWorkspace('root-missing');
+    await fsPromises.rm(workspace.daemonDir, { recursive: true, force: true });
     const begin = vi.fn();
     const receipt = await reconcileOwnedProcesses(workspace.ctx, workspace.daemonDir, {
       cause: 'requested_stop',
@@ -376,11 +382,15 @@ describe('phase 2280 B05: owned disposition', () => {
     expect(receipt.kind).toBe('blocked');
     expect(receipt.problems).toHaveLength(1);
     expect(receipt.problems?.[0]).toMatchObject({
-      reason: 'root_missing',
+      reason: 'resource_missing',
       source: workspace.daemonDir,
     });
     expect(receipt.targets).toEqual([]);
     expect(begin).not.toHaveBeenCalled();
+
+    // The candidate collector keeps its own root guard for direct callers.
+    const collected = collectOwnedDispositionTargets(workspace.ctx, workspace.daemonDir, 'all');
+    expect(collected.problems[0]).toMatchObject({ reason: 'root_missing' });
   });
 
   it('reports a retired path that is not a directory as unknown', async () => {

@@ -47,6 +47,7 @@ import {
 } from '../../helpers/generation-fixtures.js';
 import type { DaemonDir } from '../../../src/foundation/process-manager/index.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+import { seedOwnerIntent } from '../../helpers/process-owner.js';
 
 // Business deadlines, observation waits, polling, and Vitest runner ceilings are independent.
 const JOIN_SUCCESS_BOOT_DEADLINE_MS = 5_000;
@@ -126,6 +127,15 @@ function defaultCtx(
   });
 }
 
+function runEnsure(
+  ctx: ProcessManagerContext,
+  daemonDir: DaemonDir,
+  options: SpawnOptions,
+): Promise<Awaited<ReturnType<typeof ensureRunning>>> {
+  seedOwnerIntent(ctx, daemonDir);
+  return ensureRunning(ctx, daemonDir, options);
+}
+
 function spawnOptionsFor(tempDir: string, clawId: string): SpawnOptions {
   return {
     command: 'node',
@@ -179,7 +189,7 @@ describe('ensureRunning', () => {
     writeActiveGenerationSync(daemonDir, { generationId, pid: process.pid });
 
     const ctx = defaultCtx(nodeFs, audit);
-    const outcome = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-already-ready'));
+    const outcome = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-already-ready'));
 
     expect(outcome).toEqual({ kind: 'already_ready', pid: process.pid });
     expect(ctx.spawnDetached).not.toHaveBeenCalled();
@@ -190,7 +200,7 @@ describe('ensureRunning', () => {
     const daemonDir = testClawDaemonDir(tempDir, 'ensure-spawned');
 
     const ctx = defaultCtx(nodeFs, audit);
-    const outcome = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-spawned'));
+    const outcome = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-spawned'));
 
     expect(outcome).toEqual({ kind: 'spawned', pid: process.pid });
     expect(ctx.spawnDetached).toHaveBeenCalledTimes(1);
@@ -227,7 +237,7 @@ describe('ensureRunning', () => {
     });
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: realL1 });
 
-    const outcome = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-active-owner'));
+    const outcome = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-active-owner'));
 
     expect(outcome).toEqual({ kind: 'joined', pid: process.pid, generationId });
     expect(ctx.spawnDetached).not.toHaveBeenCalled();
@@ -242,7 +252,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(nodeFs, audit);
     // Phase 1995 Step B：本用例先等 audit 再写 ready，满负载下 500ms 过紧 → 放宽到 5000ms
     timing.bootDeadlineMs = JOIN_SUCCESS_BOOT_DEADLINE_MS;
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-spawning'));
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-spawning'));
 
     // spawn precheck 已对 foreign spawning 写 commit_lost 审计 → join 已开始轮询
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
@@ -297,7 +307,7 @@ describe('ensureRunning', () => {
     const ctx = defaultCtx(fsProxy as NodeFileSystem, audit);
     // Phase 1995 Step B：本用例先等 audit 再写 ready，满负载下 500ms 过紧 → 放宽到 5000ms
     timing.bootDeadlineMs = JOIN_SUCCESS_BOOT_DEADLINE_MS;
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-commit-lost'));
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-commit-lost'));
 
     // commit collision 已重读 winner 并写 commit_lost 审计 → join 已开始轮询
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
@@ -328,7 +338,7 @@ describe('ensureRunning', () => {
     }), 'utf-8');
 
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: vi.fn().mockReturnValue(false) });
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-died')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-died')).catch((e) => e);
 
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
     expect(err).not.toBeInstanceOf(ProcessSpawnConflictError);
@@ -359,7 +369,7 @@ describe('ensureRunning', () => {
 
     const injected = epermError();
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: vi.fn().mockImplementation(() => { throw injected; }) });
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-precheck-unavailable')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-precheck-unavailable')).catch((e) => e);
 
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
     expect(err.reason).toBe('winner_probe_unavailable');
@@ -403,7 +413,7 @@ describe('ensureRunning', () => {
       throw esrchError();
     });
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: realL1 });
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-esrch-is-dead')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-esrch-is-dead')).catch((e) => e);
 
     // ESRCH = pid 已消失（死亡终局），按 winner_died 交付而非 probe_unavailable
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
@@ -426,7 +436,7 @@ describe('ensureRunning', () => {
 
     const injected = epermError();
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: vi.fn().mockImplementation(() => { throw injected; }) });
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-spawning-unavailable')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-spawning-unavailable')).catch((e) => e);
 
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
     expect(err.reason).toBe('winner_probe_unavailable');
@@ -468,7 +478,7 @@ describe('ensureRunning', () => {
     });
     const ctx = defaultCtx(nodeFs, audit, { l1IsAlive: realL1 });
 
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-active-unavailable')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-active-unavailable')).catch((e) => e);
 
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
     expect(err.reason).toBe('winner_probe_unavailable');
@@ -489,7 +499,7 @@ describe('ensureRunning', () => {
     await writeFailureFactSync(daemonDir, generationId, 'child boot exploded');
 
     const ctx = defaultCtx(nodeFs, audit);
-    const err = await ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-failed')).catch((e) => e);
+    const err = await runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-failed')).catch((e) => e);
 
     expect(err).toBeInstanceOf(ProcessWinnerConvergenceError);
     expect(err.reason).toBe('winner_failed');
@@ -505,7 +515,7 @@ describe('ensureRunning', () => {
     await writeFailureFactSync(daemonDir, generationId, 'died during boot');
 
     const ctx = defaultCtx(nodeFs, audit);
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-retired-failed')).catch((e) => e);
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-retired-failed')).catch((e) => e);
 
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
     await fs.mkdir(path.dirname(getRetiredDirFor(daemonDir, generationId)), { recursive: true });
@@ -524,7 +534,7 @@ describe('ensureRunning', () => {
     writeSpawningGenerationSync(daemonDir, { generationId, pid: process.pid });
 
     const ctx = defaultCtx(nodeFs, audit);
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-retired')).catch((e) => e);
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-retired')).catch((e) => e);
 
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
     await fs.mkdir(path.dirname(getRetiredDirFor(daemonDir, generationId)), { recursive: true });
@@ -544,7 +554,7 @@ describe('ensureRunning', () => {
     writeSpawningGenerationSync(daemonDir, { generationId, pid: process.pid });
 
     const ctx = defaultCtx(nodeFs, audit);
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-replaced')).catch((e) => e);
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-replaced')).catch((e) => e);
 
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
     writeActiveGenerationSync(daemonDir, { generationId: otherGenerationId, pid: process.pid });
@@ -563,7 +573,7 @@ describe('ensureRunning', () => {
     writeSpawningGenerationSync(daemonDir, { generationId, pid: process.pid });
 
     const ctx = defaultCtx(nodeFs, audit);
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-vanished')).catch((e) => e);
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-winner-vanished')).catch((e) => e);
 
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
     await fs.rm(getSpawningDir(daemonDir), { recursive: true, force: true });
@@ -581,7 +591,7 @@ describe('ensureRunning', () => {
     writeSpawningGenerationSync(daemonDir, { generationId, pid: process.pid });
 
     const ctx = defaultCtx(nodeFs, audit);
-    const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-malformed')).catch((e) => e);
+    const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-malformed')).catch((e) => e);
 
     await waitForAuditEvent(emitter, events, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, ENSURE_AUDIT_WAIT_BUDGET_MS);
     await fs.writeFile(path.join(getSpawningDir(daemonDir), 'generation.json'), '{not json', 'utf-8');
@@ -604,7 +614,7 @@ describe('ensureRunning', () => {
     const ADVANCE_PAST_DEADLINE_MS = BOOT_DEADLINE_MS + 100; // 略超 deadline，保证 timeout 分支触发
     try {
       const ctx = defaultCtx(nodeFs, audit);
-      const promise = ensureRunning(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-timeout')).catch((e) => e);
+      const promise = runEnsure(ctx, daemonDir, spawnOptionsFor(tempDir, 'ensure-join-timeout')).catch((e) => e);
 
       // Durable orphan cleanup is async; wait until spawn has lost to the existing
       // winner and join owns the shared deadline before advancing fake time.
@@ -633,8 +643,8 @@ describe('ensureRunning', () => {
     const ctxB = defaultCtx(nodeFs, auditB);
     const options = spawnOptionsFor(tempDir, 'ensure-concurrent');
 
-    const promiseA = ensureRunning(ctxA, daemonDir, options);
-    const promiseB = ensureRunning(ctxB, daemonDir, options);
+    const promiseA = runEnsure(ctxA, daemonDir, options);
+    const promiseB = runEnsure(ctxB, daemonDir, options);
 
     // 等 winner 提交 spawning 并写入 child PID（spawn  readiness loop 前）
     const deadline = Date.now() + WINNER_PID_WAIT_BUDGET_MS;
@@ -663,7 +673,8 @@ describe('ensureRunning', () => {
     expect(kinds).toEqual(['joined', 'spawned']);
     const joined = [outcomeA, outcomeB].find((o) => o.kind === 'joined');
     expect(joined).toMatchObject({ kind: 'joined', pid: process.pid, generationId: winnerGenerationId });
-    // winner spawn readiness + loser join 各消费共享原语一次
-    expect(h.convergenceCalls).toBe(2);
+    // winner spawn readiness + loser winner-discovery + loser join each consume
+    // the shared primitive; no component owns a private poll loop.
+    expect(h.convergenceCalls).toBe(3);
   });
 });
