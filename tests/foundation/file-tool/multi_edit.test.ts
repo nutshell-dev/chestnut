@@ -323,9 +323,9 @@ describe('multi_edit tool', () => {
       }, ctx);
 
       expect(result.success).toBe(false);
-      expect(result.content).toContain('not been fully read');
-      expect(result.content).toContain('at least one edit uses replaceAll=true');
-      expect(result.content).toContain('remove replaceAll from all edits');
+      expect(result.content).toContain('Read the whole file with read before retrying');
+      expect(result.content).not.toContain('at least one edit uses replaceAll=true');
+      expect(result.content).toContain('without replaceAll');
 
       const content = await mockFs.read('clawspace/r.txt');
       expect(content).toBe('foo bar foo baz');
@@ -384,7 +384,7 @@ describe('multi_edit tool', () => {
       }, ctx);
 
       expect(result.success).toBe(false);
-      expect(result.content).toMatch(/modified since/);
+      expect(result.content).toContain('The contents of "s.txt" have changed.');
 
       const content = await mockFs.read('clawspace/s.txt');
       expect(content).toBe('foo CHANGED foo');

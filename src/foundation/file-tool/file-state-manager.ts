@@ -20,7 +20,6 @@
 import type { ExecContext } from '../tools/index.js';
 import { computeContentHash } from './file-hash.js';
 import { FILE_TOOL_AUDIT_EVENTS } from './audit-events.js';
-import { formatErr } from '../node-utils/index.js';
 
 /**
  * Record a `read` tool invocation result into the gate state map.
@@ -35,38 +34,17 @@ export function recordReadResult(
   ctx: ExecContext,
   resolvedPath: string,
   fullFileContent: string,
-  mtime: number,
   isFullRead: boolean,
 ): void {
-  ctx.readFileState.set(resolvedPath, {
-    hash: computeContentHash(fullFileContent),
-    timestamp: mtime,
-    isFullRead,
-  });
+  const hash = computeContentHash(fullFileContent);
+  ctx.readFileState.set(resolvedPath, { hash, isFullRead });
   // phase 694: 拆 op + path + isFullRead/reason 为各自 col、延续 phase 690-693
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.READ_FILE_STATE_RECORDED,
     `op=read`,
     `path=${resolvedPath}`,
+    `hash=${hash}`,
     `isFullRead=${isFullRead}`,
-  );
-}
-
-/** Invalidate one path when read cannot obtain a stat-backed version credential. */
-export function recordReadStatFailure(ctx: ExecContext, resolvedPath: string, error: unknown): void {
-  const previous = ctx.readFileState.get(resolvedPath);
-  ctx.readFileState.delete(resolvedPath);
-  ctx.auditWriter?.write(
-    FILE_TOOL_AUDIT_EVENTS.READ_FILE_STAT_FAILED,
-    `claw_dir=${ctx.clawDir}`,
-    `path=${resolvedPath}`,
-    `invalidated=${previous !== undefined}`,
-    ...(previous ? [
-      `previous_hash=${previous.hash}`,
-      `previous_timestamp=${previous.timestamp}`,
-      `previous_isFullRead=${previous.isFullRead}`,
-    ] : []),
-    `reason=${formatErr(error)}`,
   );
 }
 
@@ -80,18 +58,15 @@ export function recordWriteResult(
   ctx: ExecContext,
   resolvedPath: string,
   newContent: string,
-  newMtime: number,
 ): void {
-  ctx.readFileState.set(resolvedPath, {
-    hash: computeContentHash(newContent),
-    timestamp: newMtime,
-    isFullRead: true,
-  });
+  const hash = computeContentHash(newContent);
+  ctx.readFileState.set(resolvedPath, { hash, isFullRead: true });
   // phase 694: 拆 op + path + isFullRead/reason 为各自 col、延续 phase 690-693
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.READ_FILE_STATE_RECORDED,
     `op=write`,
     `path=${resolvedPath}`,
+    `hash=${hash}`,
     `isFullRead=true`,
   );
 }
@@ -109,20 +84,17 @@ export function recordEditResult(
   ctx: ExecContext,
   resolvedPath: string,
   newContent: string,
-  newMtime: number,
 ): void {
   const prev = ctx.readFileState.get(resolvedPath);
   const isFullRead = prev?.isFullRead ?? false;
-  ctx.readFileState.set(resolvedPath, {
-    hash: computeContentHash(newContent),
-    timestamp: newMtime,
-    isFullRead,
-  });
+  const hash = computeContentHash(newContent);
+  ctx.readFileState.set(resolvedPath, { hash, isFullRead });
   // phase 694: 拆 op + path + isFullRead/reason 为各自 col、延续 phase 690-693
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.READ_FILE_STATE_RECORDED,
     `op=edit`,
     `path=${resolvedPath}`,
+    `hash=${hash}`,
     `isFullRead=${isFullRead}`,
   );
 }

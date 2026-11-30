@@ -35,7 +35,7 @@ const MultiEditInputSchema = z.object({
       oldText: z.string().describe('Exact text to replace'),
       newText: z.string().describe('Replacement text (empty string deletes the matched range)'),
       replaceAll: z.boolean().optional().describe(
-        'If true, replace all occurrences instead of just the first'
+        'If true, replace every occurrence. Read the whole file first; the operation is refused if its contents have changed.'
       ),
     }).strict()
   ).describe(
@@ -134,10 +134,7 @@ export const multiEditTool: Tool = {
       const gate = await enforceFullReadGate(ctx, resolved, filePath);
       throwIfFileToolAborted(ctx.signal);
       if (!gate.ok) {
-        return {
-          success: false,
-          content: gate.result.content + ` This is required because at least one edit uses replaceAll=true, which rewrites every match. Alternatively, remove replaceAll from all edits (each edit must uniquely match).`,
-        };
+        return gate.result;
       }
     }
 

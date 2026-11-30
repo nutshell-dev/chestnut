@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'fs';
+import { createHash } from 'crypto';
 import * as path from 'path';
 import { readTool } from '../../../src/foundation/file-tool/read.js';
 import { writeTool } from '../../../src/foundation/file-tool/write.js';
@@ -14,6 +15,10 @@ import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 const CAP = READ_OUTPUT_HARD_CAP_BYTES;
 const TARGET = 'clawspace/data.txt';
 const FAILURE_NOTE = '\n[truncated - overflow persist failed]';
+
+function sha256(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
 
 describe('phase 2102: read UTF-8 byte budget', () => {
   let tempDir: string;
@@ -115,6 +120,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(result.success).toBe(true);
     expect(files).toHaveLength(overflows ? 1 : 0);
     expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(!overflows);
+    expect(ctx.readFileState.get(TARGET)?.hash).toBe(sha256(source));
     expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(CAP);
     expect(result.metadata?.output?.ownerBounded).toBe(overflows ? true : undefined);
     if (!overflows) {
@@ -255,7 +261,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
 
     const write = await writeTool.execute({ path: 'data.txt', content: 'REPLACED' }, ctx);
     expect(write.success).toBe(false);
-    expect(write.content).toContain('has not been fully read');
+    expect(write.content).toContain('Read the whole file with read before retrying');
     expect(await fs.readFile(path.join(workspaceDir, 'data.txt'), 'utf8')).toBe(source);
   });
 
@@ -316,7 +322,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
     expect(ctx.readFileState.get(TARGET)?.isFullRead).toBe(false);
     const write = await writeTool.execute({ path: 'data.txt', content: 'REPLACED' }, ctx);
     expect(write.success).toBe(false);
-    expect(write.content).toContain('has not been fully read');
+    expect(write.content).toContain('Read the whole file with read before retrying');
     expect(await fs.readFile(path.join(workspaceDir, 'data.txt'), 'utf8')).toBe(source);
   });
 

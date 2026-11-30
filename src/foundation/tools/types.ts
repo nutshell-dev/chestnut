@@ -37,10 +37,8 @@ import type { TraceId } from '../audit/index.js';
  * Cross-target reads MUST NOT write to caller's map (see l2_file_tool.md §7.A.invariant 2).
  */
 export interface FileState {
-  /** SHA-256 hex digest of content seen by the agent. */
+  /** SHA-256 of the exact observed UTF-8 text (fs.read, explicit write, or verified edit). */
   hash: string;
-  /** File mtime (ms epoch) at the time of the read. */
-  timestamp: number;
   /**
    * True iff the read covered every current line of the file:
    * (a) visible range started at line 1 (offset undefined OR offset === 1)
@@ -145,7 +143,7 @@ export interface ExecutionAudit {
   trace_id?: TraceId;
   /**
    * Per-claw read state for overwrite gate (phase 1430、formerly `fullyReadPaths: Set<string>`).
-   * Map<resolvedPath, FileState{hash, timestamp, isFullRead}>.
+   * Map<resolvedPath, FileState{hash, isFullRead}>.
    * Cross-claw reads MUST NOT write to caller's map (per §7.A.invariant 2).
    *
    * Lifecycle (phase 1443): persisted to `<clawDir>/read-state.json` when `persistReadFileState=true`;

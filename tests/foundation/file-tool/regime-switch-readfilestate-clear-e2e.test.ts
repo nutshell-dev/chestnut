@@ -190,7 +190,7 @@ describe('regime switch post-commit readFileState clear e2e (phase 1850 Step D /
     // post-switch: gate must reject overwrite (state purged)
     const writeRes = await writeTool.execute({ path: 'doc.md', content: 'post-switch attack' }, ctx);
     expect(writeRes.success).toBe(false);
-    expect(writeRes.content).toMatch(/not been fully read/);
+    expect(writeRes.content).toContain('Read the whole file with read before retrying');
 
     const gateAudits = audit.events.filter(e => e[0] === FILE_TOOL_AUDIT_EVENTS.OVERWRITE_GATE_REJECTED);
     expect(gateAudits.length).toBe(1);

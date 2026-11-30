@@ -193,14 +193,16 @@ describe('phase 2093 Step B: write backup result gating', () => {
     backupWriteThrows?: Error;
     /** 真实备份写完成后替换 AtomicWriteResult，模拟目录 fsync 结果。 */
     backupWriteResult?: Awaited<ReturnType<NodeFileSystem['writeAtomic']>>;
-    /** 目标 read 抛错（在 readTool 建立 gate 之后设置） */
+    /** 目标 read 抛错（在 readTool 建立 gate 之后设置；after 次目标读取仍成功） */
     targetReadThrows?: Error;
+    targetReadThrowsAfter?: number;
     /** 第 N 次之后的 exists 调用抛错（1 = gate 之后的备份 exists） */
     existsThrowsAfter?: number;
     /** 第 N 次及之后的 exists 返回 false 并真实删除目标（模拟备份前消失） */
     targetGoneAfter?: number;
     backupWrites: number;
     targetWrites: number;
+    targetReadCalls: number;
     existsCalls: number;
   }
 
@@ -232,7 +234,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
   }
 
   function makeHarness() {
-    const faults: Faults = { backupWrites: 0, targetWrites: 0, existsCalls: 0 };
+    const faults: Faults = { backupWrites: 0, targetWrites: 0, targetReadCalls: 0, existsCalls: 0 };
     const { audit, events } = makeAudit();
     const guardedCalls = { write: 0, append: 0 };
 
@@ -253,7 +255,13 @@ describe('phase 2093 Step B: write backup result gating', () => {
         }
         if (prop === 'read') {
           return async (p: string) => {
-            if (faults.targetReadThrows && p === TARGET) throw faults.targetReadThrows;
+            if (p === TARGET) {
+              faults.targetReadCalls++;
+              if (faults.targetReadThrows
+                && faults.targetReadCalls > (faults.targetReadThrowsAfter ?? 0)) {
+                throw faults.targetReadThrows;
+              }
+            }
             return target.read(p);
           };
         }
@@ -358,7 +366,9 @@ describe('phase 2093 Step B: write backup result gating', () => {
     expect(readResult.success).toBe(true);
     const stateBefore = ctx.readFileState.get(TARGET);
 
-    // gate 完成后才注入：mtime 未变 → gate 不再 read，只有备份 read 命中
+    // 共享门先读当前内容；仅让随后的备份读取失败，验证 fail-closed 仍在原位。
+    faults.targetReadCalls = 0;
+    faults.targetReadThrowsAfter = 1;
     faults.targetReadThrows = new Error('[EIO] synthetic backup read EIO');
     const result = await writeTool.execute({ path: 'data.txt', content: 'REPLACEMENT' }, ctx);
 
@@ -800,7 +810,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
 
     const writeAttempt = await writeTool.execute({ path: 'grow.txt', content: 'REPLACEMENT' }, ctx);
     expect(writeAttempt.success).toBe(false);
-    expect(writeAttempt.content).toContain('has not been fully read');
+    expect(writeAttempt.content).toContain('Read the whole file with read before retrying');
     expect(writeAttempt.content).toContain('grow.txt');
     expect(await fs.readFile(growPath, 'utf8')).toBe(bigVersion);
   });

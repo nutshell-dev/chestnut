@@ -29,12 +29,6 @@ import { createClawPermissionChecker } from '../../../src/core/permissions/claw-
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
 
-/**
- * Mtime tick guard (15ms): 等 OS mtime 精度 tick 跨过、保 fs.stat 看到 mtime 变化.
- * Derivation: > APFS/ext4 ms 级 mtime 粒度 / 跨平台 1 tick safety margin.
- */
-const MTIME_TICK_GUARD_MS = 15;
-
 interface E2eCtx {
   ctx: ExecContextImpl;
   audit: ReturnType<typeof makeAudit>;
@@ -89,8 +83,9 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
     // 磁盘 verify
     const diskRaw = await fs.readFile(path.join(clawDir, READ_STATE_FILE), 'utf-8');
     const onDisk = JSON.parse(diskRaw);
-    expect(onDisk.version).toBe(1);
+    expect(onDisk.version).toBe(2);
     expect(onDisk.entries['clawspace/small.md']).toEqual(stateA);
+    expect(onDisk.entries['clawspace/small.md']).not.toHaveProperty('timestamp');
 
     // Runtime B：fresh ctx + load
     const { ctx: ctxB, audit: auditB } = await makeCtx(clawDir, true);
@@ -99,7 +94,7 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
     expect(ctxB.readFileState.get('clawspace/small.md')).toEqual(stateA);
     const loadAudits = auditB.events.filter(e => e[0] === FILE_TOOL_AUDIT_EVENTS.READ_FILE_STATE_LOADED);
     expect(loadAudits.length).toBe(1);
-    expect(loadAudits[0].join(' ')).toMatch(/result=ok entry_count=1/);
+    expect(loadAudits[0].join(' ')).toMatch(/result=ok version=2 entry_count=1/);
   });
 
   it('case 2: Runtime B accepts overwrite after Runtime A full-read (hash matches, gate pass)', async () => {
@@ -129,8 +124,7 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
     await readTool.execute({ path: 'y.md' }, ctxA);
     await persistReadFileState(ctxA);  // step-boundary commit
 
-    // external modify between A teardown and B startup
-    await new Promise(r => setTimeout(r, MTIME_TICK_GUARD_MS));  // mtime tick guard (cross-platform ms precision)
+    // External content change is sufficient; no mtime tick or stat dependency.
     await fs.writeFile(path.join(clawDir, 'clawspace/y.md'), 'externally modified');
 
     // B: load + attempt overwrite
@@ -139,7 +133,7 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
 
     const writeRes = await writeTool.execute({ path: 'y.md', content: 'v2 attempt' }, ctxB);
     expect(writeRes.success).toBe(false);
-    expect(writeRes.content).toMatch(/modified since/);
+    expect(writeRes.content).toContain('The contents of "y.md" have changed.');
 
     const gateAudits = auditB.events.filter(e => e[0] === FILE_TOOL_AUDIT_EVENTS.OVERWRITE_GATE_REJECTED);
     expect(gateAudits.length).toBe(1);
@@ -165,7 +159,7 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
 
     const writeRes = await writeTool.execute({ path: 'long.md', content: 'wipe' }, ctxB);
     expect(writeRes.success).toBe(false);
-    expect(writeRes.content).toMatch(/not been fully read/);
+    expect(writeRes.content).toContain('Read the whole file with read before retrying');
 
     const gateAudits = auditB.events.filter(e => e[0] === FILE_TOOL_AUDIT_EVENTS.OVERWRITE_GATE_REJECTED);
     expect(gateAudits.length).toBe(1);
@@ -188,7 +182,7 @@ describe('Runtime restart gate e2e (phase 1452 / F-NEXT.3)', () => {
     // gate rejects as "never read"（fail-safe → claw 必须重 read）
     const writeRes = await writeTool.execute({ path: 'z.md', content: 'v2 attempt' }, ctxB);
     expect(writeRes.success).toBe(false);
-    expect(writeRes.content).toMatch(/not been fully read/);
+    expect(writeRes.content).toContain('Read the whole file with read before retrying');
 
     const gateAudits = auditB.events.filter(e => e[0] === FILE_TOOL_AUDIT_EVENTS.OVERWRITE_GATE_REJECTED);
     expect(gateAudits.length).toBe(1);
