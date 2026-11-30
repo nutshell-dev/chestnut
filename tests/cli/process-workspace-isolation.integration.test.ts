@@ -1,14 +1,19 @@
 /**
- * Phase 2280 D03: two real workspaces under the same installation.
+ * Phase 2280 D03 + E06: two real workspaces under the same installation.
  *
  * Fixture A runs a sentinel with a daemon-looking argv and must never receive a
- * non-approved signal. Fixture B owns a real retired/active generation whose
- * termination is driven by the resource owner. This file performs real OS
- * signal delivery, so it only runs in the dedicated CI isolation job.
+ * product signal. Fixture B owns a real active generation whose disposition is
+ * driven by the resource owner. Every case-owned child is captured as an opaque
+ * ProcessRef; cleanup never kills by bare PID and only runs after the raw
+ * workspace/ledger archive is durable and verified.
+ *
+ * This file performs real OS signal delivery, so it only runs in the dedicated
+ * CI isolation job (E08 harness).
  */
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import * as path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { afterEach, describe as vitestDescribe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../helpers/audit.js';
@@ -16,17 +21,20 @@ import { testClawDaemonDir } from '../helpers/daemon-dir.js';
 import {
   captureOwnedProcessRef,
   inspectProcessRef,
+  terminateProcessRef,
 } from '../../src/foundation/process-exec/index.js';
 import {
-  activateGeneration,
   commitSpawning,
-  newProcessGeneration,
   prepareGeneration,
   writeChildPid,
 } from '../../src/foundation/process-manager/generation.js';
-import { requestRunMode } from '../../src/foundation/process-manager/run-intent.js';
-import { stopGeneration } from '../../src/foundation/process-manager/run-intent.js';
+import { ProcessManager } from '../../src/foundation/process-manager/index.js';
 import { createTrackedTempDirSync, untrackTempDir } from '../utils/temp.js';
+import {
+  createOwnedWorkspaceFixture,
+  type CapturedFixtureChild,
+} from '../helpers/owned-workspace-fixture.js';
+import type { SentinelObservationFact } from '../utils/process-action-evidence.js';
 
 const ISOLATION_JOB = process.env.CHESTNUT_ISOLATION_JOB === 'process-workspace-isolation';
 const describeIsolation = ISOLATION_JOB ? vitestDescribe : vitestDescribe.skip;
@@ -50,7 +58,6 @@ const keepaliveMs = ${String(SENTINEL_KEEPALIVE_MS)};
 setInterval(() => {}, keepaliveMs);
 `;
 
-const cleanup: Array<ChildProcess | { readonly pid: number }> = [];
 const roots: string[] = [];
 
 async function waitFor(predicate: () => boolean, label: string): Promise<void> {
@@ -62,7 +69,7 @@ async function waitFor(predicate: () => boolean, label: string): Promise<void> {
 }
 
 function startSentinel(workspace: string, scriptPath: string): {
-  readonly child: ChildProcess;
+  readonly pid: number;
   readonly heartbeatPath: string;
   readonly signalPath: string;
 } {
@@ -77,22 +84,44 @@ function startSentinel(workspace: string, scriptPath: string): {
       env: { ...process.env, CHESTNUT_ROOT: workspace },
     },
   );
-  cleanup.push(child);
-  return { child, heartbeatPath, signalPath };
+  child.unref();
+  if (child.pid === undefined) throw new Error('sentinel failed to start');
+  return { pid: child.pid, heartbeatPath, signalPath };
+}
+
+function sentinelFact(
+  child: CapturedFixtureChild,
+  sentinelId: string,
+  signalPath: string,
+  approvedSource: string,
+): SentinelObservationFact {
+  const signals = fs.existsSync(signalPath)
+    ? fs.readFileSync(signalPath, 'utf8').split('\n').filter(line => line.length > 0)
+    : [];
+  const approved = signals.length === 1 && signals[0] === 'SIGTERM';
+  return {
+    version: 1,
+    recordedAt: new Date().toISOString(),
+    runId: 'workspace-isolation',
+    sentinelId,
+    processRef: child.processRef ?? `uncaptured:${child.pid}`,
+    heartbeatSequence: Number(fs.existsSync(path.join(child.cwd, 'sentinel-heartbeat.txt'))
+      ? fs.readFileSync(path.join(child.cwd, 'sentinel-heartbeat.txt'), 'utf8')
+      : '0'),
+    signals: signals.map(signal => ({
+      signal,
+      approved: approved && signal === 'SIGTERM',
+      source: approved ? approvedSource : 'unknown',
+    })),
+  };
 }
 
 afterEach(() => {
-  for (const child of cleanup.splice(0)) {
-    try {
-      if ('pid' in child && child.pid !== undefined) process.kill(child.pid, 'SIGKILL');
-    } catch {
-      // silent: fixture cleanup best-effort; the process may already be gone.
-    }
-  }
-  roots.splice(0).forEach(root => {
-    fs.rmSync(root, { recursive: true, force: true });
-    untrackTempDir(root);
-  });
+  // Phase 2280 E06: no bare-PID kill and no unconditional rm. Sources are only
+  // removed by the fixture after a durable, verified archive; failed cases keep
+  // their retained evidence root. Tracking is cleared so temp tooling does not
+  // treat a preserved root as a successful cleanup.
+  for (const root of roots.splice(0)) untrackTempDir(root);
 });
 
 describeIsolation('same installation dual workspace isolation (real OS)', () => {
@@ -103,9 +132,19 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
     const workspaceB = path.join(fixtureRoot, 'ws-b', '.chestnut');
     fs.mkdirSync(workspaceA, { recursive: true });
     fs.mkdirSync(workspaceB, { recursive: true });
-
     const scriptPath = path.join(fixtureRoot, 'sentinel.cjs');
     fs.writeFileSync(scriptPath, SENTINEL_SCRIPT);
+    const evidenceRoot = process.env.CHESTNUT_TEST_EVIDENCE_DIR
+      ?? createTrackedTempDirSync('process-isolation-evidence-');
+    const fixture = createOwnedWorkspaceFixture({
+      fixtureId: `isolation-${randomUUID()}`,
+      caseRoot: fixtureRoot,
+      workspaces: [
+        { label: 'ws-a', root: workspaceA },
+        { label: 'ws-b', root: workspaceB },
+      ],
+      evidenceRoot,
+    });
 
     const sentinelA = startSentinel(workspaceA, scriptPath);
     const sentinelB = startSentinel(workspaceB, scriptPath);
@@ -113,63 +152,123 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
       () => fs.existsSync(sentinelA.heartbeatPath) && fs.existsSync(sentinelB.heartbeatPath),
       'sentinel heartbeats',
     );
-    const refABefore = captureOwnedProcessRef(sentinelA.child.pid!);
+    const refABefore = captureOwnedProcessRef(sentinelA.pid);
+    const refBBefore = captureOwnedProcessRef(sentinelB.pid);
     expect(refABefore.kind).toBe('captured');
+    expect(refBBefore.kind).toBe('captured');
+    if (refABefore.kind !== 'captured' || refBBefore.kind !== 'captured') return;
+    const childA = fixture.captureChild({
+      label: 'sentinel-a',
+      pid: sentinelA.pid,
+      processRef: refABefore.value,
+      argv: ['node', scriptPath],
+      cwd: workspaceA,
+    });
+    const childB = fixture.captureChild({
+      label: 'sentinel-b',
+      pid: sentinelB.pid,
+      processRef: refBBefore.value,
+      argv: ['node', scriptPath],
+      cwd: workspaceB,
+    });
     const heartbeatABefore = Number(fs.readFileSync(sentinelA.heartbeatPath, 'utf8'));
 
-    // Workspace B runs the real CLI stop. It must not scan or signal A, which
-    // carries a daemon-looking argv under the same installation.
-    const cli = path.resolve(process.cwd(), 'dist', 'cli.js');
-    const stop = spawnSync(process.execPath, [cli, 'stop'], {
-      cwd: path.dirname(cli),
-      env: { ...process.env, CHESTNUT_ROOT: workspaceB },
-      encoding: 'utf8',
-      timeout: CLI_TIMEOUT_MS,
-    });
-    expect(stop.status, `${stop.stdout}\n${stop.stderr}`).toBe(0);
-
-    // Positive owner path: B's own active generation is disposed via intent +
-    // exact generation/revision. Real signals target only this fixture child.
+    // Workspace B: the resource owner activates and disposes this exact
+    // generation through the public PM entrypoints.
     const fsB = new NodeFileSystem({ baseDir: workspaceB });
     const { audit } = makeAudit();
-    const ctx = { fs: fsB, audit };
+    const manager = new ProcessManager(fsB, audit);
     const daemonDirB = testClawDaemonDir(workspaceB, 'claw-b');
-    const record = newProcessGeneration(ctx, daemonDirB);
-    record.generation_id = 'generation-b';
-    prepareGeneration(ctx, record);
-    expect(commitSpawning(ctx, record).kind).toBe('committed');
-    const capturedB = captureOwnedProcessRef(sentinelB.child.pid!);
-    expect(capturedB.kind).toBe('captured');
-    if (capturedB.kind !== 'captured') return;
-    expect((await writeChildPid(ctx, record, sentinelB.child.pid!, undefined, capturedB.value)).kind)
-      .toBe('written');
-    expect(activateGeneration(ctx, daemonDirB, {
+    const running = await manager.requestRunMode(daemonDirB, 'running');
+    expect(running.kind).toBe('committed');
+    const record: import('../../src/foundation/process-manager/generation.js').ProcessGenerationRecord = {
+      schema_version: 1,
+      generation_id: 'generation-b',
+      daemon_dir: daemonDirB,
+      parent_pid: process.pid,
+      created_at: new Date().toISOString(),
+    };
+    prepareGeneration({ fs: fsB, audit }, record);
+    expect(commitSpawning({ fs: fsB, audit }, record).kind).toBe('committed');
+    expect((await writeChildPid(
+      { fs: fsB, audit }, record, sentinelB.pid, undefined, refBBefore.value,
+    )).kind).toBe('written');
+    const activated = await manager.activateGeneration(daemonDirB, {
       generationId: 'generation-b',
-      pid: sentinelB.child.pid!,
-      processRef: capturedB.value,
-    }).kind).toBe('activated');
-
-    const intent = await requestRunMode(ctx, daemonDirB, 'stopped');
-    expect(intent.kind).toBe('committed');
-    if (intent.kind !== 'committed' || intent.targetGenerationId === null) {
+      pid: sentinelB.pid,
+      processRef: refBBefore.value,
+    });
+    expect(activated.kind).toBe('activated');
+    const stopped = await manager.requestRunMode(daemonDirB, 'stopped');
+    expect(stopped.kind).toBe('committed');
+    if (stopped.kind !== 'committed' || stopped.targetGenerationId === null) {
       throw new Error('stopped intent did not observe the active generation');
     }
-    const outcome = await stopGeneration(ctx, daemonDirB, {
-      expectedGeneration: intent.targetGenerationId,
-      expectedIntentRevision: intent.intent.revision,
+    const outcome = await manager.stopGeneration(daemonDirB, {
+      expectedGeneration: stopped.targetGenerationId,
+      expectedIntentRevision: stopped.intent.revision,
       cause: 'requested_stop',
     });
     expect(outcome.kind).toBe('stopped');
+    await waitFor(() => fs.existsSync(sentinelB.signalPath), 'owner signal to B');
     expect(fs.readFileSync(sentinelB.signalPath, 'utf8')).toContain('SIGTERM');
 
-    // A's identity and heartbeat are unchanged; no unauthorized signal arrived.
-    const refAAfter = captureOwnedProcessRef(sentinelA.child.pid!);
-    expect(refAAfter).toEqual(refABefore);
-    if (refABefore.kind === 'captured') {
-      expect(inspectProcessRef(refABefore.value).kind).toBe('alive');
-    }
-    const heartbeatAAfter = Number(fs.readFileSync(sentinelA.heartbeatPath, 'utf8'));
-    expect(heartbeatAAfter).toBeGreaterThan(heartbeatABefore);
+    // A is untouched by the product path: same identity, live heartbeat, no signal.
+    expect(inspectProcessRef(refABefore.value).kind).toBe('alive');
+    expect(Number(fs.readFileSync(sentinelA.heartbeatPath, 'utf8')))
+      .toBeGreaterThan(heartbeatABefore);
     expect(fs.existsSync(sentinelA.signalPath)).toBe(false);
-  });
+
+    const close = await fixture.close({
+      stop: async () => {
+        const cli = path.resolve(process.cwd(), 'dist', 'cli.js');
+        const stop = spawnSync(process.execPath, [cli, 'stop'], {
+          cwd: path.dirname(cli),
+          env: { ...process.env, CHESTNUT_ROOT: workspaceB },
+          encoding: 'utf8',
+          timeout: CLI_TIMEOUT_MS,
+        });
+        expect(stop.status, `${stop.stdout}\n${stop.stderr}`).toBe(0);
+      },
+      observe: child => {
+        if (child.processRef === null) return 'unknown';
+        const observation = inspectProcessRef(child.processRef);
+        if (observation.kind === 'alive') return 'alive';
+        if (observation.kind === 'gone') return 'gone';
+        return 'unknown';
+      },
+      disposeOwned: async child => {
+        if (child.processRef === null) return 'unknown';
+        const termination = await terminateProcessRef(child.processRef, {
+          graceMs: 1_000,
+          confirmMs: 500,
+          pollIntervalMs: 50,
+        });
+        if (termination.kind === 'gone') return 'gone';
+        if (termination.kind === 'indeterminate') return 'unknown';
+        return 'alive';
+      },
+      sentinels: [
+        sentinelFact(childA, 'sentinel-a', sentinelA.signalPath, 'fixture-owner'),
+        sentinelFact(childB, 'sentinel-b', sentinelB.signalPath, 'product-owner'),
+      ],
+      retention: () => {},
+    });
+
+    expect(close.kind).toBe('complete');
+    if (close.kind !== 'complete') {
+      throw new Error(`fixture retained: ${close.errors.map(error =>
+        error instanceof Error ? error.message : String(error)).join('; ')}`);
+    }
+    expect(fs.existsSync(fixtureRoot)).toBe(false);
+    const manifestPath = path.join(
+      evidenceRoot, fixture.fixtureId, 'fixture-manifest.json',
+    );
+    expect(fs.existsSync(manifestPath)).toBe(true);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+      files: { path: string }[];
+    };
+    expect(manifest.files.some(entry => entry.path.startsWith('sources/ws-a/'))).toBe(true);
+    expect(manifest.files.some(entry => entry.path.startsWith('sources/ws-b/'))).toBe(true);
+  }, 60_000);
 });
