@@ -967,69 +967,201 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
   return { ok: allErrors.length === 0, errors: allErrors, metadataPath, filesPath };
 }
 
-function decodeEncodedEvidence(parsed) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)
-    || parsed.version !== 1 || !Array.isArray(parsed.facts)) {
-    return parsed;
+const EVIDENCE_NODE_TYPES = new Set([
+  'Object', 'Array', 'Buffer', 'Function',
+  'Error', 'AggregateError', 'EvalError', 'RangeError',
+  'ReferenceError', 'SyntaxError', 'TypeError', 'URIError',
+]);
+const EVIDENCE_ERROR_TYPES = new Set([
+  'Error', 'AggregateError', 'EvalError', 'RangeError',
+  'ReferenceError', 'SyntaxError', 'TypeError', 'URIError',
+]);
+const EVIDENCE_NUMBER_VALUES = new Set(['NaN', 'Infinity', '-Infinity', '-0']);
+const EVIDENCE_BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+
+class EvidenceDecodeError extends Error {
+  constructor(issue) {
+    super(`${issue.code} at ${issue.nodePath}: ${issue.detail}`);
+    this.name = 'EvidenceDecodeError';
+    this.issue = issue;
   }
-  const nodes = new Map();
-  const collect = value => {
-    if (value === null || typeof value !== 'object') return;
-    if (Array.isArray(value)) {
-      for (const item of value) collect(item);
-      return;
+}
+
+function decodeEncodedEvidence(parsed) {
+  if (!isRecordValue(parsed) || parsed.version !== 1 || !Number.isFinite(parsed.atMs)
+    || !Array.isArray(parsed.facts) || parsed.facts.length !== 1) {
+    throw new EvidenceDecodeError({
+      code: 'invalid_shape',
+      nodePath: '$',
+      detail: 'outer ProcessEvidence must be version 1 with finite atMs and exactly one fact',
+    });
+  }
+  const definitions = new Map();
+  const refs = [];
+  const fail = (code, nodePath, detail, extra = {}) => {
+    throw new EvidenceDecodeError({ code, nodePath, detail, ...extra });
+  };
+  const define = (id, kind, nodePath, value) => {
+    if (!isNonNegativeSafeInteger(id)) {
+      fail('invalid_shape', nodePath, 'id must be a non-negative safe integer');
     }
-    if (typeof value.id === 'number' && typeof value.type === 'string'
-      && Array.isArray(value.properties)) {
-      nodes.set(value.id, value);
+    const existing = definitions.get(id);
+    if (existing !== undefined) {
+      fail('duplicate_id', nodePath,
+        `id ${id} already defined at ${existing.nodePath}`, { nodeId: id });
     }
-    for (const key of Reflect.ownKeys(value)) {
-      const item = value[key];
-      if (Array.isArray(item)) {
-        for (const child of item) {
-          collect(child);
-          if (child && typeof child === 'object') {
-            if (child.key) collect(child.key);
-            if (child.descriptor) {
-              collect(child.descriptor.value);
-              collect(child.descriptor.get);
-              collect(child.descriptor.set);
-            }
-          }
-        }
-      } else {
-        collect(item);
+    definitions.set(id, { kind, nodePath, value });
+  };
+  const checkKeys = (record, nodePath, required, optional = []) => {
+    for (const key of required) {
+      if (!Object.prototype.hasOwnProperty.call(record, key)) {
+        fail('invalid_shape', nodePath, `missing field ${key}`);
+      }
+    }
+    for (const key of Object.keys(record)) {
+      if (!required.includes(key) && !optional.includes(key)) {
+        fail('invalid_shape', nodePath, `unexpected field ${key}`);
       }
     }
   };
-  collect(parsed.facts);
+  const validate = (value, nodePath) => {
+    if (value === null || typeof value === 'string' || typeof value === 'boolean') return;
+    if (typeof value === 'number') {
+      if (!Number.isFinite(value)) fail('invalid_shape', nodePath, 'numbers must be finite');
+      return;
+    }
+    if (!isRecordValue(value)) fail('invalid_shape', nodePath, 'unsupported encoded value');
+    const type = value.type;
+    if (typeof type !== 'string') fail('unknown_node', nodePath, 'encoded value has no type tag');
+    if (type === 'undefined') {
+      checkKeys(value, nodePath, ['type']);
+      return;
+    }
+    if (type === 'number') {
+      checkKeys(value, nodePath, ['type', 'value']);
+      if (!EVIDENCE_NUMBER_VALUES.has(value.value)) {
+        fail('invalid_shape', nodePath, `unsupported number encoding ${JSON.stringify(value.value)}`);
+      }
+      return;
+    }
+    if (type === 'bigint') {
+      checkKeys(value, nodePath, ['type', 'decimal']);
+      if (typeof value.decimal !== 'string' || !/^(?:0|-?[1-9]\d*)$/.test(value.decimal)) {
+        fail('invalid_shape', nodePath, 'bigint decimal must be canonical');
+      }
+      return;
+    }
+    if (type === 'symbol') {
+      checkKeys(value, nodePath, ['type', 'id', 'description', 'globalKey']);
+      define(value.id, 'symbol', nodePath, value);
+      if (value.description !== null && typeof value.description !== 'string') {
+        fail('invalid_shape', nodePath, 'symbol description must be a string or null');
+      }
+      if (value.globalKey !== null && typeof value.globalKey !== 'string') {
+        fail('invalid_shape', nodePath, 'symbol globalKey must be a string or null');
+      }
+      return;
+    }
+    if (type === 'ref') {
+      checkKeys(value, nodePath, ['type', 'id']);
+      if (!isNonNegativeSafeInteger(value.id)) {
+        fail('invalid_shape', nodePath, 'ref id must be a non-negative safe integer');
+      }
+      refs.push({ nodePath, referencedId: value.id, symbolOnly: false });
+      return;
+    }
+    if (!EVIDENCE_NODE_TYPES.has(type)) fail('unknown_node', nodePath, `unknown node type ${type}`);
+    checkKeys(value, nodePath, ['id', 'type', 'properties'], type === 'Buffer' ? ['bytesBase64'] : []);
+    define(value.id, 'node', nodePath, value);
+    if (type === 'Buffer'
+      && (typeof value.bytesBase64 !== 'string' || !EVIDENCE_BASE64.test(value.bytesBase64))) {
+      fail('invalid_shape', nodePath, 'Buffer bytesBase64 must be canonical base64');
+    }
+    if (!Array.isArray(value.properties)) {
+      fail('invalid_shape', nodePath, 'properties must be an array');
+    }
+    for (let index = 0; index < value.properties.length; index += 1) {
+      const property = value.properties[index];
+      const propertyPath = `${nodePath}.properties[${index}]`;
+      if (!isRecordValue(property)) fail('invalid_shape', propertyPath, 'property must be an object');
+      checkKeys(property, propertyPath,
+        ['key', 'enumerable', 'configurable', 'descriptor'], ['inherited']);
+      if (typeof property.enumerable !== 'boolean') {
+        fail('invalid_shape', propertyPath, 'enumerable must be boolean');
+      }
+      if (typeof property.configurable !== 'boolean') {
+        fail('invalid_shape', propertyPath, 'configurable must be boolean');
+      }
+      if (property.inherited !== undefined && typeof property.inherited !== 'boolean') {
+        fail('invalid_shape', propertyPath, 'inherited must be boolean');
+      }
+      const propertyKey = property.key;
+      if (!(typeof propertyKey === 'string'
+        || (isRecordValue(propertyKey) && (propertyKey.type === 'symbol' || propertyKey.type === 'ref')))) {
+        fail('invalid_shape', `${propertyPath}.key`,
+          'property key must be a string or encoded symbol/ref');
+      }
+      const refCount = refs.length;
+      validate(propertyKey, `${propertyPath}.key`);
+      if (refs.length > refCount) refs.at(-1).symbolOnly = true;
+      const descriptor = property.descriptor;
+      const descriptorPath = `${propertyPath}.descriptor`;
+      if (!isRecordValue(descriptor)) fail('invalid_shape', descriptorPath, 'descriptor must be an object');
+      if (descriptor.kind === 'data') {
+        checkKeys(descriptor, descriptorPath, ['kind', 'value', 'writable']);
+        if (typeof descriptor.writable !== 'boolean') {
+          fail('invalid_shape', descriptorPath, 'writable must be boolean');
+        }
+        validate(descriptor.value, `${descriptorPath}.value`);
+      } else if (descriptor.kind === 'accessor') {
+        checkKeys(descriptor, descriptorPath, ['kind', 'get', 'set', 'executed']);
+        if (descriptor.executed !== false) {
+          fail('invalid_shape', descriptorPath, 'accessor must be recorded as not executed');
+        }
+        validate(descriptor.get, `${descriptorPath}.get`);
+        validate(descriptor.set, `${descriptorPath}.set`);
+      } else {
+        fail('invalid_shape', descriptorPath,
+          `unsupported descriptor kind ${JSON.stringify(descriptor.kind)}`);
+      }
+    }
+  };
+  validate(parsed.facts[0], 'facts[0]');
+  for (const ref of refs) {
+    const target = definitions.get(ref.referencedId);
+    if (target === undefined) {
+      fail('missing_ref', ref.nodePath,
+        `ref id ${ref.referencedId} has no definition`, { referencedId: ref.referencedId });
+    }
+    if (ref.symbolOnly && target.kind !== 'symbol') {
+      fail('invalid_shape', ref.nodePath,
+        `property key ref id ${ref.referencedId} must resolve to a symbol`,
+        { referencedId: ref.referencedId });
+    }
+  }
+
   const cache = new Map();
-  for (const [id, node] of nodes) {
+  for (const [id, definition] of definitions) {
+    if (definition.kind !== 'node') continue;
+    const node = definition.value;
     if (node.type === 'Array') cache.set(id, []);
     else if (node.type === 'Buffer') cache.set(id, { $type: 'Buffer', bytesBase64: node.bytesBase64 ?? null });
     else if (node.type === 'Function') cache.set(id, { $type: 'Function' });
-    else if (node.type === 'Error' || node.type === 'AggregateError') cache.set(id, { $type: node.type });
+    else if (EVIDENCE_ERROR_TYPES.has(node.type)) cache.set(id, { $type: node.type });
     else cache.set(id, {});
   }
+  const symbolLabel = encoded => {
+    const symbol = encoded.type === 'ref'
+      ? definitions.get(encoded.id).value
+      : encoded;
+    return `[symbol:${symbol.description ?? ''}]`;
+  };
   const decode = value => {
     if (value === null || typeof value !== 'object') return value;
-    if (Array.isArray(value)) return value.map(decode);
-    if (typeof value.id === 'number' && typeof value.type === 'string'
-      && Array.isArray(value.properties)) {
-      const target = cache.get(value.id) ?? {};
-      cache.set(value.id, target);
-      for (const prop of value.properties) {
-        const key = typeof prop.key === 'string'
-          ? prop.key
-          : (prop.key && prop.key.type === 'symbol' ? `[symbol:${prop.key.description ?? ''}]` : null);
-        if (key === null) continue;
-        if (Array.isArray(target) && (key === 'length' || !/^\d+$/.test(key))) continue;
-        if (prop.descriptor?.kind === 'data') target[key] = decode(prop.descriptor.value);
-        else target[key] = { $type: 'accessor' };
-      }
-      return target;
+    if (value.type === 'ref') {
+      const definition = definitions.get(value.id);
+      return definition.kind === 'symbol' ? symbolLabel(definition.value) : cache.get(value.id);
     }
-    if (value.type === 'ref') return cache.get(value.id) ?? { $ref: value.id };
     if (value.type === 'undefined') return undefined;
     if (value.type === 'number') {
       if (value.value === 'NaN') return Number.NaN;
@@ -1039,8 +1171,20 @@ function decodeEncodedEvidence(parsed) {
       return Number(value.value);
     }
     if (value.type === 'bigint') return value.decimal;
-    if (value.type === 'symbol') return `[symbol:${value.description ?? ''}]`;
-    return value;
+    if (value.type === 'symbol') return symbolLabel(value);
+    const target = cache.get(value.id);
+    for (const property of value.properties) {
+      const key = typeof property.key === 'string' ? property.key : symbolLabel(property.key);
+      if (Array.isArray(target) && (key === 'length' || !/^\d+$/.test(key))) continue;
+      const isData = property.descriptor.kind === 'data';
+      Object.defineProperty(target, key, {
+        value: isData ? decode(property.descriptor.value) : { $type: 'accessor' },
+        enumerable: property.enumerable,
+        configurable: property.configurable,
+        writable: isData ? property.descriptor.writable : false,
+      });
+    }
+    return target;
   };
   return decode(parsed.facts[0]);
 }
@@ -1617,16 +1761,18 @@ function verifyReportCoverage(root, suite, run, scope, errors, fullSkips) {
   }
 }
 
+function evidenceErrorDetail(error) {
+  return error && typeof error === 'object' && error.issue && typeof error.issue === 'object'
+    ? { error: error.message, ...error.issue }
+    : { error: error?.message ?? String(error) };
+}
+
 function parseActionLine(line) {
   let parsed;
   try {
     parsed = JSON.parse(line);
   } catch (error) {
     throw new Error(`action JSON parse failed: ${error.message}`);
-  }
-  if (!isRecordValue(parsed) || parsed.version !== 1
-    || !Array.isArray(parsed.facts) || parsed.facts.length !== 1) {
-    throw new Error('action line must be ProcessEvidence v1 with exactly one fact');
   }
   const record = decodeEncodedEvidence(parsed);
   if (!isRecordValue(record)) throw new Error('action fact did not decode to an object');
@@ -1668,7 +1814,9 @@ function verifyActions(root) {
     try {
       records.push(parseActionLine(line));
     } catch (error) {
-      errors.push({ check: 'actions-parse', file: files[0], line: index + 1, error: error.message });
+      errors.push({
+        check: 'actions-parse', file: files[0], line: index + 1, ...evidenceErrorDetail(error),
+      });
     }
   }
   if (errors.some(error => error.check === 'actions-parse')) return { errors, recordCount: records.length };
@@ -1729,15 +1877,26 @@ function verifyActions(root) {
     return { errors, recordCount: records.length };
   }
   const candidates = [];
-  for (const rawLine of stdout.split('\n')) {
-    const line = stripVTControlCharacters(rawLine).trim();
+  const stdoutLines = stdout.split('\n');
+  for (let index = 0; index < stdoutLines.length; index += 1) {
+    const line = stripVTControlCharacters(stdoutLines[index]).trim();
     if (!line.startsWith('{')) continue;
     let parsed;
     try { parsed = JSON.parse(line); } catch { continue; }
-    if (!isRecordValue(parsed) || parsed.version !== 1
-      || !Array.isArray(parsed.facts) || parsed.facts.length !== 1) continue;
+    if (!isRecordValue(parsed)) continue;
+    if (!Array.isArray(parsed.facts) && parsed.version !== 1) continue;
     let fact;
-    try { fact = decodeEncodedEvidence(parsed); } catch { continue; }
+    try {
+      fact = decodeEncodedEvidence(parsed);
+    } catch (error) {
+      errors.push({
+        check: 'stdout-evidence-parse',
+        file: 'directed/stdout.log',
+        line: index + 1,
+        ...evidenceErrorDetail(error),
+      });
+      continue;
+    }
     if (isRecordValue(fact) && Array.isArray(fact.fixture) && isRecordValue(fact.cleanup)) {
       candidates.push(fact);
     }
