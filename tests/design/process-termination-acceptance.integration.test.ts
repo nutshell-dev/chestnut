@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DIRECTED_FILES,
@@ -33,7 +34,12 @@ const REPO_ROOT = path.resolve(__dirname, '../..');
 const SCRIPT = path.join(REPO_ROOT, 'scripts/process-termination-acceptance.mjs');
 const CI_SCRIPT = path.join(REPO_ROOT, 'scripts/process-termination-ci.sh');
 const VERIFY_TIMEOUT_MS = 60_000;
-const roots: Array<{ dir: string; retention: { complete(): void } }> = [];
+type ScopedRootEntry = {
+  dir: string;
+  retention: ReturnType<typeof createScopedTempDirSync>['retention'];
+  preserve?: { code: string; evidence?: unknown };
+};
+const roots: ScopedRootEntry[] = [];
 
 function scopedRoot(platform: 'linux' | 'darwin' = 'linux'): string {
   const scoped = createScopedTempDirSync('acceptance-integration-');
@@ -61,10 +67,29 @@ function runVerify(
   return { status: result.status, signal: result.signal, parsed, stdout: result.stdout, stderr: result.stderr };
 }
 
-function scopedDir(prefix: string): { dir: string; retention: { complete(): void } } {
+function scopedDir(prefix: string): ScopedRootEntry {
   const scoped = createScopedTempDirSync(prefix);
-  roots.push({ dir: scoped.dir, retention: scoped.retention });
+  roots.push(scoped);
   return scoped;
+}
+
+function preserveDelivery(dir: string, code: string, evidence?: unknown): void {
+  const entry = roots.find(item => item.dir === dir);
+  if (entry === undefined) throw new Error(`unknown scoped root: ${dir}`);
+  entry.preserve = { code, evidence };
+}
+
+function finalizeScopedRoots(failed: boolean, failureErrors?: unknown): void {
+  for (const item of roots.splice(0)) {
+    if (failed) {
+      item.retention.retain({ code: 'test_failed', error: failureErrors });
+    } else if (item.preserve !== undefined) {
+      item.retention.retain(item.preserve);
+    } else {
+      item.retention.complete();
+    }
+    cleanupTempDirSync(item.dir);
+  }
 }
 
 function makeFakeBin(): string {
@@ -217,11 +242,47 @@ async function buildRoundtrip(options: RoundtripOptions = {}) {
   return { root, cwd, platform };
 }
 
-afterEach(() => {
-  for (const item of roots.splice(0)) {
-    try { item.retention.complete(); } catch { /* scope already completed */ }
-    cleanupTempDirSync(item.dir);
+function assertTarMembers(tarPath: string, safeEntries: Array<Record<string, any>>): void {
+  const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
+  expect(listing.status).toBe(0);
+  const names = listing.stdout.split('\n').filter(Boolean).map(name => name.replace(/\/$/, ''));
+  expect(new Set(names).size).toBe(names.length);
+  expect([...names].sort()).toEqual(safeEntries.map(entry => entry.path).sort());
+  const verbose = spawnSync('tar', ['-tvf', tarPath], { encoding: 'utf8' });
+  expect(verbose.status).toBe(0);
+  const verboseLines = verbose.stdout.split('\n').filter(Boolean);
+  expect(verboseLines).toHaveLength(safeEntries.length);
+  for (const line of verboseLines) {
+    const fields = line.trim().split(/\s+/);
+    const name = fields.at(-1)!.replace(/\/$/, '');
+    const entry = safeEntries.find(item => item.path === name);
+    expect(entry, name).toBeDefined();
+    const type = fields[0].startsWith('d') ? 'dir'
+      : fields[0].startsWith('-') ? 'file'
+        : 'other';
+    expect(type, name).toBe(entry?.type);
   }
+}
+
+function archiveExtractVerify(root: string, platform: 'Linux' | 'macOS') {
+  const transport = scopedDir('acceptance-worker-archive-').dir;
+  const archive = archiveRoot({ root, out: transport });
+  expect(archive.ok).toBe(true);
+  expect(archive.result.archiveState).toBe('complete');
+  const tarPath = path.join(transport, 'evidence.tar');
+  assertTarMembers(tarPath, archive.result.safeEntries);
+  const extract = scopedDir('acceptance-worker-extract-').dir;
+  const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract]);
+  expect(unpack.status).toBe(0);
+  const relocated = runVerify(extract, { platform });
+  return { archive, transport, extract, relocated };
+}
+
+afterEach(context => {
+  finalizeScopedRoots(
+    context.task.result?.state === 'fail',
+    context.task.result?.errors,
+  );
 });
 
 describe('process termination acceptance real verify CLI', () => {
@@ -638,6 +699,9 @@ describe('process termination acceptance real verify CLI', () => {
     expect(unpack.status).toBe(0);
     expect(fs.readFileSync(path.join(extract, 'notes.log'), 'utf8')).toBe('normal log entry\n');
     expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
+    preserveDelivery(root, 'partial_archive_source', { case: 'D9-05' });
+    preserveDelivery(transport, 'partial_archive_transport', { case: 'D9-05' });
+    preserveDelivery(extract, 'partial_archive_extract', { case: 'D9-05' });
   });
 
   it('D9-NR2 keeps non-UTF-8 tar log bytes through a real child process', () => {
@@ -667,11 +731,43 @@ describe('process termination acceptance real verify CLI', () => {
       .toEqual(Buffer.from([0x62, 0x80, 0x0a]));
   });
 
-  it('D10-00 keeps the worker fixture outside the test entrypoints', () => {
+  it('D10-00 keeps the worker fixture outside the test entrypoints', async () => {
     expect(WORKER.endsWith('.test.ts')).toBe(false);
     const source = fs.readFileSync(WORKER, 'utf8');
     expect(source).not.toContain('src/foundation');
     expect(source).toContain('CHESTNUT_HOST_TMPDIR');
+    const imported = await import(pathToFileURL(WORKER).href) as Record<string, unknown>;
+    expect(imported).toBeDefined();
+  });
+
+  it('D10-NR4 retains evidence on failure and propagates completion errors', () => {
+    const okRoot = scopedDir('acceptance-retention-ok-');
+    finalizeScopedRoots(false);
+    expect(fs.existsSync(okRoot.dir)).toBe(false);
+
+    const failedRoot = scopedDir('acceptance-retention-failed-');
+    fs.writeFileSync(path.join(failedRoot.dir, 'marker.txt'), 'evidence');
+    finalizeScopedRoots(true, [new Error('synthetic test failure')]);
+    expect(fs.existsSync(failedRoot.dir)).toBe(true);
+    expect(fs.existsSync(path.join(failedRoot.dir, 'marker.txt'))).toBe(true);
+    const record = fs.readFileSync(
+      path.join(failedRoot.retention.runRoot, 'test-resource-failures.jsonl'),
+      'utf8',
+    );
+    expect(record).toContain('test_failed');
+    expect(record).toContain('synthetic test failure');
+    fs.rmSync(failedRoot.dir, { recursive: true, force: true });
+
+    const fakeRoot = {
+      dir: path.join(failedRoot.retention.runRoot, 'unused-complete-failure'),
+      retention: {
+        ...failedRoot.retention,
+        retain: () => undefined,
+        complete: () => { throw new Error('completion registration failed'); },
+      },
+    } as ScopedRootEntry;
+    roots.push(fakeRoot);
+    expect(() => finalizeScopedRoots(false)).toThrow('completion registration failed');
   });
 
   it('D10-01 completes the Linux worker roundtrip and verifies after relocation', async () => {
@@ -681,15 +777,8 @@ describe('process termination acceptance real verify CLI', () => {
     const verified = runVerify(root);
     expect(verified.status, JSON.stringify(verified.parsed?.errors)).toBe(0);
     expect(verified.parsed?.ok).toBe(true);
-    const transport = scopedDir('acceptance-worker-archive-').dir;
-    const archive = archiveRoot({ root, out: transport });
-    expect(archive.ok).toBe(true);
-    expect(archive.result.archiveState).toBe('complete');
+    const { archive, relocated } = archiveExtractVerify(root, 'Linux');
     expect(archive.result.errors).toEqual([]);
-    const extract = scopedDir('acceptance-worker-extract-').dir;
-    const unpack = spawnSync('tar', ['-xf', path.join(transport, 'evidence.tar'), '-C', extract]);
-    expect(unpack.status).toBe(0);
-    const relocated = runVerify(extract);
     expect(relocated.status, relocated.stderr).toBe(0);
     expect(relocated.parsed?.ok).toBe(true);
   });
@@ -701,6 +790,9 @@ describe('process termination acceptance real verify CLI', () => {
     const verified = runVerify(root, { platform: 'macOS' });
     expect(verified.status, verified.stderr).toBe(0);
     expect(verified.parsed?.ok).toBe(true);
+    const { relocated } = archiveExtractVerify(root, 'macOS');
+    expect(relocated.status, relocated.stderr).toBe(0);
+    expect(relocated.parsed?.ok).toBe(true);
   });
 
   it('D10-03 keeps failing after relocation when directed is missing', async () => {
@@ -717,12 +809,17 @@ describe('process termination acceptance real verify CLI', () => {
     const transport = scopedDir('acceptance-worker-partial-archive-').dir;
     const archive = archiveRoot({ root, out: transport });
     expect(archive.result.archiveState).toBe('complete');
+    const tarPath = path.join(transport, 'evidence.tar');
+    assertTarMembers(tarPath, archive.result.safeEntries);
     const extract = scopedDir('acceptance-worker-extract-').dir;
-    const unpack = spawnSync('tar', ['-xf', path.join(transport, 'evidence.tar'), '-C', extract]);
+    const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract]);
     expect(unpack.status).toBe(0);
     const relocated = runVerify(extract);
     expect(relocated.status).toBe(1);
     expect(JSON.stringify(relocated.parsed?.errors)).toContain('required-suite');
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-03' });
+    preserveDelivery(transport, 'incomplete_delivery_transport', { case: 'D10-03' });
+    preserveDelivery(extract, 'incomplete_delivery_relocated', { case: 'D10-03' });
   });
 
   it('D10-04 rejects a worker-produced nested dangling ref with self-consistent hashes', async () => {
@@ -760,6 +857,14 @@ describe('process termination acceptance real verify CLI', () => {
     expect(serialized).toContain('991199');
     expect(serialized).toContain('facts[0]');
     expect(serialized).not.toContain('tampered file');
+    const { transport, extract, relocated } = archiveExtractVerify(root, 'Linux');
+    expect(relocated.status).toBe(1);
+    const relocatedErrors = JSON.stringify(relocated.parsed?.errors);
+    expect(relocatedErrors).toContain('missing_ref');
+    expect(relocatedErrors).toContain('991199');
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-04' });
+    preserveDelivery(transport, 'incomplete_delivery_transport', { case: 'D10-04' });
+    preserveDelivery(extract, 'incomplete_delivery_relocated', { case: 'D10-04' });
   });
 
   it('D10-05 blocks every worker call when preflight publication fails', async () => {
@@ -785,8 +890,16 @@ describe('process termination acceptance real verify CLI', () => {
     expect(exitCode).toBe(1);
     expect(calls).toBe(0);
     expect(result.state).toBe('not_started');
+    expect(result.childCode).toBeNull();
+    expect(result.childSignal).toBeNull();
+    expect(result.scope).toBeNull();
+    expect(fs.existsSync(path.join(root, 'directed', 'report.json'))).toBe(false);
     const persisted = readJsonFile(path.join(root, 'directed', 'run-result.json')) as Record<string, any>;
+    expect(JSON.stringify(result.evidenceErrors)).toContain('build-before EIO');
     expect(JSON.stringify(persisted.evidenceErrors)).toContain('build-before EIO');
+    expect(persisted.state).toBe('not_started');
+    expect(persisted.scope).toBeNull();
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-05' });
   });
 
   it('D10-06 blocks the worker for an unsupported full selection', async () => {
@@ -811,9 +924,16 @@ describe('process termination acceptance real verify CLI', () => {
     expect(exitCode).toBe(1);
     expect(calls).toBe(0);
     expect(result.state).toBe('not_started');
+    expect(result.scope).toBeNull();
+    expect(fs.existsSync(path.join(root, 'full', 'report.json'))).toBe(false);
     const selectionError = result.evidenceErrors.find(entry => entry.label === 'selection_unsupported');
     expect(selectionError).toBeDefined();
     expect(JSON.stringify(selectionError)).toContain(unsupported);
+    const persisted = readJsonFile(path.join(root, 'full', 'run-result.json')) as Record<string, any>;
+    expect(persisted.state).toBe('not_started');
+    expect(JSON.stringify(persisted.evidenceErrors)).toContain('selection_unsupported');
+    expect(JSON.stringify(persisted.evidenceErrors)).toContain(unsupported);
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-06' });
   });
 
   it('D10-07 archives safe originals but fails verification after relocation', async () => {
@@ -842,10 +962,11 @@ describe('process termination acceptance real verify CLI', () => {
     expect(parsed.archiveState).toBe('partial');
     expect(JSON.stringify(parsed.errors)).toContain('outside-link');
     const tarPath = path.join(transport, 'evidence.tar');
-    const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
-    expect(listing.status).toBe(0);
-    expect(listing.stdout).toContain('notes.log');
-    expect(listing.stdout).not.toContain('outside-link');
+    assertTarMembers(tarPath, parsed.safeEntries);
+    const listed = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
+    expect(listed.status).toBe(0);
+    expect(listed.stdout).toContain('notes.log');
+    expect(listed.stdout).not.toContain('outside-link');
     const extract = scopedDir('acceptance-worker-link-extract-').dir;
     const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract]);
     expect(unpack.status).toBe(0);
@@ -853,6 +974,9 @@ describe('process termination acceptance real verify CLI', () => {
     const relocated = runVerify(extract);
     expect(relocated.status).toBe(1);
     expect(JSON.stringify(relocated.parsed?.errors)).toContain('outside-link');
+    preserveDelivery(root, 'partial_archive_source', { case: 'D10-07' });
+    preserveDelivery(transport, 'partial_archive_transport', { case: 'D10-07' });
+    preserveDelivery(extract, 'partial_archive_extract', { case: 'D10-07' });
   });
 
   it('D10-08 fails final verification when the worker omits the terminal fact', async () => {
@@ -864,6 +988,12 @@ describe('process termination acceptance real verify CLI', () => {
     const verified = runVerify(root);
     expect(verified.status).toBe(1);
     expect(JSON.stringify(verified.parsed?.errors)).toContain('stdout terminal fact');
+    const { transport, extract, relocated } = archiveExtractVerify(root, 'Linux');
+    expect(relocated.status).toBe(1);
+    expect(JSON.stringify(relocated.parsed?.errors)).toContain('stdout terminal fact');
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-08' });
+    preserveDelivery(transport, 'incomplete_delivery_transport', { case: 'D10-08' });
+    preserveDelivery(extract, 'incomplete_delivery_relocated', { case: 'D10-08' });
   });
 
   it('D10-09 fails final verification for a zero-test full report', async () => {
@@ -885,6 +1015,12 @@ describe('process termination acceptance real verify CLI', () => {
     const verified = runVerify(root);
     expect(verified.status).toBe(1);
     expect(JSON.stringify(verified.parsed?.errors)).toContain('report');
+    const { transport, extract, relocated } = archiveExtractVerify(root, 'Linux');
+    expect(relocated.status).toBe(1);
+    expect(JSON.stringify(relocated.parsed?.errors)).toContain('report');
+    preserveDelivery(root, 'incomplete_delivery', { case: 'D10-09' });
+    preserveDelivery(transport, 'incomplete_delivery_transport', { case: 'D10-09' });
+    preserveDelivery(extract, 'incomplete_delivery_relocated', { case: 'D10-09' });
   });
 
   it('rejects a build manifest without cli.js through the real CLI', () => {
