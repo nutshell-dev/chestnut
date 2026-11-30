@@ -1977,6 +1977,52 @@ describe('process termination acceptance evidence', () => {
     )).toBe(true);
   });
 
+  it('D8-NR1 rejects commands that diverge from the fixed run and scope commands', () => {
+    const runExtra = stageRoot({ linux: true });
+    mutateJson(path.join(runExtra, 'full', 'run-result.json'), value => {
+      (value.command as string[]).push('--testNamePattern=unreviewed');
+    });
+    const runResult = sealAndVerify(runExtra, 'Linux');
+    expect(runResult.sealed.ok).toBe(true);
+    expect(runResult.verified.ok).toBe(false);
+    expect(runResult.verified.errors.some(
+      item => item.check === 'full' && item.error.includes('fixed run command'),
+    )).toBe(true);
+
+    const scopeExtra = stageRoot({ linux: true });
+    mutateJson(path.join(scopeExtra, 'full', 'scope-result.json'), value => {
+      (value.command as string[]).push('--testNamePattern=unreviewed');
+    });
+    const scopeResult = sealAndVerify(scopeExtra, 'Linux');
+    expect(scopeResult.sealed.ok).toBe(true);
+    expect(scopeResult.verified.ok).toBe(false);
+    expect(scopeResult.verified.errors.some(
+      item => item.check === 'scope' && item.error.includes('fixed command'),
+    )).toBe(true);
+
+    const argv0 = stageRoot({ linux: true });
+    mutateJson(path.join(argv0, 'full', 'run-result.json'), value => {
+      (value.command as string[])[0] = 'unreviewed-command';
+    });
+    const argvResult = sealAndVerify(argv0, 'Linux');
+    expect(argvResult.sealed.ok).toBe(true);
+    expect(argvResult.verified.ok).toBe(false);
+    expect(argvResult.verified.errors.some(
+      item => item.check === 'full' && item.error.includes('fixed run command'),
+    )).toBe(true);
+
+    const directedScope = stageRoot();
+    mutateJson(path.join(directedScope, 'directed', 'scope-result.json'), value => {
+      (value.command as string[]).push('--exclude=tests/a.test.ts');
+    });
+    const directedResult = sealAndVerify(directedScope);
+    expect(directedResult.sealed.ok).toBe(true);
+    expect(directedResult.verified.ok).toBe(false);
+    expect(directedResult.verified.errors.some(
+      item => item.check === 'scope' && item.error.includes('fixed command'),
+    )).toBe(true);
+  });
+
   it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {
     const cwd = makeRunCwd();
     const packageFile = path.join(cwd, 'package.json');

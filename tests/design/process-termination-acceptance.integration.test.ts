@@ -341,6 +341,37 @@ describe('process termination acceptance real verify CLI', () => {
     expect(JSON.stringify(result.parsed?.errors)).toContain('package-after.json');
   });
 
+  it('D8-NR1 rejects command and selection divergence through the real CLI', () => {
+    const probes: Array<[string, (root: string) => void, string]> = [
+      ['run-extra-arg', root => {
+        const file = path.join(root, 'full', 'run-result.json');
+        const run = readJsonFile(file) as Record<string, any>;
+        run.command.push('--testNamePattern=unreviewed');
+        writeJsonFile(file, run);
+      }, 'fixed run command'],
+      ['scope-extra-arg', root => {
+        const file = path.join(root, 'full', 'scope-result.json');
+        const scope = readJsonFile(file) as Record<string, any>;
+        scope.command.push('--testNamePattern=unreviewed');
+        writeJsonFile(file, scope);
+      }, 'fixed command'],
+      ['run-argv0', root => {
+        const file = path.join(root, 'full', 'run-result.json');
+        const run = readJsonFile(file) as Record<string, any>;
+        run.command[0] = 'unreviewed-command';
+        writeJsonFile(file, run);
+      }, 'fixed run command'],
+    ];
+    for (const [label, mutate, expected] of probes) {
+      const root = scopedRoot('linux');
+      mutate(root);
+      expect(sealRoot(root).ok, label).toBe(true);
+      const result = runVerify(root);
+      expect(result.status, label).toBe(1);
+      expect(JSON.stringify(result.parsed?.errors), label).toContain(expected);
+    }
+  });
+
   it('rejects recorded evidence errors through the real CLI', () => {
     const root = scopedRoot();
     const runFile = path.join(root, 'directed', 'run-result.json');
