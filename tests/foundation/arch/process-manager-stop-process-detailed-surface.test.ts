@@ -10,13 +10,13 @@ const barrelSource = readFileSync(
   'utf8',
 );
 
-describe('ProcessManager stopProcessDetailed deep surface', () => {
-  it('keeps the detailed stop variant local behind the public stopProcess', () => {
-    expect(stopSource).not.toMatch(/export\s+(async\s+)?function\s+stopProcessDetailed\b/);
-    expect(stopSource).toMatch(/async\s+function\s+stopProcessDetailed\(/);
-    // phase 1774: stopProcess 为尾返回（return 而非 await），helper 仍非 export
-    expect(stopSource).toMatch(/(?:return|await)\s+stopProcessDetailed\(ctx,\s*daemonDir\)/);
+describe('ProcessManager stop owner-session surface', () => {
+  it('routes public stop through the owner session without restoring the old detailed path', () => {
+    expect(stopSource).not.toMatch(/\bstopProcessDetailed\b/);
     expect(stopSource).toMatch(/export\s+async\s+function\s+stopProcess\(/);
+    expect(stopSource).toMatch(/await\s+executeLifecycleAction\(ctx,\s*daemonDir,/);
+    expect(stopSource).toMatch(/kind:\s*'stop_generation'/);
+    expect(stopSource).not.toMatch(/\b(?:terminateProcessFact|terminateProcessRef|terminateByPid)\b/);
     expect(barrelSource).not.toMatch(/\bstopProcessDetailed\b/);
   });
 });

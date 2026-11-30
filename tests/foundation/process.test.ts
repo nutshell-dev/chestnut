@@ -4,17 +4,18 @@
  * 测试可隔离的纯逻辑单元（不涉及真实子进程启动）
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { testClawDaemonDir, testMotionDaemonDir } from '../helpers/daemon-dir.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
-import { ProcessManager } from '../../src/foundation/process-manager/index.js';
-import { createSystemAudit } from '../../src/foundation/audit/index.js';
+import { ProcessManager, ProcessSpawnConflictError } from '../../src/foundation/process-manager/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { DEAD_PID } from '../helpers/dead-pid.js';
 import { writeActiveGenerationSync } from '../helpers/generation-fixtures.js';
-import type { ProcessTargetObservation } from '../../src/foundation/process-exec/index.js';
+import type { ProcessRef, ProcessTargetObservation } from '../../src/foundation/process-exec/index.js';
+import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
+import { ownerComplete } from '../helpers/process-owner.js';
 
 const aliveObservation: ProcessTargetObservation = {
   kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] },
@@ -75,9 +76,17 @@ describe('ProcessManager', () => {
   });
 
   describe('stop', () => {
-    it('should return not_running when no active generation exists', async () => {
-      const result = await processManager.stop(testClawDaemonDir(tempDir, 'nonexistent-claw'));
+    it('should return not_running with an explicit intent and no active generation', async () => {
+      const daemonDir = testClawDaemonDir(tempDir, 'nonexistent-claw');
+      fs.mkdirSync(daemonDir, { recursive: true });
+      await expect(processManager.requestRunMode(daemonDir, 'stopped')).resolves.toMatchObject({ kind: 'committed' });
+      const result = await processManager.stop(daemonDir);
       expect(result).toEqual({ kind: 'not_running' });
+    });
+
+    it('fails closed when no explicit intent exists', async () => {
+      const result = await processManager.stop(testClawDaemonDir(tempDir, 'no-intent'));
+      expect(result).toMatchObject({ kind: 'failed', stage: 'target_lookup' });
     });
 
     it('probe 不删 stale generation（phase 879 M#1 单一职责）', async () => {
@@ -90,15 +99,30 @@ describe('ProcessManager', () => {
       expect(fs.existsSync(path.join(daemonDir, 'status', 'process', 'active', 'generation.json'))).toBe(true);
     });
 
-    it('stop 直读 l1IsAlive 并 retire dead active generation（phase 879）', async () => {
+    it('stop 通过 owner 步骤确认 gone 后退役同一 active generation', async () => {
       const daemonDir = testClawDaemonDir(tempDir, 'test-claw-2');
+      const begin = vi.fn((ref: ProcessRef) => {
+        expect(ref).toBe(makeProcessRefCaptureForTest(DEAD_PID).value);
+        return ownerComplete('gone');
+      });
+      const advance = vi.fn(async () => ownerComplete('gone'));
+      const kill = vi.fn();
+      processManager = new ProcessManager(fsInstance, audit,
+        pid => makeProcessRefCaptureForTest(pid), undefined, () => aliveObservation,
+        kill, undefined, begin, advance);
+      fs.mkdirSync(daemonDir, { recursive: true });
+      await expect(processManager.requestRunMode(daemonDir, 'stopped')).resolves.toMatchObject({ kind: 'committed' });
       writeActiveGenerationSync(daemonDir, { generationId: 'gen-2', pid: DEAD_PID });
 
       const result = await processManager.stop(daemonDir);
-      expect(result).toMatchObject({ kind: 'stopped', via: 'already_dead' });
+      expect(result).toEqual({ kind: 'stopped', pid: DEAD_PID, via: 'confirmed_gone' });
+      expect(begin).toHaveBeenCalledTimes(1);
+      expect(advance).not.toHaveBeenCalled();
+      expect(kill).not.toHaveBeenCalled();
 
       // active generation 应该被 stop 处置到 retired
       expect(fs.existsSync(path.join(daemonDir, 'status', 'process', 'active', 'generation.json'))).toBe(false);
+      expect(fs.existsSync(path.join(daemonDir, 'status', 'process', 'retired', 'gen-2', 'generation.json'))).toBe(true);
     });
   });
 
@@ -164,10 +188,12 @@ describe('ProcessManager', () => {
   });
 
   describe('spawn', () => {
-    it('should throw error when active generation is alive', async () => {
+    it('should throw a typed spawn conflict when active generation is alive', async () => {
       const daemonDir = testClawDaemonDir(tempDir, 'existing-claw');
-      writeActiveGenerationSync(daemonDir, { generationId: 'gen-existing', pid: process.pid });
       processManager = new ProcessManager(fsInstance, audit, undefined, undefined, () => aliveObservation);
+      fs.mkdirSync(daemonDir, { recursive: true });
+      await expect(processManager.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      writeActiveGenerationSync(daemonDir, { generationId: 'gen-existing', pid: process.pid });
 
       await expect(
         processManager.spawn(daemonDir, {
@@ -176,13 +202,15 @@ describe('ProcessManager', () => {
           logFile: path.join(tempDir, 'claws', 'existing-claw', 'logs', 'daemon.log'),
           env: { ...process.env },
         })
-      ).rejects.toThrow(/already running/);
+      ).rejects.toBeInstanceOf(ProcessSpawnConflictError);
     });
 
-    it('should throw error with correct message when process is alive', async () => {
+    it('should identify the active owner and generation in the spawn conflict', async () => {
       const daemonDir = testClawDaemonDir(tempDir, 'busy-claw');
-      writeActiveGenerationSync(daemonDir, { generationId: 'gen-busy', pid: process.pid });
       processManager = new ProcessManager(fsInstance, audit, undefined, undefined, () => aliveObservation);
+      fs.mkdirSync(daemonDir, { recursive: true });
+      await expect(processManager.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      writeActiveGenerationSync(daemonDir, { generationId: 'gen-busy', pid: process.pid });
 
       try {
         await processManager.spawn(daemonDir, {
@@ -193,8 +221,11 @@ describe('ProcessManager', () => {
         });
         expect.fail('should have thrown');
       } catch (err: any) {
+        expect(err).toBeInstanceOf(ProcessSpawnConflictError);
+        expect(err).toMatchObject({ daemonDir, reason: 'active_owner', generationId: 'gen-busy' });
         expect(err.message).toContain('busy-claw');
-        expect(err.message).toContain('already running');
+        expect(err.message).toContain('active_owner');
+        expect(err.message).toContain('gen-busy');
       }
     });
   });

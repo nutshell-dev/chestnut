@@ -6,10 +6,11 @@ import { testClawDaemonDir, testMotionDaemonDir } from '../helpers/daemon-dir.js
 import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDirSync } from '../utils/temp.js';
-import { ProcessManager } from '../../src/foundation/process-manager/index.js';
+import { ProcessManager, ProcessRunIntentNotRunningError } from '../../src/foundation/process-manager/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import { FAKE_LIVE_PID } from '../helpers/test-pids.js';
+import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 
 // Mock child_process
 vi.mock('child_process', async (importOriginal) => {
@@ -40,6 +41,14 @@ describe('ProcessManager - spawn defaults', () => {
   let tempDir: string;
   let nodeFs: NodeFileSystem;
 
+  function makeManager(): ProcessManager {
+    const { audit } = makeAudit();
+    // The child is a double; actor/child identity observations must use the
+    // same fixed test backend rather than querying a host PID with this number.
+    return new ProcessManager(nodeFs, audit, pid => makeProcessRefCaptureForTest(pid),
+      undefined, () => ({ kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] } }));
+  }
+
   beforeEach(async () => {
     tempDir = await createTempDir();
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
@@ -54,8 +63,8 @@ describe('ProcessManager - spawn defaults', () => {
     // 降级会静默吞掉，恰好掩盖了 restoreAllMocks 的副作用）。
     vi.mocked(spawnSync).mockReturnValue({ stdout: '', stderr: '', status: 1 });
 
-    // Mock ready to skip the spawn convergence wait. Liveness uses the
-    // injected/default L1 PID probe inside ProcessManager's spawn owner.
+    // Mock ready to skip the spawn convergence wait. Liveness uses the fixed
+    // ProcessRef backend installed by makeManager().
     vi.spyOn(ProcessManager.prototype, 'isReady').mockReturnValue(true);
   });
 
@@ -69,8 +78,7 @@ describe('ProcessManager - spawn defaults', () => {
 
   describe('spawn with SpawnOptions', () => {
     it('should use provided args for regular claw', async () => {
-      const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
+      const pm = makeManager();
       const clawDir = path.join(tempDir, 'claws', 'test-claw');
       const logFile = path.join(clawDir, 'logs', 'daemon.log');
       const customArgs = ['/path/to/daemon-entry.js', 'test-claw'];
@@ -78,7 +86,9 @@ describe('ProcessManager - spawn defaults', () => {
       // Pre-create logs dir to avoid ENOENT
       fs.mkdirSync(path.join(clawDir, 'logs'), { recursive: true });
 
-      await pm.spawn(testClawDaemonDir(tempDir, 'test-claw'), {
+      const daemonDir = testClawDaemonDir(tempDir, 'test-claw');
+      await expect(pm.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      await pm.spawn(daemonDir, {
         command: 'node',
         args: customArgs,
         logFile,
@@ -93,8 +103,7 @@ describe('ProcessManager - spawn defaults', () => {
     });
 
     it('should use provided args for motion', async () => {
-      const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
+      const pm = makeManager();
       const motionDir = path.join(tempDir, 'motion');
       const logFile = path.join(motionDir, 'logs', 'daemon.log');
       const customArgs = ['/path/to/daemon-entry.js', 'motion'];
@@ -102,7 +111,9 @@ describe('ProcessManager - spawn defaults', () => {
       // Pre-create logs dir
       fs.mkdirSync(path.join(motionDir, 'logs'), { recursive: true });
 
-      await pm.spawn(testClawDaemonDir(tempDir, 'motion'), {
+      const daemonDir = testMotionDaemonDir(tempDir);
+      await expect(pm.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      await pm.spawn(daemonDir, {
         command: 'node',
         args: customArgs,
         logFile,
@@ -117,8 +128,7 @@ describe('ProcessManager - spawn defaults', () => {
     });
 
     it('should pass custom args when provided', async () => {
-      const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
+      const pm = makeManager();
       const clawDir = path.join(tempDir, 'claws', 'custom-claw');
       const logFile = path.join(clawDir, 'logs', 'daemon.log');
       const customArgs = ['/custom/cli.js', 'custom', 'command'];
@@ -126,7 +136,9 @@ describe('ProcessManager - spawn defaults', () => {
       // Pre-create logs dir
       fs.mkdirSync(path.join(clawDir, 'logs'), { recursive: true });
 
-      await pm.spawn(testClawDaemonDir(tempDir, 'custom-claw'), {
+      const daemonDir = testClawDaemonDir(tempDir, 'custom-claw');
+      await expect(pm.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      await pm.spawn(daemonDir, {
         command: 'node',
         args: customArgs,
         logFile,
@@ -142,8 +154,7 @@ describe('ProcessManager - spawn defaults', () => {
 
   describe('spawn environment', () => {
     it('should pass env from SpawnOptions', async () => {
-      const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
+      const pm = makeManager();
       const clawDir = path.join(tempDir, 'claws', 'env-claw');
       const logFile = path.join(clawDir, 'logs', 'daemon.log');
 
@@ -155,7 +166,9 @@ describe('ProcessManager - spawn defaults', () => {
       // （在 prefix 允许集）测真透传。
       const customEnv = { ...process.env, CHESTNUT_TEST_VAR: 'custom-value' };
 
-      await pm.spawn(testClawDaemonDir(tempDir, 'env-claw'), {
+      const daemonDir = testClawDaemonDir(tempDir, 'env-claw');
+      await expect(pm.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
+      await pm.spawn(daemonDir, {
         command: 'node',
         args: ['/path/to/daemon-entry.js', 'env-claw'],
         logFile,
@@ -170,8 +183,7 @@ describe('ProcessManager - spawn defaults', () => {
     });
 
     it('phase 346 B1: scrubs non-allowlist parent env vars when env not provided', async () => {
-      const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
+      const pm = makeManager();
       const clawDir = path.join(tempDir, 'claws', 'inherit-claw');
       const logFile = path.join(clawDir, 'logs', 'daemon.log');
 
@@ -181,9 +193,11 @@ describe('ProcessManager - spawn defaults', () => {
       // phase 346 B1 (review-2026-06-13): 任意 user-set parent env 不在 allowlist
       // 内 → 被 scrub 掉、不入子进程 env。allowlist 内的 PATH 仍透传。
       const prevValue = process.env.TEST_INHERITANCE;
+      const daemonDir = testClawDaemonDir(tempDir, 'inherit-claw');
+      await expect(pm.requestRunMode(daemonDir, 'running')).resolves.toMatchObject({ kind: 'committed' });
       process.env.TEST_INHERITANCE = 'test-value';
       try {
-        await pm.spawn(testClawDaemonDir(tempDir, 'inherit-claw'), {
+        await pm.spawn(daemonDir, {
           command: 'node',
           args: ['/path/to/daemon-entry.js', 'inherit-claw'],
           logFile,
@@ -201,5 +215,15 @@ describe('ProcessManager - spawn defaults', () => {
         else process.env.TEST_INHERITANCE = prevValue;
       }
     });
+  });
+
+  it('rejects spawn without an explicit running intent before creating a child', async () => {
+    const pm = makeManager();
+    const daemonDir = testClawDaemonDir(tempDir, 'no-intent');
+    await expect(pm.spawn(daemonDir, {
+      command: 'node', args: ['/fake/daemon-entry.js'],
+      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
+    })).rejects.toBeInstanceOf(ProcessRunIntentNotRunningError);
+    expect(spawn).not.toHaveBeenCalled();
   });
 });
