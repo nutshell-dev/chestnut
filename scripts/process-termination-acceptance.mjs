@@ -17,7 +17,9 @@ import path from 'node:path';
 import { isDeepStrictEqual, stripVTControlCharacters } from 'node:util';
 import { pathToFileURL } from 'node:url';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
+/** Historical evidence is readable as raw data but is never accepted as current. */
+export const HISTORY_SCHEMA_VERSIONS = Object.freeze([2]);
 export const DIRECTED_FILES = Object.freeze([
   'tests/foundation/process-exec/termination-state.test.ts',
   'tests/foundation/process-exec/termination-step.test.ts',
@@ -30,8 +32,41 @@ export const OWNED_FIXTURE_FILE =
   'tests/foundation/process-exec/termination-step.integration.test.ts';
 export const OWNED_FIXTURE_TEST =
   'terminates only its own captured child and retains evidence';
+export const WORKSPACE_PROJECT = 'integration-process';
+export const WORKSPACE_ISOLATION_JOB = 'process-workspace-isolation';
+export const WORKSPACE_FILES = Object.freeze([
+  'tests/cli/process-workspace-isolation.integration.test.ts',
+  'tests/watchdog/process-owner-recovery.integration.test.ts',
+]);
+export const WORKSPACE_REQUIRED_CASES = Object.freeze({
+  'tests/cli/process-workspace-isolation.integration.test.ts': Object.freeze([
+    'T01', 'T02', 'T03', 'T05', 'T06', 'T07', 'T08', 'T09', 'T10',
+    'T15', 'T16', 'T19', 'T20', 'T25', 'T26', 'V05',
+  ]),
+  'tests/watchdog/process-owner-recovery.integration.test.ts': Object.freeze([
+    'T18', 'T29', 'T30', 'T32',
+  ]),
+});
+/**
+ * Fixture ids are `<caseId>-<uuid>`; each E07 case archives one fixture. The
+ * verifier requires a complete fixture report for every entry below.
+ */
+export const WORKSPACE_FIXTURE_CASES = Object.freeze([
+  { id: 'T01-T26-V05', cli: true, sentinel: false, watchdog: false, twoWorkspaces: true, retired: true, intent: true, inbox: false },
+  { id: 'T05-V05', cli: true, sentinel: false, watchdog: false, twoWorkspaces: true, retired: false, intent: true, inbox: false },
+  { id: 'T03', cli: true, sentinel: false, watchdog: false, twoWorkspaces: false, retired: true, intent: true, inbox: false },
+  { id: 'T02-T25', cli: true, sentinel: true, watchdog: false, twoWorkspaces: false, retired: false, intent: false, inbox: false },
+  { id: 'T06-T10', cli: false, sentinel: false, watchdog: false, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T19-T20', cli: true, sentinel: false, watchdog: false, twoWorkspaces: false, retired: false, intent: true, inbox: true },
+  { id: 'T09-T15-T16', cli: false, sentinel: false, watchdog: false, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T18', cli: true, sentinel: false, watchdog: true, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T29-T30', cli: true, sentinel: true, watchdog: true, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T32-absent', cli: true, sentinel: false, watchdog: true, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T32-superseded', cli: true, sentinel: false, watchdog: true, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+  { id: 'T32-malformed', cli: true, sentinel: false, watchdog: true, twoWorkspaces: false, retired: false, intent: true, inbox: false },
+]);
 
-const SUITES = Object.freeze(['directed', 'full']);
+const SUITES = Object.freeze(['directed', 'workspace', 'full']);
 const REQUIRED_SUITE_FILES = Object.freeze([
   'run-result.json',
   'report.json',
@@ -362,6 +397,14 @@ function childCommand(suite, out) {
       ...REPORTER_ARGS, `--outputFile.json=${report}`,
     ];
   }
+  if (suite === 'workspace') {
+    return [
+      'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
+      `--project=${WORKSPACE_PROJECT}`,
+      ...WORKSPACE_FILES, '--silent=false', '--no-color',
+      ...REPORTER_ARGS, `--outputFile.json=${report}`,
+    ];
+  }
   return [
     'test:run', '--silent=false', '--no-color',
     ...REPORTER_ARGS, `--outputFile.json=${report}`,
@@ -374,6 +417,13 @@ function scopeCommand(suite, out, projects) {
     return [
       'exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
       ...DIRECTED_FILES, '--filesOnly', `--json=${files}`,
+    ];
+  }
+  if (suite === 'workspace') {
+    return [
+      'exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
+      `--project=${WORKSPACE_PROJECT}`,
+      ...WORKSPACE_FILES, '--filesOnly', `--json=${files}`,
     ];
   }
   return [
@@ -581,6 +631,8 @@ async function collectScope({
       return { ok: false, result, files: [], projects: null, errors };
     }
     projects = chosen.projects;
+  } else if (suite === 'workspace') {
+    projects = [WORKSPACE_PROJECT];
   }
   const args = scopeCommand(suite, outDir, projects);
   const captured = await captureChild({
@@ -686,8 +738,18 @@ export async function runSuite({
   delete childEnv.CHESTNUT_RUN_ROOT;
   delete childEnv.CHESTNUT_INVOCATION_ID;
   delete childEnv.CHESTNUT_KEEP_TEST_TMP;
+  delete childEnv.CHESTNUT_TEST_EVIDENCE_DIR;
   childEnv.CHESTNUT_HOST_TMPDIR = hostTempDir;
   if (suite === 'directed') childEnv.CHESTNUT_KEEP_TEST_TMP = '1';
+  if (suite === 'workspace') {
+    // Explicit scheduling switch for the two real-process files. The isolation
+    // source is still the remote runner metadata verified by Step Z2.
+    childEnv.CHESTNUT_ISOLATION_JOB = WORKSPACE_ISOLATION_JOB;
+    fs.mkdirSync(path.join(outDir, 'fixtures'), { recursive: true });
+    childEnv.CHESTNUT_TEST_EVIDENCE_DIR = path.join(outDir, 'fixtures');
+  } else {
+    delete childEnv.CHESTNUT_ISOLATION_JOB;
+  }
 
   const args = childCommand(suite, outDir);
   const command = [pnpmBinary(), ...args];
@@ -743,6 +805,14 @@ export async function runSuite({
       projects: scope.projects ?? null,
     },
     testRun: testRunRecord(),
+    workspace: suite === 'workspace'
+      ? {
+          project: WORKSPACE_PROJECT,
+          isolationJob: WORKSPACE_ISOLATION_JOB,
+          evidenceDir: 'fixtures',
+          files: [...WORKSPACE_FILES],
+        }
+      : null,
     evidenceErrors,
     context,
   });
@@ -971,6 +1041,14 @@ export function sealRoot(root, { writeFileSyncImpl = fs.writeFileSync } = {}) {
       reportPresent: report !== null,
       buildBefore,
       buildAfter,
+      // Pin the source-versioned scope so an artifact produced with a trimmed
+      // suite cannot pass offline verification.
+      expectedScope: suite === 'directed'
+        ? [...DIRECTED_FILES]
+        : suite === 'workspace' ? [...WORKSPACE_FILES] : null,
+      requiredCaseIds: suite === 'workspace'
+        ? Object.fromEntries(Object.entries(WORKSPACE_REQUIRED_CASES).map(([file, ids]) => [file, [...ids]]))
+        : null,
     };
     if (runResult) identities.push({ suite, ...suiteIdentity(runResult) });
   }
@@ -1319,6 +1397,11 @@ function findReportFile(results, expected) {
   return results.find(result => normalizedSuffix(result?.name).endsWith(normalizedExpected));
 }
 
+function caseIdMentioned(name, id) {
+  const escaped = String(id).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(^|[^A-Za-z0-9])${escaped}([^0-9]|$)`).test(String(name));
+}
+
 function assertionStatuses(reportFile) {
   return (reportFile?.assertionResults ?? []).map(assertion => ({
     fullName: assertion.fullName ?? assertion.title ?? '',
@@ -1388,7 +1471,10 @@ function verifyFilesManifest(root) {
     return { errors: [{ check: 'files', error: 'files.json must be an object' }], manifest };
   }
   if (manifest.schemaVersion !== SCHEMA_VERSION) {
-    errors.push({ check: 'files', error: `schemaVersion=${manifest.schemaVersion}` });
+    errors.push({ check: 'files', error: `schemaVersion=${manifest.schemaVersion}`
+      + (HISTORY_SCHEMA_VERSIONS.includes(manifest.schemaVersion)
+        ? ' (history-only evidence is not accepted)'
+        : '') });
   }
   if (manifest.complete !== true) {
     errors.push({ check: 'files', error: 'seal reported an incomplete manifest' });
@@ -1779,6 +1865,18 @@ function verifyScope(root, suite, run, errors) {
       && !FULL_PROJECTS.every(project => result.command.includes(`--project=${project}`))) {
       errors.push({ check: 'scope', error: `${suite} scope command projects missing` });
     }
+  } else if (suite === 'workspace') {
+    if (!Array.isArray(result.projects)
+      || !isDeepStrictEqual(result.projects, [WORKSPACE_PROJECT])) {
+      errors.push({ check: 'scope', error: `${suite} scope projects mismatch` });
+    }
+    if (run.testRun !== null && run.testRun !== undefined) {
+      errors.push({ check: 'scope', error: `${suite} testRun must be null` });
+    }
+    if (Array.isArray(result.command)
+      && !result.command.includes(`--project=${WORKSPACE_PROJECT}`)) {
+      errors.push({ check: 'scope', error: `${suite} scope project missing` });
+    }
   } else {
     if (result.projects !== null) errors.push({ check: 'scope', error: `${suite} directed projects must be null` });
     if (result.selection !== null) {
@@ -1807,12 +1905,21 @@ function verifyScope(root, suite, run, errors) {
     }
     if (files.has(relative)) errors.push({ check: 'scope', error: `${suite} duplicate scope path: ${relative}` });
     files.add(relative);
+    if (suite === 'workspace' && entry.projectName !== WORKSPACE_PROJECT) {
+      errors.push({ check: 'scope', error: `${suite} projectName=${entry.projectName} for ${relative}` });
+    }
   }
   if (files.size === 0) errors.push({ check: 'scope', error: `${suite} empty scope` });
   if (suite === 'directed') {
     const expected = new Set(DIRECTED_FILES);
     if (files.size !== expected.size || [...expected].some(file => !files.has(file))) {
       errors.push({ check: 'scope', error: `${suite} scope is not exactly the six files` });
+    }
+  }
+  if (suite === 'workspace') {
+    const expected = new Set(WORKSPACE_FILES);
+    if (files.size !== expected.size || [...expected].some(file => !files.has(file))) {
+      errors.push({ check: 'scope', error: `${suite} scope is not exactly the two real-process files` });
     }
   }
   return files;
@@ -1899,7 +2006,46 @@ function verifyReportCoverage(root, suite, run, scope, errors, fullSkips) {
   if (counts.total !== counts.passed + counts.failed + counts.pending + counts.todo) {
     errors.push({ check: 'report', error: `${suite} counts do not add up` });
   }
-  if (suite === 'directed') {
+  if (suite === 'workspace') {
+    if (counts.failed !== 0 || counts.pending !== 0 || counts.todo !== 0) {
+      errors.push({ check: 'report', error: `${suite} contains non-passed assertions` });
+    }
+    if (run.workspace?.isolationJob !== WORKSPACE_ISOLATION_JOB) {
+      errors.push({ check: 'workspace', error: 'isolation job environment was not recorded' });
+    }
+    if (run.workspace?.project !== WORKSPACE_PROJECT) {
+      errors.push({ check: 'workspace', error: 'workspace project fact missing' });
+    }
+    if (run.keepTestTmp !== false) errors.push({ check: 'workspace', error: 'workspace run inherited keep flag' });
+    const workspaceArgs = (run.command ?? []).map(String);
+    if (!workspaceArgs.includes(`--project=${WORKSPACE_PROJECT}`)) {
+      errors.push({ check: 'workspace', error: 'workspace command lacks the forced project' });
+    }
+    for (const file of WORKSPACE_FILES) {
+      if (!workspaceArgs.some(arg => normalizedSuffix(arg).endsWith(file))) {
+        errors.push({ check: 'workspace', error: `workspace command lacks ${file}` });
+      }
+    }
+    for (const [file, ids] of Object.entries(WORKSPACE_REQUIRED_CASES)) {
+      const result = report.testResults.find(candidate =>
+        isRecordValue(candidate) && normalizeRepoRelative(repoRoot, candidate.name) === file);
+      if (result === undefined) {
+        errors.push({ check: 'workspace', error: `required file missing from report: ${file}` });
+        continue;
+      }
+      const assertions = result.assertionResults ?? [];
+      for (const id of ids) {
+        const passed = assertions.some(assertion => assertion?.status === 'passed'
+          && caseIdMentioned(String(assertion.fullName ?? assertion.title ?? ''), id));
+        if (!passed) {
+          errors.push({ check: 'workspace', error: `required case ${id} not passed in ${file}` });
+        }
+      }
+    }
+    if (run.childCode !== 0 || run.childSignal !== null) {
+      errors.push({ check: 'workspace', error: `child exit=${run.childCode}/${run.childSignal}` });
+    }
+  } else if (suite === 'directed') {
     if (counts.failed !== 0 || counts.pending !== 0 || counts.todo !== 0) {
       errors.push({ check: 'report', error: `${suite} contains non-passed assertions` });
     }
@@ -2146,6 +2292,10 @@ function verifyStageStatus(metadata, root, errors) {
       'tests/design/process-termination-acceptance.integration.test.ts',
       '--reporter=default',
     ]],
+    workspace: [[
+      'node', 'scripts/process-termination-acceptance.mjs', 'run',
+      '--suite', 'workspace', '--out', '<root>/workspace',
+    ]],
   };
   const names = Object.keys(expectedStages);
   if (Object.keys(stages).length !== names.length
@@ -2170,8 +2320,16 @@ function verifyStageStatus(metadata, root, errors) {
     for (let index = 0; index < stage.commands.length; index += 1) {
       const command = stage.commands[index];
       const expected = expectedStages[name][index];
-      if (!isRecordValue(command) || !Array.isArray(command.command)
-        || !isDeepStrictEqual(command.command, expected)) {
+      const argv = isRecordValue(command) && Array.isArray(command.command) ? command.command : null;
+      if (name === 'workspace') {
+        const prefix = expected.slice(0, -1);
+        if (argv === null || argv.length !== expected.length
+          || !isDeepStrictEqual(argv.slice(0, -1), prefix)
+          || path.resolve(String(argv.at(-1))) !== path.join(path.resolve(root), 'workspace')) {
+          errors.push({ check: 'stage-status', error: `${name} command ${index} argv mismatch` });
+          continue;
+        }
+      } else if (argv === null || !isDeepStrictEqual(argv, expected)) {
         errors.push({ check: 'stage-status', error: `${name} command ${index} argv mismatch` });
         continue;
       }
@@ -2186,6 +2344,383 @@ function verifyStageStatus(metadata, root, errors) {
       if (command.childExitCode !== 0 || command.logExitCode !== 0) {
         errors.push({ check: 'stage-status', error: `${name} command ${index} exit codes` });
       }
+    }
+  }
+  // The workspace shell stage must deliver its own raw log and exit code.
+  if (stages.workspace !== undefined) {
+    for (const file of ['workspace.log', 'workspace.exit-code']) {
+      try {
+        const stat = fs.lstatSync(path.join(root, file));
+        if (!stat.isFile() || stat.size === 0) {
+          errors.push({ check: 'stage-status', error: `${file} empty or not a file` });
+        }
+      } catch (error) {
+        errors.push({ check: 'stage-status', error: `${file} missing`, cause: encodeError(error) });
+      }
+    }
+  }
+}
+
+function fixtureSha(value) {
+  return typeof value === 'string' && value.startsWith('sha256:')
+    ? value.slice('sha256:'.length)
+    : value;
+}
+
+/**
+ * Semantic opaque-ref identity for cross-recording comparison. Captures of the
+ * same process carry different capturedAtMs values; pid + OS start time are the
+ * stable facts. Non-JSON fixture refs compare literally.
+ */
+function processRefKey(value) {
+  if (typeof value !== 'string') return `unreadable:${String(value)}`;
+  try {
+    const parsed = JSON.parse(value);
+    if (isRecordValue(parsed) && typeof parsed.pid === 'number'
+      && typeof parsed.startTime === 'string') {
+      return `ref:${parsed.pid}:${parsed.startTime}`;
+    }
+  } catch {
+    // silent: fixture-owned refs are opaque strings, compared literally below.
+  }
+  return `raw:${value}`;
+}
+
+function readJsonLines(file) {
+  const lines = fs.readFileSync(file, 'utf8').split('\n').filter(line => line.trim() !== '');
+  return lines.map(line => JSON.parse(line));
+}
+
+function verifyFixtureManifest(archiveDir, fixtureId, expected, errors, label) {
+  const manifestPath = path.join(archiveDir, 'fixture-manifest.json');
+  let manifest;
+  try {
+    manifest = readJson(manifestPath);
+  } catch (error) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: manifest unreadable`, cause: encodeError(error) });
+    return { manifest: null, paths: [] };
+  }
+  if (!isRecordValue(manifest) || manifest.version !== 1 || manifest.fixtureId !== fixtureId
+    || !Array.isArray(manifest.files)) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: manifest shape mismatch` });
+    return { manifest: null, paths: [] };
+  }
+  const paths = [];
+  for (const entry of manifest.files) {
+    if (!isRecordValue(entry) || !isRelativeSafePath(entry.path)
+      || !isNonNegativeSafeInteger(entry.size)
+      || !/^sha256:[a-f0-9]{64}$/.test(String(entry.sha256))) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: invalid manifest entry` });
+      continue;
+    }
+    const full = path.join(archiveDir, entry.path);
+    try {
+      const stat = fs.lstatSync(full);
+      if (!stat.isFile()) throw new Error('not a regular file');
+      if (stat.size !== entry.size) throw new Error(`size ${stat.size} != ${entry.size}`);
+      const actual = sha256File(full);
+      if (actual !== fixtureSha(entry.sha256)) throw new Error('hash mismatch');
+    } catch (error) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: archived file invalid ${entry.path}`, cause: encodeError(error) });
+    }
+    paths.push(entry.path);
+  }
+  if (!paths.some(item => item.startsWith('sources/'))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: no archived source tree` });
+  }
+  if (!paths.includes('files/process-actions.jsonl')) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: action ledger missing from archive` });
+  }
+  if (!paths.includes('files/manifest.json')) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: run manifest missing from archive` });
+  }
+  const hasOwnerRecord = paths.some(item => item.startsWith('sources/')
+    && item.includes('/status/')
+    && (item.includes('/process/') || item.endsWith('/run-intent.json') || item.includes('/operations/')));
+  if (!hasOwnerRecord) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: no PM owner record archived` });
+  }
+  if (expected.cli && !paths.some(item => item.startsWith('sources/') && item.endsWith('/audit.tsv'))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: CLI audit log missing from archive` });
+  }
+  if (expected.watchdog && !paths.some(item => item.startsWith('sources/') && item.includes('/watchdog/'))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: watchdog owner evidence missing from archive` });
+  }
+  if (expected.sentinel && !paths.includes('files/process-sentinel-observations.jsonl')) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: sentinel observations missing from archive` });
+  }
+  if (expected.retired && !paths.some(item => item.includes('/status/process/retired/'))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: retired generation missing from archive` });
+  }
+  if (expected.inbox && !paths.some(item => item.includes('/inbox/'))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: inbox evidence missing from archive` });
+  }
+  // Owner facts are read as structured records, not trusted by file presence.
+  const ownerRefs = new Set();
+  const generationIds = new Set();
+  const intentTargets = [];
+  let runIntentSeen = false;
+  for (const relative of paths.filter(item => item.startsWith('sources/'))) {
+    try {
+      const archivedRelative = path.join(archiveDir, relative);
+      if (relative.endsWith('/run-intent.json')) {
+        const intent = readJson(archivedRelative);
+        if (!isRecordValue(intent) || !Number.isSafeInteger(intent.revision) || intent.revision <= 0
+          || (intent.mode !== 'running' && intent.mode !== 'stopped')
+          || (intent.target_generation_id !== null && typeof intent.target_generation_id !== 'string')) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: malformed run intent record` });
+        } else {
+          runIntentSeen = true;
+          if (typeof intent.target_generation_id === 'string') intentTargets.push(intent.target_generation_id);
+        }
+      }
+      if (relative.endsWith('/generation.json')) {
+        const generation = readJson(archivedRelative);
+        if (!isRecordValue(generation) || !Number.isSafeInteger(generation.schema_version)
+          || typeof generation.generation_id !== 'string' || generation.generation_id.length === 0) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: malformed generation record` });
+        } else {
+          generationIds.add(generation.generation_id);
+        }
+      }
+      if (relative.endsWith('/pid.json') || relative.endsWith('/ready.json')
+        || relative.endsWith('/owner.json')) {
+        const record = readJson(archivedRelative);
+        if (isRecordValue(record) && typeof record.process_ref === 'string') {
+          ownerRefs.add(record.process_ref);
+        }
+      }
+    } catch (error) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: owner record unreadable ${relative}`, cause: encodeError(error) });
+    }
+  }
+  if (expected.intent && !runIntentSeen) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: no valid run intent archived` });
+  }
+  if (expected.intent) {
+    if (generationIds.size === 0) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: no generation record archived` });
+    }
+    for (const target of intentTargets) {
+      if (!generationIds.has(target)) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: intent target generation is not archived` });
+      }
+    }
+  }
+  let runManifest = null;
+  try {
+    runManifest = readJson(path.join(archiveDir, 'files', 'manifest.json'));
+  } catch (error) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: run manifest unreadable`, cause: encodeError(error) });
+  }
+  if (isRecordValue(runManifest) && runManifest.invocationId !== fixtureId) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: run manifest identity mismatch` });
+  }
+  return {
+    manifest,
+    paths,
+    ownerRefs: new Set([...ownerRefs].map(processRefKey)),
+  };
+}
+
+function verifyFixtureActions(archiveDir, paths, fixtureId, reportTargets, expected, errors, ownerRefs) {
+  const label = fixtureId;
+  let facts;
+  try {
+    facts = readJsonLines(path.join(archiveDir, 'files', 'process-actions.jsonl'));
+  } catch (error) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: action ledger unreadable`, cause: encodeError(error) });
+    return;
+  }
+  const capturedKeys = new Set();
+  const signalStates = new Map();
+  const cliWorkspaces = new Set();
+  let cliInvocations = 0;
+  let stopInvocations = 0;
+  for (const fact of facts) {
+    if (!isRecordValue(fact) || fact.version !== 1 || typeof fact.action !== 'string'
+      || !isRecordValue(fact.target) || typeof fact.outcome !== 'string') {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: malformed action record` });
+      continue;
+    }
+    if (fact.action === 'cli_invocation') {
+      cliInvocations += 1;
+      if (fact.target.kind === 'workspace' && typeof fact.target.root === 'string') {
+        cliWorkspaces.add(fact.target.root);
+        const args = fact.evidence?.args;
+        if (Array.isArray(args) && args.includes('stop')) stopInvocations += 1;
+      }
+    }
+    if (fact.action === 'capture_child' && fact.target.kind === 'process'
+      && typeof fact.target.processRef === 'string') {
+      capturedKeys.add(processRefKey(fact.target.processRef));
+    }
+    if (['capture_failed', 'no_process_ref', 'target_unconfirmed'].includes(fact.outcome)) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: unresolved fixture action ${fact.action}=${fact.outcome}` });
+    }
+    if (fact.action === 'authorized_signal' && fact.target.kind === 'process') {
+      const ref = fact.target.processRef;
+      if (!capturedKeys.has(processRefKey(ref))) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: signal target was never captured` });
+      }
+      const state = signalStates.get(ref) ?? [];
+      state.push(fact.outcome);
+      signalStates.set(ref, state);
+    }
+  }
+  for (const [ref, outcomes] of signalStates) {
+    const authorized = outcomes.indexOf('authorized');
+    const sent = outcomes.indexOf('sent');
+    const confirmed = outcomes.indexOf('confirmed_gone');
+    if (!(authorized >= 0 && sent > authorized && confirmed > sent)) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: incomplete authorized signal sequence` });
+    }
+  }
+  for (const target of reportTargets) {
+    if (typeof target.processRef !== 'string' || !capturedKeys.has(processRefKey(target.processRef))) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: report target was never captured` });
+    }
+  }
+  if (expected.cli && cliInvocations === 0) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: no real CLI invocation recorded` });
+  }
+  if (expected.twoWorkspaces && (cliWorkspaces.size < 2 || stopInvocations === 0)) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: two-workspace CLI isolation evidence missing` });
+  }
+  if (ownerRefs.size === 0 || ![...capturedKeys].some(ref => ownerRefs.has(ref))) {
+    errors.push({ check: 'workspace-fixtures', error: `${label}: no PM/Watchdog L1 ref matches a captured target` });
+  }
+  if (expected.sentinel) {
+    try {
+      const observations = readJsonLines(
+        path.join(archiveDir, 'files', 'process-sentinel-observations.jsonl'),
+      );
+      if (observations.length === 0) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: empty sentinel ledger` });
+      }
+      for (const observation of observations) {
+        if (!isRecordValue(observation) || typeof observation.processRef !== 'string'
+          || !Array.isArray(observation.signals)) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: malformed sentinel observation` });
+          continue;
+        }
+        if (!capturedKeys.has(processRefKey(observation.processRef))) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: sentinel ref was never captured` });
+        }
+        for (const signal of observation.signals) {
+          if (!isRecordValue(signal) || signal.approved !== true) {
+            errors.push({ check: 'workspace-fixtures', error: `${label}: unauthorized sentinel signal` });
+          }
+        }
+      }
+      if (!observations.some(observation => isRecordValue(observation)
+        && String(observation.sentinelId ?? '').includes('lookalike'))) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: lookalike observer fact missing` });
+      }
+    } catch (error) {
+      errors.push({ check: 'workspace-fixtures', error: `${label}: sentinel ledger unreadable`, cause: encodeError(error) });
+    }
+  }
+}
+
+function verifyWorkspaceFixtureEvidence(root, run, errors) {
+  const evidenceDirName = run.workspace?.evidenceDir;
+  if (!isRelativeSafePath(evidenceDirName)) {
+    errors.push({ check: 'workspace-fixtures', error: 'fixture evidence directory fact is unsafe' });
+    return;
+  }
+  if (!isDeepStrictEqual(run.workspace?.files, [...WORKSPACE_FILES])) {
+    errors.push({ check: 'workspace-fixtures', error: 'workspace run-result file list mismatch' });
+  }
+  const evidenceDir = path.join(root, 'workspace', evidenceDirName);
+  let entries;
+  try {
+    entries = fs.readdirSync(evidenceDir, { withFileTypes: true });
+  } catch (error) {
+    errors.push({ check: 'workspace-fixtures', error: 'fixture evidence directory missing', cause: encodeError(error) });
+    return;
+  }
+  const reportFiles = entries
+    .filter(entry => entry.isFile() && entry.name.endsWith('-report.json'))
+    .map(entry => entry.name);
+  const reports = [];
+  for (const name of reportFiles) {
+    try {
+      reports.push({ name, report: readJson(path.join(evidenceDir, name)) });
+    } catch (error) {
+      errors.push({ check: 'workspace-fixtures', error: `unreadable fixture report ${name}`, cause: encodeError(error) });
+    }
+  }
+  const ownersByFixture = new Map();
+  for (const expected of WORKSPACE_FIXTURE_CASES) {
+    const matches = reports.filter(({ report }) => isRecordValue(report)
+      && typeof report.fixtureId === 'string'
+      && report.fixtureId.startsWith(`${expected.id}-`));
+    if (matches.length === 0) {
+      errors.push({ check: 'workspace-fixtures', error: `missing fixture report for ${expected.id}` });
+      continue;
+    }
+    for (const { report } of matches) {
+      const fixtureId = report.fixtureId;
+      const label = `${expected.id}:${fixtureId}`;
+      if (report.archive !== 'durable' || report.retention !== 'ok'
+        || report.removedSource !== true || !Array.isArray(report.errors)
+        || report.errors.length !== 0) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: terminal fixture facts not complete` });
+      }
+      const archiveDir = path.join(evidenceDir, fixtureId);
+      if (typeof report.archiveDir !== 'string'
+        || path.resolve(report.archiveDir) !== path.resolve(archiveDir)) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: archiveDir mismatch` });
+      }
+      if (!Array.isArray(report.targets) || report.targets.length === 0) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: no owned targets` });
+      } else {
+        for (const target of report.targets) {
+          if (!isRecordValue(target) || target.outcome !== 'gone'
+            || typeof target.processRef !== 'string' || !Number.isSafeInteger(target.pid)) {
+            errors.push({ check: 'workspace-fixtures', error: `${label}: target not confirmed gone` });
+          }
+        }
+      }
+      const deliveryPath = path.join(evidenceDir, `${fixtureId}-delivery.jsonl`);
+      try {
+        const delivery = readJsonLines(deliveryPath);
+        const archive = delivery.find(item => item.action === 'archive' && item.outcome === 'durable');
+        const retention = delivery.find(item => item.action === 'retention' && item.outcome === 'ok');
+        const removed = delivery.find(item => item.action === 'remove_source' && item.outcome === 'removed');
+        if (!archive || !retention || !removed) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger incomplete` });
+        }
+        if (delivery.some(item => isRecordValue(item) && item.error !== undefined)) {
+          errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger contains errors` });
+        }
+      } catch (error) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: delivery ledger unreadable`, cause: encodeError(error) });
+      }
+      const archived = verifyFixtureManifest(archiveDir, fixtureId, expected, errors, label);
+      ownersByFixture.set(fixtureId, archived.ownerRefs ?? new Set());
+      const targets = Array.isArray(report.targets) ? report.targets : [];
+      if (archived.manifest !== null) {
+        verifyFixtureActions(archiveDir, archived.paths, fixtureId, targets, expected, errors, archived.ownerRefs);
+      }
+    }
+  }
+  const special = (id) => reports.some(({ report }) => isRecordValue(report)
+    && typeof report.fixtureId === 'string' && report.fixtureId.startsWith(`${id}-`));
+  if (special('T01-T26-V05')) {
+    const match = reports.find(({ report }) => String(report.fixtureId ?? '').startsWith('T01-T26-V05-'));
+    const targets = Array.isArray(match.report.targets) ? match.report.targets : [];
+    const ids = new Set(targets.map(target => processRefKey(target.processRef)));
+    const owners = ownersByFixture.get(String(match.report.fixtureId ?? '')) ?? new Set();
+    if (ids.size < 2) {
+      errors.push({ check: 'workspace-fixtures', error: 'T01-T26-V05: fewer than two isolated owners' });
+    }
+    if (owners.size < 2) {
+      errors.push({ check: 'workspace-fixtures', error: 'T01-T26-V05: fewer than two PM owner identities' });
+    }
+    if (![...ids].every(id => owners.has(id))) {
+      errors.push({ check: 'workspace-fixtures', error: 'T01-T26-V05: target refs are not both PM-owned' });
     }
   }
 }
@@ -2232,7 +2767,12 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
   }
   let identity = {};
   if (isRecordValue(metadata)) {
-    if (metadata.schemaVersion !== SCHEMA_VERSION) fail('metadata', `schemaVersion=${metadata.schemaVersion}`);
+    if (metadata.schemaVersion !== SCHEMA_VERSION) {
+      fail('metadata', `schemaVersion=${metadata.schemaVersion}`
+        + (HISTORY_SCHEMA_VERSIONS.includes(metadata.schemaVersion)
+          ? ' (history-only evidence is not accepted)'
+          : ''));
+    }
     collectErrorArray(metadata.errors, 'metadata', 'metadata.errors', errors);
     if (!isRecordValue(metadata.suites)) fail('metadata', 'suites must be an object');
     identity = isRecordValue(metadata.identity) ? metadata.identity : {};
@@ -2284,6 +2824,20 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
       if (!isRecordValue(suite.runResult)) {
         fail('run-result', 'metadata run-result snapshot missing', { suite: name });
       }
+      const expectedScope = name === 'directed'
+        ? [...DIRECTED_FILES]
+        : name === 'workspace' ? [...WORKSPACE_FILES] : null;
+      if (!isDeepStrictEqual(suite.expectedScope, expectedScope)) {
+        fail('scope-version', `${name} sealed scope does not match this source version`);
+      }
+      if (name === 'workspace') {
+        const expectedIds = Object.fromEntries(
+          Object.entries(WORKSPACE_REQUIRED_CASES).map(([file, ids]) => [file, [...ids]]),
+        );
+        if (!isDeepStrictEqual(suite.requiredCaseIds, expectedIds)) {
+          fail('workspace', 'sealed required case list does not match this source version');
+        }
+      }
       const originalRun = readRequiredJson(rootDir, `${name}/run-result.json`, 'run-result', errors);
       const originalBefore = readRequiredJson(rootDir, `${name}/build-before.json`, 'build', errors);
       const originalAfter = readRequiredJson(rootDir, `${name}/build-after.json`, 'build', errors);
@@ -2320,11 +2874,31 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     const scope = verifyScope(rootDir, name, run, errors);
     if (scope !== null) verifyReportCoverage(rootDir, name, run, scope, errors, fullSkips);
   }
+  for (const requiredSuite of ['directed', 'workspace']) {
+    if (!suite(requiredSuite)?.present) {
+      fail(requiredSuite, `${platformName || platform} acceptance requires the ${requiredSuite} suite`);
+    }
+  }
+  if (platformName === 'linux' && !suite('full')?.present) {
+    fail('full', 'linux acceptance requires the full suite');
+  }
   checks.push({
     name: 'scope-report',
     ok: !errors.some(item => item.check === 'scope' || item.check === 'report'),
     detail: 'collected scope and report coverage',
   });
+  if (suite('workspace')?.runResult) {
+    const beforeFixtures = errors.length;
+    if (!isRecordValue(suite('workspace').runResult.workspace)) {
+      fail('workspace', 'workspace run-result lacks its isolation facts');
+    }
+    verifyWorkspaceFixtureEvidence(rootDir, suite('workspace').runResult, errors);
+    checks.push({
+      name: 'workspace-fixtures',
+      ok: errors.length === beforeFixtures,
+      detail: `${WORKSPACE_FIXTURE_CASES.length} required fixture case(s)`,
+    });
+  }
   const actions = verifyActions(rootDir);
   errors.push(...actions.errors);
   checks.push({ name: 'actions', ok: actions.errors.length === 0, detail: `${actions.recordCount} record(s)` });
@@ -2593,7 +3167,7 @@ function writeStream(stream, text) {
 function usage() {
   return [
     'Usage:',
-    '  node scripts/process-termination-acceptance.mjs run --suite directed|full --out <dir>',
+    '  node scripts/process-termination-acceptance.mjs run --suite directed|workspace|full --out <dir>',
     '  node scripts/process-termination-acceptance.mjs seal --root <dir>',
     '  node scripts/process-termination-acceptance.mjs verify --root <dir> --sha <sha> --platform <Linux|macOS> --node-major <n>',
     '  node scripts/process-termination-acceptance.mjs archive --root <dir> --out <transport>',

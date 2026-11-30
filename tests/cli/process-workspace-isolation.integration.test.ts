@@ -112,6 +112,7 @@ function makeCaseWorkspace(caseRoot: string, label: string, baseUrl: string): Ca
 }
 
 async function createCaseContext(
+  caseId: string,
   workspaceLabels: readonly string[],
 ): Promise<CaseContext & { readonly workspaces: readonly CaseWorkspace[] }> {
   const fixtureRoot = makeCaseRoot();
@@ -120,7 +121,7 @@ async function createCaseContext(
   const evidenceRoot = process.env.CHESTNUT_TEST_EVIDENCE_DIR
     ?? createTrackedTempDirSync('process-isolation-evidence-');
   const fixture = createOwnedWorkspaceFixture({
-    fixtureId: `isolation-${randomUUID()}`,
+    fixtureId: `${caseId}-${randomUUID()}`,
     caseRoot: fixtureRoot,
     workspaces: workspaces.map(workspace => ({ label: path.basename(workspace.root), root: workspace.root })),
     evidenceRoot,
@@ -483,7 +484,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   });
 
   it('T01-T26 V05 two real workspaces via actual CLI', async () => {
-    const context = await createCaseContext(['ws-a', 'ws-b']);
+    const context = await createCaseContext('T01-T26-V05', ['ws-a', 'ws-b']);
     const [workspaceA, workspaceB] = context.workspaces;
     if (workspaceA === undefined || workspaceB === undefined) throw new Error('missing case workspaces');
     try {
@@ -529,7 +530,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   }, CASE_TIMEOUT_MS);
 
   it('T05 V05 new workspace beside existing', async () => {
-    const context = await createCaseContext(['ws-a', 'ws-b']);
+    const context = await createCaseContext('T05-V05', ['ws-a', 'ws-b']);
     const [workspaceA, workspaceB] = context.workspaces;
     if (workspaceA === undefined || workspaceB === undefined) throw new Error('missing case workspaces');
     try {
@@ -573,7 +574,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   }, CASE_TIMEOUT_MS);
 
   it('T03 owned retired recovery', async () => {
-    const context = await createCaseContext(['ws-owned']);
+    const context = await createCaseContext('T03', ['ws-owned']);
     const [workspace] = context.workspaces;
     if (workspace === undefined) throw new Error('missing case workspace');
     try {
@@ -640,7 +641,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   }, CASE_TIMEOUT_MS);
 
   it('T02-T25 foreign lookalike', async () => {
-    const context = await createCaseContext(['ws-a', 'ws-b', 'ws-c']);
+    const context = await createCaseContext('T02-T25', ['ws-a', 'ws-b', 'ws-c']);
     const [workspaceA, workspaceB] = context.workspaces;
     if (workspaceA === undefined || workspaceB === undefined) throw new Error('missing case workspaces');
     try {
@@ -716,6 +717,18 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
         pollIntervalMs: TERM_POLL_MS,
       });
       expect(disposed.kind).toBe('gone');
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: lookalikeRef, pid: lookalike.pid },
+        outcome: 'sent',
+        evidence: { signal: 'SIGTERM', termSent: disposed.termSent, killSent: disposed.killSent },
+      });
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: lookalikeRef, pid: lookalike.pid },
+        outcome: 'confirmed_gone',
+        evidence: { signal: 'SIGTERM', via: disposed.via },
+      });
 
       await closeCase(context, context.workspaces, [
         sentinelObservation(context.fixture.fixtureId, lookalike, 'daemon-lookalike', 'fixture-owner'),
@@ -725,8 +738,8 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
     }
   }, CASE_TIMEOUT_MS);
 
-  it('T06-T10 spawning handoff (controlled owner, real OS)', async () => {
-    const context = await createCaseContext(['ws-controlled']);
+  it('T06 T07 T08 T10 spawning handoff (controlled owner, real OS)', async () => {
+    const context = await createCaseContext('T06-T10', ['ws-controlled']);
     const [workspace] = context.workspaces;
     if (workspace === undefined) throw new Error('missing case workspace');
     try {
@@ -841,7 +854,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   }, CASE_TIMEOUT_MS);
 
   it('T19-T20 stopped and restart', async () => {
-    const context = await createCaseContext(['ws-stopped']);
+    const context = await createCaseContext('T19-T20', ['ws-stopped']);
     const [workspace] = context.workspaces;
     if (workspace === undefined) throw new Error('missing case workspace');
     try {
@@ -921,7 +934,7 @@ describeIsolation('same installation dual workspace isolation (real OS)', () => 
   }, CASE_TIMEOUT_MS);
 
   it('T09-T15-T16 resume from durable prepared checkpoint (controlled owner, real OS)', async () => {
-    const context = await createCaseContext(['ws-resume']);
+    const context = await createCaseContext('T09-T15-T16', ['ws-resume']);
     const [workspace] = context.workspaces;
     if (workspace === undefined) throw new Error('missing case workspace');
     try {

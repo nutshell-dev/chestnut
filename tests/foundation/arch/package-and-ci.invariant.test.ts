@@ -297,13 +297,16 @@ describe('CI workflow runs-on + setup-node cache invariant (phase 643)', () => {
       // any additional Windows job or a changed runs-on value remains an offender.
       const text = rawText
         .replace('  windows-host-scripts:\n    runs-on: windows-latest\n', '')
-        // Phase 2280 D03: the dedicated real-signal isolation job is the only
-        // matrix job; its matrix explicitly includes ubuntu-latest (checked below).
+        // Phase 2280 E08: the acceptance matrix is the only cross-platform job;
+        // its matrix is validated by the acceptance tooling tests.
         .replace('    runs-on: ${{ matrix.os }}\n', '');
       if (f === 'ci.yml') {
-        const isolationJob = rawText.match(/process-workspace-isolation:[\s\S]*?\n  \w/);
-        expect(isolationJob?.[0]).toContain('ubuntu-latest');
-        expect(isolationJob?.[0]).toContain('macos-latest');
+        // Phase 2280 E08: the weak duplicate isolation job is gone; the unified
+        // acceptance workflow owns the real workspace suite on all three cells.
+        expect(rawText).not.toContain('process-workspace-isolation:');
+      }
+      if (f === 'process-termination-acceptance.yml') {
+        expect(rawText).toContain('bash scripts/process-termination-ci.sh workspace');
       }
       let m: RegExpExecArray | null;
       while ((m = runsOnRe.exec(text)) !== null) {

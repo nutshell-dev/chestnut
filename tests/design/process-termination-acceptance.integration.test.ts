@@ -92,6 +92,20 @@ function finalizeScopedRoots(failed: boolean, failureErrors?: unknown): void {
   }
 }
 
+function makeFakeNodeBin(): string {
+  const bin = scopedDir('acceptance-node-bin-').dir;
+  const fakeNode = path.join(bin, 'node');
+  fs.writeFileSync(fakeNode, [
+    '#!/usr/bin/env bash',
+    `if [ "\${1:-}" = "--input-type=module" ]; then exec "${process.execPath}" "$@"; fi`,
+    'printf "fake-node %s\\n" "$*"',
+    'exit "${FAKE_WORKSPACE_EXIT:-0}"',
+    '',
+  ].join('\n'));
+  fs.chmodSync(fakeNode, 0o755);
+  return bin;
+}
+
 function makeFakeBin(): string {
   const bin = scopedDir('acceptance-bin-').dir;
   const pnpm = path.join(bin, 'pnpm');
@@ -583,6 +597,46 @@ describe('process termination acceptance real verify CLI', () => {
     const result = runVerify(root);
     expect(result.status).toBe(1);
     expect(JSON.stringify(result.parsed?.errors)).toContain('actions-parse');
+  });
+
+  it('E08-I1 rejects a workspace required case after digest recomputation', () => {
+    const root = scopedRoot('linux');
+    expect(sealRoot(root).ok).toBe(true);
+    const reportPath = path.join(root, 'workspace', 'report.json');
+    const report = readJsonFile(reportPath) as Record<string, any>;
+    report.testResults[1].assertionResults[0].status = 'pending';
+    report.numPassedTests -= 1;
+    report.numPendingTests += 1;
+    writeJsonFile(reportPath, report);
+    refreshFilesManifestEntry(root, 'workspace/report.json');
+    const result = runVerify(root);
+    expect(result.status).toBe(1);
+    expect(JSON.stringify(result.parsed?.errors)).toContain('required case T18');
+    expect(JSON.stringify(result.parsed?.errors)).not.toContain('tampered file');
+  });
+
+  it('E08-I2 delivers workspace stage child and log exit codes', () => {
+    const root = scopedDir('acceptance-workspace-stage-').dir;
+    const transport = scopedDir('acceptance-workspace-transport-').dir;
+    const bin = makeFakeBin();
+    expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+    const fakeNode = makeFakeNodeBin();
+    const failing = {
+      ...ciEnv(bin),
+      PATH: `${fakeNode}:${bin}:${path.dirname(process.execPath)}:${process.env.PATH ?? ''}`,
+      FAKE_WORKSPACE_EXIT: '5',
+    };
+    const result = runCi('workspace', root, failing);
+    expect(result.status).toBe(1);
+    const status = readJsonFile(path.join(root, 'stage-status.json')) as Record<string, any>;
+    expect(status.stages.workspace.state).toBe('finished');
+    expect(status.stages.workspace.commands).toHaveLength(1);
+    expect(status.stages.workspace.commands[0].childExitCode).toBe(5);
+    expect(status.stages.workspace.commands[0].logExitCode).toBe(0);
+    expect(status.stages.workspace.commands[0].command.at(-1))
+      .toBe(path.join(root, 'workspace'));
+    expect(fs.readFileSync(path.join(root, 'workspace.exit-code'), 'utf8').trim()).toBe('1');
+    expect(fs.readFileSync(path.join(root, 'workspace.log'), 'utf8')).toContain('fake-node');
   });
 
   it('D4-01 records a real bash-e child failure and still finishes the stage status', () => {

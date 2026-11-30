@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 init <root> <transport> | install|build|static|tooling <root>" >&2
+  echo "usage: $0 init <root> <transport> | install|build|static|tooling|workspace <root>" >&2
 }
 
 COMMANDS_JS='
@@ -16,6 +16,8 @@ const COMMANDS = {
     "tests/design/process-termination-acceptance.test.ts",
     "tests/design/process-termination-acceptance.integration.test.ts",
     "--reporter=default"]],
+  workspace: [["node", "scripts/process-termination-acceptance.mjs", "run",
+    "--suite", "workspace", "--out", (process.env.ACCEPTANCE_ROOT || "") + "/workspace"]],
 };
 '
 
@@ -34,7 +36,7 @@ if (action === \"init\") {
   for (const name of Object.keys(COMMANDS)) {
     stages[name] = { state: \"not_started\", commands: [], errors: [] };
   }
-  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 2, stages }, null, 2) + \"\\n\");
+  fs.writeFileSync(file, JSON.stringify({ schemaVersion: 3, stages }, null, 2) + \"\\n\");
   process.exit(0);
 }
 let status;
@@ -108,11 +110,13 @@ case "${1:-}" in
       echo "root and transport must not overlap: $root_abs / $transport_abs" >&2
       exit 1
     fi
+    export ACCEPTANCE_ROOT="$root_abs"
     status_update "$root/stage-status.json" init "" "" "" ""
     ;;
-  install|build|static|tooling)
+  install|build|static|tooling|workspace)
     action=$1
     root=${2:?missing root}
+    export ACCEPTANCE_ROOT="$(cd "$root" && pwd)"
     status="$root/stage-status.json"
     log="$root/$action.log"
     if [ ! -f "$status" ]; then
@@ -158,6 +162,10 @@ case "${1:-}" in
           tests/design/process-termination-acceptance.test.ts \
           tests/design/process-termination-acceptance.integration.test.ts \
           --reporter=default
+        ;;
+      workspace)
+        run_command 0 node scripts/process-termination-acceptance.mjs run \
+          --suite workspace --out "$root/workspace"
         ;;
     esac
     status_update "$status" stage-finish "$action" "" "" ""

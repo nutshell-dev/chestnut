@@ -26,6 +26,7 @@ import {
   recordProcessAction,
   recordSentinelObservation,
   RUN_MANIFEST_FILE,
+  SENTINEL_LEDGER,
   type FixtureArchiveResult,
   type SentinelObservationFact,
   type TestRunIdentity,
@@ -881,6 +882,9 @@ export function createOwnedWorkspaceFixture(
             extraFiles: [
               { label: RUN_MANIFEST_FILE, path: manifestPath },
               { label: PROCESS_ACTION_LEDGER, path: ledgerPath },
+              // Observer facts live at the case root; archive them explicitly so
+              // offline verification can compare signals against owner actions.
+              { label: SENTINEL_LEDGER, path: path.join(input.caseRoot, SENTINEL_LEDGER) },
               ...(input.extraFiles ?? []),
             ],
           });
