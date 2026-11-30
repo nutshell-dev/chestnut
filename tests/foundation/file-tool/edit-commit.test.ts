@@ -7,6 +7,7 @@ import * as path from 'path';
 
 import { editCommit } from '../../../src/foundation/file-tool/edit-commit.js';
 import { backupToSync } from '../../../src/foundation/file-tool/sync-backup.js';
+import { computeContentHash } from '../../../src/foundation/file-tool/file-hash.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
@@ -79,6 +80,55 @@ describe('edit-commit coordinator', () => {
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hi world');
+  });
+
+  it.each([
+    ['same-version full read', 'full-current', true],
+    ['same-version partial read', 'partial-current', false],
+    ['stale full read', 'full-stale', false],
+    ['no prior read', 'missing', false],
+  ] as const)('Phase 2281 D01-D03: %s controls full-file inheritance and before_hash audit', async (_name, mode, expectedFull) => {
+    const original = 'hello world';
+    const candidate = 'hi world';
+    const beforeHash = computeContentHash(original);
+    await mockFs.ensureDir('clawspace');
+    await mockFs.writeAtomic('clawspace/file.txt', original);
+    if (mode !== 'missing') {
+      ctx.readFileState.set('clawspace/file.txt', {
+        hash: mode === 'full-stale' ? computeContentHash('an older version') : beforeHash,
+        isFullRead: mode !== 'partial-current',
+      });
+    }
+    const auditWriter = createAuditWriter();
+    ctx.auditWriter = auditWriter;
+
+    const result = await editCommit({
+      ctx,
+      tool: 'edit',
+      path: 'file.txt',
+      resolved: 'clawspace/file.txt',
+      guardedWrite: await ctx.permissionChecker!.prepareWrite('clawspace/file.txt'),
+      original,
+      candidate,
+      backupSource: 'edit_backup',
+      replaced: 1,
+      editCount: 1,
+    });
+
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.beforeHash).toBe(beforeHash);
+    expect(ctx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: computeContentHash(candidate),
+      isFullRead: expectedFull,
+    });
+    const recorded = auditWriter.write.mock.calls.find((call: string[]) =>
+      call[0] === 'read_file_state_recorded' && call.includes('op=edit')
+    );
+    expect(recorded).toBeDefined();
+    expect(recorded).toContain(`before_hash=${beforeHash}`);
+    expect(recorded).toContain(`hash=${result.afterHash}`);
+    expect(recorded).toContain(`isFullRead=${expectedFull}`);
   });
 
   it('Phase 2281 C11: committed edit succeeds from verified text when target stat throws', async () => {
@@ -160,6 +210,10 @@ describe('edit-commit coordinator', () => {
       auditWriter,
     });
 
+    racedCtx.readFileState.set('clawspace/file.txt', {
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
     const result = await editCommit({
       ctx: racedCtx,
       tool: 'edit',
@@ -179,6 +233,10 @@ describe('edit-commit coordinator', () => {
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hello world');
+    expect(racedCtx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
 
     expect(auditWriter.write).toHaveBeenCalled();
     const conflictCall = auditWriter.write.mock.calls.find((call: string[]) =>
@@ -214,6 +272,10 @@ describe('edit-commit coordinator', () => {
       auditWriter,
     });
 
+    testCtx.readFileState.set('clawspace/file.txt', {
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
     const result = await editCommit({
       ctx: testCtx,
       tool: 'edit',
@@ -230,6 +292,10 @@ describe('edit-commit coordinator', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.reason).toBe('backup-failed');
+    expect(testCtx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hello world');
@@ -278,6 +344,10 @@ describe('edit-commit coordinator', () => {
       auditWriter,
     });
 
+    testCtx.readFileState.set('clawspace/file.txt', {
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
     const result = await editCommit({
       ctx: testCtx,
       tool: 'edit',
@@ -294,6 +364,10 @@ describe('edit-commit coordinator', () => {
     expect(result.ok).toBe(false);
     if (result.ok) return;
     expect(result.reason).toBe('verification-failed');
+    expect(testCtx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: computeContentHash('hello world'),
+      isFullRead: true,
+    });
 
     // Backup should still exist; target may have been overwritten by the failed verification path.
     const backupFiles = await mockFs.list('tasks/sync/write');

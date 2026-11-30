@@ -8,6 +8,7 @@ import { promises as fs } from 'fs';
 
 import { editTool } from '../../../src/foundation/file-tool/edit.js';
 import { readTool } from '../../../src/foundation/file-tool/read.js';
+import { computeContentHash } from '../../../src/foundation/file-tool/file-hash.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
@@ -67,6 +68,56 @@ describe('edit tool', () => {
 
     const content = await mockFs.read('clawspace/file.txt');
     expect(content).toBe('hi world');
+    expect(ctx.readFileState.get('clawspace/file.txt')).toEqual({
+      hash: computeContentHash('hi world'),
+      isFullRead: false,
+    });
+  });
+
+  it.each([
+    ['full-current', true],
+    ['partial-current', false],
+    ['full-stale', false],
+  ] as const)('Phase 2281 D01-D03: unique edit inherits full-file knowledge only from %s source', async (mode, expectedFull) => {
+    const original = [
+      'local-old',
+      'context-1',
+      'context-2',
+      'context-3',
+      'gap-1',
+      'gap-2',
+      'gap-3',
+      'remote-original',
+      '',
+    ].join('\n');
+    const externallyChanged = original.replace('remote-original', 'REMOTE_EXTERNAL_ONLY');
+    await mockFs.ensureDir('clawspace');
+    await mockFs.writeAtomic('clawspace/knowledge.txt', original);
+
+    if (mode === 'full-current' || mode === 'full-stale') {
+      expect((await readTool.execute({ path: 'knowledge.txt' }, ctx)).success).toBe(true);
+    } else {
+      expect((await readTool.execute({ path: 'knowledge.txt', limit: 1 }, ctx)).success).toBe(true);
+    }
+    if (mode === 'full-stale') {
+      await mockFs.writeAtomic('clawspace/knowledge.txt', externallyChanged);
+    }
+
+    const result = await editTool.execute({
+      path: 'knowledge.txt',
+      oldText: 'local-old',
+      newText: 'local-new',
+    }, ctx);
+    const committed = (mode === 'full-stale' ? externallyChanged : original)
+      .replace('local-old', 'local-new');
+
+    expect(result.success).toBe(true);
+    expect(result.content).not.toContain('REMOTE_EXTERNAL_ONLY');
+    expect(await mockFs.read('clawspace/knowledge.txt')).toBe(committed);
+    expect(ctx.readFileState.get('clawspace/knowledge.txt')).toEqual({
+      hash: computeContentHash(committed),
+      isFullRead: expectedFull,
+    });
   });
 
   it('should replace all matches with replaceAll=true (requires prior full read — phase 1447)', async () => {
