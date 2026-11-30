@@ -2330,6 +2330,7 @@ function snapshotArchiveTree(root) {
   const entries = [];
   const excluded = [];
   const errors = [];
+  const blocking = [];
   const visit = relative => {
     if (relative !== '') entries.push({ path: relative, type: 'dir' });
     const full = path.join(root, relative);
@@ -2338,7 +2339,9 @@ function snapshotArchiveTree(root) {
       dirents = fs.readdirSync(full, { withFileTypes: true })
         .sort((a, b) => a.name.localeCompare(b.name));
     } catch (error) {
-      errors.push({ path: relative || '.', error: encodeError(error) });
+      const diagnostic = { path: relative || '.', error: encodeError(error) };
+      if (relative === '') blocking.push({ label: 'archive-root', ...diagnostic });
+      else errors.push(diagnostic);
       return;
     }
     for (const entry of dirents) {
@@ -2377,7 +2380,7 @@ function snapshotArchiveTree(root) {
   };
   visit('');
   entries.sort((a, b) => a.path.localeCompare(b.path));
-  return { entries, excluded, errors };
+  return { entries, excluded, errors, blocking };
 }
 
 function archiveFingerprint(entries) {
@@ -2392,95 +2395,142 @@ export function archiveRoot({
 }) {
   const rootDir = path.resolve(root);
   const outDir = path.resolve(out);
-  const errors = [];
   const startedAt = nowIso();
-  if (rootDir === outDir || outDir.startsWith(`${rootDir}${path.sep}`)
-    || rootDir.startsWith(`${outDir}${path.sep}`)) {
-    return {
-      ok: false,
-      errors: [{ label: 'archive', error: 'root and transport directories must be separate' }],
-    };
-  }
-  fs.mkdirSync(outDir, { recursive: true });
   const archivePath = path.join(outDir, 'evidence.tar');
   const listPath = path.join(outDir, 'archive-files.nul');
   const shaPath = path.join(outDir, 'evidence.tar.sha256');
   const resultPath = path.join(outDir, 'archive-result.json');
+  const blocking = [];
+  const entryErrors = [];
+  const tarErrors = [];
+  let tarResult = null;
+  let sha256 = null;
+  let bytes = null;
+
+  const finish = (archiveState, beforeSnapshot = null) => {
+    const allErrors = [...blocking, ...entryErrors, ...tarErrors];
+    const result = {
+      schemaVersion: SCHEMA_VERSION,
+      root: rootDir,
+      transport: outDir,
+      archiveState,
+      startedAt,
+      endedAt: nowIso(),
+      tarCode: tarResult?.status ?? null,
+      tarSignal: tarResult?.signal ?? null,
+      tarError: tarResult?.error ? encodeError(tarResult.error) : null,
+      tarCommand: tarResult === null ? null
+        : ['tar', '-cf', archivePath, '--no-recursion', '-C', rootDir, '--null', '-T', listPath],
+      sha256,
+      bytes,
+      blocking,
+      errors: allErrors,
+      entries: beforeSnapshot?.entries.length ?? 0,
+      safeEntries: beforeSnapshot?.entries ?? [],
+      excluded: beforeSnapshot?.excluded ?? [],
+    };
+    const ok = archiveState === 'complete' && allErrors.length === 0;
+    return { ok, errors: allErrors, result, archivePath, shaPath, resultPath };
+  };
+
+  if (rootDir === outDir || outDir.startsWith(`${rootDir}${path.sep}`)
+    || rootDir.startsWith(`${outDir}${path.sep}`)) {
+    blocking.push({ label: 'archive', error: 'root and transport directories must be separate' });
+    return finish('not_created');
+  }
+  try {
+    fs.mkdirSync(outDir, { recursive: true });
+  } catch (error) {
+    blocking.push({ label: 'archive-transport', error: encodeError(error) });
+    return finish('not_created');
+  }
 
   const beforeSnapshot = snapshotArchiveTree(rootDir);
-  errors.push(...beforeSnapshot.errors);
-  const listContent = beforeSnapshot.entries.map(entry => entry.path).join('\0')
-    + (beforeSnapshot.entries.length > 0 ? '\0' : '');
+  blocking.push(...beforeSnapshot.blocking);
+  entryErrors.push(...beforeSnapshot.errors);
+  const safeEntries = beforeSnapshot.entries;
+  if (safeEntries.length === 0) {
+    blocking.push({ label: 'archive-empty', error: 'no verified entries can be archived' });
+  }
+  const listContent = safeEntries.map(entry => entry.path).join('\0')
+    + (safeEntries.length > 0 ? '\0' : '');
   try {
     writeFileSyncImpl(listPath, listContent);
   } catch (error) {
-    errors.push({ label: 'archive-list-write', error: encodeError(error) });
+    blocking.push({ label: 'archive-list-write', error: encodeError(error) });
   }
 
-  let tarResult = null;
-  if (errors.length === 0) {
+  const canAttemptTar = blocking.length === 0 && safeEntries.length > 0;
+  let tarSucceeded = false;
+  if (canAttemptTar) {
     tarResult = spawnSyncImpl(
       'tar',
       ['-cf', archivePath, '--no-recursion', '-C', rootDir, '--null', '-T', listPath],
       { env: { ...process.env, COPYFILE_DISABLE: '1' }, encoding: 'utf8' },
     );
-    if (tarResult.error) errors.push({ label: 'tar-error', error: encodeError(tarResult.error) });
+    if (tarResult.error) tarErrors.push({ label: 'tar-error', error: encodeError(tarResult.error) });
     if (tarResult.signal !== null && tarResult.signal !== undefined) {
-      errors.push({ label: 'tar-signal', signal: tarResult.signal });
+      tarErrors.push({ label: 'tar-signal', signal: tarResult.signal });
     }
     if (tarResult.status !== 0) {
-      errors.push({
+      tarErrors.push({
         label: 'tar-exit',
         status: tarResult.status,
         stderr: tarResult.stderr ?? '',
         stdout: tarResult.stdout ?? '',
       });
     }
+    tarSucceeded = !tarResult.error
+      && (tarResult.signal === null || tarResult.signal === undefined)
+      && tarResult.status === 0;
+    for (const [name, content] of [
+      ['tar.stdout.log', tarResult.stdout],
+      ['tar.stderr.log', tarResult.stderr],
+    ]) {
+      try {
+        writeFileSyncImpl(path.join(outDir, name), content ?? '');
+      } catch (error) {
+        tarErrors.push({ label: `archive-${name}-write`, error: encodeError(error) });
+      }
+    }
   }
 
   const afterSnapshot = snapshotArchiveTree(rootDir);
+  blocking.push(...afterSnapshot.blocking);
+  entryErrors.push(...afterSnapshot.errors);
   if (archiveFingerprint(beforeSnapshot.entries) !== archiveFingerprint(afterSnapshot.entries)) {
-    errors.push({ label: 'archive-unstable', error: 'source entries changed during archiving' });
+    tarErrors.push({ label: 'archive-unstable', error: 'source entries changed during archiving' });
   }
-  let sha256 = null;
-  let bytes = null;
-  if (errors.length === 0) {
+
+  if (tarSucceeded) {
     try {
       const content = fs.readFileSync(archivePath);
       if (content.length === 0) throw new Error('archive is empty');
       sha256 = sha256Buffer(content);
       bytes = content.length;
+      try {
+        writeFileSyncImpl(shaPath, `${sha256}  evidence.tar\n`);
+      } catch (error) {
+        tarErrors.push({ label: 'archive-digest-write', error: encodeError(error) });
+      }
     } catch (error) {
-      errors.push({ label: 'archive-hash', error: encodeError(error) });
+      tarErrors.push({ label: 'archive-hash', error: encodeError(error) });
     }
   }
-  if (sha256 !== null) {
-    try {
-      writeFileSyncImpl(shaPath, `${sha256}  evidence.tar\n`);
-    } catch (error) {
-      errors.push({ label: 'archive-digest-write', error: encodeError(error) });
-    }
-  }
-  const result = {
-    schemaVersion: SCHEMA_VERSION,
-    root: rootDir,
-    transport: outDir,
-    startedAt,
-    endedAt: nowIso(),
-    tarCode: tarResult?.status ?? null,
-    tarSignal: tarResult?.signal ?? null,
-    sha256,
-    bytes,
-    errors,
-    entries: beforeSnapshot.entries.length,
-    excluded: beforeSnapshot.excluded,
-  };
+
+  const allErrors = [...blocking, ...entryErrors, ...tarErrors];
+  const archiveState = canAttemptTar && tarSucceeded && sha256 !== null
+    ? (allErrors.length === 0 ? 'complete' : 'partial')
+    : 'not_created';
+  const result = finish(archiveState, beforeSnapshot).result;
   try {
     writeJson(resultPath, result, writeFileSyncImpl);
   } catch (error) {
-    errors.push({ label: 'archive-result-write', error: encodeError(error) });
+    result.errors.push({ label: 'archive-result-write', error: encodeError(error) });
+    result.archiveState = archiveState === 'complete' ? 'partial' : archiveState;
   }
-  return { ok: errors.length === 0 && sha256 !== null, errors, result, archivePath, shaPath };
+  const ok = result.archiveState === 'complete' && result.errors.length === 0;
+  return { ok, errors: result.errors, result, archivePath, shaPath, resultPath };
 }
 
 function parseArgs(argv) {
