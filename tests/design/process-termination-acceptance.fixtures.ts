@@ -14,6 +14,8 @@ import {
   OWNED_FIXTURE_FILE,
   OWNED_FIXTURE_TEST,
   SCHEMA_VERSION,
+  expectedRunCommand,
+  expectedScopeCommand,
 } from '../../scripts/process-termination-acceptance.mjs';
 
 export const TEST_SHA = '956ef0ba3d720c73eb8ccca4cfe78d9e6cea87e3';
@@ -107,12 +109,7 @@ export function runResultFor(
     schemaVersion: SCHEMA_VERSION,
     suite,
     outDir: `/evidence/${suite}`,
-    command: suite === 'directed'
-      ? ['pnpm', 'exec', 'vitest', 'run', '--config', '.config/vitest.config.ts',
-        ...DIRECTED_FILES, '--reporter=default', '--reporter=json',
-        `--outputFile.json=/evidence/${suite}/report.json`]
-      : ['pnpm', 'test:run', '--reporter=default', '--reporter=json',
-        `--outputFile.json=/evidence/${suite}/report.json`],
+    command: expectedRunCommand(suite, `/evidence/${suite}`),
     keepTestTmp: suite === 'directed',
     hostTempDir: `/evidence/${suite}/host-temp`,
     startedAt: '2026-11-29T00:00:00.000Z',
@@ -280,16 +277,10 @@ export function writeScope(
   const stderr = `scope ${suite} stderr\n`;
   fs.writeFileSync(path.join(root, suite, 'scope.stdout.log'), stdout);
   fs.writeFileSync(path.join(root, suite, 'scope.stderr.log'), stderr);
-  const args = suite === 'directed'
-    ? ['exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
-      ...DIRECTED_FILES, '--filesOnly', '--json=/repo/scope-files.json']
-    : ['exec', 'vitest', 'list', '--config', '.config/vitest.config.ts',
-      ...(projects ?? []).map(project => `--project=${project}`),
-      '--filesOnly', '--json=/repo/scope-files.json'];
   writeJsonFile(path.join(root, suite, 'scope-result.json'), {
     schemaVersion: SCHEMA_VERSION,
     suite,
-    command: ['pnpm', ...args],
+    command: expectedScopeCommand(suite, `/evidence/${suite}`, projects),
     projects,
     selection: suite === 'full'
       ? {

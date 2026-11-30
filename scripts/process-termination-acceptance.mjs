@@ -345,6 +345,14 @@ function fullProjectSelection(cwd) {
   return { script, projects: shape.projects, bytes, beforeSha256 };
 }
 
+export function expectedRunCommand(suite, out) {
+  return [pnpmBinary(), ...childCommand(suite, out)];
+}
+
+export function expectedScopeCommand(suite, out, projects) {
+  return [pnpmBinary(), ...scopeCommand(suite, out, projects)];
+}
+
 function childCommand(suite, out) {
   const report = path.join(out, 'report.json');
   if (suite === 'directed') {
@@ -1577,6 +1585,12 @@ function verifyRunResultShape(run, suite, errors) {
     errors.push({ check: 'run-result', error: `${suite} run-result missing` });
     return;
   }
+  if (typeof run.outDir !== 'string' || run.outDir.length === 0) {
+    errors.push({ check: suite, error: `${suite} outDir missing` });
+  } else if (!Array.isArray(run.command)
+    || !isDeepStrictEqual(run.command, expectedRunCommand(suite, run.outDir))) {
+    errors.push({ check: suite, error: `${suite} command differs from the fixed run command` });
+  }
   if (run.state !== 'finished') errors.push({ check: 'run-result', error: `${suite} state=${run.state}` });
   if (run.childCode !== 0) errors.push({ check: 'run-result', error: `${suite} childCode=${run.childCode}` });
   if (run.childSignal !== null) errors.push({ check: 'run-result', error: `${suite} childSignal=${run.childSignal}` });
@@ -1726,6 +1740,14 @@ function verifyScope(root, suite, run, errors) {
   }
   if (typeof result.startedAt !== 'string' || typeof result.endedAt !== 'string') {
     errors.push({ check: 'scope', error: `${suite} scope timestamps missing` });
+  }
+  if (typeof run.outDir === 'string' && run.outDir.length > 0) {
+    const expectedCommand = expectedScopeCommand(
+      suite, run.outDir, suite === 'full' ? FULL_PROJECTS : null,
+    );
+    if (!Array.isArray(result.command) || !isDeepStrictEqual(result.command, expectedCommand)) {
+      errors.push({ check: 'scope', error: `${suite} scope command differs from the fixed command` });
+    }
   }
   if (suite === 'full') {
     if (!isDeepStrictEqual(result.projects, FULL_PROJECTS)) {
