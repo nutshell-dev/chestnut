@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { inspectRetention } from './resource-retention.js';
+import { encodeProcessEvidence, type ProcessEvidence } from '../../src/foundation/process-exec/process-evidence.js';
 
 export const RUN_MANIFEST_FILE = 'manifest.json';
 export const PROCESS_ACTION_LEDGER = 'process-actions.jsonl';
@@ -38,6 +39,14 @@ export type ActionTarget =
   | { readonly kind: 'workspace'; readonly root: string }
   | { readonly kind: 'sentinel'; readonly sentinelId: string; readonly processRef: string };
 
+export interface EncodedActionError {
+  readonly name: string;
+  readonly message: string;
+  readonly code?: string;
+  /** Lossless structural encoding: cause, aggregate members, own fields. */
+  readonly evidence?: ProcessEvidence;
+}
+
 export interface ProcessActionFact {
   readonly version: 1;
   readonly recordedAt: string;
@@ -45,7 +54,7 @@ export interface ProcessActionFact {
   readonly action: string;
   readonly target: ActionTarget;
   readonly outcome: string;
-  readonly error?: { readonly name: string; readonly message: string; readonly code?: string };
+  readonly error?: EncodedActionError;
   readonly evidence?: unknown;
 }
 
@@ -82,16 +91,22 @@ export interface ArchiveOptions {
   readonly evidenceRoot?: string;
 }
 
-function describeError(error: unknown): { name: string; message: string; code?: string } {
-  if (error instanceof Error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return {
-      name: error.name,
-      message: error.message,
-      ...(typeof code === 'string' ? { code } : {}),
-    };
+function describeError(error: unknown): EncodedActionError {
+  const base = error instanceof Error
+    ? {
+        name: error.name,
+        message: error.message,
+        ...(typeof (error as NodeJS.ErrnoException).code === 'string'
+          ? { code: (error as NodeJS.ErrnoException).code as string }
+          : {}),
+      }
+    : { name: 'NonError', message: String(error) };
+  try {
+    return { ...base, evidence: encodeProcessEvidence(Date.now(), [error]) };
+  } catch {
+    // silent: an unencodable exotic value still keeps name/message.
+    return base;
   }
-  return { name: 'NonError', message: String(error) };
 }
 
 function syncDirectory(dir: string): void {
@@ -324,6 +339,148 @@ export function archiveRunEvidence(
     syncDirectory(archiveDir);
     return { kind: 'durable', archiveDir };
   } catch (error) {
+    return { kind: 'blocked', stage, error };
+  }
+}
+
+export interface FixtureArchiveSource {
+  readonly label: string;
+  readonly root: string;
+}
+
+export interface FixtureArchiveInput {
+  readonly fixtureId: string;
+  readonly evidenceRoot: string;
+  readonly sources: readonly FixtureArchiveSource[];
+  readonly extraFiles?: readonly { readonly label: string; readonly path: string }[];
+}
+
+export type FixtureArchiveResult =
+  | {
+      readonly kind: 'durable';
+      readonly archiveDir: string;
+      readonly manifestPath: string;
+      readonly files: number;
+    }
+  | {
+      readonly kind: 'blocked';
+      readonly stage: 'write' | 'sync' | 'verify';
+      readonly error: unknown;
+    };
+
+interface FixtureManifestEntry {
+  readonly path: string;
+  readonly sha256: string;
+  readonly size: number;
+}
+
+const SAFE_LABEL = /^[A-Za-z0-9._-]+$/;
+
+export function sha256File(filePath: string): string {
+  return `${SHA256_PREFIX}${createHash('sha256').update(fs.readFileSync(filePath)).digest('hex')}`;
+}
+
+function copyFixtureTree(
+  sourceRoot: string,
+  destinationRoot: string,
+  archiveDir: string,
+  entries: FixtureManifestEntry[],
+): void {
+  const visit = (relative: string): void => {
+    const absolute = path.join(sourceRoot, relative);
+    const stat = fs.lstatSync(absolute);
+    if (stat.isSymbolicLink()) {
+      // The raw tree is archived as files only; a symlink is recorded as an entry
+      // for its link text, never followed into user space.
+      const destination = path.join(destinationRoot, relative);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      fs.writeFileSync(destination, fs.readlinkSync(absolute), 'utf8');
+      return;
+    }
+    if (stat.isDirectory()) {
+      fs.mkdirSync(path.join(destinationRoot, relative), { recursive: true });
+      for (const child of fs.readdirSync(absolute).sort()) {
+        visit(path.join(relative, child));
+      }
+      return;
+    }
+    if (!stat.isFile()) return;
+    const destination = path.join(destinationRoot, relative);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    copyEvidenceFile(absolute, destination);
+    const archivedRelative = path.relative(archiveDir, destination);
+    entries.push({
+      path: archivedRelative.split(path.sep).join('/'),
+      sha256: sha256File(destination),
+      size: fs.statSync(destination).size,
+    });
+  };
+  visit('');
+}
+
+function verifyFixtureArchive(manifestPath: string, archiveDir: string): void {
+  const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+    readonly files?: readonly FixtureManifestEntry[];
+  };
+  if (!Array.isArray(parsed.files)) throw new Error('fixture manifest has no files');
+  for (const entry of parsed.files) {
+    const absolute = path.join(archiveDir, entry.path);
+    const stat = fs.statSync(absolute);
+    if (stat.size !== entry.size || sha256File(absolute) !== entry.sha256) {
+      throw new Error(`fixture archive hash mismatch for ${entry.path}`);
+    }
+  }
+}
+
+/**
+ * Phase 2280 E06: archive every raw fixture directory plus the run ledgers,
+ * hash each file and verify the archive before reporting durable. The caller
+ * only deletes its source tree after this returns durable.
+ */
+export function archiveFixtureEvidence(input: FixtureArchiveInput): FixtureArchiveResult {
+  const archiveDir = path.join(input.evidenceRoot, input.fixtureId);
+  const manifestPath = path.join(archiveDir, 'fixture-manifest.json');
+  const entries: FixtureManifestEntry[] = [];
+  try {
+    if (!SAFE_LABEL.test(input.fixtureId)) throw new Error('unsafe fixtureId');
+    for (const source of input.sources) {
+      if (!SAFE_LABEL.test(source.label)) throw new Error('unsafe fixture source label');
+      if (!fs.existsSync(source.root)) throw new Error(`fixture source missing: ${source.root}`);
+    }
+    fs.mkdirSync(archiveDir, { recursive: true });
+    let fileCount = 0;
+    for (const source of input.sources) {
+      copyFixtureTree(
+        source.root,
+        path.join(archiveDir, 'sources', source.label),
+        archiveDir,
+        entries,
+      );
+    }
+    for (const extra of input.extraFiles ?? []) {
+      if (!SAFE_LABEL.test(extra.label)) throw new Error('unsafe extra file label');
+      if (!fs.existsSync(extra.path)) continue;
+      const destination = path.join(archiveDir, 'files', extra.label);
+      fs.mkdirSync(path.dirname(destination), { recursive: true });
+      copyEvidenceFile(extra.path, destination);
+      entries.push({
+        path: path.relative(archiveDir, destination).split(path.sep).join('/'),
+        sha256: sha256File(destination),
+        size: fs.statSync(destination).size,
+      });
+    }
+    fileCount = entries.length;
+    writeDurableFile(manifestPath, JSON.stringify({
+      version: EVIDENCE_VERSION,
+      fixtureId: input.fixtureId,
+      archivedAt: new Date().toISOString(),
+      files: entries,
+    }, null, 2));
+    syncDirectory(archiveDir);
+    verifyFixtureArchive(manifestPath, archiveDir);
+    return { kind: 'durable', archiveDir, manifestPath, files: fileCount };
+  } catch (error) {
+    const stage = fs.existsSync(manifestPath) ? 'verify' : 'write';
     return { kind: 'blocked', stage, error };
   }
 }

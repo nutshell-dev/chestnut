@@ -3,6 +3,7 @@ import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  archiveFixtureEvidence,
   archiveRunEvidence,
   assertNoUnauthorizedSentinelSignals,
   EVIDENCE_METADATA,
@@ -130,6 +131,80 @@ describe('process action evidence archive', () => {
     expect(successfulRemoval.kind).toBe('durable');
     expect(removed).toBe(true);
     expect(fs.existsSync(runRoot)).toBe(false);
+  });
+
+  it('encodes error causes and aggregate members losslessly', () => {
+    const runRoot = makeRoot('evidence-error-run-');
+    const evidenceRoot = makeRoot('evidence-error-out-');
+    const identity = identityFor(runRoot);
+    const aggregate = new AggregateError(
+      [new Error('inner member failure')],
+      'aggregate boom',
+      { cause: new Error('root cause failure') },
+    );
+
+    recordProcessAction(identity, {
+      action: 'terminate',
+      target: { kind: 'process', processRef: 'ref-lossless', pid: 444 },
+      outcome: 'failed',
+      error: aggregate,
+    });
+
+    const archived = archiveRunEvidence(identity, { evidenceRoot });
+    expect(archived.kind).toBe('durable');
+    if (archived.kind !== 'durable') return;
+    const [row] = readLedger(archived.archiveDir, PROCESS_ACTION_LEDGER);
+    expect(row.error).toMatchObject({
+      name: 'AggregateError',
+      message: 'aggregate boom',
+      evidence: { version: 1 },
+    });
+    const encoded = JSON.stringify(row.error);
+    expect(encoded).toContain('root cause failure');
+    expect(encoded).toContain('inner member failure');
+  });
+
+  it('archives raw fixture trees with per-file hashes and blocks on an unwritable root', () => {
+    const tempRoot = makeRoot('fixture-tree-');
+    const evidenceRoot = path.join(tempRoot, 'evidence');
+    const workspace = path.join(tempRoot, 'workspace');
+    fs.mkdirSync(path.join(workspace, '.chestnut', 'operations'), { recursive: true });
+    fs.writeFileSync(path.join(workspace, '.chestnut', 'operations', 'claim.json'), '{"claim":1}', 'utf8');
+    fs.writeFileSync(path.join(workspace, 'daemon.log'), 'daemon', 'utf8');
+
+    const archived = archiveFixtureEvidence({
+      fixtureId: 'fixture-hash',
+      evidenceRoot,
+      sources: [{ label: 'workspace', root: workspace }],
+    });
+    expect(archived.kind).toBe('durable');
+    if (archived.kind !== 'durable') return;
+    const manifest = JSON.parse(fs.readFileSync(archived.manifestPath, 'utf8')) as {
+      files: { path: string; sha256: string; size: number }[];
+    };
+    expect(manifest.files.map(entry => entry.path).sort()).toEqual([
+      'sources/workspace/.chestnut/operations/claim.json',
+      'sources/workspace/daemon.log',
+    ]);
+    for (const entry of manifest.files) {
+      const absolute = path.join(archived.archiveDir, entry.path);
+      expect(fs.statSync(absolute).size).toBe(entry.size);
+      expect(fs.readFileSync(absolute, 'utf8')).toContain(
+        entry.path.endsWith('claim.json') ? 'claim' : 'daemon',
+      );
+    }
+
+    const occupant = path.join(tempRoot, 'occupied');
+    fs.writeFileSync(occupant, 'file', 'utf8');
+    const blocked = archiveFixtureEvidence({
+      fixtureId: 'fixture-blocked',
+      evidenceRoot: occupant,
+      sources: [{ label: 'workspace', root: workspace }],
+    });
+    expect(blocked.kind).toBe('blocked');
+    if (blocked.kind !== 'blocked') return;
+    expect(blocked.stage).toBe('write');
+    expect(blocked.error).toBeInstanceOf(Error);
   });
 
   it('archives sentinel observations and rejects unauthorized signals', () => {
