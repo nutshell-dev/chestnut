@@ -1602,6 +1602,183 @@ describe('process termination acceptance evidence', () => {
     expect(() => decodeEvidenceRecord(JSON.stringify(finalParsed))).toThrow(/missing_ref/);
   });
 
+  it('D7-01 blocks scope and tests after a build-before publication failure', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const eio = Object.assign(new Error('build-before EIO'), { code: 'EIO' });
+    const scopeCalls = vi.fn(fakeScope as never);
+    const testSpawn = vi.fn();
+    const io = baseRunIo({
+      writeFileSync: (file: string, data: string) => {
+        if (String(file).endsWith('build-before.json')) throw eio;
+        fs.writeFileSync(file, data);
+      },
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed', out, cwd, env: {}, spawnImpl: testSpawn,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: scopeCalls,
+      io,
+    });
+    expect(exitCode).toBe(1);
+    expect(scopeCalls).not.toHaveBeenCalled();
+    expect(testSpawn).not.toHaveBeenCalled();
+    expect(result.state).toBe('not_started');
+    expect(result.childCode).toBeNull();
+    expect(result.childSignal).toBeNull();
+    expect(result.scope).toBeNull();
+    const persisted = readFixtureJson(path.join(out, 'run-result.json')) as Record<string, any>;
+    const writeError = persisted.evidenceErrors.find((entry: any) => entry.label === 'build-before-write');
+    expect(writeError?.error?.code).toBe('EIO');
+    expect(JSON.stringify(writeError)).toContain('build-before EIO');
+  });
+
+  it('D7-02 blocks execution when the initial run-result or host-temp creation fails', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const eio = Object.assign(new Error('initial run-result EIO'), { code: 'EIO' });
+    let runResultWrites = 0;
+    const scopeCalls = vi.fn(fakeScope as never);
+    const testSpawn = vi.fn();
+    const io = baseRunIo({
+      writeFileSync: (file: string, data: string) => {
+        if (String(file).endsWith('run-result.json') && ++runResultWrites === 1) throw eio;
+        fs.writeFileSync(file, data);
+      },
+    });
+    const initial = await runSuite({
+      suite: 'directed', out, cwd, env: {}, spawnImpl: testSpawn,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: scopeCalls,
+      io,
+    });
+    expect(initial.exitCode).toBe(1);
+    expect(scopeCalls).not.toHaveBeenCalled();
+    expect(testSpawn).not.toHaveBeenCalled();
+    expect(initial.result.state).toBe('not_started');
+    const persisted = readFixtureJson(path.join(out, 'run-result.json')) as Record<string, any>;
+    expect(persisted.evidenceErrors.some(
+      (entry: any) => entry.label === 'run-result-write' && entry.error?.code === 'EIO',
+    )).toBe(true);
+
+    const hostCwd = makeRunCwd();
+    const hostOut = makeOutDir();
+    const mkdirError = Object.assign(new Error('host-temp EACCES'), { code: 'EACCES' });
+    const hostScope = vi.fn(fakeScope as never);
+    const hostSpawn = vi.fn();
+    const host = await runSuite({
+      suite: 'directed', out: hostOut, cwd: hostCwd, env: {}, spawnImpl: hostSpawn,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: hostScope,
+      io: baseRunIo({
+        mkdirSync: (dir: string) => {
+          if (String(dir).endsWith('host-temp')) throw mkdirError;
+          fs.mkdirSync(dir, { recursive: true });
+        },
+      }),
+    });
+    expect(host.exitCode).toBe(1);
+    expect(hostScope).not.toHaveBeenCalled();
+    expect(hostSpawn).not.toHaveBeenCalled();
+    expect(host.result.state).toBe('not_started');
+    expect(JSON.stringify(host.result.evidenceErrors)).toContain('host-temp EACCES');
+  });
+
+  it('D7-03 keeps scope facts but does not spawn tests when scope-result publication fails', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const eio = Object.assign(new Error('scope-result EIO'), { code: 'EIO' });
+    const calls: Array<{ args: string[] }> = [];
+    const spawnImpl = (_command: string, args: string[]) => {
+      calls.push({ args });
+      const child = new EventEmitter() as EventEmitter & {
+        stdout: EventEmitter;
+        stderr: EventEmitter;
+      };
+      child.stdout = new EventEmitter();
+      child.stderr = new EventEmitter();
+      process.nextTick(() => {
+        if (args.includes('list')) {
+          fs.writeFileSync(path.join(out, 'scope-files.json'), JSON.stringify(
+            DIRECTED_FILES.map(file => ({ file: `/repo/${file}`, projectName: 'fast' })),
+          ));
+        }
+        child.emit('close', 0, null);
+      });
+      return child;
+    };
+    const { exitCode, result } = await runSuite({
+      suite: 'directed', out, cwd, env: {}, spawnImpl,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      io: baseRunIo({
+        writeFileSync: (file: string, data: string) => {
+          if (String(file).endsWith('scope-result.json')) throw eio;
+          fs.writeFileSync(file, data);
+        },
+      }),
+    });
+    expect(exitCode).toBe(1);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].args).toContain('list');
+    expect(result.scope?.ok).toBe(false);
+    expect(result.scope?.fileCount).toBe(DIRECTED_FILES.length);
+    expect(result.state).toBe('not_started');
+    expect(fs.existsSync(path.join(out, 'scope.stdout.log'))).toBe(true);
+    expect(JSON.stringify(result.evidenceErrors)).toContain('scope-result EIO');
+  });
+
+  it('D7-04 keeps preflight and final publication causes separately', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const preflightError = Object.assign(new Error('preflight EIO'), { code: 'EIO' });
+    const finalError = Object.assign(new Error('final run-result EIO'), { code: 'EIO' });
+    let runResultWrites = 0;
+    const scopeCalls = vi.fn(fakeScope as never);
+    const testSpawn = vi.fn();
+    const io = baseRunIo({
+      writeFileSync: (file: string, data: string) => {
+        const target = String(file);
+        if (target.endsWith('build-before.json')) throw preflightError;
+        if (target.endsWith('run-result.json') && ++runResultWrites === 2) throw finalError;
+        fs.writeFileSync(file, data);
+      },
+    });
+    const { exitCode, result } = await runSuite({
+      suite: 'directed', out, cwd, env: {}, spawnImpl: testSpawn,
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: scopeCalls,
+      io,
+    });
+    expect(exitCode).toBe(1);
+    expect(scopeCalls).not.toHaveBeenCalled();
+    expect(testSpawn).not.toHaveBeenCalled();
+    const serialized = JSON.stringify(result.evidenceErrors);
+    expect(serialized).toContain('preflight EIO');
+    expect(serialized).toContain('final run-result EIO');
+  });
+
+  it('D7-05 keeps one scope and one test spawn in the normal chain', async () => {
+    const cwd = makeRunCwd();
+    const out = makeOutDir();
+    const scopeCalls = vi.fn(fakeScope as never);
+    const spawns: Array<Record<string, unknown>> = [];
+    const { exitCode } = await runSuite({
+      suite: 'directed', out, cwd, env: {}, spawnImpl: fakeSpawn(spawns),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: scopeCalls,
+      io: baseRunIo(),
+    });
+    expect(exitCode).toBe(0);
+    expect(scopeCalls).toHaveBeenCalledTimes(1);
+    expect(spawns).toHaveLength(1);
+  });
+
   it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {
     const cwd = makeRunCwd();
     const packageFile = path.join(cwd, 'package.json');
