@@ -517,6 +517,7 @@ function captureChild({
 
 async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spawn }) {
   const scopeFilesPath = path.join(outDir, 'scope-files.json');
+  const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
   const errors = [];
   let projects = null;
   if (suite === 'full') {
@@ -536,7 +537,9 @@ async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spaw
         evidenceErrors: [{ label: 'scope-selection', error: selection.error }],
         filesPath: 'scope-files.json',
       };
-      try { writeJson(path.join(outDir, 'scope-result.json'), result); } catch (error) {
+      try {
+        writeJson(path.join(outDir, 'scope-result.json'), result, writeFileSync);
+      } catch (error) {
         errors.push({ label: 'scope-result-write', error: encodeError(error) });
       }
       return { ok: false, result, files: [], projects: null, errors };
@@ -588,7 +591,7 @@ async function collectScope({ suite, outDir, cwd, env, io = {}, spawnImpl = spaw
     filesPath: 'scope-files.json',
   };
   try {
-    writeJson(path.join(outDir, 'scope-result.json'), result);
+    writeJson(path.join(outDir, 'scope-result.json'), result, writeFileSync);
   } catch (error) {
     errors.push({ label: 'scope-result-write', error: encodeError(error) });
   }
@@ -610,6 +613,7 @@ export async function runSuite({
   const outDir = path.resolve(out);
   prepareEmptyDir(outDir);
   const writeFileSync = io.writeFileSync ?? fs.writeFileSync;
+  const mkdirSync = io.mkdirSync ?? fs.mkdirSync;
   const now = io.now ?? nowIso;
 
   const evidenceErrors = [];
@@ -625,7 +629,11 @@ export async function runSuite({
   }
 
   const hostTempDir = path.join(outDir, 'host-temp');
-  fs.mkdirSync(hostTempDir, { recursive: true });
+  try {
+    mkdirSync(hostTempDir, { recursive: true });
+  } catch (error) {
+    evidenceErrors.push({ label: 'host-temp', error: encodeError(error) });
+  }
   const childEnv = { ...env };
   delete childEnv.CHESTNUT_RUN_ROOT;
   delete childEnv.CHESTNUT_INVOCATION_ID;
@@ -698,15 +706,13 @@ export async function runSuite({
   if (buildBefore.errors.length > 0 || !buildBefore.exists) {
     evidenceErrors.push({ label: 'build-before', error: 'dist manifest is missing or incomplete' });
   }
+  // Every attempted prerequisite publication failure has been appended to
+  // evidenceErrors by this point; this is the single gate for execution.
   const initialStateWritten = writeRunResult() === undefined;
-  const preSpawnBlocked = !initialStateWritten
-    || context.errors.length > 0
-    || buildBefore.errors.length > 0
-    || !buildBefore.exists
-    || (suite === 'full' && fullSelection?.error !== undefined);
+  const preflightOk = initialStateWritten && evidenceErrors.length === 0;
 
   let captured = null;
-  if (!preSpawnBlocked) {
+  if (preflightOk) {
     scope = await collectScopeImpl({
       suite, outDir, cwd, env: childEnv, io, spawnImpl,
     });
