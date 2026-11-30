@@ -143,9 +143,9 @@ export async function editCommit(
     } as EditCommitResult;
   }
 
-  // 6. Record the verified committed text + audit; no post-write stat.
-  // phase 1437: recordEditResult preserves inherited isFullRead (Step D owns any tightening).
-  recordEditResult(ctx, resolved, committed);
+  // 6. Record the verified committed text + audit; no post-write stat or extra read.
+  // Full-file knowledge may be inherited only from the exact original content version.
+  recordEditResult(ctx, resolved, beforeHash, committed);
 
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.FILE_EDIT_COMMITTED,

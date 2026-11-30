@@ -201,6 +201,44 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     expect(restored.get(TARGET)).toEqual({ hash: sha256(INITIAL), isFullRead: true });
   });
 
+  it.each(['edit', 'multi_edit'] as const)('D03/C13: %s after an out-of-preview external change persists full=false and reload write returns C-M01', async (tool) => {
+    const original = [
+      'local-old',
+      'context-1',
+      'context-2',
+      'context-3',
+      'gap-1',
+      'gap-2',
+      'gap-3',
+      'remote-original',
+      '',
+    ].join('\n');
+    const externallyChanged = original.replace('remote-original', 'REMOTE_EXTERNAL_ONLY');
+    const committed = externallyChanged.replace('local-old', 'local-new');
+    await fs.writeFile(targetPath, original);
+    const first = makeHarness({ persist: true });
+    expect((await execute(first.executor, first.ctx, 'read', { path: 'data.txt' })).success).toBe(true);
+    await fs.writeFile(targetPath, externallyChanged);
+    const args = tool === 'edit'
+      ? { path: 'data.txt', oldText: 'local-old', newText: 'local-new' }
+      : { path: 'data.txt', edits: [{ oldText: 'local-old', newText: 'local-new' }] };
+
+    const edited = await execute(first.executor, first.ctx, tool, args);
+    expect(edited.success).toBe(true);
+    expect(edited.content).not.toContain('REMOTE_EXTERNAL_ONLY');
+    expect(edited.content).not.toContain('remote-original');
+    expect(first.ctx.readFileState.get(TARGET)).toEqual({ hash: sha256(committed), isFullRead: false });
+    await persistReadFileState(first.ctx);
+
+    const restarted = makeHarness({ persist: true });
+    restarted.ctx.readFileState = await loadReadFileState(nfs, restarted.ctx.auditWriter);
+    expect(restarted.ctx.readFileState.get(TARGET)).toEqual({ hash: sha256(committed), isFullRead: false });
+    const rejected = await execute(restarted.executor, restarted.ctx, 'write', operation('write'));
+    expect(rejected).toEqual({ success: false, content: C_M01 });
+    expect(restarted.control.targetWrites).toBe(0);
+    expect(await fs.readFile(targetPath, 'utf8')).toBe(committed);
+  });
+
   it.each(TOOLS.flatMap((tool) => [
     [tool, 'missing'] as const,
     [tool, 'partial'] as const,

@@ -74,26 +74,26 @@ export function recordWriteResult(
 /**
  * Record an `edit` / `multi_edit` write success into the gate state map.
  *
- * phase 1437 invariant: `isFullRead` is INHERITED from prevState (false if no prev).
- * The tool's internal full-file read is a private implementation detail; claw only
- * explicitly committed to an `old_string → new_string` substitution. Promoting to
- * `isFullRead: true` would let a never-read-or-partial-read claw bypass the overwrite
- * gate (silent X data loss).
+ * Full-file knowledge is inherited only when the caller previously read the exact
+ * source version consumed by this edit. The tool's internal full-file read is private;
+ * a successful local substitution alone cannot establish knowledge of the new file.
  */
 export function recordEditResult(
   ctx: ExecContext,
   resolvedPath: string,
-  newContent: string,
+  beforeHash: string,
+  committed: string,
 ): void {
-  const prev = ctx.readFileState.get(resolvedPath);
-  const isFullRead = prev?.isFullRead ?? false;
-  const hash = computeContentHash(newContent);
+  const prior = ctx.readFileState.get(resolvedPath);
+  const isFullRead = prior?.isFullRead === true && prior.hash === beforeHash;
+  const hash = computeContentHash(committed);
   ctx.readFileState.set(resolvedPath, { hash, isFullRead });
   // phase 694: 拆 op + path + isFullRead/reason 为各自 col、延续 phase 690-693
   ctx.auditWriter?.write(
     FILE_TOOL_AUDIT_EVENTS.READ_FILE_STATE_RECORDED,
     `op=edit`,
     `path=${resolvedPath}`,
+    `before_hash=${beforeHash}`,
     `hash=${hash}`,
     `isFullRead=${isFullRead}`,
   );
