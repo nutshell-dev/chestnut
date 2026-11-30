@@ -7,9 +7,11 @@ import { encodeProcessEvidence } from '../../src/foundation/process-exec/index.j
 import { cleanupTempDirSync, createScopedTempDirSync } from '../utils/temp.js';
 import {
   TEST_SHA,
+  FULL_TEST_RUN_SCRIPT,
   createCompleteEvidence,
   readJsonFile,
   refreshFilesManifestEntry,
+  shaOf,
   writeJsonFile,
 } from './process-termination-acceptance.fixtures.js';
 
@@ -176,6 +178,47 @@ describe('process termination acceptance real verify CLI', () => {
     expect(serialized).toContain('missing_ref');
     expect(serialized).toContain('990099');
     expect(serialized).toContain('facts[0]');
+  });
+
+  it('D8-07 rejects self-consistent unsupported package originals through the real CLI', () => {
+    const root = scopedRoot('linux');
+    const tamperedScript = `${FULL_TEST_RUN_SCRIPT} --testNamePattern=owned`;
+    const tamperedText = `${JSON.stringify({
+      name: 'chestnut-acceptance-fixture',
+      private: true,
+      scripts: { 'test:run': tamperedScript },
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(root, 'full', 'package-before.json'), tamperedText);
+    fs.writeFileSync(path.join(root, 'full', 'package-after.json'), tamperedText);
+    const runFile = path.join(root, 'full', 'run-result.json');
+    const run = readJsonFile(runFile) as Record<string, any>;
+    run.testRun.script = tamperedScript;
+    run.testRun.packageJson.beforeSha256 = shaOf(tamperedText);
+    run.testRun.packageJson.afterSha256 = shaOf(tamperedText);
+    writeJsonFile(runFile, run);
+    const scopeFile = path.join(root, 'full', 'scope-result.json');
+    const scope = readJsonFile(scopeFile) as Record<string, any>;
+    scope.selection.script = tamperedScript;
+    scope.selection.packageJsonSha256 = shaOf(tamperedText);
+    writeJsonFile(scopeFile, scope);
+    expect(sealRoot(root).ok).toBe(true);
+    const result = runVerify(root);
+    expect(result.status).toBe(1);
+    expect(JSON.stringify(result.parsed?.errors)).toContain('unsupported test:run shape');
+  });
+
+  it('D8-08 rejects a package-after hash mismatch through the real CLI', () => {
+    const root = scopedRoot('linux');
+    const otherText = `${JSON.stringify({
+      name: 'other-fixture',
+      private: true,
+      scripts: { 'test:run': FULL_TEST_RUN_SCRIPT },
+    }, null, 2)}\n`;
+    fs.writeFileSync(path.join(root, 'full', 'package-after.json'), otherText);
+    expect(sealRoot(root).ok).toBe(true);
+    const result = runVerify(root);
+    expect(result.status).toBe(1);
+    expect(JSON.stringify(result.parsed?.errors)).toContain('package-after.json');
   });
 
   it('rejects recorded evidence errors through the real CLI', () => {
