@@ -119,6 +119,41 @@ describe('process termination acceptance real verify CLI', () => {
     expect(result.parsed?.ok).toBe(true);
   });
 
+  it('D5-06 rejects a root whose directed suite was moved aside through the real CLI', () => {
+    const root = scopedRoot('linux');
+    const action = path.join(
+      root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl',
+    );
+    const original = fs.readFileSync(action);
+    const retained = path.join(root, 'retained-directed-raw');
+    fs.renameSync(path.join(root, 'directed'), retained);
+    expect(sealRoot(root).ok).toBe(true);
+    const result = runVerify(root);
+    expect(result.status).toBe(1);
+    expect(JSON.stringify(result.parsed?.errors)).toContain('required-suite');
+    expect(JSON.stringify(result.parsed?.errors)).toContain('"suite":"directed"');
+    expect(JSON.stringify(result.parsed?.diagnostics)).toContain('retained-directed-raw/host-temp');
+    expect(JSON.stringify(result.parsed?.diagnostics)).toContain('outside-directed-scope');
+    expect(fs.readFileSync(path.join(
+      retained, 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl',
+    ))).toEqual(original);
+  });
+
+  it('D5-07 reports outside action artifacts while accepting the complete run', () => {
+    const root = scopedRoot('darwin');
+    const action = path.join(
+      root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl',
+    );
+    fs.mkdirSync(path.join(root, 'outside'), { recursive: true });
+    fs.copyFileSync(action, path.join(root, 'outside', 'termination-steps.jsonl'));
+    expect(sealRoot(root).ok).toBe(true);
+    const result = runVerify(root, { platform: 'macOS' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.parsed?.ok).toBe(true);
+    expect(JSON.stringify(result.parsed?.diagnostics)).toContain('outside/termination-steps.jsonl');
+    expect(JSON.stringify(result.parsed?.diagnostics)).toContain('outside-directed-scope');
+  });
+
   it('rejects recorded evidence errors through the real CLI', () => {
     const root = scopedRoot();
     const runFile = path.join(root, 'directed', 'run-result.json');
