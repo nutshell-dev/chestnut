@@ -2150,6 +2150,222 @@ describe('process termination acceptance evidence', () => {
     expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
   });
 
+  it('D9-01 archives safe entries and digests a partial package with a link', () => {
+    const root = archiveFixtureRoot();
+    const targetDir = createTrackedTempDirSync('acceptance-link-target-');
+    roots.push(targetDir);
+    const linkTarget = path.join(targetDir, 'external-target');
+    fs.writeFileSync(linkTarget, 'outside');
+    fs.symlinkSync(linkTarget, path.join(root, 'outside-link'));
+    const transport = archiveTransport();
+    const tarArgs: string[][] = [];
+    const result = archiveRoot({
+      root,
+      out: transport,
+      spawnSyncImpl: (command: string, args: string[]) => {
+        tarArgs.push(args);
+        fs.writeFileSync(args[1], Buffer.from('synthetic-tar'));
+        return { status: 0, signal: null, stdout: 'tar-out', stderr: 'tar-err' };
+      },
+    });
+    expect(result.ok).toBe(false);
+    expect(result.result.archiveState).toBe('partial');
+    expect(fs.readFileSync(path.join(transport, 'evidence.tar'), 'utf8')).toBe('synthetic-tar');
+    expect(result.result.sha256).toBe(shaOf('synthetic-tar'));
+    expect(result.result.bytes).toBe('synthetic-tar'.length);
+    const digest = fs.readFileSync(path.join(transport, 'evidence.tar.sha256'), 'utf8').trim();
+    expect(digest).toBe(`${shaOf('synthetic-tar')}  evidence.tar`);
+    expect(fs.readFileSync(path.join(transport, 'tar.stdout.log'), 'utf8')).toBe('tar-out');
+    expect(fs.readFileSync(path.join(transport, 'tar.stderr.log'), 'utf8')).toBe('tar-err');
+    const resultJson = readFixtureJson(path.join(transport, 'archive-result.json')) as Record<string, any>;
+    expect(resultJson.archiveState).toBe('partial');
+    expect(resultJson.excluded).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: 'outside-link', type: 'symlink', target: linkTarget }),
+    ]));
+    expect(JSON.stringify(resultJson.safeEntries)).toContain('top.txt');
+    expect(JSON.stringify(resultJson.safeEntries)).not.toContain('outside-link');
+    expect(JSON.stringify(resultJson.errors)).toContain('outside-link');
+    const list = fs.readFileSync(path.join(transport, 'archive-files.nul'), 'utf8')
+      .split('\0').filter(Boolean);
+    expect(list).toContain('top.txt');
+    expect(list).toContain('.hidden/raw.jsonl');
+    expect(list).not.toContain('outside-link');
+    expect(tarArgs).toHaveLength(1);
+    expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
+  });
+
+  it('D9-02 still archives safe files when one entry is unreadable', () => {
+    const root = archiveFixtureRoot();
+    const secret = path.join(root, 'secret.txt');
+    fs.writeFileSync(secret, 'secret');
+    fs.chmodSync(secret, 0o000);
+    const linkTarget = path.join(createTrackedTempDirSync('acceptance-link-target-'), 'target');
+    roots.push(path.dirname(linkTarget));
+    fs.writeFileSync(linkTarget, 'outside');
+    fs.symlinkSync(linkTarget, path.join(root, 'outside-link'));
+    const transport = archiveTransport();
+    let tarCalls = 0;
+    try {
+      const result = archiveRoot({
+        root,
+        out: transport,
+        spawnSyncImpl: (_command: string, args: string[]) => {
+          tarCalls += 1;
+          fs.writeFileSync(args[1], Buffer.from('partial-tar'));
+          return { status: 0, signal: null, stdout: '', stderr: '' };
+        },
+      });
+      expect(result.ok).toBe(false);
+      expect(result.result.archiveState).toBe('partial');
+      expect(tarCalls).toBe(1);
+      expect(result.result.sha256).toBe(shaOf('partial-tar'));
+      const list = fs.readFileSync(path.join(transport, 'archive-files.nul'), 'utf8')
+        .split('\0').filter(Boolean);
+      expect(list).toContain('top.txt');
+      expect(list).not.toContain('secret.txt');
+      expect(JSON.stringify(result.result.errors)).toContain('secret.txt');
+      expect(JSON.stringify(result.result.excluded)).toContain('outside-link');
+      expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
+    } finally {
+      fs.chmodSync(secret, 0o644);
+    }
+  });
+
+  it('D9-03 does not start tar when the root or entry list cannot be established', () => {
+    const listRoot = archiveFixtureRoot();
+    const listTransport = archiveTransport();
+    let listTarCalls = 0;
+    const listFailure = archiveRoot({
+      root: listRoot,
+      out: listTransport,
+      spawnSyncImpl: () => { listTarCalls += 1; return { status: 0, signal: null }; },
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('archive-files.nul')) throw new Error('list write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(listFailure.ok).toBe(false);
+    expect(listFailure.result.archiveState).toBe('not_created');
+    expect(listTarCalls).toBe(0);
+    expect(JSON.stringify(listFailure.result.blocking)).toContain('list write failed');
+    expect(fs.existsSync(path.join(listTransport, 'evidence.tar'))).toBe(false);
+
+    const rootDir = archiveFixtureRoot();
+    const transport = archiveTransport();
+    let rootTarCalls = 0;
+    fs.chmodSync(rootDir, 0o000);
+    try {
+      const unreadable = archiveRoot({
+        root: rootDir,
+        out: transport,
+        spawnSyncImpl: () => { rootTarCalls += 1; return { status: 0, signal: null }; },
+      });
+      expect(unreadable.ok).toBe(false);
+      expect(unreadable.result.archiveState).toBe('not_created');
+      expect(rootTarCalls).toBe(0);
+      expect(JSON.stringify(unreadable.result.blocking)).toContain('archive-root');
+      expect(JSON.stringify(unreadable.result.blocking)).toContain('EACCES');
+    } finally {
+      fs.chmodSync(rootDir, 0o755);
+    }
+  });
+
+  it('D9-04 keeps delivery errors separate from a successful tar', () => {
+    const unstableRoot = archiveFixtureRoot();
+    const unstableTransport = archiveTransport();
+    const unstable = archiveRoot({
+      root: unstableRoot,
+      out: unstableTransport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('unstable-tar'));
+        fs.writeFileSync(path.join(unstableRoot, 'top.txt'), 'changed during tar\n');
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      },
+    });
+    expect(unstable.ok).toBe(false);
+    expect(unstable.result.archiveState).toBe('partial');
+    expect(unstable.result.sha256).toBe(shaOf('unstable-tar'));
+    expect(JSON.stringify(unstable.result.errors)).toContain('archive-unstable');
+
+    const lateErrorRoot = archiveFixtureRoot();
+    const lateErrorTransport = archiveTransport();
+    const lateSecret = path.join(lateErrorRoot, 'late-secret.txt');
+    const lateError = archiveRoot({
+      root: lateErrorRoot,
+      out: lateErrorTransport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('late-error-tar'));
+        fs.writeFileSync(lateSecret, 'secret');
+        fs.chmodSync(lateSecret, 0o000);
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      },
+    });
+    try {
+      expect(lateError.result.archiveState).toBe('partial');
+      expect(JSON.stringify(lateError.result.errors)).toContain('late-secret.txt');
+      expect(lateError.result.sha256).toBe(shaOf('late-error-tar'));
+    } finally {
+      fs.chmodSync(lateSecret, 0o644);
+    }
+
+    const logRoot = archiveFixtureRoot();
+    const logTransport = archiveTransport();
+    const logFailure = archiveRoot({
+      root: logRoot,
+      out: logTransport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('log-tar'));
+        return { status: 0, signal: null, stdout: 'out', stderr: 'err' };
+      },
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('tar.stdout.log')) throw new Error('tar log write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(logFailure.ok).toBe(false);
+    expect(logFailure.result.archiveState).toBe('partial');
+    expect(JSON.stringify(logFailure.result.errors)).toContain('tar log write failed');
+    expect(logFailure.result.sha256).toBe(shaOf('log-tar'));
+
+    const resultRoot = archiveFixtureRoot();
+    const resultTransport = archiveTransport();
+    const resultFailure = archiveRoot({
+      root: resultRoot,
+      out: resultTransport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('result-tar'));
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      },
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('archive-result.json')) throw new Error('result write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(resultFailure.ok).toBe(false);
+    expect(resultFailure.result.archiveState).toBe('partial');
+    expect(JSON.stringify(resultFailure.result.errors)).toContain('result write failed');
+    expect(fs.existsSync(path.join(resultTransport, 'archive-result.json'))).toBe(false);
+    expect(fs.existsSync(path.join(resultTransport, 'evidence.tar.sha256'))).toBe(true);
+
+    const digestRoot = archiveFixtureRoot();
+    const digestTransport = archiveTransport();
+    const digestFailure = archiveRoot({
+      root: digestRoot,
+      out: digestTransport,
+      spawnSyncImpl: (_command: string, args: string[]) => {
+        fs.writeFileSync(args[1], Buffer.from('digest-tar'));
+        return { status: 0, signal: null, stdout: '', stderr: '' };
+      },
+      writeFileSyncImpl: (file: string, data: string) => {
+        if (String(file).endsWith('.sha256')) throw new Error('digest write failed');
+        fs.writeFileSync(file, data);
+      },
+    });
+    expect(digestFailure.result.archiveState).toBe('partial');
+    expect(JSON.stringify(digestFailure.result.errors)).toContain('digest write failed');
+    expect(digestFailure.result.sha256).toBe(shaOf('digest-tar'));
+  });
+
   it('keeps the acceptance workflow matrix and archive contract', () => {
     const workflowPath = path.join(REPO_ROOT, '.github/workflows/process-termination-acceptance.yml');
     const workflow = loadYaml(fs.readFileSync(workflowPath, 'utf8')) as {

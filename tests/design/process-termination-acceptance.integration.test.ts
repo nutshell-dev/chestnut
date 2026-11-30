@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -439,6 +440,8 @@ describe('process termination acceptance real verify CLI', () => {
     const transport = scopedDir('acceptance-tar-transport-').dir;
     const archive = archiveRoot({ root, out: transport });
     expect(archive.ok).toBe(true);
+    expect(archive.result.archiveState).toBe('complete');
+    expect(archive.result.errors).toEqual([]);
     const tarPath = path.join(transport, 'evidence.tar');
     const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
     expect(listing.status).toBe(0);
@@ -450,6 +453,41 @@ describe('process termination acceptance real verify CLI', () => {
     const verified = runVerify(extract);
     expect(verified.status, verified.stderr).toBe(0);
     expect(verified.parsed?.ok).toBe(true);
+  });
+
+  it('D9-05 delivers a partial tar with safe files through the real archive CLI', () => {
+    const root = scopedDir('acceptance-partial-').dir;
+    createCompleteEvidence(root, 'linux');
+    fs.writeFileSync(path.join(root, 'notes.log'), 'normal log entry\n');
+    const targetDir = scopedDir('acceptance-partial-target-').dir;
+    const linkTarget = path.join(targetDir, 'external-target');
+    fs.writeFileSync(linkTarget, 'outside');
+    fs.symlinkSync(linkTarget, path.join(root, 'outside-link'));
+    const transport = scopedDir('acceptance-partial-transport-').dir;
+    const result = spawnSync(
+      process.execPath,
+      [SCRIPT, 'archive', '--root', root, '--out', transport],
+      { cwd: REPO_ROOT, encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS },
+    );
+    expect(result.status).toBe(1);
+    const parsed = JSON.parse(result.stdout) as Record<string, any>;
+    expect(parsed.archiveState).toBe('partial');
+    expect(JSON.stringify(parsed.excluded)).toContain('outside-link');
+    expect(JSON.stringify(parsed.excluded)).toContain(linkTarget);
+    const tarPath = path.join(transport, 'evidence.tar');
+    expect(fs.existsSync(tarPath)).toBe(true);
+    const tarBytes = fs.readFileSync(tarPath);
+    expect(parsed.sha256).toBe(createHash('sha256').update(tarBytes).digest('hex'));
+    expect(parsed.bytes).toBe(tarBytes.length);
+    const listing = spawnSync('tar', ['-tf', tarPath], { encoding: 'utf8' });
+    expect(listing.status).toBe(0);
+    expect(listing.stdout).toContain('notes.log');
+    expect(listing.stdout).not.toContain('outside-link');
+    const extract = scopedDir('acceptance-partial-extract-').dir;
+    const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract]);
+    expect(unpack.status).toBe(0);
+    expect(fs.readFileSync(path.join(extract, 'notes.log'), 'utf8')).toBe('normal log entry\n');
+    expect(fs.readFileSync(linkTarget, 'utf8')).toBe('outside');
   });
 
   it('rejects a build manifest without cli.js through the real CLI', () => {
