@@ -84,6 +84,7 @@ function makeCaseRoot(): string {
 }
 
 async function createCaseContext(
+  caseId: string,
   labels: readonly string[],
 ): Promise<CaseContext> {
   const fixtureRoot = makeCaseRoot();
@@ -95,7 +96,7 @@ async function createCaseContext(
   const evidenceRoot = process.env.CHESTNUT_TEST_EVIDENCE_DIR
     ?? createTrackedTempDirSync('process-watchdog-evidence-');
   const fixture = createOwnedWorkspaceFixture({
-    fixtureId: `watchdog-${randomUUID()}`,
+    fixtureId: `${caseId}-${randomUUID()}`,
     caseRoot: fixtureRoot,
     workspaces: workspaces.map(workspace => ({ label: path.basename(workspace.root), root: workspace.root })),
     evidenceRoot,
@@ -302,7 +303,7 @@ afterEach(() => {
 
 describeIsolation('Watchdog/PM recovery combinations (real OS)', () => {
   it('T18 external TERM', async () => {
-    const context = await createCaseContext(['ws-term']);
+    const context = await createCaseContext('T18', ['ws-term']);
     const [workspace] = context.workspaces;
     if (workspace === undefined) throw new Error('missing case workspace');
     try {
@@ -335,6 +336,18 @@ describeIsolation('Watchdog/PM recovery combinations (real OS)', () => {
         pollIntervalMs: TERM_POLL_MS,
       });
       expect(terminated.kind, JSON.stringify(terminated)).toBe('gone');
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: factsOld.processRef, pid: factsOld.pid },
+        outcome: 'sent',
+        evidence: { signal: 'SIGTERM', termSent: terminated.termSent, killSent: terminated.killSent },
+      });
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: factsOld.processRef, pid: factsOld.pid },
+        outcome: 'confirmed_gone',
+        evidence: { signal: 'SIGTERM', via: terminated.via },
+      });
 
       // An external TERM must not change the running intent; the watchdog loop,
       // not a manual ensure call, performs the recovery.
@@ -387,7 +400,7 @@ describeIsolation('Watchdog/PM recovery combinations (real OS)', () => {
   }, CASE_TIMEOUT_MS);
 
   it('T29-T30 watchdog ownership', async () => {
-    const context = await createCaseContext(['ws-owned', 'ws-offline']);
+    const context = await createCaseContext('T29-T30', ['ws-owned', 'ws-offline']);
     const [owned, offline] = context.workspaces;
     if (owned === undefined || offline === undefined) throw new Error('missing case workspaces');
     try {
@@ -449,6 +462,18 @@ describeIsolation('Watchdog/PM recovery combinations (real OS)', () => {
         pollIntervalMs: TERM_POLL_MS,
       });
       expect(disposed.kind).toBe('gone');
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: lookalikeRef, pid: lookalike.pid },
+        outcome: 'sent',
+        evidence: { signal: 'SIGTERM', termSent: disposed.termSent, killSent: disposed.killSent },
+      });
+      recordProcessAction(context.fixture.identity, {
+        action: 'authorized_signal',
+        target: { kind: 'process', processRef: lookalikeRef, pid: lookalike.pid },
+        outcome: 'confirmed_gone',
+        evidence: { signal: 'SIGTERM', via: disposed.via },
+      });
 
       const sentinelFacts = [sentinelObservationFor(
         context.fixture, lookalike, 'watchdog-lookalike', 'fixture-owner',
@@ -504,7 +529,7 @@ describeIsolation('Watchdog/PM recovery combinations (real OS)', () => {
 
   for (const variant of faultVariants) {
     it(`T32 loop authority loss: ${variant.suffix}`, async () => {
-      const context = await createCaseContext([`ws-authority-${variant.suffix}`]);
+      const context = await createCaseContext(`T32-${variant.suffix}`, [`ws-authority-${variant.suffix}`]);
       const [workspace] = context.workspaces;
       if (workspace === undefined) throw new Error('missing case workspace');
       try {

@@ -10,6 +10,9 @@ import {
   OWNED_FIXTURE_FILE,
   OWNED_FIXTURE_TEST,
   SCHEMA_VERSION,
+  WORKSPACE_FILES,
+  WORKSPACE_FIXTURE_CASES,
+  WORKSPACE_ISOLATION_JOB,
   acceptanceExit,
   archiveRoot,
   decodeEvidenceRecord,
@@ -30,6 +33,8 @@ import {
   archiveRecords,
   readJsonFile as readFixtureJson,
   refreshFilesManifestEntry,
+  refreshFixtureArchiveEntry,
+  workspaceFixturePaths,
   writeJsonFile as writeFixtureJson,
   writeScope,
 } from './process-termination-acceptance.fixtures.js';
@@ -290,10 +295,12 @@ function cleanSource() {
   return { ...fakeContext().git, errors: [] };
 }
 
-function fakeScope({ suite, outDir }: { suite: 'directed' | 'full'; outDir: string }) {
+function fakeScope({ suite, outDir }: { suite: 'directed' | 'workspace' | 'full'; outDir: string }) {
   const files = suite === 'directed'
     ? DIRECTED_FILES.map(file => ({ file: `/repo/${file}`, projectName: 'fast' }))
-    : [{ file: '/repo/tests/foundation/process-exec/termination-state.test.ts', projectName: 'fast' }];
+    : suite === 'workspace'
+      ? WORKSPACE_FILES.map(file => ({ file: `/repo/${file}`, projectName: 'integration-process' }))
+      : [{ file: '/repo/tests/foundation/process-exec/termination-state.test.ts', projectName: 'fast' }];
   writeFixtureJson(path.join(outDir, 'scope-files.json'), files);
   const cleanStream = () => ({
     receivedBytes: 0, persistedBytes: 0, forwardedBytes: 0,
@@ -304,7 +311,7 @@ function fakeScope({ suite, outDir }: { suite: 'directed' | 'full'; outDir: stri
     files,
     projects: suite === 'full'
       ? ['fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io']
-      : null,
+      : suite === 'workspace' ? ['integration-process'] : null,
     result: {
       schemaVersion: SCHEMA_VERSION,
       suite,
@@ -506,7 +513,7 @@ describe('process termination acceptance evidence', () => {
       suite: 'full',
       out: path.join(outParent, 'full'),
       cwd,
-      env: { CHESTNUT_KEEP_TEST_TMP: '1' },
+      env: { CHESTNUT_KEEP_TEST_TMP: '1', CHESTNUT_ISOLATION_JOB: 'leak' },
       spawnImpl: fakeSpawn(captured),
       collectContextImpl: () => fakeContext('linux'),
       collectSourceImpl: cleanSource,
@@ -517,6 +524,34 @@ describe('process termination acceptance evidence', () => {
     const fullCall = captured[1] as { args: string[]; options: { env: Record<string, string> } };
     expect(fullCall.args).toContain('test:run');
     expect(fullCall.options.env.CHESTNUT_KEEP_TEST_TMP).toBeUndefined();
+    expect(fullCall.options.env.CHESTNUT_ISOLATION_JOB).toBeUndefined();
+
+    const workspaceOut = path.join(outParent, 'workspace');
+    const workspace = await runSuite({
+      suite: 'workspace',
+      out: workspaceOut,
+      cwd,
+      env: { CHESTNUT_ISOLATION_JOB: 'wrong', CHESTNUT_TEST_EVIDENCE_DIR: '/outside' },
+      spawnImpl: fakeSpawn(captured),
+      collectContextImpl: () => fakeContext(),
+      collectSourceImpl: cleanSource,
+      collectScopeImpl: fakeScope,
+    });
+    expect(workspace.exitCode, JSON.stringify(workspace.result.evidenceErrors)).toBe(0);
+    expect(workspace.result.workspace).toEqual({
+      project: 'integration-process',
+      isolationJob: 'process-workspace-isolation',
+      evidenceDir: 'fixtures',
+      files: [...WORKSPACE_FILES],
+    });
+    const workspaceCall = captured[2] as { args: string[]; options: { env: Record<string, string> } };
+    expect(workspaceCall.args).toEqual(expect.arrayContaining([
+      '--project=integration-process', ...WORKSPACE_FILES,
+    ]));
+    expect(workspaceCall.options.env.CHESTNUT_ISOLATION_JOB).toBe('process-workspace-isolation');
+    expect(workspaceCall.options.env.CHESTNUT_TEST_EVIDENCE_DIR)
+      .toBe(path.join(workspaceOut, 'fixtures'));
+    expect(fs.existsSync(path.join(workspaceOut, 'fixtures'))).toBe(true);
   });
 
   it('D1-01 persists short writes until the full chunk is delivered', async () => {
@@ -2449,6 +2484,197 @@ describe('process termination acceptance evidence', () => {
       .toEqual(Buffer.from([0x61, 0xff]));
     expect(fs.readFileSync(path.join(failedTransport, 'tar.stderr.log')))
       .toEqual(Buffer.from([0x62, 0xff, 0x0a]));
+  });
+
+  it('E08-W1 requires the workspace suite and its exact case ids on every platform', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    expect(verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' }).errors).toEqual([]);
+
+    const missing = stageRoot();
+    fs.rmSync(path.join(missing, 'workspace'), { recursive: true, force: true });
+    expect(sealRoot(missing).ok).toBe(true);
+    const missingResult = verifyRoot({ root: missing, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(missingResult.ok).toBe(false);
+    expect(JSON.stringify(missingResult.errors)).toContain('requires the workspace suite');
+  });
+
+  it('E08-W2 rejects a pending required case with recomputed integrity digests', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const reportPath = path.join(root, 'workspace', 'report.json');
+    const report = readFixtureJson(reportPath) as Record<string, any>;
+    report.testResults[1].assertionResults[0].status = 'pending';
+    report.numPassedTests -= 1;
+    report.numPendingTests += 1;
+    writeFixtureJson(reportPath, report);
+    refreshFilesManifestEntry(root, 'workspace/report.json');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('required case T18');
+    expect(JSON.stringify(verified.errors)).toContain('non-passed');
+    expect(JSON.stringify(verified.errors)).not.toContain('tampered file');
+  });
+
+  it('E08-W3 rejects a report that renamed away a required case id', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const reportPath = path.join(root, 'workspace', 'report.json');
+    const report = readFixtureJson(reportPath) as Record<string, any>;
+    report.testResults[0].assertionResults[0].fullName = 'two real workspaces without ids';
+    writeFixtureJson(reportPath, report);
+    refreshFilesManifestEntry(root, 'workspace/report.json');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('required case T01');
+    expect(JSON.stringify(verified.errors)).toContain('required case T26');
+  });
+
+  it('E08-W4 rejects an unauthorized observer signal inside the fixture archive', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const paths = workspaceFixturePaths(root, 'T02-T25');
+    const ledgerPath = path.join(paths.archiveDir, 'files', 'process-sentinel-observations.jsonl');
+    const observation = JSON.parse(fs.readFileSync(ledgerPath, 'utf8').trim()) as Record<string, any>;
+    observation.signals[0].approved = false;
+    fs.writeFileSync(ledgerPath, `${JSON.stringify(observation)}\n`);
+    refreshFixtureArchiveEntry(root, paths.fixtureId, 'files/process-sentinel-observations.jsonl');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('unauthorized sentinel signal');
+  });
+
+  it('E08-W5 rejects fixture errors even when every target is finally gone', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const paths = workspaceFixturePaths(root, 'T02-T25');
+    const report = readFixtureJson(paths.reportPath) as Record<string, any>;
+    report.errors = [{ name: 'Error', message: 'masked by final gone' }];
+    writeFixtureJson(paths.reportPath, report);
+    refreshFilesManifestEntry(root, 'workspace/fixtures/T02-T25-fixture-report.json');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('terminal fixture facts not complete');
+  });
+
+  it('E08-W6 rejects an unresolved fixture target and a foreign archive path', () => {
+    const unresolved = stageRoot();
+    expect(sealRoot(unresolved).ok).toBe(true);
+    const unresolvedPaths = workspaceFixturePaths(unresolved, 'T03');
+    const unresolvedReport = readFixtureJson(unresolvedPaths.reportPath) as Record<string, any>;
+    unresolvedReport.targets[0].outcome = 'unknown';
+    writeFixtureJson(unresolvedPaths.reportPath, unresolvedReport);
+    refreshFilesManifestEntry(unresolved, 'workspace/fixtures/T03-fixture-report.json');
+    const unresolvedResult = verifyRoot({ root: unresolved, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(unresolvedResult.errors)).toContain('target not confirmed gone');
+
+    const foreign = stageRoot();
+    expect(sealRoot(foreign).ok).toBe(true);
+    const foreignPaths = workspaceFixturePaths(foreign, 'T03');
+    const foreignReport = readFixtureJson(foreignPaths.reportPath) as Record<string, any>;
+    foreignReport.archiveDir = path.join(foreign, 'workspace', 'fixtures', 'foreign');
+    writeFixtureJson(foreignPaths.reportPath, foreignReport);
+    refreshFilesManifestEntry(foreign, 'workspace/fixtures/T03-fixture-report.json');
+    const foreignResult = verifyRoot({ root: foreign, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(foreignResult.errors)).toContain('archiveDir mismatch');
+  });
+
+  it('E08-W7 rejects a missing fixture case and missing isolation job facts', () => {
+    const missing = stageRoot();
+    expect(sealRoot(missing).ok).toBe(true);
+    const paths = workspaceFixturePaths(missing, 'T18');
+    const report = readFixtureJson(paths.reportPath) as Record<string, any>;
+    report.fixtureId = 'X18-fixture';
+    writeFixtureJson(paths.reportPath, report);
+    refreshFilesManifestEntry(missing, 'workspace/fixtures/T18-fixture-report.json');
+    const missingResult = verifyRoot({ root: missing, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(missingResult.errors)).toContain('missing fixture report for T18');
+
+    const noJob = stageRoot();
+    expect(sealRoot(noJob).ok).toBe(true);
+    const runPath = path.join(noJob, 'workspace', 'run-result.json');
+    const run = readFixtureJson(runPath) as Record<string, any>;
+    run.workspace.isolationJob = '';
+    writeFixtureJson(runPath, run);
+    const metadataPath = path.join(noJob, 'metadata.json');
+    const metadata = readFixtureJson(metadataPath) as Record<string, any>;
+    metadata.suites.workspace.runResult.workspace.isolationJob = '';
+    writeFixtureJson(metadataPath, metadata);
+    refreshFilesManifestEntry(noJob, 'workspace/run-result.json');
+    refreshFilesManifestEntry(noJob, 'metadata.json');
+    const noJobResult = verifyRoot({ root: noJob, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(noJobResult.errors)).toContain('isolation job environment');
+    expect(JSON.stringify(noJobResult.errors)).not.toContain('metadata-original-mismatch');
+  });
+
+  it('E08-W8 rejects scope project drift, delivery errors and archive tampering', () => {
+    const scope = stageRoot();
+    expect(sealRoot(scope).ok).toBe(true);
+    const scopePath = path.join(scope, 'workspace', 'scope-files.json');
+    const files = readFixtureJson(scopePath) as Array<Record<string, any>>;
+    files[0].projectName = 'fast';
+    writeFixtureJson(scopePath, files);
+    refreshFilesManifestEntry(scope, 'workspace/scope-files.json');
+    const scopeResult = verifyRoot({ root: scope, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(scopeResult.errors)).toContain('projectName');
+
+    const delivery = stageRoot();
+    expect(sealRoot(delivery).ok).toBe(true);
+    const deliveryPaths = workspaceFixturePaths(delivery, 'T18');
+    fs.appendFileSync(
+      deliveryPaths.deliveryPath,
+      `${JSON.stringify({ recordedAt: '2026-11-29T00:00:02.000Z', action: 'archive', outcome: 'failed', error: { name: 'Error' } })}\n`,
+    );
+    refreshFilesManifestEntry(delivery, 'workspace/fixtures/T18-fixture-delivery.jsonl');
+    const deliveryResult = verifyRoot({ root: delivery, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(deliveryResult.errors)).toContain('delivery ledger contains errors');
+
+    const tampered = stageRoot();
+    expect(sealRoot(tampered).ok).toBe(true);
+    const tamperedPaths = workspaceFixturePaths(tampered, 'T18');
+    fs.appendFileSync(path.join(tamperedPaths.archiveDir, 'sources/ws/.chestnut/audit.tsv'), 'tampered\n');
+    refreshFilesManifestEntry(tampered, 'workspace/fixtures/T18-fixture/sources/ws/.chestnut/audit.tsv');
+    const tamperedResult = verifyRoot({ root: tampered, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(JSON.stringify(tamperedResult.errors)).toContain('archived file invalid');
+  });
+
+  it('E08-W9 rejects history-only schema v2 evidence', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const metadataPath = path.join(root, 'metadata.json');
+    const metadata = readFixtureJson(metadataPath) as Record<string, any>;
+    metadata.schemaVersion = 2;
+    writeFixtureJson(metadataPath, metadata);
+    const filesPath = path.join(root, 'files.json');
+    const files = readFixtureJson(filesPath) as Record<string, any>;
+    files.schemaVersion = 2;
+    writeFixtureJson(filesPath, files);
+    refreshFilesManifestEntry(root, 'metadata.json');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('history-only');
+  });
+
+  it('E08-W11 rejects a trimmed sealed workspace scope even with valid hashes', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const metadataPath = path.join(root, 'metadata.json');
+    const metadata = readFixtureJson(metadataPath) as Record<string, any>;
+    metadata.suites.workspace.expectedScope = [WORKSPACE_FILES[0]];
+    writeFixtureJson(metadataPath, metadata);
+    refreshFilesManifestEntry(root, 'metadata.json');
+    const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+    expect(verified.ok).toBe(false);
+    expect(JSON.stringify(verified.errors)).toContain('sealed scope does not match');
+  });
+
+  it('E08-W10 keeps the implementation-sourced fixture case list aligned', () => {
+    const ids = WORKSPACE_FIXTURE_CASES.map(item => item.id);
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(WORKSPACE_FILES).toHaveLength(2);
+    expect(ids).toContain('T32-absent');
+    expect(ids).toContain('T32-superseded');
+    expect(ids).toContain('T32-malformed');
   });
 
   it('keeps the acceptance workflow matrix and archive contract', () => {

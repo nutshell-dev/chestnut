@@ -71,6 +71,12 @@ jobs:
         shell: bash
         run: bash scripts/process-termination-ci.sh tooling "$EVIDENCE_ROOT"
 
+      - name: Workspace OS acceptance
+        id: workspace
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        shell: bash
+        run: bash scripts/process-termination-ci.sh workspace "$EVIDENCE_ROOT"
+
       - name: Directed L1 acceptance
         id: directed
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
@@ -102,7 +108,7 @@ jobs:
                "--sha", process.env.GITHUB_SHA, "--platform", process.env.RUNNER_OS,
                "--node-major", process.env.NODE_MAJOR];
           fs.writeFileSync(file, JSON.stringify({
-            schemaVersion: 2,
+            schemaVersion: 3,
             command,
             state,
             startedAt: started,
@@ -141,7 +147,7 @@ jobs:
                "--sha", process.env.GITHUB_SHA, "--platform", process.env.RUNNER_OS,
                "--node-major", process.env.NODE_MAJOR];
           fs.writeFileSync(file, JSON.stringify({
-            schemaVersion: 2,
+            schemaVersion: 3,
             command,
             state,
             startedAt: started,
