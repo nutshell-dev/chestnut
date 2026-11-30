@@ -28,6 +28,10 @@ import {
 import { ProcessManager } from '../../../src/foundation/process-manager/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+import { seedOwnerIntent } from '../../helpers/process-owner.js';
+import { registerChildArrival } from '../../../src/foundation/process-manager/child-admission.js';
+import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
+import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 
 describe('phase 1945 Step B: updateActiveBusinessFact（PM active 业务事实更新）', () => {
   let tempDir: string;
@@ -44,8 +48,20 @@ describe('phase 1945 Step B: updateActiveBusinessFact（PM active 业务事实�
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
     daemonDir = testClawDaemonDir(tempDir, 'gen-a');
     ({ audit } = makeAudit());
-    ctx = installLegacyProcessRefInspector({ fs: nodeFs, audit, getProcessStartTime: () => undefined });
-    pm = new ProcessManager(nodeFs, audit, undefined, undefined, ctx.inspectProcessRef);
+    ctx = installLegacyProcessRefInspector({
+      fs: nodeFs,
+      audit,
+      getProcessStartTime: () => undefined,
+      captureProcessRef: (pid: number) => ({
+        kind: 'captured' as const,
+        target: { pid, startTime: 'Tue Nov 10 13:27:59 2026' },
+        value: JSON.stringify({ pid, startTime: 'Tue Nov 10 13:27:59 2026' }) as unknown as ProcessRef,
+        evidence: encodeProcessEvidence(Date.now(), [{ operation: 'test', outcome: 'captured' }]),
+      }),
+    });
+    pm = new ProcessManager(nodeFs, audit, ctx.captureProcessRef, undefined, ctx.inspectProcessRef);
+    nodeFs.ensureDirSync(daemonDir);
+    seedOwnerIntent({ fs: nodeFs, audit }, daemonDir);
   });
 
   afterEach(async () => {
@@ -63,10 +79,18 @@ describe('phase 1945 Step B: updateActiveBusinessFact（PM active 业务事实�
     prepareGeneration(ctx, record);
     expect(commitSpawning(ctx, record).kind).toBe('committed');
     expect((await writeChildPid(ctx, record, pid)).kind).toBe('written');
+    const arrival = await registerChildArrival(ctx, daemonDir, {
+      generationId,
+      pid,
+      processRef: `test-ref-${generationId}` as unknown as ProcessRef,
+    });
+    expect(arrival.kind).toBe('registered');
+    if (arrival.kind !== 'registered') throw new Error('test admission failed');
     const outcome = await pm.activateChildGeneration(daemonDir, {
       generationId,
       pid,
       startTime: undefined,
+      admission: { identityDigest: arrival.identityDigest, evidenceId: arrival.evidenceId },
       ...(businessFact !== undefined ? { businessFact } : {}),
     });
     expect(outcome.kind).toBe('activated');

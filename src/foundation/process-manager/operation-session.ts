@@ -11,6 +11,7 @@
  */
 import * as path from 'node:path';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { sameProcessRefIdentity } from '../process-exec/index.js';
 import {
   checkOperationAuthority,
   claimOperation,
@@ -214,7 +215,7 @@ function readClaimChain(fs: FileSystem, daemonDir: DaemonDir): ClaimChain {
         || completion.sequence !== sequence - 1
         || completion.requestId !== previousClaimRecord.requestId
         || completion.epoch !== previousAuthorityRecord.epoch
-        || completion.actorRef !== previousAuthorityRecord.actorRef) {
+        || !sameProcessRefIdentity(completion.actorRef, previousAuthorityRecord.actorRef)) {
         return blockedChain(`completion-identity:${completionPath}`, 'previous completion does not match its claim authority');
       }
       const completionDigest = digestOperationRecord(completionRead.content);
@@ -295,7 +296,7 @@ function readClaimChain(fs: FileSystem, daemonDir: DaemonDir): ClaimChain {
       || completionRead.record.sequence !== sequence
       || completionRead.record.requestId !== claim.requestId
       || completionRead.record.epoch !== authority.epoch
-      || completionRead.record.actorRef !== authority.actorRef) {
+      || !sameProcessRefIdentity(completionRead.record.actorRef, authority.actorRef)) {
       return blockedChain(`completion-identity:${completionPath}`, 'completion does not match its claim authority');
     }
     latestCompleted = true;
@@ -395,6 +396,7 @@ export function acquireOperationSession(
         epoch: holder.epoch,
       },
       actorRef: input.actorRef,
+      isSameActor: recorded => sameProcessRefIdentity(recorded, input.actorRef),
     });
     if (check.kind === 'held') {
       return held(
@@ -510,6 +512,7 @@ export function verifyOperationSession(
       epoch: identity.epoch,
     },
     actorRef: input.actorRef,
+    isSameActor: recorded => sameProcessRefIdentity(recorded, input.actorRef),
   });
   if (check.kind === 'held') {
     return { kind: 'held', evidenceId: `authority:${identity.requestId}:${identity.seq}:${identity.epoch}` };
@@ -543,6 +546,7 @@ export function completeOperationSession(
     },
     actorRef: input.actorRef,
     evidenceId: input.evidenceId,
+    isSameActor: recorded => sameProcessRefIdentity(recorded, input.actorRef),
   });
   if (result.kind === 'completed') return result;
   if (result.kind === 'blocked') {
@@ -554,6 +558,42 @@ export function completeOperationSession(
   return {
     kind: 'blocked',
     evidence: evidenceOf('authority', result.evidenceId),
+  };
+}
+
+export type OperationChainInspection =
+  | { readonly kind: 'clear' }
+  | {
+      readonly kind: 'unfinished';
+      readonly requestId: string;
+      readonly sequence: number;
+      readonly epoch: number;
+      readonly holderActorRef: string;
+      readonly evidenceId: string;
+    }
+  | { readonly kind: 'blocked'; readonly evidenceId: string; readonly cause: unknown };
+
+/**
+ * Public-entry recovery inspection (phase 2280 E05): only the latest unfinished
+ * operation is reported; a visible completion whose durability cannot be
+ * confirmed stays blocked instead of being treated as clear.
+ */
+export function inspectOperationChain(
+  fs: FileSystem,
+  daemonDir: DaemonDir,
+): OperationChainInspection {
+  const chain = readClaimChain(fs, daemonDir);
+  if (chain.kind === 'blocked') {
+    return { kind: 'blocked', evidenceId: chain.evidenceId, cause: chain.cause };
+  }
+  if (chain.latest === null || chain.latestCompleted) return { kind: 'clear' };
+  return {
+    kind: 'unfinished',
+    requestId: chain.latest.claim.requestId,
+    sequence: chain.latest.claim.sequence,
+    epoch: chain.latest.epoch,
+    holderActorRef: chain.latest.actorRef,
+    evidenceId: chain.latest.evidenceId,
   };
 }
 

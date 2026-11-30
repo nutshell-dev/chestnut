@@ -1,20 +1,23 @@
 /**
- * spawn 生命周期不变量（Phase 914 + Phase 1204 Step E 更新）
+ * spawn lifecycle invariants — owner-session contract (phase 2280 E05).
  *
- * 验证点：
- * 1. spawn 在 spawnDetached 成功后失败 → 子进程收到 SIGTERM（防孤儿）
- * 2. readiness 超过 30s 未就绪 → 抛出 deadline 错误并杀死子进程
- * 3. spawn 使用 generation 目录；lock/pidfile 已删除
- * 4. stop intent 在 boot 完成前可中止 spawn
+ * Spawn requires a durable running intent; the OS handoff is persisted before
+ * the session completes, readiness is awaited only after authority is released,
+ * and failed boots are disposed through the same stepwise stop/retire actions.
+ * No real child process is started: spawnDetached and L1 termination are fakes.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
-import * as fs from 'fs/promises';
+import * as fsPromises from 'fs/promises';
 import { randomUUID } from 'crypto';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { spawnProcess } from '../../../src/foundation/process-manager/spawn.js';
-import { ProcessSpawnConflictError } from '../../../src/foundation/process-manager/index.js';
+import {
+  ProcessOwnedActionError,
+  ProcessOrphanCleanupError,
+  ProcessSpawnConflictError,
+} from '../../../src/foundation/process-manager/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import { writeActiveGenerationSync } from '../../helpers/generation-fixtures.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -26,19 +29,25 @@ import {
 } from '../../helpers/process-ref-inspector.js';
 import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { GENERATION_FILE, PID_FILE, getSpawningDir, getStopIntentsDir, getRetiredDirFor } from '../../../src/foundation/process-manager/generation.js';
+import {
+  GENERATION_FILE,
+  PID_FILE,
+  getActiveDir,
+  getRetiredDirFor,
+  getSpawningDir,
+  inspectSpawningPid,
+} from '../../../src/foundation/process-manager/generation.js';
+import {
+  ownerComplete,
+  ownerProgress,
+  primeIntent,
+} from '../../helpers/process-owner.js';
 
-// 压缩测试中的 sleep 间隔；DAEMON_SHUTDOWN_GRACE_MS=0 让 kill 路径立即返回
 vi.mock('../../../src/foundation/process-manager/constants.js', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return { ...actual, DAEMON_SHUTDOWN_GRACE_MS: 0, SPAWN_POLL_INTERVAL_MS: 10 };
 });
 
-// phase 1779: cleanup 后 identity 边界测试需控制 orphan 复列——findProcessesDetailedAsync
-// 经 hoisted impl 可控。默认确定性空列表（无 orphan）：phase 1779 后 enumerate 是
-// fail-closed spawn gate，call-through 真实 pgrep 会让无 pgrep/受限环境下全部
-// happy-path 用例以 ProcessListUnavailable 误失败（2026-09-07 验证事故）。
-// 需要真实枚举的用例显式置 undefined（call-through 真实实现）。
 const orphanFind = vi.hoisted(() => ({
   impl: (() => []) as undefined | (() => Array<{ pid: number; command: string }>),
 }));
@@ -51,14 +60,14 @@ vi.mock('../../../src/foundation/process-manager/find.js', async (importOriginal
   };
 });
 
-describe('spawn lifecycle invariants (Phase 914 / 1204 Step B)', () => {
+describe('spawn lifecycle invariants (phase 2280 E05)', () => {
   let tempDir: string;
   let nodeFs: NodeFileSystem;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     tempDir = await createTrackedTempDir('spawn-inv-');
-    await fs.mkdir(tempDir, { recursive: true });
+    await fsPromises.mkdir(tempDir, { recursive: true });
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
     vi.clearAllMocks();
   });
@@ -67,370 +76,161 @@ describe('spawn lifecycle invariants (Phase 914 / 1204 Step B)', () => {
     await cleanupTempDir(tempDir);
   });
 
-  function makeCtx(
-    overrides: Partial<ProcessManagerContext> = {},
-    audit: ProcessManagerContext['audit'] = makeAudit().audit,
-  ): ProcessManagerContext {
-    const legacyStartTime = (overrides as unknown as {
-      getProcessStartTime?: (pid: number) => Parameters<typeof makeProcessRefCaptureForTest>[1];
-    }).getProcessStartTime;
+  interface CtxOverrides extends Partial<ProcessManagerContext> {
+    getProcessStartTime?: (pid: number) => Parameters<typeof makeProcessRefCaptureForTest>[1];
+    l1IsAlive?: ReturnType<typeof vi.fn>;
+  }
+
+  function makeCtx(overrides: CtxOverrides = {}): ProcessManagerContext {
+    const legacyStartTime = overrides.getProcessStartTime;
     return installLegacyProcessRefInspector({
       captureProcessRef: (pid: number) => makeProcessRefCaptureForTest(pid, legacyStartTime?.(pid)),
       fs: nodeFs,
-      audit,
+      audit: makeAudit().audit,
       isReady: () => true,
       l1IsAlive: vi.fn().mockReturnValue(true),
       kill: vi.fn(),
       spawnDetached: vi.fn().mockResolvedValue({ kind: 'spawned', pid: FAKE_LIVE_PID }),
       getProcessStartTime: vi.fn().mockReturnValue(undefined),
+      beginTermination: vi.fn(() => ownerProgress()),
+      advanceTermination: vi.fn(async () => ownerComplete('gone')),
+      sleep: async () => {},
       ...overrides,
     });
   }
 
-  function failPidWrites(): void {
-    const original = nodeFs.writeAtomicExisting.bind(nodeFs);
+  function options(clawId: string) {
+    return {
+      command: 'node',
+      args: ['/fake/daemon-entry.js', clawId],
+      logFile: path.join(testClawDaemonDir(tempDir, clawId), 'logs', 'daemon.log'),
+    };
+  }
+
+  async function preparedDir(clawId: string) {
+    const daemonDir = testClawDaemonDir(tempDir, clawId);
+    nodeFs.ensureDirSync(daemonDir);
+    return daemonDir;
+  }
+
+  it('rejects a live active owner with the frozen winner generation and never spawns', async () => {
+    const clawId = `test-claw-live-active-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const ctx = makeCtx({ l1IsAlive: vi.fn().mockReturnValue(true) });
+    await primeIntent(ctx, daemonDir, 'running');
+    writeActiveGenerationSync(daemonDir, { generationId: 'gen-live-owner', pid: FAKE_LIVE_PID });
+
+    const error = await spawnProcess(ctx, daemonDir, options(clawId)).catch(e => e);
+    expect(error).toBeInstanceOf(ProcessSpawnConflictError);
+    expect(error.reason).toBe('active_owner');
+    expect(error.generationId).toBe('gen-live-owner');
+    expect(ctx.spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it('spawns after the handoff, persists the child identity, and reports readiness', async () => {
+    const clawId = `test-claw-spawn-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const ctx = makeCtx();
+    await primeIntent(ctx, daemonDir, 'running');
+
+    const pid = await spawnProcess(ctx, daemonDir, options(clawId));
+    expect(pid).toBe(FAKE_LIVE_PID);
+    expect(ctx.spawnDetached).toHaveBeenCalledTimes(1);
+    const pidFact = inspectSpawningPid(ctx, daemonDir);
+    expect(pidFact).toMatchObject({ status: 'ok' });
+    expect(pidFact.status === 'ok' && pidFact.record.pid).toBe(FAKE_LIVE_PID);
+    expect(nodeFs.existsSync(path.join(daemonDir, 'lock'))).toBe(false);
+  });
+
+  it('refuses to spawn without an explicit running intent', async () => {
+    const clawId = `test-claw-no-intent-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const ctx = makeCtx();
+
+    await expect(spawnProcess(ctx, daemonDir, options(clawId))).rejects.toThrow(
+      /requires a running run intent/,
+    );
+    expect(ctx.spawnDetached).not.toHaveBeenCalled();
+  });
+
+  it('disposes a child that dies during boot through stepwise stop and retire', async () => {
+    const clawId = `test-claw-boot-died-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const begin = vi.fn(() => ownerProgress());
+    const advance = vi.fn(async () => ownerComplete('gone'));
+    const ctx = makeCtx({
+      isReady: () => false,
+      l1IsAlive: vi.fn().mockReturnValue(false),
+      beginTermination: begin,
+      advanceTermination: advance,
+    });
+    await primeIntent(ctx, daemonDir, 'running');
+
+    await expect(spawnProcess(ctx, daemonDir, options(clawId))).rejects.toThrow(/died during boot/);
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(advance).toHaveBeenCalledTimes(1);
+    const retired = await fsPromises.readdir(path.join(daemonDir, 'status', 'process', 'retired'),
+      { withFileTypes: true });
+    expect(retired.filter(entry => entry.isDirectory()).length).toBe(1);
+    const retiredName = retired.find(entry => entry.isDirectory())!.name;
+    const retiredDir = getRetiredDirFor(daemonDir, retiredName);
+    expect(nodeFs.existsSync(path.join(retiredDir, 'failure.json'))).toBe(true);
+    expect(nodeFs.existsSync(getActiveDir(daemonDir))).toBe(false);
+    expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
+  });
+
+  it('keeps the generation unresolved when the child handoff PID cannot be persisted', async () => {
+    const clawId = `test-claw-pid-write-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const ctx = makeCtx();
+    await primeIntent(ctx, daemonDir, 'running');
     vi.spyOn(nodeFs, 'writeAtomicExisting').mockImplementation(async (file, content) => {
       if (file.endsWith(path.join('spawning', PID_FILE))) {
         throw new Error('pid fact write failed');
       }
-      return original(file, content);
-    });
-  }
-
-  it('live active generation → ProcessSpawnConflictError(active_owner) with winner generation ID', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-live-active-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-    const winnerGeneration = 'gen-live-owner';
-    writeActiveGenerationSync(daemonDir, { generationId: winnerGeneration, pid: FAKE_LIVE_PID });
-
-    const ctx = makeCtx({ l1IsAlive: vi.fn().mockReturnValue(true) });
-
-    const err = await spawnProcess(ctx, daemonDir, {
-      command: 'node',
-      args: ['/fake/daemon-entry.js', clawId],
-      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    }).catch((e) => e);
-
-    // Phase 1235: 活 active owner 是合法竞争 —— conflict(active_owner) + 磁盘 winner ID
-    expect(err).toBeInstanceOf(ProcessSpawnConflictError);
-    expect(err.reason).toBe('active_owner');
-    expect(err.generationId).toBe(winnerGeneration);
-    expect(ctx.spawnDetached).not.toHaveBeenCalled();
-  });
-
-  it('terminates child process when spawn fails after spawnDetached', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-spawn-fail-kill-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    const ctx = makeCtx({ isReady: () => false, l1IsAlive: vi.fn().mockReturnValue(true) });
-
-    // 让 child PID 持久化失败 → 触发 cleanup kill 路径
-    failPidWrites();
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/Cannot persist child PID/);
-
-    expect(ctx.kill).toHaveBeenCalledWith(FAKE_LIVE_PID, 'TERM');
-  });
-
-  it('uses childStartTime in isAlive check during spawn cleanup', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-spawn-starttime-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-    const childStartTime = 'Sat May 18 10:30:00 2026';
-
-    const l1IsAliveSpy = vi.fn().mockReturnValue(false);
-    const ctx = makeCtx({
-      isReady: () => false,
-      l1IsAlive: l1IsAliveSpy,
-      spawnDetached: vi.fn().mockResolvedValue({ kind: 'spawned', pid: FAKE_LIVE_PID }),
-      getProcessStartTime: vi.fn().mockReturnValue(childStartTime),
+      return NodeFileSystem.prototype.writeAtomicExisting.call(nodeFs, file, content);
     });
 
-    failPidWrites();
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/Cannot persist child PID/);
-
-    expect(l1IsAliveSpy).toHaveBeenCalledWith(FAKE_LIVE_PID, childStartTime);
-  });
-
-  it('keeps generation state when child survives kill attempts', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-child-survives-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    const ctx = makeCtx({
-      isReady: () => false,
-      l1IsAlive: vi.fn().mockReturnValue(true), // child survives everything
-      spawnDetached: vi.fn().mockResolvedValue({ kind: 'spawned', pid: FAKE_LIVE_PID }),
-    });
-
-    // 让 child PID 持久化失败，触发 cleanup；child 存活 → generation 保留作取证
-    failPidWrites();
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/Cannot persist child PID/);
-
-    // generation spawning 目录保留作取证；legacy status/pid 不存在
-    expect(nodeFs.existsSync(path.join(getSpawningDir(daemonDir), GENERATION_FILE))).toBe(true);
-    const legacyPidFile = path.join(daemonDir, 'status', 'pid');
-    expect(await fs.access(legacyPidFile).then(() => true).catch(() => false)).toBe(false);
-  });
-
-  it('spawn creates spawning generation and never creates spawn lock artifact', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-spawn-lock-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-    const spawnLock = path.join(daemonDir, 'status', 'daemon.lock.spawn');
-
-    const ctx = makeCtx();
-
-    const pid = await spawnProcess(ctx, daemonDir, {
-      command: 'node',
-      args: ['/fake/daemon-entry.js', clawId],
-      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    });
-
-    expect(pid).toBe(FAKE_LIVE_PID);
-    // 生命周期锁与 spawn 锁均未被创建
-    expect(await fs.access(path.join(daemonDir, 'status', 'daemon.lock')).then(() => true).catch(() => false)).toBe(false);
-    expect(await fs.access(spawnLock).then(() => true).catch(() => false)).toBe(false);
-    // generation spawning 目录存在
-    expect(nodeFs.existsSync(path.join(getSpawningDir(daemonDir), GENERATION_FILE))).toBe(true);
-    expect(nodeFs.existsSync(path.join(getSpawningDir(daemonDir), PID_FILE))).toBe(true);
-  });
-
-  it('throws when daemon does not become ready within deadline and kills child', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-ready-deadline-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    const killSpy = vi.fn();
-    const ctx = makeCtx({
-      isReady: () => false,
-      l1IsAlive: vi.fn().mockReturnValue(true),
-      kill: killSpy,
-      spawnDetached: vi.fn().mockResolvedValue({ kind: 'spawned', pid: FAKE_LIVE_PID }),
-    });
-
-    const nowSpy = vi
-      .spyOn(Date, 'now')
-      .mockReturnValueOnce(1000)
-      .mockReturnValueOnce(1000)
-      .mockReturnValueOnce(1000)
-      .mockReturnValueOnce(1000)
-      .mockReturnValue(1000 + 35_000);
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/did not become ready within/);
-
-    expect(killSpy).toHaveBeenCalledWith(FAKE_LIVE_PID, 'TERM');
-    expect(killSpy).toHaveBeenCalledWith(FAKE_LIVE_PID, 'KILL');
-
-    nowSpy.mockRestore();
-  });
-
-  it('aborts spawn when a stop intent for this generation is recorded before boot completes', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-stop-intent-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    let alive = true;
-    const killSpy = vi.fn(() => { alive = false; });
-    const ctx = makeCtx({
-      isReady: () => false,
-      l1IsAlive: vi.fn(() => alive),
-      kill: killSpy,
-      // Inject a generation-bound stop intent after the spawning generation is committed
-      // but before the child PID is written. This exercises the barrier between
-      // writeChildPid and readiness wait.
-      spawnDetached: vi.fn().mockImplementation(() => {
-        const generationPath = path.join(getSpawningDir(daemonDir), GENERATION_FILE);
-        const generationJson = nodeFs.readSync(generationPath);
-        const generationId = (JSON.parse(generationJson) as { generation_id: string }).generation_id;
-        const intentsDir = getStopIntentsDir(daemonDir);
-        nodeFs.ensureDirSync(intentsDir);
-        nodeFs.writeAtomicSync(
-          path.join(intentsDir, 'req-1.json'),
-          JSON.stringify({
-            schema_version: 1,
-            request_id: 'req-1',
-            target_generation_id: generationId,
-            observed_location: 'spawning',
-            daemon_dir: daemonDir,
-            created_at: new Date().toISOString(),
-          }),
-        );
-        return { kind: 'spawned', pid: FAKE_LIVE_PID };
-      }),
-    });
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/stop intent/);
-
-    expect(killSpy).toHaveBeenCalledWith(FAKE_LIVE_PID, 'TERM');
-    // Spawning should have been retired by the abort path.
-    expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
-  });
-
-  it('does not abort fresh spawn when a stop intent targets a previous generation', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-old-intent-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    // Pre-record a stop intent bound to a different (old) generation.
-    const intentsDir = getStopIntentsDir(daemonDir);
-    nodeFs.ensureDirSync(intentsDir);
-    nodeFs.writeAtomicSync(
-      path.join(intentsDir, 'req-old.json'),
-      JSON.stringify({
-        schema_version: 1,
-        request_id: 'req-old',
-        target_generation_id: 'old-generation-id',
-        observed_location: 'spawning',
-        daemon_dir: daemonDir,
-        created_at: new Date().toISOString(),
-      }),
-    );
-
-    const ctx = makeCtx();
-
-    const pid = await spawnProcess(ctx, daemonDir, {
-      command: 'node',
-      args: ['/fake/daemon-entry.js', clawId],
-      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    });
-
-    expect(pid).toBe(FAKE_LIVE_PID);
+    const error = await spawnProcess(ctx, daemonDir, options(clawId)).catch(e => e);
+    expect(error).toBeInstanceOf(ProcessOwnedActionError);
+    expect(error.evidenceId).toContain('spawn_handoff_unresolved');
     expect(nodeFs.existsSync(path.join(getSpawningDir(daemonDir), GENERATION_FILE))).toBe(true);
   });
 
-  it('aborts spawn when a stop intent arrives after commit but before child spawn', async () => {
-    const { audit } = makeAudit();
-    const clawId = `test-claw-stop-intent-commit-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    let alive = true;
-    const killSpy = vi.fn(() => { alive = false; });
+  it('rejects spawn when orphan cleanup cannot prove the old processes gone', async () => {
+    const clawId = `test-claw-cleanup-blocked-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
     const ctx = makeCtx({
-      isReady: () => false,
-      l1IsAlive: vi.fn(() => alive),
-      kill: killSpy,
-      spawnDetached: vi.fn().mockImplementation(() => {
-        const generationPath = path.join(getSpawningDir(daemonDir), GENERATION_FILE);
-        const generationJson = nodeFs.readSync(generationPath);
-        const generationId = (JSON.parse(generationJson) as { generation_id: string }).generation_id;
-        const intentsDir = getStopIntentsDir(daemonDir);
-        nodeFs.ensureDirSync(intentsDir);
-        nodeFs.writeAtomicSync(
-          path.join(intentsDir, 'req-2.json'),
-          JSON.stringify({
-            schema_version: 1,
-            request_id: 'req-2',
-            target_generation_id: generationId,
-            observed_location: 'spawning',
-            daemon_dir: daemonDir,
-            created_at: new Date().toISOString(),
-          }),
-        );
-        return { kind: 'spawned', pid: FAKE_LIVE_PID };
-      }),
-    });
-
-    await expect(
-      spawnProcess(ctx, daemonDir, {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-      }),
-    ).rejects.toThrow(/stop intent/);
-
-    // In this path the child was spawned, so the abort path kills it.
-    expect(killSpy).toHaveBeenCalledWith(FAKE_LIVE_PID, 'TERM');
-    expect(nodeFs.existsSync(getSpawningDir(daemonDir))).toBe(false);
-  });
-
-  // ----- phase 1779: cleanup 后 identity/liveness 边界 -----
-
-  it('phase 2280: blocked owner disposition rejects spawn without any signal', async () => {
-    const { audit, events } = makeAudit();
-    const clawId = `test-claw-owner-blocked-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
-
-    const killSpy = vi.fn();
-    const ctx = makeCtx({
-      kill: killSpy,
       reconcileOrphans: async () => ({
         kind: 'blocked',
-        requestId: 'request-legacy-owner',
-        summary: 'legacy watchdog owner identity cannot drive a stepwise disposition',
+        requestId: 'cleanup-request',
+        summary: 'legacy owner identity cannot drive a stepwise disposition',
         targets: [{ generationId: 'legacy-owner', outcome: 'unknown', evidenceId: 'legacy' }],
       }),
-    }, audit);
+    });
+    await primeIntent(ctx, daemonDir, 'running');
 
-    await expect(spawnProcess(ctx, daemonDir, {
-      command: 'node',
-      args: ['/fake/daemon-entry.js', clawId],
-      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    })).rejects.toThrow(/Orphan cleanup/);
-
-    expect(killSpy).not.toHaveBeenCalled();
+    const error = await spawnProcess(ctx, daemonDir, options(clawId)).catch(e => e);
+    expect(error).toBeInstanceOf(ProcessOrphanCleanupError);
     expect(ctx.spawnDetached).not.toHaveBeenCalled();
-    expect(events.map((e) => e[0])).toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_BLOCKED);
   });
 
-  it('phase 2280: no owned records means not_needed and spawns without touching siblings', async () => {
-    const { audit, events } = makeAudit();
-    const clawId = `test-claw-sibling-${randomUUID()}`;
-    const daemonDir = testClawDaemonDir(tempDir, clawId);
+  it('does not abort a fresh spawn for a stop intent bound to a previous generation', async () => {
+    const clawId = `test-claw-old-marker-${randomUUID()}`;
+    const daemonDir = await preparedDir(clawId);
+    const ctx = makeCtx();
+    await primeIntent(ctx, daemonDir, 'running');
+    const intentsDir = path.join(daemonDir, 'status', 'process', 'stop-intents', 'gen-previous');
+    await fsPromises.mkdir(intentsDir, { recursive: true });
+    await fsPromises.writeFile(path.join(intentsDir, 'intent.json'), JSON.stringify({
+      schema_version: 1,
+      request_id: 'old-request',
+      generation_id: 'gen-previous',
+      source: 'spawning',
+      created_at: new Date().toISOString(),
+    }), 'utf8');
 
-    const killSpy = vi.fn();
-    const ctx = makeCtx({
-      kill: killSpy,
-      reconcileOrphans: async () => ({
-        kind: 'complete',
-        requestId: 'request-no-owned',
-        summary: 'no owned targets',
-        targets: [],
-      }),
-    }, audit);
-
-    const pid = await spawnProcess(ctx, daemonDir, {
-      command: 'node',
-      args: ['/fake/daemon-entry.js', clawId],
-      logFile: path.join(daemonDir, 'logs', 'daemon.log'),
-    });
-
-    expect(pid).toBe(FAKE_LIVE_PID);
-    expect(killSpy).not.toHaveBeenCalled();
-    expect(events.map((e) => e[0])).not.toContain(PROCESS_MANAGER_AUDIT_EVENTS.ORPHAN_CLEANUP_BLOCKED);
+    await expect(spawnProcess(ctx, daemonDir, options(clawId))).resolves.toBe(FAKE_LIVE_PID);
+    expect(ctx.spawnDetached).toHaveBeenCalledTimes(1);
   });
 });

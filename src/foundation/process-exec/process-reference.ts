@@ -257,6 +257,39 @@ export function decodeProcessRef(raw: unknown): ProcessRefDecode {
 }
 
 /**
+ * Phase 2280 E05: stable semantic identity of a persisted ProcessRef. Capture
+ * timestamps and other volatile per-capture fields are excluded so two captures
+ * of the same process compare equal; the opaque bytes are never compared whole.
+ */
+export function processRefIdentityKey(raw: unknown): string | undefined {
+  const decoded = decodeInternal(raw);
+  if (decoded.kind !== 'decoded') return undefined;
+  const internal = decoded.internal;
+  if (internal.version === 0) {
+    return JSON.stringify({
+      version: 0,
+      pid: internal.pid,
+      startTime: internal.startTime ?? null,
+    });
+  }
+  return JSON.stringify({
+    version: 1,
+    pid: internal.pid,
+    startTime: internal.startTime,
+    platform: internal.source.platform,
+    hostname: internal.source.hostname,
+    tzEnv: internal.source.tzEnv,
+    timeZone: internal.source.timeZone,
+  });
+}
+
+export function sameProcessRefIdentity(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  const leftKey = processRefIdentityKey(left);
+  return leftKey !== undefined && leftKey === processRefIdentityKey(right);
+}
+
+/**
  * Capture a child created and owned by the caller. This binds the observed
  * identity; it does not prove ownership or authorize signalling the process.
  */

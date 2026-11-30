@@ -23,6 +23,7 @@ import {
 } from '../../../src/foundation/process-manager/generation.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { installLegacyProcessRefInspector } from '../../helpers/process-ref-inspector.js';
+import { ownerComplete, ownerProgress, primeIntent } from '../../helpers/process-owner.js';
 
 const GENERATION_ID = 'gen-exit';
 const EXIT_REF = 'child-ref-exit' as unknown as ProcessRef;
@@ -146,27 +147,28 @@ describe('phase 2280 B04: child exit facts', () => {
   it('is consumed by stop as evidence but never replaces the technical gone observation', async () => {
     const workspace = await makeWorkspace('stop-consumes');
     const { daemonDir, nodeFs, audit, events } = workspace;
+    // Production establishes the resource + stopped intent before any generation.
+    await primeIntent(workspace.ctx, daemonDir, 'stopped');
     await writeActiveGeneration(daemonDir, GENERATION_ID, FAKE_LIVE_PID);
     const published = await publishChildExit(workspace.ctx, daemonDir, exitFact());
     expect(published.kind).toBe('published');
 
+    const begin = vi.fn(() => ownerProgress());
+    const advance = vi.fn(async () => ownerComplete('gone'));
     const ctx = installLegacyProcessRefInspector({
       fs: nodeFs,
       audit,
       l1IsAlive: () => true,
+      beginTermination: begin,
+      advanceTermination: advance,
+      sleep: async () => {},
     });
-    const terminate = vi.fn(async () => ({
-      kind: 'gone' as const,
-      via: 'sigterm' as const,
-      termSent: true,
-      killSent: false,
-      evidence: encodeProcessEvidence(Date.now(), [{ operation: 'test', outcome: 'gone' }]),
-    }));
-    ctx.terminateProcessRef = terminate;
 
     const result = await stopProcess(ctx, daemonDir);
-    expect(result).toMatchObject({ kind: 'stopped', via: 'sigterm' });
-    expect(terminate).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ kind: 'stopped', pid: FAKE_LIVE_PID, via: 'confirmed_gone' });
+    // The exit input is evidence only; L1 steps still drive the technical gone.
+    expect(begin).toHaveBeenCalledTimes(1);
+    expect(advance).toHaveBeenCalledTimes(1);
     expect(events.some(event => event.includes('child_exit_facts=1'))).toBe(true);
     expect(nodeFs.existsSync(getRetiredDirFor(daemonDir, GENERATION_ID))).toBe(true);
   });

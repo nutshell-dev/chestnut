@@ -37,6 +37,7 @@ import {
 import { encodeMotionLLMReadyFact } from '../../src/daemon/index.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../src/foundation/process-manager/audit-events.js';
 import { makeAudit } from '../helpers/audit.js';
+import { seedOwnerIntent } from '../helpers/process-owner.js';
 import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { ProcessManagerContext } from '../../src/foundation/process-manager/types.js';
 import { createUserMotionAccess } from '../../src/core/claw-topology/index.js';
@@ -236,6 +237,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
       fs: new NodeFileSystem({ baseDir: tmpDir }),
       audit: winnerAudit,
     };
+    seedOwnerIntent(winnerCtx, motionDaemonDir, 'running');
     const record = newProcessGeneration(winnerCtx, motionDaemonDir);
     prepareGeneration(winnerCtx, record);
     expect(commitSpawning(winnerCtx, record).kind).toBe('committed');
@@ -323,6 +325,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
       fs: new NodeFileSystem({ baseDir: tmpDir }),
       audit: winnerAudit,
     };
+    seedOwnerIntent(winnerCtx, motionDaemonDir, 'running');
     const record = newProcessGeneration(winnerCtx, motionDaemonDir);
     prepareGeneration(winnerCtx, record);
     expect(commitSpawning(winnerCtx, record).kind).toBe('committed');

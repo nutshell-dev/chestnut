@@ -33,6 +33,9 @@ import { spawnSync, spawn } from 'child_process';  // phase 273: hoist 5 dyn imp
 import { DEAD_PID } from '../helpers/dead-pid.js';
 import { makeFakeSpawnedChild } from '../helpers/fake-spawned-child.js';
 import { writeActiveGenerationSync } from '../helpers/generation-fixtures.js';
+import { seedOwnerIntent, ownerProgress, ownerComplete } from '../helpers/process-owner.js';
+import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
+import { ProcessSpawnConflictError } from '../../src/foundation/process-manager/index.js';
 import type { ProcessTargetObservation } from '../../src/foundation/process-exec/index.js';
 
 const aliveObservation = (): ProcessTargetObservation => ({
@@ -126,51 +129,86 @@ describe('ProcessManager', () => {
   });
 
   describe('stop - 停止进程', () => {
+    function ownerManager(audit: ReturnType<typeof makeAudit>['audit']) {
+      return new ProcessManager(
+        nodeFs,
+        audit,
+        (pid: number) => makeProcessRefCaptureForTest(pid, 'Tue Nov 10 13:27:59 2026'),
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        () => ownerProgress(),
+        async () => ownerComplete('gone'),
+        async () => {},
+      );
+    }
+
     it('should return not_running when no active generation exists', async () => {
       const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
-      const result = await pm.stop(testClawDaemonDir(tempDir, 'nonexistent'));
+      const daemonDir = testClawDaemonDir(tempDir, 'nonexistent');
+      nodeFs.ensureDirSync(daemonDir);
+      seedOwnerIntent({ fs: nodeFs, audit }, daemonDir, 'stopped');
+      const pm = ownerManager(audit);
+      const result = await pm.stop(daemonDir);
       expect(result).toEqual({ kind: 'not_running' });
     });
 
-    it('should return true and retire stale active generation for dead process', async () => {
+    it('should retire the frozen active generation for a gone process', async () => {
       const { audit } = makeAudit();
-      const pm = new ProcessManager(nodeFs, audit);
       const daemonDir = testClawDaemonDir(tempDir, 'stale-claw');
+      nodeFs.ensureDirSync(daemonDir);
+      seedOwnerIntent({ fs: nodeFs, audit }, daemonDir, 'stopped');
       const generationId = 'gen-stale';
       writeActiveGenerationSync(daemonDir, { generationId, pid: DEAD_PID });
+      const pm = ownerManager(audit);
 
       const result = await pm.stop(daemonDir);
-      expect(result).toMatchObject({ kind: 'stopped', via: 'already_dead' });
+      expect(result).toEqual({ kind: 'stopped', pid: DEAD_PID, via: 'confirmed_gone' });
 
       // active generation 应被 retired
       expect(fsSync.existsSync(path.join(daemonDir, 'status', 'process', 'active', 'generation.json'))).toBe(false);
+      expect(fsSync.existsSync(path.join(daemonDir, 'status', 'process', 'retired', generationId))).toBe(true);
     });
   });
 
   describe('spawn - generation conflict', () => {
-    it('should throw error when active generation is alive', async () => {
+    function ownerManager(audit: ReturnType<typeof makeAudit>['audit']) {
+      return new ProcessManager(
+        nodeFs,
+        audit,
+        (pid: number) => makeProcessRefCaptureForTest(pid, 'Tue Nov 10 13:27:59 2026'),
+        undefined,
+        aliveObservation,
+      );
+    }
+
+    it('should throw an active-owner conflict when the generation is alive', async () => {
       const { audit } = makeAudit();
-      const pm = liveProcessManager(nodeFs, audit);
+      const pm = ownerManager(audit);
       const daemonDir = testClawDaemonDir(tempDir, 'existing-claw');
       const logFile = path.join(daemonDir, 'logs', 'daemon.log');
-
+      nodeFs.ensureDirSync(daemonDir);
+      seedOwnerIntent({ fs: nodeFs, audit }, daemonDir, 'running');
       writeActiveGenerationSync(daemonDir, { generationId: 'gen-existing', pid: process.pid });
 
-      // spawn 应抛出 already running 错误
-      await expect(pm.spawn(daemonDir, {
+      const error = await pm.spawn(daemonDir, {
         command: 'node',
         args: ['/fake/daemon-entry.js', 'existing-claw'],
         logFile,
-      })).rejects.toThrow(/already running/);
+      }).catch(err => err);
+      expect(error).toBeInstanceOf(ProcessSpawnConflictError);
+      expect(error.reason).toBe('active_owner');
+      expect(error.generationId).toBe('gen-existing');
     });
 
-    it('should throw error with claw name in message', async () => {
+    it('should include the claw directory in the conflict', async () => {
       const { audit } = makeAudit();
-      const pm = liveProcessManager(nodeFs, audit);
+      const pm = ownerManager(audit);
       const daemonDir = testClawDaemonDir(tempDir, 'busy-claw');
       const logFile = path.join(daemonDir, 'logs', 'daemon.log');
-
+      nodeFs.ensureDirSync(daemonDir);
+      seedOwnerIntent({ fs: nodeFs, audit }, daemonDir, 'running');
       writeActiveGenerationSync(daemonDir, { generationId: 'gen-busy', pid: process.pid });
 
       try {
@@ -182,7 +220,7 @@ describe('ProcessManager', () => {
         expect.fail('should have thrown');
       } catch (err: any) {
         expect(err.message).toContain('busy-claw');
-        expect(err.message).toContain('already running');
+        expect(err.message).toContain('active_owner');
       }
     });
   });

@@ -56,6 +56,8 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import { spawnSync, spawn } from 'child_process';  // phase 274: hoist 4 dyn imports (vi.mock above hoisted)
 import { makeFakeSpawnedChild } from '../helpers/fake-spawned-child.js';
+import { seedOwnerIntent } from '../helpers/process-owner.js';
+import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 
 let tempDir: string;
 let nodeFs: NodeFileSystem;
@@ -81,13 +83,18 @@ afterEach(async () => {
 describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
   it('does not scan host argv for orphan cleanup', async () => {
     const { audit } = makeAudit();
-    const pm = new ProcessManager(nodeFs, audit);
+    const pm = new ProcessManager(
+      nodeFs,
+      audit,
+      (pid: number) => makeProcessRefCaptureForTest(pid, 'Tue Nov 10 13:27:59 2026'),
+    );
     const clawId = 'p19-claw';
-    const clawDir = path.join(tempDir, 'claws', clawId);
-    const logFile = path.join(clawDir, 'logs', 'daemon.log');
-    await fs.mkdir(clawDir, { recursive: true });
+    const daemonDir = testClawDaemonDir(tempDir, clawId);
+    const logFile = path.join(daemonDir, 'logs', 'daemon.log');
+    await fs.mkdir(daemonDir, { recursive: true });
+    seedOwnerIntent({ fs: nodeFs, audit }, daemonDir);
 
-    await pm.spawn(clawId, {
+    await pm.spawn(daemonDir, {
       command: 'node',
       args: ['/fake/daemon-entry.js', clawId],
       logFile,
@@ -107,12 +114,17 @@ describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
     const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
 
     const { audit } = makeAudit();
-    const pm = new ProcessManager(nodeFs, audit);
-    const clawDir = path.join(tempDir, 'claws', clawId);
-    const logFile = path.join(clawDir, 'logs', 'daemon.log');
-    await fs.mkdir(clawDir, { recursive: true });
+    const pm = new ProcessManager(
+      nodeFs,
+      audit,
+      (pid: number) => makeProcessRefCaptureForTest(pid, 'Tue Nov 10 13:27:59 2026'),
+    );
+    const daemonDir = testClawDaemonDir(tempDir, clawId);
+    const logFile = path.join(daemonDir, 'logs', 'daemon.log');
+    await fs.mkdir(daemonDir, { recursive: true });
+    seedOwnerIntent({ fs: nodeFs, audit }, daemonDir);
 
-    await pm.spawn(clawId, {
+    await pm.spawn(daemonDir, {
       command: 'node',
       args: ['/fake/daemon-entry.js', clawId],
       logFile,
@@ -133,11 +145,17 @@ describe('ProcessManager.spawn() - Phase 19 daemon-entry.js', () => {
     await fs.writeFile(path.join(statusDir, 'pid'), '', 'utf-8');
 
     const { audit } = makeAudit();
-    const pm = new ProcessManager(nodeFs, audit);
+    const pm = new ProcessManager(
+      nodeFs,
+      audit,
+      (pid: number) => makeProcessRefCaptureForTest(pid, 'Tue Nov 10 13:27:59 2026'),
+    );
     const clawDir = path.join(tempDir, 'claws', clawId);
     const logFile = path.join(clawDir, 'logs', 'daemon.log');
 
-    const result = await pm.spawn(testClawDaemonDir(tempDir, clawId), {
+    const daemonDir = testClawDaemonDir(tempDir, clawId);
+    seedOwnerIntent({ fs: nodeFs, audit }, daemonDir);
+    const result = await pm.spawn(daemonDir, {
       command: 'node',
       args: ['/fake/daemon-entry.js', clawId],
       logFile,

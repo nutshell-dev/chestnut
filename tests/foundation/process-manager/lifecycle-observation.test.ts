@@ -48,6 +48,8 @@ beforeEach(async () => {
   nodeFs = new NodeFileSystem({ baseDir: tempDir });
   const { audit } = makeAudit();
   ctx = { fs: nodeFs, audit };
+  // Phase 2280 E05: production establishes the resource root before requests.
+  nodeFs.ensureDirSync(daemonDir());
 });
 
 afterEach(async () => {

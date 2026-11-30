@@ -330,6 +330,16 @@ const daemonCommand = createDaemonCommand({
   fsFactory,
   rootConfig: { loadGlobal: () => ({} as any), loadClaw: () => ({} as any) },
   assemble: mockState.mockAssemble,
+  // Phase 2280 E05: admission is mandatory; these tests focus on the daemon
+  // command body, so the arrival capability is a registered stub.
+  childAdmission: {
+    register: vi.fn(async () => ({
+      kind: 'registered' as const,
+      generationId: 'test-generation-id',
+      identityDigest: 'test-digest',
+      evidenceId: 'test-arrival',
+    })),
+  },
   // phase 1873 Step F: 内层 handler 就绪后 shim 让位（entry 注入；断言接线）
   shimStandDown: mockShimStandDown,
   auditEvents: {
@@ -636,14 +646,9 @@ describe('daemonCommand - A4a startup failure', () => {
       'phase=post_assemble_init',
       expect.stringContaining('reason=init failed'),
     );
-    // Step D：已提交装配的失败先收束 session + generation 再退出
+    // Step D：已提交装配的失败先收束 session，再由 exit 输入退出（无活进程 retire）
     expect(mockState.mockDispose).toHaveBeenCalledWith(expect.stringContaining('post_assemble_failure'));
-    expect(mockState.mockProcessManager.retireGeneration).toHaveBeenCalledWith(
-      expect.anything(),
-      { generationId: TEST_GENERATION_ID },
-      'shutdown',
-      'active',
-    );
+    expect(mockState.mockProcessManager.retireGeneration).not.toHaveBeenCalled();
   });
 
   it('phase 1873 Step D: generation activation 失败 → dispose（无 retire，record 未建立）+ exit 1', async () => {
@@ -700,7 +705,7 @@ describe('daemonCommand - A4a startup failure', () => {
       expect.stringContaining('host signal unavailable'),
     );
     expect(mockState.mockDispose).toHaveBeenCalledWith('post_assemble_failure:host_exit_subscription');
-    expect(mockState.mockProcessManager.retireGeneration).toHaveBeenCalled();
+    expect(mockState.mockProcessManager.retireGeneration).not.toHaveBeenCalled();
   });
 
   it('it #6: snapshot.commit uncategorized → snapshot_commit_uncategorized audit', async () => {
@@ -789,12 +794,7 @@ describe('daemonCommand - A4d shutdown signal', () => {
       expect(process.exit).toHaveBeenCalledWith(0);
     });
 
-    expect(instances.processManager.retireGeneration).toHaveBeenCalledWith(
-      expect.stringContaining('test-claw'),
-      { generationId: TEST_GENERATION_ID },
-      'shutdown',
-      'active',
-    );
+    expect(instances.processManager.retireGeneration).not.toHaveBeenCalled();
     // phase 1873 Step E: exit(0) 前主 auditWriter flush（dispose）
     expect(mockState.mockMainAuditDispose).toHaveBeenCalled();
 

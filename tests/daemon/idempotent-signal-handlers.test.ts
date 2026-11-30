@@ -140,6 +140,14 @@ const daemonCommand = createDaemonCommand({
   fsFactory: () => mockFs as any,
   rootConfig: { loadGlobal: () => ({} as any), loadClaw: () => ({} as any) },
   assemble: mockAssemble,
+  childAdmission: {
+    register: async () => ({
+      kind: 'registered' as const,
+      generationId: TEST_GENERATION_ID,
+      identityDigest: 'test-digest',
+      evidenceId: 'test-arrival',
+    }),
+  },
   auditEvents: {
     assembleFailed: 'assemble_failed',
     daemonStart: 'daemon_start',

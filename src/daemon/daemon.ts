@@ -44,10 +44,8 @@ import type { AssembleConfig, Instances } from '../assembly/index.js';
 import { PROCESS_GENERATION_ENV } from '../foundation/process-manager/index.js';
 import type {
   ChildAdmissionInput,
-  ChildAdmissionOutcome,
   DaemonDir,
   ProcessManager,
-  ProcessGenerationRecord,
   registerChildArrival,
 } from '../foundation/process-manager/index.js';
 import { publishChildExit } from '../foundation/process-manager/index.js';
@@ -80,11 +78,12 @@ interface DaemonCommandDeps {
   /** phase 1873 Step F: 内层 graceful handler 就绪后 shim 让位（entry 注入；缺省无 shim）。 */
   shimStandDown?: () => void;
   /**
-   * Phase 2280 B03: explicit v2 child admission. When provided, the daemon
-   * publishes its arrival before business assembly and aborts startup when the
-   * arrival is rejected or blocked. Absent for the legacy v1 adapter.
+   * Phase 2280 E05: mandatory child admission. The daemon publishes its
+   * immutable arrival before business assembly; a rejected or blocked arrival
+   * exits before EventLoop/Runtime construction. This dependency is required so
+   * no production entry can bypass the PM admission gate.
    */
-  childAdmission?: {
+  childAdmission: {
     readonly register: typeof registerChildArrival;
   };
   auditEvents: {
@@ -141,40 +140,37 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       daemonPid: process.pid,
     });
 
-    // Phase 2280 B03: publish this child's immutable arrival before any business
-    // assembly. A rejected or blocked arrival must not reach EventLoop/Runtime.
-    let admissionIdentity: ReturnType<typeof captureCurrentProcessRef> | undefined;
-    let childAdmission: Extract<ChildAdmissionOutcome, { kind: 'registered' }> | undefined;
-    if (deps.childAdmission !== undefined) {
-      admissionIdentity = captureCurrentProcessRef();
-      const admissionInput: ChildAdmissionInput = {
-        generationId: processGenerationId,
-        pid: process.pid,
-        processRef: admissionIdentity.kind === 'captured' ? admissionIdentity.value : undefined,
-      };
-      const admission = await deps.childAdmission.register(
-        { fs: preAssembleFs, audit: preAssembleAudit },
-        daemonDir,
-        admissionInput,
-      );
-      if (admission.kind !== 'registered') {
-        try {
-          preAssembleAudit.write(
-            deps.auditEvents.preRuntimeFailed,
-            'stage=child_admission',
-            'phase=preconstruct',
-            `result=${admission.kind}`,
-            `detail_stage=${admission.stage}`,
-            `evidence=${admission.evidenceId}`,
-          );
-        } catch (auditError) {
-          console.error(`[daemon] child admission audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel before a pre-assembly abort.
-        }
-        preAssembleAudit.dispose?.();
-        process.exit(1);
+    // Phase 2280 E05: publish this child's immutable arrival before any business
+    // assembly. The real entry always supplies this dependency; a rejected or
+    // blocked arrival must not reach EventLoop/Runtime.
+    const admissionIdentity = captureCurrentProcessRef();
+    const admissionInput: ChildAdmissionInput = {
+      generationId: processGenerationId,
+      pid: process.pid,
+      processRef: admissionIdentity.kind === 'captured' ? admissionIdentity.value : undefined,
+    };
+    const admission = await deps.childAdmission.register(
+      { fs: preAssembleFs, audit: preAssembleAudit },
+      daemonDir,
+      admissionInput,
+    );
+    if (admission.kind !== 'registered') {
+      try {
+        preAssembleAudit.write(
+          deps.auditEvents.preRuntimeFailed,
+          'stage=child_admission',
+          'phase=preconstruct',
+          `result=${admission.kind}`,
+          `detail_stage=${admission.stage}`,
+          `evidence=${admission.evidenceId}`,
+        );
+      } catch (auditError) {
+        console.error(`[daemon] child admission audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel before a pre-assembly abort.
       }
-      childAdmission = admission;
+      preAssembleAudit.dispose?.();
+      process.exit(1);
     }
+    const childAdmission = admission;
 
     // Phase 1926 Step C：start 携带的已验证 LLM 配置身份复核（motion 专属协议；
     // 与下方 assemble 消费同一 globalConfig object，复核事实即装配事实）。
@@ -304,7 +300,6 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     // Phase 1204 Step C（phase 1873 Step B：协议归 PM capability）：child 激活
     // generation——inspect/比对/stop-intent/ready/activate 由 PM 完成，Daemon 只消费 outcome。
-    let generationRecord: ProcessGenerationRecord | undefined;
     /**
      * phase 1873 Step D（daemon-post-assemble-failure-leaks-session）：获得 Instances
      * 后的任意启动失败统一收束——audit 留证 → dispose session（次生失败 audit）→
@@ -315,14 +310,38 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       instances,
       driver: () => driver,
       generation: processGenerationId ?? null,
-      retire: () => generationRecord
-        ? instances.processManager.retireGeneration(
-            daemonDir,
-            { generationId: generationRecord.generation_id },
-            'shutdown',
-            'active',
-          )
-        : undefined,
+      // Phase 2280 E05: the child publishes its own immutable exit input; it
+      // never retires its live generation. The PM disposer retires after L1 gone.
+      exit: async (snapshot) => {
+        if (processGenerationId === undefined) return undefined;
+        const exitIdentity = admissionIdentity.kind === 'captured'
+          ? admissionIdentity
+          : captureCurrentProcessRef();
+        if (exitIdentity.kind !== 'captured') {
+          return { kind: 'not_published', reason: 'identity_unavailable' };
+        }
+        const published = await publishChildExit(
+          { fs: preAssembleFs, audit: preAssembleAudit },
+          daemonDir,
+          {
+            generationId: processGenerationId,
+            processRef: exitIdentity.value,
+            cause: snapshot.firstCause,
+            requestedAt: snapshot.requestedAt,
+            unfinishedEvidenceIds: [...snapshot.pending],
+          },
+        );
+        if (published.kind !== 'published') {
+          auditWriter.write(
+            deps.auditEvents.preRuntimeFailed,
+            'stage=child_exit',
+            `result=${published.kind}`,
+            'detail_stage=exit_publish',
+            `evidence=${published.evidenceId}`,
+          );
+        }
+        return published;
+      },
     });
 
     const shutdownAndExit = async (
@@ -335,46 +354,6 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       const ownsExit = !shutdownExitClaimed;
       if (ownsExit) shutdownExitClaimed = true;
       const shutdown = shutdownCoordinator.request(cause, budget);
-      // Phase 2280 B04: publish this generation's exit input without taking the
-      // operation authority. Technical gone remains the retire condition.
-      const exitSnapshot = shutdown.snapshot();
-      const exitIdentity = admissionIdentity?.kind === 'captured'
-        ? admissionIdentity
-        : captureCurrentProcessRef();
-      if (processGenerationId !== undefined && exitIdentity.kind === 'captured') {
-        try {
-          const published = await publishChildExit(
-            { fs: preAssembleFs, audit: preAssembleAudit },
-            daemonDir,
-            {
-              generationId: processGenerationId,
-              processRef: exitIdentity.value,
-              cause,
-              requestedAt: exitSnapshot.observedAt,
-              unfinishedEvidenceIds: [...exitSnapshot.pending],
-            },
-          );
-          if (published.kind !== 'published') {
-            auditWriter.write(
-              deps.auditEvents.preRuntimeFailed,
-              'stage=child_exit',
-              `result=${published.kind}`,
-              `evidence=${published.evidenceId}`,
-            );
-          }
-        } catch (error) {
-          try {
-            auditWriter.write(
-              deps.auditEvents.preRuntimeFailed,
-              'stage=child_exit',
-              'result=threw',
-              `reason=${formatErr(error)}`,
-            );
-          } catch (auditError) {
-            console.error(`[daemon] child exit audit failed: ${formatErr(auditError)}`); // console: stderr is the last-resort channel during shutdown.
-          }
-        }
-      }
       try {
         await shutdown.completion;
       } catch (error) {
@@ -417,7 +396,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     let heartbeatIdentity: { generationId: string; startTime: string } | undefined;
     try {
-      const identity = admissionIdentity ?? captureCurrentProcessRef();
+      const identity = admissionIdentity;
       if (
         identity.kind === 'captured'
         && processGenerationId !== undefined
@@ -442,21 +421,16 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
         startTime: identity.kind === 'captured' ? identity.target.startTime : undefined,
         processRef: identity.kind === 'captured' ? identity.value : undefined,
         businessFact: motionBusinessFact,
-        ...(childAdmission !== undefined
-          ? {
-              admission: {
-                identityDigest: childAdmission.identityDigest,
-                evidenceId: childAdmission.evidenceId,
-              },
-            }
-          : {}),
+        admission: {
+          identityDigest: childAdmission.identityDigest,
+          evidenceId: childAdmission.evidenceId,
+        },
       });
       if (activationResult.kind !== 'activated') {
         throw new Error(activationResult.reason);
       }
-      generationRecord = activationResult.record;
     } catch (e) {
-      // phase 1873 Step D: 收束后再退出（此窗口 generationRecord 未建立 → 无 retire 分支）。
+      // phase 2280 E05: exit publication happens in the shutdown coordinator; no live retire here.
       await failAfterAssemble({ module: 'generation_activation', phase: 'post_assemble' }, e);
       return;
     }

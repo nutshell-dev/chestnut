@@ -288,7 +288,7 @@ function coordinatorFor(options: {
     },
     driver: () => options.driver ?? null,
     generation: 'phase2257-generation',
-    retire: () => ({ kind: 'retired' }),
+    exit: async () => ({ kind: 'published' }),
     reportError: options.reportError,
     shutdownId: `shutdown-${randomTestId++}`,
   });
@@ -715,6 +715,14 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
         assembledConfig = config;
         return instances;
       },
+      childAdmission: {
+        register: async () => ({
+          kind: 'registered' as const,
+          generationId: 'shutdown-generation',
+          identityDigest: 'test-digest',
+          evidenceId: 'test-arrival',
+        }),
+      },
       auditEvents: {
         assembleFailed: 'assemble_failed',
         preRuntimeFailed: DAEMON_AUDIT_EVENTS.PRE_RUNTIME_FAILED,
@@ -754,7 +762,8 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
     expect(runtimeStop).toHaveBeenCalledTimes(1);
     expect(run).toHaveBeenCalledTimes(1);
     expect(activate).toHaveBeenCalledTimes(1);
-    expect(retire).toHaveBeenCalledTimes(1);
+    // Phase 2280 E05: the live process publishes an exit input; it never retires itself.
+    expect(retire).not.toHaveBeenCalled();
     expect(exits).toEqual([0]);
 
     const rawAudit = deps.systemFs.readSync('audit.tsv');

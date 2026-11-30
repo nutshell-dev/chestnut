@@ -16,9 +16,8 @@
  */
 
 import { createSystemAudit } from '../audit/index.js';
-import type { FileSystem } from '../fs/index.js';
 import type { ProcessManager } from './manager.js';
-import { createAgentProcessManager } from './agent-factory.js';
+import { createAgentProcessManager, type AgentProcessManagerDeps } from './agent-factory.js';
 
 /**
  * createProcessManagerForCLI
@@ -41,10 +40,7 @@ import { createAgentProcessManager } from './agent-factory.js';
  *   - 构造失败（NodeFileSystem / createSystemAudit / createAgentProcessManager 任一抛错）→ 原样上抛
  *   - 不包装；调用方（CLI 命令）通常不 catch，让错误直接打印
  */
-export function createProcessManagerForCLI(deps: {
-  fsFactory: (baseDir: string) => FileSystem;
-  baseDir: string;
-}): ProcessManager {
+export function createProcessManagerForCLI(deps: AgentProcessManagerDeps): ProcessManager {
   const baseDir = deps.baseDir;
   const fs = deps.fsFactory(baseDir);
   const systemAudit = createSystemAudit(fs, baseDir);

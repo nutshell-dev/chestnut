@@ -11,6 +11,7 @@
  * running-ownership authority; this claim only says who may advance this change.
  */
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { sameProcessRefIdentity } from '../process-exec/index.js';
 import {
   confirmOperationRecordDurable,
   digestOperationRecord,
@@ -159,7 +160,15 @@ function readAuthoritySnapshot(
 export function checkOperationAuthority(
   fs: FileSystem,
   opsDir: string,
-  expected: { readonly authority: OperationAuthority; readonly actorRef: string },
+  expected: {
+    readonly authority: OperationAuthority;
+    readonly actorRef: string;
+    /**
+     * Optional semantic identity comparison for opaque actor refs; capture-time
+     * bytes differ across two captures of the same process.
+     */
+    readonly isSameActor?: (recordedActorRef: string) => boolean;
+  },
 ): AuthorityCheck {
   const snapshot = readAuthoritySnapshot(fs, opsDir, expected.authority.sequence);
   if (snapshot.kind === 'none') {
@@ -169,9 +178,12 @@ export function checkOperationAuthority(
     };
   }
   if (snapshot.kind === 'unknown') return { kind: 'unknown', evidenceId: snapshot.evidenceId };
+  const sameActor = expected.isSameActor !== undefined
+    ? expected.isSameActor(snapshot.actorRef)
+    : snapshot.actorRef === expected.actorRef;
   if (snapshot.requestId !== expected.authority.requestId
     || snapshot.epoch !== expected.authority.epoch
-    || snapshot.actorRef !== expected.actorRef) {
+    || !sameActor) {
     return { kind: 'foreign', evidenceId: `authority:${snapshot.digest}` };
   }
   return {
@@ -388,6 +400,7 @@ export interface CompleteOperationInput {
   readonly authority: OperationAuthority;
   readonly actorRef: string;
   readonly evidenceId: string;
+  readonly isSameActor?: (recordedActorRef: string) => boolean;
 }
 
 export type CompleteOperationResult =
@@ -412,6 +425,7 @@ export function completeOperation(
   const check = checkOperationAuthority(fs, opsDir, {
     authority: input.authority,
     actorRef: input.actorRef,
+    ...(input.isSameActor !== undefined ? { isSameActor: input.isSameActor } : {}),
   });
   if (check.kind === 'unknown') return { kind: 'unknown', evidenceId: check.evidenceId };
   if (check.kind === 'foreign') return { kind: 'lost', evidenceId: check.evidenceId };
@@ -476,10 +490,13 @@ function acceptExistingCompletion(
   completionPath: string,
   input: CompleteOperationInput,
 ): CompleteOperationResult {
+  const sameActor = input.isSameActor !== undefined
+    ? input.isSameActor(record.actorRef)
+    : record.actorRef === input.actorRef;
   if (record.requestId !== input.authority.requestId
     || record.sequence !== input.authority.sequence
     || record.epoch !== input.authority.epoch
-    || record.actorRef !== input.actorRef
+    || !sameActor
     || record.evidenceId !== input.evidenceId) {
     return { kind: 'lost', evidenceId: `completion:${completionPath}` };
   }
@@ -569,7 +586,7 @@ export function takeoverOperation(
       cause: new OperationAuthorityInputError('takeover request does not match the claim'),
     };
   }
-  if (input.previousActor.actorRef !== snapshot.actorRef) {
+  if (!sameProcessRefIdentity(input.previousActor.actorRef, snapshot.actorRef)) {
     return {
       kind: 'blocked', stage: 'prepare',
       cause: new OperationAuthorityInputError('gone evidence does not name the current holder'),

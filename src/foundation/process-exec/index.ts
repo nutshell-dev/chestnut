@@ -63,6 +63,8 @@ export {
   _captureProcessRefForTest,
   decodeProcessRef,
   inspectProcessRef,
+  processRefIdentityKey,
+  sameProcessRefIdentity,
 } from './process-reference.js';
 export type {
   ProcessRef,
