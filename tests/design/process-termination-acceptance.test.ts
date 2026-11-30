@@ -424,6 +424,43 @@ function actionFile(root: string): string {
   return path.join(root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl');
 }
 
+function actionLines(root: string): string[] {
+  return fs.readFileSync(actionFile(root), 'utf8').split('\n').filter(Boolean);
+}
+
+function writeActionLines(root: string, lines: string[]): void {
+  fs.writeFileSync(actionFile(root), `${lines.join('\n')}\n`);
+}
+
+interface EncodedActionNode {
+  id?: number;
+  type?: string;
+  properties: Array<Record<string, any>>;
+}
+
+function encodedActionRecord(line: string): Record<string, any> {
+  return JSON.parse(line) as Record<string, any>;
+}
+
+function appendEncodedProperty(
+  parsed: Record<string, any>,
+  containerKey: string | null,
+  property: Record<string, any>,
+): void {
+  const root = parsed.facts[0] as EncodedActionNode;
+  const target = containerKey === null
+    ? root
+    : (root.properties.find(item => item.key === containerKey)?.descriptor.value as EncodedActionNode);
+  target.properties.push(property);
+}
+
+function danglingRefProperty(id: number): Record<string, any> {
+  return {
+    key: 'dangling', enumerable: false, configurable: true,
+    descriptor: { kind: 'data', writable: true, value: { type: 'ref', id } },
+  };
+}
+
 describe('process termination acceptance evidence', () => {
   it('composes child and evidence failures without hiding either', () => {
     expect(acceptanceExit({ childCode: 0, childSignal: null, evidenceErrors: [], verificationErrors: [] })).toBe(0);
@@ -1388,6 +1425,181 @@ describe('process termination acceptance evidence', () => {
       path: 'outside/termination-steps.jsonl',
       code: 'outside-directed-scope',
     }]);
+  });
+
+  it('D6-01 accepts encoder-produced shared, cyclic, error, symbol and scalar graphs', () => {
+    let getterCalls = 0;
+    const shared = { marker: 'shared' };
+    const cycle: Record<string, unknown> = { shared };
+    cycle.self = cycle;
+    const accessorHost: Record<string, unknown> = {};
+    Object.defineProperty(accessorHost, 'deferred', {
+      enumerable: true,
+      get() { getterCalls += 1; return 'executed'; },
+    });
+    const symbol = Symbol('owned-symbol');
+    const withSymbols = { [symbol]: shared, alias: symbol };
+    const inner = new TypeError('inner');
+    const error = new Error('outer');
+    (error as unknown as Record<string, unknown>).cause = inner;
+    const aggregate = new AggregateError([error, shared], 'bundle');
+    const encoded = encodeProcessEvidence(0, [{
+      sharedA: shared, sharedB: shared, cycle, accessorHost, withSymbols,
+      error, aggregate, bytes: Buffer.from('hello'), absent: undefined,
+      nan: Number.NaN, big: 42n, signed: -7n, sym: symbol,
+    }]);
+    const decoded = decodeEvidenceRecord(JSON.stringify(encoded)) as Record<string, any>;
+    expect(getterCalls).toBe(0);
+    expect(decoded.sharedA).toBe(decoded.sharedB);
+    expect(decoded.cycle.self).toBe(decoded.cycle);
+    expect(decoded.accessorHost.deferred).toEqual({ $type: 'accessor' });
+    expect(decoded.withSymbols['[symbol:owned-symbol]']).toBe(decoded.sharedA);
+    expect(decoded.withSymbols.alias).toBe('[symbol:owned-symbol]');
+    expect(decoded.error.$type).toBe('Error');
+    expect(decoded.error.cause.$type).toBe('TypeError');
+    expect(decoded.aggregate.$type).toBe('AggregateError');
+    expect(decoded.aggregate.errors).toContain(decoded.error);
+    expect(decoded.bytes).toEqual({ $type: 'Buffer', bytesBase64: Buffer.from('hello').toString('base64') });
+    expect(Object.prototype.hasOwnProperty.call(decoded, 'absent')).toBe(true);
+    expect(decoded.absent).toBeUndefined();
+    expect(Number.isNaN(decoded.nan)).toBe(true);
+    expect(decoded.big).toBe('42');
+    expect(decoded.signed).toBe('-7');
+    expect(decoded.sym).toBe('[symbol:owned-symbol]');
+  });
+
+  it('D6-02 rejects dangling refs at the top level and inside step/cleanup nodes', () => {
+    const cases: Array<[string, string | null]> = [
+      ['top-level', null],
+      ['step', 'step'],
+      ['cleanup', 'cleanup'],
+    ];
+    for (const [label, containerKey] of cases) {
+      const root = stageRoot();
+      const lines = actionLines(root);
+      const index = containerKey === null ? 0 : lines.findIndex(line => (
+        encodedActionRecord(line).facts[0] as EncodedActionNode
+      ).properties.some(property => property.key === containerKey));
+      expect(index, label).toBeGreaterThanOrEqual(0);
+      const parsed = encodedActionRecord(lines[index]);
+      appendEncodedProperty(parsed, containerKey, danglingRefProperty(424242));
+      lines[index] = JSON.stringify(parsed);
+      writeActionLines(root, lines);
+      const { sealed, verified } = sealAndVerify(root);
+      expect(sealed.ok, label).toBe(true);
+      expect(verified.ok, label).toBe(false);
+      const error = verified.errors.find(item => item.check === 'actions-parse');
+      expect(error?.code, label).toBe('missing_ref');
+      expect(error?.referencedId, label).toBe(424242);
+      expect(String(error?.nodePath), label).toContain('facts[0]');
+    }
+  });
+
+  it('D6-03 rejects duplicate ids, unknown tags/descriptors and non-symbol key refs', () => {
+    const duplicate = stageRoot();
+    const duplicateLines = actionLines(duplicate);
+    const duplicateParsed = encodedActionRecord(duplicateLines[0]);
+    appendEncodedProperty(duplicateParsed, null, {
+      key: 'duplicate', enumerable: false, configurable: true,
+      descriptor: {
+        kind: 'data', writable: true,
+        value: JSON.parse(JSON.stringify(duplicateParsed.facts[0])),
+      },
+    });
+    duplicateLines[0] = JSON.stringify(duplicateParsed);
+    writeActionLines(duplicate, duplicateLines);
+    const duplicateResult = sealAndVerify(duplicate);
+    expect(duplicateResult.verified.ok).toBe(false);
+    const duplicateError = duplicateResult.verified.errors.find(item => item.check === 'actions-parse');
+    expect(duplicateError?.code).toBe('duplicate_id');
+    expect(duplicateError?.nodeId).toBe(0);
+
+    const unknownTag = stageRoot();
+    const unknownLines = actionLines(unknownTag);
+    const unknownParsed = encodedActionRecord(unknownLines[0]);
+    appendEncodedProperty(unknownParsed, null, {
+      key: 'map', enumerable: false, configurable: true,
+      descriptor: { kind: 'data', writable: true, value: { type: 'Map', id: 77, properties: [] } },
+    });
+    unknownLines[0] = JSON.stringify(unknownParsed);
+    writeActionLines(unknownTag, unknownLines);
+    const unknownResult = sealAndVerify(unknownTag);
+    expect(unknownResult.verified.errors.find(item => item.check === 'actions-parse')?.code)
+      .toBe('unknown_node');
+
+    const badDescriptor = stageRoot();
+    const descriptorLines = actionLines(badDescriptor);
+    const descriptorParsed = encodedActionRecord(descriptorLines[0]);
+    descriptorParsed.facts[0].properties[0].descriptor.kind = 'mystery';
+    descriptorLines[0] = JSON.stringify(descriptorParsed);
+    writeActionLines(badDescriptor, descriptorLines);
+    const descriptorResult = sealAndVerify(badDescriptor);
+    const descriptorError = descriptorResult.verified.errors.find(item => item.check === 'actions-parse');
+    expect(descriptorError?.code).toBe('invalid_shape');
+    expect(String(descriptorError?.nodePath)).toContain('.descriptor');
+
+    const nodeKey = stageRoot();
+    const nodeKeyLines = actionLines(nodeKey);
+    const nodeKeyParsed = encodedActionRecord(nodeKeyLines[0]);
+    appendEncodedProperty(nodeKeyParsed, null, {
+      key: { type: 'ref', id: 0 }, enumerable: false, configurable: true,
+      descriptor: { kind: 'data', writable: true, value: 1 },
+    });
+    nodeKeyLines[0] = JSON.stringify(nodeKeyParsed);
+    writeActionLines(nodeKey, nodeKeyLines);
+    const nodeKeyResult = sealAndVerify(nodeKey);
+    const nodeKeyError = nodeKeyResult.verified.errors.find(item => item.check === 'actions-parse');
+    expect(nodeKeyError?.code).toBe('invalid_shape');
+    expect(nodeKeyError?.referencedId).toBe(0);
+
+    expect(() => decodeEvidenceRecord('{"version":2,"atMs":0,"facts":[null]}'))
+      .toThrow(/invalid_shape/);
+    expect(() => decodeEvidenceRecord('{"version":1,"atMs":0,"facts":[{"type":"ref","id":9}]}'))
+      .toThrow(/missing_ref/);
+  });
+
+  it('D6-04 keeps a bad stdout evidence candidate before a good terminal fact', () => {
+    const root = stageRoot();
+    const stdoutPath = path.join(root, 'directed', 'stdout.log');
+    const stdoutLines = fs.readFileSync(stdoutPath, 'utf8').split('\n').filter(Boolean);
+    const goodFinal = stdoutLines.at(-1)!;
+    const badParsed = JSON.parse(goodFinal) as Record<string, any>;
+    appendEncodedProperty(badParsed, null, danglingRefProperty(424243));
+    fs.writeFileSync(stdoutPath, `reporter: passed\n${JSON.stringify(badParsed)}\n${goodFinal}\n`);
+    syncStreamDelivery(root);
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    const error = verified.errors.find(item => item.check === 'stdout-evidence-parse');
+    expect(error).toMatchObject({
+      file: 'directed/stdout.log',
+      line: 2,
+      code: 'missing_ref',
+      referencedId: 424243,
+    });
+    expect(verified.checks.find(check => check.name === 'actions')?.ok).toBe(false);
+  });
+
+  it('D6-05 rejects the N2 case where JSONL and stdout share one damaged ref', () => {
+    const root = stageRoot();
+    const lines = actionLines(root);
+    const stepParsed = encodedActionRecord(lines[1]);
+    appendEncodedProperty(stepParsed, 'step', danglingRefProperty(5150));
+    lines[1] = JSON.stringify(stepParsed);
+    writeActionLines(root, lines);
+    const stdoutPath = path.join(root, 'directed', 'stdout.log');
+    const stdoutLines = fs.readFileSync(stdoutPath, 'utf8').split('\n').filter(Boolean);
+    const finalParsed = JSON.parse(stdoutLines.at(-1)!) as Record<string, any>;
+    appendEncodedProperty(finalParsed, null, danglingRefProperty(5150));
+    fs.writeFileSync(stdoutPath, `reporter: passed\n${JSON.stringify(finalParsed)}\n`);
+    syncStreamDelivery(root);
+    const { sealed, verified } = sealAndVerify(root);
+    expect(sealed.ok).toBe(true);
+    expect(verified.ok).toBe(false);
+    expect(verified.errors.some(
+      item => item.check === 'actions-parse' && item.code === 'missing_ref' && item.referencedId === 5150,
+    )).toBe(true);
+    expect(() => decodeEvidenceRecord(JSON.stringify(finalParsed))).toThrow(/missing_ref/);
   });
 
   it('D3-11 does not spawn tests when collection or test:run selection is invalid', async () => {

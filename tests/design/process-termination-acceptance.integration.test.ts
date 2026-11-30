@@ -154,6 +154,30 @@ describe('process termination acceptance real verify CLI', () => {
     expect(JSON.stringify(result.parsed?.diagnostics)).toContain('outside-directed-scope');
   });
 
+  it('D6-06 rejects a nested dangling evidence ref through the real CLI', () => {
+    const root = scopedRoot();
+    const action = path.join(
+      root, 'directed', 'host-temp', 'chestnut-run-fixture', 'scope', 'termination-steps.jsonl',
+    );
+    const lines = fs.readFileSync(action, 'utf8').split('\n').filter(Boolean);
+    const parsed = JSON.parse(lines[1]) as Record<string, any>;
+    const stepNode = parsed.facts[0].properties
+      .find((property: Record<string, any>) => property.key === 'step').descriptor.value;
+    stepNode.properties.push({
+      key: 'dangling', enumerable: false, configurable: true,
+      descriptor: { kind: 'data', writable: true, value: { type: 'ref', id: 990099 } },
+    });
+    lines[1] = JSON.stringify(parsed);
+    fs.writeFileSync(action, `${lines.join('\n')}\n`);
+    expect(sealRoot(root).ok).toBe(true);
+    const result = runVerify(root);
+    expect(result.status).toBe(1);
+    const serialized = JSON.stringify(result.parsed?.errors);
+    expect(serialized).toContain('missing_ref');
+    expect(serialized).toContain('990099');
+    expect(serialized).toContain('facts[0]');
+  });
+
   it('rejects recorded evidence errors through the real CLI', () => {
     const root = scopedRoot();
     const runFile = path.join(root, 'directed', 'run-result.json');
