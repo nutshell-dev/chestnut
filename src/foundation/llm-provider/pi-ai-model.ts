@@ -39,6 +39,18 @@ function reasoningEnabled(config: ProviderConfig): boolean {
     || config.reasoningEffort !== undefined;
 }
 
+/**
+ * Ordinary Responses can serialize the function-level strict field. The SDK's
+ * default remains non-strict; this capability does not request strict mode.
+ */
+function withResponsesToolContract(model: PiAi.Model<PiAi.Api>): PiAi.Model<PiAi.Api> {
+  if (model.api !== 'openai-responses') return model;
+  return {
+    ...model,
+    compat: { ...model.compat, supportsStrictMode: true },
+  };
+}
+
 export interface ResolvedPiAiModel {
   model: PiAi.Model<PiAi.Api>;
   /** 同一不可变身份同时供 endpoint、meter、guard 与 trim 消费。 */
@@ -102,7 +114,7 @@ export function resolvePiAiModel(runtime: PiAiRuntime, config: ProviderConfig): 
       api: String(model.api),
       baseUrl: model.baseUrl,
     });
-    return { model, resolution, fromCatalog: false };
+    return { model: withResponsesToolContract(model), resolution, fromCatalog: false };
   }
 
   if (identity.kind === 'catalog_model') {
@@ -134,7 +146,7 @@ export function resolvePiAiModel(runtime: PiAiRuntime, config: ProviderConfig): 
       api: String(model.api),
       baseUrl: model.baseUrl,
     });
-    return { model, resolution, fromCatalog: true };
+    return { model: withResponsesToolContract(model), resolution, fromCatalog: true };
   }
 
   // 自建 Model 路径：apiFormat 是唯一协议裁决（显式、不猜测）；catalog preset
@@ -172,5 +184,5 @@ export function resolvePiAiModel(runtime: PiAiRuntime, config: ProviderConfig): 
     api: String(model.api),
     baseUrl: model.baseUrl,
   });
-  return { model, resolution, fromCatalog: false };
+  return { model: withResponsesToolContract(model), resolution, fromCatalog: false };
 }
