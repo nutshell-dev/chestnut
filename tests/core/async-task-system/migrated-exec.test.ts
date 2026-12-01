@@ -93,6 +93,179 @@ async function assertNoRunningTasks(
   expect(await readdir(dir)).toHaveLength(0);
 }
 
+const EXEC_CLEANUP_TIMEOUT_MS = 5_000; // Bounded cleanup wait; expiry triggers explicit termination.
+
+type Settlement<T> =
+  | { kind: 'resolved'; value: T }
+  | { kind: 'rejected'; error: unknown };
+
+function observeSettlement<T>(promise: Promise<T>): Promise<Settlement<T>> {
+  return promise.then(
+    value => ({ kind: 'resolved' as const, value }),
+    error => ({ kind: 'rejected' as const, error }),
+  );
+}
+
+async function settleWithin<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timed out waiting for ${label}`)), timeoutMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+function isExpectedAbortSettlement(settlement: Settlement<ExecResult>): boolean {
+  return settlement.kind === 'rejected'
+    && settlement.error instanceof ProcessExecError
+    && settlement.error.termination?.trigger === 'abort'
+    && settlement.error.termination.status === 'gone';
+}
+
+function isTerminatedGoneSettlement(settlement: Settlement<ExecResult>): boolean {
+  return settlement.kind === 'rejected'
+    && settlement.error instanceof ProcessExecError
+    && settlement.error.termination?.status === 'gone';
+}
+
+async function runWithCleanup(
+  exercise: () => Promise<void>,
+  cleanup: (failures: unknown[]) => Promise<void>,
+): Promise<void> {
+  const failures: unknown[] = [];
+  try {
+    await exercise();
+  } catch (error) {
+    failures.push(error);
+  }
+  try {
+    await cleanup(failures);
+  } catch (error) {
+    failures.push(error);
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length > 1) throw new AggregateError(failures, 'exec test and cleanup failed');
+}
+
+interface RunInProgressCleanup {
+  parent: AbortController;
+  execSettlement: Promise<Settlement<unknown>>;
+  handle: () => ExecHandle | undefined;
+  handleSettlement: () => Promise<Settlement<ExecResult>> | undefined;
+  failures: unknown[];
+}
+
+async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> {
+  if (!input.parent.signal.aborted) {
+    try {
+      input.parent.abort(new Error('R2 cleanup: abort test-owned execution'));
+    } catch (error) {
+      input.failures.push(error);
+    }
+  }
+
+  const handle = input.handle();
+  const settlementPromise = input.handleSettlement();
+  let settlement: Settlement<ExecResult> | undefined;
+  if (settlementPromise !== undefined) {
+    try {
+      settlement = await settleWithin(settlementPromise, EXEC_CLEANUP_TIMEOUT_MS, 'handle settlement');
+    } catch (error) {
+      input.failures.push(error);
+    }
+  }
+
+  try {
+    await settleWithin(input.execSettlement, EXEC_CLEANUP_TIMEOUT_MS, 'tool execution settlement');
+  } catch (error) {
+    input.failures.push(error);
+  }
+
+  if (settlement?.kind === 'rejected' && !isExpectedAbortSettlement(settlement)) {
+    input.failures.push(settlement.error);
+  }
+
+  if (handle !== undefined && (settlement === undefined || !isExpectedAbortSettlement(settlement))) {
+    try {
+      const outcome = await handle.terminate('caller_requested');
+      if (outcome.status !== 'gone') {
+        input.failures.push(new Error(`cleanup terminate outcome=${outcome.status}`));
+      }
+      const finalSettlement = await settleWithin(
+        observeSettlement(handle.promise),
+        EXEC_CLEANUP_TIMEOUT_MS,
+        'handle settlement after terminate',
+      );
+      if (!isTerminatedGoneSettlement(finalSettlement)) {
+        input.failures.push(new Error('cleanup terminate did not produce a gone settlement'));
+      }
+    } catch (error) {
+      input.failures.push(error);
+    }
+  }
+}
+
+interface MigratedCleanup {
+  handle: () => ExecHandle | undefined;
+  handleSettlement: () => Promise<Settlement<ExecResult>> | undefined;
+  releaseFile: string;
+  runningFile: string;
+  failures: unknown[];
+}
+
+async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
+  let mustTerminate = false;
+  try {
+    await fs.writeFile(input.releaseFile, 'go', 'utf-8');
+  } catch (error) {
+    input.failures.push(error);
+    mustTerminate = true;
+  }
+
+  if (!mustTerminate) {
+    try {
+      await waitUntilGone(input.runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    } catch (error) {
+      input.failures.push(error);
+      mustTerminate = true;
+    }
+  }
+
+  if (mustTerminate) {
+    const handle = input.handle();
+    if (handle === undefined) {
+      input.failures.push(new Error('cleanup has no held handle to terminate'));
+    } else {
+      try {
+        const outcome = await handle.terminate('caller_requested');
+        if (outcome.status !== 'gone') {
+          input.failures.push(new Error(`cleanup terminate outcome=${outcome.status}`));
+        }
+      } catch (error) {
+        input.failures.push(error);
+      }
+    }
+  }
+
+  const settlementPromise = input.handleSettlement();
+  if (settlementPromise !== undefined) {
+    try {
+      const settlement = await settleWithin(settlementPromise, EXEC_CLEANUP_TIMEOUT_MS, 'migrated handle settlement');
+      if (settlement.kind === 'rejected' && !isTerminatedGoneSettlement(settlement)) {
+        input.failures.push(settlement.error);
+      }
+    } catch (error) {
+      input.failures.push(error);
+    }
+  }
+}
+
 function makeMockAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
   const audit: AuditLog = {
@@ -687,12 +860,17 @@ describe('createAsyncExecWrapper', () => {
     const reason = new Error('cancel-before-migration');
     const entered = deferred();
     let proxySignal: AbortSignal | undefined;
+    let heldHandle: ExecHandle | undefined;
+    let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async (args, ctx) => {
         proxySignal = ctx.signal;
+        const handle = await execWithHandle(args, ctx);
+        heldHandle = handle;
+        handleSettlement = observeSettlement(handle.promise);
         entered.resolve();
-        return execWithHandle(args, ctx);
+        return handle;
       },
       softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
     });
@@ -702,28 +880,55 @@ describe('createAsyncExecWrapper', () => {
     const execPromise = tool.execute({
       command: 'while [ ! -f release-before-migration ]; do sleep 0.01; done',
     }, ctx);
-    await entered.promise;
-    await waitForRunningTaskFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
-    controller.abort(reason);
+    const execSettlement = observeSettlement(execPromise);
 
-    const result = await execPromise;
-    expect(proxySignal?.reason).toBe(reason);
-    expect(result.success).toBe(false);
-    expect(result.content).toMatch(/aborted/i);
-    const termEvents = auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_MIGRATED_EXEC_TERMINATION);
-    expect(termEvents).toHaveLength(1);
-    expect(termEvents[0]).toContain('trigger=abort');
-    expect(termEvents[0]).toContain('context=caller_abort');
-    expect(termEvents[0].some(c => c === 'status=gone')).toBe(true);
+    await runWithCleanup(async () => {
+      const first = await settleWithin(Promise.race([
+        entered.promise.then(() => ({ kind: 'entered' as const })),
+        execSettlement,
+      ]), EXEC_CLEANUP_TIMEOUT_MS, 'factory entry or early settlement');
+      if (first.kind !== 'entered') {
+        if (first.kind === 'rejected') throw first.error;
+        throw new Error('execution resolved before the factory entered');
+      }
+
+      await waitForRunningTaskFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
+      controller.abort(reason);
+
+      const resultSettlement = await execSettlement;
+      if (resultSettlement.kind === 'rejected') throw resultSettlement.error;
+      const result = resultSettlement.value;
+      expect(proxySignal?.reason).toBe(reason);
+      expect(result.success).toBe(false);
+      expect(result.content).toMatch(/aborted/i);
+      const termEvents = auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_MIGRATED_EXEC_TERMINATION);
+      expect(termEvents).toHaveLength(1);
+      expect(termEvents[0]).toContain('trigger=abort');
+      expect(termEvents[0]).toContain('context=caller_abort');
+      expect(termEvents[0].some(c => c === 'status=gone')).toBe(true);
+    }, async failures => {
+      await cleanupRunInProgress({
+        parent: controller,
+        execSettlement,
+        handle: () => heldHandle,
+        handleSettlement: () => handleSettlement,
+        failures,
+      });
+    });
   });
 
   it('should not kill process when original signal aborts after migration', async () => {
     let proxySignal: AbortSignal | undefined;
+    let heldHandle: ExecHandle | undefined;
+    let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => {
+      execWithHandle: async (args, ctx) => {
         proxySignal = ctx.signal;
-        return execWithHandle(args, ctx);
+        const handle = await execWithHandle(args, ctx);
+        heldHandle = handle;
+        handleSettlement = observeSettlement(handle.promise);
+        return handle;
       },
       softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
     });
@@ -732,37 +937,363 @@ describe('createAsyncExecWrapper', () => {
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
 
     const releaseFile = path.join(tmpDir, 'release-abort-survive');
-    const result = await tool.execute({
-      command: 'while [ ! -f release-abort-survive ]; do sleep 0.01; done; echo survived',
-    }, ctx);
-    expect(result.success).toBe(true);
-    expect(result.content).toMatch(/Execution moved to async\. Task:/);
+    let runningFile: string | undefined;
+    await runWithCleanup(async () => {
+      const result = await tool.execute({
+        command: 'while [ ! -f release-abort-survive ]; do sleep 0.01; done; echo survived',
+      }, ctx);
+      expect(result.success).toBe(true);
+      expect(result.content).toMatch(/Execution moved to async\. Task:/);
 
-    const shortId = result.metadata?.taskId as string;
-    const fullId = result.metadata?.fullTaskId as string;
-    const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
-    const task = JSON.parse(await fs.readFile(runningFile, 'utf-8'));
-    // phase 1269 Step E: v1 execution-group identity replaces migratedPid.
-    const pid = task.migratedExecution.leaderPid as number;
-    expect(pid).toBeGreaterThan(0);
+      const fullId = result.metadata?.fullTaskId as string;
+      runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
+      const task = JSON.parse(await fs.readFile(runningFile, 'utf-8'));
+      // phase 1269 Step E: v1 execution-group identity replaces migratedPid.
+      const pid = task.migratedExecution.leaderPid as number;
+      expect(pid).toBeGreaterThan(0);
 
-    // Abort the original turn signal after migration with an explicit reason.
-    const reason = new Error('parent cancelled after migration');
-    controller.abort(reason);
-    await sleepMs(POST_ABORT_SURVIVAL_OBSERVATION_MS);
+      // Abort the original turn signal after migration with an explicit reason.
+      const reason = new Error('parent cancelled after migration');
+      controller.abort(reason);
+      await sleepMs(POST_ABORT_SURVIVAL_OBSERVATION_MS);
 
-    // The proxy was detached from the parent, so the reason never reaches it and
-    // the process must still be alive because we detached the proxy signal.
-    expect(proxySignal?.aborted).toBe(false);
-    expect(isAlive(pid)).toBe(true);
+      // The proxy was detached from the parent, so the reason never reaches it and
+      // the process must still be alive because we detached the proxy signal.
+      expect(proxySignal?.aborted).toBe(false);
+      expect(isAlive(pid)).toBe(true);
 
-    // Wait for the process to finish naturally and the background chain to deliver output.
-    await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      // Wait for the process to finish naturally and the background chain to deliver output.
+      await fs.writeFile(releaseFile, 'go', 'utf-8');
+      await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
 
-    const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
-    const output = await fs.readFile(resultFile, 'utf-8');
-    expect(output).toContain('survived');
+      const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
+      const output = await fs.readFile(resultFile, 'utf-8');
+      expect(output).toContain('survived');
+    }, async failures => {
+      await cleanupMigratedExecution({
+        handle: () => heldHandle,
+        handleSettlement: () => handleSettlement,
+        releaseFile,
+        runningFile: runningFile ?? path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, 'missing-running-task.json'),
+        failures,
+      });
+    });
+  });
+
+  describe('Phase 2275 R2: failure exits settle owned execution', () => {
+    it('waits for the held handle settlement before cleanup returns', async () => {
+      const failures: unknown[] = [];
+      const expectedAbort = new ProcessExecError({
+        message: 'aborted',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
+      });
+      let resolveSettlement!: (settlement: Settlement<ExecResult>) => void;
+      const settlementPromise = new Promise<Settlement<ExecResult>>(resolve => {
+        resolveSettlement = resolve;
+      });
+      const terminate = vi.fn();
+      const handle = { promise: Promise.resolve({} as ExecResult), terminate } as unknown as ExecHandle;
+      let completed = false;
+
+      const cleanup = cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
+        handle: () => handle,
+        handleSettlement: () => settlementPromise,
+        failures,
+      }).then(() => { completed = true; });
+
+      await sleepMs(20);
+      expect(completed).toBe(false);
+      resolveSettlement({ kind: 'rejected', error: expectedAbort });
+      await cleanup;
+
+      expect(completed).toBe(true);
+      expect(failures).toEqual([]);
+      expect(terminate).not.toHaveBeenCalled();
+    });
+
+    it('collects an unexpected settlement and a termination failure', async () => {
+      const failures: unknown[] = [];
+      const settlementError = new Error('unexpected handle rejection');
+      const terminationError = new Error('cleanup terminate failed');
+      let rejectSettlement!: (settlement: Settlement<ExecResult>) => void;
+      const settlementPromise = new Promise<Settlement<ExecResult>>(resolve => {
+        rejectSettlement = resolve;
+      });
+      const handle = {
+        promise: Promise.resolve({} as ExecResult),
+        terminate: vi.fn(async () => { throw terminationError; }),
+      } as unknown as ExecHandle;
+
+      const cleanup = cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
+        handle: () => handle,
+        handleSettlement: () => settlementPromise,
+        failures,
+      });
+      rejectSettlement({ kind: 'rejected', error: settlementError });
+      await cleanup;
+
+      expect(failures).toContain(settlementError);
+      expect(failures).toContain(terminationError);
+    });
+
+    it('preserves a factory rejection without a handle and does not fabricate termination', async () => {
+      const spawnError = new Error('factory rejected before handle');
+      const tool = system.createAsyncExecWrapper({
+        execWithHandle: async () => { throw spawnError; },
+        softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
+      });
+      const controller = new AbortController();
+      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+      const execSettlement = observeSettlement(tool.execute({ command: 'true' }, ctx));
+
+      await expect(runWithCleanup(async () => {
+        const settlement = await execSettlement;
+        if (settlement.kind === 'rejected') throw settlement.error;
+        throw new Error('expected the factory rejection');
+      }, async failures => {
+        await cleanupRunInProgress({
+          parent: controller,
+          execSettlement,
+          handle: () => undefined,
+          handleSettlement: () => undefined,
+          failures,
+        });
+      })).rejects.toBe(spawnError);
+    });
+
+    it('aborts and settles a real execution when the running-file wait fails', async () => {
+      const ioError = Object.assign(new Error('EIO: injected running-dir read'), { code: 'EIO' });
+      const entered = deferred();
+      let proxySignal: AbortSignal | undefined;
+      let heldHandle: ExecHandle | undefined;
+      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
+      const execWithHandle = createExecWithHandle();
+      const tool = system.createAsyncExecWrapper({
+        execWithHandle: async (args, ctx) => {
+          proxySignal = ctx.signal;
+          const handle = await execWithHandle(args, ctx);
+          heldHandle = handle;
+          handleSettlement = observeSettlement(handle.promise);
+          entered.resolve();
+          return handle;
+        },
+        softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      });
+      const controller = new AbortController();
+      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+      const execSettlement = observeSettlement(tool.execute({
+        command: 'while [ ! -f release-r2-wait-failure ]; do sleep 0.01; done',
+      }, ctx));
+
+      try {
+        await entered.promise;
+        const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(ioError);
+        try {
+          await expect(runWithCleanup(async () => {
+            await waitForRunningTaskFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
+          }, async failures => {
+            await cleanupRunInProgress({
+              parent: controller,
+              execSettlement,
+              handle: () => heldHandle,
+              handleSettlement: () => handleSettlement,
+              failures,
+            });
+          })).rejects.toBe(ioError);
+        } finally {
+          spy.mockRestore();
+        }
+
+        expect(controller.signal.aborted).toBe(true);
+        expect(proxySignal?.reason).toBeInstanceOf(Error);
+        const settlement = await settleWithin(
+          handleSettlement!,
+          EXEC_CLEANUP_TIMEOUT_MS,
+          'handle settlement after wait failure',
+        );
+        expect(isExpectedAbortSettlement(settlement)).toBe(true);
+        const identity = heldHandle?.identity;
+        expect(identity).toBeDefined();
+        expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
+      } finally {
+        if (!controller.signal.aborted) controller.abort(new Error('R2 fault-test outer cleanup'));
+        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
+      }
+    });
+
+    it('aborts and settles when a pre-cancel assertion fails', async () => {
+      const entered = deferred();
+      let heldHandle: ExecHandle | undefined;
+      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
+      const execWithHandle = createExecWithHandle();
+      const tool = system.createAsyncExecWrapper({
+        execWithHandle: async (args, ctx) => {
+          const handle = await execWithHandle(args, ctx);
+          heldHandle = handle;
+          handleSettlement = observeSettlement(handle.promise);
+          entered.resolve();
+          return handle;
+        },
+        softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      });
+      const controller = new AbortController();
+      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+      const execSettlement = observeSettlement(tool.execute({
+        command: 'while [ ! -f release-r2-pre-cancel-failure ]; do sleep 0.01; done',
+      }, ctx));
+
+      try {
+        await entered.promise;
+        const originalError = new Error('R2 pre-cancel assertion failed');
+        await expect(runWithCleanup(async () => {
+          throw originalError;
+        }, async failures => {
+          await cleanupRunInProgress({
+            parent: controller,
+            execSettlement,
+            handle: () => heldHandle,
+            handleSettlement: () => handleSettlement,
+            failures,
+          });
+        })).rejects.toBe(originalError);
+
+        expect(controller.signal.aborted).toBe(true);
+        const settlement = await settleWithin(
+          handleSettlement!,
+          EXEC_CLEANUP_TIMEOUT_MS,
+          'pre-cancel failure handle settlement',
+        );
+        expect(isExpectedAbortSettlement(settlement)).toBe(true);
+        const identity = heldHandle?.identity;
+        expect(identity).toBeDefined();
+        expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
+      } finally {
+        if (!controller.signal.aborted) controller.abort(new Error('R2 pre-cancel outer cleanup'));
+        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
+      }
+    });
+
+    it('releases and waits for natural completion when a post-handoff assertion fails', async () => {
+      let heldHandle: ExecHandle | undefined;
+      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
+      const execWithHandle = createExecWithHandle();
+      const tool = system.createAsyncExecWrapper({
+        execWithHandle: async (args, ctx) => {
+          const handle = await execWithHandle(args, ctx);
+          heldHandle = handle;
+          handleSettlement = observeSettlement(handle.promise);
+          return handle;
+        },
+        softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
+      });
+      const controller = new AbortController();
+      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+      const releaseFile = path.join(tmpDir, 'release-r2-post-handoff-failure');
+
+      try {
+        const result = await tool.execute({
+          command: 'while [ ! -f release-r2-post-handoff-failure ]; do sleep 0.01; done; echo survived',
+        }, ctx);
+        expect(result.success).toBe(true);
+        const fullId = result.metadata?.fullTaskId as string;
+        const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
+        const originalError = new Error('R2 post-handoff assertion failed');
+
+        const caught = await runWithCleanup(async () => {
+          throw originalError;
+        }, async failures => {
+          await cleanupMigratedExecution({
+            handle: () => heldHandle,
+            handleSettlement: () => handleSettlement,
+            releaseFile,
+            runningFile,
+            failures,
+          });
+        }).then(() => undefined, error => error);
+
+        expect(caught).toBe(originalError);
+        const settlement = await settleWithin(
+          handleSettlement!,
+          EXEC_CLEANUP_TIMEOUT_MS,
+          'natural completion handle settlement',
+        );
+        expect(settlement.kind).toBe('resolved');
+        const identity = heldHandle?.identity;
+        expect(identity).toBeDefined();
+        expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
+        const output = await fs.readFile(
+          path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt'),
+          'utf-8',
+        );
+        expect(output).toContain('survived');
+      } finally {
+        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
+      }
+    });
+
+    it('terminates a migrated execution and preserves both errors when release fails', async () => {
+      let heldHandle: ExecHandle | undefined;
+      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
+      const execWithHandle = createExecWithHandle();
+      const tool = system.createAsyncExecWrapper({
+        execWithHandle: async (args, ctx) => {
+          const handle = await execWithHandle(args, ctx);
+          heldHandle = handle;
+          handleSettlement = observeSettlement(handle.promise);
+          return handle;
+        },
+        softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
+      });
+      const controller = new AbortController();
+      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+      const releaseFile = path.join(tmpDir, 'release-r2-write-failure');
+      await fs.mkdir(releaseFile, { recursive: true });
+
+      try {
+        const result = await tool.execute({
+          command: 'while [ ! -f release-r2-write-failure ]; do sleep 0.01; done; echo survived',
+        }, ctx);
+        expect(result.success).toBe(true);
+        const fullId = result.metadata?.fullTaskId as string;
+        const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
+        const originalError = new Error('R2 post-handoff assertion failed');
+
+        const caught = await runWithCleanup(async () => {
+          throw originalError;
+        }, async failures => {
+          await cleanupMigratedExecution({
+            handle: () => heldHandle,
+            handleSettlement: () => handleSettlement,
+            releaseFile,
+            runningFile,
+            failures,
+          });
+        }).then(() => undefined, error => error);
+
+        expect(caught).toBeInstanceOf(AggregateError);
+        const aggregated = (caught as AggregateError).errors;
+        expect(aggregated).toContain(originalError);
+        expect(aggregated.some(error => (error as NodeJS.ErrnoException).code === 'EISDIR')).toBe(true);
+
+        const settlement = await settleWithin(
+          handleSettlement!,
+          EXEC_CLEANUP_TIMEOUT_MS,
+          'terminated migrated handle settlement',
+        );
+        expect(isTerminatedGoneSettlement(settlement)).toBe(true);
+        const identity = heldHandle?.identity;
+        expect(identity).toBeDefined();
+        expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
+      } finally {
+        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
+      }
+    });
   });
 
   it('should still kill process when signal aborts before migration', async () => {
