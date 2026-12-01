@@ -723,7 +723,7 @@ export class RetrospectiveStore {
         `reason=${formatErr(e)}`,
       );
       // If move failed because target appeared concurrently, report busy.
-      if (await this.fs.exists(dispatchingPath).catch(() => false)) {
+      if (await this._existsAfterFailure(dispatchingPath, e)) {
         return 'busy';
       }
       throw e;
@@ -783,7 +783,7 @@ export class RetrospectiveStore {
       } catch (e) {
         if (isFileNotFound(e)) {
           // winner 已落位同一事实 → 收敛成功
-          if (await this.fs.exists(submittedPath).catch(() => false)) {
+          if (await this._existsAfterFailure(submittedPath, e)) {
             this.audit.write(
               RETRO_AUDIT_EVENTS.RETRO_DISPATCH_SUBMITTED,
               `contractId=${contractId}`,
@@ -792,7 +792,7 @@ export class RetrospectiveStore {
             return 'already_submitted';
           }
           // dispatching 仍在 → winner 在途/瞬态 → 重试一次；否则落到 fail-closed
-          if (attempt === 0 && (await this.fs.exists(dispatchingPath).catch(() => false))) {
+          if (attempt === 0 && (await this._existsAfterFailure(dispatchingPath, e))) {
             continue;
           }
           const notFoundError = new Error(
@@ -889,7 +889,7 @@ export class RetrospectiveStore {
     try {
       await this.fs.move(dispatchingPath, retiredPath);
     } catch (err) {
-      if (await this.fs.exists(retiredPath).catch(() => false)) {
+      if (await this._existsAfterFailure(retiredPath, err)) {
         return { kind: 'already_retired', outcomePath };
       }
       throw err;
@@ -1017,6 +1017,23 @@ export class RetrospectiveStore {
       return cmp !== 0 ? cmp : a.contract_id.localeCompare(b.contract_id);
     });
     return items;
+  }
+
+  /**
+   * Phase 2290 Step C: move 失败后的收敛重查。查询本身再失败时，两个原始对象
+   * 都不得被替换或丢弃；当前最终消费者只展开 message/cause，所以 message 必须
+   * 显式包含 operation、query path 与两次 formatErr。
+   */
+  private async _existsAfterFailure(path: string, operationError: unknown): Promise<boolean> {
+    try {
+      return await this.fs.exists(path);
+    } catch (queryError) {
+      throw new AggregateError(
+        [operationError, queryError],
+        `Retrospective reconciliation failed: operation=${formatErr(operationError)}; ` +
+        `exists path=${path}: ${formatErr(queryError)}`,
+      );
+    }
   }
 
   private async _findAnyRow(contractId: ContractId): Promise<RowLocation | null> {
