@@ -6,6 +6,11 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
+import {
+  confirmExistingRecordDurability,
+  requireDurableRecordWrite,
+  ExecutionRecordDurabilityError,
+} from './execution-durability.js';
 import type { OwnedExecutionInputStore } from './execution-input-store.js';
 import { clearLLMWait, loadLLMWait } from './llm-wait-state.js';
 import {
@@ -93,8 +98,20 @@ export async function persistTaskExecutionLink(fs: FileSystem, task: SubAgentTas
   if (identity.runId !== task.id || identity.resultDir !== resultDir(task)) {
     throw new TaskExecutionConsumptionError('observation_unavailable', `execution owner returned a different identity for ${task.id}`);
   }
+  const location = { kind: 'execution_link' as const, path: linkPath(task.id as FullTaskId) };
+  const current = await readLink(fs, task);
+  if (current && current.runId === identity.runId
+      && current.resultDir === identity.resultDir && current.attemptId === identity.attemptId) {
+    // A visible identical link is only reusable after file + parent confirmation;
+    // it must never be rewritten just because it can be read.
+    confirmExistingRecordDurability(fs, location);
+    return;
+  }
   const link: TaskExecutionLink = { schema_version: 1, ...identity };
-  await fs.writeAtomic(linkPath(task.id as FullTaskId), JSON.stringify(link, null, 2));
+  requireDurableRecordWrite(
+    location,
+    await fs.writeAtomic(location.path, JSON.stringify(link, null, 2)),
+  );
 }
 
 function stoppedReceipt(state: TaskExecutionState): TaskStopReceipt {
@@ -207,16 +224,20 @@ async function acquireReference(
   }
 
   if (link && resumeIntent) {
-    if (!waitIdentity || waitIdentity.attemptId !== link.attemptId
-      || waitIdentity.runId !== link.runId || waitIdentity.resultDir !== link.resultDir) {
+    // The wait names the predecessor that actually produced the waiting fact. A
+    // crash after link replacement can leave a newer link beside the old wait;
+    // that is not an identity conflict. Validate the wait's own identity against
+    // this task and let the owner attach the same successor idempotently.
+    if (!waitIdentity || waitIdentity.attemptId.length === 0
+      || waitIdentity.runId !== task.id || waitIdentity.resultDir !== resultDir(task)) {
       throw new TaskExecutionConsumptionError('resume_identity_missing', `waiting task ${task.id} has no matching previous execution identity`);
     }
-    // resume is explicit and idempotent by previousAttemptId. Clearing the intent
-    // before replacing the link makes a crash recover by open(latest), never start.
-    const ref = await execution.resume({ ...request, previousAttemptId: link.attemptId });
+    const ref = await execution.resume({ ...request, previousAttemptId: waitIdentity.attemptId });
     deps.onReference?.(ref);
-    await clearLLMWait(fs, resultDir(task));
+    // Link first: a crash before wait cleanup must recover by the new link while
+    // the old wait remains a valid predecessor identity.
     await persistTaskExecutionLink(fs, task, ref.identity);
+    await clearLLMWait(fs, resultDir(task));
     return ref;
   }
   if (resumeIntent) {
@@ -237,6 +258,10 @@ async function acquireReference(
     await persistTaskExecutionLink(fs, task, ref.identity);
     return ref;
   } catch (startOrLinkError) {
+    // A record that committed but was not confirmed is not a reason to re-enter
+    // the owner in the same catch: the first link write or its confirmation has
+    // already failed. Restart/retry must confirm the link or open the owner.
+    if (startOrLinkError instanceof ExecutionRecordDurabilityError) throw startOrLinkError;
     // start() may have acquired a real attempt before this process failed to return
     // or persist its link. Re-open the deterministic location instead of starting
     // a second loop or reporting a fictitious task failure.

@@ -47,7 +47,7 @@ function makeDeps(task: SubAgentTask, failure?: Error) {
     fs: {
       ensureDir: vi.fn().mockResolvedValue(undefined),
       ensureDirSync: vi.fn(),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
       appendSync: vi.fn(),
       read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       exists: vi.fn().mockResolvedValue(false),

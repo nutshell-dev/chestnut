@@ -40,6 +40,7 @@ import {
   persistExecutionResumeIntent,
 } from '../../../src/core/async-task-system/execution-resume-intent.js';
 import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-system/execution-durability.js';
+import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const roots: string[] = [];
@@ -801,3 +802,335 @@ describe('Phase 2286 Step B execution-record durability', () => {
   });
 });
 
+function linkPath(h: StubHarness): string {
+  return `${h.resultDir}/${EXECUTION_LINK_FILE}`;
+}
+
+async function writeExistingLink(h: StubHarness, attemptId = 'attempt-1'): Promise<string> {
+  const path = linkPath(h);
+  await h.fs.writeAtomic(path, JSON.stringify({
+    schema_version: 1,
+    runId: h.task.id,
+    resultDir: h.resultDir,
+    attemptId,
+  }, null, 2));
+  return path;
+}
+
+async function writeExistingWait(h: StubHarness, attemptId = 'attempt-1'): Promise<string> {
+  const path = `${h.resultDir}/${LLM_WAIT_FILE}`;
+  await h.fs.writeAtomic(path, JSON.stringify({
+    schema_version: 1,
+    orchestrator_instance: 'claw-process',
+    nextProbeAt: 1,
+    recordedAt: 1,
+    expiresAt: 9_999_999_999_999,
+    reason: 'shared LLM dependency',
+    execution: { runId: h.task.id, resultDir: h.resultDir, attemptId },
+    resumeIntent: { target: 'pending', decidedAt: 2 },
+  }, null, 2));
+  return path;
+}
+
+function attachedExecutionStub(h: StubHarness): TaskExecutionPort {
+  const identity: TaskExecutionIdentity = {
+    runId: h.task.id, resultDir: h.resultDir, attemptId: 'attempt-1',
+  };
+  const outcome: TaskSourceOutcome = {
+    identity, kind: 'completed', content: 'attached result', recovery: 'none',
+  };
+  const view = { identity, sequence: 1, state: 'settled' as const, outcome };
+  return {
+    start: vi.fn(),
+    resume: vi.fn(),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity,
+      view,
+      ref: {
+        identity,
+        read: async () => view,
+        observe: () => () => {},
+      },
+      owner: 'settled' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'attached fixture' })),
+  } as TaskExecutionPort;
+}
+
+function startupExecutionStub(h: StubHarness): TaskExecutionPort {
+  const identity: TaskExecutionIdentity = {
+    runId: h.task.id, resultDir: h.resultDir, attemptId: 'attempt-1',
+  };
+  const view = { identity, sequence: 1, state: 'running' as const };
+  return {
+    start: vi.fn(),
+    resume: vi.fn(),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity,
+      view,
+      ref: {
+        identity,
+        read: async () => view,
+        observe: () => () => {},
+      },
+      owner: 'alive' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'startup fixture' })),
+  } as TaskExecutionPort;
+}
+
+describe('Phase 2286 Step C execution-link durability and cleanup order', () => {
+  it.each([
+    'committed_platform_limited',
+    'committed_durability_unknown',
+  ] as const)('RL01: a %s execution-context link keeps the intent and retries without a new start', async kind => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (recordPath.endsWith(EXECUTION_LINK_FILE)) {
+        await originalWrite(recordPath, content);
+        return committedReceipt(kind, recordPath);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+    const start = vi.mocked(execution.start);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+    expect(start).not.toHaveBeenCalled();
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(resume.mock.calls[1][0]).toMatchObject({ previousAttemptId: 'attempt-1' });
+    expect(start).not.toHaveBeenCalled();
+    expect(await h.fs.exists(intentPath)).toBe(false);
+  });
+
+  it('RL02: link failure preserves both intents; a confirmed link clears them in order', async () => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const waitPath = await writeExistingWait(h);
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    let failLink = true;
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (failLink && recordPath.endsWith(EXECUTION_LINK_FILE)) {
+        failLink = false;
+        await originalWrite(recordPath, content);
+        return committedReceipt('committed_durability_unknown', recordPath);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(await h.fs.exists(waitPath)).toBe(true);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(await h.fs.exists(intentPath)).toBe(false);
+    expect(await h.fs.exists(waitPath)).toBe(false);
+  });
+
+  it('RL02: conflicting intents never resume or delete either record', async () => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const waitPath = await writeExistingWait(h, 'attempt-2');
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toMatchObject({ code: 'execution_resume_intent_conflict' });
+    expect(resume).not.toHaveBeenCalled();
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(await h.fs.exists(waitPath)).toBe(true);
+  });
+
+  it('RL03: a retained successor link and old wait reconnect the same predecessor without starting', async () => {
+    const h = await stubHarness();
+    await writeExistingLink(h, 'attempt-1');
+    const waitPath = await writeExistingWait(h, 'attempt-1');
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    let failLink = true;
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (failLink && recordPath.endsWith(EXECUTION_LINK_FILE)) {
+        failLink = false;
+        await originalWrite(recordPath, content);
+        return committedReceipt('committed_platform_limited', recordPath);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+    const start = vi.mocked(execution.start);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(await h.fs.exists(waitPath)).toBe(true);
+    expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(resume.mock.calls[1][0]).toMatchObject({ previousAttemptId: 'attempt-1' });
+    expect(start).not.toHaveBeenCalled();
+    expect(await h.fs.exists(waitPath)).toBe(false);
+  });
+
+  it('RL04: wait cleanup failure after link success leaves the old wait; restart reconnects the successor', async () => {
+    const h = await stubHarness();
+    await writeExistingLink(h, 'attempt-1');
+    const waitPath = await writeExistingWait(h, 'attempt-1');
+    const originalDelete = h.fs.delete.bind(h.fs);
+    let failCleanup = true;
+    vi.spyOn(h.fs, 'delete').mockImplementation(async recordPath => {
+      if (failCleanup && recordPath.endsWith(LLM_WAIT_FILE)) {
+        failCleanup = false;
+        throw fsSyncError(recordPath, 'EIO', 5);
+      }
+      return originalDelete(recordPath);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+    const start = vi.mocked(execution.start);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toThrow('injected fsync failure');
+    expect(await h.fs.exists(waitPath)).toBe(true);
+    expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(resume.mock.calls[1][0]).toMatchObject({ previousAttemptId: 'attempt-1' });
+    expect(start).not.toHaveBeenCalled();
+    expect(await h.fs.exists(waitPath)).toBe(false);
+  });
+
+  it('RL05: intent cleanup failure after durable link keeps the link and converges on retry', async () => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const originalDelete = h.fs.delete.bind(h.fs);
+    let failCleanup = true;
+    vi.spyOn(h.fs, 'delete').mockImplementation(async recordPath => {
+      if (failCleanup && recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        failCleanup = false;
+        throw fsSyncError(recordPath, 'EIO', 5);
+      }
+      return originalDelete(recordPath);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toThrow('injected fsync failure');
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(await h.fs.exists(intentPath)).toBe(false);
+  });
+
+  it('RL06: ordinary attach confirmation failure preserves onReference and retries by open', async () => {
+    const h = await stubHarness();
+    await writeExistingLink(h, 'attempt-1');
+    let failSync = true;
+    vi.spyOn(h.fs, 'syncSync').mockImplementation(syncPath => {
+      if (failSync && syncPath.endsWith(EXECUTION_LINK_FILE)) {
+        failSync = false;
+        throw fsSyncError(syncPath);
+      }
+    });
+    const execution = attachedExecutionStub(h);
+    const onReference = vi.fn();
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(onReference).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(execution.start)).not.toHaveBeenCalled();
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(execution.start)).not.toHaveBeenCalled();
+    expect(onReference).toHaveBeenCalledTimes(2);
+  });
+
+  it('RL07: start/link recovery preserves both original errors in an AggregateError', async () => {
+    const h = await stubHarness();
+    const startError = new Error('start failed');
+    const openError = new Error('open failed');
+    const execution = {
+      start: vi.fn().mockRejectedValue(startError),
+      open: vi.fn().mockRejectedValue(openError),
+      resume: vi.fn(),
+      inspectRecoveryReadiness: vi.fn(),
+    } as unknown as TaskExecutionPort;
+
+    const error = await consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    }).catch(cause => cause);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual([startError, openError]);
+  });
+
+  it('RL06/startup: an unconfirmed link does not migrate a running task', async () => {
+    const h = await stubHarness();
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    let failLink = true;
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (failLink && recordPath.endsWith(EXECUTION_LINK_FILE)) {
+        failLink = false;
+        await originalWrite(recordPath, content);
+        return committedReceipt('committed_durability_unknown', recordPath);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const aw = audit();
+
+    await recoverTasks(recoveryDeps(h, aw, startupExecutionStub(h)));
+
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    const failure = vi.mocked(aw.write).mock.calls
+      .map(args => args.join(' '))
+      .find(event => event.includes('context=recover_running'));
+    expect(failure).toContain('"recordKind":"execution_link"');
+    expect(failure).toContain('"stage":"write_receipt"');
+    expect(failure).toContain('"receiptKind":"committed_durability_unknown"');
+
+    await recoverTasks(recoveryDeps(h, audit(), startupExecutionStub(h)));
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(false);
+  });
+});
