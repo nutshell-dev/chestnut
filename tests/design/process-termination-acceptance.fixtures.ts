@@ -222,12 +222,14 @@ function writeArchiveFile(archiveDir: string, relative: string, content: string)
 }
 
 /** One complete synthetic fixture archive/report/delivery for workspace verify tests. */
-export function writeWorkspaceFixtureEvidence(root: string): void {
+export function writeWorkspaceFixtureEvidence(root: string, recordedRoot = root): void {
   const evidenceDir = path.join(root, 'workspace', 'fixtures');
+  const recordedEvidenceDir = path.join(recordedRoot, 'workspace', 'fixtures');
   fs.mkdirSync(evidenceDir, { recursive: true });
   for (const expected of WORKSPACE_FIXTURE_CASES) {
     const fixtureId = `${expected.id}-fixture`;
     const archiveDir = path.join(evidenceDir, fixtureId);
+    const recordedArchiveDir = path.join(recordedEvidenceDir, fixtureId);
     const refCount = expected.id === 'T01-T26-V05' ? 2 : 1;
     const refs = Array.from({ length: refCount }, (_value, index) => `fixture-ref-${expected.id}-${index}`);
     const actions = [];
@@ -399,15 +401,15 @@ export function writeWorkspaceFixtureEvidence(root: string): void {
       closedAt: '2026-11-29T00:00:01.000Z',
       targets,
       archive: 'durable',
-      archiveDir,
+      archiveDir: recordedArchiveDir,
       retention: 'ok',
       removedSource: true,
       errors: [],
     });
     const delivery = [
-      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'archive', target: { kind: 'workspace', root: archiveDir }, outcome: 'durable' },
-      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'retention', target: { kind: 'workspace', root: archiveDir }, outcome: 'ok' },
-      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'remove_source', target: { kind: 'workspace', root: archiveDir }, outcome: 'removed' },
+      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'archive', target: { kind: 'workspace', root: recordedArchiveDir }, outcome: 'durable' },
+      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'retention', target: { kind: 'workspace', root: recordedArchiveDir }, outcome: 'ok' },
+      { recordedAt: '2026-11-29T00:00:00.000Z', action: 'remove_source', target: { kind: 'workspace', root: recordedArchiveDir }, outcome: 'removed' },
     ];
     fs.writeFileSync(
       path.join(evidenceDir, `${fixtureId}-delivery.jsonl`),

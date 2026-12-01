@@ -6,6 +6,9 @@ import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   DIRECTED_FILES,
+  WORKSPACE_FILES,
+  WORKSPACE_ISOLATION_JOB,
+  WORKSPACE_PROJECT,
   archiveRoot,
   runSuite,
   sealRoot,
@@ -27,7 +30,9 @@ import {
   readJsonFile,
   refreshFilesManifestEntry,
   shaOf,
+  workspaceReport,
   writeJsonFile,
+  writeWorkspaceFixtureEvidence,
 } from './process-termination-acceptance.fixtures.js';
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
@@ -107,14 +112,29 @@ function finalizeScopedRoots(failed: boolean, failureErrors?: unknown): void {
   }
 }
 
-function makeFakeNodeBin(): string {
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function makeFakeNodeBin(samplePath?: string): string {
   const bin = scopedDir('acceptance-node-bin-').dir;
   const fakeNode = path.join(bin, 'node');
-  fs.writeFileSync(fakeNode, [
-    '#!/usr/bin/env bash',
-    `if [ "\${1:-}" = "--input-type=module" ]; then exec "${process.execPath}" "$@"; fi`,
+  const workspaceDispatch = samplePath === undefined ? [
     'printf "fake-node %s\\n" "$*"',
     'exit "${FAKE_WORKSPACE_EXIT:-0}"',
+  ] : [
+    'if [ "$#" -eq 6 ] && [ "$1" = "scripts/process-termination-acceptance.mjs" ] \\',
+    '  && [ "$2" = "run" ] && [ "$3" = "--suite" ] && [ "$4" = "workspace" ] \\',
+    '  && [ "$5" = "--out" ]; then',
+    `  exec ${shellQuote(process.execPath)} ${shellQuote(WORKER)} --workspace-stage ${shellQuote(samplePath)} --out "$6"`,
+    'fi',
+    'printf "unexpected fake-node invocation: %s\\n" "$*" >&2',
+    'exit 97',
+  ];
+  fs.writeFileSync(fakeNode, [
+    '#!/usr/bin/env bash',
+    `if [ "\${1:-}" = "--input-type=module" ]; then exec ${shellQuote(process.execPath)} "$@"; fi`,
+    ...workspaceDispatch,
     '',
   ].join('\n'));
   fs.chmodSync(fakeNode, 0o755);
@@ -215,6 +235,71 @@ function workerSample(
   return { ...base, ...overrides };
 }
 
+type WorkerFixtureFile = { relativePath: string; base64: string };
+
+type WorkspaceCall = {
+  command: string;
+  args: string[];
+  workspaceEnv: { isolationJob: string; evidenceDir: string; keepTestTmp: string | null };
+};
+
+function fixtureFiles(root: string): WorkerFixtureFile[] {
+  const files: WorkerFixtureFile[] = [];
+  const visit = (relative: string): void => {
+    for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+      const child = relative === '' ? entry.name : `${relative}/${entry.name}`;
+      const full = path.join(root, child);
+      const stat = fs.lstatSync(full);
+      if (stat.isDirectory()) visit(child);
+      else if (stat.isFile()) {
+        files.push({ relativePath: child, base64: fs.readFileSync(full).toString('base64') });
+      } else {
+        throw new Error(`workspace sample contains a non-regular file: ${child}`);
+      }
+    }
+  };
+  visit('');
+  return files;
+}
+
+function workspaceWorkerSample(
+  root: string,
+  cwd: string,
+  platform: 'linux' | 'darwin',
+  overrides: Record<string, unknown>,
+) {
+  const sampleDir = scopedDir("acceptance-workspace-sample-' ").dir;
+  writeWorkspaceFixtureEvidence(sampleDir, root);
+  const fixtureRoot = path.join(sampleDir, 'workspace', 'fixtures');
+  const callsPath = path.join(sampleDir, 'calls.json');
+  const generatedFixtureFiles = fixtureFiles(fixtureRoot);
+  const omittedFixture = overrides.omitFixtureFile;
+  if (typeof omittedFixture === 'string'
+    && !generatedFixtureFiles.some(file => file.relativePath === omittedFixture)) {
+    throw new Error(`workspace sample has no fixture to omit: ${omittedFixture}`);
+  }
+  const sample = {
+    suite: 'workspace',
+    acceptanceModuleUrl: pathToFileURL(SCRIPT).href,
+    cwd,
+    context: baseContext(platform),
+    source: { head: TEST_SHA, tree: TEST_TREE, trackedStatus: '', errors: [] },
+    scopeFiles: WORKSPACE_FILES.map(file => ({ file: `${cwd}/${file}`, projectName: WORKSPACE_PROJECT })),
+    report: subCwd(workspaceReport(
+      'passed', typeof overrides.missingWorkspaceCase === 'string' ? overrides.missingWorkspaceCase : undefined,
+    ), cwd),
+    fixtureFiles: generatedFixtureFiles.filter(file => file.relativePath !== omittedFixture),
+    callsPath,
+    childExitCode: 0,
+    stdoutText: 'workspace stdout\n',
+    stderrText: 'workspace stderr\n',
+    ...overrides,
+  };
+  const samplePath = path.join(sampleDir, 'sample.json');
+  fs.writeFileSync(samplePath, JSON.stringify(sample));
+  return { samplePath, callsPath: sample.callsPath as string };
+}
+
 function workerSpawn(samplePath: string, calls: Array<{ args: string[] }>) {
   return (command: string, args: string[], options: Record<string, unknown>) => {
     calls.push({ args });
@@ -222,18 +307,24 @@ function workerSpawn(samplePath: string, calls: Array<{ args: string[] }>) {
   };
 }
 
-function runStages(root: string, transport: string): void {
+function runStages(root: string, transport: string, samplePath: string, expectedWorkspaceExit = 0) {
   const bin = makeFakeBin();
-  expect(initStage(root, transport, ciEnv(bin)).status).toBe(0);
+  const nodeBin = makeFakeNodeBin(samplePath);
+  const env = ciEnv([nodeBin, bin].join(path.delimiter));
+  expect(initStage(root, transport, env).status).toBe(0);
   for (const stage of ['install', 'build', 'static', 'tooling']) {
-    const result = runCi(stage, root, ciEnv(bin));
+    const result = runCi(stage, root, env);
     expect(result.status, `${stage}: ${result.stderr}`).toBe(0);
   }
+  const workspace = runCi('workspace', root, env);
+  expect(workspace.status, `workspace: ${workspace.stdout}\n${workspace.stderr}`).toBe(expectedWorkspaceExit);
+  return workspace;
 }
 
 interface RoundtripOptions {
   platform?: 'linux' | 'darwin';
-  overrides?: { directed?: Record<string, unknown>; full?: Record<string, unknown> };
+  overrides?: { directed?: Record<string, unknown>; workspace?: Record<string, unknown>; full?: Record<string, unknown> };
+  expectedWorkspaceExit?: number;
   mutateBeforeSeal?: (root: string) => void;
 }
 
@@ -241,9 +332,30 @@ async function buildRoundtrip(options: RoundtripOptions = {}) {
   const platform = options.platform ?? 'linux';
   const root = scopedDir('acceptance-worker-root-').dir;
   const stageTransport = scopedDir('acceptance-worker-stage-transport-').dir;
-  runStages(root, stageTransport);
   const cwd = roundtripCwd();
   const records = actionRecords();
+  const workspaceSample = workspaceWorkerSample(root, cwd, platform, options.overrides?.workspace ?? {});
+  const workspaceStage = runStages(
+    root, stageTransport, workspaceSample.samplePath, options.expectedWorkspaceExit ?? 0,
+  );
+  expect(fs.existsSync(workspaceSample.callsPath)).toBe(true);
+  const workspaceCalls = readJsonFile(workspaceSample.callsPath) as WorkspaceCall[];
+  expect(workspaceCalls).toHaveLength(2);
+  expect(workspaceCalls[0].args).toContain('list');
+  expect(workspaceCalls[1].args).toContain('run');
+  for (const call of workspaceCalls) {
+    expect(call.command).toBe('pnpm');
+    expect(call.args).toContain(`--project=${WORKSPACE_PROJECT}`);
+    expect(WORKSPACE_FILES.every(file => call.args.includes(file))).toBe(true);
+    expect(call.workspaceEnv).toEqual({
+      isolationJob: WORKSPACE_ISOLATION_JOB,
+      evidenceDir: path.join(root, 'workspace', 'fixtures'),
+      keepTestTmp: null,
+    });
+  }
+  const workspaceResult = readJsonFile(path.join(root, 'workspace', 'run-result.json')) as Record<string, any>;
+  expect(workspaceResult.testRun).toBeNull();
+
   const suites: Array<'directed' | 'full'> = platform === 'linux' ? ['directed', 'full'] : ['directed'];
   for (const suite of suites) {
     const sample = workerSample(suite, cwd, records, options.overrides?.[suite] ?? {});
@@ -265,10 +377,10 @@ async function buildRoundtrip(options: RoundtripOptions = {}) {
     expect(calls, `${platform} ${suite} calls`).toHaveLength(2);
     expect(calls[0].args, `${platform} ${suite} scope`).toContain('list');
     expect(result.state).toBe('finished');
-    expect(result.testRun === null, `${suite} testRun`).toBe(suite === 'directed');
+    expect(result.testRun === null, `${suite} testRun`).toBe(suite !== 'full');
   }
   options.mutateBeforeSeal?.(root);
-  return { root, cwd, platform };
+  return { root, cwd, platform, workspaceCalls, workspaceStage };
 }
 
 function assertTarMembers(tarPath: string, safeEntries: Array<Record<string, any>>): void {
@@ -921,9 +1033,11 @@ describe('process termination acceptance real verify CLI', () => {
     expect(() => finalizeScopedRoots(false)).toThrow('completion registration failed');
   });
 
-  it('D10-01 completes the Linux worker roundtrip and verifies after relocation', async () => {
+  it('D10-01 completes the Linux directed/workspace/full roundtrip and verifies after relocation', async () => {
     const { root } = await buildRoundtrip({ platform: 'linux' });
     expect(fs.existsSync(path.join(root, 'full', 'package-before.json'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'workspace', 'report.json'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'workspace', 'fixtures', 'T18-fixture', 'fixture-manifest.json'))).toBe(true);
     expect(sealRoot(root).ok).toBe(true);
     const verified = runVerify(root);
     expect(verified.status, JSON.stringify(verified.parsed?.errors)).toBe(0);
@@ -934,9 +1048,11 @@ describe('process termination acceptance real verify CLI', () => {
     expect(relocated.parsed?.ok).toBe(true);
   });
 
-  it('D10-02 completes the macOS worker roundtrip with directed only', async () => {
+  it('D10-02 completes the macOS directed/workspace roundtrip without full', async () => {
     const { root } = await buildRoundtrip({ platform: 'darwin' });
     expect(fs.existsSync(path.join(root, 'full'))).toBe(false);
+    expect(fs.existsSync(path.join(root, 'workspace', 'report.json'))).toBe(true);
+    expect(fs.existsSync(path.join(root, 'workspace', 'fixtures', 'T18-fixture', 'fixture-manifest.json'))).toBe(true);
     expect(sealRoot(root).ok).toBe(true);
     const verified = runVerify(root, { platform: 'macOS' });
     expect(verified.status, verified.stderr).toBe(0);
@@ -944,6 +1060,104 @@ describe('process termination acceptance real verify CLI', () => {
     const { relocated } = archiveExtractVerify(root, 'macOS');
     expect(relocated.status, relocated.stderr).toBe(0);
     expect(relocated.parsed?.ok).toBe(true);
+  });
+
+  it('2287 D04 propagates a workspace child failure through shell and final verify', async () => {
+    const { root, workspaceStage } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { workspace: { childExitCode: 7, stderrText: 'controlled workspace child failure\n' } },
+      expectedWorkspaceExit: 1,
+    });
+    expect(workspaceStage.status).toBe(1);
+    expect(fs.readFileSync(path.join(root, 'workspace.log'), 'utf8')).toContain('controlled workspace child failure');
+    expect(fs.readFileSync(path.join(root, 'workspace.exit-code'), 'utf8').trim()).toBe('1');
+    const run = readJsonFile(path.join(root, 'workspace', 'run-result.json')) as Record<string, any>;
+    expect(run.childCode).toBe(7);
+    const status = readJsonFile(path.join(root, 'stage-status.json')) as Record<string, any>;
+    expect(status.stages.workspace.commands[0].childExitCode).toBe(1);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('child exit');
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('workspace command 0 exit codes');
+  });
+
+  it('2287 D05 rejects a self-declared success with a missing required workspace case', async () => {
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { workspace: { missingWorkspaceCase: 'T18' } },
+    });
+    const report = readJsonFile(path.join(root, 'workspace', 'report.json')) as Record<string, any>;
+    expect(report.success).toBe(true);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('required case T18');
+  });
+
+  it('2287 D05 rejects a zero-exit worker that omits a fixture original', async () => {
+    const { root } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { workspace: { omitFixtureFile: 'T18-fixture/files/process-actions.jsonl' } },
+    });
+    const run = readJsonFile(path.join(root, 'workspace', 'run-result.json')) as Record<string, any>;
+    expect(run.childCode).toBe(0);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('action ledger unreadable');
+  });
+
+  it('2287 D06 preserves a real fixture writer failure without fabricating success', async () => {
+    const { root, workspaceStage } = await buildRoundtrip({
+      platform: 'linux',
+      overrides: { workspace: { fixtureFiles: [
+        { relativePath: 'collision', base64: Buffer.from('first').toString('base64') },
+        { relativePath: 'collision/child', base64: Buffer.from('second').toString('base64') },
+      ] } },
+      expectedWorkspaceExit: 1,
+    });
+    expect(workspaceStage.status).toBe(1);
+    expect(fs.readFileSync(path.join(root, 'workspace', 'stderr.log'), 'utf8')).toContain('EEXIST');
+    const run = readJsonFile(path.join(root, 'workspace', 'run-result.json')) as Record<string, any>;
+    expect(run.childCode).toBe(1);
+    expect(run.state).toBe('finished');
+    const sealed = sealRoot(root);
+    expect(sealed.ok).toBe(false);
+    expect(JSON.stringify(sealed.errors)).toContain('report.json');
+    expect(runVerify(root).status).toBe(1);
+  });
+
+  it('2287 D06 rejects wrong project, wrong job and missing evidence env in real workers', () => {
+    const root = scopedDir('acceptance-worker-invalid-workspace-').dir;
+    const cwd = roundtripCwd();
+    const { samplePath } = workspaceWorkerSample(root, cwd, 'linux', {});
+    const evidenceDir = path.join(root, 'workspace', 'fixtures');
+    fs.mkdirSync(evidenceDir, { recursive: true });
+    const output = path.join(root, 'workspace', 'report.json');
+    const runWorker = (project: string, job?: string, evidence?: string) => spawnSync(
+      process.execPath,
+      [WORKER, samplePath, 'run', `--project=${project}`, `--outputFile.json=${output}`],
+      {
+        env: {
+          ...process.env,
+          CHESTNUT_ISOLATION_JOB: job,
+          CHESTNUT_TEST_EVIDENCE_DIR: evidence,
+        },
+        encoding: 'utf8',
+        timeout: VERIFY_TIMEOUT_MS,
+      },
+    );
+    const wrongProject = runWorker('fast', WORKSPACE_ISOLATION_JOB, evidenceDir);
+    expect(wrongProject.status).toBe(1);
+    expect(wrongProject.stderr).toContain(`requires project ${WORKSPACE_PROJECT}`);
+    const wrongJob = runWorker(WORKSPACE_PROJECT, 'wrong-job', evidenceDir);
+    expect(wrongJob.status).toBe(1);
+    expect(wrongJob.stderr).toContain('requires isolation job');
+    const noEvidence = runWorker(WORKSPACE_PROJECT, WORKSPACE_ISOLATION_JOB);
+    expect(noEvidence.status).toBe(1);
+    expect(noEvidence.stderr).toContain('requires CHESTNUT_TEST_EVIDENCE_DIR');
+    expect(fs.existsSync(output)).toBe(false);
   });
 
   it('D10-03 keeps failing after relocation when directed is missing', async () => {
