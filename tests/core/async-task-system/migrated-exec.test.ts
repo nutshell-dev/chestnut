@@ -171,14 +171,8 @@ async function terminateAndObserveHandle(
       timeoutMs,
       'handle settlement after terminate',
     );
-    if (!isTestInitiatedGoneSettlement(finalSettlement)) {
-      if (finalSettlement.kind === 'rejected') {
-        retainFailure(failures, finalSettlement.error);
-      } else {
-        retainFailure(failures, new Error('cleanup terminate did not produce a gone settlement', {
-          cause: finalSettlement,
-        }));
-      }
+    if (finalSettlement.kind === 'rejected' && !isTestInitiatedGoneSettlement(finalSettlement)) {
+      retainFailure(failures, finalSettlement.error);
     }
   } catch (error) {
     retainFailure(failures, error);
@@ -303,6 +297,53 @@ async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
       if (settlement.kind === 'rejected' && !isTestInitiatedGoneSettlement(settlement)) {
         retainFailure(input.failures, settlement.error);
       }
+    } catch (error) {
+      retainFailure(input.failures, error);
+    }
+  }
+}
+
+interface OwnedExecutionFallback {
+  parent?: AbortController;
+  abortReason?: Error;
+  execSettlement?: Promise<Settlement<unknown>>;
+  handle: () => ExecHandle | undefined;
+  handleSettlement: () => Promise<Settlement<ExecResult>> | undefined;
+  failures: unknown[];
+  cleanupTimeoutMs?: number;
+}
+
+async function cleanupOwnedExecutionFallback(input: OwnedExecutionFallback): Promise<void> {
+  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  if (input.parent !== undefined && !input.parent.signal.aborted) {
+    try {
+      input.parent.abort(input.abortReason);
+    } catch (error) {
+      retainFailure(input.failures, error);
+    }
+  }
+
+  const handle = input.handle();
+  if (handle !== undefined) {
+    await terminateAndObserveHandle(handle, input.failures, timeoutMs);
+  }
+
+  const settlementPromise = input.handleSettlement();
+  if (settlementPromise !== undefined) {
+    try {
+      const settlement = await settleWithin(settlementPromise, timeoutMs, 'fallback handle settlement');
+      if (settlement.kind === 'rejected' && !isTestInitiatedGoneSettlement(settlement)) {
+        retainFailure(input.failures, settlement.error);
+      }
+    } catch (error) {
+      retainFailure(input.failures, error);
+    }
+  }
+
+  if (input.execSettlement !== undefined) {
+    try {
+      const settlement = await settleWithin(input.execSettlement, timeoutMs, 'fallback tool execution settlement');
+      if (settlement.kind === 'rejected') retainFailure(input.failures, settlement.error);
     } catch (error) {
       retainFailure(input.failures, error);
     }
@@ -1155,7 +1196,7 @@ describe('createAsyncExecWrapper', () => {
         command: 'while [ ! -f release-r2-wait-failure ]; do sleep 0.01; done',
       }, ctx));
 
-      try {
+      await runWithCleanup(async () => {
         await entered.promise;
         const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(ioError);
         try {
@@ -1185,10 +1226,16 @@ describe('createAsyncExecWrapper', () => {
         const identity = heldHandle?.identity;
         expect(identity).toBeDefined();
         expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
-      } finally {
-        if (!controller.signal.aborted) controller.abort(new Error('R2 fault-test outer cleanup'));
-        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
-      }
+      }, async failures => {
+        await cleanupOwnedExecutionFallback({
+          parent: controller,
+          abortReason: new Error('R2 fault-test outer cleanup'),
+          execSettlement,
+          handle: () => heldHandle,
+          handleSettlement: () => handleSettlement,
+          failures,
+        });
+      });
     });
 
     it('aborts and settles when a pre-cancel assertion fails', async () => {
@@ -1212,7 +1259,7 @@ describe('createAsyncExecWrapper', () => {
         command: 'while [ ! -f release-r2-pre-cancel-failure ]; do sleep 0.01; done',
       }, ctx));
 
-      try {
+      await runWithCleanup(async () => {
         await entered.promise;
         const originalError = new Error('R2 pre-cancel assertion failed');
         await expect(runWithCleanup(async () => {
@@ -1237,10 +1284,16 @@ describe('createAsyncExecWrapper', () => {
         const identity = heldHandle?.identity;
         expect(identity).toBeDefined();
         expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
-      } finally {
-        if (!controller.signal.aborted) controller.abort(new Error('R2 pre-cancel outer cleanup'));
-        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
-      }
+      }, async failures => {
+        await cleanupOwnedExecutionFallback({
+          parent: controller,
+          abortReason: new Error('R2 pre-cancel outer cleanup'),
+          execSettlement,
+          handle: () => heldHandle,
+          handleSettlement: () => handleSettlement,
+          failures,
+        });
+      });
     });
 
     it('releases and waits for natural completion when a post-handoff assertion fails', async () => {
@@ -1260,7 +1313,7 @@ describe('createAsyncExecWrapper', () => {
       const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
       const releaseFile = path.join(tmpDir, 'release-r2-post-handoff-failure');
 
-      try {
+      await runWithCleanup(async () => {
         const result = await tool.execute({
           command: 'while [ ! -f release-r2-post-handoff-failure ]; do sleep 0.01; done; echo survived',
         }, ctx);
@@ -1296,9 +1349,13 @@ describe('createAsyncExecWrapper', () => {
           'utf-8',
         );
         expect(output).toContain('survived');
-      } finally {
-        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
-      }
+      }, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => heldHandle,
+          handleSettlement: () => handleSettlement,
+          failures,
+        });
+      });
     });
 
     it('terminates a migrated execution and preserves both errors when release fails', async () => {
@@ -1319,7 +1376,7 @@ describe('createAsyncExecWrapper', () => {
       const releaseFile = path.join(tmpDir, 'release-r2-write-failure');
       await fs.mkdir(releaseFile, { recursive: true });
 
-      try {
+      await runWithCleanup(async () => {
         const result = await tool.execute({
           command: 'while [ ! -f release-r2-write-failure ]; do sleep 0.01; done; echo survived',
         }, ctx);
@@ -1354,9 +1411,13 @@ describe('createAsyncExecWrapper', () => {
         const identity = heldHandle?.identity;
         expect(identity).toBeDefined();
         expect(isProcessGroupAlive(identity!.processGroupId)).toBe(false);
-      } finally {
-        if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
-      }
+      }, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => heldHandle,
+          handleSettlement: () => handleSettlement,
+          failures,
+        });
+      });
     });
 
     it('Phase 2285 B: preserves exercise and tagged tool rejection objects', async () => {
@@ -1658,6 +1719,140 @@ describe('createAsyncExecWrapper', () => {
       } finally {
         spy.mockRestore();
       }
+    });
+
+    it('Phase 2285 D: rethrows a lone fallback termination rejection by identity', async () => {
+      const stopError = new Error('fallback terminate rejected');
+      const expectedGone = new ProcessExecError({
+        message: 'terminated',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
+      });
+      const handlePromise = Promise.reject(expectedGone);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => { throw stopError; }),
+      } as unknown as ExecHandle;
+      const handleSettlement = observeSettlement(handlePromise);
+
+      await expect(runWithCleanup(async () => {}, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => handle,
+          handleSettlement: () => handleSettlement,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      })).rejects.toBe(stopError);
+      expect(handle.terminate).toHaveBeenCalledTimes(1);
+    });
+
+    it('Phase 2285 D: aggregates the exercise and fallback rejection without replacement', async () => {
+      const primary = new Error('primary assertion failed');
+      const stopError = new Error('fallback terminate rejected with primary');
+      const expectedGone = new ProcessExecError({
+        message: 'terminated',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
+      });
+      const handlePromise = Promise.reject(expectedGone);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => { throw stopError; }),
+      } as unknown as ExecHandle;
+      const handleSettlement = observeSettlement(handlePromise);
+      const caught = await runWithCleanup(async () => {
+        throw primary;
+      }, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => handle,
+          handleSettlement: () => handleSettlement,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([primary, stopError]);
+    });
+
+    it('Phase 2285 D: preserves a complete non-gone fallback outcome', async () => {
+      const outcome = {
+        status: 'still_alive',
+        identity: { leaderPid: 42, processGroupId: 42 },
+        trigger: 'caller_requested',
+        termSent: true,
+        killSent: true,
+        checkedAt: 'controlled',
+        evidence: { controlled: 'fallback' },
+      };
+      const handle = {
+        promise: Promise.resolve({} as ExecResult),
+        terminate: vi.fn(async () => outcome),
+      } as unknown as ExecHandle;
+      const caught = await runWithCleanup(async () => {}, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => handle,
+          handleSettlement: () => observeSettlement(handle.promise),
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+
+      expect(caught).toBeInstanceOf(Error);
+      expect((caught as Error).cause).toBe(outcome);
+      expect(((caught as Error).cause as typeof outcome).identity).toEqual(outcome.identity);
+      expect(((caught as Error).cause as typeof outcome).evidence).toBe(outcome.evidence);
+    });
+
+    it('Phase 2285 D: accepts a gone outcome and resolved handle without extra failure', async () => {
+      const handle = {
+        promise: Promise.resolve({} as ExecResult),
+        terminate: vi.fn(async () => ({ status: 'gone' })),
+      } as unknown as ExecHandle;
+
+      await expect(runWithCleanup(async () => {}, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => handle,
+          handleSettlement: () => observeSettlement(handle.promise),
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      })).resolves.toBeUndefined();
+      expect(handle.terminate).toHaveBeenCalledTimes(1);
+    });
+
+    it('Phase 2285 D: observes the original settlement after fallback termination rejects', async () => {
+      const stopError = new Error('fallback terminate failed before settlement');
+      const rawError = new Error('raw handle rejection after failed fallback');
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      let observed = false;
+      const handleSettlement = observeSettlement(handlePromise).then(settlement => {
+        observed = true;
+        return settlement;
+      });
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          rejectHandle(rawError);
+          throw stopError;
+        }),
+      } as unknown as ExecHandle;
+      const caught = await runWithCleanup(async () => {}, async failures => {
+        await cleanupOwnedExecutionFallback({
+          handle: () => handle,
+          handleSettlement: () => handleSettlement,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([stopError, rawError]);
+      expect(observed).toBe(true);
+      expect(handle.terminate).toHaveBeenCalledTimes(1);
     });
   });
 
