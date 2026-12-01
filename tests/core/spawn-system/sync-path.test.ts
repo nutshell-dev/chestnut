@@ -22,8 +22,21 @@ import { makeAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import type { LLMOrchestrator } from '../../../src/foundation/llm-orchestrator/index.js';
-import { DONE_TOOL_NAME } from '../../../src/core/subagent/index.js';
-import { completedOutcome, executionIdentity, executionRef, terminalFailure } from './execution-fixtures.js';
+import {
+  DONE_TOOL_NAME,
+  projectSubagentResult,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+} from '../../../src/core/subagent/index.js';
+import { runSpawnSync } from '../../../src/core/spawn-system/system.js';
+import {
+  completedOutcome,
+  contextFailure,
+  executionIdentity,
+  executionRef,
+  terminalFailure,
+} from './execution-fixtures.js';
 import { createMockTaskSystem } from '../../helpers/task-system.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
@@ -264,6 +277,108 @@ describe('spawn tool sync path (phase 766)', () => {
       expect(result.success).toBe(false);
       expect(result.error).toBe('spawn_sync_failed');
       expect(result.content).toContain('LLM not available');
+    });
+  });
+
+  describe('execution-context delivery (phase 2286 Step E)', () => {
+    function completeContext(content: string, cause: unknown): void {
+      mockStartSubagent.mockImplementation(async request => {
+        const identity = executionIdentity(request);
+        return executionRef(identity, Promise.resolve(contextFailure(identity, content, cause)));
+      });
+    }
+
+    it.each([
+      ['M02', SUBAGENT_EXECUTION_CONTEXT_MESSAGE],
+      ['M03', SUBAGENT_RECOVERY_BLOCKED_MESSAGE],
+    ] as const)('runner delivers %s verbatim while keeping the original outcome metadata', async (_label, content) => {
+      const cause = Object.assign(new Error('owner admission diagnostic'), {
+        code: 'scope_mismatch', stage: 'input_admission', errno: 22,
+      });
+      completeContext(content, cause);
+
+      const result = await testSpawnTool.execute({ intent: 'context failure', async: false }, baseCtx);
+
+      expect(result.success).toBe(false);
+      expect(result.content).toBe(content);
+      expect(result.content).not.toContain('[chestnut spawn]');
+      expect(result.content).not.toContain('outcome.json');
+      expect(result.error).toBe('spawn_sync_failed');
+      expect(result.metadata).toMatchObject({
+        execution: { attemptId: 'spawn-attempt-test' },
+        outcomeKind: 'failed',
+        cause,
+        executionRecovery: 'execution_context',
+        executionEvidenceRef: expect.any(String),
+        degraded: [{ stage: 'outcome', artifact: 'outcome.json', error: 'injected diagnostic' }],
+        executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+        executionArtifacts: [{ kind: 'outcome', path: expect.any(String) }],
+      });
+      const failure = audit.events.find(event => event[0] === 'spawn_sync_failed');
+      expect(failure?.join(' ')).toContain('runId=');
+      expect(failure?.join(' ')).toContain('attemptId=spawn-attempt-test');
+      expect(failure?.join(' ')).toContain('recovery=execution_context');
+      expect(failure?.join(' ')).toContain('evidenceRef=');
+    });
+
+    it.each([
+      ['M02', SUBAGENT_EXECUTION_CONTEXT_MESSAGE],
+      ['M03', SUBAGENT_RECOVERY_BLOCKED_MESSAGE],
+    ] as const)('compatibility projection delivers %s verbatim and retains the owner identity', async (_label, content) => {
+      const cause = Object.assign(new Error('compat owner diagnostic'), {
+        code: 'subject_mismatch', stage: 'input_admission', errno: 5,
+      });
+      const result = await runSpawnSync({
+        intent: 'compat context failure',
+        timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        systemPrompt: 'phase 2286 spawn compat',
+        ctx: baseCtx,
+        runSubagent: async () => {
+          const identity = {
+            runId: 'compat-context-run',
+            resultDir: 'tasks/sync/spawn/compat-context-run',
+            attemptId: 'compat-attempt-1',
+          };
+          const ref = executionRef(identity, Promise.resolve(contextFailure(identity, content, cause)));
+          return projectSubagentResult(await ref.completion);
+        },
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.content).toBe(content);
+      expect(result.content).not.toContain('[chestnut spawn]');
+      expect(result.error).toBe('spawn_sync_failed');
+      expect(result.metadata).toMatchObject({
+        execution: { runId: 'compat-context-run', attemptId: 'compat-attempt-1' },
+        outcomeKind: 'failed',
+        cause,
+        executionRecovery: 'execution_context',
+        executionEvidenceRef: expect.any(String),
+        executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+      });
+    });
+
+    it('keeps the pre-acceptance M01 message and error for a parent without access', async () => {
+      const noAccessCtx = new ExecContextImpl({
+        clawId: 'test-claw',
+        clawDir: tempDir,
+        syncDir: path.join(tempDir, 'tasks', 'sync'),
+        profile: 'full',
+        fs,
+        auditWriter: audit.audit,
+        llm: makeLLM(),
+        registry: makeRegistry(),
+      });
+
+      const result = await runSpawnSync({
+        intent: 'no access', timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        systemPrompt: 'phase 2286 spawn m01', ctx: noAccessCtx,
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.content).toBe(SUBAGENT_ACCESS_ADMISSION_MESSAGE);
+      expect(result.error).toBe('subagent_access_binding');
+      expect(mockStartSubagent).not.toHaveBeenCalled();
     });
   });
 

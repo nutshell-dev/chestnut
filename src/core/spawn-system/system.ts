@@ -17,6 +17,7 @@ import {
   prepareSubagentInput,
   projectSubagentResult,
   runSubagent as defaultRunSubagent,
+  SubagentExecutionContextError,
   type SubagentExecutionIdentity,
   type SubagentExecutionRef,
   type SubagentFinalOutcome,
@@ -84,19 +85,44 @@ export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResul
   let identity: SubagentExecutionIdentity | undefined;
 
   const fail = (cause: unknown): ToolResult => {
+    const contextOutcome = final?.recovery === 'execution_context' && final.kind !== 'completed'
+      ? final
+      : cause instanceof SubagentExecutionContextError ? cause.outcome : undefined;
     const errMsg = formatErr(cause);
     // phase 708: raw id/errMsg 加 key= prefix
-    opts.ctx.auditWriter?.write(SPAWN_AUDIT_EVENTS.SYNC_FAILED, `spawnId=${id}`, `error=${errMsg}`);
+    opts.ctx.auditWriter?.write(
+      SPAWN_AUDIT_EVENTS.SYNC_FAILED,
+      `spawnId=${id}`,
+      `error=${errMsg}`,
+      ...(contextOutcome ? [
+        `runId=${contextOutcome.identity.runId}`,
+        `attemptId=${contextOutcome.identity.attemptId}`,
+        `recovery=${contextOutcome.recovery}`,
+        ...(contextOutcome.evidenceRef !== undefined
+          ? [`evidenceRef=${opts.ctx.auditWriter.preview(contextOutcome.evidenceRef)}`]
+          : []),
+      ] : []),
+    );
     return {
       success: false,
-      content: `[chestnut spawn] sync execution failed: ${errMsg}`,
+      content: contextOutcome ? contextOutcome.content : `[chestnut spawn] sync execution failed: ${errMsg}`,
       error: 'spawn_sync_failed',
       metadata: {
         spawnId: id,
         sync: true,
         ...(identity !== undefined ? { execution: identity } : {}),
-        cause,
+        cause: contextOutcome ? contextOutcome.cause : cause,
         ...(final !== undefined ? { outcomeKind: final.kind, degraded: final.degraded } : {}),
+        ...(contextOutcome ? {
+          execution: contextOutcome.identity,
+          outcomeKind: contextOutcome.kind,
+          cause: contextOutcome.cause,
+          executionRecovery: contextOutcome.recovery,
+          executionEvidenceRef: contextOutcome.evidenceRef,
+          degraded: contextOutcome.degraded,
+          executionPersistence: contextOutcome.persistence,
+          executionArtifacts: contextOutcome.artifacts,
+        } : {}),
       },
     };
   };

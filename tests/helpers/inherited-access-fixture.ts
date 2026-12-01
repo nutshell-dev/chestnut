@@ -22,6 +22,8 @@ import {
 import { prepareSubagentInput, type SubagentInputDeclaration } from '../../src/core/subagent/index.js';
 import { runChildProcess } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { beginRetentionScope, type RetentionScope } from '../utils/resource-retention.js';
+import { getRunRoot } from '../utils/run-root.js';
 import { TEST_CLI_PROCESS_TIMEOUT_MS } from './test-timeouts.js';
 
 const CLI_ENTRY = path.resolve('dist/cli.js');
@@ -149,6 +151,7 @@ export interface ExecutionObservation {
   readonly resultPath: string;
   readonly input: Record<string, unknown>;
   readonly outcome?: Record<string, unknown>;
+  readonly outcomePath?: string;
   readonly messagesText: string;
 }
 
@@ -174,12 +177,16 @@ function scanExecutions(clawDir: string): ExecutionObservation[] {
       const resultPath = path.dirname(executionDir);
       const attemptsDir = path.join(executionDir, 'attempts');
       let outcome: Record<string, unknown> | undefined;
+      let outcomePath: string | undefined;
       if (existsSync(attemptsDir)) {
         const outcomes = readdirSync(attemptsDir, { recursive: true, withFileTypes: true })
           .filter(candidate => candidate.isFile() && candidate.name === 'outcome.json')
           .map(candidate => path.join(candidate.parentPath, candidate.name))
           .sort();
-        if (outcomes.length > 0) outcome = readJson(outcomes.at(-1)!);
+        if (outcomes.length > 0) {
+          outcomePath = outcomes.at(-1)!;
+          outcome = readJson(outcomePath);
+        }
       }
       const messagesPath = path.join(resultPath, 'messages.json');
       observations.push({
@@ -191,6 +198,7 @@ function scanExecutions(clawDir: string): ExecutionObservation[] {
         resultPath,
         input,
         ...(outcome ? { outcome } : {}),
+        ...(outcomePath ? { outcomePath } : {}),
         messagesText: existsSync(messagesPath) ? readFileSync(messagesPath, 'utf8') : '',
       });
     } catch {
@@ -238,11 +246,12 @@ export class InheritedAccessFixture {
   private readonly evidence: Array<Record<string, unknown>> = [];
   private preserve = false;
   private disposed = false;
+  private retentionScope?: RetentionScope;
 
   private constructor(workspace: string) {
     this.workspace = workspace;
     this.chestnutRoot = path.join(workspace, '.chestnut');
-    this.evidenceDir = path.join(workspace, '.phase2284-evidence');
+    this.evidenceDir = path.join(workspace, '.phase2286-evidence');
     mkdirSync(this.evidenceDir, { recursive: true });
     onTestFailed(() => {
       this.preserve = true;
@@ -276,7 +285,7 @@ export class InheritedAccessFixture {
     }
     const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
     writeFileSync(path.join(this.evidenceDir, 'run.json'), JSON.stringify({
-      phase: '2284-step-g', sha, node: process.version, cli: CLI_ENTRY,
+      phase: '2286-step-g', sha, node: process.version, cli: CLI_ENTRY,
       chestnutRoot: this.chestnutRoot, fixedSupplier: FIXED_LLM_URL,
     }, null, 2));
     const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
@@ -386,6 +395,26 @@ export class InheritedAccessFixture {
 
   async observations(root: RootHandle): Promise<ExecutionObservation[]> {
     return scanExecutions(root.clawDir);
+  }
+
+  /**
+   * Retain this workspace's owner/CLI evidence even when the case succeeds.
+   * The flag is set before the retention record is written: a write failure must
+   * never let dispose() delete evidence that a caller explicitly asked to keep.
+   */
+  retainEvidence(reason: string): void {
+    this.preserve = true;
+    const pathname = path.join(this.evidenceDir, 'retention.json');
+    writeFileSync(pathname, JSON.stringify({ reason, retained: true }, null, 2));
+    const runRoot = getRunRoot();
+    if (runRoot && this.retentionScope === undefined) {
+      this.retentionScope = beginRetentionScope({
+        runRoot,
+        protectedPaths: [this.workspace],
+        label: `phase2286:${reason}`,
+      });
+      this.retentionScope.retain({ code: reason });
+    }
   }
 
   evidencePath(...segments: readonly string[]): string {
