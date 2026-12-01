@@ -49,6 +49,7 @@ import {
   type PreparedSubagentInput,
 } from './execution-input.js';
 import { inspectSubagentInputAccess } from './access-binding.js';
+import { SubagentExecutionContextError } from './execution-context-error.js';
 
 /** Fixed process capabilities shared by all logical SubAgent executions. */
 export interface SubagentExecutionInfrastructure {
@@ -444,7 +445,7 @@ function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDrive
 
 export function projectSubagentResult(outcome: SubagentFinalOutcome): RunSubagentResult {
   if (outcome.kind !== 'completed') {
-    if (outcome.recovery === 'execution_context') throw new Error(outcome.content);
+    if (outcome.recovery === 'execution_context') throw new SubagentExecutionContextError(outcome);
     throw outcome.cause ?? new Error(outcome.content);
   }
   const raw = outcome.rawResult;

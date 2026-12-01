@@ -25,6 +25,7 @@ export {
   projectSubagentResult,
   getDisplayResult,
 } from './run.js';
+export { SubagentExecutionContextError } from './execution-context-error.js';
 export type { DegradedArtifact } from './agent.js';
 // phase 1858 Step B (SA-D1): 命名输入与 typed outcome 显式导出、编译器检查唯一入口
 export type {
