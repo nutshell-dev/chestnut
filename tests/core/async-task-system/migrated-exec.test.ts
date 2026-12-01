@@ -235,12 +235,18 @@ async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> 
   };
   await observeHandleBeforeTermination();
 
-  try {
-    const toolSettlement = await settleWithin(input.execSettlement, timeoutMs, 'tool execution settlement');
-    if (toolSettlement.kind === 'rejected') retainFailure(input.failures, toolSettlement.error);
-  } catch (error) {
-    retainFailure(input.failures, error);
-  }
+  let toolSettlementObserved = false;
+  const observeTool = async (label: string): Promise<void> => {
+    if (toolSettlementObserved) return;
+    try {
+      const outcome = await settleWithin(input.execSettlement, timeoutMs, label);
+      toolSettlementObserved = true;
+      if (outcome.kind === 'rejected') retainFailure(input.failures, outcome.error);
+    } catch (error) {
+      retainFailure(input.failures, error);
+    }
+  };
+  await observeTool('tool execution settlement');
 
   // Factory completion and tool settlement can cross an await. Re-read both so
   // a handle acquired during the tool wait cannot escape its cleanup consumer.
@@ -249,7 +255,13 @@ async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> 
   await observeHandleBeforeTermination();
 
   if (handle !== undefined && (settlement === undefined || !isExpectedAbortSettlement(settlement))) {
-    await terminateAndObserveHandle(handle, input.failures, timeoutMs);
+    try {
+      await terminateAndObserveHandle(handle, input.failures, timeoutMs);
+    } catch (error) {
+      retainFailure(input.failures, error);
+    } finally {
+      await observeTool('tool execution settlement after terminate');
+    }
   }
 }
 
@@ -1622,6 +1634,160 @@ describe('createAsyncExecWrapper', () => {
       expect(failures).toEqual([]);
       expect(handle.terminate).not.toHaveBeenCalled();
     });
+
+    it('Phase 2285 R1: preserves the late tool rejection after a timed-out wait and terminate', async () => {
+      const primary = new Error('exercise failed before late tool settlement');
+      const handleError = new Error('raw handle rejection after terminate');
+      const toolError = new Error('independent tool rejection after terminate');
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      const execSettlement = observeSettlement(handlePromise.then(
+        () => { throw toolError; },
+        () => { throw toolError; },
+      ));
+      const handleSettlement = observeSettlement(handlePromise);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          rejectHandle(handleError);
+          return { status: 'gone' };
+        }),
+      } as unknown as ExecHandle;
+
+      const caught = await runWithCleanup(async () => {
+        throw primary;
+      }, async failures => {
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement,
+          handle: () => handle,
+          handleSettlement: () => handleSettlement,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+
+      expect(caught).toBeInstanceOf(AggregateError);
+      const errors = (caught as AggregateError).errors;
+      expect(errors).toHaveLength(5);
+      expect(errors[0]).toBe(primary);
+      expect(errors[1]).toMatchObject({ message: 'Timed out waiting for handle settlement' });
+      expect(errors[2]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
+      expect(errors[3]).toBe(handleError);
+      expect(errors[4]).toBe(toolError);
+    });
+
+    it('Phase 2285 R1: observes a late tool rejection even when terminate rejects', async () => {
+      const stopError = new Error('terminate rejected before late tool settlement');
+      const handleError = new Error('handle rejection with failed terminate');
+      const toolError = new Error('tool rejection with failed terminate');
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      const execSettlement = observeSettlement(handlePromise.catch(() => { throw toolError; }));
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          rejectHandle(handleError);
+          throw stopError;
+        }),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+
+      await cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement,
+        handle: () => handle,
+        handleSettlement: () => undefined,
+        failures,
+        cleanupTimeoutMs: 10,
+      });
+
+      expect(failures).toHaveLength(4);
+      expect(failures[0]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
+      expect(failures[1]).toBe(stopError);
+      expect(failures[2]).toBe(handleError);
+      expect(failures[3]).toBe(toolError);
+    });
+
+    it('Phase 2285 R1: accepts a tool that resolves after terminate without a new failure', async () => {
+      let resolveHandle!: (result: ExecResult) => void;
+      const handlePromise = new Promise<ExecResult>(resolve => { resolveHandle = resolve; });
+      const execSettlement = observeSettlement(handlePromise);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          resolveHandle({} as ExecResult);
+          return { status: 'gone' };
+        }),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+
+      await cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement,
+        handle: () => handle,
+        handleSettlement: () => undefined,
+        failures,
+        cleanupTimeoutMs: 10,
+      });
+
+      expect(failures).toHaveLength(1);
+      expect(failures[0]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
+    });
+
+    it('Phase 2285 R1: records a bounded second timeout when the tool remains pending', async () => {
+      let resolveHandle!: (result: ExecResult) => void;
+      const handlePromise = new Promise<ExecResult>(resolve => { resolveHandle = resolve; });
+      const execSettlement = observeSettlement(handlePromise);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => ({ status: 'gone' })),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+
+      try {
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement,
+          handle: () => handle,
+          handleSettlement: () => undefined,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+
+        expect(failures.map(error => (error as Error).message)).toEqual([
+          'Timed out waiting for tool execution settlement',
+          'Timed out waiting for handle settlement after terminate',
+          'Timed out waiting for tool execution settlement after terminate',
+        ]);
+      } finally {
+        resolveHandle({} as ExecResult);
+        await execSettlement;
+      }
+    });
+
+    it.each([undefined, null, { source: 'already rejected tool' }])(
+      'Phase 2285 R1: does not consume an initially rejected tool settlement twice (%s)',
+      async toolError => {
+        const handle = {
+          promise: Promise.resolve({} as ExecResult),
+          terminate: vi.fn(async () => ({ status: 'gone' })),
+        } as unknown as ExecHandle;
+        const failures: unknown[] = [];
+
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement: Promise.resolve({ kind: 'rejected', error: toolError }),
+          handle: () => handle,
+          handleSettlement: () => undefined,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+
+        expect(failures).toEqual([toolError]);
+        expect(handle.terminate).toHaveBeenCalledTimes(1);
+      },
+    );
 
     it.each(['EACCES', 'EIO'])('Phase 2285 C: preserves %s from the owned running-file read and still terminates', async code => {
       const readError = Object.assign(new Error(`controlled ${code}`), { code });
