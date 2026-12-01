@@ -300,6 +300,26 @@ function workspaceWorkerSample(
   return { samplePath, callsPath: sample.callsPath as string };
 }
 
+function runWorkspaceStageProcess(
+  root: string,
+  cwd: string,
+  { runSuiteFailure = false, callsWriteFailure = false } = {},
+) {
+  const sample = workspaceWorkerSample(root, cwd, 'linux', {});
+  const outDir = path.join(root, 'workspace');
+  if (runSuiteFailure) {
+    fs.mkdirSync(outDir, { recursive: true });
+    fs.writeFileSync(path.join(outDir, 'preexisting.txt'), 'occupied by this fixture');
+  }
+  if (callsWriteFailure) fs.mkdirSync(sample.callsPath);
+  const result = spawnSync(
+    process.execPath,
+    [WORKER, '--workspace-stage', sample.samplePath, '--out', outDir],
+    { cwd: REPO_ROOT, encoding: 'utf8', timeout: VERIFY_TIMEOUT_MS },
+  );
+  return { ...sample, outDir, result };
+}
+
 function workerSpawn(samplePath: string, calls: Array<{ args: string[] }>) {
   return (command: string, args: string[], options: Record<string, unknown>) => {
     calls.push({ args });
@@ -1031,6 +1051,54 @@ describe('process termination acceptance real verify CLI', () => {
     } as ScopedRootEntry;
     roots.push(fakeRoot);
     expect(() => finalizeScopedRoots(false)).toThrow('completion registration failed');
+  });
+
+  it('2287 R2 preserves the successful real worker roundtrip and calls', () => {
+    const root = scopedDir('acceptance-workspace-stage-success-').dir;
+    const stage = runWorkspaceStageProcess(root, roundtripCwd());
+    expect(stage.result.status, stage.result.stderr).toBe(0);
+    const calls = readJsonFile(stage.callsPath) as WorkspaceCall[];
+    expect(calls).toHaveLength(2);
+    expect(calls[0].args).toContain('list');
+    expect(calls[1].args).toContain('run');
+    expect(readJsonFile(path.join(stage.outDir, 'run-result.json'))).toMatchObject({
+      state: 'finished',
+      childCode: 0,
+    });
+  });
+
+  it('2287 R2 delivers runSuite failure when calls recording succeeds', () => {
+    const root = scopedDir('acceptance-workspace-run-failure-').dir;
+    const stage = runWorkspaceStageProcess(root, roundtripCwd(), { runSuiteFailure: true });
+    expect(stage.result.status).toBe(1);
+    expect(stage.result.stderr).toContain('workspace runSuite');
+    expect(stage.result.stderr).toContain('Evidence directory is not empty; refusing to mix runs');
+    expect(readJsonFile(stage.callsPath)).toEqual([]);
+  });
+
+  it('2287 R2 delivers calls write failure without replacing the run result', () => {
+    const root = scopedDir('acceptance-workspace-calls-failure-').dir;
+    const stage = runWorkspaceStageProcess(root, roundtripCwd(), { callsWriteFailure: true });
+    expect(stage.result.status).toBe(1);
+    expect(stage.result.stderr).toContain('workspace calls write');
+    expect(stage.result.stderr).toContain('EISDIR');
+    expect(readJsonFile(path.join(stage.outDir, 'run-result.json'))).toMatchObject({
+      state: 'finished',
+      childCode: 0,
+    });
+  });
+
+  it('2287 R2 delivers both original failures from the real worker', () => {
+    const root = scopedDir('acceptance-workspace-dual-failure-').dir;
+    const stage = runWorkspaceStageProcess(root, roundtripCwd(), {
+      runSuiteFailure: true,
+      callsWriteFailure: true,
+    });
+    expect(stage.result.status).toBe(1);
+    expect(stage.result.stderr).toContain('workspace runSuite');
+    expect(stage.result.stderr).toContain('Evidence directory is not empty; refusing to mix runs');
+    expect(stage.result.stderr).toContain('workspace calls write');
+    expect(stage.result.stderr).toContain('EISDIR');
   });
 
   it('D10-01 completes the Linux directed/workspace/full roundtrip and verifies after relocation', async () => {
