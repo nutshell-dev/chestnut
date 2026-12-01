@@ -55,6 +55,64 @@ describe('Phase 2289 Step C: summon failure layering carries the task report', (
     return `2026-01-01T00:00:00.000Z\t${seq}\ttool_exec\texec\tok\telapsed_ms=1\tsummary=${summary}`;
   }
 
+  const matrixCases = [
+    { id: 'whitespace', content: ' \n\t ' },
+    { id: 'multiline', content: 'line 1\nline 2\n' },
+    { id: 'unicode', content: '中文 ✓🙂' },
+    { id: 'internal-words', content: 'subagent claw shadow retry 恢复' },
+    { id: 'long', content: '多行报告\n'.repeat(200) + 'END-2289' },
+  ] as const;
+  const matrixFacts = ['no_claim', 'claim_without_contract'] as const;
+  const matrixSourceErrors = [false, true] as const;
+
+  async function runMatrixCase(
+    fact: (typeof matrixFacts)[number],
+    report: (typeof matrixCases)[number],
+    sourceError: boolean,
+  ) {
+    const taskId = `task-r2-${fact}-${report.id}-${sourceError}`;
+    const claimStore = createSummonCreationClaimStore({ fs });
+    if (fact === 'claim_without_contract') {
+      await claimStore.claim({
+        summonId: taskId,
+        targetExecutorId: 'claw-a',
+        contractId: 'c-matrix',
+      });
+    }
+    const { postProcessor, audit, existsSpy } = make(claimStore, async () => fact === 'no_claim');
+
+    const result = await postProcessor(
+      { content: report.content, sourceIsError: sourceError },
+      { id: taskId } as never,
+      fs,
+      audit,
+    );
+
+    const header = fact === 'no_claim' ? M02 : M03;
+    const metadata = fact === 'no_claim'
+      ? { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: String(sourceError) }
+      : { kind: 'execution_failed', reason: 'contract_not_committed', sourceError: String(sourceError) };
+    expect(result).toEqual({
+      schema_version: 1,
+      content: header + REPORT(report.content),
+      isError: true,
+      metadata,
+    });
+    expect(result.content.slice((header + '\n\nTask report:\n').length)).toBe(report.content);
+
+    if (fact === 'no_claim') {
+      expect(existsSpy).not.toHaveBeenCalled();
+    } else {
+      expect(existsSpy).toHaveBeenCalledTimes(1);
+      expect(existsSpy).toHaveBeenCalledWith('claw-a', 'c-matrix');
+    }
+    if (report.id === 'long') {
+      expect(result.content.endsWith('END-2289')).toBe(true);
+      expect(result.content.length).toBe(header.length + '\n\nTask report:\n'.length + report.content.length);
+    }
+    return result;
+  }
+
   it.each([false, true])('C01: no claim + non-empty report (sourceError=%s) returns exact M02 + report', async sourceError => {
     const claimStore = createSummonCreationClaimStore({ fs });
     const { postProcessor, audit, existsSpy } = make(claimStore, async () => true);
@@ -117,33 +175,29 @@ describe('Phase 2289 Step C: summon failure layering carries the task report', (
     expect(failed.content).not.toContain('Task report');
   });
 
-  it('C04: whitespace/multiline/Unicode/internal words/retry are preserved verbatim in the report', async () => {
-    const claimStore = createSummonCreationClaimStore({ fs });
-    const { postProcessor, audit } = make(claimStore, async () => true);
-    const report = '  \n第二行 ✓\nsubagent claw shadow retry 恢复\n  ';
-    const result = await postProcessor(
-      { content: report, sourceIsError: false }, { id: 'task-c04' } as never, fs, audit,
-    );
+  const matrixRows = (reports: readonly (typeof matrixCases)[number][]) => reports.flatMap(report =>
+    matrixFacts.flatMap(fact => matrixSourceErrors.map(sourceError => ({
+      fact,
+      report,
+      sourceError,
+      label: `${fact}/${report.id}/sourceError=${sourceError}`,
+    }))));
+  const shortMatrix = matrixRows(matrixCases.filter(report => report.id !== 'long'));
+  const longMatrix = matrixRows(matrixCases.filter(report => report.id === 'long'));
 
-    expect(result.content).toBe(M02 + REPORT(report));
-    const header = result.content.slice(0, result.content.indexOf('\n\nTask report:\n'));
-    expect(header).toBe(M02);
-    expect(header).not.toMatch(/retry|重试|重新|mining|resume|恢复/i);
-  });
+  it.each(shortMatrix)(
+    'C04: $label preserves the exact report and metadata',
+    async ({ fact, report, sourceError }) => {
+      await runMatrixCase(fact, report, sourceError);
+    },
+  );
 
-  it('C05: a long report keeps its exact bytes and final sentinel', async () => {
-    const claimStore = createSummonCreationClaimStore({ fs });
-    const { postProcessor, audit } = make(claimStore, async () => true);
-    const report = '多行报告\n'.repeat(200) + 'END-2289';
-
-    const result = await postProcessor(
-      { content: report, sourceIsError: false }, { id: 'task-c05' } as never, fs, audit,
-    );
-
-    expect(result.content).toBe(M02 + REPORT(report));
-    expect(result.content.endsWith('END-2289')).toBe(true);
-    expect(result.content.length).toBe(M02.length + '\n\nTask report:\n'.length + report.length);
-  });
+  it.each(longMatrix)(
+    'C05: $label keeps the full long report and sentinel',
+    async ({ fact, report, sourceError }) => {
+      await runMatrixCase(fact, report, sourceError);
+    },
+  );
 
   it.each([false, true])('C06: claim + query true stays success even with a contradictory error report (sourceError=%s)', async sourceError => {
     const claimStore = createSummonCreationClaimStore({ fs });
