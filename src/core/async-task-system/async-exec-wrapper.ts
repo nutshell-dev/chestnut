@@ -276,10 +276,10 @@ export function createAsyncExecWrapper(
       // the process survives the original turn's AbortSignal.
       const originalSignal = ctx.signal;
       const proxyController = new AbortController();
-      const onOriginalAbort = (): void => proxyController.abort();
+      const onOriginalAbort = (): void => proxyController.abort(originalSignal?.reason);
       if (originalSignal) {
         if (originalSignal.aborted) {
-          proxyController.abort();
+          proxyController.abort(originalSignal.reason);
         } else {
           originalSignal.addEventListener('abort', onOriginalAbort, { once: true });
         }
