@@ -15,6 +15,11 @@ import type { ContractSystem } from '../../src/core/contract/index.js';
 import type { Message } from '../../src/foundation/dialog-store/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+} from '../../src/foundation/command-tool/index.js';
+import {
   createCanonicalToolManifest,
   type AgentAccessBinding,
   type ExecContext,
@@ -556,9 +561,20 @@ export class InheritedAccessFixture {
   }
 
   async realCli(args: readonly string[]) {
+    // This helper models a terminal/user CLI invocation, not an agent command.
+    // Ambient invocation markers from the test runner must not leak into it, or
+    // the CLI guard correctly treats the call as a mismatched agent context.
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      CHESTNUT_ROOT: this.workspace,
+      NODE_ENV: 'test',
+    };
+    delete env[AGENT_INVOCATION_ENV];
+    delete env[CALLER_AGENT_ID_ENV];
+    delete env[SUBAGENT_TASK_ID_ENV];
     const result = await runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
       cwd: this.workspace,
-      env: { ...process.env, CHESTNUT_ROOT: this.workspace, NODE_ENV: 'test' },
+      env,
       timeoutMs: TEST_CLI_PROCESS_TIMEOUT_MS,
     });
     if (result.error) throw result.error;
