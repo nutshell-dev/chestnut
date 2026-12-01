@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   ChildProcessLifecycleError,
@@ -16,26 +15,11 @@ import {
   untrackTempDir,
 } from './temp.js';
 import type { RetentionScope } from './resource-retention.js';
+import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
 
 const SAMPLE_TIMEOUT_MS = 25_000;
 const EXTERNAL_CONSUMER_TIMEOUT_MS = 10_000;
 const RECLAIM_STALE_AGE_MS = 11 * 60 * 1000;
-function externalGlobalSetupModuleUrl(runRoot: string): string {
-  const configDir = path.join(runRoot, '.config');
-  const utilsDir = path.join(runRoot, 'tests/utils');
-  fs.mkdirSync(configDir, { recursive: true });
-  fs.mkdirSync(utilsDir, { recursive: true });
-  const globalSetup = fs.readFileSync(
-    path.resolve(__dirname, '../../.config/vitest-global-setup.ts'), 'utf8',
-  ).replace('../tests/utils/resource-retention.js', '../tests/utils/resource-retention.ts');
-  fs.writeFileSync(path.join(configDir, 'vitest-global-setup.ts'), globalSetup);
-  fs.copyFileSync(
-    path.resolve(__dirname, 'resource-retention.ts'),
-    path.join(utilsDir, 'resource-retention.ts'),
-  );
-  return pathToFileURL(path.join(configDir, 'vitest-global-setup.ts')).href;
-}
-
 interface WorkerConfiguration {
   maxWorkers: number;
   pool: string;
