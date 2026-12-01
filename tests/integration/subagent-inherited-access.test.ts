@@ -789,17 +789,24 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     const fixture = await createFixture();
     const motion = await fixture.root('motion');
     const gateTag = 'v20-dispatch-gate';
-    const started = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${gateTag}.started`);
     const release = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${gateTag}.release`);
-    mkdirSync(path.dirname(started), { recursive: true });
+    mkdirSync(path.dirname(release), { recursive: true });
     fixture.network.script(gateTag, [
-      fixedTool('exec', { command: `touch ${shQuote(started)}; while [ ! -f ${shQuote(release)} ]; do sleep 0.05; done` }),
+      fixedTool('exec', { command: `while [ ! -f ${shQuote(release)} ]; do sleep 0.05; done` }),
       fixedText('dispatch gate released'),
     ]);
-    expect((await fixture.invokeTool(motion, 'spawn', {
+    const acceptedGate = await fixture.invokeTool(motion, 'spawn', {
       intent: `E2E:${gateTag}`, async: true, timeoutMs: INHERITED_ACCESS_EXTENDED_TIMEOUT_MS, maxSteps: 4,
-    })).success).toBe(true);
-    await vi.waitFor(() => expect(existsSync(started)).toBe(true));
+    });
+    expect(acceptedGate.success).toBe(true);
+    // The accepted task holds the single dispatch slot once the owner writes its
+    // execution link. Waiting for the later LLM→exec marker made the gate depend
+    // on a full model round-trip and Vitest's unowned 1s default; the prepared
+    // input sidecar alone is too early (it exists before claim/admission). The
+    // release file still keeps the child inside exec once it arrives.
+    const gateExecution = await fixture.admittedObservation(motion, gateTag);
+    expect(gateExecution.actorId).not.toBe(motion.ctx.clawId);
+    expect(gateExecution.outcome).toBeUndefined();
 
     const blockedTag = 'v20-accepted-summon-blocked';
     await fixture.runRootTurn(motion, 'v20-summon-root', fixedTool('summon', { goal: `E2E:${blockedTag}` }));
