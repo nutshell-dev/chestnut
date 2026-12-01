@@ -43,7 +43,11 @@ import {
   startSubagent,
 } from '../../../src/core/subagent/run.js';
 import { createSubagentExecutionStore } from '../../../src/core/subagent/execution-store.js';
-import { parseCapturedResult } from '../../../src/core/subagent/tools/done.js';
+import {
+  createDoneTool,
+  createResultCaptureChannel,
+  parseCapturedResult,
+} from '../../../src/core/subagent/tools/done.js';
 import { SUBAGENT_AUDIT_EVENTS } from '../../../src/core/subagent/audit-events.js';
 import { runReact } from '../../../src/core/agent-executor/loop.js';
 
@@ -245,6 +249,16 @@ describe('Phase 2289 Step B: public result projection', () => {
     return ref.completion;
   }
 
+  async function runWithCustomCaptureDetailed(agentId: string, text: string, capture: unknown) {
+    runReactMock.mockResolvedValue({ finalText: text, stopReason: 'end_turn' });
+    const opts = makeRunOpts(agentId, {
+      customCapture: capture,
+      resultTool: 'custom_result',
+    });
+    const ref = await startSubagent(opts);
+    return { outcome: await ref.completion, opts, ref };
+  }
+
   it('B01: a valid default done result becomes the public and persisted outcome content', async () => {
     const fs = makeFs();
     runReactMock.mockImplementation(async (input: any) => {
@@ -291,10 +305,46 @@ describe('Phase 2289 Step B: public result projection', () => {
   });
 
   it('B04: a legal empty or whitespace capture wins over non-empty text without trim/truthy fallback', async () => {
-    await expect(runWithCustomCapture('b04-empty', 'non-empty fallback', { result: '' }))
-      .resolves.toMatchObject({ content: '' });
-    await expect(runWithCustomCapture('b04-whitespace', 'non-empty fallback', { result: ' \n\t ' }))
-      .resolves.toMatchObject({ content: ' \n\t ' });
+    for (const [agentId, capturedText] of [
+      ['b04-empty', ''],
+      ['b04-whitespace', ' \n\t '],
+    ] as const) {
+      const { outcome, opts, ref } = await runWithCustomCaptureDetailed(
+        agentId, 'non-empty fallback', { result: capturedText },
+      );
+
+      expect(outcome.kind).toBe('completed');
+      expect(outcome.content).toBe(capturedText);
+      expect(outcome.rawResult).toEqual({
+        text: 'non-empty fallback',
+        capturedResult: { result: capturedText },
+      });
+
+      const persistedPath = `${ref.identity.resultDir}/execution/attempts/1/outcome.json`;
+      const persisted = JSON.parse(await opts.fs.read(persistedPath)) as Record<string, any>;
+      expect(persisted.kind).toBe('completed');
+      expect(persisted.content).toBe(capturedText);
+      expect(persisted.rawResult).toEqual({
+        text: 'non-empty fallback',
+        capturedResult: { result: capturedText },
+      });
+    }
+  });
+
+  it('B04: the default done entry rejects an empty result without writing a capture or requesting stop', async () => {
+    const channel = createResultCaptureChannel<{ result: string }>();
+    const tool = createDoneTool(channel);
+    const requestStop = vi.fn();
+
+    const result = await tool.execute({ result: '' }, { requestStop } as never);
+
+    expect(result).toEqual({
+      success: false,
+      content: 'done: result is required',
+      error: 'missing result',
+    });
+    expect(channel.get()).toBeUndefined();
+    expect(requestStop).not.toHaveBeenCalled();
   });
 
   it('B05: malformed captures fall back to text, are audited once, and keep the original value', async () => {

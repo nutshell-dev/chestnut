@@ -14,6 +14,7 @@ import {
   mkdirSync,
   readFileSync,
   readdirSync,
+  statSync,
   writeFileSync,
 } from 'node:fs';
 import * as path from 'node:path';
@@ -260,11 +261,14 @@ function recoveryProcessor(fs: NodeFileSystem) {
 }
 
 describe('Phase 2289 Step D: empty result and disk-state recovery slices', () => {
-  it('D04: ordinary async empty text delivers empty content; Summon with empty source only emits the header', async () => {
+  it('D04: empty public text without a capture reaches real ATS/inbox; Summon emits only the fixed header', async () => {
     const fixture = await createFixture();
     fixture.retainEvidence('phase2289-d04');
     const motion = await fixture.root('motion');
 
+    // fixedText('') does not invoke done. This chain proves the public empty
+    // content boundary; the legal empty-capture protocol is proven by B04, not
+    // by pretending done accepted an empty result.
     const emptyTag = 'd04-empty-spawn';
     fixture.network.script(emptyTag, [fixedText('')]);
     await fixture.runRootTurn(motion, 'd04-empty-root', fixedTool('spawn', {
@@ -272,25 +276,62 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
       timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
     }));
     const emptySpawn = await fixture.observation(motion, emptyTag);
+    expect(emptySpawn.outcome).toMatchObject({ kind: 'completed', content: '' });
+    expect(emptySpawn.outcome!.rawResult).toEqual({ text: '' });
+
+    const spawnResultDir = emptySpawn.resultPath;
+    const spawnPostInputPath = path.join(spawnResultDir, 'post-process-input.json');
+    const spawnEnvelopePath = path.join(spawnResultDir, 'result-envelope.json');
+    const spawnResultTextPath = path.join(spawnResultDir, 'result.txt');
     const emptyDelivery = await waitForTaskResult(motion, emptySpawn.actorId);
+    await vi.waitFor(() => expect(existsSync(spawnResultTextPath)).toBe(true), {
+      timeout: D_INBOX_TIMEOUT_MS, interval: 50,
+    });
+
+    expect(readJson(spawnPostInputPath)).toEqual({
+      schema_version: 1, content: '', source_is_error: false,
+    });
+    expect(readJson(spawnEnvelopePath)).toEqual({
+      schema_version: 1, content: '', is_error: false,
+    });
+    expect(statSync(spawnResultTextPath).size).toBe(0);
+    expect(readFileSync(spawnResultTextPath, 'utf8')).toBe('');
     expect(emptyDelivery.parsed).toMatchObject({
       fullTaskId: emptySpawn.actorId, result: '', is_error: false,
     });
+    expect(emptyDelivery.parsed.result).toBe('');
 
     const summonTag = 'd04-empty-summon';
     fixture.network.script(summonTag, [fixedText('')]);
     await fixture.runRootTurn(motion, 'd04-summon-root', fixedTool('summon', { goal: `E2E:${summonTag}` }));
     const summoned = await fixture.observation(motion, summonTag);
-    const summonedDelivery = await waitForTaskResult(motion, summoned.actorId);
     expect(summoned.outcome).toMatchObject({ kind: 'completed', content: '' });
-    const envelope = readJson(path.join(summoned.resultPath, 'result-envelope.json'));
-    expect(envelope).toMatchObject({
-      content: 'Summon failed: no contract was created.',
-      is_error: true,
+    expect(summoned.outcome!.rawResult).toEqual({ text: '' });
+
+    const summonedDelivery = await waitForTaskResult(motion, summoned.actorId);
+    const summonResultTextPath = path.join(summoned.resultPath, 'result.txt');
+    await vi.waitFor(() => expect(existsSync(summonResultTextPath)).toBe(true), {
+      timeout: D_INBOX_TIMEOUT_MS, interval: 50,
     });
-    expect(envelope.content).not.toContain('Task report');
-    expect(summonedDelivery.parsed.result).toBe('Summon failed: no contract was created.');
-    expect(summonedDelivery.parsed.is_error).toBe(true);
+    expect(readJson(path.join(summoned.resultPath, 'post-process-input.json'))).toEqual({
+      schema_version: 1, content: '', source_is_error: false,
+    });
+    const header = 'Summon failed: no contract was created.';
+    const envelope = readJson(path.join(summoned.resultPath, 'result-envelope.json'));
+    expect(envelope).toEqual({
+      schema_version: 1,
+      content: header,
+      is_error: true,
+      metadata: { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false' },
+    });
+    expect(readFileSync(summonResultTextPath, 'utf8')).toBe(header);
+    expect(summonedDelivery.parsed).toMatchObject({
+      fullTaskId: summoned.actorId,
+      result: header,
+      is_error: true,
+      metadata: { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false' },
+    });
+    expect(summonedDelivery.parsed.result).not.toContain('Task report');
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D05: input-only recovery replays the real processor once, then a sent terminal state never re-runs it', async () => {
