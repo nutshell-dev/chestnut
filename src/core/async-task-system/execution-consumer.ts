@@ -11,6 +11,7 @@ import { clearLLMWait, loadLLMWait } from './llm-wait-state.js';
 import {
   clearExecutionResumeIntent,
   loadExecutionResumeIntent,
+  persistExecutionResumeIntent,
 } from './execution-resume-intent.js';
 import type {
   FullTaskId,
@@ -192,9 +193,11 @@ async function acquireReference(
   };
 
   if (executionIntent) {
-    // Only this ATS-owned intent authorizes execution-context resume. The owner
-    // attaches an already-created successor by previousAttemptId after a link crash.
-    const ref = await execution.resume({ ...request, previousAttemptId: executionIntent.previousAttemptId });
+    // Only this ATS-owned intent authorizes execution-context resume. Confirm the
+    // already visible intent (or the receipt of this write) before the owner is
+    // asked to attach a successor; readability alone cannot cross the barrier.
+    const confirmedIntent = await persistExecutionResumeIntent(fs, executionIntent);
+    const ref = await execution.resume({ ...request, previousAttemptId: confirmedIntent.previousAttemptId });
     deps.onReference?.(ref);
     await persistTaskExecutionLink(fs, task, ref.identity);
     // Both cleanup operations happen only after the successor link is durable.

@@ -962,6 +962,9 @@ async function _recoverExecutionContextIntent(
     );
     return { handled: true, recovered: 0 };
   }
+  // Visibility from an earlier process does not prove durability: confirm the
+  // existing intent (file then parent) before replaying its queue migration.
+  await persistExecutionResumeIntent(deps.fs, load.intent);
   // The intent was persisted before the original pending move. Replaying only the
   // queue migration cannot start work; the consumer performs idempotent resume.
   return { handled: true, recovered: await _recoverWithoutResult(deps, filePath, task) };
