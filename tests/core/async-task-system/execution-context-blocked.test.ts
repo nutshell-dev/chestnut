@@ -22,18 +22,24 @@ import {
   makeFullTaskId,
   makeShortTaskId,
   type SubAgentTask,
+  type TaskExecutionIdentity,
   type TaskExecutionPort,
+  type TaskExecutionRef,
+  type TaskSourceOutcome,
 } from '../../../src/core/async-task-system/types.js';
 import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
 import { consumeTaskExecution, EXECUTION_LINK_FILE } from '../../../src/core/async-task-system/execution-consumer.js';
-import { createExecutionInputStore } from '../../../src/core/async-task-system/execution-input-store.js';
+import {
+  createExecutionInputStore,
+  type OwnedExecutionInputStore,
+} from '../../../src/core/async-task-system/execution-input-store.js';
 import { recoverTasks } from '../../../src/core/async-task-system/task-recovery.js';
 import {
   EXECUTION_RESUME_INTENT_FILE,
   loadExecutionResumeIntent,
   persistExecutionResumeIntent,
 } from '../../../src/core/async-task-system/execution-resume-intent.js';
-import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
+import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-system/execution-durability.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const roots: string[] = [];
@@ -144,8 +150,20 @@ async function executeBlocked(h: Harness): Promise<{ moveDone: ReturnType<typeof
   return { moveDone, moveFailed, deliver };
 }
 
-async function recover(h: Harness, execution: TaskExecutionPort = h.runner()): Promise<void> {
-  await recoverTasks({ fs: h.fs, auditWriter: audit(), execution });
+async function recover(h: Harness, execution: TaskExecutionPort = h.runner(), auditWriter: AuditLog = audit()): Promise<AuditLog> {
+  await recoverTasks({ fs: h.fs, auditWriter, execution });
+  return auditWriter;
+}
+
+function fsSyncError(path: string, code = 'EIO', errno = 5): NodeJS.ErrnoException {
+  return Object.assign(new Error('injected fsync failure'), { code, errno, syscall: 'fsync', path });
+}
+
+function committedReceipt(
+  kind: 'committed_platform_limited' | 'committed_durability_unknown',
+  path: string,
+): AtomicWriteResult & { kind: 'committed_platform_limited' | 'committed_durability_unknown' } {
+  return { kind, error: fsSyncError(path, kind === 'committed_platform_limited' ? 'EINVAL' : 'EIO', 22) };
 }
 
 function intentQuery(h: Harness) {
@@ -479,3 +497,307 @@ describe('Phase 2284 F1 strict recovery observations', () => {
     });
   });
 });
+
+interface StubHarness {
+  readonly fs: NodeFileSystem;
+  readonly task: SubAgentTask;
+  readonly resultDir: string;
+  readonly runningPath: string;
+  readonly pendingPath: string;
+}
+
+async function stubHarness(): Promise<StubHarness> {
+  const root = await createTempDir('ats-execution-durability-');
+  roots.push(root);
+  const fs = new NodeFileSystem({ baseDir: root });
+  const task = makeTask(makeTestPreparedSubagentInput('durability task', 60_000));
+  const resultDir = `tasks/queues/results/${task.id}`;
+  const runningPath = `tasks/queues/running/${task.id}.json`;
+  const pendingPath = `tasks/queues/pending/${task.id}.json`;
+  await Promise.all([
+    fs.ensureDir('tasks/queues/running'), fs.ensureDir('tasks/queues/pending'),
+    fs.ensureDir('tasks/queues/done'), fs.ensureDir('tasks/queues/failed'), fs.ensureDir(resultDir),
+  ]);
+  await fs.writeAtomic(runningPath, JSON.stringify(task));
+  return { fs, task, resultDir, runningPath, pendingPath };
+}
+
+function stubInputStore(): OwnedExecutionInputStore {
+  return { readPreparedInput: async () => ({ kind: 'stub-input' }) } as unknown as OwnedExecutionInputStore;
+}
+
+function executionStub(h: StubHarness, recovery: 'execution_context' | 'completed' = 'execution_context'): TaskExecutionPort {
+  const first: TaskExecutionIdentity = {
+    runId: h.task.id, resultDir: h.resultDir, attemptId: 'attempt-1',
+  };
+  const second: TaskExecutionIdentity = {
+    runId: h.task.id, resultDir: h.resultDir, attemptId: 'attempt-2',
+  };
+  const contextOutcome: TaskSourceOutcome = {
+    identity: first, kind: 'failed', content: 'context outcome', recovery: 'execution_context',
+    cause: { code: 'scope_mismatch', stage: 'input_admission' },
+  };
+  const completedOutcome: TaskSourceOutcome = {
+    identity: second, kind: 'completed', content: 'resumed', recovery: 'none',
+  };
+  const viewFor = (identity: TaskExecutionIdentity, outcome: TaskSourceOutcome) => ({
+    identity, sequence: 1, state: 'settled' as const, outcome,
+  });
+  const ref: TaskExecutionRef = {
+    identity: second,
+    completion: Promise.resolve(completedOutcome),
+    read: async () => viewFor(second, completedOutcome),
+    observe: () => () => {},
+    requestStop: vi.fn(async () => ({
+      accepted: true, state: 'stopping' as const, persisted: true, durable: true,
+    })),
+  };
+  return {
+    start: vi.fn(),
+    resume: vi.fn(async () => ref),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity: first,
+      view: viewFor(first, contextOutcome),
+      ref: {
+        identity: first,
+        read: async () => viewFor(first, contextOutcome),
+        observe: () => () => {},
+      },
+      owner: 'settled' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({
+      kind: 'ready' as const,
+      previousAttemptId: first.attemptId,
+    })),
+    ...(recovery === 'completed' ? {} : {}),
+  } as TaskExecutionPort;
+}
+
+function recoveryDeps(h: StubHarness, auditWriter: AuditLog, execution: TaskExecutionPort): Parameters<typeof recoverTasks>[0] {
+  return {
+    fs: h.fs,
+    auditWriter,
+    execution,
+    sendResult: vi.fn().mockResolvedValue(undefined),
+    sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+    sendToolResult: vi.fn().mockResolvedValue(undefined),
+  };
+}
+
+async function writeExistingIntent(h: StubHarness, createdAtMs = 10): Promise<string> {
+  const intentPath = `${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`;
+  await h.fs.writeAtomic(intentPath, JSON.stringify({
+    schema_version: 1,
+    taskId: h.task.id,
+    runId: h.task.id,
+    resultDir: h.resultDir,
+    previousAttemptId: 'attempt-1',
+    reason: 'execution_context',
+    createdAtMs,
+  }, null, 2));
+  return intentPath;
+}
+
+describe('Phase 2286 Step B execution-record durability', () => {
+  it('RI01: the first intent receipt gates pending migration and only the consumer resumes', async () => {
+    const h = await stubHarness();
+    const order: string[] = [];
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    const originalMove = h.fs.move.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      const receipt = await originalWrite(recordPath, content);
+      if (recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) order.push('intent_written');
+      return receipt;
+    });
+    vi.spyOn(h.fs, 'move').mockImplementation(async (from, to) => {
+      if (from === h.runningPath && to === h.pendingPath) order.push('pending_moved');
+      return originalMove(from, to);
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+
+    await recoverTasks(recoveryDeps(h, audit(), execution));
+
+    expect(order).toEqual(['intent_written', 'pending_moved']);
+    expect(resume).not.toHaveBeenCalled();
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(false);
+  });
+
+  it.each([
+    'committed_platform_limited',
+    'committed_durability_unknown',
+  ] as const)('RI02: a %s intent receipt blocks migration and preserves its diagnostic', async kind => {
+    const h = await stubHarness();
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        const receipt = await originalWrite(recordPath, content);
+        return committedReceipt(kind, recordPath);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const aw = audit();
+
+    await recoverTasks(recoveryDeps(h, aw, executionStub(h)));
+
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(true);
+    const failure = vi.mocked(aw.write).mock.calls
+      .map(args => args.join(' '))
+      .find(event => event.includes('context=recover_running'));
+    expect(failure).toBeDefined();
+    expect(failure).toContain('"recordKind":"resume_intent"');
+    expect(failure).toContain('"stage":"write_receipt"');
+    expect(failure).toContain(`"receiptKind":"${kind}"`);
+    expect(failure).toContain('"errno":22');
+    expect(failure).toContain('injected fsync failure');
+  });
+
+  it('RI03: an existing intent is confirmed file-then-parent without rewriting bytes or createdAtMs', async () => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const before = await h.fs.read(intentPath);
+    const beforeCreatedAtMs = (JSON.parse(before) as { createdAtMs: number }).createdAtMs;
+    const write = vi.spyOn(h.fs, 'writeAtomic');
+    const syncOrder: string[] = [];
+    vi.spyOn(h.fs, 'syncSync').mockImplementation(syncPath => {
+      syncOrder.push(syncPath.endsWith(EXECUTION_RESUME_INTENT_FILE) ? 'sync_file' : 'sync_parent');
+    });
+
+    await recoverTasks(recoveryDeps(h, audit(), executionStub(h)));
+
+    expect(write).not.toHaveBeenCalled();
+    expect(syncOrder).toEqual(['sync_file', 'sync_parent']);
+    expect(await h.fs.read(intentPath)).toBe(before);
+    expect((JSON.parse(await h.fs.read(intentPath)) as { createdAtMs: number }).createdAtMs).toBe(beforeCreatedAtMs);
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(false);
+  });
+
+  it.each(['file', 'parent'] as const)('RI04: a single %s sync failure keeps the intent and the task, then recovers', async stage => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    const before = await h.fs.read(intentPath);
+    let failed = false;
+    vi.spyOn(h.fs, 'syncSync').mockImplementation(syncPath => {
+      const target = stage === 'file'
+        ? syncPath.endsWith(EXECUTION_RESUME_INTENT_FILE)
+        : syncPath.endsWith(h.resultDir);
+      if (!failed && target) {
+        failed = true;
+        throw fsSyncError(syncPath);
+      }
+    });
+    const aw = audit();
+
+    await recoverTasks(recoveryDeps(h, aw, executionStub(h)));
+
+    expect(failed).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    expect(await h.fs.read(intentPath)).toBe(before);
+    const failure = vi.mocked(aw.write).mock.calls
+      .map(args => args.join(' '))
+      .find(event => event.includes('context=recover_running'));
+    expect(failure).toContain(`"stage":"sync_${stage}"`);
+
+    await recoverTasks(recoveryDeps(h, audit(), executionStub(h)));
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(false);
+    expect(await h.fs.read(intentPath)).toBe(before);
+  });
+
+  it('RI05: consumer confirmation failure blocks resume; success resumes once with the original attempt', async () => {
+    const h = await stubHarness();
+    const intentPath = await writeExistingIntent(h);
+    let failed = false;
+    vi.spyOn(h.fs, 'syncSync').mockImplementation(syncPath => {
+      if (!failed && syncPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        failed = true;
+        throw fsSyncError(syncPath);
+      }
+    });
+    const execution = executionStub(h);
+    const resume = vi.mocked(execution.resume);
+    const start = vi.mocked(execution.start);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(resume).not.toHaveBeenCalled();
+    expect(start).not.toHaveBeenCalled();
+    expect(await h.fs.exists(intentPath)).toBe(true);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution, inputStore: stubInputStore(),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume.mock.calls[0][0]).toMatchObject({ previousAttemptId: 'attempt-1' });
+    expect(start).not.toHaveBeenCalled();
+    expect(await h.fs.exists(intentPath)).toBe(false);
+    expect(JSON.parse(await h.fs.read(`${h.resultDir}/${EXECUTION_LINK_FILE}`))).toMatchObject({ attemptId: 'attempt-2' });
+  });
+
+  it('RI06: a thrown intent write is not a receipt and leaves the running task recoverable', async () => {
+    const h = await stubHarness();
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        throw fsSyncError(recordPath, 'ENOSPC', 28);
+      }
+      return originalWrite(recordPath, content);
+    });
+    const aw = audit();
+
+    await recoverTasks(recoveryDeps(h, aw, executionStub(h)));
+
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+    const events = vi.mocked(aw.write).mock.calls.map(args => args.join(' '));
+    expect(events.some(event => event.includes('context=recover_running') && event.includes('injected fsync failure'))).toBe(true);
+  });
+
+  it('RI07: executeSubAgentTask keeps the task and performs no post-processing on a confirmation failure', async () => {
+    const h = await stubHarness();
+    await writeExistingIntent(h);
+    let failed = false;
+    vi.spyOn(h.fs, 'syncSync').mockImplementation(syncPath => {
+      if (!failed && syncPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        failed = true;
+        throw fsSyncError(syncPath);
+      }
+    });
+    const moveDone = vi.fn();
+    const moveFailed = vi.fn();
+    const deliver = vi.fn();
+    const onReference = vi.fn();
+    const aw = audit();
+
+    await expect(executeSubAgentTask(h.task, new AbortController().signal, {
+      fs: h.fs,
+      auditWriter: aw,
+      postProcessors: new Map(),
+      moveTaskToDone: moveDone,
+      moveTaskToFailed: moveFailed,
+      execution: executionStub(h),
+      inputStore: stubInputStore(),
+      deliverySink: { deliver },
+      onExecutionReference: onReference,
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+
+    expect(moveDone).not.toHaveBeenCalled();
+    expect(moveFailed).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(onReference).not.toHaveBeenCalled();
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(true);
+    expect(await h.fs.exists(`${h.resultDir}/post-process-input.json`)).toBe(false);
+  });
+});
+

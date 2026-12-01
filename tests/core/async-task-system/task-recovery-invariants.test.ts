@@ -14,6 +14,9 @@ import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-eve
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { EXECUTION_RESUME_INTENT_FILE } from '../../../src/core/async-task-system/execution-resume-intent.js';
 
 function makeRecoverDeps(fs: FileSystem, auditWriter: AuditLog): RecoverTasksDeps {
   return {
@@ -1402,5 +1405,78 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     expect(await mockFs.exists(taskFile)).toBe(true);
     expect(await mockFs.exists(`tasks/queues/done/${VALID_TASK_ID}.json`)).toBe(false);
     expect(await mockFs.exists(`tasks/queues/failed/${VALID_TASK_ID}.json`)).toBe(false);
+  });
+});
+
+
+describe('phase 2286: execution-record durability audit', () => {
+  it('keeps a running task and names record/stage/errno when startup intent confirmation fails', async () => {
+    const root = await createTempDir('phase2286-recovery-audit-');
+    const fs = new NodeFileSystem({ baseDir: root });
+    try {
+      const task = {
+        kind: 'subagent' as const,
+        mode: 'standard' as const,
+        id: '550e8400-e29b-41d4-a716-446655440000',
+        shortId: '550e8400',
+        intent: 'durability audit',
+        timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
+        parentClawId: 'parent',
+        createdAt: new Date().toISOString(),
+      };
+      const resultDir = `tasks/queues/results/${task.id}`;
+      const runningPath = `tasks/queues/running/${task.id}.json`;
+      const intentPath = `${resultDir}/${EXECUTION_RESUME_INTENT_FILE}`;
+      await Promise.all([
+        fs.ensureDir('tasks/queues/running'),
+        fs.ensureDir('tasks/queues/pending'),
+        fs.ensureDir('tasks/queues/failed'),
+        fs.ensureDir('tasks/queues/done'),
+        fs.ensureDir(resultDir),
+      ]);
+      await fs.writeAtomic(runningPath, JSON.stringify(task));
+      const intentBytes = JSON.stringify({
+        schema_version: 1,
+        taskId: task.id,
+        runId: task.id,
+        resultDir,
+        previousAttemptId: 'attempt-1',
+        reason: 'execution_context',
+        createdAtMs: 7,
+      }, null, 2);
+      await fs.writeAtomic(intentPath, intentBytes);
+      vi.spyOn(fs, 'syncSync').mockImplementation(syncPath => {
+        if (syncPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+          throw Object.assign(new Error('injected EACCES'), {
+            code: 'EACCES', errno: 13, syscall: 'fsync', path: syncPath,
+          });
+        }
+      });
+      const events: Array<[string, ...(string | number)[]]> = [];
+      const audit: AuditLog = {
+        write: (type: string, ...cols: (string | number)[]) => { events.push([type, ...cols]); },
+        preview: (value: string) => value,
+        message: (value: string) => value,
+        summary: (value: string) => value,
+      };
+
+      await recoverTasks(makeRecoverDeps(fs, audit));
+
+      expect(await fs.exists(runningPath)).toBe(true);
+      expect(await fs.exists(`tasks/queues/pending/${task.id}.json`)).toBe(false);
+      expect(await fs.read(intentPath)).toBe(intentBytes);
+      const failure = events.find(event => event[0] === TASK_AUDIT_EVENTS.RECOVERY_FAILED
+        && event.some(col => col === 'context=recover_running'));
+      expect(failure).toBeDefined();
+      const rendered = failure!.join(' ');
+      expect(rendered).toContain('"recordKind":"resume_intent"');
+      expect(rendered).toContain(`"recordPath":"${intentPath}"`);
+      expect(rendered).toContain('"stage":"sync_file"');
+      expect(rendered).toContain('"code":"EACCES"');
+      expect(rendered).toContain('"errno":13');
+      expect(rendered).toContain('injected EACCES');
+    } finally {
+      await cleanupTempDir(root);
+    }
   });
 });

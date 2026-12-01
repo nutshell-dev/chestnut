@@ -5,6 +5,11 @@
 
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import {
+  confirmExistingRecordDurability,
+  requireDurableRecordWrite,
+  type ExecutionRecordLocation,
+} from './execution-durability.js';
 
 export const EXECUTION_RESUME_INTENT_FILE = 'execution-resume-intent.json' as const;
 
@@ -108,6 +113,10 @@ export async function persistExecutionResumeIntent(
   if (existing?.kind === 'corrupt') {
     throw new ExecutionResumeIntentError('corrupt', `execution resume intent for ${intent.taskId} is corrupt: ${existing.reason}`);
   }
+  const location: ExecutionRecordLocation = {
+    kind: 'resume_intent',
+    path: intentPath(intent.resultDir),
+  };
   if (existing?.kind === 'ok') {
     if (!sameResumeBasis(existing.intent, intent)) {
       throw new ExecutionResumeIntentError(
@@ -115,9 +124,15 @@ export async function persistExecutionResumeIntent(
         `execution resume intent for ${intent.taskId} already names ${existing.intent.previousAttemptId}, not ${intent.previousAttemptId}`,
       );
     }
+    // Readable is not durable. Reconfirm the existing bytes without rewriting
+    // them, preserving createdAtMs and the original write's bytes.
+    confirmExistingRecordDurability(fs, location);
     return existing.intent;
   }
-  await fs.writeAtomic(intentPath(intent.resultDir), JSON.stringify(intent, null, 2));
+  requireDurableRecordWrite(
+    location,
+    await fs.writeAtomic(location.path, JSON.stringify(intent, null, 2)),
+  );
   return intent;
 }
 
