@@ -34,17 +34,18 @@ describe('claw-permissions no L4 import invariant', () => {
   });
 
   it('taskSyncDirs injected at assembly time cascades to permission checks', async () => {
-    const assemblePath = path.resolve(__dirname, '../../../src/assembly/assemble.ts');
+    const agentAccessPath = path.resolve(__dirname, '../../../src/assembly/agent-access.ts');
     const businessPath = path.resolve(__dirname, '../../../src/assembly/business-systems.ts');
-    const assembleContent = await fs.readFile(assemblePath, 'utf-8');
+    const agentAccessContent = await fs.readFile(agentAccessPath, 'utf-8');
     const businessContent = await fs.readFile(businessPath, 'utf-8');
-    const content = assembleContent + businessContent;
 
-    expect(content).toContain('taskSyncDirs:');
-    expect(content).toContain('TASKS_SYNC_SUBAGENT_DIR');
-    expect(content).toContain('TASKS_SYNC_SPAWN_DIR');
-    expect(content).toContain('TASKS_SYNC_SHADOW_DIR');
-    expect(content).toContain('TASKS_SYNC_EXEC_DIR');
-    expect(content).toContain('TASKS_SYNC_WRITE_DIR');
+    expect(agentAccessContent).toContain('export function rootPermissionOptions(');
+    expect(agentAccessContent).toContain('taskSyncDirs:');
+    expect(agentAccessContent).toContain('TASKS_SYNC_SUBAGENT_DIR');
+    expect(agentAccessContent).toContain('TASKS_SYNC_SPAWN_DIR');
+    expect(agentAccessContent).toContain('TASKS_SYNC_SHADOW_DIR');
+    expect(agentAccessContent).toContain('TASKS_SYNC_EXEC_DIR');
+    expect(agentAccessContent).toContain('TASKS_SYNC_WRITE_DIR');
+    expect(businessContent).toContain('...rootPermissionOptions(d)');
   });
 });

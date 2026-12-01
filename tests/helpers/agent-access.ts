@@ -8,6 +8,7 @@ import { createClawPermissionChecker } from '../../src/core/permissions/index.js
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import type { ConfirmedAuditLog } from '../../src/foundation/audit/index.js';
 import { prepareSubagentInput } from '../../src/core/subagent/index.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS } from './test-timeouts.js';
 
 /** Explicit ordinary test identity; Motion fixtures must opt into a different subject. */
 export function makeTestAgentAccess(
@@ -41,7 +42,7 @@ export function makeTestConfirmedAudit(): ConfirmedAuditLog {
   } as ConfirmedAuditLog;
 }
 
-export function makeTestPreparedSubagentInput(prompt = 'test task', timeoutMs = 1_000) {
+export function makeTestPreparedSubagentInput(prompt = 'test task', timeoutMs = SUBAGENT_SHORT_TIMEOUT_MS) {
   return prepareSubagentInput({
     inheritedAccess: makeTestAgentAccess(),
     parentActorId: 'test-parent',

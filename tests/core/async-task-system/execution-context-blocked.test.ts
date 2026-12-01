@@ -34,6 +34,7 @@ import {
   persistExecutionResumeIntent,
 } from '../../../src/core/async-task-system/execution-resume-intent.js';
 import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -51,7 +52,7 @@ function makeTask(input: unknown, id = '550e8400-e29b-41d4-a716-446655440000'): 
     id: makeFullTaskId(id),
     shortId: makeShortTaskId(id.slice(0, 8)),
     intent: 'preserve accepted work',
-    timeoutMs: 60_000,
+    timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
     parentClawId: 'parent',
     createdAt: '2026-01-01T00:00:00.000Z',
     executionInput: { schema_version: 1, input },
@@ -208,7 +209,7 @@ describe('Phase 2284 F1 execution-context blocking and recovery', () => {
     const legacy = prepareLegacySubagentInput({
       prompt: 'legacy without inherited access',
       tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-      budget: { timeoutMs: 60_000 },
+      budget: { timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS },
     });
     const h = await harness(legacy);
     const moveDone = vi.fn();

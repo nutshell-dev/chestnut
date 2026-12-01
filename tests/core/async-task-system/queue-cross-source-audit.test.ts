@@ -11,6 +11,7 @@ import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { waitFor } from '../../helpers/wait-for.js';
 import type { FileSystem, FileEntry } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 
 function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
@@ -146,6 +147,7 @@ describe('async-task queue cross-source audit (phase 284)', () => {
         kind: 'subagent',
         intent: 'test intent',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test intent', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'claw-1',
         mode: 'standard',

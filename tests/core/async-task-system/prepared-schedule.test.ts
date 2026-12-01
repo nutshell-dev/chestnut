@@ -21,6 +21,7 @@ import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { PreparedSubagentSchedule } from '../../../src/core/async-task-system/types.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
@@ -201,8 +202,14 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
     expect(result.disposition).toBe('existing');
   });
 
-  it('legacy schedule() still returns shortId and writes pending', async () => {
-    const payload = makeBasePayload();
+  it('prepared schedule() writer returns shortId and writes pending', async () => {
+    const payload = {
+      ...makeBasePayload(),
+      executionInput: {
+        schema_version: 1 as const,
+        input: makeTestPreparedSubagentInput('retro summarize', SUBAGENT_DEFAULT_TIMEOUT_MS),
+      },
+    };
     const shortId = await system.schedule('subagent', payload);
     expect(shortId).toBeTruthy();
     expect(shortId.length).toBe(8);

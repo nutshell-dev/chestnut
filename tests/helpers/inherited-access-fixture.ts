@@ -22,9 +22,12 @@ import {
 import { prepareSubagentInput, type SubagentInputDeclaration } from '../../src/core/subagent/index.js';
 import { runChildProcess } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { TEST_CLI_PROCESS_TIMEOUT_MS } from './test-timeouts.js';
 
 const CLI_ENTRY = path.resolve('dist/cli.js');
 const FIXED_LLM_URL = 'https://phase2284-fixed.invalid';
+/** Terminal execution observations may span several real subprocess/LLM turns. */
+const EXECUTION_OBSERVATION_TIMEOUT_MS = 15_000;
 
 export type FixedNetworkResponse =
   | { readonly kind: 'text'; readonly text: string }
@@ -377,7 +380,7 @@ export class InheritedAccessFixture {
         JSON.stringify(candidate.input).includes(tag));
       found = candidates.find(candidate => !terminal || candidate.outcome !== undefined);
       if (!found) throw new Error(`waiting for ${terminal ? 'terminal ' : ''}execution ${tag}`);
-    }, { timeout: 15_000, interval: 25 });
+    }, { timeout: EXECUTION_OBSERVATION_TIMEOUT_MS, interval: 25 });
     return found!;
   }
 
@@ -406,7 +409,7 @@ export class InheritedAccessFixture {
     const result = await runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
       cwd: this.workspace,
       env: { ...process.env, CHESTNUT_ROOT: this.workspace, NODE_ENV: 'test' },
-      timeoutMs: 10_000,
+      timeoutMs: TEST_CLI_PROCESS_TIMEOUT_MS,
     });
     if (result.error) throw result.error;
     const stdoutPath = path.join(this.evidenceDir, `cli-${this.evidence.length}.stdout`);

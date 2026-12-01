@@ -109,6 +109,7 @@ describe('Runtime audit events', () => {
       const events: string[] = [];
       vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string, ...args: string[]) => {
         events.push([type, ...args].join('\t'));
+        return { kind: 'durable' as const };
       });
       vi.spyOn(deps.snapshot, 'commit').mockRejectedValue(new Error('injected fs error'));
 
@@ -141,6 +142,7 @@ describe('Runtime audit events', () => {
       const events: string[] = [];
       vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string, ...args: string[]) => {
         events.push([type, ...args].join('\t'));
+        return { kind: 'durable' as const };
       });
       vi.spyOn(deps.snapshot, 'commit').mockResolvedValue({
         ok: false,

@@ -561,7 +561,7 @@ describe('exec-context-narrow-audit-invariant', () => {
   ]);
   /** D2 ToolPermissions */
   const D2_FIELDS = new Set([
-    'profile', 'permissionChecker',
+    'profile', 'permissionChecker', 'access',
   ]);
   /** D3 ExecutionInfra */
   const D3_FIELDS = new Set([

@@ -18,6 +18,7 @@ import { makeAudit } from '../../helpers/audit.js';
 import { createTestTaskSystem, createMockWatcherFactory } from '../../helpers/task-system.js';
 import { waitFor } from '../../helpers/wait-for.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 /** abort 后立即 settle 的 hanging LLM（signal 传播 reject）。 */
 function createAbortSettleMockLLM(): LLMOrchestrator {
@@ -91,6 +92,7 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
       mode: 'standard',
       intent: 'lifecycle outcome test',
       timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+      executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('lifecycle outcome test', SUBAGENT_DEFAULT_TIMEOUT_MS) },
       maxSteps: 10,
       parentClawId: 'parent-claw',
     });

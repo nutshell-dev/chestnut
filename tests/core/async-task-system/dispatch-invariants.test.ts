@@ -28,6 +28,7 @@ import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 /**
  * Phase 1147 r127 B fork: dispatch latency invariant.
@@ -116,6 +117,7 @@ describe('phase 878: schedule writeAtomic failure index consistency', () => {
 
     await expect(
       system.schedule('subagent', {
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
         parentClawId: 'claw-1',
         parentClawDir: '/tmp/claw',
         goal: 'test goal',

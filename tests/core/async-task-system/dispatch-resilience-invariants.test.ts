@@ -19,6 +19,7 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { ToolTask } from '../../../src/core/async-task-system/types.js';
 import type { WatcherFactory, WatchEvent } from '../../../src/foundation/file-watcher/index.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS, SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 const DISPATCH_RETRY_ADVANCE_MS = 1100; // 推进 1.1s，跨过 dispatch 的 1s 重试间隔。
 
@@ -116,6 +117,7 @@ describe('phase883.test.ts', () => {
       });
 
       const shortId = await system.schedule('subagent', {
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
         parentClawId: 'claw-1',
         parentClawDir: '/tmp/claw',
         goal: 'test goal',
@@ -180,6 +182,7 @@ describe('phase883.test.ts', () => {
 
       await expect(
         system.schedule('subagent', {
+          executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
           parentClawId: 'claw-1',
           parentClawDir: '/tmp/claw',
           goal: 'test goal',
@@ -607,6 +610,7 @@ describe('phase885.test.ts', () => {
 
       await expect(
         system.schedule('subagent', {
+          executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
           parentClawId: 'claw-1',
           parentClawDir: '/tmp/claw',
           goal: 'test goal',
