@@ -109,6 +109,11 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       }),
     } as unknown as ProcessManager;
     const spawnInputs: Array<{ clawId: string; agentDir: string; chestnutRoot: string }> = [];
+    // Fix the stale timestamp BEFORE the supervisor captures observedAt. The
+    // production check is strict `observedAt - hb.ts > 180_000`; computing
+    // `Date.now() - 180_001` inside readHeartbeat only races a 1ms margin and
+    // becomes non-stale whenever the read itself takes >=1ms.
+    const staleHeartbeatTs = Date.now() - 180_001 - 60_000;
     const executorDaemonProtocol = {
       createSpawnOptions: (input: { clawId: string; agentDir: string; chestnutRoot: string }): SpawnOptions => {
         spawnInputs.push(input);
@@ -116,7 +121,7 @@ describe('Phase 2262 Step B: Assembly executor-supervisor bindings', () => {
       },
       readHeartbeat: () => ({
         kind: 'ok' as const,
-        ts: Date.now() - 180_001,
+        ts: staleHeartbeatTs,
         pid: 4242,
         generationId: 'generation',
         startTime: 'start',
