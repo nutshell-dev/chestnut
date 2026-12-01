@@ -35,8 +35,14 @@ import { runContractVerifier } from '../../src/core/contract/verifier-job.js';
 import { makeSubtaskId } from '../../src/core/contract/types.js';
 import {
   createDefaultSubagentExecutionRunner,
+  createSubagentExecutionRunner,
+  inspectSubagentInputAccess,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
+  projectSubagentResult,
   runSubagent,
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
 } from '../../src/core/subagent/index.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { completeSubtask } from '../helpers/contract-subtask.js';
@@ -126,6 +132,30 @@ function shadowCompatibilityContext(root: RootHandle) {
   return cloneExecContext(root.ctx, { currentToolUseId: 'toolu_phase2284_shadow_compat' });
 }
 
+function ownerOutcome(clawDir: string, execution: { resultDir: string }): {
+  outcomePath: string;
+  outcome: Record<string, unknown>;
+} {
+  const attemptsDir = path.join(clawDir, execution.resultDir, 'execution', 'attempts');
+  const entries = readdirSync(attemptsDir, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && entry.name === 'outcome.json')
+    .map(entry => path.join(entry.parentPath, entry.name))
+    .sort();
+  const outcomePath = entries.at(-1);
+  if (outcomePath === undefined) throw new Error(`no owner outcome under ${attemptsDir}`);
+  return { outcomePath, outcome: JSON.parse(readFileSync(outcomePath, 'utf8')) as Record<string, unknown> };
+}
+
+interface SubagentExecutionIdentityLike {
+  readonly runId: string;
+  readonly resultDir: string;
+  readonly attemptId: string;
+}
+
+function relativeResultDir(clawDir: string, absolute: string): string {
+  return path.relative(clawDir, absolute).split(path.sep).join('/');
+}
+
 function shadowSnapshot(root: RootHandle) {
   return {
     systemPrompt: 'Phase 2284 real parent snapshot',
@@ -180,34 +210,125 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     }
   }, INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS);
 
-  it('V02/V05: an ordinary child keeps peer access but not Motion access, while Motion broadcast returns real peer content', async () => {
+  const accessVariants = [
+    'spawn-runner',
+    'spawn-compat',
+    'spawn-async',
+    'shadow-runner',
+    'shadow-compat',
+    'shadow-async',
+  ] as const;
+
+  function recordAccessEvidence(
+    fixture: InheritedAccessFixture,
+    variant: (typeof accessVariants)[number],
+    parent: RootHandle,
+    observation: ExecutionObservation,
+    probe: { outputPath: string; exitCodePath: string },
+    cliArgs: readonly string[],
+    probeKind: 'peer' | 'forbidden',
+  ): void {
+    if (observation.outcomePath === undefined) throw new Error(`missing outcome for ${variant}/${probeKind}`);
+    fixture.recordAccessCase({
+      variant,
+      parentActorId: parent.ctx.clawId,
+      parentSubject: parent.access.subject,
+      targetClaw: 'beta',
+      forbiddenClaw: 'motion',
+      actorId: observation.actorId,
+      inputDigest: observation.inputDigest,
+      inputRef: observation.inputPath,
+      outcomeRef: observation.outcomePath,
+      cliArgs,
+      exitCodePath: probe.exitCodePath,
+      outputPath: probe.outputPath,
+      probeKind,
+    });
+  }
+
+  it.each(accessVariants)('V02 %s: ordinary alpha child really reaches beta and is denied Motion', async variant => {
     const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-g');
     const motion = await fixture.root('motion');
     const alpha = await fixture.root('alpha');
-    const needle = 'phase2284-broadcast-nonempty-needle';
-    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), needle);
+    const betaNeedle = 'phase2286-beta-target-needle';
+    const alphaNeedle = 'phase2286-alpha-self-needle';
+    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), betaNeedle);
+    writeFileSync(path.join(alpha.clawDir, 'clawspace', 'needle.txt'), alphaNeedle);
 
-    const ordinaryTag = 'v02-ordinary-boundary';
-    const peer = fixture.cliProbe(alpha, `${ordinaryTag}-peer`, ['claw', 'alpha', 'ps']);
-    const denied = fixture.cliProbe(alpha, `${ordinaryTag}-motion`, ['claw', 'motion', 'ps']);
-    fixture.network.script(ordinaryTag, [
+    const tag = `v02-${variant}`;
+    const peerArgs = ['claw', 'beta', 'ps'] as const;
+    const deniedArgs = ['claw', 'motion', 'ps'] as const;
+    const peer = fixture.cliProbe(alpha, `${tag}-peer`, peerArgs);
+    const denied = fixture.cliProbe(alpha, `${tag}-motion`, deniedArgs);
+    const final = variant.startsWith('shadow')
+      ? fixedTool('done', { result: `completed ${tag}` })
+      : fixedText(`completed ${tag}`);
+    fixture.network.script(tag, [
       fixedTool('exec', { command: peer.command }),
       fixedTool('exec', { command: denied.command }),
-      fixedTool('search', { text: needle, claw: '*' }),
-      fixedText('ordinary boundary checks finished'),
+      fixedTool('read', { path: 'needle.txt', claw: 'beta' }),
+      final,
     ]);
-    expect((await fixture.invokeTool(alpha, 'spawn', {
-      intent: `E2E:${ordinaryTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
-    })).success).toBe(true);
-    const ordinary = await fixture.observation(alpha, ordinaryTag);
-    expectInherited(ordinary, alpha);
-    expect(readFileSync(peer.exitCodePath, 'utf8')).toBe('0');
+
+    if (variant === 'spawn-runner' || variant === 'spawn-async') {
+      const result = await fixture.invokeTool(alpha, 'spawn', {
+        intent: `E2E:${tag}`, async: variant === 'spawn-async',
+        timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
+      });
+      expect(result.success).toBe(true);
+    } else if (variant === 'spawn-compat') {
+      const result = await runSpawnSync({
+        intent: `E2E:${tag}`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
+        systemPrompt: 'Phase 2286 spawn compatibility', ctx: alpha.ctx,
+      });
+      expect(result.success).toBe(true);
+    } else if (variant === 'shadow-compat') {
+      const result = await runShadow({
+        task: `E2E:${tag}`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
+        ctx: shadowCompatibilityContext(alpha), mainMessages: [], turnSnapshot: shadowSnapshot(alpha),
+      });
+      expect(result.success).toBe(true);
+    } else {
+      await fixture.runRootTurn(alpha, `root-${tag}`, fixedTool('shadow', {
+        task: `E2E:${tag}`, async: variant === 'shadow-async',
+        timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
+      }));
+    }
+
+    const observation = await fixture.observation(alpha, tag);
+    expectInherited(observation, alpha);
+    expect(observation.actorId).not.toBe(alpha.ctx.clawId);
+    expect(observation.access).toEqual(alpha.access);
+    expect(observation.access).not.toEqual(motion.access);
+    expect(observation.outcome).toMatchObject({ kind: 'completed' });
+    expect(fixture.network.callCount(tag)).toBeGreaterThanOrEqual(4);
+
+    expect(readFileSync(peer.exitCodePath, 'utf8'), readFileSync(peer.outputPath, 'utf8')).toBe('0');
     expect(readFileSync(peer.outputPath, 'utf8')).toContain('No background exec tasks running.');
-    expect(readFileSync(denied.exitCodePath, 'utf8')).toBe('1');
+    expect(readFileSync(denied.exitCodePath, 'utf8'), readFileSync(denied.outputPath, 'utf8')).toBe('1');
     expect(readFileSync(denied.outputPath, 'utf8')).toContain('motion access denied: caller=agent operation=read');
-    expect(toolResults(ordinary, 'search').join('\n')).toContain('broadcast is Motion-only');
-    expect(toolResults(ordinary, 'search').join('\n')).not.toContain('needle.txt');
-    expect(ordinary.access).not.toEqual(motion.access);
+    const readResult = toolResults(observation, 'read').join('\n');
+    expect(readResult).toContain(betaNeedle);
+    expect(readResult).not.toContain(alphaNeedle);
+
+    recordAccessEvidence(fixture, variant, alpha, observation, peer, peerArgs, 'peer');
+    recordAccessEvidence(fixture, variant, alpha, observation, denied, deniedArgs, 'forbidden');
+    const cases = JSON.parse(readFileSync(fixture.evidencePath('access-cases.json'), 'utf8')) as Array<{
+      variant: string; targetClaw: string; forbiddenClaw: string; probeKind: string;
+    }>;
+    expect(cases.filter(item => item.variant === variant)).toHaveLength(2);
+    expect(cases.filter(item => item.variant === variant).map(item => item.probeKind).sort()).toEqual(['forbidden', 'peer']);
+    expect(cases.filter(item => item.variant === variant).every(item =>
+      item.targetClaw === 'beta' && item.forbiddenClaw === 'motion')).toBe(true);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+
+  it('V05: Motion broadcast still returns real peer content (not a substitute for V02)', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    await fixture.root('alpha');
+    const needle = 'phase2286-broadcast-nonempty-needle';
+    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), needle);
 
     const motionTag = 'v05-motion-broadcast';
     fixture.network.script(motionTag, [
@@ -222,21 +343,39 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     expect(toolResults(broadcast, 'search').join('\n')).toContain(needle);
     expect(toolResults(broadcast, 'search').join('\n')).toContain('needle.txt');
     expect(toolResults(broadcast, 'search').join('\n')).toContain('beta');
+    expect(toolResults(broadcast, 'search').join('\n')).not.toContain(
+      'broadcast is Motion-only',
+    );
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V03/V16: Motion and ordinary shadow → synchronous spawn preserve two actor levels and reject shadow recursion', async () => {
     const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-g');
+    const betaNeedle = 'phase2286-nested-beta-needle';
+    const alphaNeedle = 'phase2286-nested-alpha-needle';
+    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), betaNeedle);
+    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'alpha', 'clawspace', 'needle.txt'), alphaNeedle);
     for (const id of ['motion', 'alpha'] as const) {
       const root = await fixture.root(id);
       const parentTag = `v03-${id}-shadow`;
       const childTag = `v03-${id}-spawn`;
-      const probe = fixture.cliProbe(root, childTag, id === 'motion'
-        ? ['claw', 'list', '--summary']
-        : ['claw', 'alpha', 'ps']);
-      fixture.network.script(childTag, [fixedTool('exec', { command: probe.command }), fixedText(`nested ${id} finished`)]);
+      const peer = id === 'motion'
+        ? fixture.cliProbe(root, childTag, ['claw', 'list', '--summary'])
+        : fixture.cliProbe(root, childTag, ['claw', 'beta', 'ps']);
+      const denied = id === 'motion'
+        ? undefined
+        : fixture.cliProbe(root, `${childTag}-motion`, ['claw', 'motion', 'ps']);
+      fixture.network.script(childTag, id === 'motion'
+        ? [fixedTool('exec', { command: peer.command }), fixedText('nested motion finished')]
+        : [
+            fixedTool('exec', { command: peer.command }),
+            fixedTool('exec', { command: denied!.command }),
+            fixedTool('read', { path: 'needle.txt', claw: 'beta' }),
+            fixedText('nested alpha finished'),
+          ]);
       fixture.network.script(parentTag, [
         fixedTool('shadow', { task: 'recursive shadow must be rejected' }),
-        fixedTool('spawn', { intent: `E2E:${childTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4 }),
+        fixedTool('spawn', { intent: `E2E:${childTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6 }),
         fixedTool('done', { result: `nested shadow ${id} finished` }),
       ]);
       await fixture.runRootTurn(root, `root-${parentTag}`, fixedTool('shadow', {
@@ -249,11 +388,22 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       expectInherited(child, root, parent.actorId);
       expect(child.parentActorId).toBe(parent.actorId);
       expect(child.actorId).not.toBe(parent.actorId);
+      expect(child.access).toEqual(root.access);
       expect(toolResults(parent, 'shadow').join('\n')).toContain(
         'shadow is not callable from within a shadow (no recursion).',
       );
       expect((await fixture.observations(root)).filter(item => JSON.stringify(item.input).includes(`E2E:${parentTag}`))).toHaveLength(1);
-      expectCliSuccess(root, probe, id === 'motion' ? 'alpha' : 'No background exec tasks running.');
+      if (id === 'motion') {
+        expectCliSuccess(root, peer, 'alpha');
+      } else {
+        expect(readFileSync(peer.exitCodePath, 'utf8'), readFileSync(peer.outputPath, 'utf8')).toBe('0');
+        expect(readFileSync(peer.outputPath, 'utf8')).toContain('No background exec tasks running.');
+        expect(readFileSync(denied!.exitCodePath, 'utf8'), readFileSync(denied!.outputPath, 'utf8')).toBe('1');
+        expect(readFileSync(denied!.outputPath, 'utf8')).toContain('motion access denied: caller=agent operation=read');
+        const readResult = toolResults(child, 'read').join('\n');
+        expect(readResult).toContain(betaNeedle);
+        expect(readResult).not.toContain(alphaNeedle);
+      }
     }
   }, INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS);
 
@@ -718,4 +868,252 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       outcome: { recovery: 'execution_context', cause: { code: 'scope_mismatch' } },
     });
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+  it('V21/E: accepted SubAgent M02 reaches sync Spawn runner and compatibility content verbatim', async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-e');
+    const alpha = await fixture.root('alpha');
+    const tag = 'v21-spawn-context-m02';
+    const mismatched = decodeAgentAccessBinding({ ...alpha.access, scope: 'c'.repeat(64) });
+    const createAttempt = vi.fn(() => { throw new Error('createAttempt must not run for admission rejection'); });
+    const makeRunner = () => createSubagentExecutionRunner({
+      fs: alpha.ctx.fs,
+      boundAccess: mismatched,
+      newAttemptId: () => randomUUID(),
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, mismatched, { resume: request.resume }),
+        createAttempt,
+      },
+    });
+
+    const runnerResult = await runSpawnSync({
+      intent: `E2E:${tag}-runner`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      systemPrompt: 'Phase 2286 spawn runner context', ctx: alpha.ctx, subagentRunner: makeRunner(),
+    });
+    expect(runnerResult.success).toBe(false);
+    expect(runnerResult.error).toBe('spawn_sync_failed');
+    expect(runnerResult.content).toBe(SUBAGENT_EXECUTION_CONTEXT_MESSAGE);
+    const runnerIdentity = runnerResult.metadata?.execution as SubagentExecutionIdentityLike;
+    const runnerOwner = ownerOutcome(alpha.clawDir, runnerIdentity);
+    expect(runnerOwner.outcome).toMatchObject({
+      kind: 'failed', recovery: 'execution_context', content: SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+      cause: { code: 'scope_mismatch', stage: 'input_admission' },
+    });
+    expect(runnerResult.content).toBe(runnerOwner.outcome.content);
+    expect(runnerResult.metadata).toMatchObject({
+      execution: { attemptId: runnerIdentity.attemptId },
+      outcomeKind: 'failed',
+      executionRecovery: 'execution_context',
+      executionEvidenceRef: expect.stringContaining('outcome.json'),
+      executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+    });
+    expect(createAttempt).not.toHaveBeenCalled();
+    expect(fixture.network.callCount(`${tag}-runner`)).toBe(0);
+
+    const compatRunner = makeRunner();
+    const compatResult = await runSpawnSync({
+      intent: `E2E:${tag}-compat`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      systemPrompt: 'Phase 2286 spawn compat context', ctx: alpha.ctx,
+      runSubagent: async opts => {
+        const input = prepareSubagentInput({
+          inheritedAccess: opts.boundAccess,
+          parentActorId: opts.parentActorId,
+          prompt: opts.prompt,
+          systemPrompt: opts.systemPrompt,
+          tools: { manifest: createCanonicalToolManifest(opts.registry.getAll()) },
+          toolProfile: opts.toolProfile,
+          budget: {
+            timeoutMs: opts.timeoutMs,
+            ...(opts.maxSteps !== undefined ? { maxSteps: opts.maxSteps } : {}),
+          },
+        });
+        const ref = await compatRunner.start({
+          runId: opts.agentId,
+          resultDir: relativeResultDir(alpha.clawDir, opts.resultDir),
+          input,
+          signal: opts.signal,
+          deadlineAtMs: Date.now() + opts.timeoutMs,
+        });
+        return projectSubagentResult(await ref.completion);
+      },
+    });
+    expect(compatResult.success).toBe(false);
+    expect(compatResult.error).toBe('spawn_sync_failed');
+    expect(compatResult.content).toBe(SUBAGENT_EXECUTION_CONTEXT_MESSAGE);
+    const compatIdentity = compatResult.metadata?.execution as SubagentExecutionIdentityLike;
+    const compatOwner = ownerOutcome(alpha.clawDir, compatIdentity);
+    expect(compatResult.content).toBe(compatOwner.outcome.content);
+    expect(createAttempt).not.toHaveBeenCalled();
+    expect(fixture.network.callCount(`${tag}-compat`)).toBe(0);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+
+  it('V22/E: an existing real-resume M03 ref is delivered verbatim by sync Spawn', async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-e');
+    const alpha = await fixture.root('alpha');
+    const tag = 'v22-spawn-context-m03';
+    const legacy = prepareLegacySubagentInput({
+      prompt: `E2E:${tag}`,
+      tools: { manifest: createCanonicalToolManifest(alpha.registry.getAll()) },
+      budget: { timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4 },
+    });
+    const realRunner = createSubagentExecutionRunner({
+      fs: alpha.ctx.fs,
+      boundAccess: alpha.access,
+      newAttemptId: () => randomUUID(),
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, alpha.access, { resume: request.resume }),
+        createAttempt: vi.fn(() => { throw new Error('legacy rejection must not create an attempt'); }),
+      },
+    });
+    const sourceDir = `tasks/sync/spawn/${tag}-source`;
+    const first = await realRunner.start({ runId: `${tag}-source`, resultDir: sourceDir, input: legacy });
+    const firstOutcome = await first.completion;
+    expect(firstOutcome).toMatchObject({
+      kind: 'failed', recovery: 'execution_context', content: SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+    });
+    const resumed = await realRunner.resume({
+      runId: `${tag}-source`, resultDir: sourceDir, input: legacy,
+      previousAttemptId: first.identity.attemptId,
+    });
+    const owner = await resumed.completion;
+    expect(owner).toMatchObject({
+      kind: 'failed', recovery: 'execution_context', content: SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+    });
+    const resumedOwner = ownerOutcome(alpha.clawDir, resumed.identity);
+    expect(resumedOwner.outcome.content).toBe(SUBAGENT_RECOVERY_BLOCKED_MESSAGE);
+
+    // Consumption boundary: the tool receives the already-created real owner ref;
+    // it does not gain a new resume API or start a fabricated recovery attempt.
+    const result = await runSpawnSync({
+      intent: `E2E:${tag}-consume`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      systemPrompt: 'Phase 2286 spawn M03 consumption', ctx: alpha.ctx,
+      subagentRunner: { start: async () => resumed },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('spawn_sync_failed');
+    expect(result.content).toBe(SUBAGENT_RECOVERY_BLOCKED_MESSAGE);
+    expect(result.metadata).toMatchObject({
+      execution: { attemptId: resumed.identity.attemptId },
+      outcomeKind: 'failed',
+      executionRecovery: 'execution_context',
+    });
+    expect(fixture.network.callCount(tag)).toBe(0);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+
+  it('V23/F: accepted SubAgent M02 reaches sync Shadow runner and compatibility content verbatim', async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-f');
+    const alpha = await fixture.root('alpha');
+    const tag = 'v23-shadow-context-m02';
+    const mismatched = decodeAgentAccessBinding({ ...alpha.access, scope: 'c'.repeat(64) });
+    const createAttempt = vi.fn(() => { throw new Error('createAttempt must not run for admission rejection'); });
+    const makeRunner = () => createSubagentExecutionRunner({
+      fs: alpha.ctx.fs,
+      boundAccess: mismatched,
+      newAttemptId: () => randomUUID(),
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, mismatched, { resume: request.resume }),
+        createAttempt,
+      },
+    });
+    const shadowCtx = shadowCompatibilityContext(alpha);
+    const runnerResult = await runShadow({
+      task: `E2E:${tag}-runner`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      ctx: shadowCtx, mainMessages: [], turnSnapshot: shadowSnapshot(alpha),
+      subagentRunner: makeRunner(),
+    });
+    expect(runnerResult.success).toBe(false);
+    expect(runnerResult.error).toBe('subagent_access_binding');
+    expect(runnerResult.content).toBe(SUBAGENT_EXECUTION_CONTEXT_MESSAGE);
+    expect(runnerResult.metadata).toMatchObject({
+      outcomeKind: 'failed',
+      executionRecovery: 'execution_context',
+      executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+    });
+    expect(createAttempt).not.toHaveBeenCalled();
+    expect(fixture.network.callCount(`${tag}-runner`)).toBe(0);
+
+    const compatRunner = makeRunner();
+    const compatResult = await runShadow({
+      task: `E2E:${tag}-compat`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      ctx: shadowCompatibilityContext(alpha), mainMessages: [], turnSnapshot: shadowSnapshot(alpha),
+      runSubagent: async opts => {
+        const input = prepareSubagentInput({
+          inheritedAccess: opts.boundAccess,
+          parentActorId: opts.parentActorId,
+          prompt: opts.prompt,
+          systemPrompt: opts.systemPrompt,
+          messages: opts.messages,
+          tools: { manifest: createCanonicalToolManifest(opts.registry.getAll()) },
+          toolProfile: opts.toolProfile,
+          budget: {
+            timeoutMs: opts.timeoutMs,
+            ...(opts.maxSteps !== undefined ? { maxSteps: opts.maxSteps } : {}),
+          },
+          resultCapture: { toolName: opts.resultTool ?? 'done' },
+        });
+        const ref = await compatRunner.start({
+          runId: opts.agentId,
+          resultDir: relativeResultDir(alpha.clawDir, opts.resultDir),
+          input,
+          signal: opts.signal,
+          deadlineAtMs: Date.now() + opts.timeoutMs,
+        });
+        return projectSubagentResult(await ref.completion);
+      },
+    });
+    expect(compatResult.success).toBe(false);
+    expect(compatResult.error).toBe('subagent_access_binding');
+    expect(compatResult.content).toBe(SUBAGENT_EXECUTION_CONTEXT_MESSAGE);
+    expect(createAttempt).not.toHaveBeenCalled();
+    expect(fixture.network.callCount(`${tag}-compat`)).toBe(0);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+
+  it('V24/F: an existing real-resume M03 ref is delivered verbatim by sync Shadow', async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence('phase2286-f');
+    const alpha = await fixture.root('alpha');
+    const tag = 'v24-shadow-context-m03';
+    const legacy = prepareLegacySubagentInput({
+      prompt: `E2E:${tag}`,
+      tools: { manifest: createCanonicalToolManifest(alpha.registry.getAll()) },
+      budget: { timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4 },
+    });
+    const realRunner = createSubagentExecutionRunner({
+      fs: alpha.ctx.fs,
+      boundAccess: alpha.access,
+      newAttemptId: () => randomUUID(),
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, alpha.access, { resume: request.resume }),
+        createAttempt: vi.fn(() => { throw new Error('legacy rejection must not create an attempt'); }),
+      },
+    });
+    const sourceDir = `tasks/sync/shadow/${tag}-source`;
+    const first = await realRunner.start({ runId: `${tag}-source`, resultDir: sourceDir, input: legacy });
+    await first.completion;
+    const resumed = await realRunner.resume({
+      runId: `${tag}-source`, resultDir: sourceDir, input: legacy,
+      previousAttemptId: first.identity.attemptId,
+    });
+    const owner = await resumed.completion;
+    expect(owner).toMatchObject({
+      kind: 'failed', recovery: 'execution_context', content: SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+    });
+
+    const result = await runShadow({
+      task: `E2E:${tag}-consume`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
+      ctx: shadowCompatibilityContext(alpha), mainMessages: [], turnSnapshot: shadowSnapshot(alpha),
+      subagentRunner: { start: async () => resumed },
+    });
+    expect(result.success).toBe(false);
+    expect(result.error).toBe('subagent_access_binding');
+    expect(result.content).toBe(SUBAGENT_RECOVERY_BLOCKED_MESSAGE);
+    expect(result.metadata).toMatchObject({
+      execution: { attemptId: resumed.identity.attemptId },
+      outcomeKind: 'failed',
+      executionRecovery: 'execution_context',
+    });
+    expect(fixture.network.callCount(tag)).toBe(0);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
+
 });

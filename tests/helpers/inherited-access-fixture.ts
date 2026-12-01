@@ -227,6 +227,31 @@ export interface RootHandle extends RuntimeInternals {
   readonly registry: ToolRegistry;
 }
 
+/** Phase 2286 G: one real access probe recorded against the child's actual outcome. */
+export type AccessCaseVariant =
+  | 'spawn-runner'
+  | 'spawn-compat'
+  | 'spawn-async'
+  | 'shadow-runner'
+  | 'shadow-compat'
+  | 'shadow-async';
+
+export interface AccessCaseRecord {
+  readonly variant: AccessCaseVariant;
+  readonly parentActorId: string;
+  readonly parentSubject: string;
+  readonly targetClaw: 'beta';
+  readonly forbiddenClaw: 'motion';
+  readonly actorId: string;
+  readonly inputDigest: string;
+  readonly inputRef: string;
+  readonly outcomeRef: string;
+  readonly cliArgs: readonly string[];
+  readonly exitCodePath: string;
+  readonly outputPath: string;
+  readonly probeKind: 'peer' | 'forbidden';
+}
+
 export interface CliProbe {
   readonly command: string;
   readonly outputPath: string;
@@ -415,6 +440,26 @@ export class InheritedAccessFixture {
       });
       this.retentionScope.retain({ code: reason });
     }
+  }
+
+  /**
+   * Append one access-case record only after its referenced observation and CLI
+   * probe files exist. Missing evidence is a test failure, never a blank slot.
+   */
+  recordAccessCase(record: AccessCaseRecord): void {
+    for (const [label, pathname] of [
+      ['inputRef', record.inputRef],
+      ['outcomeRef', record.outcomeRef],
+      ['exitCodePath', record.exitCodePath],
+      ['outputPath', record.outputPath],
+    ] as const) {
+      if (!existsSync(pathname)) throw new Error(`access-case ${record.variant}/${record.probeKind} ${label} missing: ${pathname}`);
+    }
+    const pathname = this.evidencePath('access-cases.json');
+    const existing = existsSync(pathname)
+      ? JSON.parse(readFileSync(pathname, 'utf8')) as AccessCaseRecord[]
+      : [];
+    writeFileSync(pathname, JSON.stringify([...existing, record], null, 2));
   }
 
   evidencePath(...segments: readonly string[]): string {
