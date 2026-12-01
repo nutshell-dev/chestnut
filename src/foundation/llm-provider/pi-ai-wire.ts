@@ -4,7 +4,9 @@
  * chestnut wire 类型 → pi-ai Context 映射（Phase 1925 Step C，设计稿 D1.1）。
  *
  * - system：options.system 与 role:'system' 消息折叠进 systemPrompt；
- * - user：string | (TextContent)[]；
+ * - user：string | (TextContent)[]；同一消息混合 tool_result 时先投影全部
+ *   ToolResultMessage 再投影 text —— pi-ai 在 user 边界为未回复 toolCall 补结果，
+ *   结果必须先交付；两组内部保持输入顺序，不同原始消息边界不变；
  * - assistant：text/thinking(含 signature)/tool_use → TextContent/ThinkingContent/ToolCall；
  *   config.dropThinkingBlocks 时剥离 thinking 块（MiniMax 等不支持回放的网关）；
  * - tool_result → ToolResultMessage：pi-ai 需要 toolName，chestnut wire 只有
@@ -120,12 +122,11 @@ export function buildPiAiContext(
     }
     if (message.role === 'user') {
       if (typeof message.content !== 'string') {
-        // tool_result 块独立成 ToolResultMessage（可与其他 text 块共存于同一 user 消息）
+        // tool_result 块独立成 ToolResultMessage（可与其他 text 块共存于同一 user 消息）。
+        // pi-ai 在 user 消息边界结算尚未回复的 toolCall 并补合成结果，因此同一原始
+        // user 内的真实结果必须先于其文本交付；两组各自保持输入顺序，不跨消息移动。
         const toolResults = message.content.filter((b) => b.type === 'tool_result');
         const rest = message.content.filter((b) => b.type !== 'tool_result');
-        if (rest.length > 0) {
-          messages.push({ role: 'user', content: mapUserContent(rest), timestamp: now });
-        }
         for (const block of toolResults) {
           const tr = block as { tool_use_id: string; content: string; is_error?: boolean };
           messages.push({
@@ -136,6 +137,9 @@ export function buildPiAiContext(
             isError: tr.is_error === true,
             timestamp: now,
           });
+        }
+        if (rest.length > 0) {
+          messages.push({ role: 'user', content: mapUserContent(rest), timestamp: now });
         }
       } else {
         messages.push({ role: 'user', content: message.content, timestamp: now });

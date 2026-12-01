@@ -112,14 +112,14 @@ describe('llm message projection (phase 1800)', () => {
       { type: 'thinking', thinking: 'THINKING_TEXT', thinkingSignature: 'thinking-signature' },
       { type: 'toolCall', id: 'call_projection', name: 'projection_tool', arguments: TOOL_INPUT },
     ]);
-    expect(context.messages[3]).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'MIXED_USER_TEXT' }] });
-    expect(context.messages[4]).toMatchObject({
+    expect(context.messages[3]).toMatchObject({
       role: 'toolResult',
       toolCallId: 'call_projection',
       toolName: 'projection_tool',
       content: [{ type: 'text', text: 'TOOL_RESULT_TEXT' }],
       isError: true,
     });
+    expect(context.messages[4]).toMatchObject({ role: 'user', content: [{ type: 'text', text: 'MIXED_USER_TEXT' }] });
     expect(messages).toEqual(before);
   });
 
@@ -134,13 +134,13 @@ describe('llm message projection (phase 1800)', () => {
 
     expect(context.systemPrompt).toBe('OPTIONS_SYSTEM\n\nSYSTEM_TEXT');
     expect(context.messages.map((message) => message.role)).toEqual([
-      'user', 'user', 'assistant', 'user', 'toolResult',
+      'user', 'user', 'assistant', 'toolResult', 'user',
     ]);
     expect(context.messages[2].content).toEqual([
       { type: 'text', text: 'ASSISTANT_TEXT' },
       { type: 'toolCall', id: 'call_projection', name: 'projection_tool', arguments: TOOL_INPUT },
     ]);
-    expect(context.messages[4]).toMatchObject({
+    expect(context.messages[3]).toMatchObject({
       role: 'toolResult', toolCallId: 'call_projection', isError: true,
     });
     expect(messages).toEqual(before);
