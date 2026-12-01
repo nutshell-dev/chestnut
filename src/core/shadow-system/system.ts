@@ -26,6 +26,7 @@ import {
   DONE_TOOL_NAME,
   prepareSubagentInput,
   projectSubagentResult,
+  SubagentExecutionContextError,
   type RunSubagentOptions,
   type RunSubagentResult,
   type SubagentExecutionIdentity,
@@ -142,6 +143,29 @@ function failShadowOutcome(
   resultDir: string,
   final: SubagentFinalOutcome,
 ): ToolResult {
+  if (final.recovery === 'execution_context' && final.kind !== 'completed') {
+    // The owner already produced the accepted M02/M03 text. Keep it byte-for-byte;
+    // the typed cause/identity/evidence stays in metadata and the audit column.
+    emitShadowFailed(ctx.auditWriter, shadowId, JSON.stringify({
+      runId: final.identity.runId,
+      attemptId: final.identity.attemptId,
+      recovery: final.recovery,
+      evidenceRef: final.evidenceRef,
+      cause: final.cause,
+    }));
+    return {
+      success: false,
+      content: final.content,
+      error: 'subagent_access_binding',
+      metadata: {
+        shadowId,
+        shadowAuditPath: `${resultDir}/audit.tsv`,
+        ...executionMetadata(final),
+        executionPersistence: final.persistence,
+        executionArtifacts: final.artifacts,
+      },
+    };
+  }
   const cause = final.cause !== undefined ? final.cause : new Error(final.content);
   const errMsg = formatErr(cause);
   const classified = classifyTaskError(cause);
@@ -389,6 +413,12 @@ export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
       },
     };
   } catch (err) {
+    // The compatibility projection is a typed in-process boundary. Route it to
+    // the same failure projection before any generic formatting/audit, so the
+    // acquired execution outcome is neither duplicated nor rewritten.
+    if (err instanceof SubagentExecutionContextError) {
+      return failShadowOutcome(opts.ctx, shadowId, resultDir, err.outcome);
+    }
     const errMsg = formatErr(err);
     emitShadowFailed(opts.ctx.auditWriter, shadowId, errMsg);
     return {
