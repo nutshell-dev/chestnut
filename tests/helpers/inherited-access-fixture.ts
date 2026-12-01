@@ -10,6 +10,7 @@ import {
   saveGlobalConfigExclusive,
 } from '../../src/assembly/config/config-load.js';
 import type { AsyncTaskSystem } from '../../src/core/async-task-system/index.js';
+import { EXECUTION_LINK_FILE } from '../../src/core/async-task-system/execution-consumer.js';
 import type { ContractSystem } from '../../src/core/contract/index.js';
 import type { Message } from '../../src/foundation/dialog-store/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
@@ -436,6 +437,22 @@ export class InheritedAccessFixture {
 
   async observations(root: RootHandle): Promise<ExecutionObservation[]> {
     return scanExecutions(root.clawDir);
+  }
+
+  /**
+   * Wait for the owner-admitted link, not merely the prepared input sidecar.
+   * The input may exist before claim/admission and therefore cannot prove the
+   * task actually holds the dispatch slot.
+   */
+  async admittedObservation(root: RootHandle, tag: string): Promise<ExecutionObservation> {
+    let found: ExecutionObservation | undefined;
+    await vi.waitFor(() => {
+      found = scanExecutions(root.clawDir).find(candidate =>
+        JSON.stringify(candidate.input).includes(tag)
+        && existsSync(path.join(candidate.resultPath, EXECUTION_LINK_FILE)));
+      if (!found) throw new Error(`waiting for admitted execution ${tag}`);
+    }, { timeout: EXECUTION_OBSERVATION_TIMEOUT_MS, interval: 25 });
+    return found!;
   }
 
   /**
