@@ -656,7 +656,8 @@ export class RetrospectiveStore {
       }
       const item = await this._readRow(existing.path, existing.dir);
       if (item === null) {
-        if (!(await this.fs.exists(existing.path).catch(() => false))) {
+        // Phase 2290 Step B：查询异常不是缺席；只有正常 false 才继续按移动窗口重读。
+        if (!(await this.fs.exists(existing.path))) {
           continue; // find→read 之间被 beginDispatch/markSubmitted 移动 —— 重读新位置
         }
         // corrupt existing row — preserve and stop
@@ -696,18 +697,18 @@ export class RetrospectiveStore {
     const dispatchingPath = this.rowPath(contractId, 'dispatching');
     const submittedPath = this.rowPath(contractId, 'submitted');
 
-    const [hasReady, hasDispatching, hasSubmitted] = await Promise.all([
-      this.fs.exists(readyPath).catch(() => false),
-      this.fs.exists(dispatchingPath).catch(() => false),
-      this.fs.exists(submittedPath).catch(() => false),
-    ]);
+    // Phase 2290 Step B：按固定顺序探测；任一查询异常立即向上传播，不启动
+    // 后续没有结果消费者的探测，也不把异常折叠成 missing/busy/submitted。
+    const hasReady = await this.fs.exists(readyPath);
+    const hasDispatching = await this.fs.exists(dispatchingPath);
+    const hasSubmitted = await this.fs.exists(submittedPath);
 
     if (hasSubmitted) return 'submitted';
     if (hasDispatching) return 'busy';
     if (!hasReady) return 'missing';
 
     // Pre-check dispatching target to avoid accidental overwrite by move.
-    if (await this.fs.exists(dispatchingPath).catch(() => false)) {
+    if (await this.fs.exists(dispatchingPath)) {
       return 'busy';
     }
 
@@ -764,8 +765,8 @@ export class RetrospectiveStore {
     const dispatchingPath = this.rowPath(contractId, 'dispatching');
     const submittedPath = this.rowPath(contractId, 'submitted');
 
-    if (!(await this.fs.exists(dispatchingPath).catch(() => false))) {
-      if (await this.fs.exists(submittedPath).catch(() => false)) {
+    if (!(await this.fs.exists(dispatchingPath))) {
+      if (await this.fs.exists(submittedPath)) {
         return 'already_submitted';
       }
       throw new Error(`Cannot mark submitted: no dispatching row for ${contractId}`);
@@ -834,10 +835,9 @@ export class RetrospectiveStore {
     const dispatchingPath = this.rowPath(contractId, 'dispatching');
     const retiredPath = `${RETIRED_DIR}/${contractId}.json`;
     const outcomePath = `${ORPHAN_OUTCOMES_DIR}/${contractId}.json`;
-    const [hasDispatching, hasRetired] = await Promise.all([
-      this.fs.exists(dispatchingPath),
-      this.fs.exists(retiredPath),
-    ]);
+    // Phase 2290 Step B：串行短路；首项异常不启动没有结果消费者的第二项。
+    const hasDispatching = await this.fs.exists(dispatchingPath);
+    const hasRetired = await this.fs.exists(retiredPath);
 
     if (hasDispatching && hasRetired) {
       throw new Error(`Archived retrospective orphan for ${contractId} exists in both dispatching and retired`);
@@ -1028,7 +1028,9 @@ export class RetrospectiveStore {
 
     const found: RowLocation[] = [];
     for (const c of candidates) {
-      if (await this.fs.exists(c.path).catch(() => false)) {
+      // Phase 2290 Step B：三态逐项探测；异常立即传播，绝不视作该状态缺席，
+      // 也不因先扫到一行而跳过后续 multi-state 校验。
+      if (await this.fs.exists(c.path)) {
         found.push(c);
       }
     }
