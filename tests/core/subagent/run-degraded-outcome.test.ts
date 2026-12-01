@@ -1,4 +1,8 @@
-import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
+import {
+  makeTestAgentAccess,
+  makeTestPermissionChecker,
+  makeTestPreparedSubagentInput,
+} from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step G (SA-D6): degraded evidence 并入 outcome（runSubagent 级）。
  *
@@ -35,7 +39,9 @@ import {
   createDefaultSubagentExecutionRunner,
   projectSubagentResult,
   runSubagent,
+  startSubagent,
 } from '../../../src/core/subagent/run.js';
+import { createSubagentExecutionRunner } from '../../../src/core/subagent/execution-runner.js';
 import { SubagentExecutionContextError } from '../../../src/core/subagent/execution-context-error.js';
 import {
   SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
@@ -372,5 +378,72 @@ describe('Phase 2286 Step D execution-context projection', () => {
     expect(() => projectSubagentResult({
       ...completed, kind: 'failed', recovery: 'none', content: 'string cause', cause: 'boom',
     })).toThrow('boom');
+  });
+});
+
+
+/**
+ * Phase 2289 Step B08: a captured result never reclassifies a non-completed
+ * attempt, and a custom driver's content is projected verbatim.
+ */
+describe('Phase 2289 Step B: capture does not change degraded classifications', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function makeDoneCapableOpts() {
+    const opts = makeOpts();
+    (opts.registry as any).has = vi.fn((name: string) => name === 'done');
+    return opts;
+  }
+
+  it('B08: done capture followed by failure/interruption keeps kind, cause and message', async () => {
+    for (const [agentId, error, expectedKind] of [
+      ['b08-failed', new Error('loop boom'), 'failed'],
+      ['b08-interrupted', Object.assign(new Error('interrupted by owner'), { name: 'AbortError' }), 'interrupted'],
+    ] as const) {
+      runReactMock.mockImplementation(async (input: any) => {
+        const done = input.registry.get('done');
+        await done.execute({ result: 'must not become completed' }, { requestStop: vi.fn() });
+        throw error;
+      });
+      const opts = makeDoneCapableOpts();
+      opts.agentId = agentId;
+      opts.resultDir = `/tmp/test/result-${agentId}`;
+      const ref = await startSubagent(opts);
+      const outcome = await ref.completion;
+
+      expect(outcome.kind).toBe(expectedKind);
+      expect(outcome.content).toBe(error.message);
+      expect(outcome.cause).toBe(error);
+      expect(outcome.rawResult).toBeUndefined();
+    }
+  });
+
+  it('B08: a custom driver body is preserved as-is', async () => {
+    const fs = makeFs();
+    const runner = createSubagentExecutionRunner({
+      fs,
+      boundAccess: makeTestAgentAccess(),
+      driver: {
+        inspectInput: () => ({ kind: 'allowed', fact: {} }),
+        createAttempt: () => ({
+          completion: Promise.resolve({
+            content: 'custom driver content',
+            rawResult: { text: 'custom raw text' },
+          }),
+          close: () => {},
+        }),
+      },
+    });
+    const ref = await runner.start({
+      runId: 'b08-custom', resultDir: 'result-b08-custom', input: makeTestPreparedSubagentInput(),
+    });
+    const outcome = await ref.completion;
+    expect(outcome).toMatchObject({
+      kind: 'completed',
+      content: 'custom driver content',
+      rawResult: { text: 'custom raw text' },
+    });
   });
 });

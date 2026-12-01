@@ -202,3 +202,73 @@ describe('Phase 2248 Step C execution store', () => {
     await expect(store.readView({ ...claimed.claim, attemptId: 'missing' })).rejects.toBeInstanceOf(SubagentExecutionStoreError);
   });
 });
+
+/**
+ * Phase 2289 Step B09: the store persists the driver-provided public content
+ * together with raw evidence. Reopening a new outcome does not change it, and an
+ * already committed legacy outcome (empty public content + raw capture) is never
+ * rewritten or retried from its private capture.
+ */
+describe('Phase 2289 Step B execution-store content boundary', () => {
+  let tempDir: string | undefined;
+
+  afterEach(async () => {
+    if (tempDir) await cleanupTempDir(tempDir);
+    tempDir = undefined;
+  });
+
+  it('B09: new outcome reads back verbatim and an old captured outcome stays byte-identical', async () => {
+    tempDir = await createTrackedTempDir('chestnut-exec-store-phase2289-b09-');
+    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const location = { runId: 'b09-new', resultDir: 'results/b09-new' };
+    const store = createSubagentExecutionStore({ fs, resultDir: location.resultDir });
+    const input = await store.prepareInput(location, makeTestPreparedSubagentInput('b09 new'));
+    const claimed = await store.claimAttempt({
+      location, inputDigest: input.document.inputDigest, ordinal: 1, parentAttemptId: null, startBasis: 'start',
+    });
+    if (claimed.kind !== 'claimed') throw new Error('expected new claim');
+    await claimed.writer.transition({ state: 'prepared' });
+    await claimed.writer.transition({ state: 'running' });
+    await claimed.writer.settle({
+      kind: 'completed',
+      content: 'captured public text',
+      rawResult: { text: 'original text', capturedResult: { result: 'captured public text' } },
+    });
+
+    const read = await store.readView(claimed.claim);
+    expect(read.outcome).toMatchObject({
+      content: 'captured public text',
+      rawResult: { text: 'original text', capturedResult: { result: 'captured public text' } },
+    });
+
+    const legacyLocation = { runId: 'b09-legacy', resultDir: 'results/b09-legacy' };
+    const legacyStore = createSubagentExecutionStore({ fs, resultDir: legacyLocation.resultDir });
+    const legacyInput = await legacyStore.prepareInput(legacyLocation, makeTestPreparedSubagentInput('b09 legacy'));
+    const legacyClaim = await legacyStore.claimAttempt({
+      location: legacyLocation,
+      inputDigest: legacyInput.document.inputDigest,
+      ordinal: 1,
+      parentAttemptId: null,
+      startBasis: 'start',
+    });
+    if (legacyClaim.kind !== 'claimed') throw new Error('expected legacy claim');
+    await legacyClaim.writer.transition({ state: 'prepared' });
+    await legacyClaim.writer.transition({ state: 'running' });
+    await legacyClaim.writer.settle({
+      kind: 'completed',
+      content: '',
+      rawResult: { text: '', capturedResult: { result: 'old private reason' } },
+    });
+
+    const legacyOutcomePath = path.join(legacyLocation.resultDir, 'execution/attempts/1/outcome.json');
+    const before = await fs.read(legacyOutcomePath);
+    const reopened = await legacyStore.readView(legacyClaim.claim);
+    expect(reopened.outcome).toMatchObject({
+      content: '',
+      rawResult: { text: '', capturedResult: { result: 'old private reason' } },
+    });
+    expect(await fs.read(legacyOutcomePath)).toBe(before);
+    expect((await fs.list(path.join(legacyLocation.resultDir, 'execution/attempts'), { includeDirs: true })).map(entry => entry.name))
+      .toEqual(['1']);
+  });
+});
