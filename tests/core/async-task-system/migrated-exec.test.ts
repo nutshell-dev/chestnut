@@ -66,15 +66,31 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve };
 }
 
-async function waitForRunningTaskFile(dir: string, timeoutMs = ASYNC_SETTLE_TIMEOUT_MS): Promise<string> {
+type TaskDirReader = (dir: string) => Promise<string[]>;
+const taskDirReader: { readdir: TaskDirReader } = {
+  readdir: (dir) => fs.readdir(dir),
+};
+
+async function waitForRunningTaskFile(
+  dir: string,
+  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+  readdir: TaskDirReader = taskDirReader.readdir,
+): Promise<string> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
-    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    const names = await readdir(dir);
     const found = names.find(name => name.endsWith('.json'));
     if (found !== undefined) return found;
     await sleepMs(WAIT_POLL_INTERVAL_MS);
   }
   throw new Error(`Timed out waiting for a running task file in ${dir}`);
+}
+
+async function assertNoRunningTasks(
+  dir: string,
+  readdir: TaskDirReader = taskDirReader.readdir,
+): Promise<void> {
+  expect(await readdir(dir)).toHaveLength(0);
 }
 
 function makeMockAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
@@ -260,6 +276,68 @@ describe('createAsyncExecWrapper', () => {
   afterEach(async () => {
     await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
+  });
+
+
+  describe('Phase 2275 R1: directory read failure is not an empty directory', () => {
+    const injectedCodes = ['EACCES', 'EIO', 'ENOENT'] as const;
+    const injectedReadError = (code: string): Error => Object.assign(
+      new Error(`${code}: injected running-dir read`),
+      { code, errno: code },
+    );
+
+    it('propagates each wait read failure as the original object', async () => {
+      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
+      for (const code of injectedCodes) {
+        const error = injectedReadError(code);
+        const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(error);
+        try {
+          await expect(waitForRunningTaskFile(runningDir)).rejects.toBe(error);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    });
+
+    it('returns a discovered name and keeps the real empty-directory timeout', async () => {
+      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
+      const spy = vi.spyOn(taskDirReader, 'readdir')
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce(['task.json']);
+      try {
+        await expect(waitForRunningTaskFile(runningDir)).resolves.toBe('task.json');
+      } finally {
+        spy.mockRestore();
+      }
+      await expect(waitForRunningTaskFile(runningDir, 20))
+        .rejects.toThrow('Timed out waiting for a running task file');
+    });
+
+    it('assertNoRunningTasks accepts a real empty dir and rejects real contents', async () => {
+      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
+      await expect(assertNoRunningTasks(runningDir)).resolves.toBeUndefined();
+
+      const taskFile = path.join(runningDir, 'task.json');
+      await fs.writeFile(taskFile, '{}');
+      try {
+        await expect(assertNoRunningTasks(runningDir)).rejects.toThrow();
+      } finally {
+        await fs.rm(taskFile, { force: true });
+      }
+    });
+
+    it('propagates each assertion read failure as the original object', async () => {
+      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
+      for (const code of injectedCodes) {
+        const error = injectedReadError(code);
+        const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(error);
+        try {
+          await expect(assertNoRunningTasks(runningDir)).rejects.toBe(error);
+        } finally {
+          spy.mockRestore();
+        }
+      }
+    });
   });
 
   it('phase 2066: describes the L1 host invocation without Unix-only examples or schema expansion', () => {
@@ -602,8 +680,7 @@ describe('createAsyncExecWrapper', () => {
     expect(addListener).not.toHaveBeenCalled();
     expect(result.success).toBe(false);
     expect(result.content).toContain('Command not started: abort signal already aborted');
-    const runningFiles = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR)).catch(() => [] as string[]);
-    expect(runningFiles).toHaveLength(0);
+    await assertNoRunningTasks(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
   });
 
   it('forwards the parent abort reason to the execution factory before migration', async () => {
