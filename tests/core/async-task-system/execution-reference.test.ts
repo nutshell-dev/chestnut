@@ -100,7 +100,7 @@ describe('Phase 2248 F execution references', () => {
     const ref = reference(identity, pending.promise);
     const execution: TaskExecutionPort = {
       start: vi.fn(async () => ref),
-      open: vi.fn(), resume: vi.fn(),
+      open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn(),
     };
     const deliver = vi.fn(async () => ({ kind: 'delivered' as const }));
     const system = new AsyncTaskSystem(root, fs, {
@@ -142,7 +142,7 @@ describe('Phase 2248 F execution references', () => {
     const system = new AsyncTaskSystem(root, fs, {
       auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
       fsFactory: () => fs,
-      execution: { start: vi.fn(async () => ref), open: vi.fn(), resume: vi.fn() },
+      execution: { start: vi.fn(async () => ref), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
       deliverySink: { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
       createWatcher: createMockWatcherFactory(fs).factory,
     });
@@ -170,7 +170,7 @@ describe('Phase 2248 F execution references', () => {
     const system = new AsyncTaskSystem(root, fs, {
       auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
       fsFactory: () => fs, sharedRecovery,
-      execution: { start, open: vi.fn(), resume: vi.fn() },
+      execution: { start, open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
       deliverySink: { deliver }, createWatcher: createMockWatcherFactory(fs).factory,
     });
     await system.initialize();
@@ -211,7 +211,7 @@ describe('Phase 2248 F execution references', () => {
         identity, view: { identity, sequence: 1, state: 'settled' as const, outcome: final },
         ref, owner: 'settled' as const,
       })),
-      resume: vi.fn(),
+      resume: vi.fn(), inspectRecoveryReadiness: vi.fn(),
     };
     const result = await consumeTaskExecution(item, new AbortController().signal, {
       fs, execution, inputStore: createExecutionInputStore(fs),
@@ -235,7 +235,7 @@ describe('Phase 2248 F execution references', () => {
     }));
     const next = { ...previous, attemptId: 'new-attempt' };
     const ref = reference(next, Promise.resolve(outcome(next)));
-    const execution: TaskExecutionPort = { start: vi.fn(), open: vi.fn(), resume: vi.fn(async () => ref) };
+    const execution: TaskExecutionPort = { start: vi.fn(), open: vi.fn(), resume: vi.fn(async () => ref), inspectRecoveryReadiness: vi.fn() };
     const result = await consumeTaskExecution(item, new AbortController().signal, {
       fs, execution, inputStore: createExecutionInputStore(fs),
     });
@@ -257,7 +257,7 @@ describe('Phase 2248 F execution references', () => {
     const sharedRecovery = { getSharedRecoveryDecision: vi.fn(() => ({ kind: 'at' as const, nextProbeAt: 123 })) };
     const result = await consumeTaskExecution(item, new AbortController().signal, {
       fs,
-      execution: { start: async () => reference(identity, Promise.resolve(final)), open: vi.fn(), resume: vi.fn() },
+      execution: { start: async () => reference(identity, Promise.resolve(final)), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
       inputStore: createExecutionInputStore(fs), sharedRecovery,
     });
     expect(result.waiting).toBeUndefined();
@@ -275,7 +275,7 @@ describe('Phase 2248 F execution references', () => {
     const final = outcome(identity);
     const ref = reference(identity, Promise.resolve(final));
     const execution: TaskExecutionPort = {
-      start: vi.fn(), resume: vi.fn(),
+      start: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn(),
       open: vi.fn(async () => ({
         kind: 'found' as const, runId: item.id, resultDir: identity.resultDir, identity,
         view: { identity, sequence: 1, state: 'settled' as const, outcome: final }, ref, owner: 'settled' as const,
@@ -303,7 +303,7 @@ describe('Phase 2248 F execution references', () => {
     const final: TaskSourceOutcome = { identity, kind: 'failed', content: 'tool outcome unknown', recovery: 'uncertain_side_effect' };
     const ref = reference(identity, Promise.resolve(final));
     const execution: TaskExecutionPort = {
-      start: vi.fn(), resume: vi.fn(),
+      start: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn(),
       open: vi.fn(async () => ({
         kind: 'found' as const, runId: item.id, resultDir: identity.resultDir, identity,
         view: { identity, sequence: 1, state: 'settled' as const, outcome: final }, ref, owner: 'settled' as const,
@@ -331,7 +331,7 @@ describe('Phase 2248 F shared recovery projection', () => {
     const sharedRecovery = { getSharedRecoveryDecision: vi.fn(() => ({ kind: 'at' as const, nextProbeAt: Date.now() + 30_000 })) };
     const result = await consumeTaskExecution(item, new AbortController().signal, {
       fs,
-      execution: { start: async () => reference(identity, Promise.resolve(final)), open: vi.fn(), resume: vi.fn() },
+      execution: { start: async () => reference(identity, Promise.resolve(final)), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
       inputStore: createExecutionInputStore(fs), sharedRecovery,
     });
     expect(sharedRecovery.getSharedRecoveryDecision).toHaveBeenCalledTimes(1);

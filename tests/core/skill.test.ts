@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * skill tool - scope parameter tests
  */
@@ -34,6 +35,7 @@ describe('skill tool scope parameter', () => {
 
   function makeCtx() {
     return new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test',
       clawDir: tempDir,
       profile: 'full',

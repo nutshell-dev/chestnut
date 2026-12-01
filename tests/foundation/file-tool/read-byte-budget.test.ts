@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'fs';
 import { createHash } from 'crypto';
@@ -43,6 +44,7 @@ describe('phase 2102: read UTF-8 byte budget', () => {
   function makeCtx(fsImpl: FileSystem = realFs) {
     const { audit, events } = makeAudit();
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir,
       workspaceDir,

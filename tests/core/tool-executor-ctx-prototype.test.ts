@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * ToolExecutor: ctx prototype preservation across spread
  *
@@ -50,6 +51,7 @@ describe('ToolExecutor: ctx prototype preservation across spread', () => {
 
   function makeMotionCtx(): ExecContextImpl {
     return new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: MOTION_CLAW_ID,
       clawDir: tmpDir,
       workspaceDir: path.join(tmpDir, 'clawspace'),
@@ -116,6 +118,7 @@ describe('ToolExecutor: ctx prototype preservation across spread', () => {
     await fsp.writeFile(path.join(tmpDir, 'clawspace', 'note.md'), 'same-claw note');
 
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'normal-claw',
       clawDir: tmpDir,
       workspaceDir: path.join(tmpDir, 'clawspace'),

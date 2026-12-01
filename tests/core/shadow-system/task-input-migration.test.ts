@@ -8,7 +8,7 @@ import {
 } from '../../../src/core/async-task-system/index.js';
 import {
   migrateShadowTaskInputs,
-  type ShadowExecutorPayload,
+  type LegacyShadowExecutorPayload,
   type ShadowTaskInputMigrationStore,
 } from '../../../src/core/shadow-system/index.js';
 import { createCanonicalToolManifestFromDefinitions } from '../../../src/foundation/tools/index.js';
@@ -27,7 +27,7 @@ const ids = [
   '550e8400-e29b-41d4-a716-446655440004',
 ].map(makeFullTaskId);
 
-function legacyPayload(shadowId = 'shadow-legacy'): ShadowExecutorPayload {
+function legacyPayload(shadowId = 'shadow-legacy'): LegacyShadowExecutorPayload {
   return {
     systemPrompt: 'frozen parent prompt',
     messages: [{ role: 'user', content: 'frozen Shadow instruction' }],
@@ -80,6 +80,7 @@ describe('Shadow legacy task input migration (phase 2248 G4)', () => {
     expect(results[0]).toMatchObject({
       taskId: ids[0],
       input: {
+        schema_version: 1,
         prompt: '',
         systemPrompt: { kind: 'text', text: 'frozen parent prompt' },
         toolProfile: 'full',
@@ -87,6 +88,8 @@ describe('Shadow legacy task input migration (phase 2248 G4)', () => {
         resultCapture: { toolName: 'done' },
       },
     });
+    expect(results[0].kind === 'migrated' ? results[0].input : undefined).not.toHaveProperty('inheritedAccess');
+    expect(results[0].kind === 'migrated' ? results[0].input : undefined).not.toHaveProperty('parentActorId');
     expect(commits).toHaveLength(1);
     expect(commits[0]).toMatchObject({
       taskId: ids[0],

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * Builtins slow outliers (phase 1252 split from builtins.test.ts)
  *
@@ -31,6 +32,7 @@ describe('Builtin Tools (slow outliers)', () => {
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     outboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),

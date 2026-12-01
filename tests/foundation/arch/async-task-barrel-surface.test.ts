@@ -43,7 +43,7 @@ const ALLOWED_EXPORTS: readonly string[] = [
   'DeliverySink', 'ProcessedTaskResult', 'TaskDeliveryRuntime', 'TaskExecutionPort',
   'TaskExecutionRef', 'TaskExecutionObserver', 'TaskExecutionObservation', 'TaskExecutionView',
   'TaskExecutionIdentity', 'TaskExecutionQuery', 'TaskExecutionLocation', 'TaskExecutionStartRequest',
-  'TaskExecutionResumeRequest', 'TaskExecutionLink', 'TaskExecutionState', 'TaskSourceOutcome',
+  'TaskExecutionResumeRequest', 'TaskExecutionRecoveryReadiness', 'TaskExecutionLink', 'TaskExecutionState', 'TaskSourceOutcome',
   'TaskSourceOutcomeKind', 'TaskRecoveryFact', 'TaskStopReceipt', 'TaskSharedRecovery',
   'TaskShutdownFailure', 'TaskShutdownObservation', 'TaskShutdownHandle',
   'TaskSharedRecoveryDecision', 'TaskExecutionInputEnvelope', 'TaskExecutionInputStore',

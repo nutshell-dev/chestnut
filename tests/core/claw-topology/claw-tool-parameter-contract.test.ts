@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
@@ -8,6 +9,7 @@ import {
   createCrossClawSearchTool,
   type CrossTargetAccess,
 } from '../../../src/core/claw-topology/agent-tools.js';
+import { issueBroadcastGrant } from '../../../src/core/claw-topology/agent-access.js';
 import {
   ClawIdResolveError,
   type ClawTopology,
@@ -20,6 +22,7 @@ import {
   createToolExecutor,
   createToolRegistry,
   ExecContextImpl,
+  type AgentAccessBinding,
   type ExecContext,
   type IToolExecutor,
   type Tool,
@@ -47,6 +50,9 @@ const crossTargetAccess: CrossTargetAccess = {
   }),
 };
 
+const motionAccess = makeTestAgentAccess({ subject: 'motion' });
+const motionBroadcast = issueBroadcastGrant(motionAccess);
+
 function makeTopology(
   locations: Record<string, string>,
   resolveOverride?: ClawTopology['resolve'],
@@ -69,7 +75,7 @@ function makeTools(topology: ClawTopology, broadcast = false): ToolSet {
   const deps = {
     topology,
     crossTargetAccess,
-    ...(broadcast ? { broadcast: { grantedTo: makeClawId('motion') } } : {}),
+    ...(broadcast ? { broadcast: motionBroadcast } : {}),
   };
   return {
     read: createCrossClawReadTool(deps),
@@ -137,9 +143,11 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     layout: Layout,
     clawId: string,
     fsFactory: (baseDir: string) => FileSystem = (baseDir) => new NodeFileSystem({ baseDir }),
+    access: AgentAccessBinding = makeTestAgentAccess(),
   ): ExecContext {
     const callerFs = new NodeFileSystem({ baseDir: layout.clawDir });
     return new ExecContextImpl({
+      access,
       clawId,
       clawDir: layout.clawDir,
       workspaceDir: layout.workspaceDir,
@@ -280,7 +288,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
   it('B04: a Motion subagent task ID resolves self by clawDir with a non-default motionDir', async () => {
     const motion = await makeLayout('non-default-motion-home');
     const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
-    const ctx = makeCtx(motion, 'task-motion-9', fsFactory);
+    const ctx = makeCtx(motion, 'task-motion-9', fsFactory, motionAccess);
     const executor = makeExecutor(makeTopology({ motion: motion.clawDir }));
 
     for (const toolName of ['read', 'ls', 'search'] as const) {
@@ -409,7 +417,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     const targetB = await makeLayout('target-b');
     await seedNote(targetA, 'needle from target A');
     await seedNote(targetB, 'needle from target B');
-    const ctx = makeCtx(motion, 'motion');
+    const ctx = makeCtx(motion, 'motion', undefined, motionAccess);
     const executor = makeExecutor(makeTopology({
       motion: motion.clawDir,
       'target-a': targetA.clawDir,

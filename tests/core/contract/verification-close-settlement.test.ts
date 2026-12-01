@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /** Phase 2253 C/E: close owns complete post-verdict processing, not just execution. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fsp from 'node:fs/promises';
@@ -66,6 +67,8 @@ describe('ContractSystem complete verification settlement', () => {
     const audit = makeAudit();
     const runVerifier = vi.fn(async (): Promise<VerifierExecutionRef> => passedExecution());
     const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'settlement-claw',
       fs,
@@ -159,6 +162,8 @@ describe('ContractSystem complete verification settlement', () => {
       return Promise.resolve(gatedExecution);
     });
     manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'settlement-claw',
       fs,
@@ -220,6 +225,8 @@ describe('ContractSystem complete verification settlement', () => {
     const fs = new NodeFileSystem({ baseDir: clawDir });
     const registry = createToolRegistry();
     const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'settlement-claw',
       fs,

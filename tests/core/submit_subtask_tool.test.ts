@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * submit_subtask tool 测试 — allCompleted 分支 (Phase 22 C1+C2)
  *
@@ -45,6 +46,8 @@ describe('submitSubtaskTool', () => {
     nodeFs = new NodeFileSystem({ baseDir: clawDir });
     const mockAudit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
     manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,

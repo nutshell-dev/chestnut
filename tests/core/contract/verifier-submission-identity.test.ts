@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2249 Step C: accepted submissions own distinct real verifier executions.
  */
@@ -135,6 +136,8 @@ async function fixture(tag: string, scripts: readonly (readonly LLMStreamChunk[]
   const controlled = fakeLlm(scripts);
   const auditFixture = makeAudit();
   const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId: 'phase2249-claw',
     fs,
@@ -340,6 +343,8 @@ describe('Phase 2249 Step C verifier submission identity', () => {
     const registry = new ToolRegistryImpl();
     const controlled = fakeLlm([textChunks('completed once')]);
     const runner = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root,
       syncDir: path.join(root, 'tasks/sync'),
       fs,
@@ -347,6 +352,8 @@ describe('Phase 2249 Step C verifier submission identity', () => {
       registry,
     });
     const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'frozen verifier input',
       tools: { manifest: registry.freeze() },
       budget: { timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS, maxSteps: 1 },
@@ -365,6 +372,8 @@ describe('Phase 2249 Step C verifier submission identity', () => {
     expect(controlled.calls()).toBe(1);
 
     const changed = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'different input for the same identity',
       tools: { manifest: registry.freeze() },
       budget: { timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS, maxSteps: 1 },

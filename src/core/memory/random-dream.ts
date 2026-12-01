@@ -63,7 +63,7 @@ export type RandomDreamNotifyMotionFn = (message: InboxMessageOptionsBase) => Pr
 
 /** The fixed lower-owner capability binds canonical tools; Memory owns the dream declaration. */
 export type PrepareRandomDreamInput = (
-  declaration: Omit<SubagentInputDeclaration, 'tools'>,
+  declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
 ) => PreparedSubagentInput;
 
 export interface RandomDreamOptions {

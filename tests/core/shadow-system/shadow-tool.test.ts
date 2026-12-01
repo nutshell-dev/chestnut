@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * shadow tool integration tests (phase 767)
  *
@@ -91,6 +92,8 @@ describe('shadow tool (phase 767)', () => {
     ];
     taskSystem = createMockTaskSystem(fs, audit.audit);
     baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -151,6 +154,7 @@ describe('shadow tool (phase 767)', () => {
     describe('missing main context', () => {
       it('rejects when in-memory dialog state is missing', async () => {
         const ctxNoState = new ExecContextImpl({
+      access: makeTestAgentAccess(),
           clawId: 'test-claw',
           clawDir: tempDir,
           syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -174,6 +178,7 @@ describe('shadow tool (phase 767)', () => {
 
       it('rejects when currentToolUseId is missing', async () => {
         const ctxNoToolUseId = new ExecContextImpl({
+      access: makeTestAgentAccess(),
           clawId: 'test-claw',
           clawDir: tempDir,
           syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -330,6 +335,8 @@ describe('shadow tool (phase 767)', () => {
           subagentRunner: { start: mockStart },
         });
         const ctxWithSignal = new ExecContextImpl({
+          access: makeTestAgentAccess(),
+          permissionChecker: makeTestPermissionChecker(),
           clawId: 'test-claw', clawDir: tempDir, syncDir: path.join(tempDir, 'tasks', 'sync'),
           profile: 'full', fs, auditWriter: audit.audit, llm: makeLLM(), registry: makeRegistry(),
           currentToolUseId: 'tu-1', signal: outerController.signal,
@@ -461,6 +468,7 @@ describe('shadow tool (phase 767)', () => {
 
       it('no_main_context（多字段缺失）→ missing 列全列', async () => {
         const ctxNoToolUse = new ExecContextImpl({
+      access: makeTestAgentAccess(),
           clawId: 'test-claw',
           clawDir: tempDir,
           syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -499,6 +507,7 @@ describe('shadow tool (phase 767)', () => {
 
       it('registry 缺失 → registry_unavailable + FAILED 留痕 phase=registry', async () => {
         const ctxNoRegistry = new ExecContextImpl({
+      access: makeTestAgentAccess(),
           clawId: 'test-claw',
           clawDir: tempDir,
           syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -523,6 +532,7 @@ describe('shadow tool (phase 767)', () => {
 
       it('llm 缺失 → llm_unavailable + FAILED 留痕 phase=llm', async () => {
         const ctxNoLlm = new ExecContextImpl({
+      access: makeTestAgentAccess(),
           clawId: 'test-claw',
           clawDir: tempDir,
           syncDir: path.join(tempDir, 'tasks', 'sync'),

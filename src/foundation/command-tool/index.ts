@@ -17,7 +17,14 @@
 
 export { EXEC_MAX_OUTPUT, TASKS_SYNC_EXEC_DIR } from './constants.js';
 
-export { CALLER_AGENT_ID_ENV } from './env.js';
+export {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+  AgentInvocationError,
+  decodeAgentInvocation,
+  encodeAgentInvocation,
+} from './env.js';
 
 export { createCommandTools } from './exec.js';
 

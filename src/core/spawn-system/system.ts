@@ -22,6 +22,8 @@ import {
   type SubagentFinalOutcome,
   type SubagentRunner,
   type SubagentStartRequest,
+  requireSubagentParentAccess,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
 } from '../subagent/index.js';
 
 import { SPAWN_AUDIT_EVENTS } from './audit-events.js';
@@ -59,6 +61,17 @@ function displayCompletedResult(outcome: SubagentFinalOutcome): string {
  * mirror verifier-job sync subagent lifecycle 调用模板（phase 750 立）
  */
 export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResult> {
+  let inheritedAccess;
+  try {
+    inheritedAccess = requireSubagentParentAccess(opts.ctx);
+  } catch (error) {
+    return {
+      success: false,
+      content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+      error: 'subagent_access_binding',
+      metadata: { cause: error },
+    };
+  }
   const id = `spawn-${newShortUuid()}`;
   const aw = opts.ctx.auditWriter;
   if (aw) {
@@ -96,9 +109,13 @@ export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResul
     if (!opts.ctx.llm) {
       throw new Error('LLM not available in execution context');
     }
+    const permissionChecker = opts.ctx.permissionChecker;
+    if (!permissionChecker) throw new Error('Permission checker not available in execution context');
     let content: string;
     if (opts.subagentRunner) {
       const input = prepareSubagentInput({
+        inheritedAccess,
+        parentActorId: opts.ctx.clawId,
         prompt: opts.intent,
         systemPrompt: opts.systemPrompt,
         tools: { manifest: createCanonicalToolManifest(baseRegistry.getAll()) },
@@ -128,6 +145,8 @@ export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResul
       const subagentRegistry = createPerTaskRegistry(baseRegistry, 'subagent');
       const { text, capturedResult } = await (opts.runSubagent ?? defaultRunSubagent)({
         agentId: id,
+        parentActorId: opts.ctx.clawId,
+        boundAccess: inheritedAccess,
         toolProfile: 'subagent',
         clawDir: opts.ctx.clawDir,
         fs: opts.ctx.fs,
@@ -142,7 +161,7 @@ export async function runSpawnSync(opts: RunSpawnSyncOptions): Promise<ToolResul
         timeoutMs: opts.timeoutMs,
         signal: opts.ctx.signal,
         toolTimeoutMs: opts.ctx.toolTimeoutMs,
-        permissionChecker: opts.ctx.permissionChecker,
+        permissionChecker,
       });
       content = getDisplayResult(text, capturedResult);
     }

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import path from 'path';
 import { ExecContextImpl, cloneExecContext } from '../../../src/foundation/tools/context.js';
@@ -10,6 +11,7 @@ describe('ExecContextImpl', () => {
 
   it('ctor uses caller-owned workspaceDir without deriving claw layout', () => {
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test',
       clawDir: '/tmp/test-claw',
       workspaceDir: '/tmp/injected-workspace',
@@ -22,6 +24,7 @@ describe('ExecContextImpl', () => {
 
   it('ctor 显式 workspaceDir 覆盖 default', () => {
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test',
       clawDir: '/tmp/test-claw',
       workspaceDir: '/tmp/test-claw/tasks/subagents/abc',
@@ -34,6 +37,7 @@ describe('ExecContextImpl', () => {
 
   it('cloneExecContext 继承 workspaceDir', () => {
     const parent = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'p',
       clawDir: '/p',
       workspaceDir: '/p/clawspace',
@@ -49,6 +53,7 @@ describe('ExecContextImpl', () => {
   describe('cloneExecContext stopRequested delegation (phase 778 / P0.11)', () => {
     it('clone.stopRequested setter writes back to parent ctx', () => {
       const parent = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'p',
         clawDir: '/p',
         syncDir: '/p/tasks/sync',
@@ -69,6 +74,7 @@ describe('ExecContextImpl', () => {
 
     it('clone.requestStop closure invokes parent ctx.requestStop', () => {
       const parent = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'p',
         clawDir: '/p',
         syncDir: '/p/tasks/sync',
@@ -185,6 +191,7 @@ describe('phase 2092 B: cloneExecContext.toolOutput 透传', () => {
 
   it('ExecContextImpl 实例（构造器不携带 toolOutput）clone 后仍无该字段且原字段不变', () => {
     const parent = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'impl-claw',
       clawDir: '/tmp/impl-claw',
       workspaceDir: '/tmp/impl-claw/clawspace',

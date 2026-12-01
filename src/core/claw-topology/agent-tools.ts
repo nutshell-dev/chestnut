@@ -14,6 +14,7 @@ import { CLAW_TOPOLOGY_AUDIT_EVENTS } from './audit-events.js';
 import { CLAWSPACE_DIR } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from './motion-claw-id.js';
 import { llmProviderAbort } from '../../foundation/llm-provider/index.js';
+import { allowsBroadcast, type BroadcastGrant } from './agent-access.js';
 const { makeExternalAbortError } = llmProviderAbort;
 
 /**
@@ -27,19 +28,6 @@ export interface CrossTargetAccess {
   readonly grantedBy: string;
   /** 为具体 target 构造 checker（fs = 该 target 的 fs）。 */
   createChecker(target: { readonly clawDir: string; readonly fs: FileSystem }): PermissionChecker;
-}
-
-/**
- * phase 1864 Step H（CT-D11）：broadcast 授权 capability——装配期授予、type 层表达。
- *
- * 非授权装配（无本 capability）的 registry 不持 broadcast 面；授权主体
- * （grantedTo）在构造期绑定，替代可伪造 boolean + 运行期目录名判定。
- * 运行期 ctx.clawId 复核保留为第二道（防 motion registry 被非 motion 上下文挪用，
- * 如 shadow restricted registry 复用同一 registry 的场景）。
- */
-export interface BroadcastGrant {
-  /** 授权主体（构造期绑定；仅其上下文可 broadcast）。 */
-  readonly grantedTo: ClawId;
 }
 
 /** phase 520: motionClawId DI 删除（caller 不再传）、agent-tools 直 import 自家 const */
@@ -71,6 +59,7 @@ function buildTargetCtx(
   };
   return {
     ...baseCtx,
+    // Caller actor/access/sync output stay inherited; only the target resource face changes below.
     clawDir: targetClawDir,
     workspaceDir: path.join(targetClawDir, CLAWSPACE_DIR),
     fs: targetFs,
@@ -299,13 +288,15 @@ export function createCrossClawSearchTool(deps: CrossClawToolDeps): Tool {
         return executeOtherTarget(searchTool, selection, stripClaw(args), ctx, deps);
       }
 
-      // DP11 enforce: Motion-only —— 授权经构造期 capability 表达；
-      // 运行期 ctx.clawId 复核保留（registry 复用场景的第二道，防伪主体）。
-      if (!deps.broadcast || ctx.clawId !== deps.broadcast.grantedTo) {
+      // Motion qualification belongs to Topology: both an owner-issued grant and
+      // exact effective-access equality are required, including for child actors.
+      if (!deps.broadcast || !allowsBroadcast(deps.broadcast, ctx.access)) {
         ctx.auditWriter?.write(
           CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_BROADCAST_MOTION_ONLY_VIOLATION,
           `callerClawId=${ctx.clawId}`,
-          deps.broadcast ? 'reason=runtime_claw_not_motion' : 'reason=not_motion_chain',
+          `subject=${ctx.access.subject}`,
+          `scope=${ctx.access.scope}`,
+          deps.broadcast ? 'reason=runtime_access_mismatch' : 'reason=not_motion_chain',
         );
         return {
           success: false,

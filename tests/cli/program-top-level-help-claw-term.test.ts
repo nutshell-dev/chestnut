@@ -24,7 +24,12 @@ const CLI_ENTRY = path.resolve(CLI_WORKSPACE, 'dist/cli.js');
 const HELP_CASE_EXECUTION_BUDGET_MS = 12_000; // 15s test budget minus termination and assertion reserve.
 
 function helpEnvironment(): NodeJS.ProcessEnv {
-  return { ...process.env, CHESTNUT_CALLER_AGENT_ID: undefined };
+  return {
+    ...process.env,
+    CHESTNUT_CALLER_AGENT_ID: undefined,
+    CHESTNUT_AGENT_INVOCATION: undefined,
+    CHESTNUT_SUBAGENT_TASK_ID: undefined,
+  };
 }
 
 function helpStdout(result: ChildProcessResult): string {

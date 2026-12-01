@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step G (SA-D6): degraded evidence 并入 outcome（runSubagent 级）。
  *
@@ -48,6 +49,9 @@ function makeFs() {
 
 function makeOpts() {
   return {
+    parentActorId: 'test-parent',
+    boundAccess: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
     agentId: 'degraded-agent',
     clawDir: '/tmp/test',
     fs: makeFs(),
@@ -142,12 +146,10 @@ describe('phase 1858 Step G: degraded 并入 outcome（SA-D6）', () => {
     runReactMock.mockResolvedValue({ finalText: 'json input', stopReason: 'end_turn' });
     const fs = makeFs();
     const onIdleTimeout = vi.fn();
-    const permissionChecker = vi.fn();
     const result = await runSubagent({
       ...makeOpts(),
       fs,
       onIdleTimeout,
-      permissionChecker,
       execution: { callerKind: 'task', allowDone: undefined },
     });
 
@@ -175,6 +177,8 @@ describe('phase 1858 Step G: degraded 并入 outcome（SA-D6）', () => {
     });
     const opts = makeOpts();
     const runner = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: opts.clawDir,
       syncDir: opts.syncDir,
       fs: opts.fs,
@@ -182,6 +186,8 @@ describe('phase 1858 Step G: degraded 并入 outcome（SA-D6）', () => {
       registry: opts.registry,
     });
     const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'shared runner',
       tools: { manifest: createCanonicalToolManifest([]) },
     });

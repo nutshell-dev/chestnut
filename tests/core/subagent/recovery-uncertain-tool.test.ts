@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 1933 Step G: 恢复游标安全边界 —— 不确定副作用（uncertain）矩阵。
  *
@@ -118,6 +119,8 @@ function makeAgent(
     formatForLLM: vi.fn(() => []),
   };
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: AGENT_ID,
     resultDir,
     messageStore,

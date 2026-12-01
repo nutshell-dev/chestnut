@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2249 Step C/F: legacy verifier result directories stay isolated from new submissions.
  *
@@ -208,6 +209,8 @@ async function fixture(
   ]);
   const auditFixture = makeAudit();
   const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId: CLAW_ID,
     fs,
@@ -402,6 +405,8 @@ describe('Phase 2249 Step C/F verifier submission compatibility', () => {
       toolChunks('done', { result: JSON.stringify(historicalVerdict) }),
     ]);
     await expect(runContractVerifier({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: historicalAgentId,
       clawId: CLAW_ID,
       clawDir: f.clawDir,

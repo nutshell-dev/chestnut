@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from './agent-access.js';
 import { vi } from 'vitest';
 import { randomUUID } from 'crypto';
 import type { LLMOrchestrator } from '../../src/foundation/llm-orchestrator/index.js';
@@ -8,7 +9,7 @@ import { AsyncTaskSystem, type AsyncTaskSystemOptions } from '../../src/core/asy
 import { createStandardDeliverySink } from '../../src/core/async-task-system/index.js';
 import {
   createDefaultSubagentExecutionRunner,
-  prepareSubagentInput,
+  prepareLegacySubagentInput,
 } from '../../src/core/subagent/index.js';
 import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
@@ -36,7 +37,7 @@ export function makeTaskSystemDeps(
   llm?: LLMOrchestrator,
   fs: FileSystem = makeSubagentRunFs(),
   clawDir = '/test/claw',
-): Pick<AsyncTaskSystemOptions, 'execution' | 'prepareLegacyInput' | 'deliverySink' | 'contractManager' | 'registry'> {
+): Pick<AsyncTaskSystemOptions, 'execution' | 'access' | 'prepareLegacyInput' | 'deliverySink' | 'contractManager' | 'registry'> {
   const registry = makeTestRegistry();
   const executionLlm: LLMOrchestrator = llm ?? {
     call: vi.fn(),
@@ -44,14 +45,17 @@ export function makeTaskSystemDeps(
     getProviderInfo: vi.fn(),
   };
   return {
+    access: makeTestAgentAccess(),
     execution: createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       syncDir: `${clawDir}/tasks/sync`,
       fs,
       llm: executionLlm,
       registry,
     }),
-    prepareLegacyInput: declaration => prepareSubagentInput({
+    prepareLegacyInput: declaration => prepareLegacySubagentInput({
       ...declaration,
       tools: { manifest: createCanonicalToolManifest(registry.getAll()) },
     }),
@@ -121,6 +125,7 @@ export function makeTaskExecutionStub(
       };
     }),
     resume: vi.fn(async (request: TaskExecutionResumeRequest) => refs.get(keyOf(request)) ?? start(request)),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'test double has no recovery facts' })),
   };
 }
 

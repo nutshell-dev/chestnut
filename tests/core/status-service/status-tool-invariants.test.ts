@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, expect, it, vi } from 'vitest';
 // phase 1909 Step C（M19）：断言期望值经模板单源，不复制字面（防双源）
 import {
@@ -36,6 +37,7 @@ import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 function makeMockCtx(fs: Partial<FileSystem>, auditWrite?: ReturnType<typeof vi.fn>) {
   const auditWriter = auditWrite ? ({ write: auditWrite } as unknown as never) : undefined;
   return new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId: 'test-claw',
     clawDir: '/tmp/test-claw',
     profile: 'full',
@@ -184,6 +186,7 @@ function mkCtx(clawId: string) {
     exists: vi.fn().mockResolvedValue(false),
   } as unknown as NodeFileSystem;
   return new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId,
     clawDir: '/tmp/test-claw',
     profile: 'full',

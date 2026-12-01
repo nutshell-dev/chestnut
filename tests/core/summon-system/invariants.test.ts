@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -70,6 +71,7 @@ describe('summon-rejected-shadow-audit', () => {
     function makeCtx(opts: { allowFromShadow: boolean; toolUseId?: string }): any {
       const auditWriter = { write: auditWrite , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -157,6 +159,7 @@ describe('summon-dispatched-audit', () => {
     function makeCtx(snapshotMessages: Message[] = [], toolUseId = 'toolu_test_abc'): any {
       const auditWriter = { write: auditWrite , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -260,6 +263,7 @@ describe('summon-verify-param', () => {
         summary: (s: string) => s,
       } as any;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -443,6 +447,7 @@ describe('summon-default-mode-shadow', () => {
     function makeCtx(snapshotMessages: Message[] = []) {
       const auditWriter = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)} as any;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -553,6 +558,7 @@ describe('summon-decision-metadata', () => {
         summary: (s: string) => s,
       } as any;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',

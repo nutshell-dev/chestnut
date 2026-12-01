@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step F (SA-D5): 每次 run 独占 capture channel。
  *
@@ -46,6 +47,9 @@ function makeFs() {
 
 function makeOpts(registry: ReturnType<typeof createToolRegistry>, prompt: string) {
   return {
+    parentActorId: 'test-parent',
+    boundAccess: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
     agentId: `agent-${prompt}`,
     clawDir: '/tmp/test',
     fs: makeFs(),
@@ -141,6 +145,8 @@ describe('phase 1858 Step F: per-run capture channel 隔离（SA-D5）', () => {
     baseRegistry.register(createDoneTool());
     const manifest = baseRegistry.freeze();
     const executionInput = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'prepared prompt',
       systemPrompt: {
         kind: 'template',
@@ -159,6 +165,9 @@ describe('phase 1858 Step F: per-run capture channel 隔离（SA-D5）', () => {
     const fs = makeFs();
 
     const result = await runSubagent({
+      parentActorId: 'test-parent',
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'assigned-task-id',
       clawDir: '/tmp/test',
       fs,

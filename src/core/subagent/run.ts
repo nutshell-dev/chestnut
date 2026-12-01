@@ -11,7 +11,13 @@ import { makeTraceId, type TraceId } from '../../foundation/audit/index.js';
 import { formatErr, randomHex } from '../../foundation/node-utils/index.js';
 import { STREAM_FILE, createPerResourceStreamWriter, type StreamEvent } from '../../foundation/stream/index.js';
 import { LLMAllProvidersFailedError, type LLMOrchestrator } from '../../foundation/llm-orchestrator/index.js';
-import { ToolExecutor, type ToolExecutionContext, type ToolRegistry } from '../../foundation/tools/index.js';
+import {
+  ToolExecutor,
+  decodeAgentAccessBinding,
+  type AgentAccessBinding,
+  type ToolExecutionContext,
+  type ToolRegistry,
+} from '../../foundation/tools/index.js';
 import type { llmProviderProtocol } from '../../foundation/llm-provider/index.js';
 type ToolDefinition = llmProviderProtocol.ToolDefinition;
 import type { Message } from '../../foundation/dialog-store/index.js';
@@ -42,6 +48,7 @@ import {
   resolveSubagentSystemPrompt,
   type PreparedSubagentInput,
 } from './execution-input.js';
+import { inspectSubagentInputAccess } from './access-binding.js';
 
 /** Fixed process capabilities shared by all logical SubAgent executions. */
 export interface SubagentExecutionInfrastructure {
@@ -53,7 +60,8 @@ export interface SubagentExecutionInfrastructure {
   registry: ToolRegistry;
   toolTimeoutMs?: number;
   onIdleTimeout?: () => void;
-  permissionChecker?: PermissionChecker;
+  readonly boundAccess: AgentAccessBinding;
+  permissionChecker: PermissionChecker;
 }
 
 interface SubagentRunDriverOptions extends SubagentExecutionInfrastructure {
@@ -63,6 +71,8 @@ interface SubagentRunDriverOptions extends SubagentExecutionInfrastructure {
 
 export interface RunSubagentOptions extends SubagentExecutionInfrastructure {
   agentId: string;
+  /** Real direct parent actor persisted by the compatibility v2 writer. */
+  parentActorId: string;
   toolProfile?: ToolProfile;
   execution?: ToolExecutionContext;
   /** Legacy transition fields; omit both when executionInput is supplied. */
@@ -106,10 +116,12 @@ interface ResolvedRunSubagentInput {
   readonly messages?: Message[];
   readonly toolTimeoutMs?: number;
   readonly currentContractId?: string;
+  readonly inheritedAccess: AgentAccessBinding;
+  readonly parentActorId: string;
 }
 
 interface PersistedRunSubagentInput extends ResolvedRunSubagentInput {
-  readonly schema_version: 1;
+  readonly schema_version: 2;
   readonly kind: 'run_subagent_options';
 }
 
@@ -143,9 +155,11 @@ function serializeInput(opts: RunSubagentOptions): PersistedRunSubagentInput {
     throw new TypeError('legacy runSubagent input requires prompt and systemPrompt');
   }
   return {
-    schema_version: 1,
+    schema_version: 2,
     kind: 'run_subagent_options',
     agentId: opts.agentId,
+    inheritedAccess: decodeAgentAccessBinding(opts.boundAccess),
+    parentActorId: opts.parentActorId,
     clawDir: opts.clawDir,
     syncDir: opts.syncDir,
     resultDir: opts.resultDir,
@@ -173,7 +187,7 @@ function parseInput(value: SubagentJsonValue): PersistedRunSubagentInput | Prepa
 }
 
 function parseLegacyInput(value: SubagentJsonValue): PersistedRunSubagentInput {
-  if (!isRecord(value) || value.schema_version !== 1 || value.kind !== 'run_subagent_options') {
+  if (!isRecord(value) || value.schema_version !== 2 || value.kind !== 'run_subagent_options') {
     throw new TypeError('invalid persisted RunSubagentOptions input header');
   }
   for (const field of ['agentId', 'clawDir', 'syncDir', 'resultDir', 'prompt', 'systemPrompt'] as const) {
@@ -203,10 +217,15 @@ function parseLegacyInput(value: SubagentJsonValue): PersistedRunSubagentInput {
   if (execution !== undefined && !isExecutionContext(execution)) {
     throw new TypeError('invalid persisted field: execution');
   }
+  if (typeof value.parentActorId !== 'string' || value.parentActorId.length === 0) {
+    throw new TypeError('invalid persisted field: parentActorId');
+  }
   return {
-    schema_version: 1,
+    schema_version: 2,
     kind: 'run_subagent_options',
     agentId: value.agentId as string,
+    inheritedAccess: decodeAgentAccessBinding(value.inheritedAccess),
+    parentActorId: value.parentActorId,
     clawDir: value.clawDir as string,
     syncDir: value.syncDir as string,
     resultDir: value.resultDir as string,
@@ -247,6 +266,8 @@ function resolveInput(
     timeoutMs: persisted.budget.timeoutMs,
     toolsForLLM: structuredClone([...persisted.tools.manifest.llmTools]),
     resultTool: persisted.resultCapture.toolName,
+    inheritedAccess: persisted.inheritedAccess,
+    parentActorId: persisted.parentActorId,
     ...(persisted.messages !== undefined ? { messages: structuredClone([...persisted.messages]) } : {}),
     toolTimeoutMs: persisted.budget.toolTimeoutMs,
     ...(opts.currentContractId !== undefined ? { currentContractId: opts.currentContractId } : {}),
@@ -298,6 +319,9 @@ function jsonValue(value: unknown, label = 'capturedResult'): SubagentJsonValue 
 
 function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDriver {
   return {
+    inspectInput(request) {
+      return inspectSubagentInputAccess(request.input, opts.boundAccess, { resume: request.resume });
+    },
     recoveryFor(error: unknown) {
       return error instanceof LLMAllProvidersFailedError
         ? 'shared_dependency' as const
@@ -366,6 +390,7 @@ function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDrive
         sink,
         traceId,
         messages: input.messages,
+        inheritedAccess: input.inheritedAccess,
         permissionChecker: opts.permissionChecker,
         recoveryStore,
       });
@@ -419,6 +444,7 @@ function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDrive
 
 export function projectSubagentResult(outcome: SubagentFinalOutcome): RunSubagentResult {
   if (outcome.kind !== 'completed') {
+    if (outcome.recovery === 'execution_context') throw new Error(outcome.content);
     throw outcome.cause ?? new Error(outcome.content);
   }
   const raw = outcome.rawResult;
@@ -440,7 +466,7 @@ export function projectSubagentResult(outcome: SubagentFinalOutcome): RunSubagen
 export function createDefaultSubagentExecutionRunner(
   opts: SubagentExecutionInfrastructure,
 ): SubagentExecutionRunner {
-  return createSubagentExecutionRunner({ fs: opts.fs, driver: createRunDriver(opts) });
+  return createSubagentExecutionRunner({ fs: opts.fs, boundAccess: opts.boundAccess, driver: createRunDriver(opts) });
 }
 
 /** Start a fixed-capability execution without waiting for its real completion. */
@@ -461,7 +487,7 @@ export async function startSubagent(opts: RunSubagentOptions): Promise<SubagentE
   const timeoutMs = prepared?.budget.timeoutMs ?? opts.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
   // Direct starts retain their optional correlation fields; the public shared
   // infrastructure factory above deliberately has no per-task identity fields.
-  const runner = createSubagentExecutionRunner({ fs: opts.fs, driver: createRunDriver(opts) });
+  const runner = createSubagentExecutionRunner({ fs: opts.fs, boundAccess: opts.boundAccess, driver: createRunDriver(opts) });
   return runner.start({
     runId: opts.agentId,
     resultDir: executionResultDir(opts),

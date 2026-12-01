@@ -1,3 +1,4 @@
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as path from 'node:path';
 import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
@@ -94,6 +95,23 @@ describe('Phase 2248 Step C execution store', () => {
       .rejects.toMatchObject({ kind: 'conflict' });
     expect(await fs.read(left.inputPath)).toBe(before);
     expect(JSON.parse(before).input.prompt).toBe('original');
+  });
+
+  it('includes inherited binding and parent actor in the immutable digest/conflict', async () => {
+    const { fs, location, left } = await setup('binding-digest');
+    const original = makeTestPreparedSubagentInput();
+    const admitted = await left.prepareInput(location, original);
+    const before = await fs.read(left.inputPath);
+    const changed = {
+      ...makeTestPreparedSubagentInput(),
+      parentActorId: 'another-parent',
+    };
+
+    await expect(left.prepareInput(location, changed)).rejects.toMatchObject({ kind: 'conflict' });
+    expect(await fs.read(left.inputPath)).toBe(before);
+    const otherStore = createSubagentExecutionStore({ fs, resultDir: 'results/other' });
+    const other = await otherStore.prepareInput({ runId: 'other', resultDir: 'results/other' }, changed);
+    expect(admitted.document.inputDigest).not.toBe(other.document.inputDigest);
   });
 
   it('preserves and reports an empty/corrupt claim instead of taking it over', async () => {

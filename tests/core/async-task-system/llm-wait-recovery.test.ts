@@ -181,6 +181,7 @@ describe('Step E-1: executor waiting outcome → 事实落盘、任务留 runnin
     const execution = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({
           completion: Promise.reject(new LLMAllProvidersFailedError([
             { provider: 'p1', error: new Error(fact.reason) },
@@ -414,6 +415,7 @@ describe('Step E-6: owner outcome 分类——共享故障携带 waiting，abort
     const execution = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({ completion: Promise.reject(error), close: () => {} }),
         recoveryFor: cause => cause instanceof LLMAllProvidersFailedError ? 'shared_dependency' : 'none',
       },

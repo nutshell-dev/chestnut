@@ -10,7 +10,6 @@ import {
   type ChildProcessFailureDetails,
 } from '../utils/child-process.js';
 import { existsSync } from 'node:fs';
-import { readdir, readFile } from 'node:fs/promises';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
@@ -30,18 +29,21 @@ async function startLauncherAccess(
   const operation = withCleanupPreservingError(async () => {
     const result = await execute(process.execPath, [path.resolve('dist/cli.js'), 'launcher', verb, '--json'], {
       cwd: root,
-      env: { ...process.env, CHESTNUT_ROOT: root, CHESTNUT_CALLER_AGENT_ID: 'alice' },
+      env: {
+        ...process.env,
+        CHESTNUT_ROOT: root,
+        CHESTNUT_CALLER_AGENT_ID: 'alice',
+        CHESTNUT_AGENT_INVOCATION: undefined,
+        CHESTNUT_SUBAGENT_TASK_ID: undefined,
+      },
       input: '{}\n', timeoutMs: CLI_ACCESS_PROCESS_TIMEOUT_MS, signal,
     });
     expect(result.error).toBeUndefined();
     expect(result.status).toBe(1);
-    expect(result.stderr).toContain('motion access denied: caller=agent');
-    expect(result.stderr).not.toContain('caller=alice');
+    expect(result.stderr).toContain('Agent command context is invalid. The command was not executed.');
+    expect(result.stderr).toContain('reason=missing-envelope');
     expect(result.stdout).toBe('');
-    expect(await readdir(path.join(root, '.chestnut'))).toEqual(['audit.tsv']);
-    const audit = await readFile(path.join(root, '.chestnut', 'audit.tsv'), 'utf8');
-    expect(audit).toContain('cli_motion_access_denied');
-    expect(audit).toContain('caller=agent');
+    expect(existsSync(path.join(root, '.chestnut'))).toBe(false);
   }, () => cleanupTempDir(root));
   return { root, operation };
 }

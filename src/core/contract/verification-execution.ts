@@ -151,6 +151,8 @@ export async function runLLMVerification(
   const compactAttemptId = verificationAttemptId.replaceAll('-', '');
   ctx.assertVerificationOpen();
   return ctx.runVerifierWithCancel(contractId, {
+    access: ctx.access,
+    permissionChecker: ctx.permissionChecker,
     agentId: `verifier-${contractId}-${compactAttemptId}`,
     contractId,
     prompt: filledPrompt,

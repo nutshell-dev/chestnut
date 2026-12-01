@@ -164,6 +164,9 @@ vi.mock('../../src/foundation/fs/node-fs.js', () => ({
       realpath: vi.fn(async function (p: string) {
         return path.isAbsolute(p) ? p : path.join(baseDir, p);
       }),
+      realpathSync: vi.fn(function (p: string) {
+        return path.isAbsolute(p) ? p : path.join(baseDir, p);
+      }),
       writeAtomic: vi.fn().mockResolvedValue(undefined),
       append: vi.fn().mockResolvedValue(undefined),
       // Phase 1826: LLM 恢复状态 owner session 构造期读取（默认 ENOENT = 首次启动）。
@@ -345,7 +348,12 @@ vi.mock('../../src/core/evolution-system/index.js', () => ({
       notifyContractCompleted: vi.fn().mockResolvedValue({ status: 'submitted' }),
       observeContractCompleted: vi.fn(async function (_ref: any, ctx: any) {
         // Simulate the real path where factory is called (evolution-system/system.ts)
-        ctx.clawContractManagerFactory('/tmp/test-claw', 'test-claw', {} as any);
+        ctx.clawContractManagerFactory('/tmp/claws/test-claw', 'test-claw', {
+          resolve: (value: string) => value,
+          realpath: async (value: string) => value,
+          writeAtomic: vi.fn(),
+          append: vi.fn(),
+        } as any);
         return { status: 'submitted' };
       }),
       registerRetrospective: vi.fn().mockResolvedValue(undefined),
@@ -644,7 +652,7 @@ describe('assemble evolution clawContractManagerFactory toolRegistry (phase 951)
 
     // motion-addons 的 memory bridge 绑定实际 worker，而非 motion 自身。
     expect(capturedContractBridgeCreateReader).toBeDefined();
-    await capturedContractBridgeCreateReader!('worker-1', '/tmp/worker-1');
+    await capturedContractBridgeCreateReader!('worker-1', '/tmp/claws/worker-1');
     const bridgeCall = createContractSystemCalls.find((args) => args[0].clawId === 'worker-1');
     expect(bridgeCall).toBeDefined();
     expect(bridgeCall![0].deliverCancellation).toEqual(expect.any(Function));
@@ -889,7 +897,7 @@ describe('assemble-evolution-stepE-boundaries', () => {
   const clawBaseConfig = {
     identity: 'claw' as const,
     clawId: 'claw-a',
-    clawDir: '/tmp/claw-a',
+    clawDir: '/tmp/claws/claw-a',
     globalConfig: buildTestGlobalConfig({
       cron: { enabled: true, tick_interval_ms: 1000 },
       watchdog: { disk_warning_mb: 500 },

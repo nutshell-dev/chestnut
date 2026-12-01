@@ -7,6 +7,13 @@ import {
   type SubagentExecutionDriver,
 } from '../../../src/core/subagent/execution-runner.js';
 import { RecoveryUncertainSideEffectError } from '../../../src/core/subagent/recovery-state.js';
+import {
+  inspectSubagentInputAccess,
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+  SubagentAccessBindingError,
+} from '../../../src/core/subagent/access-binding.js';
+import { makeTestAgentAccess, makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 import type { SubagentExecutionView } from '../../../src/core/subagent/execution-types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -16,6 +23,11 @@ class StopFailureFs extends NodeFileSystem {
     return super.writeAtomic(recordPath, content);
   }
 }
+
+const allowInput: SubagentExecutionDriver['inspectInput'] = () => ({
+  kind: 'allowed',
+  fact: { code: 'allowed', stage: 'input_admission' },
+});
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -44,6 +56,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const release = deferred();
     const order: string[] = [];
     const driver: SubagentExecutionDriver = {
+      inspectInput: allowInput,
       createAttempt(request) {
         created.resolve(request);
         return {
@@ -98,10 +111,10 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
         close: vi.fn(),
       };
     });
-    const runner = createSubagentExecutionRunner({ fs, driver: { createAttempt } });
+    const runner = createSubagentExecutionRunner({ fs, driver: { inspectInput: allowInput, createAttempt } });
     const ref = await runner.start({ runId, resultDir, input });
     const request = await created.promise;
-    const duplicate = await createSubagentExecutionRunner({ fs, driver: { createAttempt } }).start({ runId, resultDir, input });
+    const duplicate = await createSubagentExecutionRunner({ fs, driver: { inspectInput: allowInput, createAttempt } }).start({ runId, resultDir, input });
     expect(duplicate).toBe(ref);
     expect((await runner.open({ runId, resultDir })).kind).toBe('found');
     expect(createAttempt).toHaveBeenCalledTimes(1);
@@ -136,6 +149,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt(request) {
           created.resolve(request);
           return {
@@ -169,6 +183,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt(request) {
           created.resolve(request);
           return {
@@ -198,6 +213,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt: () => ({
           completion: Promise.reject(original),
           close: () => {},
@@ -211,6 +227,95 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     expect(outcome.cause).toBe(original);
     expect(outcome.recovery).toBe('shared_dependency');
     expect(outcome.content).toContain('all shared providers failed');
+    const stored = JSON.parse(await fs.read(path.join(resultDir, 'execution/attempts/1/outcome.json'))) as { cause?: unknown };
+    expect(stored.cause).toMatchObject({ name: 'Error', message: 'all shared providers failed' });
+  });
+
+  it('serializes typed execution-context causes and uses M02/M03 without constructing an attempt', async () => {
+    const { fs, runId, resultDir, input } = await setup('execution-context-outcome');
+    const createAttempt = vi.fn<SubagentExecutionDriver['createAttempt']>();
+    const runner = createSubagentExecutionRunner({
+      fs,
+      boundAccess: makeTestAgentAccess(),
+      driver: {
+        inspectInput: request => ({
+          kind: 'rejected',
+          fact: { code: 'scope_mismatch', stage: 'input_admission' },
+          error: new SubagentAccessBindingError('scope_mismatch', 'input_admission', {
+            code: 'scope_mismatch', stage: 'input_admission',
+          }, { resume: request.resume }),
+        }),
+        createAttempt,
+      },
+    });
+
+    const first = await runner.start({ runId, resultDir, input });
+    const blocked = await first.completion;
+    expect(blocked).toMatchObject({
+      kind: 'failed',
+      recovery: 'execution_context',
+      content: SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+      cause: {
+        name: 'SubagentAccessBindingError',
+        code: 'scope_mismatch',
+        stage: 'input_admission',
+        evidenceRef: blocked.evidenceRef,
+      },
+    });
+    const stored = JSON.parse(await fs.read(path.join(resultDir, 'execution/attempts/1/outcome.json'))) as Record<string, unknown>;
+    expect(stored.cause).toEqual(blocked.cause);
+    expect(stored.cause).not.toEqual({});
+    expect(createAttempt).not.toHaveBeenCalled();
+
+    const resumed = await runner.resume({ runId, resultDir, input, previousAttemptId: first.identity.attemptId });
+    await expect(resumed.completion).resolves.toMatchObject({
+      recovery: 'execution_context',
+      content: SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+      cause: { code: 'scope_mismatch', stage: 'input_admission' },
+    });
+    expect(createAttempt).not.toHaveBeenCalled();
+  });
+
+  it('readiness uses only fixed boundAccess and resumes the original v2 input once restored', async () => {
+    const { fs, runId, resultDir } = await setup('readiness');
+    const input = makeTestPreparedSubagentInput('restore original checkpoint', 50_000);
+    const mismatched = makeTestAgentAccess({ scope: 'c'.repeat(64) });
+    const createAttempt = vi.fn<SubagentExecutionDriver['createAttempt']>(request => ({
+      completion: Promise.resolve({ content: request.resume ? 'checkpoint continued' : 'must not run' }),
+      close: () => {},
+    }));
+    const blockedRunner = createSubagentExecutionRunner({
+      fs,
+      boundAccess: mismatched,
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, mismatched, { resume: request.resume }),
+        createAttempt,
+      },
+    });
+    const first = await blockedRunner.start({ runId, resultDir, input, deadlineAtMs: 50_000 });
+    await expect(first.completion).resolves.toMatchObject({ recovery: 'execution_context' });
+    await expect(blockedRunner.inspectRecoveryReadiness({ runId, resultDir })).resolves.toEqual({
+      kind: 'blocked', reason: 'scope_mismatch', evidenceRef: (await first.completion).evidenceRef,
+    });
+    expect(createAttempt).not.toHaveBeenCalled();
+
+    const restoredRunner = createSubagentExecutionRunner({
+      fs,
+      boundAccess: makeTestAgentAccess(),
+      driver: {
+        inspectInput: request => inspectSubagentInputAccess(request.input, makeTestAgentAccess(), { resume: request.resume }),
+        createAttempt,
+      },
+    });
+    await expect(restoredRunner.inspectRecoveryReadiness({ runId, resultDir })).resolves.toEqual({
+      kind: 'ready', previousAttemptId: first.identity.attemptId,
+    });
+    const resumed = await restoredRunner.resume({
+      runId, resultDir, input, previousAttemptId: first.identity.attemptId, deadlineAtMs: 999_999,
+    });
+    await expect(resumed.completion).resolves.toMatchObject({ kind: 'completed', content: 'checkpoint continued' });
+    expect(createAttempt).toHaveBeenCalledTimes(1);
+    expect(createAttempt.mock.calls[0][0]).toMatchObject({ resume: true, deadlineAtMs: 50_000 });
   });
 
   it('resume is explicit, preserves the absolute deadline and keeps uncertain side effects typed', async () => {
@@ -221,6 +326,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt(request) {
           requests.push(request);
           executions += 1;
@@ -266,6 +372,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt(request) {
           requests.push(request);
           return { completion: Promise.resolve({ content: request.runId }), close: () => {} };
@@ -294,7 +401,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
       completion: release.promise.then(() => ({ content: 'active owner finished' })),
       close: () => {},
     }));
-    const runner = createSubagentExecutionRunner({ fs, driver: { createAttempt } });
+    const runner = createSubagentExecutionRunner({ fs, driver: { inspectInput: allowInput, createAttempt } });
     const owner = await runner.start({ runId, resultDir, input });
     await vi.waitFor(() => expect(createAttempt).toHaveBeenCalledTimes(1));
     const opened = await runner.open({ runId, resultDir });
@@ -327,6 +434,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
     const runner = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: allowInput,
         createAttempt: () => ({ completion: Promise.resolve({ content: 'actual success' }), close: () => {} }),
       },
     });

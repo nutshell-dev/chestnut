@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * CommandTool exec real timeout integration test (phase 1069, phase 1070 refactor).
  *
@@ -81,6 +82,7 @@ describe('exec tool real timeout', () => {
     const audit = makeAudit();
     auditEvents = audit.events;
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

@@ -60,6 +60,8 @@ import type { ContractId } from '../core/contract/index.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
 import type { AssemblyRollback } from './rollback.js';
 import { AssemblyConstructionError } from './construction-failure.js';
+import { describeAgentExecutionAccess, rootPermissionOptions } from './agent-access.js';
+import { createClawPermissionChecker } from '../core/permissions/index.js';
 
 interface MotionAddonsInput {
   core: CoreInfraOutput;
@@ -289,6 +291,17 @@ export async function createMotionAddons(
               clawId: targetClawId,
               fs: cFs,
               audit: cAudit,
+              access: describeAgentExecutionAccess({
+                chestnutRoot: resolveChestnutRoot(targetClawDir, false),
+                clawId: targetClawId,
+                clawDir: targetClawDir,
+                fs: fsFactory(resolveChestnutRoot(targetClawDir, false)),
+              }),
+              permissionChecker: createClawPermissionChecker({
+                ...rootPermissionOptions(targetClawDir),
+                audit: cAudit,
+                fs: cFs,
+              }),
               llm,
               toolRegistry,
               toolTimeoutMs,

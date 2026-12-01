@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * multi_edit tool tests
  */
@@ -32,6 +33,7 @@ describe('multi_edit tool', () => {
     tempDir = await createTempDir();
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -246,6 +248,7 @@ describe('multi_edit tool', () => {
     });
     const auditWriter = makeMockAudit();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -300,6 +303,7 @@ describe('multi_edit tool', () => {
     });
     const auditWriter = makeMockAudit();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),

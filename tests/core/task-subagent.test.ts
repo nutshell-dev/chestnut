@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * SubAgent tests (phase 1304 split from task.test.ts)
  *
@@ -108,6 +109,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       }]);
 
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-agent-1',
         resultDir: 'tasks/queues/results/test-agent-1',
         messageStore: createDialogStore(
@@ -158,6 +161,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       ]);
 
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-agent-2',
         resultDir: 'tasks/queues/results/test-agent-2',
         messageStore: createDialogStore(
@@ -206,6 +211,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       ]);
 
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-agent-exec',
         resultDir: 'tasks/queues/results/test-agent-exec',
         messageStore: createDialogStore(
@@ -266,6 +273,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
 
       const SHORT_TURN_TIMEOUT_MS = 100;
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-agent-3',
         resultDir: 'tasks/queues/results/test-agent-3',
         messageStore: createDialogStore(
@@ -311,6 +320,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       const SHORT_IDLE_TIMEOUT_MS = 100;
       const IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS = SHORT_IDLE_TIMEOUT_MS + 50;
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-idle',
         resultDir: 'tasks/queues/results/test-idle',
         messageStore: createDialogStore(
@@ -357,6 +368,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       throwingFs.append = vi.fn().mockRejectedValue(new Error('Disk full'));
 
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'test-append-fail',
         resultDir: 'tasks/queues/results/test-append-fail',
         messageStore: createDialogStore(
@@ -409,6 +422,8 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
       ]);
 
       const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         agentId: 'workspace-test-agent',
         resultDir: 'tasks/queues/results/workspace-test-agent',
         messageStore: createDialogStore(

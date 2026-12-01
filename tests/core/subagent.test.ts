@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * SubAgent tests — fix 1 (onStepComplete error handling) + fix 8 (timeout cleanup)
  */
@@ -69,6 +70,8 @@ function makeSubAgent(
   const runReact = vi.fn();
   return {
     agent: new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'test-agent',
       resultDir: 'tasks/queues/results/test-agent',
       messageStore: createDialogStore(

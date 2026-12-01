@@ -16,7 +16,13 @@ import {
   listSpawnTemplateNames,
 } from '../templates.js';
 import { SPAWN_AUDIT_EVENTS } from '../audit-events.js';
-import { prepareSubagentInput, TASKS_SUBAGENTS_DIR } from '../../subagent/index.js';
+import {
+  isSubagentAccessBindingError,
+  prepareSubagentInput,
+  requireSubagentParentAccess,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+  TASKS_SUBAGENTS_DIR,
+} from '../../subagent/index.js';
 import { SUBAGENT_WORKSPACE_PROMPT_TEMPLATE } from '../../../templates/prompts/subagent.js';
 
 
@@ -118,6 +124,17 @@ export function createSpawnTool(deps: SpawnToolDeps = {}): Tool {
       }
 
       if (asyncMode) {
+        let inheritedAccess;
+        try {
+          inheritedAccess = requireSubagentParentAccess(ctx);
+        } catch (error) {
+          return {
+            success: false,
+            content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+            error: 'subagent_access_binding',
+            metadata: { cause: error },
+          };
+        }
         if (!taskSystem) {
           return {
             success: false,
@@ -128,6 +145,8 @@ export function createSpawnTool(deps: SpawnToolDeps = {}): Tool {
         try {
           const baseRegistry = ctx.baseRegistry ?? ctx.registry;
           const input = prepareSubagentInput({
+            inheritedAccess,
+            parentActorId: ctx.clawId,
             prompt: intent,
             systemPrompt: {
               kind: 'template',
@@ -164,6 +183,14 @@ export function createSpawnTool(deps: SpawnToolDeps = {}): Tool {
             metadata: { taskId },
           };
         } catch (error) {
+          if (isSubagentAccessBindingError(error)) {
+            return {
+              success: false,
+              content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+              error: 'subagent_access_binding',
+              metadata: { cause: error },
+            };
+          }
           const errorMsg = formatErr(error);
           const aw2 = ctx.auditWriter;
           aw2?.write(

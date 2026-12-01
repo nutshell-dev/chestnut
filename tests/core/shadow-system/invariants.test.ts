@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -83,6 +84,8 @@ describe('shadow-signal-propagation', () => {
 
     function makeBaseCtx(signal?: AbortSignal): ExecContextImpl {
       return new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -224,6 +227,8 @@ describe('shadow-integration', () => {
 
     function makeBaseCtx(mockLLM: LLMOrchestrator): ExecContextImpl {
       return new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -401,6 +406,8 @@ describe('shadow-di-restrictions', () => {
       fs = new NodeFileSystem({ baseDir: tempDir });
       audit = makeAudit();
       baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),

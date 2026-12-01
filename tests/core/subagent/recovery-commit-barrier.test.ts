@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 1934 Step B: SubAgent 严格恢复提交屏障（F-12）测试。
  *
@@ -154,6 +155,8 @@ function makeAgent(
     formatForLLM: vi.fn(() => []),
   };
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: AGENT_ID,
     resultDir,
     messageStore,

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * ContractSystem LLM/Script verification integration tests
  */
@@ -286,6 +287,8 @@ describe('ContractSystem Acceptance Flow', () => {
     } as unknown as LLMOrchestrator;
 
     manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
@@ -514,6 +517,8 @@ describe('ContractSystem Acceptance Flow', () => {
       const nodeFs = new NodeFileSystem({ baseDir: clawDir });
       const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
       const noLLMManager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawDir,
         clawId: 'test-claw',
         fs: nodeFs,

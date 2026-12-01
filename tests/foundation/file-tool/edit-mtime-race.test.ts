@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1109 Step C regression:
  * edit / multi_edit detect content-hash conflict between read and write.
@@ -28,6 +29,7 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
     tempDir = await createTempDir();
     realFs = new NodeFileSystem({ baseDir: tempDir });
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -68,6 +70,7 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
 
     const racedFs = buildRacedFs('hello world', 'hello CHANGED world');
     const racedCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -113,6 +116,7 @@ describe('edit content-hash conflict detection (phase 1109 Step C)', () => {
 
     const racedFs = buildRacedFs('alpha beta gamma', 'alpha CHANGED gamma');
     const racedCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),

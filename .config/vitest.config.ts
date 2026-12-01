@@ -356,7 +356,11 @@ const RESOURCE_FILES = [
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  // Phase 2284 Step G: real Assembly/SubAgent/CommandTool plus isolated dist/cli.js subprocesses.
+  'tests/integration/subagent-inherited-access.test.ts',
   'tests/utils/resource-retention.integration.test.ts',
+  'tests/foundation/command-tool/agent-invocation.test.ts',
+  'tests/cli/agent-invocation.test.ts',
   'tests/cli/launcher-motion-access.test.ts',
   'tests/cli/workspace-motion-access.test.ts',
   'tests/cli/watchdog-motion-access.test.ts',
@@ -417,6 +421,12 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  // Phase 2284 Step F1: real execution records, checkpoint resume and crash boundaries.
+  'tests/core/async-task-system/execution-context-blocked.test.ts',
+  // Phase 2284 Step E: real two-claw broadcast search and borrowed-grant rejection.
+  'tests/core/claw-topology/inherited-broadcast.test.ts',
+  // Phase 2284 Step C: durable access-admission evidence and write-failure barriers.
+  'tests/core/subagent/inherited-access.test.ts',
   // Phase 2257 Step L: real owner/coordinator chains, disk artifacts and daemon watcher.
   'tests/assembly/shutdown-composition.integration.test.ts',
   'tests/daemon/shutdown-composition.integration.test.ts',

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1866 Step F（SU-D6）：scheduler capability 最小化专测。
  *
@@ -68,6 +69,7 @@ describe('phase 1866 Step F: summon scheduler capability', () => {
       };
       const auditWriter = { write: vi.fn(), preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as never;
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',

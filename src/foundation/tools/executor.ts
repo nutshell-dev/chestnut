@@ -24,6 +24,7 @@ import type { PermissionChecker } from '../tool-protocol/index.js';
 import type { ToolResult } from '../tool-protocol/index.js';
 import type { ToolProfile } from '../tool-protocol/index.js';
 import type { FileSystem } from '../fs/index.js';
+import type { AgentAccessBinding } from './agent-access.js';
 
 import type { LLMOrchestrator } from '../llm-orchestrator/index.js';
 import type { AuditLog } from '../audit/index.js';
@@ -660,10 +661,11 @@ export class ToolExecutor extends ToolExecutorImpl {
    */
   getExecContext(
     profile: ToolProfile,
-    options: { clawId: string; signal?: AbortSignal; permissionChecker?: PermissionChecker; subagentTaskId?: string; trace_id?: import('../audit/index.js').TraceId; execution?: ExecContext['execution'] }
+    options: { clawId: string; access: AgentAccessBinding; signal?: AbortSignal; permissionChecker?: PermissionChecker; subagentTaskId?: string; trace_id?: import('../audit/index.js').TraceId; execution?: ExecContext['execution'] }
   ): ExecContextImpl {
     return new ExecContextImpl({
       clawId: options.clawId,
+      access: options.access,
       clawDir: this.clawDir,
       workspaceDir: this.workspaceDir,
       syncDir: this.syncDir,

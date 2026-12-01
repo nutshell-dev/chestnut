@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * Phase 1808 Step B (MEMORY-CONTRACT-BRIDGE-DISPOSE-FAILURE-SILENT):
  * bridge 缓存 ContractSystem close typed outcome 专测。
@@ -313,6 +314,8 @@ describe('Phase 2253 G: real owner result consumed by Assembly', () => {
     const llm = controlledLlm();
     const audit = makeAudit();
     const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir,
       clawId: 'bridge-owner',
       fs,

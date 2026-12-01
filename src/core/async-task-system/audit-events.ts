@@ -74,4 +74,12 @@ export const TASK_AUDIT_EVENTS = {
   TASK_LLM_WAIT_EXPIRED: 'task_llm_wait_expired',       // 等待 deadline 到期 → failed（不误转成功）
   // Phase 1951 Step B：SubAgent 游标声明副作用不确定 → 任务留 running（不投递不终态）
   TASK_UNCERTAIN_SIDE_EFFECT: 'task_uncertain_side_effect',
+  // Phase 2284 F1/F2: durable owner block and ATS notification lifecycle.
+  TASK_EXECUTION_CONTEXT_BLOCKED: 'task_execution_context_blocked',
+  TASK_EXECUTION_CONTEXT_NOTICE_INTENT_PERSISTED: 'task_execution_context_notice_intent_persisted',
+  TASK_EXECUTION_CONTEXT_NOTICE_INTENT_FAILED: 'task_execution_context_notice_intent_failed',
+  TASK_EXECUTION_CONTEXT_NOTICE_DELIVERED: 'task_execution_context_notice_delivered',
+  TASK_EXECUTION_CONTEXT_NOTICE_DELIVERY_FAILED: 'task_execution_context_notice_delivery_failed',
+  TASK_EXECUTION_CONTEXT_NOTICE_RECEIPT_PERSISTED: 'task_execution_context_notice_receipt_persisted',
+  TASK_EXECUTION_CONTEXT_NOTICE_RECEIPT_FAILED: 'task_execution_context_notice_receipt_failed',
 } as const;

@@ -11,7 +11,7 @@
 
 import {
   createClawTopology,
-  MOTION_CLAW_ID,
+  issueBroadcastGrant,
   type ClawTopology,
   type CrossTargetAccess,
 } from '../core/claw-topology/index.js';
@@ -20,7 +20,7 @@ import {
   createCrossClawLsTool,
   createCrossClawSearchTool,
 } from '../core/claw-topology/index.js';
-import type { ToolRegistry } from '../foundation/tools/index.js';
+import type { AgentAccessBinding, ToolRegistry } from '../foundation/tools/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 import type { AuditLog } from '../foundation/audit/index.js';
 
@@ -32,6 +32,8 @@ interface WireClawTopologyDeps {
   toolRegistry: ToolRegistry;
   motionDir?: string;
   isMotion: boolean;
+  /** Root effective access, created before wiring and shared with Runtime/Contract. */
+  agentAccess: AgentAccessBinding;
   /** phase 1864 Step G（CT-D10）：跨目标访问 capability（装配期授予）。 */
   crossTargetAccess: CrossTargetAccess;
 }
@@ -46,9 +48,9 @@ export function wireClawTopology(deps: WireClawTopologyDeps): ClawTopology {
   });
   const wrapDeps = {
     topology,
-    // phase 1864 Step H（CT-D11）：broadcast 授权 = 构造期 capability（motion 主体）；
-    // 非 motion 装配不授予（无 broadcast 面、工具仍可单目标跨 claw）。
-    broadcast: deps.isMotion ? { grantedTo: MOTION_CLAW_ID } : undefined,
+    // Topology issues and binds the complete root access; child actors inherit it.
+    // Non-Motion assemblies receive no broadcast capability.
+    broadcast: deps.isMotion ? issueBroadcastGrant(deps.agentAccess) : undefined,
     crossTargetAccess: deps.crossTargetAccess,
   };
   const replace = (tool: Parameters<ToolRegistry['replace']>[0]): void => {

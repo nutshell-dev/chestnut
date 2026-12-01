@@ -42,6 +42,7 @@ export type {
   TaskExecutionLocation,
   TaskExecutionStartRequest,
   TaskExecutionResumeRequest,
+  TaskExecutionRecoveryReadiness,
   TaskExecutionLink,
   TaskExecutionState,
   TaskSourceOutcome,

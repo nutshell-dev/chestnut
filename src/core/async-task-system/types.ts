@@ -8,7 +8,7 @@ import type { llmProviderProtocol } from '../../foundation/llm-provider/index.js
 type ToolUseId = llmProviderProtocol.ToolUseId;
 import type { InboxWriter } from '../../foundation/messaging/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import type { ToolRegistry } from '../../foundation/tools/index.js';
+import type { AgentAccessBinding, ToolRegistry } from '../../foundation/tools/index.js';
 import type { StreamLog } from '../../foundation/stream/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { ToolProfile } from '../../foundation/tool-protocol/index.js';
@@ -146,6 +146,9 @@ export interface ShortIdIndex extends TaskIdResolver {
   ): void;
 }
 
+/** F2 consumes only the existing Messaging write capability, never Messaging business logic. */
+export type ExecutionContextNoticeInbox = Pick<InboxWriter, 'write'>;
+
 export interface AsyncTaskSystemOptions {
   maxConcurrent?: number;
   auditWriter: AuditLog;
@@ -157,6 +160,8 @@ export interface AsyncTaskSystemOptions {
    */
   /** Reference-based execution surface, fixed at construction. */
   execution: TaskExecutionPort;
+  /** Root access used by ordinary tool tasks; SubAgent tasks consume their own declaration. */
+  access: AgentAccessBinding;
   /** LLM-owned recovery decision; ATS calls this only for shared_dependency failures. */
   sharedRecovery?: TaskSharedRecovery;
   /** Lower-owner preparation for ordinary legacy declarations; no Shadow callback is retained. */
@@ -260,6 +265,15 @@ export interface TaskExecutionOutcome {
    * 未开始的工具。
    */
   readonly uncertain?: { readonly reason: string };
+  /** Stable owner outcome proving execution-context recovery is blocked. */
+  readonly blocked?: {
+    readonly kind: 'execution_context';
+    /** Stable owner diagnostic code; part of the F2 notice identity hash. */
+    readonly code: string;
+    readonly content: string;
+    readonly evidenceRef?: string;
+    readonly execution: TaskExecutionIdentity;
+  };
 }
 
 // ─── Phase 2248 F: ATS-owned structural execution reference surface ──────────
@@ -283,7 +297,7 @@ export type TaskExecutionState =
   | 'prepared' | 'running' | 'stopping' | 'settling' | 'settled' | 'recovery_required';
 
 export type TaskSourceOutcomeKind = 'completed' | 'interrupted' | 'failed';
-export type TaskRecoveryFact = 'none' | 'shared_dependency' | 'uncertain_side_effect';
+export type TaskRecoveryFact = 'none' | 'shared_dependency' | 'uncertain_side_effect' | 'execution_context';
 
 export interface TaskSourceOutcome {
   readonly identity: TaskExecutionIdentity;
@@ -357,10 +371,16 @@ export interface TaskExecutionResumeRequest extends TaskExecutionStartRequest {
   readonly previousAttemptId: string;
 }
 
+export type TaskExecutionRecoveryReadiness =
+  | { readonly kind: 'ready'; readonly previousAttemptId: string }
+  | { readonly kind: 'blocked'; readonly reason: string; readonly evidenceRef: string }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
 export interface TaskExecutionPort {
   start(request: TaskExecutionStartRequest): Promise<TaskExecutionRef>;
   open(identity: TaskExecutionQuery): Promise<TaskExecutionObservation>;
   resume(request: TaskExecutionResumeRequest): Promise<TaskExecutionRef>;
+  inspectRecoveryReadiness(query: TaskExecutionQuery): Promise<TaskExecutionRecoveryReadiness>;
 }
 
 export interface TaskExecutionLink extends TaskExecutionIdentity {
@@ -389,6 +409,7 @@ export interface LegacyExecutionInputDeclaration {
   readonly budget: { readonly timeoutMs: number; readonly maxSteps?: number };
 }
 
+/** Historical disk migration only; never called by new schedule writers. */
 export type LegacyExecutionInputPreparation = (
   declaration: LegacyExecutionInputDeclaration,
 ) => unknown | Promise<unknown>;

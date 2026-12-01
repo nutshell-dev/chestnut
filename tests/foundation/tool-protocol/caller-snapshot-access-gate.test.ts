@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1406: Tool caller-snapshot access gate invariants
  *
@@ -64,6 +65,7 @@ async function setup(opts: { withProvider: boolean; snapshotData?: CallerSnapsho
     summary: (s: string) => s,
   } as unknown as AuditWriter;
   const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId: 'test-claw',
     clawDir: tempDir,
     clawsDir: path.join(tempDir, 'claws'),
@@ -198,6 +200,7 @@ describe('phase 1406 caller-snapshot access gate', () => {
       summary: (s: string) => s,
     } as unknown as AuditWriter;
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       clawsDir: path.join(tempDir, 'claws'),

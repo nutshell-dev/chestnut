@@ -37,6 +37,7 @@ const INTERNAL_SYSTEM_ACCESS_OWNERS = new Set([
 
 const MOTION_SUBROOT_OWNERS = new Set([
   'src/assembly/contract-action.ts',
+  'src/cli/index.ts',
   'src/cli/commands/audit-info.ts',
   'src/cli/commands/audit-lookup.ts',
   'src/cli/commands/audit-query.ts',
@@ -115,8 +116,10 @@ describe('Motion access architecture boundary', () => {
       path.join(root, 'src/cli/motion-cli-guard.ts'),
       'utf8',
     ));
-    expect(source.match(/process\.env\[CALLER_AGENT_ID_ENV\]/g)).toHaveLength(2);
-    expect(source).toContain('delete process.env[CALLER_AGENT_ID_ENV];');
+    for (const marker of ['CALLER_AGENT_ID_ENV', 'AGENT_INVOCATION_ENV', 'SUBAGENT_TASK_ID_ENV']) {
+      expect(source.match(new RegExp(`process\\.env\\[${marker}\\]`, 'g'))).toHaveLength(2);
+      expect(source).toContain(`delete process.env[${marker}];`);
+    }
     expect(source).not.toContain('capturedCallerAgentId ?? process.env');
   });
 });

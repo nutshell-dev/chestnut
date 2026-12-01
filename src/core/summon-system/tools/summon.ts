@@ -11,6 +11,10 @@ import { SUMMON_CONTRACT_EXTRACT_POSTPROCESSOR_NAME } from '../post-processors/c
 import { spawnShadowSubagent, stripIncompleteToolUse } from '../../shadow-system/index.js';
 import type { SummonToolDeps } from '../types.js';
 import type { TaskId } from '../../async-task-system/index.js';
+import {
+  isSubagentAccessBindingError,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+} from '../../subagent/index.js';
 
 /**
  * Summon subagent execution timeout（ms）= 1 hour.
@@ -172,7 +176,16 @@ export class SummonTool implements Tool {
       // Phase 1402 Step B: active writer 停写 summon 专属 decision metadata；task identity
       // 由 canonical postProcessor 承担，时间事实已有 task.createdAt；v1/v2 仅 legacy read-only 恢复输入。
     });
-    if (!('taskId' in result)) return result;
+    if (!('taskId' in result)) {
+      if (isSubagentAccessBindingError(result.admissionError)) {
+        return {
+          success: false,
+          content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+          error: 'subagent_access_binding',
+        };
+      }
+      return result;
+    }
 
     return { taskId: result.taskId };
   }

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * Builtin tools tests
  */
@@ -56,6 +57,7 @@ describe('Builtin Tools', () => {
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     outboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawsDir: path.join(tempDir, 'claws'),
       clawId: 'test-claw',
       clawDir: tempDir,
@@ -871,6 +873,7 @@ describe('Builtin Tools', () => {
       controller.abort(); // 预先 abort
 
       const abortCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test-claw',
         clawDir: tempDir,
@@ -905,6 +908,7 @@ describe('Builtin Tools', () => {
 
     it('clawDir 不存在时返回 ENOENT 错误（success:false）', async () => {
       const missingDirCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test-claw',
         clawDir: path.join(tempDir, 'nonexistent-dir-xyz'),
@@ -950,6 +954,7 @@ describe('Builtin Tools', () => {
     it('execTool subagent 默认 cwd = clawspace (shared with caller / phase 518)', async () => {
       fsNative.mkdirSync(path.join(tempDir, 'clawspace'), { recursive: true });
       const subagentCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test',
         clawDir: tempDir,
@@ -971,6 +976,7 @@ describe('Builtin Tools', () => {
       fsNative.mkdirSync(subagentTempDir, { recursive: true });
       fsNative.mkdirSync(path.join(tempDir, 'clawspace'), { recursive: true });
       const subagentCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test',
         clawDir: tempDir,
@@ -995,6 +1001,7 @@ describe('Builtin Tools', () => {
     it('subagent default write 落 clawspace (与 caller 共享)', async () => {
       fsNative.mkdirSync(path.join(tempDir, 'clawspace'), { recursive: true });
       const subagentCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test',
         clawDir: tempDir,
@@ -1058,6 +1065,7 @@ describe('Builtin Tools', () => {
       mockSchedule.mockResolvedValue('taskxxx1');
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawsDir: path.join(tempDir, 'claws'),
         clawId: 'test-claw',
         clawDir: tempDir,

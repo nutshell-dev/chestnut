@@ -15,8 +15,9 @@ describe('Tools ExecContextImplOptions deep surface', () => {
     expect(contextSource).not.toMatch(/export\s+interface\s+ExecContextImplOptions\b/);
     expect(contextSource).toMatch(/(?:^|\n)interface\s+ExecContextImplOptions\s*\{/);
 
-    // 6 required fields
+    // 7 required fields
     expect(contextSource).toMatch(/\n\s*clawId:\s*string;/);
+    expect(contextSource).toMatch(/\n\s*access:\s*AgentAccessBinding;/);
     expect(contextSource).toMatch(/\n\s*clawDir:\s*string;/);
     expect(contextSource).toMatch(/\n\s*workspaceDir:\s*string;/);
     expect(contextSource).toMatch(/\n\s*syncDir:\s*string;/);
@@ -44,6 +45,7 @@ describe('Tools ExecContextImplOptions deep surface', () => {
     // constructor binding and key per-field assignments
     expect(contextSource).toMatch(/constructor\(options:\s*ExecContextImplOptions\)\s*\{/);
     expect(contextSource).toMatch(/\n\s*this\.clawId\s*=\s*options\.clawId;/);
+    expect(contextSource).toMatch(/\n\s*this\.access\s*=\s*options\.access;/);
     expect(contextSource).toMatch(/\n\s*this\.readFileState\s*=\s*options\.readFileState\s*\?\?\s*new Map\(\);/);
     expect(contextSource).toMatch(/\n\s*this\.subagentTaskId\s*=\s*options\.subagentTaskId;/);
     expect(contextSource).toMatch(/\n\s*this\.startTime\s*=\s*Date\.now\(\);/);

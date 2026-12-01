@@ -82,7 +82,7 @@ export async function createRuntimeAssembly(
   const {
     systemFs, auditWriter, llm: llmOwner, llmApplication: initialLLMApplication,
     maxSteps, toolProfile, idleTimeoutMs, toolTimeoutMs,
-    skillRegistry, contractManager, fsFactory, streamWriter,
+    skillRegistry, contractManager, fsFactory, streamWriter, agentAccess,
   } = core;
   const {
     taskSystem, subagentRunner, permissionChecker, sessionManager, makeDialogStore,
@@ -173,6 +173,8 @@ export async function createRuntimeAssembly(
     fsFactory,
     systemFs,
     auditWriter,
+    confirmedAuditWriter: auditWriter,
+    access: agentAccess,
     // 前台、子代理与 Contract 均直接持有同一真实 owner；恢复内化于 call/stream。
     llm: llmOwner,
     llmOrchestrator: llmOwner,

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /** Phase 2253 D: public admission and accepted-attempt close interleavings. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fsp from 'node:fs/promises';
@@ -39,6 +40,8 @@ async function fixture(tag: string, options: { sync?: boolean } = {}) {
   const audit = makeAudit();
   const runVerifier = vi.fn();
   const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId: 'admission-claw',
     fs,

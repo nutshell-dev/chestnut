@@ -41,7 +41,7 @@ import { classifyAndAuditError } from './error-classifier.js';
 import { assertStepsEntryShape } from './invariants.js';
 import { auditSubagentArtifactCompleteness } from './artifact-cross-source-audit.js';
 import { commitTurnEvent, type TurnEventCommitDeps } from '../agent-executor/index.js';
-import { ToolError, type ExecContext } from '../../foundation/tools/index.js';
+import { ToolError, type AgentAccessBinding, type ExecContext } from '../../foundation/tools/index.js';
 // Phase 1933 Step D: 续跑段消息合成复用 step-executor 原语（barrel 引入，M#7/M#8）
 import {
   appendAssistantMessage,
@@ -97,12 +97,14 @@ export interface SubAgentOptions {
   systemPrompt?: string;                    // 替换 run() 里硬编码的默认 system prompt
   toolProfile?: ToolProfile;             // caller 直接声明 capability profile
   messages?: Message[];                      // 若提供，直接用；否则从 prompt 构建
+  /** Verified declaration binding used by both normal and resumed contexts. */
+  inheritedAccess: AgentAccessBinding;
   taskStreamWriter: StreamLog;
   /** phase 1858 Step K (SA-D10): 最小结构化 lifecycle sink（真 AuditLog 由 run helper adapter 适配）。 */
   sink: SubAgentLifecycleSink;
   traceId: TraceId;
   // phase 1858 Step K (SA-D10): currentContractId 归 lifecycle sink adapter 绑定（本层不再持有）
-  permissionChecker?: PermissionChecker;                      // phase 1072: subagent file tool permission check
+  permissionChecker: PermissionChecker;                       // fixed root capability; no runtime fallback
   /** phase 1031: ReAct loop factory DI seam — tests inject mock runReact, production defaults to real loop */
   runReact?: (options: ReactOptions) => Promise<ReactResult>;
   /**
@@ -140,7 +142,8 @@ export class SubAgent {
   private taskStreamWriter: StreamLog;
   private sink: SubAgentLifecycleSink;
   private traceId: TraceId;
-  private permissionChecker?: PermissionChecker;
+  private permissionChecker: PermissionChecker;
+  private inheritedAccess: AgentAccessBinding;
   private runReact: (options: ReactOptions) => Promise<ReactResult>;
   private recoveryStore?: SubAgentRecoveryStore;
   private closeStream?: () => void;
@@ -183,6 +186,7 @@ export class SubAgent {
     this.sink = options.sink;
     this.traceId = options.traceId;
     this.permissionChecker = options.permissionChecker;
+    this.inheritedAccess = options.inheritedAccess;
     this.runReact = options.runReact ?? runReact;
     this.recoveryStore = options.recoveryStore;
   }
@@ -266,6 +270,7 @@ export class SubAgent {
           // ctx 与 runReact 相同的 getExecContext 构造（timeout.signal 生效、abort 传播）
           ctx: executor.getExecContext(executorProfile, {
             clawId: this.agentId,
+            access: this.inheritedAccess,
             signal: timeout.signal,
             permissionChecker: this.permissionChecker,
             subagentTaskId: this.agentId,
@@ -314,6 +319,7 @@ export class SubAgent {
           executor,
           ctx: executor.getExecContext(executorProfile, {
             clawId: this.agentId,
+            access: this.inheritedAccess,
             signal: timeout.signal,
             permissionChecker: this.permissionChecker,
             subagentTaskId: this.agentId,

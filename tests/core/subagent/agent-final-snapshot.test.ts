@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step C (SA-D2): finally 落盘保存「本次实际使用」的 tools 单一快照。
  *
@@ -99,6 +100,8 @@ function makeHarness(overrides: {
 
   const runReact = vi.fn();
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: messageStore as any,

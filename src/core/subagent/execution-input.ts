@@ -9,6 +9,8 @@ import {
   createCanonicalToolManifestFromDefinitions,
   type CanonicalToolManifest,
   type ToolExecutionContext,
+  decodeAgentAccessBinding,
+  type AgentAccessBinding,
 } from '../../foundation/tools/index.js';
 import type { ToolProfile } from '../../foundation/tool-protocol/index.js';
 import {
@@ -66,10 +68,17 @@ export interface SubagentInputDeclaration {
   readonly toolProfile?: ToolProfile;
   readonly budget?: SubagentInputBudgetDeclaration;
   readonly resultCapture?: SubagentResultCaptureDeclaration;
+  readonly inheritedAccess: AgentAccessBinding;
+  readonly parentActorId: string;
 }
 
-export interface PreparedSubagentInput {
-  readonly schema_version: 1;
+/** Migration-only declaration: historical records have no inheritable access fact. */
+export type LegacySubagentInputDeclaration = Omit<
+  SubagentInputDeclaration,
+  'inheritedAccess' | 'parentActorId'
+>;
+
+interface PreparedSubagentInputBase {
   readonly kind: typeof PREPARED_SUBAGENT_INPUT_KIND;
   readonly prompt: string;
   readonly systemPrompt: SubagentSystemPromptDeclaration;
@@ -80,6 +89,20 @@ export interface PreparedSubagentInput {
   readonly budget: PreparedSubagentInputBudget;
   readonly resultCapture: SubagentResultCaptureDeclaration;
 }
+
+export interface LegacyPreparedSubagentInputV1 extends PreparedSubagentInputBase {
+  readonly schema_version: 1;
+}
+
+export interface PreparedSubagentInputV2 extends PreparedSubagentInputBase {
+  readonly schema_version: 2;
+  readonly inheritedAccess: AgentAccessBinding;
+  readonly parentActorId: string;
+}
+
+/** Every new production declaration is v2; v1 exists only for stored legacy reads. */
+export type PreparedSubagentInput = PreparedSubagentInputV2;
+export type StoredSubagentInput = LegacyPreparedSubagentInputV1 | PreparedSubagentInputV2;
 
 const DEFAULT_EXECUTION: ToolExecutionContext = {
   callerKind: 'task',
@@ -300,10 +323,10 @@ function assertBudget(value: unknown, path: string): asserts value is PreparedSu
   }
 }
 
-function assertPrepared(value: unknown): asserts value is PreparedSubagentInput {
+function assertPrepared(value: unknown, schemaVersion: 1 | 2): asserts value is StoredSubagentInput {
   assertJson(value, 'PreparedSubagentInput');
   assertRecord(value, 'PreparedSubagentInput');
-  if (value.schema_version !== 1) {
+  if (value.schema_version !== schemaVersion) {
     throw new TypeError(`unsupported PreparedSubagentInput schema_version: ${String(value.schema_version)}`);
   }
   if (value.kind !== PREPARED_SUBAGENT_INPUT_KIND) invalid('kind', `expected ${PREPARED_SUBAGENT_INPUT_KIND}`);
@@ -312,6 +335,7 @@ function assertPrepared(value: unknown): asserts value is PreparedSubagentInput 
     [
       'schema_version', 'kind', 'prompt', 'systemPrompt', 'messages', 'tools',
       'execution', 'toolProfile', 'budget', 'resultCapture',
+      ...(schemaVersion === 2 ? ['inheritedAccess', 'parentActorId'] : []),
     ],
     'PreparedSubagentInput',
   );
@@ -331,21 +355,42 @@ function assertPrepared(value: unknown): asserts value is PreparedSubagentInput 
   assertRecord(value.resultCapture, 'resultCapture');
   assertExactKeys(value.resultCapture, ['toolName'], 'resultCapture');
   assertNonEmptyString(value.resultCapture.toolName, 'resultCapture.toolName');
+  if (schemaVersion === 2) {
+    decodeAgentAccessBinding(value.inheritedAccess);
+    assertNonEmptyString(value.parentActorId, 'parentActorId');
+  }
 }
 
-/** Strict decode: unsupported versions and unknown fields are rejected, never stripped. */
+/** Strict v2 decoder for executable input. Legacy v1 is never accepted here. */
 export function decodeSubagentInput(value: unknown): PreparedSubagentInput {
-  assertPrepared(value);
-  return structuredClone(value);
+  assertPrepared(value, 2);
+  const clone = structuredClone(value) as PreparedSubagentInput;
+  return { ...clone, inheritedAccess: decodeAgentAccessBinding(clone.inheritedAccess) };
 }
 
-/** Apply only SubAgent-owned ordinary defaults; business choices remain with the caller. */
-export function prepareSubagentInput(declaration: SubagentInputDeclaration): PreparedSubagentInput {
+/** Read historical v1 and executable v2 without filling missing authorization facts. */
+export function decodeStoredSubagentInput(value: unknown): StoredSubagentInput {
+  assertRecord(value, 'PreparedSubagentInput');
+  if (value.schema_version !== 1 && value.schema_version !== 2) {
+    throw new TypeError(`unsupported PreparedSubagentInput schema_version: ${String(value.schema_version)}`);
+  }
+  assertPrepared(value, value.schema_version);
+  if (value.schema_version === 1) return structuredClone(value);
+  return decodeSubagentInput(value);
+}
+
+function prepareInput(
+  declaration: SubagentInputDeclaration | LegacySubagentInputDeclaration,
+  schemaVersion: 1 | 2,
+): StoredSubagentInput {
   assertJson(declaration, 'SubagentInputDeclaration');
   assertRecord(declaration, 'SubagentInputDeclaration');
   assertExactKeys(
     declaration,
-    ['prompt', 'systemPrompt', 'messages', 'tools', 'execution', 'toolProfile', 'budget', 'resultCapture'],
+    [
+      'prompt', 'systemPrompt', 'messages', 'tools', 'execution', 'toolProfile', 'budget', 'resultCapture',
+      ...(schemaVersion === 2 ? ['inheritedAccess', 'parentActorId'] : []),
+    ],
     'SubagentInputDeclaration',
   );
   const systemPrompt = declaration.systemPrompt === undefined
@@ -353,8 +398,7 @@ export function prepareSubagentInput(declaration: SubagentInputDeclaration): Pre
     : typeof declaration.systemPrompt === 'string'
       ? { kind: 'text', text: declaration.systemPrompt }
       : declaration.systemPrompt;
-  return decodeSubagentInput({
-    schema_version: 1,
+  const common = {
     kind: PREPARED_SUBAGENT_INPUT_KIND,
     prompt: declaration.prompt,
     systemPrompt,
@@ -364,7 +408,31 @@ export function prepareSubagentInput(declaration: SubagentInputDeclaration): Pre
     toolProfile: declaration.toolProfile ?? DEFAULT_SUBAGENT_TOOL_PROFILE,
     budget: { timeoutMs: SUBAGENT_TIMEOUT_MS, ...declaration.budget },
     resultCapture: declaration.resultCapture ?? { toolName: DONE_TOOL_NAME },
+  };
+  if (schemaVersion === 1) {
+    const legacy = { schema_version: 1 as const, ...common };
+    assertPrepared(legacy, 1);
+    return structuredClone(legacy) as LegacyPreparedSubagentInputV1;
+  }
+  const current = declaration as SubagentInputDeclaration;
+  return decodeSubagentInput({
+    schema_version: 2,
+    ...common,
+    inheritedAccess: current.inheritedAccess,
+    parentActorId: current.parentActorId,
   });
+}
+
+/** Apply only SubAgent-owned ordinary defaults; new writers always emit v2. */
+export function prepareSubagentInput(declaration: SubagentInputDeclaration): PreparedSubagentInput {
+  return prepareInput(declaration, 2) as PreparedSubagentInput;
+}
+
+/** Registered legacy-disk migration only. Never use this writer for a new schedule. */
+export function prepareLegacySubagentInput(
+  declaration: LegacySubagentInputDeclaration,
+): LegacyPreparedSubagentInputV1 {
+  return prepareInput(declaration, 1) as LegacyPreparedSubagentInputV1;
 }
 
 /** Expand identity-bound variables only after the real execution identity exists. */

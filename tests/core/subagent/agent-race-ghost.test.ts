@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * SubAgent race + ghost callback tests
  * Phase 538 Step B — D.3
@@ -84,6 +85,8 @@ function makeSubAgent(overrides: { timeoutMs?: number; idleTimeoutMs?: number } 
   const runReact = vi.fn();
 
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: {

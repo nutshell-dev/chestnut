@@ -11,6 +11,7 @@
 
 export const RUNTIME_AUDIT_EVENTS = {
   // SESSION_*
+  ROOT_ACCESS_BOUND: 'runtime_root_access_bound',
   SESSION_LOADED: 'session_loaded',
   SESSION_REPAIRED: 'session_repaired',
   // TASK_SYSTEM_*
@@ -91,6 +92,7 @@ export const REACT_LOOP_AUDIT_EVENTS = {
  * Phase 163 业主声明 file 归属（phase 122 §5.A + §6.7 + phase 159 模式）.
  */
 export const RUNTIME_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
+  runtime_root_access_bound: 'audit',
   guidance_composer_failed: 'audit',
   // phase 553 (back-fill phase 521 / 446): 业主声明 file 归属
   runtime_inbox_ack_failed: 'audit',

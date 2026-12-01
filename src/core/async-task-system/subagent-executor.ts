@@ -23,6 +23,10 @@ import {
 import { createProcessedResultStore } from './processed-result-store.js';
 import { persistLLMWait, readOrInitWaitDeadline, type LLMWaitFact } from './llm-wait-state.js';
 import { consumeTaskExecution } from './execution-consumer.js';
+import {
+  deliverExecutionContextNotice,
+  type ExecutionContextNoticeInbox,
+} from './execution-context-notice.js';
 import type { OwnedExecutionInputStore } from './execution-input-store.js';
 
 import type { ProcessedTaskResult } from './result-delivery-types.js';
@@ -55,6 +59,8 @@ interface ExecuteSubAgentTaskDeps {
   onExecutionReference?: (ref: TaskExecutionRef) => void;
   /** phase 1863 (AT-D5)：最小交付面（装配注入）。 */
   deliverySink: DeliverySink;
+  /** Construction-fixed self inbox; F2 uses only its asynchronous write method. */
+  selfInbox?: ExecutionContextNoticeInbox;
   /**
    * Phase 1933 Step F：等待事实持久化后的进程内通知钩子（装配注入探针调度；
    * 通知语义——异常经 audit 留证，不影响任务状态）。
@@ -227,6 +233,28 @@ export async function executeSubAgentTask(
       sharedRecovery: deps.sharedRecovery,
       onReference: deps.onExecutionReference,
     });
+    if (execution.blocked) {
+      auditWriter.write(
+        TASK_AUDIT_EVENTS.TASK_EXECUTION_CONTEXT_BLOCKED,
+        `taskId=${task.id}`,
+        `attemptId=${execution.blocked.execution.attemptId}`,
+        `reason=${auditWriter.message(execution.blocked.content)}`,
+        ...(execution.blocked.evidenceRef !== undefined ? [`evidenceRef=${execution.blocked.evidenceRef}`] : []),
+      );
+      await deliverExecutionContextNotice(
+        { fs, auditWriter, selfInbox: deps.selfInbox },
+        task,
+        {
+          code: execution.blocked.code,
+          content: execution.blocked.content,
+          evidenceRef: execution.blocked.evidenceRef ?? execution.blocked.execution.resultDir,
+          execution: execution.blocked.execution,
+        },
+      );
+      // Notification failure leaves the same owner-blocked task in running. No
+      // post-process input, result processor, final delivery, or terminal move.
+      return;
+    }
     if (execution.sourceIsError) {
       // Failure facts now arrive from SubAgent; ATS owns this task audit emission.
       emitHandlerFailed(auditWriter, {

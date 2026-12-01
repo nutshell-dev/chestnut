@@ -6,18 +6,15 @@ import { CLAWSPACE_DIR, TASKS_SYNC_DIR } from '../foundation/claw-identity/index
 import { getRelativeClawDir, makeClawId } from '../foundation/claw-identity/index.js';
 
 import { createClawPermissionChecker } from '../core/permissions/index.js';
-import { TASKS_SYNC_EXEC_DIR } from '../foundation/command-tool/index.js';
-import { TASKS_SYNC_WRITE_DIR } from '../foundation/file-tool/index.js';
 import {
-  TASKS_SYNC_SUBAGENT_DIR,
   createDefaultSubagentExecutionRunner,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
   type PreparedSubagentInput,
   type SubagentExecutionRunner,
   type SubagentInputDeclaration,
 } from '../core/subagent/index.js';
-import { TASKS_SYNC_SPAWN_DIR, createSpawnTool } from '../core/spawn-system/index.js';
-import { TASKS_SYNC_SHADOW_DIR } from '../core/shadow-system/index.js';
+import { createSpawnTool } from '../core/spawn-system/index.js';
 import { createInboxWriter } from '../foundation/messaging/index.js';
 import type { InboxWriter } from '../foundation/messaging/index.js';
 import { createAsyncTaskSystem, createStandardDeliverySink } from '../core/async-task-system/index.js';
@@ -61,7 +58,6 @@ import {
 import {
   createCanonicalToolManifest,
   createToolExecutor,
-  TOOL_EXECUTION_JOURNAL_ROOT,
 } from '../foundation/tools/index.js';
 import type { IToolExecutor } from '../foundation/tools/index.js';
 import { createDialogStore, DIALOG_DIR, CURRENT_DIALOG_FILE } from '../foundation/dialog-store/index.js';
@@ -95,6 +91,7 @@ import type { ToolRegistry } from '../foundation/tools/index.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
 import type { AssemblyRollback } from './rollback.js';
 import { AssemblyConstructionError } from './construction-failure.js';
+import { describeAgentExecutionAccess, rootPermissionOptions } from './agent-access.js';
 
 interface BusinessSysInput {
   core: CoreInfraOutput;
@@ -118,7 +115,9 @@ export interface BusinessSysOutput {
   /** The same real owner serves ATS and both synchronous tool consumers. */
   subagentRunner: SubagentExecutionRunner;
   /** Fixed SubAgent mechanism with Assembly-bound canonical tools; no business defaults. */
-  prepareSubagentInput: (declaration: Omit<SubagentInputDeclaration, 'tools'>) => PreparedSubagentInput;
+  prepareSubagentInput: (
+    declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
+  ) => PreparedSubagentInput;
   sessionManager: DialogStore;
   makeDialogStore: () => DialogStore;
   inboxReader: InboxReader;
@@ -142,34 +141,28 @@ export interface BusinessSysOutput {
 export async function createBusinessSystems(input: BusinessSysInput): Promise<BusinessSysOutput> {
   const { core } = input;
   const {
-    fsFactory, systemFs, clawFs, parentFs, processManager, clawDir, clawId, isMotion,
+    fsFactory, systemFs, parentFs, processManager, clawDir, clawId, isMotion,
     auditWriter, llm, contractManager, toolRegistry, skillRegistry,
     toolTimeoutMs, maxConcurrent, outboxWriter, maxSteps, messagingLimits,
-    streamWriter,
+    streamWriter, agentAccess, permissionChecker,
   } = core;
   const { contributions, rollback } = input;
 
   try {
   // A.6 selfClawRoot 提前到 taskSystem / callback 定义前（双链路保险 / cron job 注册块同步引用）
-  const permissionChecker = createClawPermissionChecker({
-    clawDir,
-    strict: true,
-    audit: auditWriter,
-    fs: clawFs,
-    taskSyncDirs: [
-      TASKS_SYNC_EXEC_DIR,
-      TASKS_SYNC_WRITE_DIR,
-      TASKS_SYNC_SUBAGENT_DIR,
-      TASKS_SYNC_SPAWN_DIR,
-      TASKS_SYNC_SHADOW_DIR,
-      TOOL_EXECUTION_JOURNAL_ROOT,
-    ],
-  });
   const selfClawRoot = clawDir;
   const selfInbox = createInboxWriter(systemFs, clawDir, auditWriter, messagingLimits);
   const prepareBoundSubagentInput = (
-    declaration: Omit<SubagentInputDeclaration, 'tools'>,
+    declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
   ): PreparedSubagentInput => prepareSubagentInput({
+    ...declaration,
+    tools: { manifest: createCanonicalToolManifest(toolRegistry.getAll()) },
+    inheritedAccess: agentAccess,
+    parentActorId: clawId,
+  });
+  const prepareLegacyBoundSubagentInput = (
+    declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
+  ) => prepareLegacySubagentInput({
     ...declaration,
     tools: { manifest: createCanonicalToolManifest(toolRegistry.getAll()) },
   });
@@ -183,6 +176,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
     llm,
     registry: toolRegistry,
     toolTimeoutMs,
+    boundAccess: agentAccess,
     permissionChecker,
   });
   // Compile-time structural handoff: SubAgent does not import the ATS port.
@@ -200,8 +194,9 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
       fsFactory,
       shortIdIndex,
       execution,
+      access: core.agentAccess,
       sharedRecovery: llm,
-      prepareLegacyInput: prepareBoundSubagentInput,
+      prepareLegacyInput: prepareLegacyBoundSubagentInput,
       deliverySink,
       // phase 1872 Step F: parentStreamLog 构造参数一次固定（原
       // setParentStreamLog 构造后注入退役）；Phase 833 语义保持。
@@ -288,6 +283,17 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
           clawId: makeClawId(id),
           fs,
           audit: perClawAudit,
+          access: describeAgentExecutionAccess({
+            chestnutRoot: cr,
+            clawId: id,
+            clawDir: d,
+            fs: fsFactory(cr),
+          }),
+          permissionChecker: createClawPermissionChecker({
+            ...rootPermissionOptions(d),
+            audit: perClawAudit,
+            fs,
+          }),
           toolRegistry,
           toolTimeoutMs,
           fsFactory,

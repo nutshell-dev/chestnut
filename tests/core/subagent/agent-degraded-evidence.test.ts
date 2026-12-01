@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step G (SA-D6): typed degraded evidence（agent 级）。
  *
@@ -100,6 +101,8 @@ function makeHarness(overrides: {
 
   const runReact = vi.fn();
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: messageStore as any,

@@ -12,6 +12,8 @@ import { ToolTimeoutError } from '../../foundation/tools/index.js';
 import { llmProviderAbort } from '../../foundation/llm-provider/index.js';
 import { isStepAbortError } from '../step-executor/index.js';
 import { RecoveryUncertainSideEffectError } from './recovery-state.js';
+import { SubagentAccessBindingError } from './access-binding.js';
+import type { SubagentTransitionResult } from './execution-store.js';
 import {
   SubagentRunnerImpl,
   SubagentExecutionReference,
@@ -27,6 +29,7 @@ import type {
   SubagentObservation,
   SubagentOutcomeKind,
   SubagentRecoveryFact,
+  SubagentRecoveryReadiness,
   SubagentResumeRequest,
   SubagentRunner,
   SubagentSettlementInput,
@@ -54,6 +57,11 @@ export interface SubagentAttempt {
 }
 
 export interface SubagentExecutionDriver {
+  /** Pure admission check; the runner persists its fact before createAttempt. */
+  inspectInput(request: {
+    readonly input: SubagentJsonValue;
+    readonly resume: boolean;
+  }): import('./access-binding.js').SubagentInputInspection;
   createAttempt(request: {
     readonly input: SubagentJsonValue;
     readonly signal: AbortSignal;
@@ -67,12 +75,41 @@ export interface SubagentExecutionDriver {
   recoveryFor?(error: unknown): SubagentRecoveryFact;
 }
 
+export class SubagentAdmissionPersistenceError extends Error {
+  readonly name = 'SubagentAdmissionPersistenceError';
+
+  constructor(readonly receipt: SubagentTransitionResult) {
+    super(
+      `input admission was not durable: event=${receipt.event.kind}/${receipt.event.error ?? 'ok'} ` +
+      `state=${receipt.state?.kind ?? 'missing'}/${receipt.state?.error ?? 'ok'}`,
+    );
+  }
+}
+
+function assertDurableAdmissionReceipt(receipt: SubagentTransitionResult): void {
+  if (receipt.event.persisted && receipt.event.durable && receipt.event.kind === 'durable'
+      && receipt.state?.persisted && receipt.state.durable && receipt.state.kind === 'durable') return;
+  throw new SubagentAdmissionPersistenceError(receipt);
+}
+
 export interface SubagentExecutionRunnerOptions extends SubagentExecutionOptions {
   readonly driver: SubagentExecutionDriver;
 }
 
 function isInterruption(error: unknown): boolean {
   return error instanceof ToolTimeoutError || isStepAbortError(error) || isAbortError(error);
+}
+
+function settlementCause(error: unknown, evidenceRef: string): unknown {
+  if (!(error instanceof SubagentAccessBindingError)) return error;
+  // Error's own enumerable fields do not include the typed recovery facts. Persist
+  // the complete public cause rather than JSON.stringify(Error) producing `{}`.
+  return {
+    name: error.name,
+    code: error.reason,
+    stage: error.stage,
+    evidenceRef,
+  };
 }
 
 export class SubagentExecutionRunner implements SubagentRunner {
@@ -95,6 +132,10 @@ export class SubagentExecutionRunner implements SubagentRunner {
 
   resume(request: SubagentResumeRequest): Promise<SubagentExecutionRef> {
     return this.runner.resume(request);
+  }
+
+  inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness> {
+    return this.runner.inspectRecoveryReadiness(query);
   }
 
   private own(
@@ -167,6 +208,22 @@ export class SubagentExecutionRunner implements SubagentRunner {
     let failure: unknown;
     let failed = false;
     try {
+      const checked = this.options.driver.inspectInput({ input: request.input, resume: request.resume });
+      const admissionState = ref.view.state;
+      if (admissionState === 'settled') throw new Error('cannot inspect input after settlement');
+      const admission = await ref.transition({
+        state: admissionState,
+        reason: {
+          kind: 'input_admission',
+          inputDigest: ref.claimedInputDigest,
+          runId: ref.identity.runId,
+          attemptId: ref.identity.attemptId,
+          actorId: ref.identity.runId,
+          inspection: checked.fact,
+        },
+      });
+      assertDurableAdmissionReceipt(admission);
+      if (checked.kind === 'rejected') throw checked.error;
       const running = await ref.transition({ state: 'running', reason: { kind: request.resume ? 'resume' : 'start' } });
       if (!running.event.persisted) {
         throw new Error(`running event commit failed: ${running.event.error ?? 'unknown'}`);
@@ -201,25 +258,28 @@ export class SubagentExecutionRunner implements SubagentRunner {
     if (failed && !interrupted) {
       recovery = failure instanceof RecoveryUncertainSideEffectError
         ? 'uncertain_side_effect'
-        : this.options.driver.recoveryFor?.(failure) ?? 'none';
+        : failure instanceof SubagentAccessBindingError
+          ? 'execution_context'
+          : this.options.driver.recoveryFor?.(failure) ?? 'none';
     }
     const attempt = getAttempt();
     const late = result === undefined && interrupted ? attempt?.lateResult?.() : undefined;
     const presented = result ?? late;
+    const evidenceRef = path.join(
+      ref.identity.resultDir,
+      'execution',
+      'attempts',
+      String(ref.view.ordinal),
+      'outcome.json',
+    );
     const outcome: SubagentSettlementInput = {
       kind,
       content: presented?.content ?? formatErr(cause),
-      evidenceRef: path.join(
-        ref.identity.resultDir,
-        'execution',
-        'attempts',
-        String(ref.view.ordinal),
-        'outcome.json',
-      ),
+      evidenceRef,
       ...(presented?.rawResult !== undefined
         ? { rawResult: presented.rawResult }
         : lateFailure !== undefined ? { rawResult: lateFailure } : {}),
-      ...(kind !== 'completed' ? { cause } : {}),
+      ...(kind !== 'completed' ? { cause: settlementCause(cause, evidenceRef) } : {}),
       recovery,
       artifacts: presented?.artifacts ?? [],
       degraded: attempt?.degraded?.() ?? [],

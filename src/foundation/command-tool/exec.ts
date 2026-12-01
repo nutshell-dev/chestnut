@@ -19,7 +19,12 @@ import {
   EXEC_COMMAND_PLACEHOLDER_CHARS,
   TASKS_SYNC_EXEC_DIR,
 } from './constants.js';
-import { CALLER_AGENT_ID_ENV } from './env.js';
+import {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+  encodeAgentInvocation,
+} from './env.js';
 
 import { exec, execWithHandle, resolveHostCommand } from '../process-exec/index.js';
 import { ProcessExecError } from '../process-exec/index.js';
@@ -78,7 +83,7 @@ interface ResolvedExecArgs {
   cwd: string;
   timeoutMs: number | undefined;
   deadlineAtMs: number | undefined;
-  env: Record<string, string> | undefined;
+  env: Record<string, string | undefined> | undefined;
   stdin: string | undefined;
   onExecutionIdentity: ExecWithHandleArgs['onExecutionIdentity'];
 }
@@ -94,9 +99,11 @@ function resolveExecArgs(
   const deadlineAtMs = toSafeNumber(args.deadlineAtMs);
   // phase 1986 Step G：每次 exec 只授权调用者/subagent marker；
   // 宿主 allowlist、PATH 与 Windows 大小写统一由 ProcessExec 构造。
-  const env: Record<string, string> = {
+  const env: Record<string, string | undefined> = {
+    [AGENT_INVOCATION_ENV]: encodeAgentInvocation({ actorId: ctx.clawId, access: ctx.access }),
     [CALLER_AGENT_ID_ENV]: ctx.clawId,
-    ...(ctx.subagentTaskId ? { CHESTNUT_SUBAGENT_TASK_ID: ctx.subagentTaskId } : {}),
+    // Explicitly clear an inherited task marker for root/ordinary executions.
+    [SUBAGENT_TASK_ID_ENV]: ctx.subagentTaskId,
   };
   return {
     command: args.command,

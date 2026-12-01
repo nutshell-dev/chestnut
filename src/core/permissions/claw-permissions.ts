@@ -43,6 +43,7 @@ import { CLAWSPACE_DIR, CLAW_SPEC_FILE, CLAW_MEMORY_FILE, CLAW_IDENTITY_FILE, CL
 import { CONFIG_YAML_FILE } from '../../foundation/claw-identity/index.js';
 import { DIALOG_DIR } from '../../foundation/dialog-store/index.js';
 import type { PermissionChecker, GuardedWrite } from '../../foundation/tool-protocol/index.js';
+import { sha256Hex } from '../../foundation/node-utils/index.js';
 
 
 /**
@@ -97,7 +98,7 @@ export type PermissionAuditSink = Pick<AuditLog, 'write'>;
  */
 export type ClawPermissionFs = Pick<FileSystem, 'resolve' | 'realpath' | 'writeAtomic' | 'append'>;
 
-interface ClawPermissionOptions {
+export interface ClawPermissionPolicyOptions {
   /** Base directory for the claw */
   clawDir: string;
 
@@ -107,6 +108,11 @@ interface ClawPermissionOptions {
   /** Whether to enforce strict mode (default: true) */
   strict?: boolean;
 
+  /** Phase 1335: task sync directories injected at assembly time */
+  taskSyncDirs?: readonly string[];
+}
+
+export interface ClawPermissionOptions extends ClawPermissionPolicyOptions {
   /**
    * Required audit sink for permission events (phase 1783)。
    * deny 与 non-strict bypass 属安全事件，不允许 optional silent path——
@@ -120,9 +126,11 @@ interface ClawPermissionOptions {
    * 缺失在 createClawPermissionChecker 构造时显式抛错，无 path.resolve 词法 fallback。
    */
   fs: ClawPermissionFs;
+}
 
-  /** Phase 1335: task sync directories injected at assembly time */
-  taskSyncDirs?: readonly string[];
+/** Public policy fingerprint only; the normalized rule description stays internal. */
+export interface ClawPermissionPolicyDescription {
+  readonly revision: string;
 }
 
 /**
@@ -132,6 +140,45 @@ interface ClawPermissionOptions {
  */
 function buildWritablePaths(taskSyncDirs?: readonly string[]): readonly string[] {
   return taskSyncDirs ? [...BASE_WRITABLE_PATHS, ...taskSyncDirs] : BASE_WRITABLE_PATHS;
+}
+
+interface NormalizedClawPermissionPolicy {
+  readonly semanticsVersion: 1;
+  readonly strict: boolean;
+  readonly systemPaths: readonly string[];
+  readonly writablePaths: readonly string[];
+  readonly readRule: 'canonical-owner-root-recursive';
+  readonly taskSyncDirs: readonly string[];
+}
+
+function normalizePathPattern(pattern: string): string {
+  return pattern.replace(/\\/g, '/').replace(/\/$/, '');
+}
+
+function normalizePathPatterns(patterns: readonly string[]): readonly string[] {
+  return [...new Set(patterns.map(normalizePathPattern))].sort();
+}
+
+/** Single normalized policy source for both checker behavior and its revision. */
+function normalizeClawPermissionPolicy(
+  options: ClawPermissionPolicyOptions,
+): NormalizedClawPermissionPolicy {
+  return {
+    semanticsVersion: 1,
+    strict: options.strict ?? true,
+    systemPaths: normalizePathPatterns(options.systemPaths ?? SYSTEM_PATHS),
+    writablePaths: normalizePathPatterns(buildWritablePaths(options.taskSyncDirs)),
+    readRule: 'canonical-owner-root-recursive',
+    taskSyncDirs: normalizePathPatterns(options.taskSyncDirs ?? []),
+  };
+}
+
+export function describeClawPermissionPolicy(
+  options: ClawPermissionPolicyOptions,
+): ClawPermissionPolicyDescription {
+  return Object.freeze({
+    revision: sha256Hex(JSON.stringify(normalizeClawPermissionPolicy(options))),
+  });
 }
 
 /**
@@ -146,7 +193,7 @@ function matchesPathPatterns(
   const parts = normalized.split('/').filter(p => p.length > 0);
 
   for (const pattern of patterns) {
-    const normalizedPattern = pattern.replace(/\\/g, '/').replace(/\/$/, '');
+    const normalizedPattern = normalizePathPattern(pattern);
     const patternParts = normalizedPattern.split('/').filter(p => p.length > 0);
 
     // Direct match
@@ -207,12 +254,13 @@ function getRelativeToClaw(
  */
 function checkReadPermission(
   targetPath: string,
-  options: ClawPermissionOptions
+  options: ClawPermissionOptions,
+  policy: NormalizedClawPermissionPolicy,
 ): void {
-  const { clawDir, strict = true, audit } = options;
+  const { clawDir, audit } = options;
 
   // Non-strict mode allows everything
-  if (!strict) {
+  if (!policy.strict) {
     // phase 713: raw msg 改 key= prefix、forensic 解析可 join reason 维度
     // phase 1783: audit 必需 sink，非 optional chaining
     audit.write(PERMISSION_AUDIT_EVENTS.STRICT_DISABLED, 'reason=non_strict_mode_bypass');
@@ -245,14 +293,13 @@ function checkReadPermission(
 function classifyWriteRelative(
   relativePath: string,
   targetPath: string,
-  options: ClawPermissionOptions
+  options: ClawPermissionOptions,
+  policy: NormalizedClawPermissionPolicy,
 ): void {
-  const { systemPaths = SYSTEM_PATHS } = options;
-
   // phase 1819: writable policy 单源 buildWritablePaths；outside_allowlist hint 由
   // owner 注入真实 paths（含动态 taskSyncDirs），errors.ts 只格式化
-  const writablePaths = buildWritablePaths(options.taskSyncDirs);
-  const isSystemPath = matchesPathPatterns(relativePath, systemPaths);
+  const writablePaths = policy.writablePaths;
+  const isSystemPath = matchesPathPatterns(relativePath, policy.systemPaths);
   const isWritablePath = matchesPathPatterns(relativePath, writablePaths);
 
   // Check system paths (read-only)
@@ -287,16 +334,13 @@ function classifyWriteRelative(
  */
 function checkWritePermission(
   targetPath: string,
-  options: ClawPermissionOptions
+  options: ClawPermissionOptions,
+  policy: NormalizedClawPermissionPolicy,
 ): void {
-  const {
-    clawDir,
-    strict = true,
-    audit,
-  } = options;
+  const { clawDir, audit } = options;
 
   // Non-strict mode allows everything
-  if (!strict) {
+  if (!policy.strict) {
     // phase 713: raw msg 改 key= prefix、forensic 解析可 join reason 维度
     // phase 1783: audit 必需 sink，非 optional chaining
     audit.write(PERMISSION_AUDIT_EVENTS.STRICT_DISABLED, 'reason=non_strict_mode_bypass');
@@ -307,7 +351,7 @@ function checkWritePermission(
   const relativePath = getRelativeToClaw(clawDir, targetPath, options.fs);
 
   if (relativePath !== null) {
-    classifyWriteRelative(relativePath, targetPath, options);
+    classifyWriteRelative(relativePath, targetPath, options, policy);
     return;
   }
 
@@ -377,9 +421,10 @@ export function createClawPermissionChecker(
       'createClawPermissionChecker: fs with canonical resolve is required (phase 1817: realpath/writeAtomic/append 同属必需) — lexical path.resolve fallback is not a valid containment check',
     );
   }
+  const policy = normalizeClawPermissionPolicy(options);
   return {
-    checkRead: (targetPath: string) => checkReadPermission(targetPath, options),
-    checkWrite: (targetPath: string) => checkWritePermission(targetPath, options),
+    checkRead: (targetPath: string) => checkReadPermission(targetPath, options, policy),
+    checkWrite: (targetPath: string) => checkWritePermission(targetPath, options, policy),
 
     /**
      * Resolve and validate a path
@@ -407,9 +452,9 @@ export function createClawPermissionChecker(
       }
 
       if (operation === 'read') {
-        checkReadPermission(absolute, options);
+        checkReadPermission(absolute, options, policy);
       } else {
-        checkWritePermission(absolute, options);
+        checkWritePermission(absolute, options, policy);
       }
 
       return absolute;
@@ -425,7 +470,7 @@ export function createClawPermissionChecker(
      */
     async prepareWrite(relativePath: string): Promise<GuardedWrite> {
       const fs = options.fs;
-      const { clawDir, strict = true, audit } = options;
+      const { clawDir, audit } = options;
       const joined = path.join(clawDir, relativePath);
 
       // FileSystem I/O 只接受 baseDir-relative path（absolute 一律 PathGuardError）——
@@ -443,7 +488,7 @@ export function createClawPermissionChecker(
       });
 
       // Non-strict mode allows everything（与 checkWrite 同：resolve 先跑、audit 后放行）
-      if (!strict) {
+      if (!policy.strict) {
         const absolute = fs.resolve(joined);
         audit.write(PERMISSION_AUDIT_EVENTS.STRICT_DISABLED, 'reason=non_strict_mode_bypass');
         return bind(absolute, relativePath);
@@ -486,7 +531,7 @@ export function createClawPermissionChecker(
 
       // 分类作用于 canonical target 的 claw-relative 路径——write 分类与实际 I/O
       // 同一已验证目标。
-      classifyWriteRelative(canonicalRel, joined, options);
+      classifyWriteRelative(canonicalRel, joined, options, policy);
       return bind(canonical, canonicalRel);
     },
   };

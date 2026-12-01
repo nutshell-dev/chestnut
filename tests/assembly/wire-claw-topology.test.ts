@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
@@ -39,6 +40,7 @@ describe('wireClawTopology', () => {
   }
 
   function setup(isMotion = true) {
+    const agentAccess = makeTestAgentAccess({ subject: isMotion ? 'motion' : 'ordinary' });
     const toolRegistry = createToolRegistry();
     for (const tool of createFileTools()) {
       toolRegistry.register(tool);
@@ -48,19 +50,21 @@ describe('wireClawTopology', () => {
       chestnutRoot: tempDir,
       toolRegistry,
       isMotion,
+      agentAccess,
       // phase 1864 Step G（CT-D10）：跨目标 capability（真实 target 面 checker）。
       crossTargetAccess: createCrossTargetAccess({
         grantedBy: isMotion ? 'motion-cross-target' : 'claw-cross-target',
         audit: makeAudit(),
       }),
     });
-    return { toolRegistry, topology };
+    return { toolRegistry, topology, agentAccess };
   }
 
   function makeCtx(overrides?: Partial<ExecContext>): ExecContext {
     const motionDir = path.join(tempDir, 'motion');
     const workspaceDir = path.join(motionDir, 'clawspace');
     return {
+      access: makeTestAgentAccess({ subject: 'motion' }),
       clawId: MOTION_CLAW_ID,
       clawDir: motionDir,
       clawsDir: path.join(tempDir, 'claws'),
@@ -143,12 +147,27 @@ describe('wireClawTopology', () => {
     expect(callerReadFileState.size).toBe(0);
   });
 
+  it('wire 后 Motion 子 actor 以同一 agentAccess 获得真实广播', async () => {
+    const targetDir = path.join(tempDir, 'claws', 'target');
+    const filePath = path.join(targetDir, 'clawspace', 'test.txt');
+    await fs.ensureDir(path.dirname(filePath));
+    await fs.writeAtomic(filePath, 'needle from target');
+
+    const { toolRegistry, agentAccess } = setup();
+    const ctx = makeCtx({ access: agentAccess, clawId: 'motion-child-run' });
+    const result = await toolRegistry.get('search')!.execute({ text: 'needle', claw: '*' }, ctx);
+
+    expect(result.success).toBe(true);
+    expect(result.content).toContain('[target]');
+    expect(result.content).toContain('needle from target');
+  });
+
   it('wire 后调 search 传 claw="*"、非 motion caller → 拒 + audit', async () => {
     const { toolRegistry } = setup(false);
     const audit = makeAudit();
     const ctx = makeCtx({
+      access: makeTestAgentAccess({ subject: 'claw1' }),
       clawId: 'claw1',
-
       auditWriter: audit,
     });
     const result = await toolRegistry.get('search')!.execute({ query: 'foo', claw: '*' }, ctx);
@@ -156,8 +175,10 @@ describe('wireClawTopology', () => {
     expect(result.content).toContain('broadcast');
     expect(audit.write).toHaveBeenCalledWith(
       CLAW_TOPOLOGY_AUDIT_EVENTS.CROSS_CLAW_BROADCAST_MOTION_ONLY_VIOLATION,
-      expect.any(String),
-      expect.any(String),
+      'callerClawId=claw1',
+      'subject=claw1',
+      `scope=${'a'.repeat(64)}`,
+      'reason=not_motion_chain',
     );
   });
 });

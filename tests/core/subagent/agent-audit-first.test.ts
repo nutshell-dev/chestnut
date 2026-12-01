@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 1122: subagent onToolResult audit-first emit ordering
  *
@@ -90,6 +91,8 @@ function makeSubAgent(overrides: { timeoutMs?: number } = {}) {
   const runReact = vi.fn();
 
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: {

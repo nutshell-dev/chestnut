@@ -16,11 +16,19 @@ import { Command } from 'commander';
 import { createConfigCommand } from '../../src/cli/commands/config.js';
 import {
   assertMotionCliAccessAllowed,
+  AGENT_COMMAND_CONTEXT_INVALID_MESSAGE,
+  AGENT_COMMAND_CONTEXT_MISMATCH_MESSAGE,
   captureCliCallerIdentity,
   getCapturedCliMotionAccess,
   registerMotionCliGuard,
 } from '../../src/cli/motion-cli-guard.js';
-import { CALLER_AGENT_ID_ENV } from '../../src/foundation/command-tool/index.js';
+import {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+  encodeAgentInvocation,
+} from '../../src/foundation/command-tool/index.js';
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 
 class ExitSentinel extends Error {
   constructor(public readonly exitCode: unknown) {
@@ -38,7 +46,9 @@ function buildProgram(actionSpy: ReturnType<typeof vi.fn>): Command {
   program.name('chestnut').exitOverride();
   // 镜像 src/cli/index.ts：claw 子命令 passThroughOptions 要求父级 enablePositionalOptions
   program.enablePositionalOptions();
-  registerMotionCliGuard(program);
+  registerMotionCliGuard(program, {
+    describeAccess: (clawId) => makeTestAgentAccess({ subject: clawId }),
+  });
 
   const launcher = program.command('launcher');
   for (const verb of ['setup', 'status', 'start', 'send', 'stream']) {
@@ -113,11 +123,36 @@ interface RunResult {
   exitCode: unknown;
 }
 
-async function runCli(argv: string[], caller: string | undefined): Promise<RunResult> {
+function stubValidAlice(): void {
+  const access = makeTestAgentAccess({ subject: 'alice' });
+  vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+  vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'alice', access }));
+}
+
+async function runCli(
+  argv: string[],
+  caller: string | undefined,
+  transport: 'envelope' | 'legacy' | 'task-only' | 'mismatch' | 'malformed' | 'wrong-scope' = 'envelope',
+): Promise<RunResult> {
   const actionSpy = vi.fn();
   const program = buildProgram(actionSpy);
   if (caller !== undefined) {
-    vi.stubEnv(CALLER_AGENT_ID_ENV, caller);
+    if (transport !== 'task-only') vi.stubEnv(CALLER_AGENT_ID_ENV, caller);
+    if (transport !== 'legacy' && transport !== 'task-only') {
+      const access = makeTestAgentAccess({
+        subject: caller === 'motion' ? 'motion' : 'alice',
+        ...(transport === 'wrong-scope' ? { scope: 'c'.repeat(64) } : {}),
+      });
+      vi.stubEnv(AGENT_INVOCATION_ENV, transport === 'malformed' ? '{' : caller === ''
+        ? JSON.stringify({ schema_version: 1, actorId: '', access })
+        : encodeAgentInvocation({
+          actorId: transport === 'mismatch' ? 'different-actor' : caller,
+          access,
+        }));
+    }
+    if (transport !== 'legacy') {
+      vi.stubEnv(SUBAGENT_TASK_ID_ENV, caller === 'motion' ? 'motion-task' : caller);
+    }
   }
   captureCliCallerIdentity();
 
@@ -142,6 +177,9 @@ async function runCli(argv: string[], caller: string | undefined): Promise<RunRe
 describe('motion CLI guard (phase 1986 Step G/H)', () => {
   beforeEach(() => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
+    registerMotionCliGuard(new Command(), {
+      describeAccess: (clawId) => makeTestAgentAccess({ subject: clawId }),
+    });
   });
 
   afterEach(() => {
@@ -151,38 +189,109 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
     captureCliCallerIdentity();
   });
 
-  it('captureCliCallerIdentity 读取后立即删除 env marker', () => {
+  it('captureCliCallerIdentity 一次捕获并立即删除全部 env marker', () => {
+    const access = makeTestAgentAccess({ subject: 'alice' });
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'alice', access }));
+    vi.stubEnv(SUBAGENT_TASK_ID_ENV, 'alice');
     captureCliCallerIdentity();
     expect(process.env[CALLER_AGENT_ID_ENV]).toBeUndefined();
+    expect(process.env[AGENT_INVOCATION_ENV]).toBeUndefined();
+    expect(process.env[SUBAGENT_TASK_ID_ENV]).toBeUndefined();
   });
 
   it('capture 后不回读 env，后续伪造 marker 不改变 caller capability', () => {
+    const access = makeTestAgentAccess({ subject: 'alice' });
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'alice', access }));
     captureCliCallerIdentity();
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'motion');
-    expect(getCapturedCliMotionAccess('read').caller).toEqual({ kind: 'agent', agentId: 'alice' });
+    expect(getCapturedCliMotionAccess('read').caller).toEqual({
+      kind: 'agent', agentId: 'alice', actorId: 'alice',
+    });
   });
 
   it('argv/env 不能自称内部 system', () => {
+    const access = makeTestAgentAccess({ subject: 'system' });
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'system');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'system', access }));
     captureCliCallerIdentity();
-    expect(getCapturedCliMotionAccess('read').caller).toEqual({ kind: 'agent', agentId: 'system' });
+    expect(getCapturedCliMotionAccess('read').caller).toEqual({
+      kind: 'agent', agentId: 'system', actorId: 'system',
+    });
   });
 
   it('拒绝审计保留 caller kind、operation、命令名且不包含 marker', () => {
     const program = new Command();
     const command = program.command('motion').command('steps');
     const onDenied = vi.fn();
+    const access = makeTestAgentAccess({ subject: 'alice' });
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'secret-agent-token');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'secret-agent-token', access }));
     captureCliCallerIdentity();
     expect(() => assertMotionCliAccessAllowed(command, { onDenied })).toThrowError(/caller=agent/);
     expect(onDenied).toHaveBeenCalledWith(expect.objectContaining({
       callerKind: 'agent',
       operation: 'read',
       commandName: 'motion/steps',
+      actorId: 'secret-agent-token',
+      subject: 'alice',
     }));
     expect(onDenied.mock.calls[0][0].message).not.toContain('secret-agent-token');
+  });
+
+  it.each(['legacy', 'task-only', 'mismatch', 'malformed'] as const)(
+    'invalid transport=%s cannot bypass validation for an ordinary target',
+    async (transport) => {
+      const result = await runCli(['contract', 'show', '--claw', 'alice'], 'alice', transport);
+      expect(result).toEqual({ actionCalls: 0, exitCode: 1 });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining(AGENT_COMMAND_CONTEXT_INVALID_MESSAGE),
+      );
+    },
+  );
+
+  it.each(['legacy', 'task-only', 'mismatch', 'malformed'] as const)(
+    'invalid transport=%s is rejected before a Motion action',
+    async (transport) => {
+      expect(await runCli(['motion', 'steps'], 'motion', transport))
+        .toEqual({ actionCalls: 0, exitCode: 1 });
+      expect(console.error).toHaveBeenCalledWith(
+        expect.stringContaining(AGENT_COMMAND_CONTEXT_INVALID_MESSAGE),
+      );
+    },
+  );
+
+  it('rejects scope mismatch for an ordinary target with M05 and zero action', async () => {
+    expect(await runCli(['contract', 'show', '--claw', 'alice'], 'alice', 'wrong-scope'))
+      .toEqual({ actionCalls: 0, exitCode: 1 });
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining(AGENT_COMMAND_CONTEXT_MISMATCH_MESSAGE),
+    );
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('reason=scope-mismatch'));
+  });
+
+  it('preserves the owner-description cause when mapping scope failures to M05', () => {
+    const cause = new Error('realpath failed');
+    registerMotionCliGuard(new Command(), { describeAccess: () => { throw cause; } });
+    const access = makeTestAgentAccess({ subject: 'alice' });
+    vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'alice', access }));
+    captureCliCallerIdentity();
+    const program = new Command();
+    const command = program.command('contract').command('show');
+    expect(() => assertMotionCliAccessAllowed(command)).toThrowError(expect.objectContaining({
+      message: expect.stringContaining(AGENT_COMMAND_CONTEXT_MISMATCH_MESSAGE),
+      cause,
+    }));
+  });
+
+  it('rejects an empty actor even for an unclassified shared read action', async () => {
+    expect(await runCli(['config', 'provider', 'list'], ''))
+      .toEqual({ actionCalls: 0, exitCode: 1 });
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining(AGENT_COMMAND_CONTEXT_INVALID_MESSAGE),
+    );
   });
 
   // ── 其他 agent 调用者：motion 目标一律拒（exit 1、action 不执行）────────────
@@ -263,7 +372,7 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
       const action = vi.fn();
       const program = buildProgram(action);
       program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
-      vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+      stubValidAlice();
       captureCliCallerIdentity();
       await expect(program.parseAsync(['node', 'chestnut', 'launcher', verb, '--help']))
         .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
@@ -286,7 +395,7 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
       const action = vi.fn();
       const program = buildProgram(action);
       program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
-      vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+      stubValidAlice();
       captureCliCallerIdentity();
       await expect(program.parseAsync(['node', 'chestnut', 'watchdog', verb, '--help']))
         .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
@@ -305,7 +414,7 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
     const action = vi.fn();
     const program = buildProgram(action);
     program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
-    vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+    stubValidAlice();
     captureCliCallerIdentity();
     await expect(program.parseAsync(['node', 'chestnut', 'init', '--help']))
       .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
@@ -330,14 +439,14 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
         const action = vi.fn();
         const program = buildProgram(action);
         program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
-        vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+        stubValidAlice();
         captureCliCallerIdentity();
         await expect(program.parseAsync(['node', 'chestnut', 'config', 'provider', ...args, '--help']))
           .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
         expect(action).not.toHaveBeenCalled();
       });
     }
-    it.each([undefined, 'motion', 'alice', 'task-123', ''])('allows shared list for caller=%s', async (caller) => {
+    it.each([undefined, 'motion', 'alice', 'task-123'])('allows shared list for caller=%s', async (caller) => {
       expect(await runCli(['config', 'provider', 'list'], caller))
         .toEqual({ actionCalls: 1, exitCode: undefined });
     });
@@ -359,7 +468,7 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
         const action = vi.fn();
         const program = buildProgram(action);
         program.configureOutput({ writeOut: () => {}, writeErr: () => {} });
-        vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+        stubValidAlice();
         captureCliCallerIdentity();
         await expect(program.parseAsync(['node', 'chestnut', 'dispatch-skill', ...args, '--help']))
           .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });

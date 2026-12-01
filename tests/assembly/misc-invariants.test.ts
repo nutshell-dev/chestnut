@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * misc invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -50,6 +51,7 @@ describe('tool-context-resolution', () => {
 
     it('ExecContextImpl constructor does NOT accept callerLabel', () => {
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: '/tmp/test',
         syncDir: '/tmp/test/sync',

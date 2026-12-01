@@ -226,6 +226,7 @@ vi.mock('../../src/foundation/fs/node-fs.js', () => ({
       resolve: vi.fn(function (p: string) { return (path.isAbsolute(p) ? p : path.join(baseDir, p)); }),
       // phase 1817: GuardedWrite 消费 realpath/writeAtomic/append——构造期校验一并要求
       realpath: vi.fn(async function (p: string) { return (path.isAbsolute(p) ? p : path.join(baseDir, p)); }),
+      realpathSync: vi.fn(function (p: string) { return (path.isAbsolute(p) ? p : path.join(baseDir, p)); }),
       append: vi.fn().mockResolvedValue(undefined),
     };
   }),
@@ -696,6 +697,7 @@ describe('assemble', () => {
       ...baseConfig,
       identity: 'claw' as const,
       clawId: 'test-claw',
+      clawDir: '/tmp/claws/test-claw',
       clawConfig: {
         max_steps: 10,
         tool_profile: 'full',
@@ -1183,15 +1185,18 @@ describe('assemble', () => {
   // ==========================================================================
   describe('detectUncleanExit', () => {
     let tmpDir: string;
+    let tmpRoot: string;
     let configWithTmp: typeof baseConfig;
 
     beforeEach(() => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'assemble-unclean-'));
+      tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'assemble-unclean-'));
+      tmpDir = path.join(tmpRoot, 'motion');
+      fs.mkdirSync(tmpDir);
       configWithTmp = { ...baseConfig, clawDir: tmpDir };
     });
 
     afterEach(() => {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
     });
 
     it('上次正常关停（末条 daemon_stop）→ 不写 daemon_unclean_exit', async () => {

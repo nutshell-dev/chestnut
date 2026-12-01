@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2248 H3: Contract consumes the real SubAgent execution reference.
  * Stop/cancel receipts never settle or unregister an actively running verifier.
@@ -106,6 +107,8 @@ describe('default verifier execution reference consumption', () => {
     // public entry with the real owner and gated Tools without module mocking.
     const source = await fs.readFile(path.join(process.cwd(), 'src/core/contract/verifier-job.ts'), 'utf8');
     expect(source).toContain('return startSubagent({');
+    expect(source).toContain('boundAccess: req.access');
+    expect(source).toContain('permissionChecker: req.permissionChecker');
     expect(attach).toHaveBeenCalledWith(execution);
     expect(settled).toBe(false);
 
@@ -177,6 +180,8 @@ async function makeManager(runVerifier: VerifierConfig['runVerifier']) {
   const nodeFs = new NodeFileSystem({ baseDir: clawDir });
   const auditFixture = makeAudit();
   const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId: 'test-claw',
     fs: nodeFs,

@@ -18,7 +18,7 @@
 
 import { getNamedSubrootDir, getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID, requireMotionAccess } from '../../core/claw-topology/index.js';
-import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
+import { getCapturedCliMotionAccess, getCapturedCliSubagentTaskId } from '../motion-cli-guard.js';
 import {
   deriveShortIdFromTaskId,
   loadSubAgentTask,
@@ -93,7 +93,7 @@ export async function resolveEditBasis(
       '--reason <text> is required: the edit basis is recorded permanently and never fabricated',
     );
   }
-  const taskId = process.env.CHESTNUT_SUBAGENT_TASK_ID;
+  const taskId = getCapturedCliSubagentTaskId();
   if (taskId === undefined || taskId === '') {
     return { basis: { actor: 'user', reason, sourceRefs: [] }, note: null };
   }

@@ -3,7 +3,7 @@
  * This module deliberately exposes no prompt or other execution payload.
  */
 import type { SubagentJsonValue } from './execution-types.js';
-import { decodeSubagentInput, PREPARED_SUBAGENT_INPUT_KIND } from './execution-input.js';
+import { decodeStoredSubagentInput, PREPARED_SUBAGENT_INPUT_KIND } from './execution-input.js';
 
 export type SubagentExecutionCorrelation =
   | { readonly kind: 'known'; readonly currentContractId: string }
@@ -18,7 +18,7 @@ export function projectExecutionCorrelation(input: SubagentJsonValue): SubagentE
   if (!isRecord(input)) {
     return { kind: 'unavailable', reason: 'execution input is not an object' };
   }
-  if (input.schema_version !== 1) {
+  if (input.schema_version !== 1 && input.schema_version !== 2) {
     return { kind: 'unavailable', reason: 'unsupported execution input schema version' };
   }
   if (input.kind === 'run_subagent_options') {
@@ -30,7 +30,7 @@ export function projectExecutionCorrelation(input: SubagentJsonValue): SubagentE
   }
   if (input.kind === PREPARED_SUBAGENT_INPUT_KIND) {
     try {
-      decodeSubagentInput(input);
+      decodeStoredSubagentInput(input);
       return { kind: 'absent' };
     } catch {
       // silent: invalid persisted shapes are returned explicitly as unavailable correlation.

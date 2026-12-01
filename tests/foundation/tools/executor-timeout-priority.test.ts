@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { ToolExecutorImpl } from '../../../src/foundation/tools/executor.js';
@@ -35,6 +36,7 @@ describe('ToolExecutor — timeoutMs priority (options > tool.defaultTimeoutMs >
 
   const makeCtx = () =>
     new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test',
       clawDir: '/test',
       profile: 'full',

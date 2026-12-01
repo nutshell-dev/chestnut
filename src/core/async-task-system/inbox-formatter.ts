@@ -10,5 +10,6 @@ import type { InboxMessageTypeDeclaration } from '../../foundation/messaging/ind
 
 export const ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES = [
   { owner: 'async-task-system', type: 'task_queue_overflow', rendering: { kind: 'standard', presentation: 'system' } },
+  { owner: 'async-task-system', type: 'task_execution_blocked', rendering: { kind: 'standard', presentation: 'system' } },
   { owner: 'async-task-system', type: 'task_result', rendering: { kind: 'standard', presentation: 'system' } },
 ] as const satisfies readonly InboxMessageTypeDeclaration[];

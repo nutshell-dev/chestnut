@@ -1,4 +1,5 @@
 import * as path from 'path';
+import { makeTestAgentAccess, makeTestPermissionChecker } from './agent-access.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import type { AuditLog } from '../../src/foundation/audit/types.js';
@@ -33,6 +34,7 @@ import { createHeartbeatInboxFormatter } from '../../src/core/heartbeat/index.js
 import { TEST_LLM_TIMEOUT_MS } from './test-timeouts.js';
 import { testProviderConnection, testProviderFactory, testProviderHandle } from './llm-provider.js';
 import { toInternalProviderConfig } from '../../src/foundation/llm-provider/provider-connection.js';
+import { makeTestAgentAccess, makeTestConfirmedAudit } from './agent-access.js';
 
 const TEST_CLAW_ID = 'test-claw';
 /** Shared default for runtime mock LLM configs; callers may still supply llmConfig. */
@@ -93,11 +95,17 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
   const skillRegistry = await createSkillSystem(systemFs, 'skills', auditWriter);
   const verifierRegistry = new ToolRegistryImpl();
   const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const agentAccess = makeTestAgentAccess({ subject: clawId });
+  const permissionChecker = createClawPermissionChecker({ clawDir, strict: true, audit: auditWriter, fs: clawFs });
   const contractManager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId,
     fs: systemFs,
     audit: auditWriter,
+    access: agentAccess,
+    permissionChecker,
     llm,
     toolRegistry: verifierRegistry,
     fsFactory,
@@ -106,12 +114,15 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
     notifyClaw: () => {},});
   const taskSystem = new AsyncTaskSystem(clawDir, systemFs, {
     auditWriter,
+    access: agentAccess,
     execution: createDefaultSubagentExecutionRunner({
       clawDir,
       syncDir: `${clawDir}/tasks/sync`,
       fs: systemFs,
       llm,
       registry: toolRegistry,
+      boundAccess: agentAccess,
+      permissionChecker,
     }),
     deliverySink: createStandardDeliverySink(),
     contractManager,
@@ -119,7 +130,6 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
     shortIdIndex: new InMemoryShortIdIndex(),
   });
   const toolExecutor = new ToolExecutorImpl(toolRegistry, TEST_TOOL_TIMEOUT_MS);
-  const permissionChecker = createClawPermissionChecker({ clawDir, strict: true, audit: auditWriter, fs: clawFs });
 
   // phase 1243: formatter registry + 业主 rendering declarations（test 装配 = motion 全开）
   const formatterRegistry = createInboxMessageTypeRegistry();
@@ -136,7 +146,10 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
   });
 
   return {
-    systemFs, clawFs, auditWriter, snapshot, sessionManager,
+    systemFs, clawFs, auditWriter,
+    confirmedAuditWriter: input.auditOverride ? makeTestConfirmedAudit() : auditWriter,
+    access: agentAccess,
+    snapshot, sessionManager,
     inboxReader, llm, llmOrchestrator: llm, toolRegistry, toolExecutor,
     skillRegistry, contractManager, taskSystem,
     prepareTaskExecutionInputs: async () => {},

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * Phase 1174 ExecContext 7-site dual-write eviction — reverse 3 项
  *
@@ -32,6 +33,7 @@ describe('phase 1174 ExecContext 7-site dual-write eviction', () => {
     const tool = new SummonTool({ scheduler: { schedule: vi.fn().mockResolvedValue('task-xxx') } });
     const auditWriter = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       profile: 'full',
@@ -86,6 +88,7 @@ describe('phase 1174 ExecContext 7-site dual-write eviction', () => {
 
     // ctx 不含 dialogMessages / systemPromptForLLM / toolsForLLM (已 evicted)
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

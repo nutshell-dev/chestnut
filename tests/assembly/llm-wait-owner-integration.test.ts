@@ -233,6 +233,7 @@ function makeAssembledStack(primaryBehavior: Behavior, fallbackBehavior: Behavio
   const execution = createSubagentExecutionRunner({
     fs,
     driver: {
+      inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
       createAttempt: () => ({
         completion: (async () => {
           await owner.call({ messages: [{ role: 'user', content: 'work' }] });

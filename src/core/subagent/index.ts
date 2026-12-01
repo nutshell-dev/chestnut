@@ -5,6 +5,20 @@
 
 export { NoopAuditWriter } from './noop-writers.js';
 export {
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+  SubagentAccessBindingError,
+  inspectSubagentInputAccess,
+  isSubagentAccessBindingError,
+  requireSubagentParentAccess,
+} from './access-binding.js';
+export type {
+  SubagentAccessBindingReason,
+  SubagentAccessBindingStage,
+  SubagentInputInspection,
+} from './access-binding.js';
+export {
   runSubagent,
   startSubagent,
   createDefaultSubagentExecutionRunner,
@@ -29,12 +43,18 @@ export { SUBAGENT_FILE_ROUTING } from './audit-events.js';
 
 // Phase 2248 E: versioned, JSON-only execution declarations.
 export {
+  decodeStoredSubagentInput,
   decodeSubagentInput,
   PREPARED_SUBAGENT_INPUT_KIND,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
 } from './execution-input.js';
 export type {
+  LegacyPreparedSubagentInputV1,
+  LegacySubagentInputDeclaration,
   PreparedSubagentInput,
+  PreparedSubagentInputV2,
+  StoredSubagentInput,
   PreparedSubagentInputBudget,
   SubagentInputBudgetDeclaration,
   SubagentInputDeclaration,
@@ -81,6 +101,7 @@ export type {
   SubagentOutcomeKind,
   SubagentProcessCapability,
   SubagentRecoveryFact,
+  SubagentRecoveryReadiness,
   SubagentResumeRequest,
   SubagentRunner,
   SubagentSettlementInput,

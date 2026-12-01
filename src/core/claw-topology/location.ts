@@ -13,7 +13,7 @@
  * CLI 资源路径与 audit 落点统一消费本出口（Step C）。
  */
 
-import { getClawDir, getNamedSubrootDir } from '../../foundation/claw-identity/index.js';
+import { getClawDir, getNamedSubrootDir, getRelativeClawDir } from '../../foundation/claw-identity/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from './motion-claw-id.js';
 import {
@@ -33,6 +33,16 @@ import {
 export type ClawLocation =
   | { readonly kind: 'motion'; readonly clawDir: string }
   | { readonly kind: 'claw'; readonly clawDir: string };
+
+/** Resolve the owner's root-relative location without granting access to it. */
+export function describeRelativeClawOwnerLocation(clawId: ClawId): ClawLocation {
+  if (clawId !== MOTION_CLAW_ID) return { kind: 'claw', clawDir: getRelativeClawDir(clawId) };
+  return { kind: 'motion', clawDir: MOTION_CLAW_ID };
+}
+
+export function isMotionClawLocation(location: ClawLocation): boolean {
+  return location.kind === 'motion';
+}
 
 export function resolveClawLocation(
   clawId: ClawId,

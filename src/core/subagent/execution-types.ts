@@ -7,6 +7,7 @@
  */
 
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
+import type { AgentAccessBinding } from '../../foundation/tools/index.js';
 import type {
   ProcessRef,
   ProcessRefCapture,
@@ -45,7 +46,14 @@ export type SubagentExecutionState =
   | 'recovery_required';
 
 export type SubagentOutcomeKind = 'completed' | 'interrupted' | 'failed';
-export type SubagentRecoveryFact = 'none' | 'shared_dependency' | 'uncertain_side_effect';
+export type SubagentRecoveryFact = 'none' | 'shared_dependency' | 'uncertain_side_effect' | 'execution_context';
+export type SubagentAccessBindingReason =
+  | 'missing_binding'
+  | 'invalid_binding'
+  | 'unsupported_version'
+  | 'subject_mismatch'
+  | 'scope_mismatch'
+  | 'policy_mismatch';
 
 export interface SubagentExecutionWriteEvidence {
   readonly path: string;
@@ -182,11 +190,18 @@ export interface SubagentResumeRequest extends SubagentStartRequest {
   readonly previousAttemptId: string;
 }
 
+export type SubagentRecoveryReadiness =
+  | { readonly kind: 'ready'; readonly previousAttemptId: string }
+  | { readonly kind: 'blocked'; readonly reason: SubagentAccessBindingReason; readonly evidenceRef: string }
+  | { readonly kind: 'unavailable'; readonly reason: string };
+
 export interface SubagentRunner {
   start(request: SubagentStartRequest): Promise<SubagentExecutionRef>;
   /** Read/connect only. This method never acquires a claim or starts execution. */
   open(identity: SubagentExecutionQuery): Promise<SubagentObservation>;
   resume(request: SubagentResumeRequest): Promise<SubagentExecutionRef>;
+  /** Compare the original input with fixed infrastructure; never executes or changes access. */
+  inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness>;
 }
 
 export interface SubagentProcessCapability {
@@ -203,6 +218,8 @@ export interface SubagentExecutionOptions {
   readonly process?: SubagentProcessCapability;
   readonly auditWriter?: SubagentExecutionAuditWriter;
   readonly onObserverError?: (error: unknown, identity: SubagentExecutionIdentity) => void;
+  /** Fixed capability used by owner-side recovery readiness checks; never supplied per query. */
+  readonly boundAccess?: AgentAccessBinding;
   /** Test/embedding seams; production defaults are UUID and wall-clock time. */
   readonly newAttemptId?: () => string;
   readonly now?: () => number;

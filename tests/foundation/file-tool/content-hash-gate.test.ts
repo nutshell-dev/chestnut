@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -61,6 +62,7 @@ describe('Phase 2281 C04-C05: all overwrite consumers compare pure content hashe
     await fs.writeFile(targetPath, INITIAL);
     nfs = new NodeFileSystem({ baseDir: tempDir });
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir,

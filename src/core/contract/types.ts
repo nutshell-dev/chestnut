@@ -13,7 +13,8 @@ declare const ContractIdBrand: unique symbol;
 export type ContractId = string & { readonly [ContractIdBrand]: true };
 export function makeContractId(s: string): ContractId { return s as ContractId; }
 import type { AuditLog } from '../../foundation/audit/index.js';
-import type { ToolRegistry } from '../../foundation/tools/index.js';
+import type { AgentAccessBinding, ToolRegistry } from '../../foundation/tools/index.js';
+import type { PermissionChecker } from '../../foundation/tool-protocol/index.js';
 import type { Priority } from '../../foundation/messaging/index.js';
 import type { ClawId } from '../../foundation/claw-identity/index.js';
 import type { SubagentExecutionRef, SubagentFinalOutcome } from '../subagent/index.js';
@@ -219,6 +220,8 @@ interface VerifierIdentityConfig {
 interface VerifierRuntimeConfig {
   llm: LLMOrchestrator;
   fs: FileSystem;
+  readonly access: AgentAccessBinding;
+  readonly permissionChecker: PermissionChecker;
   /** Audit writer / phase 646 ⚓ verifier cleanup audit / per `feedback_audit_injection_alpha_template` */
   audit: AuditLog;
   /** ContractSystem 装配期注入 / verifier subagent 内部用 getForProfile('readonly') 派生 read+ls+search 工具子集 / + reportTool 注册 / 与 system prompt 指令 align（M#7 / phase 704） */
@@ -246,6 +249,8 @@ interface VerifierRuntimeConfig {
  * 只含 owner 语义字段，不含 SubAgent/AsyncTask 内部 opts 型。
  */
 export interface VerifierRunRequest {
+  readonly access: AgentAccessBinding;
+  readonly permissionChecker: PermissionChecker;
   readonly agentId: string;
   readonly prompt: string;
   readonly clawDir: string;

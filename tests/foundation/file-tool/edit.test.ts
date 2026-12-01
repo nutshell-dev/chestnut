@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * edit tool tests
  */
@@ -32,6 +33,7 @@ describe('edit tool', () => {
     tempDir = await createTempDir();
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -246,6 +248,7 @@ describe('edit tool', () => {
 
     const auditWriter = { __brand: 'AuditLog' as const, write: vi.fn(), preview: vi.fn(), message: vi.fn(), summary: vi.fn() };
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -294,6 +297,7 @@ describe('edit tool', () => {
     });
     const auditWriter = makeMockAudit();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),

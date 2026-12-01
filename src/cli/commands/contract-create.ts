@@ -10,6 +10,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import { makeContractId } from '../../core/contract/index.js';
 import { createContractActionContext } from '../../assembly/index.js';
 import { parseAndValidateContractYaml, notifyContractCreated } from './contract-helpers.js';
+import { getCapturedCliSubagentTaskId } from '../motion-cli-guard.js';
 
 export async function contractCreateCommand(deps: { fsFactory: (baseDir: string) => FileSystem }, clawId: string, filePath: string, extraDeps?: { audit?: AuditLog }): Promise<void> {
   const audit = extraDeps?.audit;
@@ -28,7 +29,7 @@ export async function contractCreateCommand(deps: { fsFactory: (baseDir: string)
   try {
     contractId = await action.system.create({
       contract,
-      subagentTaskId: process.env.CHESTNUT_SUBAGENT_TASK_ID,
+      subagentTaskId: getCapturedCliSubagentTaskId(),
       clawDir: clawId,
     });
   } finally {

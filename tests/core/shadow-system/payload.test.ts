@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * ShadowExecutorPayload contract tests (phase 1865 SH-D1)
  *
@@ -26,6 +27,7 @@ describe('buildShadowPayload (phase 1865 SH-D1)', () => {
     const fs = new NodeFileSystem({ baseDir: tempDir });
     audit = makeAudit();
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       profile: 'full',

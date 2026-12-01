@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * spawn-shadow-subagent tests (phase 1185)
  *
@@ -47,6 +48,7 @@ describe('spawnShadowSubagent (phase 1185)', () => {
     audit = makeAudit();
     taskSystem = createMockTaskSystem(nodeFs, audit.audit);
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       profile: 'full',

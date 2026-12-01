@@ -23,6 +23,10 @@ import {
 import { loadLLMWait, type LLMWaitGate } from './llm-wait-state.js';
 import { applyWaitDisposition } from './wait-disposition.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
+import {
+  deliverExecutionContextNotice,
+  type ExecutionContextNoticeInbox,
+} from './execution-context-notice.js';
 
 import { validateTaskShape, backupCorruptTask } from './task-corrupt-helpers.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
@@ -49,6 +53,10 @@ import {
 } from './subagent-executor.js';
 import { createProcessedResultStore, type ProcessedResultStore } from './processed-result-store.js';
 import { persistTaskExecutionLink } from './execution-consumer.js';
+import {
+  loadExecutionResumeIntent,
+  persistExecutionResumeIntent,
+} from './execution-resume-intent.js';
 import {
   createRecoveryFallbackPass,
   queueRecoveryFallback,
@@ -96,6 +104,8 @@ export interface RecoverTasksDeps {
   execution?: TaskExecutionPort;
   /** Running legacy/unknown input is held rather than silently executed. */
   isExecutionInputPrepared?: (taskId: FullTaskId) => Promise<boolean>;
+  /** Construction-fixed self inbox; F2 uses only its asynchronous write method. */
+  selfInbox?: ExecutionContextNoticeInbox;
 }
 
 async function _recoverRunningTasks(deps: RecoverTasksDeps): Promise<number> {
@@ -919,6 +929,44 @@ export async function recoverMigratedToolTask(
   return 0;
 }
 
+/** Replay an already-authorized execution-context migration before any LLM wait path. */
+async function _recoverExecutionContextIntent(
+  deps: RecoverTasksDeps, filePath: string, task: SubAgentTask, resultDir: string,
+): Promise<{ handled: boolean; recovered: number }> {
+  const load = await loadExecutionResumeIntent(deps.fs, {
+    taskId: task.id,
+    runId: task.id,
+    resultDir,
+  });
+  if (load === undefined) return { handled: false, recovered: 0 };
+  if (load.kind === 'corrupt') {
+    emitRecoveryFailed(deps.auditWriter, {
+      taskId: task.id,
+      context: 'execution_resume_intent_corrupt',
+      error: load.reason,
+    });
+    return { handled: true, recovered: 0 };
+  }
+  const wait = await loadLLMWait(deps.fs, resultDir);
+  const previousAttemptId = wait?.kind === 'ok' && wait.fact.resumeIntent
+    ? wait.fact.execution?.attemptId
+    : undefined;
+  if (wait?.kind === 'ok' && wait.fact.resumeIntent
+      && previousAttemptId !== load.intent.previousAttemptId) {
+    deps.auditWriter.write(
+      TASK_AUDIT_EVENTS.TASK_EXECUTION_CONTEXT_BLOCKED,
+      `taskId=${task.id}`,
+      'reason=conflicting_resume_intents',
+      `previousAttemptId=${load.intent.previousAttemptId}`,
+      `llmPreviousAttemptId=${previousAttemptId ?? 'missing'}`,
+    );
+    return { handled: true, recovered: 0 };
+  }
+  // The intent was persisted before the original pending move. Replaying only the
+  // queue migration cannot start work; the consumer performs idempotent resume.
+  return { handled: true, recovered: await _recoverWithoutResult(deps, filePath, task) };
+}
+
 /**
  * Phase 1933 Step E：持久等待事实恢复分支。
  * Phase 1934 Step D（F-13）：处置统一——与运行中唤醒/deadline 定时器共用
@@ -978,6 +1026,9 @@ async function _recoverSubAgentTask(
   // Phase 1933 Step E：等待分支置于决策序最前——等待事实存在时任务从未完成
   // 执行（executor 判定共享 LLM 故障后持久化等待即 return），sent marker /
   // committed envelope / durable input 等后续分支的产物不可能存在。
+  const executionIntent = await _recoverExecutionContextIntent(deps, filePath, task, resultDir);
+  if (executionIntent.handled) return executionIntent.recovered;
+
   const waitOutcome = await _recoverLLMWait(deps, filePath, task, resultDir);
   if (waitOutcome.handled) return waitOutcome.recovered;
 
@@ -1055,6 +1106,44 @@ async function _recoverSubAgentTask(
         error: observation.view.outcome.content,
       });
       return 0;
+    }
+    if (observation.view.outcome?.recovery === 'execution_context') {
+      const readiness = await deps.execution.inspectRecoveryReadiness({ runId: task.id, resultDir });
+      if (readiness.kind !== 'ready' || readiness.previousAttemptId !== observation.identity.attemptId) {
+        deps.auditWriter.write(
+          TASK_AUDIT_EVENTS.TASK_EXECUTION_CONTEXT_BLOCKED,
+          `taskId=${task.id}`,
+          `attemptId=${observation.identity.attemptId}`,
+          `reason=${readiness.kind === 'ready' ? 'attempt_changed_during_readiness' : readiness.reason}`,
+          ...(readiness.kind === 'blocked' ? [`evidenceRef=${readiness.evidenceRef}`]
+            : observation.view.outcome.evidenceRef !== undefined ? [`evidenceRef=${observation.view.outcome.evidenceRef}`] : []),
+        );
+        if (readiness.kind === 'blocked') {
+          await deliverExecutionContextNotice(
+            { fs: deps.fs, auditWriter: deps.auditWriter, selfInbox: deps.selfInbox },
+            task,
+            {
+              code: readiness.reason,
+              content: observation.view.outcome.content,
+              evidenceRef: readiness.evidenceRef,
+              execution: observation.identity,
+            },
+          );
+        }
+        // Unavailable/raced readiness and notification failure alike hold running;
+        // neither is authority to resume, post-process, deliver, or terminate.
+        return 0;
+      }
+      await persistExecutionResumeIntent(deps.fs, {
+        schema_version: 1,
+        taskId: task.id,
+        runId: task.id,
+        resultDir,
+        previousAttemptId: readiness.previousAttemptId,
+        reason: 'execution_context',
+        createdAtMs: Date.now(),
+      });
+      return await _recoverWithoutResult(deps, filePath, task);
     }
     if (observation.view.outcome === undefined && observation.owner !== 'alive') {
       emitRecoveryFailed(deps.auditWriter, {
