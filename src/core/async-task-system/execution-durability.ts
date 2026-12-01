@@ -67,13 +67,30 @@ export class ExecutionRecordDurabilityError extends Error {
   }
 }
 
-/** A receipt is usable only when the atomic write reported fully durable. */
+/**
+ * A receipt is usable only when the atomic write reported fully durable.
+ * Legacy/narrow callers may return no receipt at all; that is an explicit
+ * durability failure, never an unchecked property access.
+ */
 export function requireDurableRecordWrite(
   location: ExecutionRecordLocation,
-  receipt: AtomicWriteResult,
+  receipt: AtomicWriteResult | undefined,
 ): void {
-  if (receipt.kind !== 'durable') {
-    throw new ExecutionRecordDurabilityError(location, 'write_receipt', receipt, receipt.error);
+  const candidate = receipt as Partial<AtomicWriteResult> | undefined;
+  if (candidate === undefined || candidate === null || typeof candidate !== 'object'
+      || (candidate.kind !== 'durable'
+        && candidate.kind !== 'committed_platform_limited'
+        && candidate.kind !== 'committed_durability_unknown')) {
+    throw new ExecutionRecordDurabilityError(
+      location,
+      'write_receipt',
+      undefined,
+      new Error('writeAtomic returned no AtomicWriteResult receipt'),
+    );
+  }
+  const validated = candidate as AtomicWriteResult;
+  if (validated.kind !== 'durable') {
+    throw new ExecutionRecordDurabilityError(location, 'write_receipt', validated, validated.error);
   }
 }
 

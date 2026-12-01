@@ -26,8 +26,9 @@ function makeFs(): FileSystem {
   return {
     ensureDir: vi.fn().mockResolvedValue(undefined),
     ensureDirSync: vi.fn(),
-    writeAtomic: vi.fn().mockResolvedValue(undefined),
-    writeAtomicSync: vi.fn(),
+    writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+    writeAtomicSync: vi.fn().mockReturnValue({ kind: 'durable' }),
+    syncSync: vi.fn(),
     appendSync: vi.fn(),
     read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
     exists: vi.fn().mockResolvedValue(false),

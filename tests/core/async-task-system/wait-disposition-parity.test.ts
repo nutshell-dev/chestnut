@@ -119,12 +119,13 @@ function makeMapFs(seed: Record<string, string> = {}): { fs: FileSystem; fileMap
     }),
     writeAtomic: vi.fn().mockImplementation((p: string, content: string) => {
       fileMap.set(p, content);
-      return Promise.resolve(undefined);
+      return Promise.resolve({ kind: 'durable' });
     }),
     exists: vi.fn().mockImplementation((p: string) => Promise.resolve(fileMap.has(p))),
     ensureDir: vi.fn().mockResolvedValue(undefined),
     ensureDirSync: vi.fn(),
     appendSync: vi.fn(),
+    syncSync: vi.fn(),
     resolve: (p: string) => p,
   } as unknown as FileSystem;
   return { fs, fileMap };
@@ -894,6 +895,9 @@ describe('pending 消费确认 resume 意图清理完成再执行业务', () => 
     await waitFor(() => getFactPresentAtExec() !== undefined);
     expect(exec).toHaveBeenCalledTimes(1);
     expect(getFactPresentAtExec()).toBe(true);
+    // The owner's start callback runs before link/cleanup in the consumer; wait
+    // for the authorized cleanup rather than racing it from inside start().
+    await waitFor(async () => !(await fs.exists(waitPath(task.id))));
     expect(await fs.exists(waitPath(task.id))).toBe(false);
     await waitFor(() => fs.exists(donePath(task.id)));
   });
@@ -904,6 +908,9 @@ describe('pending 消费确认 resume 意图清理完成再执行业务', () => 
     await sys.startDispatch();
 
     await waitFor(() => exec.mock.calls.length === 1);
+    // Dispatch emits START_FAILED from its catch after executeSubAgentTask
+    // propagates the cleanup failure; observe that fact before asserting it.
+    await waitFor(() => hasEvent(events, TASK_AUDIT_EVENTS.START_FAILED));
     expect(await fs.exists(runningPath(task.id))).toBe(true);
     expect(await fs.exists(pendingPath(task.id))).toBe(false);
     expect(await fs.exists(waitPath(task.id))).toBe(true);

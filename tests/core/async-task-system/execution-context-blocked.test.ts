@@ -659,6 +659,27 @@ describe('Phase 2286 Step B execution-record durability', () => {
     expect(failure).toContain('injected fsync failure');
   });
 
+  it('RI02b: a missing write receipt is a typed durability failure, not a TypeError', async () => {
+    const h = await stubHarness();
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      await originalWrite(recordPath, content);
+      return undefined as unknown as AtomicWriteResult;
+    });
+    const aw = audit();
+
+    await recoverTasks(recoveryDeps(h, aw, executionStub(h)));
+
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    const failure = vi.mocked(aw.write).mock.calls
+      .map(args => args.join(' '))
+      .find(event => event.includes('context=recover_running'));
+    expect(failure).toContain('"stage":"write_receipt"');
+    expect(failure).toContain('writeAtomic returned no AtomicWriteResult receipt');
+    expect(failure).not.toContain('Cannot read properties of undefined');
+  });
+
   it('RI03: an existing intent is confirmed file-then-parent without rewriting bytes or createdAtMs', async () => {
     const h = await stubHarness();
     const intentPath = await writeExistingIntent(h);

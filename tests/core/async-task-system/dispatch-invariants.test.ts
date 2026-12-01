@@ -172,7 +172,8 @@ describe('phase 871: move failure keeps running file', () => {
         }
         return Promise.resolve('');
       }),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      syncSync: vi.fn(),
     } as unknown as FileSystem;
 
     const { audit, events } = makeMockAudit();
@@ -301,7 +302,8 @@ describe('phase 884: tool not found keeps running file', () => {
         return Promise.resolve('');
       }),
       move: vi.fn().mockResolvedValue(undefined),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      syncSync: vi.fn(),
     } as unknown as FileSystem;
 
     const { audit, events } = makeMockAudit();
@@ -548,11 +550,12 @@ describe('subagent-executor abort propagation (phase 1373 sub-5)', () => {
         read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         exists: vi.fn().mockResolvedValue(false),
         readSync: vi.fn().mockReturnValue(''),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
         existsSync: vi.fn().mockReturnValue(true),
         listSync: vi.fn().mockReturnValue([]),
         deleteSync: vi.fn(),
         move: vi.fn().mockResolvedValue(undefined),
+        syncSync: vi.fn(),
       } as any,
       fsFactory: vi.fn().mockReturnValue({} as any),
       auditWriter: makeMockAudit(),
@@ -595,11 +598,12 @@ describe('subagent-executor abort propagation (phase 1373 sub-5)', () => {
         read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         exists: vi.fn().mockResolvedValue(false),
         readSync: vi.fn().mockReturnValue(''),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
         existsSync: vi.fn().mockReturnValue(true),
         listSync: vi.fn().mockReturnValue([]),
         deleteSync: vi.fn(),
         move: vi.fn().mockResolvedValue(undefined),
+        syncSync: vi.fn(),
       } as any,
       fsFactory: vi.fn().mockReturnValue({} as any),
       auditWriter: makeMockAudit(),

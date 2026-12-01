@@ -106,12 +106,13 @@ function makeMapFs(seed: Record<string, string> = {}): { fs: FileSystem; fileMap
     }),
     writeAtomic: vi.fn().mockImplementation((p: string, content: string) => {
       fileMap.set(p, content);
-      return Promise.resolve(undefined);
+      return Promise.resolve({ kind: 'durable' });
     }),
     exists: vi.fn().mockImplementation((p: string) => Promise.resolve(fileMap.has(p))),
     ensureDir: vi.fn().mockResolvedValue(undefined),
     ensureDirSync: vi.fn(),
     appendSync: vi.fn(),
+    syncSync: vi.fn(),
   } as unknown as FileSystem;
   return { fs, fileMap };
 }
