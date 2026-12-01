@@ -25,6 +25,7 @@ import { SNAPSHOT_IGNORE_PATTERNS } from '../../src/assembly/config/snapshot-pat
 import { createInboxReader, InboxReader } from '../../src/foundation/messaging/index.js';
 
 import { initializeClawLayout } from '../../src/assembly/index.js';
+import { makeTestAgentAccess, makeTestConfirmedAudit } from '../helpers/agent-access.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -43,7 +44,16 @@ describe('Runtime.initialize() failure audits', () => {
 
     const sessionManager = overrides.sessionManager ?? new DialogStore(systemFs, 'dialog', auditWriter, 'current.json', 'test-claw');
     const inboxReader = overrides.inboxReader ?? createInboxReader(systemFs, auditWriter, '.');
-    return { systemFs, clawFs, auditWriter, snapshot, sessionManager, inboxReader };
+    return {
+      systemFs,
+      clawFs,
+      auditWriter,
+      confirmedAuditWriter: makeTestConfirmedAudit(),
+      access: makeTestAgentAccess({ subject: 'test-claw' }),
+      snapshot,
+      sessionManager,
+      inboxReader,
+    };
   }
 
   function minimalMocks() {

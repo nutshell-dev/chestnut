@@ -1,7 +1,7 @@
 import * as path from 'path';
 import type { RootConfigAdmin } from '../assembly/index.js';
 import type { LLMConfigurationAdmin } from '../core/llm-configuration/index.js';
-import { createMotionContractActionContext } from '../assembly/index.js';
+import { createMotionContractActionContext, initializeClawLayout } from '../assembly/index.js';
 import { createDaemonSpawnOptions, ensureMotionLLMIdentity } from '../daemon/index.js';
 import {
   CLAW_SPEC_FILE,
@@ -181,6 +181,9 @@ export async function ensureOnboardingAndNotify(
   const { motionDir, onboarding, firstRun, language, clawNotifier } = input;
   let result: { contractId: string; created: boolean };
   if (onboarding.state === 'not_found') {
+    // The contract action verifies the canonical on-disk owner. Materialize the
+    // Assembly-owned layout after Motion init and before constructing that action.
+    initializeClawLayout(deps.fsFactory(motionDir));
     const action = await createMotionContractActionContext(deps, { registerSummonVerifyPolicy: true });
     try {
       result = await ensureOnboardingContract(deps, action, motionDir, {

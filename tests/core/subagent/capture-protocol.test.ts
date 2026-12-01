@@ -12,6 +12,7 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { makeSubagentRunFs } from '../../helpers/subagent-run-fs.js';
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 
 vi.mock('../../../src/core/agent-executor/loop.js', () => ({
   runReact: vi.fn(),
@@ -101,6 +102,9 @@ describe('phase 1858 Step H: run 边界登记（SA-D7）', () => {
       get: vi.fn((name: string) => (name === 'custom_result' ? { name, capturedResult: foreignCaptured } : undefined)),
     };
     return {
+      parentActorId: 'test-parent',
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'capture-agent',
       clawDir: '/tmp/test',
       fs: makeFs(),

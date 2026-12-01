@@ -36,3 +36,9 @@ export const WAIT_FOR_DEFAULT_BUDGET_MS = 5000;
  * Value derive: event-loop tick ~1-5ms 物理下界 / ×2 = 10ms granularity / 既不 busy-spin 也不漏窗.
  */
 export const WAIT_FOR_DEFAULT_POLL_MS = 10;
+
+/** Real CLI process budget (10s allows startup and loaded-host scheduling slack). */
+export const TEST_CLI_PROCESS_TIMEOUT_MS = 10_000;
+
+/** Short CLI child-probe budget (5s is ample for a process that only prints JSON). */
+export const TEST_CLI_PROBE_TIMEOUT_MS = 5_000;

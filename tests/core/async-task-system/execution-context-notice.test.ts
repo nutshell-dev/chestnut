@@ -36,6 +36,7 @@ import {
 import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
 import { createExecutionInputStore } from '../../../src/core/async-task-system/execution-input-store.js';
 import { recoverTasks } from '../../../src/core/async-task-system/task-recovery.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const M02 = 'The accepted subagent task could not start because the system could not verify its inherited permissions. The task and diagnostic records have been preserved.';
 const M03 = 'Subagent recovery is blocked because the system could not restore its inherited permissions. Its recorded progress has been preserved.';
@@ -66,7 +67,7 @@ function makeTask(): SubAgentTask {
     id: makeFullTaskId(id),
     shortId: makeShortTaskId(id.slice(0, 8)),
     intent: 'preserve accepted work',
-    timeoutMs: 60_000,
+    timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     createdAt: '2026-01-01T00:00:00.000Z',
     executionInput: { schema_version: 1, input: { schema_version: 2 } },

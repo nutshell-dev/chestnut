@@ -31,6 +31,7 @@ import { makeAudit, makeMockAudit, waitForAuditEvent, waitForNextAuditEvent } fr
 import { createTestTaskSystem, createMockWatcherFactory } from '../helpers/task-system.js';
 import { waitFor } from '../helpers/wait-for.js';
 import { waitForAnyFile } from '../helpers/wait-for-file.js';
+import { makeTestPreparedSubagentInput } from '../helpers/agent-access.js';
 
 // Immediate shutdown forces the timeout path without a real wait.
 const IMMEDIATE_SHUTDOWN_TIMEOUT_MS = 1;
@@ -160,6 +161,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Test task',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 10,
         parentClawId: 'parent-claw',
       });
@@ -189,6 +191,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'watcher chain probe',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'parent-claw',
       });
@@ -228,6 +231,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Simple task',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'parent-claw',
       });
@@ -268,6 +272,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Deliver result',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'motion',
       });
@@ -330,6 +335,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Long running task',
         timeoutMs: SUBAGENT_TIMEOUT_MS,  // phase 1159: 用 src 真常量替 magic 300000
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_TIMEOUT_MS) },
         maxSteps: 10,
         parentClawId: 'parent-claw',
       });
@@ -369,6 +375,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Simple task',
         timeoutMs: TEST_LLM_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', TEST_LLM_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -401,6 +408,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'This will time out',
         timeoutMs: SUBAGENT_TIMEOUT_TRIGGER_MS,   // 300ms，触发 SubAgent timeout
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_TIMEOUT_TRIGGER_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -464,6 +472,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'test inline retry',
         timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_LONG_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -524,6 +533,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'test move failure',
         timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_LONG_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -559,6 +569,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Hanging task',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -590,6 +601,7 @@ describe('Task System + SubAgent', () => {
         mode: 'standard',
         intent: 'Hanging task',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'test-claw',
       });
@@ -630,6 +642,7 @@ describe('Task System + SubAgent', () => {
             mode: 'standard',
           intent: 'Test postProcessor',
           timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+          executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
           maxSteps: 5,
           parentClawId: 'motion',
           postProcessor: 'test-proc',
@@ -680,6 +693,7 @@ describe('Task System + SubAgent', () => {
             mode: 'standard',
           intent: 'Test error path',
           timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+          executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
           maxSteps: 5,
           parentClawId: 'motion',
           postProcessor: 'test-proc-err',
@@ -709,6 +723,7 @@ describe('Task System + SubAgent', () => {
             mode: 'standard',
           intent: 'Test missing postProcessor',
           timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+          executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_DEFAULT_TIMEOUT_MS) },
           maxSteps: 5,
           parentClawId: 'motion',
           postProcessor: 'non-existent-proc',

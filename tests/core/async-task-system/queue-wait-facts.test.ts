@@ -25,6 +25,7 @@ import { makeAudit } from '../../helpers/audit.js';
 import { createTestTaskSystem, createMockWatcherFactory } from '../../helpers/task-system.js';
 import { waitFor } from '../../helpers/wait-for.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 /** 挂起 LLM（abort 时 reject settle）——任务保持 running 供观察。 */
 function createHangingMockLLM(): LLMOrchestrator {
@@ -72,6 +73,7 @@ describe('phase 1869 Step E: queued 生命周期核证（合法等待事实）',
       mode: 'standard',
       intent,
       timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+      executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput(intent, SUBAGENT_DEFAULT_TIMEOUT_MS) },
       maxSteps: 5,
       parentClawId: 'parent-claw',
     });

@@ -17,6 +17,10 @@ import {
   registerMotionCliGuard,
 } from '../../src/cli/motion-cli-guard.js';
 import { makeTestAgentAccess } from '../helpers/agent-access.js';
+import {
+  TEST_CLI_PROCESS_TIMEOUT_MS,
+  TEST_CLI_PROBE_TIMEOUT_MS,
+} from '../helpers/test-timeouts.js';
 import { runChildProcess } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
@@ -69,7 +73,7 @@ async function runRealCli(workspace: string, args: string[], env: NodeJS.Process
   const result = await runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
     cwd: workspace,
     env,
-    timeoutMs: 10_000,
+    timeoutMs: TEST_CLI_PROCESS_TIMEOUT_MS,
   });
   expect(result.error).toBeUndefined();
   return result;
@@ -170,7 +174,7 @@ describe('captured CLI child environment', () => {
           envelope: Object.hasOwn(process.env, ${JSON.stringify(AGENT_INVOCATION_ENV)}),
           task: Object.hasOwn(process.env, ${JSON.stringify(SUBAGENT_TASK_ID_ENV)}),
         }));
-      `], { env: process.env, timeoutMs: 5_000 });
+      `], { env: process.env, timeoutMs: TEST_CLI_PROBE_TIMEOUT_MS });
       expect(child.status).toBe(0);
       observed.push(JSON.parse(child.stdout));
     });

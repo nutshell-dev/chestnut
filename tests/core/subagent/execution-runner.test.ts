@@ -292,7 +292,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
         createAttempt,
       },
     });
-    const first = await blockedRunner.start({ runId, resultDir, input, deadlineAtMs: 50_000 });
+    const first = await blockedRunner.start({ runId, resultDir, input, deadlineAtMs: 50_000 }); // time-fixture: bounded absolute-deadline input
     await expect(first.completion).resolves.toMatchObject({ recovery: 'execution_context' });
     await expect(blockedRunner.inspectRecoveryReadiness({ runId, resultDir })).resolves.toEqual({
       kind: 'blocked', reason: 'scope_mismatch', evidenceRef: (await first.completion).evidenceRef,
@@ -311,11 +311,11 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
       kind: 'ready', previousAttemptId: first.identity.attemptId,
     });
     const resumed = await restoredRunner.resume({
-      runId, resultDir, input, previousAttemptId: first.identity.attemptId, deadlineAtMs: 999_999,
+      runId, resultDir, input, previousAttemptId: first.identity.attemptId, deadlineAtMs: 999_999, // time-fixture: ignored replacement deadline input
     });
     await expect(resumed.completion).resolves.toMatchObject({ kind: 'completed', content: 'checkpoint continued' });
     expect(createAttempt).toHaveBeenCalledTimes(1);
-    expect(createAttempt.mock.calls[0][0]).toMatchObject({ resume: true, deadlineAtMs: 50_000 });
+    expect(createAttempt.mock.calls[0][0]).toMatchObject({ resume: true, deadlineAtMs: 50_000 }); // time-fixture: bounded inherited-deadline assertion
   });
 
   it('resume is explicit, preserves the absolute deadline and keeps uncertain side effects typed', async () => {

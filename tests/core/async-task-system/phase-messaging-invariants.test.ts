@@ -19,6 +19,7 @@ import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { ToolTask } from '../../../src/core/async-task-system/types.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 const TEST_RETRY_BASE_DELAY_MS = 1; // 1ms 基址使重试分支无需真实等待。
 
@@ -314,6 +315,7 @@ describe('phase881.test.ts', () => {
       });
 
       const shortId = await system.schedule('subagent', {
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
         parentClawId: 'claw-1',
         parentClawDir: '/tmp/claw',
         goal: 'test goal',
@@ -588,6 +590,7 @@ describe('phase882.test.ts', () => {
       });
 
       const shortId = await system.schedule('subagent', {
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test goal') },
         parentClawId: 'claw-1',
         parentClawDir: '/tmp/claw',
         goal: 'test goal',

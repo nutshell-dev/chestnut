@@ -66,6 +66,7 @@ describe('Runtime Init', () => {
       vi.spyOn(deps.taskSystem, 'initialize').mockRejectedValue(new Error('injected'));
       vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string, ...args: string[]) => {
         audit.push([type, ...args].join('\t'));
+        return { kind: 'durable' as const };
       });
 
       await expect(runtime.initialize()).rejects.toThrow(/AsyncTaskSystem\.initialize failed/);
@@ -86,6 +87,7 @@ describe('Runtime Init', () => {
       });
       vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string, ...args: string[]) => {
         audit.push([type, ...args].join('\t'));
+        return { kind: 'durable' as const };
       });
 
       await expect(runtime.initialize()).rejects.toThrow(/AsyncTaskSystem\.startDispatch failed/);
@@ -143,6 +145,7 @@ describe('Runtime Init', () => {
       vi.spyOn(deps.taskSystem, 'initialize').mockRejectedValue(new Error('injected'));
       vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string) => {
         if (type === 'task_system_init_failed') auditTs.push(Date.now());
+        return { kind: 'durable' as const };
       });
 
       let throwTs = 0;

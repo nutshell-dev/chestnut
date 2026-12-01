@@ -40,6 +40,7 @@ import {
 } from '../../src/core/subagent/index.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { completeSubtask } from '../helpers/contract-subtask.js';
+import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 /**
  * B–F2 already own the focused negative/codec matrix: V06 (E), V08–V11 (C/F1),
@@ -47,12 +48,23 @@ import { completeSubtask } from '../helpers/contract-subtask.js';
  * The per-write crash windows of V07/V12 remain in F1/F2; this file adds a real
  * checkpoint successor plus the missing production creation/CLI/message ends.
  */
+/** A single real inherited-access chain gets 60s of runner/cleanup slack. */
+const INHERITED_ACCESS_RUNNER_TIMEOUT_MS = 60_000;
+/** Multi-chain cases run several real subprocess/LLM sequences in one test. */
+const INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS = 90_000;
+/** Nested/gated chains need more than the ordinary 10s subagent budget. */
+const INHERITED_ACCESS_EXTENDED_TIMEOUT_MS = 15_000;
+/** The real checkpoint source and its recovery successor share a 20s task budget. */
+const INHERITED_ACCESS_RECOVERY_TIMEOUT_MS = 20_000;
+/** Deliberately short budget that must expire while the child command remains running. */
+const INHERITED_ACCESS_INTENTIONAL_TIMEOUT_MS = 500;
+
 const fixtures: InheritedAccessFixture[] = [];
 
 afterEach(async () => {
   await Promise.all(fixtures.splice(0).map(fixture => fixture.dispose()));
   vi.restoreAllMocks();
-}, 60_000);
+}, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
 async function createFixture(): Promise<InheritedAccessFixture> {
   const fixture = await InheritedAccessFixture.create();
@@ -139,24 +151,24 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
       if (variant === 'spawn-compat') {
         const result = await runSpawnSync({
-          intent: `E2E:${tag}`, timeoutMs: 10_000, maxSteps: 4,
+          intent: `E2E:${tag}`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
           systemPrompt: 'Phase 2284 spawn compat', ctx: motion.ctx,
         });
         expect(result.success).toBe(true);
       } else if (variant === 'shadow-compat') {
         const result = await runShadow({
-          task: `E2E:${tag}`, timeoutMs: 10_000, maxSteps: 4,
+          task: `E2E:${tag}`, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
           ctx: shadowCompatibilityContext(motion), mainMessages: [], turnSnapshot: shadowSnapshot(motion),
         });
         expect(result.success).toBe(true);
       } else if (variant === 'spawn-runner' || variant === 'spawn-async') {
         const result = await fixture.invokeTool(motion, 'spawn', {
-          intent: `E2E:${tag}`, async: variant === 'spawn-async', timeoutMs: 10_000, maxSteps: 4,
+          intent: `E2E:${tag}`, async: variant === 'spawn-async', timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
         });
         expect(result.success).toBe(true);
       } else {
         await fixture.runRootTurn(motion, `root-${tag}`, fixedTool('shadow', {
-          task: `E2E:${tag}`, async: variant === 'shadow-async', timeoutMs: 10_000, maxSteps: 4,
+          task: `E2E:${tag}`, async: variant === 'shadow-async', timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
         }));
       }
 
@@ -166,7 +178,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       expectCliSuccess(motion, probe, 'alpha');
       expect(readFileSync(probe.outputPath, 'utf8')).toContain('beta');
     }
-  }, 90_000);
+  }, INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS);
 
   it('V02/V05: an ordinary child keeps peer access but not Motion access, while Motion broadcast returns real peer content', async () => {
     const fixture = await createFixture();
@@ -185,7 +197,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('ordinary boundary checks finished'),
     ]);
     expect((await fixture.invokeTool(alpha, 'spawn', {
-      intent: `E2E:${ordinaryTag}`, async: false, timeoutMs: 10_000, maxSteps: 6,
+      intent: `E2E:${ordinaryTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 6,
     })).success).toBe(true);
     const ordinary = await fixture.observation(alpha, ordinaryTag);
     expectInherited(ordinary, alpha);
@@ -203,14 +215,14 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('motion broadcast finished'),
     ]);
     expect((await fixture.invokeTool(motion, 'spawn', {
-      intent: `E2E:${motionTag}`, async: false, timeoutMs: 10_000, maxSteps: 4,
+      intent: `E2E:${motionTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
     })).success).toBe(true);
     const broadcast = await fixture.observation(motion, motionTag);
     expectInherited(broadcast, motion);
     expect(toolResults(broadcast, 'search').join('\n')).toContain(needle);
     expect(toolResults(broadcast, 'search').join('\n')).toContain('needle.txt');
     expect(toolResults(broadcast, 'search').join('\n')).toContain('beta');
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V03/V16: Motion and ordinary shadow → synchronous spawn preserve two actor levels and reject shadow recursion', async () => {
     const fixture = await createFixture();
@@ -224,11 +236,11 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixture.network.script(childTag, [fixedTool('exec', { command: probe.command }), fixedText(`nested ${id} finished`)]);
       fixture.network.script(parentTag, [
         fixedTool('shadow', { task: 'recursive shadow must be rejected' }),
-        fixedTool('spawn', { intent: `E2E:${childTag}`, async: false, timeoutMs: 10_000, maxSteps: 4 }),
+        fixedTool('spawn', { intent: `E2E:${childTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4 }),
         fixedTool('done', { result: `nested shadow ${id} finished` }),
       ]);
       await fixture.runRootTurn(root, `root-${parentTag}`, fixedTool('shadow', {
-        task: `E2E:${parentTag}`, async: false, timeoutMs: 15_000, maxSteps: 6,
+        task: `E2E:${parentTag}`, async: false, timeoutMs: INHERITED_ACCESS_EXTENDED_TIMEOUT_MS, maxSteps: 6,
       }));
 
       const parent = await fixture.observation(root, parentTag);
@@ -243,7 +255,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       expect((await fixture.observations(root)).filter(item => JSON.stringify(item.input).includes(`E2E:${parentTag}`))).toHaveLength(1);
       expectCliSuccess(root, probe, id === 'motion' ? 'alpha' : 'No background exec tasks running.');
     }
-  }, 90_000);
+  }, INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS);
 
   it('V04: real child file reads/writes follow the same allowed, system-file, traversal and symlink boundaries as the parent checker', async () => {
     const fixture = await createFixture();
@@ -262,7 +274,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('file boundary probes finished'),
     ]);
     expect((await fixture.invokeTool(motion, 'spawn', {
-      intent: `E2E:${tag}`, async: false, timeoutMs: 10_000, maxSteps: 8,
+      intent: `E2E:${tag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 8,
     })).success).toBe(true);
     const observation = await fixture.observation(motion, tag);
     expectInherited(observation, motion);
@@ -277,7 +289,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     expect(() => motion.ctx.permissionChecker!.checkWrite(path.join(motion.clawDir, 'AGENTS.md'))).toThrow();
     expect(() => motion.ctx.permissionChecker!.checkWrite(path.join(outside, 'escape.txt'))).toThrow();
     expect(observation.messagesText).toContain('Path escapes claw root');
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
 
   it('V16: detached shadow survives parent cancellation while synchronous cancel and timeout still interrupt the child', async () => {
@@ -295,7 +307,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       task: `E2E:${detachedTag}`, mainMessages: [], ctx: detachedCtx, taskSystem: motion.taskSystem,
       systemPrompt: 'Phase 2284 detached parent', toolsForLLM: motion.runtime.getToolsForLLM(),
       manifestRevision: motion.registry.getManifest?.().revision,
-      timeoutMs: 10_000, maxSteps: 4,
+      timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
     });
     if (!('taskId' in accepted)) throw new Error(`detached shadow was not accepted: ${JSON.stringify(accepted)}`);
     detachedController.abort({ type: 'phase2284_parent_finished' });
@@ -313,7 +325,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     ]);
     const cancelController = new AbortController();
     const cancelling = fixture.invokeTool(motion, 'spawn', {
-      intent: `E2E:${cancelTag}`, async: false, timeoutMs: 10_000, maxSteps: 4,
+      intent: `E2E:${cancelTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
     }, cloneExecContext(motion.ctx, { signal: cancelController.signal }));
     await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
     cancelController.abort({ type: 'phase2284_sync_cancel' });
@@ -329,13 +341,13 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('timed out response must not win'),
     ]);
     const timedOutResult = await fixture.invokeTool(motion, 'spawn', {
-      intent: `E2E:${timeoutTag}`, async: false, timeoutMs: 500, maxSteps: 4,
+      intent: `E2E:${timeoutTag}`, async: false, timeoutMs: INHERITED_ACCESS_INTENTIONAL_TIMEOUT_MS, maxSteps: 4,
     });
     expect(timedOutResult.success).toBe(false);
     const timedOut = await fixture.observation(motion, timeoutTag);
     expect(timedOut.access).toEqual(motion.access);
     expect(timedOut.outcome).toMatchObject({ kind: 'interrupted' });
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V07: a real checkpoint resumes through ATS intent with the original digest/access, one successor attempt and no completed-tool replay', async () => {
     const fixture = await createFixture();
@@ -370,7 +382,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       systemPrompt: 'Phase 2284 real recovery source',
       resultDir: sourceResultDir,
       syncDir: motion.ctx.syncDir,
-      timeoutMs: 10_000,
+      timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
       maxSteps: 4,
     });
     expect(fixture.network.callCount(tag)).toBe(2);
@@ -385,7 +397,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       id: makeFullTaskId(id),
       shortId: makeShortTaskId(id.slice(0, 8)),
       intent: `E2E:${tag}`,
-      timeoutMs: 20_000,
+      timeoutMs: INHERITED_ACCESS_RECOVERY_TIMEOUT_MS,
       maxSteps: 4,
       parentClawId: motion.ctx.clawId,
       createdAt: new Date().toISOString(),
@@ -398,7 +410,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
           systemPrompt: 'Phase 2284 real recovery source',
           tools: { manifest: createCanonicalToolManifest(subagentRegistry.getAll()) },
           toolProfile: 'subagent',
-          budget: { timeoutMs: 20_000, maxSteps: 4 },
+          budget: { timeoutMs: INHERITED_ACCESS_RECOVERY_TIMEOUT_MS, maxSteps: 4 },
         }),
       },
     };
@@ -470,7 +482,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       startBasis: { kind: 'resume', previousAttemptId: blockedAttemptId(absoluteResultDir) },
       deadlineAtMs: Date.parse(task.createdAt) + task.timeoutMs,
     });
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V17: Memory dream and Evolution retro persist the Motion binding; Contract verifier executes a real readonly tool with the ordinary binding', async () => {
     const fixture = await createFixture();
@@ -571,7 +583,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     expect(verifier.input.toolProfile).toBe('readonly');
     expect(verifier.input.execution).toMatchObject({ callerKind: 'contract_verifier', allowShadow: false, allowSummon: false });
     expect(toolResults(verifier, 'read').join('\n')).toContain('subtasks');
-  }, 90_000);
+  }, INHERITED_ACCESS_LONG_RUNNER_TIMEOUT_MS);
 
   it('V19: Summon → Shadow → ATS → SubAgent → CommandTool → real CLI creates the claimed legal contract', async () => {
     const fixture = await createFixture();
@@ -620,7 +632,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       motion.clawDir, 'tasks', 'queues', 'done', `${summoned.actorId}.json`,
     ))).toBe(true));
     expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${summoned.actorId}.json`))).toBe(false);
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
 
   it('V10/V12/V20: accepted Summon scope mismatch blocks before LLM, reaches real CLI status and parent inbox without terminal settlement or post-processing', async () => {
@@ -635,7 +647,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('dispatch gate released'),
     ]);
     expect((await fixture.invokeTool(motion, 'spawn', {
-      intent: `E2E:${gateTag}`, async: true, timeoutMs: 15_000, maxSteps: 4,
+      intent: `E2E:${gateTag}`, async: true, timeoutMs: INHERITED_ACCESS_EXTENDED_TIMEOUT_MS, maxSteps: 4,
     })).success).toBe(true);
     await vi.waitFor(() => expect(existsSync(started)).toBe(true));
 
@@ -705,5 +717,5 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       evidenceRef: blocked.outcome!.evidenceRef,
       outcome: { recovery: 'execution_context', cause: { code: 'scope_mismatch' } },
     });
-  }, 60_000);
+  }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 });

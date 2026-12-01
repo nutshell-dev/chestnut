@@ -69,7 +69,7 @@ describe('GuardedWrite canonical binding boundary (phase 1817)', () => {
     const impl = read('src/core/permissions/claw-permissions.ts');
     // canonicalize（realpath + 祖先 fallback）后分类，且 capability 绑定 canonicalRel
     expect(impl).toMatch(/canonicalizeTarget/);
-    expect(impl).toMatch(/classifyWriteRelative\(canonicalRel, joined, options\)/);
+    expect(impl).toMatch(/classifyWriteRelative\(canonicalRel, joined, options, policy\)/);
     expect(impl).toMatch(/return bind\(canonical, canonicalRel\)/);
   });
 });

@@ -166,6 +166,13 @@ describe('claw-status (phase 1472 Step C)', () => {
       readSync: vi.fn(),
       readBytesSync: vi.fn(),
       listSync: vi.fn().mockReturnValue([]),
+      // The Phase 2284 action context consumes real canonical-path and
+      // permission-checker capabilities even though this test only exercises reads.
+      resolve: vi.fn((target: string) => path.resolve(target)),
+      realpath: vi.fn((target: string) => fs.promises.realpath(target)),
+      realpathSync: vi.fn((target: string) => fs.realpathSync(target)),
+      writeAtomic: vi.fn(),
+      append: vi.fn(),
     } as unknown as ReturnType<typeof fsFactory>;
 
     await clawStatusCommand(makeClawCommandDeps(() => mockFs), 'foo', {});

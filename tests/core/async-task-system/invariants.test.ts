@@ -7,6 +7,7 @@ import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
 function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
@@ -208,6 +209,7 @@ describe('async-task save invariant (phase 239 Step A)', () => {
         kind: 'subagent',
         intent: 'test intent',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test intent', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'claw-1',
         mode: 'standard',
@@ -250,6 +252,7 @@ describe('async-task save invariant (phase 239 Step A)', () => {
       const taskId = await system.schedule('subagent', {
         kind: 'subagent',
         timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
+        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test intent', SUBAGENT_DEFAULT_TIMEOUT_MS) },
         maxSteps: 5,
         parentClawId: 'claw-1',
       });

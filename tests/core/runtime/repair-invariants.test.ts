@@ -32,6 +32,7 @@ import type { PreparedInboxBatch, FormattedInboxBatch } from '../../../src/core/
 import type { InboxHandle } from '../../../src/foundation/messaging/types.js';
 import { createMockLLMConfig as createSharedMockLLMConfig } from '../_runtime-test-helpers.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
+import { makeTestAgentAccess, makeTestConfirmedAudit } from '../../helpers/agent-access.js';
 
 const {
   TEST_UNKNOWN_ERROR_RECOVERY_DELAY_MS,
@@ -85,7 +86,16 @@ describe('repair-session-load-audit', () => {
 
       const sessionManager = new DialogStore(systemFs, 'dialog', auditWriter, 'current.json', 'test-claw');
       const inboxReader = createInboxReader(systemFs, auditWriter, '.');
-      return { systemFs, clawFs, auditWriter, snapshot, sessionManager, inboxReader };
+      return {
+        systemFs,
+        clawFs,
+        auditWriter,
+        confirmedAuditWriter: makeTestConfirmedAudit(),
+        access: makeTestAgentAccess({ subject: 'test-claw' }),
+        snapshot,
+        sessionManager,
+        inboxReader,
+      };
     }
 
     function minimalMocks() {

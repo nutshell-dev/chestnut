@@ -1,5 +1,5 @@
 import * as path from 'path';
-import { makeTestAgentAccess, makeTestPermissionChecker } from './agent-access.js';
+import { makeTestAgentAccess } from './agent-access.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import type { AuditLog } from '../../src/foundation/audit/types.js';
@@ -98,8 +98,6 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
   const agentAccess = makeTestAgentAccess({ subject: clawId });
   const permissionChecker = createClawPermissionChecker({ clawDir, strict: true, audit: auditWriter, fs: clawFs });
   const contractManager = new ContractSystem({
-      access: makeTestAgentAccess(),
-      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId,
     fs: systemFs,

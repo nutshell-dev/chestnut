@@ -10,6 +10,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
 import { makeSubagentRunFs } from '../../helpers/subagent-run-fs.js';
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 
 vi.mock('../../../src/core/agent-executor/loop.js', () => ({
   runReact: vi.fn().mockResolvedValue({ finalText: 'done', stopReason: 'end_turn' }),
@@ -39,7 +40,8 @@ vi.mock('../../../src/foundation/audit/index.js', () => ({
   makeTraceId: vi.fn(function (value: string) { return value; }),
 }));
 
-vi.mock('../../../src/foundation/dialog-store/index.js', () => ({
+vi.mock('../../../src/foundation/dialog-store/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/foundation/dialog-store/index.js')>()),
   createDialogStore: vi.fn().mockReturnValue({ save: vi.fn().mockResolvedValue(undefined) }),
 }));
 
@@ -56,6 +58,9 @@ function makeRunSubagentOpts(overrides: { toolTimeoutMs?: number } = {}) {
   const mockFs = makeSubagentRunFs();
 
   return {
+    parentActorId: 'test-parent',
+    boundAccess: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     clawDir: '/tmp/test',
     fs: mockFs,
