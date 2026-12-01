@@ -30,9 +30,16 @@ import { createMockTaskSystem } from '../../helpers/task-system.js';
 import { SHADOW_AUDIT_EVENTS } from '../../../src/core/shadow-system/audit-events.js';
 import { DONE_TOOL_NAME } from '../../../src/core/subagent/tools/done.js';
 import { ToolTimeoutError } from '../../../src/foundation/tools/errors.js';  // phase 262: hoist
-import type { SubagentFinalOutcome } from '../../../src/core/subagent/index.js';
+import {
+  projectSubagentResult,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+  type SubagentFinalOutcome,
+} from '../../../src/core/subagent/index.js';
 import {
   completedOutcome,
+  contextFailure,
   deferred,
   executionIdentity,
   executionRef,
@@ -418,6 +425,139 @@ describe('shadow tool (phase 767)', () => {
         expect(result.success).toBe(false);
         expect(result.error).toBe('tool_timeout');
         expect(result.metadata).toMatchObject({ outcomeKind: 'interrupted', cause });
+      });
+    });
+
+    describe('execution-context delivery (phase 2286 Step F)', () => {
+      const failedRows = () => audit.events.filter(e => e[0] === SHADOW_AUDIT_EVENTS.FAILED);
+
+      it.each([
+        ['M02', SUBAGENT_EXECUTION_CONTEXT_MESSAGE],
+        ['M03', SUBAGENT_RECOVERY_BLOCKED_MESSAGE],
+      ] as const)('runner delivers %s verbatim with one correlated failure audit', async (_label, content) => {
+        const cause = Object.assign(new Error('shadow owner diagnostic'), {
+          code: 'scope_mismatch', stage: 'input_admission', errno: 22,
+        });
+        const mockStart = vi.fn().mockImplementation(async request => {
+          const identity = executionIdentity(request);
+          return executionRef(identity, Promise.resolve(contextFailure(identity, content, cause)));
+        });
+        const tool = createShadowTool({
+          getTurnSnapshot: () => ({
+            systemPrompt: 'sp', tools: [] as ToolDefinition[],
+            messages: [
+              { role: 'user', content: 'hi' },
+              { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-1', name: 'shadow', input: {} }] },
+            ],
+          }),
+          subagentRunner: { start: mockStart },
+        });
+
+        const result = await tool.execute({ task: 'context failure', async: false }, baseCtx);
+
+        expect(result.success).toBe(false);
+        expect(result.content).toBe(content);
+        expect(result.content).not.toContain('[chestnut shadow]');
+        expect(result.content).not.toContain('outcome.json');
+        expect(result.error).toBe('subagent_access_binding');
+        expect(result.metadata).toMatchObject({
+          execution: { attemptId: 'shadow-attempt-test' },
+          outcomeKind: 'failed',
+          cause,
+          executionRecovery: 'execution_context',
+          executionEvidenceRef: expect.any(String),
+          degraded: [{ stage: 'outcome', artifact: 'outcome.json', error: 'injected shadow diagnostic' }],
+          executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+          executionArtifacts: [{ kind: 'outcome', path: expect.any(String) }],
+        });
+        expect(failedRows()).toHaveLength(1);
+        expect(failedRows()[0].join(' ')).toContain('"recovery":"execution_context"');
+        expect(failedRows()[0].join(' ')).toContain('"attemptId":"shadow-attempt-test"');
+        expect(failedRows()[0].join(' ')).toContain('evidenceRef');
+        expect(audit.events.map(e => e[0])).not.toContain(SHADOW_AUDIT_EVENTS.FINISHED);
+      });
+
+      it.each([
+        ['M02', SUBAGENT_EXECUTION_CONTEXT_MESSAGE],
+        ['M03', SUBAGENT_RECOVERY_BLOCKED_MESSAGE],
+      ] as const)('compatibility projection delivers %s verbatim through the same projection', async (_label, content) => {
+        const cause = Object.assign(new Error('shadow compat diagnostic'), {
+          code: 'subject_mismatch', stage: 'input_admission', errno: 5,
+        });
+        const tool = createShadowTool({
+          getTurnSnapshot: () => ({
+            systemPrompt: 'sp', tools: [] as ToolDefinition[],
+            messages: [
+              { role: 'user', content: 'hi' },
+              { role: 'assistant', content: [{ type: 'tool_use', id: 'tu-1', name: 'shadow', input: {} }] },
+            ],
+          }),
+          runSubagent: async () => {
+            const identity = {
+              runId: 'shadow-compat-run',
+              resultDir: 'tasks/sync/shadow/shadow-compat-run',
+              attemptId: 'shadow-compat-attempt-1',
+            };
+            const ref = executionRef(identity, Promise.resolve(contextFailure(identity, content, cause)));
+            return projectSubagentResult(await ref.completion);
+          },
+        });
+
+        const result = await tool.execute({ task: 'compat context', async: false }, baseCtx);
+
+        expect(result.success).toBe(false);
+        expect(result.content).toBe(content);
+        expect(result.content).not.toContain('[chestnut shadow]');
+        expect(result.error).toBe('subagent_access_binding');
+        expect(result.metadata).toMatchObject({
+          execution: { runId: 'shadow-compat-run', attemptId: 'shadow-compat-attempt-1' },
+          outcomeKind: 'failed',
+          cause,
+          executionRecovery: 'execution_context',
+          executionPersistence: { outcome: { kind: 'durable', persisted: true, durable: true } },
+        });
+        expect(failedRows()).toHaveLength(1);
+      });
+
+      it('keeps M01 and ordinary interruption classifications unchanged', async () => {
+        const noAccessCtx = new ExecContextImpl({
+          clawId: 'test-claw',
+          clawDir: tempDir,
+          syncDir: path.join(tempDir, 'tasks', 'sync'),
+          profile: 'full',
+          fs,
+          auditWriter: audit.audit,
+          llm: makeLLM(),
+          registry: makeRegistry(),
+          currentToolUseId: 'tu-1',
+        });
+        const admission = await runShadow({
+          task: 'no access',
+          ctx: noAccessCtx,
+          mainMessages: [],
+          turnSnapshot: { systemPrompt: 'sp', tools: [], messages: [] },
+        });
+        expect(admission.content).toBe(SUBAGENT_ACCESS_ADMISSION_MESSAGE);
+        expect(admission.error).toBe('subagent_access_binding');
+
+        const cause = { kind: 'user_stop' };
+        const interrupted = await runShadow({
+          task: 'ordinary interrupt',
+          ctx: baseCtx,
+          mainMessages: [],
+          turnSnapshot: {
+            systemPrompt: 'sp', tools: [] as ToolDefinition[],
+            messages: [{ role: 'user', content: 'hi' }],
+          },
+          subagentRunner: {
+            start: vi.fn().mockImplementation(async request => {
+              const identity = executionIdentity(request);
+              return executionRef(identity, Promise.resolve(terminalFailure(identity, 'interrupted', cause)));
+            }),
+          },
+        });
+        expect(interrupted.error).toBe('abort');
+        expect(interrupted.content).toContain('execution interrupted');
       });
     });
 

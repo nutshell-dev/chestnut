@@ -74,3 +74,23 @@ function persistence(identity: SubagentExecutionIdentity): SubagentFinalOutcome[
     stops: [],
   };
 }
+
+export function contextFailure(
+  identity: SubagentExecutionIdentity,
+  content: string,
+  cause?: unknown,
+  kind: 'interrupted' | 'failed' = 'failed',
+): SubagentFinalOutcome {
+  const outcomePath = `${identity.resultDir}/execution/attempts/1/outcome.json`;
+  return {
+    identity,
+    kind,
+    content,
+    ...(cause !== undefined ? { cause } : {}),
+    evidenceRef: outcomePath,
+    recovery: 'execution_context',
+    artifacts: [{ kind: 'outcome', path: outcomePath }],
+    degraded: [{ stage: 'outcome', artifact: 'outcome.json', error: 'injected shadow diagnostic' }],
+    persistence: persistence(identity),
+  };
+}
