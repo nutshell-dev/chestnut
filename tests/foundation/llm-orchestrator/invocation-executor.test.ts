@@ -451,3 +451,141 @@ describe('InvocationExecutor stream cleanup', () => {
     expect(f.noteSuccess).not.toHaveBeenCalled();
   });
 });
+
+function deferredSignal(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+/** Resolve when the provided signal aborts; undefined never resolves in these tests. */
+function waitForAbort(signal: AbortSignal | undefined): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise(resolve => {
+    signal?.addEventListener('abort', () => resolve(), { once: true });
+  });
+}
+
+function forcedHedgeHealth(now: number): LLMProviderRecoveryState[] {
+  return [
+    {
+      providerId: 'primary',
+      operationalIdentity: 'op-primary',
+      status: 'waiting',
+      retryAt: now + 60_000,
+      consecutiveFailures: 1,
+      lastError: { class: 'transient', at: now, message: 'force hedge' },
+    },
+    { providerId: 'fallback', operationalIdentity: 'op-fallback', status: 'available' },
+  ];
+}
+
+describe('InvocationExecutor merged abort reason (Phase 2275 Step B)', () => {
+  it('delivers the parent reason to the sequential stream adapter through the idle-merge branch', async () => {
+    const STREAM_IDLE_TIMEOUT_MS = 60_000;
+    const entered = deferredSignal();
+    const parentReason = new Error('parent stream cancelled');
+    let receivedSignal: AbortSignal | undefined;
+    const primary = provider('primary', async () => RESPONSE);
+    primary.stream = async function* (options) {
+      receivedSignal = options.signal;
+      entered.resolve();
+      await waitForAbort(options.signal);
+      throw new Error('provider observed abort');
+    };
+    const f = fixture(primary);
+    const bound = Object.freeze({
+      ...f.bound,
+      effective: createEffectivePolicy(
+        f.bound.view,
+        { messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
+        false,
+      ),
+    });
+    const parent = new AbortController();
+    const iterator = f.executor.stream({
+      options: { messages: [], signal: parent.signal, streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
+      bound,
+    });
+
+    const next = iterator.next();
+    await entered.promise;
+    parent.abort(parentReason);
+    await next.catch(() => undefined);
+
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(receivedSignal?.reason).toBe(parentReason);
+    await iterator.return?.();
+  });
+
+  it('delivers the parent reason to minimalProbe', async () => {
+    const PROBE_TIMEOUT_MS = 60_000;
+    const entered = deferredSignal();
+    const parentReason = { kind: 'probe-parent-cancel' };
+    let receivedSignal: AbortSignal | undefined;
+    const primary = provider('primary', async options => {
+      receivedSignal = options.signal;
+      entered.resolve();
+      await waitForAbort(options.signal);
+      throw new Error('probe observed abort');
+    });
+    const f = fixture(primary);
+    const parent = new AbortController();
+    const probe = f.executor.minimalProbe(f.bound.view.candidates[0]!, PROBE_TIMEOUT_MS, parent.signal);
+
+    await entered.promise;
+    parent.abort(parentReason);
+    await probe;
+
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(receivedSignal?.reason).toBe(parentReason);
+  });
+
+  it('delivers the parent reason to both hedge tracks and releases every parent listener', async () => {
+    const primaryEntered = deferredSignal();
+    const fallbackEntered = deferredSignal();
+    const parentReason = new Error('hedge parent cancelled');
+    let primarySignal: AbortSignal | undefined;
+    let fallbackSignal: AbortSignal | undefined;
+    const primary = provider('primary', async () => RESPONSE);
+    primary.stream = async function* (options) {
+      primarySignal = options.signal;
+      primaryEntered.resolve();
+      await waitForAbort(options.signal);
+      throw new Error('hedge primary observed abort');
+    };
+    const fallback = provider('fallback', async options => {
+      fallbackSignal = options.signal;
+      fallbackEntered.resolve();
+      await waitForAbort(options.signal);
+      throw new LLMNetworkError('fallback', new Error('hedge fallback observed abort'));
+    });
+    const f = fixture(primary, [fallback]);
+    f.replaceHealth(forcedHedgeHealth(Date.now()));
+    const parent = new AbortController();
+    const addListener = vi.spyOn(parent.signal, 'addEventListener');
+    const removeListener = vi.spyOn(parent.signal, 'removeEventListener');
+    const iterator = f.executor.stream({
+      options: { messages: [], signal: parent.signal },
+      bound: f.bound,
+    });
+
+    const next = iterator.next();
+    await Promise.all([primaryEntered.promise, fallbackEntered.promise]);
+    parent.abort(parentReason);
+    await next.catch(() => undefined);
+
+    expect(primarySignal?.reason).toBe(parentReason);
+    expect(fallbackSignal?.reason).toBe(parentReason);
+
+    const addedHandlers = addListener.mock.calls
+      .filter(call => call[0] === 'abort')
+      .map(call => call[1]);
+    const removedHandlers = removeListener.mock.calls
+      .filter(call => call[0] === 'abort')
+      .map(call => call[1]);
+    expect(addedHandlers.length).toBeGreaterThanOrEqual(3);
+    expect(addedHandlers.every(handler => removedHandlers.includes(handler))).toBe(true);
+    await iterator.return?.();
+  });
+});
