@@ -43,6 +43,14 @@ import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-sys
 import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
+/**
+ * RL03 真实 SubAgent runner 重建 + 两次消费链路的运行超时预算，不是持久化 fixture 数据。
+ * 来源：Phase 2286 Q2 实测两用例耗时 1.21s、全文件 52 用例 8.26s（logs
+ * q2-rl03-real-rebuild-3.log / 15-q2-full-with-ps.log）；30s 保留原值，约为整文件
+ * 实耗的 4 倍，覆盖冷启动、真实 runner/store 重建和慢机抖动。
+ */
+const REAL_RUNNER_REBUILD_TIMEOUT_MS = 30_000;
+
 const roots: string[] = [];
 afterEach(() => {
   vi.restoreAllMocks();
@@ -1495,5 +1503,5 @@ describe('Phase 2286 Step C RL03 real runner rebuild', () => {
     expect(await h.fs.read(linkFile)).toBe(linkBeforeRetry);
     expect(write.mock.calls.filter(([recordPath]) => recordPath.endsWith(EXECUTION_LINK_FILE))).toEqual([]);
     expect(await h.fs.exists(intentPath)).toBe(false);
-  }, 30_000); // time-fixture: real runner rebuild budget
+  }, REAL_RUNNER_REBUILD_TIMEOUT_MS);
 });
