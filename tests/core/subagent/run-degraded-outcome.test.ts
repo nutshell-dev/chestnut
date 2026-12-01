@@ -350,7 +350,7 @@ describe('Phase 2286 Step D execution-context projection', () => {
     const input = prepareLegacySubagentInput({
       prompt: 'legacy input without binding',
       tools: { manifest: createCanonicalToolManifest([]) },
-      budget: { timeoutMs: 1_000 },
+      budget: { timeoutMs: 1_000 }, // time-fixture: legacy prepared-input round-trip payload
     });
     const ref = await runner.start({ runId: 'phase2286-m03', resultDir: 'result-m03', input });
     const outcome = await ref.completion;
