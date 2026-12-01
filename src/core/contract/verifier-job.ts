@@ -126,6 +126,8 @@ export async function runContractVerifier(
     // SubAgent opts 映射归 defaultRunVerifier 唯一映射点）
     const runVerifier = config.runVerifier ?? defaultRunVerifier;
     const runResult = await runVerifier({
+      access: config.access,
+      permissionChecker: config.permissionChecker,
       agentId: config.agentId,
       prompt: config.prompt,
       clawDir: config.clawDir,
@@ -335,6 +337,9 @@ async function resolveVerifierRunResult(
 async function defaultRunVerifier(req: VerifierRunRequest): Promise<VerifierExecutionRef> {
   return startSubagent({
     agentId: req.agentId,
+    parentActorId: req.clawId,
+    boundAccess: req.access,
+    permissionChecker: req.permissionChecker,
     toolProfile: 'readonly',
     execution: {
       callerKind: 'contract_verifier',

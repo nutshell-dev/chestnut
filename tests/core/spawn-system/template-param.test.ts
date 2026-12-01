@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * spawn tool template param tests (phase 11)
  *
@@ -85,6 +86,8 @@ describe('spawn tool template param (phase 11)', () => {
     taskSystem.schedule = mockSchedule;
     spawnToolWithTaskSystem = createSpawnTool({ taskSystem });
     baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

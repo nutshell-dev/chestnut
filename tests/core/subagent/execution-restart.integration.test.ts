@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
@@ -29,6 +30,13 @@ import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS } from '../../hel
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const { makeToolUseId } = llmProviderProtocol;
+
+// This owner-lifecycle scenario does not exercise access admission; supply the
+// required driver port explicitly instead of relying on an implicit global.
+const inspectInput: SubagentExecutionDriver['inspectInput'] = () => ({
+  kind: 'allowed',
+  fact: { code: 'allowed', stage: 'input_admission' },
+});
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -97,10 +105,14 @@ async function fixture(tag: string, executionTool?: Tool) {
   const registry = new ToolRegistryImpl();
   if (executionTool) registry.register(executionTool);
   const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
     prompt: 'restart from committed owner facts', tools: { manifest: registry.freeze() },
     budget: { timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS, maxSteps: 3 },
   });
   const infrastructure = (llm: LLMOrchestrator): SubagentExecutionInfrastructure => ({
+    boundAccess: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
     clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm, registry,
   });
   return { root, fs, registry, input, infrastructure };
@@ -206,12 +218,12 @@ describe('Phase 2248 K persistent restart composition', () => {
     }));
     const location = { runId: 'restart-owner', resultDir: 'results/restart-owner', input: { prompt: 'owner admission' } };
     const alive = createSubagentExecutionRunner({
-      fs, process: processInspection('alive'), driver: { createAttempt: createFirst },
+      fs, process: processInspection('alive'), driver: { inspectInput, createAttempt: createFirst },
     });
     const first = await alive.start(location);
     await vi.waitFor(() => expect(createFirst).toHaveBeenCalledTimes(1));
     const unknown = createSubagentExecutionRunner({
-      fs, process: processInspection('unknown'), driver: { createAttempt: createFirst },
+      fs, process: processInspection('unknown'), driver: { inspectInput, createAttempt: createFirst },
     });
     expect(await unknown.open(first.identity)).toMatchObject({ kind: 'owner_unavailable' });
     await expect(alive.resume({ ...location, previousAttemptId: first.identity.attemptId }))
@@ -225,7 +237,7 @@ describe('Phase 2248 K persistent restart composition', () => {
     const createSuccessor = vi.fn<SubagentExecutionDriver['createAttempt']>(() => ({
       completion: Promise.resolve({ content: 'single successor' }), close: () => {},
     }));
-    const successorOptions = { fs, process: processInspection('gone'), driver: { createAttempt: createSuccessor } };
+    const successorOptions = { fs, process: processInspection('gone'), driver: { inspectInput, createAttempt: createSuccessor } };
     const [left, right] = await Promise.all([
       createSubagentExecutionRunner(successorOptions).resume({ ...location, previousAttemptId: first.identity.attemptId }),
       createSubagentExecutionRunner(successorOptions).resume({ ...location, previousAttemptId: first.identity.attemptId }),

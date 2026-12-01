@@ -22,13 +22,15 @@ const barrel = fs.readFileSync(path.join(root, barrelRel), 'utf8');
 const VALUE_EXPORTS = [
   'createClawTopology',
   'enumerateOrdinaryClaws',
+  'describeAgentAccessOwner',
+  'issueBroadcastGrant',
   'MOTION_CLAW_ID',
   'makeClawNotifyTargetResolver',
   'resolveClawDaemonDir',
   // phase 1986 Step B：位置解析唯一出口（motion → <root>/motion，普通 claw → <root>/claws/<id>）
   'resolveClawLocation',
   'createInternalSystemMotionAccess',
-  'createCapturedCliMotionAccess',
+  'createCapturedAgentMotionAccess',
   'createUserMotionAccess',
   'MotionAccessDeniedError',
   'requireMotionAccess',
@@ -49,6 +51,7 @@ const TYPE_EXPORTS = [
   'MotionCaller',
   'MotionOperation',
   'CrossTargetAccess',
+  'BroadcastGrant',
   'OutboxSummaryGuidanceState',
 ] as const;
 
@@ -67,7 +70,6 @@ const FORBIDDEN = [
   'resolveChestnutRoot',
   'CLAWS_DIR',
   'enumerateClaws',
-  'BroadcastGrant',
 ] as const;
 
 /** 抽取 barrel 中 `export { ... }` / `export type { ... }` 的导出名。 */

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * SummonTool tests
  */
@@ -86,6 +87,7 @@ describe('SummonTool', () => {
       summary: (s: string) => s,
     } as any;
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: options?.clawId ?? 'test-claw',
       clawDir: tempDir,
       profile: 'full',
@@ -681,6 +683,7 @@ Content.
       // 语义保持（audit 留证 + 空摘要继续）。
       const auditWriter = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -709,6 +712,7 @@ Content.
     it('should audit when dialogMessages is empty', async () => {
       const auditWriter = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',

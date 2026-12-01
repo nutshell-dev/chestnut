@@ -20,6 +20,7 @@ type ToolDefinition = {
 import type { PermissionChecker } from '../tool-protocol/index.js';
 
 import type { TraceId } from '../audit/index.js';
+import type { AgentAccessBinding } from './agent-access.js';
 
 
 
@@ -82,6 +83,8 @@ export interface ClawIdentity {
 /** 权限维度（D2）：profile / permissionChecker */
 export interface ToolPermissions {
   profile: ToolProfile;
+  /** Effective access inherited verbatim by every child execution context. */
+  access: AgentAccessBinding;
   /** Dynamic caller capabilities; absent fields retain legacy profile behavior. */
   execution?: ToolExecutionContext;
   /** Assembly-injected per-claw permission checker (replaces module-level factory pattern, phase 1006) */

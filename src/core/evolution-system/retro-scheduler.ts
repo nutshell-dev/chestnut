@@ -61,7 +61,7 @@ export interface RetroConfig {
 
 /** Fixed SubAgent preparation capability; the bound implementation supplies canonical tools. */
 export type PrepareRetroSubagentInput = (
-  declaration: Omit<SubagentInputDeclaration, 'tools'>,
+  declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
 ) => PreparedSubagentInput;
 
 interface RetroSubagentPayloadInput {

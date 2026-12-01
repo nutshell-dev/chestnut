@@ -29,7 +29,8 @@ import type { LLMOrchestrator } from '../../foundation/llm-orchestrator/index.js
 import type { Contract } from '../contract/types.js';
 import { ToolError } from '../../foundation/tools/index.js';
 import { type AuditLog } from '../../foundation/audit/index.js';
-import type { Tool, ToolRegistry } from '../../foundation/tools/index.js';
+import type { AgentAccessBinding, Tool, ToolRegistry } from '../../foundation/tools/index.js';
+import type { PermissionChecker } from '../../foundation/tool-protocol/index.js';
 
 
 import {
@@ -172,6 +173,8 @@ export interface ContractSystemDeps {
   deliverCancellation: CancellationDelivery;
   fs: FileSystem;
   audit: AuditLog;
+  access: AgentAccessBinding;
+  permissionChecker: PermissionChecker;
   llm?: LLMOrchestrator;
   toolRegistry: ToolRegistry;
   toolTimeoutMs?: number;
@@ -219,6 +222,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
   private clawDir: string;
   private readonly clawId: ClawId;
   private readonly audit: AuditLog;
+  private readonly access: AgentAccessBinding;
+  private readonly permissionChecker: PermissionChecker;
   private llm?: LLMOrchestrator;
   private notifyClaw: NotifyClawFn;
   private readonly deliverCancellation: CancellationDelivery;
@@ -451,6 +456,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     this.clawId = deps.clawId;
     this.fs = deps.fs;
     this.audit = deps.audit;
+    this.access = deps.access;
+    this.permissionChecker = deps.permissionChecker;
     this.llm = deps.llm;
     this.notifyClaw = deps.notifyClaw;
     this.deliverCancellation = deps.deliverCancellation;
@@ -1008,6 +1015,8 @@ export class ContractSystem implements ContractRuntimeLifecycle {
     return {
       fs: this.fs,
       audit: this.audit,
+      access: this.access,
+      permissionChecker: this.permissionChecker,
       clawDir: this.clawDir,
       clawId: this.clawId,
       // phase 104: caller pre-bound、直接 forward

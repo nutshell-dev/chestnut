@@ -170,7 +170,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
       isActive: () => active,
       getPath: () => watchPath,
     });
-    const { system } = await makeSystem({ execution: { start, open: vi.fn(), resume: vi.fn() }, createWatcher });
+    const { system } = await makeSystem({ execution: { start, open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() }, createWatcher });
     await startRealTask(system, task, start);
 
     const handle = system.requestShutdown();
@@ -189,35 +189,29 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     expect(await handle.completion).toMatchObject({ work: 'quiesced', pending: [] });
   });
 
-  it('B2: preparation without a commit permit cannot publish after shutdown, and new admission has zero writes', async () => {
-    const preparation = deferred<unknown>();
-    const preparationStarted = deferred();
+  it('B2: prepared scheduling cannot bypass shutdown admission, and new admission has zero writes', async () => {
     let prepareCalls = 0;
     let executorStarts = 0;
     const execution: TaskExecutionPort = {
       start: vi.fn(async () => { executorStarts += 1; throw new Error('must not start'); }),
       open: vi.fn(),
-      resume: vi.fn(),
+      resume: vi.fn(), inspectRecoveryReadiness: vi.fn(),
     };
     const { system, fs } = await makeSystem({
       execution,
       prepareLegacyInput: async () => {
         prepareCalls += 1;
-        preparationStarted.resolve();
-        return preparation.promise;
+        throw new Error('new prepared scheduling must not invoke legacy preparation');
       },
     });
     await system.initialize();
     const task = makeTask();
-    const { id: _id, shortId: _shortId, createdAt: _createdAt, executionInput: _input, ...payload } = task;
-    const scheduling = system.schedule('subagent', payload);
-    await preparationStarted.promise;
-
+    const { id: _id, shortId: _shortId, createdAt: _createdAt, ...payload } = task;
     const handle = system.requestShutdown();
-    preparation.resolve({ kind: 'prepared-after-stop' });
-    await expect(scheduling).rejects.toThrow(/stopping/);
+
     await expect(system.schedule('subagent', payload)).rejects.toThrow(/stopping/);
-    expect(prepareCalls).toBe(1);
+    await expect(system.schedule('subagent', payload)).rejects.toThrow(/stopping/);
+    expect(prepareCalls).toBe(0);
     expect(executorStarts).toBe(0);
     expect(await fs.list('tasks/queues/pending', { includeDirs: false })).toEqual([]);
     expect(await handle.completion).toMatchObject({ work: 'quiesced', pending: [] });
@@ -243,7 +237,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     const start = vi.fn(async () => { throw new Error('executor must not start'); });
     const { system, fs, events } = await makeSystem({
       createFs: root => new MoveGateFs({ baseDir: root }),
-      execution: { start, open: vi.fn(), resume: vi.fn() },
+      execution: { start, open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     });
     await system.initialize();
     await scheduleRealTask(system, task);
@@ -300,7 +294,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
 
     const { system, fs } = await makeSystem({
       createFs: root => new FinallyGateFs({ baseDir: root }),
-      execution: { start, open: vi.fn(), resume: vi.fn() },
+      execution: { start, open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     });
     await startRealTask(system, task, start);
     completion.resolve(sourceOutcome(identity));
@@ -346,7 +340,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     const ref = makeRef(identity, completion.promise);
     const start = vi.fn(async () => ref);
     const { system } = await makeSystem({
-      execution: { start, open: vi.fn(), resume: vi.fn() },
+      execution: { start, open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     });
     await startRealTask(system, task, start);
 

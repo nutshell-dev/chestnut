@@ -5,7 +5,8 @@
  */
 
 import type { LLMOrchestrator } from '../../foundation/llm-orchestrator/index.js';
-import type { ToolRegistry } from '../../foundation/tools/index.js';
+import type { AgentAccessBinding, ToolRegistry } from '../../foundation/tools/index.js';
+import type { PermissionChecker } from '../../foundation/tool-protocol/index.js';
 import type { ContractYaml, ProgressData, VerificationResult, VerifierConfig, VerifierResult, SubtaskId, ArchiveDir } from './types.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -126,6 +127,8 @@ interface VerificationContractContext {
 }
 
 interface VerificationExecutionContext {
+  readonly access: AgentAccessBinding;
+  readonly permissionChecker: PermissionChecker;
   /** Synchronously transfer a complete background operation to the Contract owner. */
   holdVerificationBackground: HoldVerificationBackground;
   /** Report an operation-local failure without changing an already known verdict. */

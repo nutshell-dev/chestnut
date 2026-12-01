@@ -12,6 +12,7 @@ import type { FileSystem } from '../fs/index.js';
 import type { LLMOrchestrator } from '../llm-orchestrator/index.js';
 import type { ToolProfile } from '../tool-protocol/index.js';
 import type { ExecContext, FileState, ToolExecutionContext } from './types.js';
+import type { AgentAccessBinding } from './agent-access.js';
 import type { TraceId } from '../audit/index.js';
 import type { llmProviderProtocol } from '../llm-provider/index.js';
 type ToolUseId = llmProviderProtocol.ToolUseId;
@@ -40,6 +41,8 @@ interface ExecContextImplOptions {
   
   /** Tool profile for permission control */
   profile: ToolProfile;
+  /** Effective access; profile never substitutes for this binding. */
+  access: AgentAccessBinding;
   /** Caller-scoped execution capabilities, independent of LLM tool visibility. */
   execution?: ToolExecutionContext;
   
@@ -111,6 +114,8 @@ export function cloneExecContext(
   const clone = Object.create(proto);
   Object.assign(clone, ctx, overrides);
   clone.permissionChecker = ctx.permissionChecker;
+  // Cross-target rebinding changes resource capabilities, never caller identity/access.
+  clone.access = ctx.access;
   // phase 778: stopRequested 加 requestStop 委托回 parent ctx。
   // 否则 Object.assign 复制 primitive false 到 clone / mutator 写 clone storage /
   // runAgent 读原 ctx 仍 false / loop 不退。
@@ -140,6 +145,7 @@ export class ExecContextImpl implements ExecContext {
   workspaceDir: string;
   syncDir: string;
   profile: ToolProfile;
+  access: AgentAccessBinding;
   execution?: ToolExecutionContext;
   fs: FileSystem;
   fsFactory?: (baseDir: string) => FileSystem;
@@ -166,6 +172,7 @@ export class ExecContextImpl implements ExecContext {
     this.workspaceDir = options.workspaceDir;
     this.syncDir = options.syncDir;
     this.profile = options.profile;
+    this.access = options.access;
     this.execution = options.execution;
     this.fs = options.fs;
     this.fsFactory = options.fsFactory;

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * Phase 1459 — ExecContext ISP α-1 decomposition (P3 alpha minimum scope)
  *
@@ -46,6 +47,7 @@ describe('phase 1459 ExecContext ISP α-1 decomposition', () => {
     await fs.mkdir(tempDir, { recursive: true });
     const mockFs = new NodeFileSystem({ baseDir: tempDir });
     return new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw' as ExecContext['clawId'],
       clawDir: tempDir as ExecContext['clawDir'],
       clawsDir: path.join(tempDir, 'claws'),

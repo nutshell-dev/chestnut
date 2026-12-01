@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, it, expect, afterEach } from 'vitest';
 import { createExecTool } from '../../../src/foundation/command-tool/exec.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
@@ -29,6 +30,7 @@ describe('exec tool env injection', () => {
     const fs = new NodeFileSystem({ baseDir: dir });
     await fs.ensureDir('.');
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId,
       clawDir: dir,
       profile: 'full',

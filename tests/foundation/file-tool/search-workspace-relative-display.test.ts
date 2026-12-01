@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * Phase 776 — search workspace-relative display test
  * Phase 1422 — updated for unified segmented output (pattern / [Content matches]).
@@ -34,6 +35,7 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
 
     const mockFs = new NodeFileSystem({ baseDir: clawDir });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir: path.join(clawDir, 'clawspace'),
@@ -59,6 +61,7 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
 
     const mockFs = new NodeFileSystem({ baseDir: clawDir });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir: path.join(clawDir, 'clawspace'),
@@ -87,6 +90,7 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
 
     const mockFs = new NodeFileSystem({ baseDir: clawDir });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir: path.join(clawDir, 'clawspace'),
@@ -125,6 +129,7 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
 
     const mockFs = new NodeFileSystem({ baseDir: clawDir });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir: path.join(clawDir, 'clawspace'),
@@ -150,6 +155,7 @@ describe('search tool — workspace-relative display (phase 776 + 1422)', () => 
 
     const mockFs = new NodeFileSystem({ baseDir: clawDir });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir,

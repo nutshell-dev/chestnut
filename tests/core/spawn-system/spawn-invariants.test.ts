@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * spawn invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -39,6 +40,7 @@ describe('spawn-di-restrictions', () => {
       fs = new NodeFileSystem({ baseDir: tempDir });
       audit = makeAudit();
       baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -117,6 +119,7 @@ describe('phase 1479 Step B: spawn async schedule 不写 mainContextSnapshot', (
       execute: async () => ({ success: true, content: 'ok' }),
     });
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -142,8 +145,10 @@ describe('phase 1479 Step B: spawn async schedule 不写 mainContextSnapshot', (
     expect(task.executionInput.schema_version).toBe(1);
     const input = decodeSubagentInput(task.executionInput.input);
     expect(input).toMatchObject({
-      schema_version: 1,
+      schema_version: 2,
       kind: 'prepared_subagent_input',
+      inheritedAccess: ctx.access,
+      parentActorId: ctx.clawId,
       prompt: 'async task',
       toolProfile: 'subagent',
       budget: { timeoutMs: 12_345, maxSteps: 7 }, // time-fixture: bounded prepared-input payload assertion

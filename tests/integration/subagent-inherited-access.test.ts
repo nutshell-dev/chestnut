@@ -1,0 +1,709 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
+import {
+  fixedText,
+  fixedTool,
+  InheritedAccessFixture,
+  type ExecutionObservation,
+  type RootHandle,
+} from '../helpers/inherited-access-fixture.js';
+import { cloneExecContext } from '../../src/foundation/tools/context.js';
+import { createCanonicalToolManifest, decodeAgentAccessBinding } from '../../src/foundation/tools/index.js';
+import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { makeChestnutRoot } from '../../src/foundation/claw-identity/index.js';
+import { runSpawnSync } from '../../src/core/spawn-system/system.js';
+import { runShadow } from '../../src/core/shadow-system/system.js';
+import { spawnShadowSubagent } from '../../src/core/shadow-system/index.js';
+import { runRandomDream } from '../../src/core/memory/random-dream.js';
+import { createClawTopology } from '../../src/core/claw-topology/index.js';
+import {
+  createExecutionInputStore,
+  EXECUTION_LINK_FILE,
+  makeFullTaskId,
+  makeShortTaskId,
+  PersistentShortIdIndex,
+  type SubAgentTask,
+} from '../../src/core/async-task-system/index.js';
+import { consumeTaskExecution } from '../../src/core/async-task-system/execution-consumer.js';
+import { executeSubAgentTask } from '../../src/core/async-task-system/subagent-executor.js';
+import { recoverTasks } from '../../src/core/async-task-system/task-recovery.js';
+import { createInboxReader, createInboxWriter } from '../../src/foundation/messaging/index.js';
+import { scheduleRetro } from '../../src/core/evolution-system/retro-scheduler.js';
+import { runContractVerifier } from '../../src/core/contract/verifier-job.js';
+import { makeSubtaskId } from '../../src/core/contract/types.js';
+import {
+  createDefaultSubagentExecutionRunner,
+  prepareSubagentInput,
+  runSubagent,
+} from '../../src/core/subagent/index.js';
+import { makeContractYaml } from '../helpers/contract-yaml.js';
+import { completeSubtask } from '../helpers/contract-subtask.js';
+
+/**
+ * B–F2 already own the focused negative/codec matrix: V06 (E), V08–V11 (C/F1),
+ * V13/V15 (B/D), and V18 (C/F). Their assertions are intentionally not copied here.
+ * The per-write crash windows of V07/V12 remain in F1/F2; this file adds a real
+ * checkpoint successor plus the missing production creation/CLI/message ends.
+ */
+const fixtures: InheritedAccessFixture[] = [];
+
+afterEach(async () => {
+  await Promise.all(fixtures.splice(0).map(fixture => fixture.dispose()));
+  vi.restoreAllMocks();
+}, 60_000);
+
+async function createFixture(): Promise<InheritedAccessFixture> {
+  const fixture = await InheritedAccessFixture.create();
+  fixtures.push(fixture);
+  return fixture;
+}
+
+function shQuote(value: string): string {
+  return `'${value.replaceAll("'", `'"'"'`)}'`;
+}
+
+function expectInherited(observation: ExecutionObservation, root: RootHandle, parentActorId = root.ctx.clawId): void {
+  expect(observation.actorId).not.toBe(root.ctx.clawId);
+  expect(observation.parentActorId).toBe(parentActorId);
+  expect(observation.access).toEqual(root.access);
+  expect(observation.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+  expect(observation.outcome).toMatchObject({ kind: 'completed' });
+}
+
+function blockedAttemptId(resultDir: string): string {
+  const claim = JSON.parse(readFileSync(path.join(
+    resultDir, 'execution', 'attempts', '1', 'claim.json',
+  ), 'utf8')) as { attemptId: string };
+  return claim.attemptId;
+}
+
+function toolResults(observation: ExecutionObservation, toolName: string): string[] {
+  const document = JSON.parse(observation.messagesText) as unknown;
+  const messages = Array.isArray(document)
+    ? document
+    : (document as { messages?: unknown[] }).messages ?? [];
+  const toolUseIds = new Set<string>();
+  const results: string[] = [];
+  for (const message of messages) {
+    const content = (message as { content?: unknown }).content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content) {
+      if (typeof block !== 'object' || block === null) continue;
+      const value = block as { type?: string; name?: string; id?: string; tool_use_id?: string };
+      if (value.type === 'tool_use' && value.name === toolName && value.id) toolUseIds.add(value.id);
+      if (value.type === 'tool_result' && value.tool_use_id && toolUseIds.has(value.tool_use_id)) {
+        results.push(JSON.stringify(block));
+      }
+    }
+  }
+  return results;
+}
+
+function expectCliSuccess(root: RootHandle, probe: { outputPath: string; exitCodePath: string }, expected: string): void {
+  expect(
+    readFileSync(probe.exitCodePath, 'utf8'),
+    `${probe.exitCodePath}: ${readFileSync(probe.outputPath, 'utf8')}`,
+  ).toBe('0');
+  expect(readFileSync(probe.outputPath, 'utf8')).toContain(expected);
+  expect(root.clawDir).not.toContain('261129');
+}
+
+function shadowCompatibilityContext(root: RootHandle) {
+  return cloneExecContext(root.ctx, { currentToolUseId: 'toolu_phase2284_shadow_compat' });
+}
+
+function shadowSnapshot(root: RootHandle) {
+  return {
+    systemPrompt: 'Phase 2284 real parent snapshot',
+    tools: root.runtime.getToolsForLLM(),
+    messages: [],
+    manifestRevision: root.registry.getManifest?.().revision,
+  };
+}
+
+describe('Phase 2284 Step G real inherited-access creation chains', () => {
+  it('V01/V14/V16: Motion spawn/shadow runner, compat and async children reach the real CLI; async shadow is detached', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    await fixture.root('alpha');
+    const variants = ['spawn-runner', 'spawn-compat', 'spawn-async', 'shadow-runner', 'shadow-compat', 'shadow-async'] as const;
+    for (const variant of variants) {
+      const tag = `v01-${variant}`;
+      const probe = fixture.cliProbe(motion, tag, ['claw', 'list', '--summary']);
+      const final = variant.startsWith('shadow')
+        ? fixedTool('done', { result: `completed ${tag}` })
+        : fixedText(`completed ${tag}`);
+      fixture.network.script(tag, [fixedTool('exec', { command: probe.command }), final]);
+
+      if (variant === 'spawn-compat') {
+        const result = await runSpawnSync({
+          intent: `E2E:${tag}`, timeoutMs: 10_000, maxSteps: 4,
+          systemPrompt: 'Phase 2284 spawn compat', ctx: motion.ctx,
+        });
+        expect(result.success).toBe(true);
+      } else if (variant === 'shadow-compat') {
+        const result = await runShadow({
+          task: `E2E:${tag}`, timeoutMs: 10_000, maxSteps: 4,
+          ctx: shadowCompatibilityContext(motion), mainMessages: [], turnSnapshot: shadowSnapshot(motion),
+        });
+        expect(result.success).toBe(true);
+      } else if (variant === 'spawn-runner' || variant === 'spawn-async') {
+        const result = await fixture.invokeTool(motion, 'spawn', {
+          intent: `E2E:${tag}`, async: variant === 'spawn-async', timeoutMs: 10_000, maxSteps: 4,
+        });
+        expect(result.success).toBe(true);
+      } else {
+        await fixture.runRootTurn(motion, `root-${tag}`, fixedTool('shadow', {
+          task: `E2E:${tag}`, async: variant === 'shadow-async', timeoutMs: 10_000, maxSteps: 4,
+        }));
+      }
+
+      const observation = await fixture.observation(motion, tag);
+      expectInherited(observation, motion);
+      expect(existsSync(probe.exitCodePath), JSON.stringify({ observation, requests: fixture.network.requests }, null, 2)).toBe(true);
+      expectCliSuccess(motion, probe, 'alpha');
+      expect(readFileSync(probe.outputPath, 'utf8')).toContain('beta');
+    }
+  }, 90_000);
+
+  it('V02/V05: an ordinary child keeps peer access but not Motion access, while Motion broadcast returns real peer content', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const alpha = await fixture.root('alpha');
+    const needle = 'phase2284-broadcast-nonempty-needle';
+    writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), needle);
+
+    const ordinaryTag = 'v02-ordinary-boundary';
+    const peer = fixture.cliProbe(alpha, `${ordinaryTag}-peer`, ['claw', 'alpha', 'ps']);
+    const denied = fixture.cliProbe(alpha, `${ordinaryTag}-motion`, ['claw', 'motion', 'ps']);
+    fixture.network.script(ordinaryTag, [
+      fixedTool('exec', { command: peer.command }),
+      fixedTool('exec', { command: denied.command }),
+      fixedTool('search', { text: needle, claw: '*' }),
+      fixedText('ordinary boundary checks finished'),
+    ]);
+    expect((await fixture.invokeTool(alpha, 'spawn', {
+      intent: `E2E:${ordinaryTag}`, async: false, timeoutMs: 10_000, maxSteps: 6,
+    })).success).toBe(true);
+    const ordinary = await fixture.observation(alpha, ordinaryTag);
+    expectInherited(ordinary, alpha);
+    expect(readFileSync(peer.exitCodePath, 'utf8')).toBe('0');
+    expect(readFileSync(peer.outputPath, 'utf8')).toContain('No background exec tasks running.');
+    expect(readFileSync(denied.exitCodePath, 'utf8')).toBe('1');
+    expect(readFileSync(denied.outputPath, 'utf8')).toContain('motion access denied: caller=agent operation=read');
+    expect(toolResults(ordinary, 'search').join('\n')).toContain('broadcast is Motion-only');
+    expect(toolResults(ordinary, 'search').join('\n')).not.toContain('needle.txt');
+    expect(ordinary.access).not.toEqual(motion.access);
+
+    const motionTag = 'v05-motion-broadcast';
+    fixture.network.script(motionTag, [
+      fixedTool('search', { text: needle, claw: '*' }),
+      fixedText('motion broadcast finished'),
+    ]);
+    expect((await fixture.invokeTool(motion, 'spawn', {
+      intent: `E2E:${motionTag}`, async: false, timeoutMs: 10_000, maxSteps: 4,
+    })).success).toBe(true);
+    const broadcast = await fixture.observation(motion, motionTag);
+    expectInherited(broadcast, motion);
+    expect(toolResults(broadcast, 'search').join('\n')).toContain(needle);
+    expect(toolResults(broadcast, 'search').join('\n')).toContain('needle.txt');
+    expect(toolResults(broadcast, 'search').join('\n')).toContain('beta');
+  }, 60_000);
+
+  it('V03/V16: Motion and ordinary shadow → synchronous spawn preserve two actor levels and reject shadow recursion', async () => {
+    const fixture = await createFixture();
+    for (const id of ['motion', 'alpha'] as const) {
+      const root = await fixture.root(id);
+      const parentTag = `v03-${id}-shadow`;
+      const childTag = `v03-${id}-spawn`;
+      const probe = fixture.cliProbe(root, childTag, id === 'motion'
+        ? ['claw', 'list', '--summary']
+        : ['claw', 'alpha', 'ps']);
+      fixture.network.script(childTag, [fixedTool('exec', { command: probe.command }), fixedText(`nested ${id} finished`)]);
+      fixture.network.script(parentTag, [
+        fixedTool('shadow', { task: 'recursive shadow must be rejected' }),
+        fixedTool('spawn', { intent: `E2E:${childTag}`, async: false, timeoutMs: 10_000, maxSteps: 4 }),
+        fixedTool('done', { result: `nested shadow ${id} finished` }),
+      ]);
+      await fixture.runRootTurn(root, `root-${parentTag}`, fixedTool('shadow', {
+        task: `E2E:${parentTag}`, async: false, timeoutMs: 15_000, maxSteps: 6,
+      }));
+
+      const parent = await fixture.observation(root, parentTag);
+      const child = await fixture.observation(root, childTag);
+      expectInherited(parent, root);
+      expectInherited(child, root, parent.actorId);
+      expect(child.parentActorId).toBe(parent.actorId);
+      expect(child.actorId).not.toBe(parent.actorId);
+      expect(toolResults(parent, 'shadow').join('\n')).toContain(
+        'shadow is not callable from within a shadow (no recursion).',
+      );
+      expect((await fixture.observations(root)).filter(item => JSON.stringify(item.input).includes(`E2E:${parentTag}`))).toHaveLength(1);
+      expectCliSuccess(root, probe, id === 'motion' ? 'alpha' : 'No background exec tasks running.');
+    }
+  }, 90_000);
+
+  it('V04: real child file reads/writes follow the same allowed, system-file, traversal and symlink boundaries as the parent checker', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const tag = 'v04-file-boundaries';
+    const outside = path.join(fixture.workspace, 'outside');
+    mkdirSync(outside, { recursive: true });
+    writeFileSync(path.join(motion.clawDir, 'AGENTS.md'), 'read-only system sentinel');
+    symlinkSync(outside, path.join(motion.clawDir, 'clawspace', 'escape-link'), 'dir');
+    fixture.network.script(tag, [
+      fixedTool('write', { path: 'allowed.txt', content: 'allowed child content' }),
+      fixedTool('read', { path: 'allowed.txt' }),
+      fixedTool('write', { path: '../AGENTS.md', content: 'must not replace system file' }),
+      fixedTool('write', { path: '../../outside.txt', content: 'must not escape' }),
+      fixedTool('write', { path: 'escape-link/escape.txt', content: 'must not follow symlink' }),
+      fixedText('file boundary probes finished'),
+    ]);
+    expect((await fixture.invokeTool(motion, 'spawn', {
+      intent: `E2E:${tag}`, async: false, timeoutMs: 10_000, maxSteps: 8,
+    })).success).toBe(true);
+    const observation = await fixture.observation(motion, tag);
+    expectInherited(observation, motion);
+
+    const allowed = path.join(motion.clawDir, 'clawspace', 'allowed.txt');
+    expect(readFileSync(allowed, 'utf8')).toBe('allowed child content');
+    expect(toolResults(observation, 'read').join('\n')).toContain('allowed child content');
+    expect(readFileSync(path.join(motion.clawDir, 'AGENTS.md'), 'utf8')).toBe('read-only system sentinel');
+    expect(existsSync(path.join(fixture.workspace, 'outside.txt'))).toBe(false);
+    expect(existsSync(path.join(outside, 'escape.txt'))).toBe(false);
+    expect(() => motion.ctx.permissionChecker!.checkWrite(allowed)).not.toThrow();
+    expect(() => motion.ctx.permissionChecker!.checkWrite(path.join(motion.clawDir, 'AGENTS.md'))).toThrow();
+    expect(() => motion.ctx.permissionChecker!.checkWrite(path.join(outside, 'escape.txt'))).toThrow();
+    expect(observation.messagesText).toContain('Path escapes claw root');
+  }, 60_000);
+
+
+  it('V16: detached shadow survives parent cancellation while synchronous cancel and timeout still interrupt the child', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const detachedTag = 'v16-detached-shadow';
+    const detachedProbe = fixture.cliProbe(motion, detachedTag, ['claw', 'list', '--summary']);
+    fixture.network.script(detachedTag, [
+      fixedTool('exec', { command: detachedProbe.command }),
+      fixedTool('done', { result: 'detached shadow completed' }),
+    ]);
+    const detachedController = new AbortController();
+    const detachedCtx = cloneExecContext(motion.ctx, { signal: detachedController.signal });
+    const accepted = await spawnShadowSubagent({
+      task: `E2E:${detachedTag}`, mainMessages: [], ctx: detachedCtx, taskSystem: motion.taskSystem,
+      systemPrompt: 'Phase 2284 detached parent', toolsForLLM: motion.runtime.getToolsForLLM(),
+      manifestRevision: motion.registry.getManifest?.().revision,
+      timeoutMs: 10_000, maxSteps: 4,
+    });
+    if (!('taskId' in accepted)) throw new Error(`detached shadow was not accepted: ${JSON.stringify(accepted)}`);
+    detachedController.abort({ type: 'phase2284_parent_finished' });
+    const detached = await fixture.observation(motion, detachedTag);
+    expectInherited(detached, motion);
+    expectCliSuccess(motion, detachedProbe, 'alpha');
+
+    const cancelTag = 'v16-sync-cancel';
+    const marker = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${cancelTag}.started`);
+    const release = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${cancelTag}.release`);
+    mkdirSync(path.dirname(marker), { recursive: true });
+    fixture.network.script(cancelTag, [
+      fixedTool('exec', { command: `touch ${shQuote(marker)}; while [ ! -f ${shQuote(release)} ]; do sleep 0.05; done` }),
+      fixedText('cancelled response must not win'),
+    ]);
+    const cancelController = new AbortController();
+    const cancelling = fixture.invokeTool(motion, 'spawn', {
+      intent: `E2E:${cancelTag}`, async: false, timeoutMs: 10_000, maxSteps: 4,
+    }, cloneExecContext(motion.ctx, { signal: cancelController.signal }));
+    await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
+    cancelController.abort({ type: 'phase2284_sync_cancel' });
+    writeFileSync(release, 'release test shell');
+    expect((await cancelling).success).toBe(false);
+    const cancelled = await fixture.observation(motion, cancelTag);
+    expect(cancelled.access).toEqual(motion.access);
+    expect(cancelled.outcome).toMatchObject({ kind: 'interrupted' });
+
+    const timeoutTag = 'v16-sync-timeout';
+    fixture.network.script(timeoutTag, [
+      fixedTool('exec', { command: 'sleep 5' }),
+      fixedText('timed out response must not win'),
+    ]);
+    const timedOutResult = await fixture.invokeTool(motion, 'spawn', {
+      intent: `E2E:${timeoutTag}`, async: false, timeoutMs: 500, maxSteps: 4,
+    });
+    expect(timedOutResult.success).toBe(false);
+    const timedOut = await fixture.observation(motion, timeoutTag);
+    expect(timedOut.access).toEqual(motion.access);
+    expect(timedOut.outcome).toMatchObject({ kind: 'interrupted' });
+  }, 60_000);
+
+  it('V07: a real checkpoint resumes through ATS intent with the original digest/access, one successor attempt and no completed-tool replay', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const tag = 'v07-real-checkpoint-recovery';
+    const firstToolOutput = fixture.evidencePath(`${tag}-first.txt`);
+    const successorToolOutput = fixture.evidencePath(`${tag}-successor.txt`);
+    fixture.network.script(tag, [
+      fixedTool('exec', { command: `printf 'first\\n' >> ${shQuote(firstToolOutput)}` }),
+      fixedText('source execution completed after committing its checkpoint'),
+      fixedTool('exec', { command: `printf 'successor\\n' >> ${shQuote(successorToolOutput)}` }),
+      fixedText('recovery successor completed'),
+    ]);
+
+    // Produce checkpoint/conversation bytes with a complete real SubAgent execution.
+    // Only those non-terminal progress artifacts seed the independent recovery task;
+    // no outcome, binding, contract or tool result is handwritten into that task.
+    const sourceResultDir = path.join(motion.clawDir, 'tasks', 'sync', 'subagent', `${tag}-source`);
+    // Direct SubAgent runs must use the base registry. The root runtime registry
+    // intentionally binds the parent-only async exec override.
+    const subagentRegistry = motion.ctx.baseRegistry ?? motion.registry;
+    await runSubagent({
+      agentId: `${tag}-source`,
+      parentActorId: motion.ctx.clawId,
+      boundAccess: motion.access,
+      permissionChecker: motion.ctx.permissionChecker!,
+      clawDir: motion.clawDir,
+      fs: motion.ctx.fs,
+      llm: motion.ctx.llm!,
+      registry: subagentRegistry,
+      prompt: `E2E:${tag}`,
+      systemPrompt: 'Phase 2284 real recovery source',
+      resultDir: sourceResultDir,
+      syncDir: motion.ctx.syncDir,
+      timeoutMs: 10_000,
+      maxSteps: 4,
+    });
+    expect(fixture.network.callCount(tag)).toBe(2);
+    expect(readFileSync(firstToolOutput, 'utf8')).toBe('first\n');
+    expect(existsSync(successorToolOutput)).toBe(false);
+
+    // Stop the live dispatcher before driving the independent on-disk recovery owner.
+    await motion.taskSystem.shutdown(1);
+    const id = randomUUID();
+    const task: SubAgentTask = {
+      kind: 'subagent',
+      id: makeFullTaskId(id),
+      shortId: makeShortTaskId(id.slice(0, 8)),
+      intent: `E2E:${tag}`,
+      timeoutMs: 20_000,
+      maxSteps: 4,
+      parentClawId: motion.ctx.clawId,
+      createdAt: new Date().toISOString(),
+      executionInput: {
+        schema_version: 1,
+        input: prepareSubagentInput({
+          inheritedAccess: motion.ctx.access,
+          parentActorId: motion.ctx.clawId,
+          prompt: `E2E:${tag}`,
+          systemPrompt: 'Phase 2284 real recovery source',
+          tools: { manifest: createCanonicalToolManifest(subagentRegistry.getAll()) },
+          toolProfile: 'subagent',
+          budget: { timeoutMs: 20_000, maxSteps: 4 },
+        }),
+      },
+    };
+    const resultDir = `tasks/queues/results/${task.id}`;
+    const absoluteResultDir = path.join(motion.clawDir, resultDir);
+    mkdirSync(absoluteResultDir, { recursive: true });
+    cpSync(path.join(sourceResultDir, 'messages.json'), path.join(absoluteResultDir, 'messages.json'));
+    cpSync(path.join(sourceResultDir, 'recovery'), path.join(absoluteResultDir, 'recovery'), { recursive: true });
+    const runningPath = path.join(motion.clawDir, 'tasks', 'queues', 'running', `${task.id}.json`);
+    writeFileSync(runningPath, JSON.stringify(task, null, 2));
+
+    const runner = (access = motion.access) => createDefaultSubagentExecutionRunner({
+      clawDir: motion.clawDir,
+      syncDir: motion.ctx.syncDir,
+      fs: motion.ctx.fs,
+      llm: motion.ctx.llm!,
+      registry: subagentRegistry,
+      boundAccess: access,
+      permissionChecker: motion.ctx.permissionChecker!,
+    });
+    const moveDone = vi.fn();
+    const moveFailed = vi.fn();
+    await executeSubAgentTask(task, new AbortController().signal, {
+      fs: motion.ctx.fs,
+      auditWriter: motion.instances.auditWriter,
+      postProcessors: new Map(),
+      moveTaskToDone: moveDone,
+      moveTaskToFailed: moveFailed,
+      execution: runner(decodeAgentAccessBinding({ ...motion.access, scope: 'c'.repeat(64) })),
+      inputStore: createExecutionInputStore(motion.ctx.fs),
+      deliverySink: { deliver: vi.fn() },
+    });
+    expect(moveDone).not.toHaveBeenCalled();
+    expect(moveFailed).not.toHaveBeenCalled();
+    expect(fixture.network.callCount(tag)).toBe(2);
+    const inputPath = path.join(absoluteResultDir, 'execution', 'input.json');
+    const before = JSON.parse(readFileSync(inputPath, 'utf8')) as { inputDigest: string; input: unknown };
+    expect(before.inputDigest).toMatch(/^[a-f0-9]{64}$/);
+
+    const restored = runner();
+    const resume = vi.spyOn(restored, 'resume');
+    await recoverTasks({
+      fs: motion.ctx.fs,
+      auditWriter: motion.instances.auditWriter,
+      execution: restored,
+    });
+    expect(resume).not.toHaveBeenCalled();
+    expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'pending', `${task.id}.json`))).toBe(true);
+    expect(existsSync(runningPath)).toBe(false);
+    const outcome = await consumeTaskExecution(task, new AbortController().signal, {
+      fs: motion.ctx.fs,
+      execution: restored,
+      inputStore: createExecutionInputStore(motion.ctx.fs),
+    });
+    expect(outcome).toMatchObject({ sourceIsError: false, content: 'recovery successor completed' });
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(fixture.network.callCount(tag)).toBe(4);
+    expect(readFileSync(firstToolOutput, 'utf8')).toBe('first\n');
+    expect(readFileSync(successorToolOutput, 'utf8')).toBe('successor\n');
+    const after = JSON.parse(readFileSync(inputPath, 'utf8')) as { inputDigest: string; input: { inheritedAccess: unknown } };
+    expect(after.inputDigest).toBe(before.inputDigest);
+    expect(after.input).toEqual(before.input);
+    expect(after.input.inheritedAccess).toEqual(motion.access);
+    const link = JSON.parse(readFileSync(path.join(absoluteResultDir, EXECUTION_LINK_FILE), 'utf8')) as { attemptId: string };
+    expect(link.attemptId).not.toBe(blockedAttemptId(absoluteResultDir));
+    expect(JSON.parse(readFileSync(path.join(
+      absoluteResultDir, 'execution', 'attempts', '2', 'claim.json',
+    ), 'utf8'))).toMatchObject({
+      startBasis: { kind: 'resume', previousAttemptId: blockedAttemptId(absoluteResultDir) },
+      deadlineAtMs: Date.parse(task.createdAt) + task.timeoutMs,
+    });
+  }, 60_000);
+
+  it('V17: Memory dream and Evolution retro persist the Motion binding; Contract verifier executes a real readonly tool with the ordinary binding', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const alpha = await fixture.root('alpha');
+    const dreamTag = 'v17-memory-dream';
+    const dreamContract = makeContractYaml({
+      id: dreamTag,
+      title: `E2E:${dreamTag}`,
+      goal: 'Produce a real archived source for RandomDream',
+      subtasks: [{ id: 'task-1', description: 'complete before dream' }],
+      verification: [],
+    });
+    const dreamContractId = await alpha.contractManager.create(dreamContract);
+    await completeSubtask(alpha.contractManager, {
+      contractId: dreamContractId, subtaskId: makeSubtaskId('task-1'), evidence: 'dream source completed',
+    });
+    await vi.waitFor(() => expect(existsSync(path.join(
+      alpha.clawDir, 'contract', 'archive', 'completed', dreamContractId,
+    ))).toBe(true));
+
+    const motionFs = new NodeFileSystem({ baseDir: motion.clawDir });
+    const chestnutFs = new NodeFileSystem({ baseDir: fixture.chestnutRoot });
+    const topology = createClawTopology({
+      fs: chestnutFs,
+      chestnutRoot: makeChestnutRoot(fixture.chestnutRoot),
+      motionDir: 'motion',
+      sink: motion.instances.auditWriter,
+    });
+    fixture.network.script(dreamTag, [fixedText('No parseable dream output; declaration execution is sufficient.')]);
+    await runRandomDream({
+      clawTopology: topology,
+      motionDir: motion.clawDir,
+      taskSystem: motion.taskSystem,
+      prepareSubagentInput: declaration => fixture.prepareRootInput(motion, declaration),
+      fs: chestnutFs,
+      motionFs,
+      audit: motion.instances.auditWriter,
+      pulseIntervalMs: 10,
+      subagentTimeoutMs: 10_000,
+      subagentMaxSteps: 2,
+      notifyMotion: message => createInboxWriter(
+        motionFs, motion.clawDir, motion.instances.auditWriter,
+      ).write(message),
+      shortIdIndex: new PersistentShortIdIndex(motionFs),
+    });
+    const dream = await fixture.observation(motion, dreamTag);
+    expectInherited(dream, motion);
+    expect(dream.input.toolProfile).toBe('subagent');
+
+    const retroTag = 'v17-evolution-retro';
+    fixture.network.script(retroTag, [fixedText('retro declaration completed')]);
+    await scheduleRetro({
+      targetClaw: 'alpha',
+      contractId: dreamContractId,
+      contractYaml: `title: E2E:${retroTag}\ngoal: real retrospective declaration`,
+      motionFs,
+      motionAudit: motion.instances.auditWriter,
+      motionBaseDir: motion.clawDir,
+      audit: motion.instances.auditWriter,
+      retroSubagentTimeoutMs: 10_000,
+      taskSystem: motion.taskSystem,
+      prepareSubagentInput: declaration => fixture.prepareRootInput(motion, declaration),
+    });
+    const retro = await fixture.observation(motion, retroTag);
+    expectInherited(retro, motion);
+    expect(retro.input.toolProfile).toBe('subagent');
+
+    const verifierTag = 'v17-contract-verifier';
+    const verifierContractId = await alpha.contractManager.create(makeContractYaml({
+      title: 'Phase 2284 verifier source',
+      goal: 'Verify through a real readonly tool',
+      subtasks: [{ id: 'task-1', description: 'verifier reads progress' }],
+      verification: [],
+    }));
+    fixture.network.script(verifierTag, [
+      fixedTool('read', { path: `../contract/active/${verifierContractId}/progress.json` }),
+      fixedTool('done', { result: JSON.stringify({ passed: true, reason: 'real readonly evidence read' }) }),
+    ]);
+    const verdict = await runContractVerifier({
+      access: alpha.access,
+      permissionChecker: alpha.ctx.permissionChecker!,
+      agentId: 'verifier-phase2284-v17',
+      clawId: 'alpha',
+      clawDir: alpha.clawDir,
+      contractId: verifierContractId,
+      fs: alpha.ctx.fs,
+      llm: alpha.ctx.llm!,
+      audit: alpha.instances.auditWriter,
+      prompt: `E2E:${verifierTag}`,
+      toolRegistry: alpha.registry,
+      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      maxSteps: 4,
+    });
+    expect(verdict).toMatchObject({ passed: true, structured: { reason: 'real readonly evidence read' } });
+    const verifier = await fixture.observation(alpha, verifierTag);
+    expectInherited(verifier, alpha);
+    expect(verifier.input.toolProfile).toBe('readonly');
+    expect(verifier.input.execution).toMatchObject({ callerKind: 'contract_verifier', allowShadow: false, allowSummon: false });
+    expect(toolResults(verifier, 'read').join('\n')).toContain('subtasks');
+  }, 90_000);
+
+  it('V19: Summon → Shadow → ATS → SubAgent → CommandTool → real CLI creates the claimed legal contract', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    await fixture.root('alpha');
+    const rootTag = 'v19-summon-root';
+    const childTag = 'v19-summon-child';
+    const contractId = 'phase2284-summon-contract';
+    const source = path.join(motion.clawDir, 'clawspace', 'summon-contract.yaml');
+    const { dump } = await import('js-yaml');
+    writeFileSync(source, dump(makeContractYaml({
+      id: contractId,
+      title: 'Phase 2284 real Summon contract',
+      goal: 'Created only by the production CLI action',
+      subtasks: [{ id: 'task-1', description: 'real summoned work' }],
+      verification: [],
+    })));
+    const list = fixture.cliProbe(motion, `${childTag}-list`, ['claw', 'list', '--summary']);
+    const create = fixture.cliProbe(motion, `${childTag}-create`, [
+      'contract', 'create', '--claw', 'alpha', '--file', source,
+    ]);
+    fixture.network.script(childTag, [
+      fixedTool('exec', { command: list.command }),
+      fixedTool('exec', { command: create.command }),
+      fixedTool('done', { result: `created ${contractId}` }),
+    ]);
+    await fixture.runRootTurn(motion, rootTag, fixedTool('summon', {
+      goal: `E2E:${childTag} create contract ${contractId} for alpha`,
+    }));
+    const summoned = await fixture.observation(motion, childTag);
+    expectInherited(summoned, motion);
+    expect(readFileSync(list.exitCodePath, 'utf8')).toBe('0');
+    expect(readFileSync(list.outputPath, 'utf8')).toContain('alpha');
+    expect(readFileSync(create.exitCodePath, 'utf8'), readFileSync(create.outputPath, 'utf8')).toBe('0');
+    expect(readFileSync(create.outputPath, 'utf8')).toContain(`Contract created: ${contractId} for claw alpha`);
+
+    const contractPath = path.join(
+      fixture.chestnutRoot, 'claws', 'alpha', 'contract', 'active', contractId, 'contract.yaml',
+    );
+    expect(existsSync(contractPath)).toBe(true);
+    const claimPath = path.join(fixture.chestnutRoot, 'summons', summoned.actorId, 'creation-claim.json');
+    expect(JSON.parse(readFileSync(claimPath, 'utf8'))).toMatchObject({
+      summonId: summoned.actorId, targetExecutorId: 'alpha', contractId,
+    });
+    await vi.waitFor(() => expect(existsSync(path.join(
+      motion.clawDir, 'tasks', 'queues', 'done', `${summoned.actorId}.json`,
+    ))).toBe(true));
+    expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${summoned.actorId}.json`))).toBe(false);
+  }, 60_000);
+
+
+  it('V10/V12/V20: accepted Summon scope mismatch blocks before LLM, reaches real CLI status and parent inbox without terminal settlement or post-processing', async () => {
+    const fixture = await createFixture();
+    const motion = await fixture.root('motion');
+    const gateTag = 'v20-dispatch-gate';
+    const started = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${gateTag}.started`);
+    const release = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${gateTag}.release`);
+    mkdirSync(path.dirname(started), { recursive: true });
+    fixture.network.script(gateTag, [
+      fixedTool('exec', { command: `touch ${shQuote(started)}; while [ ! -f ${shQuote(release)} ]; do sleep 0.05; done` }),
+      fixedText('dispatch gate released'),
+    ]);
+    expect((await fixture.invokeTool(motion, 'spawn', {
+      intent: `E2E:${gateTag}`, async: true, timeoutMs: 15_000, maxSteps: 4,
+    })).success).toBe(true);
+    await vi.waitFor(() => expect(existsSync(started)).toBe(true));
+
+    const blockedTag = 'v20-accepted-summon-blocked';
+    await fixture.runRootTurn(motion, 'v20-summon-root', fixedTool('summon', { goal: `E2E:${blockedTag}` }));
+    const pendingDir = path.join(motion.clawDir, 'tasks', 'queues', 'pending');
+    const pendingName = readdirSync(pendingDir).find(name => {
+      if (!name.endsWith('.json')) return false;
+      return readFileSync(path.join(pendingDir, name), 'utf8').includes(`E2E:${blockedTag}`);
+    });
+    expect(pendingName).toBeDefined();
+    const pendingPath = path.join(pendingDir, pendingName!);
+    const originalBytes = readFileSync(pendingPath, 'utf8');
+    const evidencePath = path.join(motion.clawDir, 'tasks', 'sync', 'exec', `${blockedTag}.original-task.json`);
+    writeFileSync(evidencePath, originalBytes);
+    const pendingTask = JSON.parse(originalBytes) as {
+      postProcessor?: string;
+      executionInput: { input: { inheritedAccess: { scope: string } } };
+    };
+    expect(pendingTask.postProcessor).toBe('summon-contract-extract');
+    pendingTask.executionInput.input.inheritedAccess.scope = 'f'.repeat(64);
+    writeFileSync(pendingPath, JSON.stringify(pendingTask, null, 2));
+    expect(readFileSync(evidencePath, 'utf8')).toBe(originalBytes);
+    writeFileSync(release, 'release dispatch gate');
+
+    const blocked = await fixture.observation(motion, blockedTag);
+    expect(blocked.outcome).toMatchObject({
+      kind: 'failed',
+      recovery: 'execution_context',
+      cause: { code: 'scope_mismatch', stage: 'input_admission' },
+    });
+    expect(blocked.access.scope).toBe('f'.repeat(64));
+    expect(fixture.network.callCount(blockedTag)).toBe(0);
+    expect(readFileSync(evidencePath, 'utf8')).toBe(originalBytes);
+    expect(existsSync(path.join(blocked.resultPath, 'post-process-input.json'))).toBe(false);
+    expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'done', `${blocked.actorId}.json`))).toBe(false);
+    expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${blocked.actorId}.json`))).toBe(false);
+    expect(existsSync(path.join(motion.clawDir, 'tasks', 'queues', 'running', `${blocked.actorId}.json`))).toBe(true);
+
+    const noticePath = path.join(blocked.resultPath, 'execution-context-notice.json');
+    await vi.waitFor(() => expect(JSON.parse(readFileSync(noticePath, 'utf8'))).toMatchObject({
+      code: 'scope_mismatch', receipt: { kind: 'accepted' },
+    }));
+    const reader = createInboxReader(
+      new NodeFileSystem({ baseDir: motion.clawDir }), motion.instances.auditWriter, '.',
+    );
+    expect(await reader.init()).toMatchObject({ kind: 'ready' });
+    const inbox = await reader.drainAndDeliver();
+    expect(inbox.kind).toBe('complete');
+    if (inbox.kind !== 'complete') throw new Error('blocked notice inbox was not readable');
+    const messages = inbox.entries.map(entry => entry.message);
+    const notice = messages.find(message => message.metadata?.taskId === blocked.actorId);
+    expect(notice).toMatchObject({
+      type: 'task_execution_blocked', from: 'system', to: 'motion', content: blocked.outcome!.content,
+      metadata: { status: 'blocked', attemptId: expect.any(String), evidenceRef: expect.any(String) },
+    });
+    expect(messages.some(message => message.type === 'task_result' && message.metadata?.taskId === blocked.actorId)).toBe(false);
+
+    const cli = await fixture.realCli(['subagent', 'list', '--claw', 'motion', '--json']);
+    expect(cli.status, `${cli.stdout}\n${cli.stderr}`).toBe(0);
+    const projected = JSON.parse(cli.stdout) as {
+      entries: Array<Record<string, unknown> & { identity?: { runId?: string } }>;
+    };
+    const entry = projected.entries.find(candidate => candidate.identity?.runId === blocked.actorId);
+    expect(entry).toMatchObject({
+      status: 'blocked', state: 'settled', blockedReason: blocked.outcome!.content,
+      evidenceRef: blocked.outcome!.evidenceRef,
+      outcome: { recovery: 'execution_context', cause: { code: 'scope_mismatch' } },
+    });
+  }, 60_000);
+});

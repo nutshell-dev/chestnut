@@ -1,4 +1,5 @@
 import type { AtomicWriteResult, FileEntry, FileSystem } from '../../src/foundation/fs/index.js';
+export { makeTestAgentAccess as makeSubagentRunAccess } from './agent-access.js';
 
 /** Minimal in-memory FileSystem for runSubagent tests, including no-replace claims. */
 let nextMemoryFsId = 0;

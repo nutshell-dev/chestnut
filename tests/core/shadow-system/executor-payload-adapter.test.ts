@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 2248 G4: Shadow owns conversion of legacy payloads to explicit input.
  * The former Assembly runtime payload-adapter path is intentionally not retained.
@@ -29,6 +30,8 @@ describe('Shadow explicit execution input (phase 2248 G4)', () => {
     tempDir = await createTempDir();
     const audit = makeAudit();
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'parent-claw',
       clawDir: tempDir,
       profile: 'full',
@@ -61,8 +64,10 @@ describe('Shadow explicit execution input (phase 2248 G4)', () => {
     const input = prepareShadowInput(payload);
 
     expect(input).toMatchObject({
-      schema_version: 1,
+      schema_version: 2,
       kind: 'prepared_subagent_input',
+      inheritedAccess: ctx.access,
+      parentActorId: ctx.clawId,
       prompt: '',
       systemPrompt: { kind: 'text', text: payload.systemPrompt },
       toolProfile: 'full',
@@ -84,7 +89,7 @@ describe('Shadow explicit execution input (phase 2248 G4)', () => {
   });
 
   it('decodes only its own valid legacy payload and never defaults unknown shapes', () => {
-    const payload = legacyPayload();
+    const { inheritedAccess: _inheritedAccess, parentActorId: _parentActorId, ...payload } = legacyPayload();
     expect(decodeLegacyShadowPayload(payload)).toMatchObject({ kind: 'decoded', value: payload });
     expect(decodeLegacyShadowPayload(undefined)).toEqual({ kind: 'not_applicable' });
     expect(decodeLegacyShadowPayload({ owner: 'another-system' })).toEqual({ kind: 'not_applicable' });
@@ -95,8 +100,9 @@ describe('Shadow explicit execution input (phase 2248 G4)', () => {
 
   it('keeps a source manifest conflict visible instead of rebuilding under its revision', () => {
     const payload = { ...legacyPayload(), manifestRevision: '0'.repeat(64) };
+    const { inheritedAccess: _inheritedAccess, parentActorId: _parentActorId, ...historicalPayload } = payload;
     expect(() => prepareShadowInput(payload)).toThrow(/shadow manifest revision mismatch/);
-    expect(decodeLegacyShadowPayload(payload)).toMatchObject({
+    expect(decodeLegacyShadowPayload(historicalPayload)).toMatchObject({
       kind: 'invalid',
       reason: expect.stringMatching(/manifest revision mismatch/),
     });

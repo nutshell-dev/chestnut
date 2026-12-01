@@ -95,7 +95,7 @@ describe('Phase 2248 Step J CLI execution status', () => {
     expect(entries).toHaveLength(1);
     expect(entries[0]).toMatchObject({
       id,
-      status: state,
+      status: state === 'recovery_required' ? 'unavailable' : state,
       source: 'execution',
       state,
       sequence,
@@ -103,6 +103,27 @@ describe('Phase 2248 Step J CLI execution status', () => {
       degraded: [],
     });
     if (state !== 'running') expect(entries[0].reason).toEqual({ kind: 'test' });
+  });
+
+  it('projects a durable execution-context outcome as blocked with owner evidence', async () => {
+    const { writer } = await createExecution('spawn-blocked');
+    await writer.settle({
+      kind: 'failed',
+      content: 'Subagent recovery is blocked because the system could not restore its inherited permissions. Its recorded progress has been preserved.',
+      evidenceRef: 'tasks/sync/spawn/spawn-blocked/execution/attempts/1/outcome.json',
+      cause: { name: 'SubagentAccessBindingError', code: 'missing_binding', stage: 'input_admission' },
+      recovery: 'execution_context',
+    });
+
+    const [entry] = await scan();
+    expect(entry).toMatchObject({
+      status: 'blocked',
+      source: 'execution',
+      state: 'settled',
+      blockedReason: 'Subagent recovery is blocked because the system could not restore its inherited permissions. Its recorded progress has been preserved.',
+      evidenceRef: 'tasks/sync/spawn/spawn-blocked/execution/attempts/1/outcome.json',
+      outcome: { recovery: 'execution_context', cause: { code: 'missing_binding' } },
+    });
   });
 
   it('projects a settled outcome and retains its persistence, degradation and original failure', async () => {
@@ -151,6 +172,17 @@ describe('Phase 2248 Step J CLI execution status', () => {
     expect(entry).toMatchObject({ status: 'completed', source: 'legacy' });
     expect(entry.identity).toBeUndefined();
     expect(entry.sequence).toBeUndefined();
+  });
+
+  it('keeps unfinished legacy work unavailable without inventing a blocked attempt', async () => {
+    const resultDir = path.join(TASKS_SYNC_SPAWN_DIR, 'spawn-legacy-unfinished');
+    await clawFs.writeAtomic(path.join(resultDir, 'stream.jsonl'), '{"type":"turn_start"}\n');
+
+    const [entry] = await scan();
+    expect(entry).toMatchObject({ status: 'unavailable', source: 'legacy' });
+    expect(entry.identity).toBeUndefined();
+    expect(entry.blockedReason).toBeUndefined();
+    expect(entry.evidenceRef).toBeUndefined();
   });
 
   it('reports corrupt execution records as error instead of missing or completed', async () => {

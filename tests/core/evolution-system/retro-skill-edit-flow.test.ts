@@ -39,6 +39,15 @@ import { makeAudit } from '../../helpers/audit.js';
 import { readSkillEditWorkspace } from '../../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
+import { Command } from 'commander';
+import { captureCliCallerIdentity, registerMotionCliGuard } from '../../../src/cli/motion-cli-guard.js';
+import {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+  encodeAgentInvocation,
+} from '../../../src/foundation/command-tool/index.js';
+import { describeAgentExecutionAccess } from '../../../src/assembly/index.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -58,8 +67,11 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
   let tmpDir: string;
   let savedRoot: string | undefined;
   let savedTaskEnv: string | undefined;
+  let savedCallerEnv: string | undefined;
+  let savedInvocationEnv: string | undefined;
 
   const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const motionDir = () => path.join(tmpDir, '.chestnut', 'motion');
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
   const workspacesDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', '.dispatch-workspaces');
   const versionStateDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', '.dispatch-version-state');
@@ -68,17 +80,41 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     tmpDir = await createTrackedTempDir('retro edit \'flow-');
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    savedCallerEnv = process.env.CHESTNUT_CALLER_AGENT_ID;
+    savedInvocationEnv = process.env.CHESTNUT_AGENT_INVOCATION;
     process.env.CHESTNUT_ROOT = tmpDir;
     delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    delete process.env.CHESTNUT_AGENT_INVOCATION;
+    fsSync.mkdirSync(motionDir(), { recursive: true });
+    registerMotionCliGuard(new Command(), { describeAccess: () => motionAccess() });
+    captureCliCallerIdentity();
   });
 
   afterEach(async () => {
+    delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    delete process.env.CHESTNUT_AGENT_INVOCATION;
+    captureCliCallerIdentity();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
     else process.env.CHESTNUT_ROOT = savedRoot;
     if (savedTaskEnv === undefined) delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
     else process.env.CHESTNUT_SUBAGENT_TASK_ID = savedTaskEnv;
+    if (savedCallerEnv === undefined) delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    else process.env.CHESTNUT_CALLER_AGENT_ID = savedCallerEnv;
+    if (savedInvocationEnv === undefined) delete process.env.CHESTNUT_AGENT_INVOCATION;
+    else process.env.CHESTNUT_AGENT_INVOCATION = savedInvocationEnv;
     await cleanupTempDir(tmpDir);
   });
+
+  function motionAccess() {
+    return describeAgentExecutionAccess({
+      chestnutRoot: path.join(tmpDir, '.chestnut'),
+      clawId: 'motion',
+      clawDir: motionDir(),
+      fs: new NodeFileSystem({ baseDir: path.join(tmpDir, '.chestnut') }),
+    });
+  }
 
   async function makeVersions(): Promise<SkillVersions> {
     return createSkillVersions({
@@ -132,11 +168,19 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
 
   /** 脚本化子代理：env 注入任务 id（command-tool 同款）后执行 CLI 命令 */
   async function runAs<T>(taskId: string, fn: () => Promise<T>): Promise<T> {
-    process.env.CHESTNUT_SUBAGENT_TASK_ID = taskId;
+    Object.assign(process.env, {
+      [CALLER_AGENT_ID_ENV]: taskId,
+      [AGENT_INVOCATION_ENV]: encodeAgentInvocation({ actorId: taskId, access: motionAccess() }),
+      [SUBAGENT_TASK_ID_ENV]: taskId,
+    });
+    captureCliCallerIdentity();
     try {
       return await fn();
     } finally {
       delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
+      delete process.env.CHESTNUT_CALLER_AGENT_ID;
+      delete process.env.CHESTNUT_AGENT_INVOCATION;
+      captureCliCallerIdentity();
     }
   }
 

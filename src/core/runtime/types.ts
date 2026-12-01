@@ -6,12 +6,12 @@
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { LLMOrchestrator, LLMRuntimeCapability, LLMFailureDisposition } from '../../foundation/llm-orchestrator/index.js';
 import type { DurableOrchestratorConfig, LLMOrchestratorConfig } from '../../foundation/llm-orchestrator/index.js';
-import type { AuditLog } from '../../foundation/audit/index.js';
+import type { AuditLog, ConfirmedAuditLog } from '../../foundation/audit/index.js';
 import type { SnapshotCommitter } from '../../foundation/snapshot/index.js';
 import type { DialogSessionLifecycle } from '../../foundation/dialog-store/index.js';
 import type { InboxDeliverySession, InboxMessageRenderingResolver } from '../../foundation/messaging/index.js';
 
-import type { ToolRegistry, ToolRegistryRuntimeCapability } from '../../foundation/tools/index.js';
+import type { AgentAccessBinding, ToolRegistry, ToolRegistryRuntimeCapability } from '../../foundation/tools/index.js';
 import type { IToolExecutor } from '../../foundation/tools/index.js';
 import type { ContextInjector } from './injector.js';
 import type { SkillContextSource } from '../../foundation/skill-system/index.js';
@@ -175,6 +175,9 @@ export interface RuntimeDependencies {
 
   // === L2 ===
   readonly auditWriter: AuditLog;
+  /** Receipt-capable writer used for the root access admission barrier. */
+  readonly confirmedAuditWriter: ConfirmedAuditLog;
+  readonly access: AgentAccessBinding;
   readonly snapshot: SnapshotCommitter;
   readonly sessionManager: DialogSessionLifecycle;
   readonly inboxReader: InboxDeliverySession;

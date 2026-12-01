@@ -46,6 +46,15 @@ import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../src/core/evolution-syst
 import { makeAudit } from '../helpers/audit.js';
 import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { Command } from 'commander';
+import { captureCliCallerIdentity, registerMotionCliGuard } from '../../src/cli/motion-cli-guard.js';
+import {
+  AGENT_INVOCATION_ENV,
+  CALLER_AGENT_ID_ENV,
+  SUBAGENT_TASK_ID_ENV,
+  encodeAgentInvocation,
+} from '../../src/foundation/command-tool/index.js';
+import { describeAgentExecutionAccess } from '../../src/assembly/index.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -94,6 +103,8 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let savedTaskEnv: string | undefined;
+  let savedCallerEnv: string | undefined;
+  let savedInvocationEnv: string | undefined;
 
   const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
@@ -105,17 +116,54 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     tmpDir = await createTrackedTempDir('skill edit \'cli-');
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    savedCallerEnv = process.env.CHESTNUT_CALLER_AGENT_ID;
+    savedInvocationEnv = process.env.CHESTNUT_AGENT_INVOCATION;
     process.env.CHESTNUT_ROOT = tmpDir;
     delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    delete process.env.CHESTNUT_AGENT_INVOCATION;
+    fsSync.mkdirSync(motionDir(), { recursive: true });
+    registerMotionCliGuard(new Command(), { describeAccess: () => motionAccess() });
+    captureCliCallerIdentity();
   });
 
   afterEach(async () => {
+    delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    delete process.env.CHESTNUT_AGENT_INVOCATION;
+    captureCliCallerIdentity();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
     else process.env.CHESTNUT_ROOT = savedRoot;
     if (savedTaskEnv === undefined) delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
     else process.env.CHESTNUT_SUBAGENT_TASK_ID = savedTaskEnv;
+    if (savedCallerEnv === undefined) delete process.env.CHESTNUT_CALLER_AGENT_ID;
+    else process.env.CHESTNUT_CALLER_AGENT_ID = savedCallerEnv;
+    if (savedInvocationEnv === undefined) delete process.env.CHESTNUT_AGENT_INVOCATION;
+    else process.env.CHESTNUT_AGENT_INVOCATION = savedInvocationEnv;
     await cleanupTempDir(tmpDir);
   });
+
+  function motionAccess() {
+    return describeAgentExecutionAccess({
+      chestnutRoot: path.join(tmpDir, '.chestnut'),
+      clawId: 'motion',
+      clawDir: motionDir(),
+      fs: new NodeFileSystem({ baseDir: path.join(tmpDir, '.chestnut') }),
+    });
+  }
+
+  function agentTaskEnv(taskId: string): NodeJS.ProcessEnv {
+    return {
+      [CALLER_AGENT_ID_ENV]: taskId,
+      [AGENT_INVOCATION_ENV]: encodeAgentInvocation({ actorId: taskId, access: motionAccess() }),
+      [SUBAGENT_TASK_ID_ENV]: taskId,
+    };
+  }
+
+  function captureAgentTask(taskId: string): void {
+    Object.assign(process.env, agentTaskEnv(taskId));
+    captureCliCallerIdentity();
+  }
 
   function seedDispatchSkill(name: string, body: string): void {
     const dir = path.join(dispatchDir(), name);
@@ -293,7 +341,8 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     seedDispatchSkill('alpha', '# Alpha orig\n');
 
     // 来源任务不可解析 → begin 依据为未归因占位（stderr note 已留证）
-    process.env.CHESTNUT_SUBAGENT_TASK_ID = newUuid();
+    const orphanTaskId = newUuid();
+    captureAgentTask(orphanTaskId);
     const { editId, workspace } = await beginEdit('alpha', 'orphan retro improvement');
     writeWs(workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha orphan\n'));
 
@@ -311,7 +360,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     await expect(skillEditBasisCommand(deps, editId, { reason: 'x' })).rejects.toThrow(CliError);
     await expect(skillEditBasisCommand(deps, editId, { actor: 'user' })).rejects.toThrow(CliError);
 
-    const taskId = process.env.CHESTNUT_SUBAGENT_TASK_ID;
+    const taskId = orphanTaskId;
     const cap = captureOutput();
     try {
       await skillEditBasisCommand(deps, editId, {
@@ -379,7 +428,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       intent: 'retro prompt',
       correlation: { source: 'retro', ref: 'contract-xyz' },
     }));
-    process.env.CHESTNUT_SUBAGENT_TASK_ID = taskId;
+    captureAgentTask(taskId);
 
     const attributed = await beginEdit('alpha', 'retro improvement');
     writeWs(attributed.workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha retro\n'));
@@ -396,7 +445,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     expect(historyText).toContain('retro:contract-xyz');
 
     // 2) 任务不可解析（env 存在但无持久任务）：未归因 + stderr note，不伪造来源
-    process.env.CHESTNUT_SUBAGENT_TASK_ID = newUuid();
+    captureAgentTask(newUuid());
     const cap2 = captureOutput();
     try {
       await skillEditBeginCommand(deps, 'alpha', { reason: 'orphan env' });
@@ -453,7 +502,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
             ...process.env,
             CHESTNUT_ROOT: tmpDir,
             NODE_ENV: 'test',
-            CHESTNUT_SUBAGENT_TASK_ID: taskId,
+            ...agentTaskEnv(taskId),
             GIT_CONFIG_NOSYSTEM: '1',
           },
           cwd: foreignCwd, // cwd 无关性：工作区经 CHESTNUT_ROOT 定位（异目录）

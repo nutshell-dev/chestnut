@@ -510,6 +510,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           moveTaskToFailed: (id: TaskId) => this.moveTaskToFailed(id),
           execution: this.execution,
           inputStore: this.executionInputStore,
+          // Fixed at construction; the F2 consumer receives only write(), never
+          // an authorization callback or a runtime-mutable messaging facility.
+          selfInbox: this.options.selfInbox,
           sharedRecovery: this.options.sharedRecovery,
           onExecutionReference: ref => {
             const fullId = task.id as FullTaskId;
@@ -590,6 +593,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       waitGate: this.options.waitGate,
       execution: this.execution,
       isExecutionInputPrepared: taskId => this.executionInputStore.hasPreparedInput(taskId),
+      selfInbox: this.options.selfInbox,
     });
 
     // Recovery requeues unprepared running legacy tasks without executing them.
@@ -1037,27 +1041,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
     slot: HeldWork,
   ): Promise<ShortTaskId> {
-    // New non-prepared writers may still use the legacy public API. Bind their
-    // execution input before the first task write; prepared replay never passes
-    // through here and therefore retains its original payload/hash unchanged.
-    let effectivePayload = payload;
-    if (typeof payload.intent === 'string'
-        && typeof payload.timeoutMs === 'number' && Number.isFinite(payload.timeoutMs) && payload.timeoutMs >= 0
-        && payload.executionInput === undefined
-        && payload.executorPayload === undefined && payload.summonDecision === undefined) {
-      if (!this.options.prepareLegacyInput) {
-        throw new Error('prepareLegacyInput is required for an ordinary legacy schedule');
-      }
-      const input = await this.options.prepareLegacyInput({
-        prompt: payload.intent,
-        ...(payload.systemPrompt !== undefined ? { systemPrompt: payload.systemPrompt } : {}),
-        ...(payload.toolProfile !== undefined ? { toolProfile: payload.toolProfile } : {}),
-        budget: {
-          timeoutMs: payload.timeoutMs,
-          ...(payload.maxSteps !== undefined ? { maxSteps: payload.maxSteps } : {}),
-        },
-      });
-      effectivePayload = { ...payload, executionInput: { schema_version: 1, input } };
+    // New writers must persist a complete owner-prepared declaration. The legacy
+    // preparer below is exclusively for already-registered disk migration.
+    const effectivePayload = payload;
+    if (payload.executionInput === undefined) {
+      throw new Error('new subagent schedule requires prepared executionInput; legacy preparation is migration-only');
     }
     // Preparation may finish after shutdown. Only a call that synchronously gets
     // this permit before the first persistent mutation may publish its task.
@@ -2948,6 +2936,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     return {
       clawId: task.parentClawId,
       clawDir: task.parentClawDir,
+      access: this.options.access,
       workspaceDir: path.join(task.parentClawDir, CLAWSPACE_DIR),
       syncDir: path.join(task.parentClawDir, TASKS_SYNC_DIR),
       fs: this.fs,

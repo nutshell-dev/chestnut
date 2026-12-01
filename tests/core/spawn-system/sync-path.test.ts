@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * spawn-system sync path tests (phase 766)
  *
@@ -90,6 +91,8 @@ describe('spawn tool sync path (phase 766)', () => {
     taskSystem.schedule = mockSchedule;
     spawnToolWithTaskSystem = createSpawnTool({ taskSystem });
     baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -227,6 +230,7 @@ describe('spawn tool sync path (phase 766)', () => {
 
     it('sync path rejects when registry missing', async () => {
       const ctxNoRegistry = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -245,6 +249,7 @@ describe('spawn tool sync path (phase 766)', () => {
 
     it('sync path rejects when llm missing', async () => {
       const ctxNoLlm = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         syncDir: path.join(tempDir, 'tasks', 'sync'),

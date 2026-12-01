@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 import { afterEach, describe, expect, it, onTestFailed, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
@@ -18,6 +19,7 @@ import { TOOL_EXEC_CLEANUP_BUDGET_MS } from '../../src/foundation/tools/constant
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import {
   createDefaultSubagentExecutionRunner,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
   projectSubagentResult,
   runSubagent,
@@ -148,7 +150,11 @@ function runOptions(
   timeoutMs = SUBAGENT_WAIT_TIMEOUT_MS,
 ): RunSubagentOptions {
   return {
-    agentId, clawDir: root, fs, llm, registry,
+    agentId,
+    parentActorId: 'test-parent',
+    boundAccess: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
+    clawDir: root, fs, llm, registry,
     prompt: 'exercise the production execution chain', systemPrompt: 'controlled test system',
     resultDir: path.join(root, 'tasks/sync/spawn', agentId),
     syncDir: path.join(root, 'tasks/sync'), timeoutMs, maxSteps: 3,
@@ -286,12 +292,17 @@ describe('Phase 2248 K execution delivery composition', () => {
     expect(duplicate).toBe(first);
 
     const runner = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
     const opened = await runner.open(first.identity);
     expect(opened.kind).toBe('found');
     expect(opened.kind === 'found' && opened.ref).not.toHaveProperty('requestStop');
-    await expect(startSubagent({ ...opts, prompt: 'different input' })).rejects.toMatchObject({ kind: 'conflict' });
+    await expect(startSubagent({
+      parentActorId: 'test-parent',
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(), ...opts, prompt: 'different input' })).rejects.toMatchObject({ kind: 'conflict' });
     expect(gate.execute).toHaveBeenCalledTimes(1);
 
     let convenienceSettled = false;
@@ -315,9 +326,13 @@ describe('Phase 2248 K execution delivery composition', () => {
     registry.register(gate.tool);
     const controlled = fakeLlm([toolChunks('ats_gate'), textChunks('unreachable cancelled final')]);
     const execution = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
     const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'ATS cancellation composition', tools: { manifest: registry.freeze() },
       budget: { timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS, maxSteps: 3 },
     });
@@ -359,9 +374,13 @@ describe('Phase 2248 K execution delivery composition', () => {
     const failure = new LLMAllProvidersFailedError([{ provider: 'controlled', error: new Error('controlled outage') }]);
     const controlled = fakeLlm([failure]);
     const execution = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
     const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
       prompt: 'shared dependency composition', tools: { manifest: registry.freeze() },
       budget: { timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS, maxSteps: 1 },
     });
@@ -399,6 +418,8 @@ describe('Phase 2248 K execution delivery composition', () => {
     const registry = new ToolRegistryImpl();
     const controlled = fakeLlm([textChunks('legacy executed through prepared input')]);
     const execution = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
     const item = task();
@@ -408,7 +429,7 @@ describe('Phase 2248 K execution delivery composition', () => {
     const system = new AsyncTaskSystem(root, fs, {
       auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry,
       fsFactory: () => fs, execution, deliverySink: { deliver },
-      prepareLegacyInput: declaration => prepareSubagentInput({
+      prepareLegacyInput: declaration => prepareLegacySubagentInput({
         ...declaration, tools: { manifest: registry.freeze() },
       }),
       createWatcher: createMockWatcherFactory(fs).factory,
@@ -425,14 +446,19 @@ describe('Phase 2248 K execution delivery composition', () => {
     const sidecar = JSON.parse(await fs.read(`tasks/queues/results/${item.id}/execution-input.json`));
     expect(sidecar).toMatchObject({ migrationSource: 'ordinary_legacy', input: { prompt: item.intent } });
 
-    await system.startDispatch();
-    await vi.waitFor(() => expect(controlled.calls()).toBe(1));
-    await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(await fs.exists(`tasks/queues/done/${item.id}.json`)).toBe(true);
-    expect(JSON.parse(await fs.read(`tasks/queues/results/${item.id}/execution/attempts/1/outcome.json`))).toMatchObject({
-      kind: 'completed', content: 'legacy executed through prepared input',
+    const legacyExecution = await execution.start({
+      runId: item.id,
+      resultDir: `tasks/queues/results/${item.id}`,
+      input: sidecar.input,
     });
+    const outcome = await legacyExecution.completion;
+    expect(outcome).toMatchObject({ kind: 'failed', recovery: 'execution_context' });
+    expect(controlled.calls()).toBe(0);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(await fs.read(taskPath)).toBe(taskBefore);
+    expect(await fs.read(claimPath)).toBe(claimBefore);
+    expect(sidecar.input).not.toHaveProperty('inheritedAccess');
+    expect(sidecar.input).not.toHaveProperty('parentActorId');
     await system.shutdown(1);
   });
 
@@ -441,11 +467,14 @@ describe('Phase 2248 K execution delivery composition', () => {
     const registry = new ToolRegistryImpl();
     const controlled = fakeLlm([textChunks('direct spawn final body')]);
     const execution = createDefaultSubagentExecutionRunner({
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
     const ctx = makeExecContext({
       clawDir: root, workspaceDir: path.join(root, 'clawspace'), syncDir: path.join(root, 'tasks/sync'),
       fs, llm: controlled.llm, registry,
+      permissionChecker: makeTestPermissionChecker(),
     });
     const result = await runSpawnSync({
       intent: 'direct caller composition', timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS, maxSteps: 1,
@@ -473,6 +502,8 @@ describe('Phase 2248 K execution delivery composition', () => {
     const signal = new AbortController();
     const attached: Array<{ completion: Promise<unknown> }> = [];
     const pending = runContractVerifier({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'verifier-phase2248-cancel', clawId: 'claw', clawDir: root, contractId,
       fs, llm: controlled.llm, audit: makeMockAudit(), prompt: 'verify', toolRegistry: registry,
       fsFactory: base => new NodeFileSystem({ baseDir: base }), signal: signal.signal,
@@ -496,6 +527,8 @@ describe('Phase 2248 K execution delivery composition', () => {
       schema_version: 1, subtasks: { t1: { status: 'todo' } },
     }));
     await expect(runContractVerifier({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'verifier-phase2248-rejection', clawId: 'claw', clawDir: root, contractId: rejectionId,
       fs, llm: rejectionLlm.llm, audit: makeMockAudit(), prompt: 'verify', toolRegistry: new ToolRegistryImpl(),
       fsFactory: base => new NodeFileSystem({ baseDir: base }),

@@ -11,10 +11,25 @@
 
 import { buildShadowPayload, prepareShadowInput } from './payload.js';
 import type { SpawnShadowSubagentOptions, SpawnShadowSubagentResult } from './types.js';
+import {
+  requireSubagentParentAccess,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+  SubagentAccessBindingError,
+} from '../subagent/index.js';
 
 export async function spawnShadowSubagent(
   opts: SpawnShadowSubagentOptions,
 ): Promise<SpawnShadowSubagentResult> {
+  try {
+    requireSubagentParentAccess(opts.ctx);
+  } catch (error) {
+    return {
+      success: false,
+      content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+      error: 'subagent_access_binding',
+      ...(error instanceof SubagentAccessBindingError ? { admissionError: error } : {}),
+    };
+  }
   if (!opts.taskSystem) {
     return {
       success: false,

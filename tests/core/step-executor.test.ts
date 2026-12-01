@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * StepExecutor single-step contract tests
  *
@@ -120,6 +121,7 @@ async function makeRealCtx(opts: { signal?: AbortSignal } = {}): Promise<ExecCon
   tmpDirs.push(tmpDir);
   const nodeFs = new NodeFileSystem({ baseDir: tmpDir });
   return new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId: 'test-claw',
     clawDir: tmpDir,
     profile: 'full',

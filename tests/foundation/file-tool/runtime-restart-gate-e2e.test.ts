@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1452 (F-NEXT.3 治理) + Phase 1229 Step A: Runtime restart e2e — readFileState persist→load→gate 行为契约验证。
  *
@@ -38,6 +39,7 @@ async function makeCtx(clawDir: string, persist: boolean): Promise<E2eCtx> {
   const audit = makeAudit();
   const nfs = new NodeFileSystem({ baseDir: clawDir });
   const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawsDir: '/tmp/test/claws',
     clawId: 'test-claw',
     clawDir,

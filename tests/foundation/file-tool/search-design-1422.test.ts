@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * Phase 1422 — search design completion test
  *
@@ -27,6 +28,7 @@ import { FILE_TOOL_AUDIT_EVENTS } from '../../../src/foundation/file-tool/audit-
 function makeCtx(clawDir: string, opts?: { fs?: FileSystem; audit?: AuditLog }) {
   const mockFs = opts?.fs ?? new NodeFileSystem({ baseDir: clawDir });
   return new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId: 'claw',
     clawDir,
     workspaceDir: path.join(clawDir, 'clawspace'),
@@ -601,6 +603,7 @@ describe('phase 2086 C: bounded search preview (line / total byte budget)', () =
     const recorder = recordingFs(clawDir);
     const audit = makeMockAudit();
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'claw',
       clawDir,
       workspaceDir: workspace(),

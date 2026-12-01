@@ -458,6 +458,24 @@ export class Runtime implements RuntimeStopPort {
     this.snapshot = deps.snapshot;
     this.sessionManager = deps.sessionManager;
     this.inboxReader = deps.inboxReader;
+    const access = deps.access;
+    const rootBinding = deps.confirmedAuditWriter.write(
+      RUNTIME_AUDIT_EVENTS.ROOT_ACCESS_BOUND,
+      `actorId=${this.options.clawId}`,
+      `clawDir=${this.options.clawDir}`,
+      `trace_id=${String(this.currentTraceId ?? 'unassigned')}`,
+      `schema_version=${access.schema_version}`,
+      `subject=${access.subject}`,
+      `scope=${access.scope}`,
+      `policyRevision=${access.policyRevision}`,
+    );
+    if (rootBinding.kind === 'committed_with_retention_failure') {
+      process.stderr.write(`[runtime] root access binding is durable; retention failed: ${formatErr(rootBinding.error)}\n`);
+    } else if (rootBinding.kind !== 'durable') {
+      throw new Error(`Runtime root access binding was not durable: ${rootBinding.kind}`, {
+        cause: rootBinding.error,
+      });
+    }
     try {
       const initResult = await this.inboxReader.init();
       if (initResult.kind === 'degraded') {
@@ -490,6 +508,7 @@ export class Runtime implements RuntimeStopPort {
     });
     this.execContext = new ExecContextImpl({
       clawId: this.options.clawId,
+      access: deps.access,
       clawDir: this.options.clawDir,
       workspaceDir: path.join(this.options.clawDir, CLAWSPACE_DIR),
       syncDir: path.join(this.options.clawDir, TASKS_SYNC_DIR),

@@ -126,6 +126,7 @@ describe('1951B-1: executor uncertain outcome → 留 running（不投递不终�
     const execution = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({
           completion: Promise.reject(new RecoveryUncertainSideEffectError('tu-1')),
           close: () => {},
@@ -166,6 +167,7 @@ describe('1951B-2: SubAgent owner 分类——uncertain typed outcome', () => {
     const execution = createSubagentExecutionRunner({
       fs,
       driver: {
+        inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({ completion: Promise.reject(error), close: () => {} }),
       },
     });

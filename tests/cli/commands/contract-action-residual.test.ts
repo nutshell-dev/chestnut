@@ -56,7 +56,7 @@ describe('phase 1879 Step B: contract action residual overassembly 收口', () =
     expect(src).toContain('registerSummonVerifyPolicy: true');
     expect(src).not.toContain('withSummonVerifyPolicy');
     // create options 形态：task identity 不再丢失（与 --dir 路径同一 env 来源）
-    expect(src).toMatch(/action\.system\.create\(\{[\s\S]*?subagentTaskId: process\.env\.CHESTNUT_SUBAGENT_TASK_ID[\s\S]*?clawDir: clawId[\s\S]*?\}\)/);
+    expect(src).toMatch(/action\.system\.create\(\{[\s\S]*?subagentTaskId: getCapturedCliSubagentTaskId\(\)[\s\S]*?clawDir: clawId[\s\S]*?\}\)/);
     expect(src).not.toContain('action.system.create(contract)');
   });
 

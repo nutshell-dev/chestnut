@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 import { describe, expect, it, vi } from 'vitest';
 import { runShadow } from '../../../src/core/shadow-system/system.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
@@ -21,6 +22,8 @@ function setup() {
   const manifest = registry.freeze();
   const audit = { write: vi.fn(), message: (value: string) => value, preview: (value: string) => value } as any;
   const ctx = new ExecContextImpl({
+    access: makeTestAgentAccess(),
+    permissionChecker: makeTestPermissionChecker(),
     clawId: 'parent', clawDir: '/tmp', profile: 'full', fs: {} as FileSystem,
     registry, baseRegistry: registry, llm: {} as LLMOrchestrator,
     auditWriter: audit, currentToolUseId: 'tu-parent' as any,

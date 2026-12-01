@@ -3,7 +3,7 @@
  * ATS exposes only list/conditional-commit capabilities and never calls back here.
  */
 
-import { decodeLegacyShadowPayload, prepareShadowInput } from './payload.js';
+import { decodeLegacyShadowPayload, prepareLegacyShadowInput } from './payload.js';
 import type {
   ShadowTaskInputMigrationResult,
   ShadowTaskInputMigrationStore,
@@ -31,7 +31,7 @@ export async function migrateShadowTaskInputs(
       continue;
     }
 
-    const input = prepareShadowInput(decoded.value);
+    const input = prepareLegacyShadowInput(decoded.value);
     try {
       await tasks.commitPreparedInput({
         taskId: item.taskId,

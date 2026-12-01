@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * Tools module tests
  *
@@ -191,6 +192,7 @@ describe('Tools', () => {
     it('should track elapsed time', async () => {
       vi.useFakeTimers();
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -221,6 +223,7 @@ describe('Tools', () => {
 
     it('phase 70: unknown tool → ToolResult.success=false + content + audit', async () => {
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -248,6 +251,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -288,6 +292,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -321,6 +326,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -384,6 +390,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -428,6 +435,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',
@@ -461,6 +469,7 @@ describe('Tools', () => {
       });
 
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test',
         clawDir: '/test',
         profile: 'full',

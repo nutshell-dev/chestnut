@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -124,6 +125,7 @@ describe('search-signal-observance', () => {
 
       const mockFs = new NodeFileSystem({ baseDir: clawDir });
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'claw',
         clawDir,
         workspaceDir: clawspaceDir,
@@ -153,6 +155,7 @@ describe('search-signal-observance', () => {
 
       const mockFs = new NodeFileSystem({ baseDir: clawDir });
       const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'claw',
         clawDir,
         workspaceDir: clawspaceDir,
@@ -310,6 +313,7 @@ describe('phase 2093 Step B: write backup result gating', () => {
     });
 
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir,
       workspaceDir: clawspaceDir,
@@ -595,6 +599,7 @@ describe('phase 2095 Step B: read overflow commit result visibility', () => {
       },
     }) as NodeFileSystem;
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir,
       workspaceDir,

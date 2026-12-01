@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1109 Step C: edit-commit coordinator tests
  */
@@ -35,6 +36,7 @@ describe('edit-commit coordinator', () => {
     tempDir = await createTempDir();
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -147,6 +149,7 @@ describe('edit-commit coordinator', () => {
       },
     }) as FileSystem;
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -200,6 +203,7 @@ describe('edit-commit coordinator', () => {
 
     const auditWriter = createAuditWriter();
     const racedCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -262,6 +266,7 @@ describe('edit-commit coordinator', () => {
 
     const auditWriter = createAuditWriter();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -334,6 +339,7 @@ describe('edit-commit coordinator', () => {
 
     const auditWriter = createAuditWriter();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -401,6 +407,7 @@ describe('edit-commit coordinator', () => {
 
     const auditWriter = createAuditWriter();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -446,6 +453,7 @@ describe('edit-commit coordinator', () => {
 
     const auditWriter = createAuditWriter();
     const testCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),
@@ -507,6 +515,7 @@ describe('phase 2093 Step B: backup result union consumption', () => {
 
   function makeCtx(fsImpl: NodeFileSystem, auditWriter = createAuditWriter()): ExecContextImpl {
     return new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir: path.join(tempDir, 'clawspace'),

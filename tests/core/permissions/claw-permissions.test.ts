@@ -10,7 +10,10 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import * as path from 'path';
-import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
+import {
+  createClawPermissionChecker,
+  describeClawPermissionPolicy,
+} from '../../../src/core/permissions/claw-permissions.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import {
@@ -375,5 +378,63 @@ describe('createClawPermissionChecker', () => {
       const hint = msg.split('writable allowlist')[1] ?? '';
       expect(hint).not.toContain(CLAW_DIR);
     });
+  });
+});
+
+describe('describeClawPermissionPolicy', () => {
+  it('normalizes pattern aliases, duplicates and ordering without changing revision', () => {
+    const first = describeClawPermissionPolicy({
+      clawDir: CLAW_DIR,
+      systemPaths: ['dialog/', 'config.yaml', 'dialog'],
+      taskSyncDirs: ['tasks\\sync\\exec', 'tasks/sync/exec/'],
+    });
+    const second = describeClawPermissionPolicy({
+      clawDir: CLAW_DIR,
+      systemPaths: ['config.yaml', 'dialog'],
+      taskSyncDirs: ['tasks/sync/exec'],
+    });
+
+    expect(first).toEqual(second);
+    expect(first.revision).toMatch(/^[a-f0-9]{64}$/);
+    expect(Object.isFrozen(first)).toBe(true);
+  });
+
+  it('changes revision when strict mode or effective path configuration changes', () => {
+    const base = describeClawPermissionPolicy({ clawDir: CLAW_DIR });
+    const variants = [
+      { clawDir: CLAW_DIR, strict: false },
+      { clawDir: CLAW_DIR, systemPaths: ['memory'] },
+      { clawDir: CLAW_DIR, taskSyncDirs: ['tasks/sync/custom'] },
+    ];
+
+    for (const options of variants) {
+      expect(describeClawPermissionPolicy(options).revision).not.toBe(base.revision);
+    }
+    // Owner location is bound by scope; lexical path aliases do not fork path rules.
+    expect(describeClawPermissionPolicy({ clawDir: '/alias/test-claw' }).revision)
+      .toBe(base.revision);
+  });
+
+  it('uses the same normalized description for actual checker decisions', () => {
+    const options = {
+      clawDir: CLAW_DIR,
+      systemPaths: ['memory/'],
+      taskSyncDirs: ['tasks\\sync\\custom/'],
+    };
+    const checker = createClawPermissionChecker({
+      ...options,
+      audit: makeMockAudit(),
+      fs: new NodeFileSystem({ baseDir: CLAW_DIR }),
+    });
+
+    expect(() => checker.checkWrite(`${CLAW_DIR}/memory/blocked.md`))
+      .toThrow(WriteOperationForbiddenError);
+    expect(() => checker.checkWrite(`${CLAW_DIR}/tasks/sync/custom/result.json`))
+      .not.toThrow();
+    expect(() => checker.checkRead(`${CLAW_DIR}/contract/readable.json`))
+      .not.toThrow();
+    expect(describeClawPermissionPolicy(options).revision).not.toBe(
+      describeClawPermissionPolicy({ clawDir: CLAW_DIR }).revision,
+    );
   });
 });

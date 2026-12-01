@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestConfirmedAudit, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * Phase 2257 Step L: S01-S10 cumulative acceptance through real public owners.
  * Only supplier/FS/Transport/execution boundaries are gated; no private work map
@@ -119,6 +120,7 @@ function controlledExecution() {
     start,
     open: vi.fn(async () => { throw new Error('unexpected execution open'); }),
     resume: vi.fn(async () => { throw new Error('unexpected execution resume'); }),
+    inspectRecoveryReadiness: vi.fn(),
   };
   return {
     port,
@@ -236,6 +238,8 @@ async function createAssemblyFixture(options: AssemblyFixtureOptions = {}) {
   });
   const contractRegistry = new ToolRegistryImpl();
   const contractManager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     clawDir,
     clawId: options.motion ? 'motion' : 'ordinary-claw',
     fs: deps.systemFs,
@@ -273,6 +277,10 @@ async function createAssemblyFixture(options: AssemblyFixtureOptions = {}) {
     createWatcher,
   });
   const dependencies: RuntimeDependencies = {
+      access: makeTestAgentAccess(),
+      confirmedAuditWriter: makeTestConfirmedAudit(),
+      access: makeTestAgentAccess(),
+      confirmedAuditWriter: makeTestConfirmedAudit(),
     ...deps,
     contractManager,
     taskSystem,

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestConfirmedAudit } from '../../helpers/agent-access.js';
 /**
  * phase 1835 (M09 语义治理)：random_dream_completed 保存通知新语义的真实生产链组合验收。
  *
@@ -103,6 +104,8 @@ function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime
       retryDelayMs: 0, // 禁用重试等待；本测试不发起 LLM 调用。
     },
     dependencies: {
+      access: makeTestAgentAccess(),
+      confirmedAuditWriter: makeTestConfirmedAudit(),
       systemFs: {} as never,
       auditWriter: audit,
       snapshot: {} as never,

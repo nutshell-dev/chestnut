@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
-  createCapturedCliMotionAccess,
+  AgentAccessMismatchError,
+  createCapturedAgentMotionAccess,
   createInternalSystemMotionAccess,
   createUserMotionAccess,
   MotionAccessDeniedError,
@@ -11,25 +12,33 @@ import { MOTION_CLAW_ID } from '../../../src/core/claw-topology/motion-claw-id.j
 import { resolveClawLocation } from '../../../src/core/claw-topology/location.js';
 import { resolveClawDaemonDir } from '../../../src/core/claw-topology/daemon-dir.js';
 import { makeClawId } from '../../../src/foundation/claw-identity/index.js';
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 
 const OPERATIONS: readonly MotionOperation[] = [
   'read', 'configure', 'start', 'stop', 'dispatch', 'audit',
 ];
 
+function identity(subject: string, actorId = 'task-actor-123') {
+  const access = makeTestAgentAccess({ subject });
+  return { actorId, access };
+}
+
 describe('Motion access capability', () => {
-  it.each(OPERATIONS)('allows user, motion agent and internal system for %s', (operation) => {
+  it.each(OPERATIONS)('allows user, Motion-effective agent and internal system for %s', (operation) => {
+    const motionIdentity = identity(MOTION_CLAW_ID);
     for (const capability of [
       createUserMotionAccess(operation),
-      createCapturedCliMotionAccess(MOTION_CLAW_ID, operation),
+      createCapturedAgentMotionAccess(motionIdentity, motionIdentity.access, operation),
       createInternalSystemMotionAccess(operation),
     ]) {
       expect(() => requireMotionAccess(capability, operation)).not.toThrow();
     }
   });
 
-  it.each(OPERATIONS)('rejects other and forged system markers for %s', (operation) => {
-    for (const marker of ['alice', 'task-123', '', 'system']) {
-      const capability = createCapturedCliMotionAccess(marker, operation);
+  it.each(OPERATIONS)('rejects ordinary effective subjects and forged system identities for %s', (operation) => {
+    for (const actor of ['alice', 'task-123', '', 'system']) {
+      const invocation = identity(actor === 'system' ? 'system' : 'alice', actor);
+      const capability = createCapturedAgentMotionAccess(invocation, invocation.access, operation);
       expect(() => requireMotionAccess(capability, operation, 'test/command'))
         .toThrowError(expect.objectContaining({
           name: 'MotionAccessDeniedError',
@@ -38,6 +47,38 @@ describe('Motion access capability', () => {
           commandName: 'test/command',
         }));
     }
+  });
+
+  it('retains the real actor separately from the Motion effective subject', () => {
+    const invocation = identity(MOTION_CLAW_ID, 'real-subagent-task');
+    const capability = createCapturedAgentMotionAccess(invocation, invocation.access, 'read');
+    expect(capability.caller).toEqual({
+      kind: 'motion-agent',
+      agentId: MOTION_CLAW_ID,
+      actorId: 'real-subagent-task',
+    });
+    expect(capability.caller).not.toMatchObject({ actorId: MOTION_CLAW_ID });
+  });
+
+  it('re-checks every binding field before issuing an agent capability', () => {
+    const invocation = identity(MOTION_CLAW_ID);
+    for (const access of [
+      makeTestAgentAccess({ subject: 'alice' }),
+      makeTestAgentAccess({ subject: MOTION_CLAW_ID, scope: 'c'.repeat(64) }),
+      makeTestAgentAccess({ subject: MOTION_CLAW_ID, policyRevision: 'd'.repeat(64) }),
+    ]) {
+      expect(() => createCapturedAgentMotionAccess(invocation, access, 'read'))
+        .toThrowError(expect.objectContaining({
+          name: 'AgentAccessMismatchError',
+          actorId: invocation.actorId,
+          operation: 'read',
+        }));
+    }
+    expect(() => createCapturedAgentMotionAccess(
+      { ...invocation, access: { ...invocation.access, schema_version: 2 } as never },
+      invocation.access,
+      'read',
+    )).toThrowError(AgentAccessMismatchError);
   });
 
   it('rejects a forged structural system capability', () => {
@@ -60,8 +101,9 @@ describe('Motion access capability', () => {
       }));
   });
 
-  it('does not expose agent marker contents in denial errors', () => {
-    const capability = createCapturedCliMotionAccess('secret-token-value', 'read');
+  it('does not expose agent actor contents in denial errors', () => {
+    const invocation = identity('alice', 'secret-token-value');
+    const capability = createCapturedAgentMotionAccess(invocation, invocation.access, 'read');
     let thrown: unknown;
     try {
       requireMotionAccess(capability, 'read');

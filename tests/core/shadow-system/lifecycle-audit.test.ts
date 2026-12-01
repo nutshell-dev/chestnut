@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * shadow lifecycle audit single owner tests (phase 1865 SH-D9)
  *
@@ -81,6 +82,8 @@ describe('shadow lifecycle audit (phase 1865 SH-D9)', () => {
     nodeFs = new NodeFileSystem({ baseDir: tempDir });
     audit = makeAudit();
     baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -204,6 +207,8 @@ describe('shadow lifecycle audit (phase 1865 SH-D9)', () => {
   it('省略 sink（无 auditWriter）→ 静默、行为保持', async () => {
     mockRunSubagent.mockResolvedValue({ text: 'ok' });
     const ctxNoAudit = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

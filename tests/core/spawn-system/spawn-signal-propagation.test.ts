@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * spawn signal propagation tests (phase 874)
  *
@@ -68,6 +69,8 @@ describe('spawn signal propagation (phase 874)', () => {
 
   function makeBaseCtx(signal?: AbortSignal): ExecContextImpl {
     return new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

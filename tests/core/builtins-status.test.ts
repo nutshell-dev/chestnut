@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../helpers/agent-access.js';
 /**
  * Builtin status tool tests (phase 1340 split)
  *
@@ -36,6 +37,7 @@ describe('Builtin Tools - status tool', () => {
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     outboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),
@@ -66,6 +68,8 @@ describe('Builtin Tools - status tool', () => {
     it('should show "No active contract" when contractManager has no active contract', async () => {
       const mockAudit = makeMockAudit();
       const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawDir: tempDir,
         clawId: 'test-claw',
         fs: mockFs,
@@ -86,6 +90,8 @@ describe('Builtin Tools - status tool', () => {
     it('should show subtask list with ○ icons when contract is active', async () => {
       const mockAudit = makeMockAudit();
       const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawDir: tempDir,
         clawId: 'test-claw',
         fs: mockFs,
@@ -119,6 +125,8 @@ describe('Builtin Tools - status tool', () => {
     it('should show ✓ for completed subtask and ○ for todo subtask', async () => {
       const mockAudit = makeMockAudit();
       const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawDir: tempDir,
         clawId: 'test-claw',
         fs: mockFs,
@@ -205,6 +213,8 @@ describe('Builtin Tools - status tool', () => {
     it('should show ○ icon for non-completed subtasks', async () => {
       const mockAudit = makeMockAudit();
       const manager = new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
         clawDir: tempDir,
         clawId: 'test-claw',
         fs: mockFs,
@@ -269,6 +279,7 @@ describe('Builtin Tools - status tool', () => {
     it('should audit STATUS_CONTRACT_ERROR when loadActive throws', async () => {
       const auditWriter = makeMockAudit();
       const ctxWithAudit = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -295,6 +306,7 @@ describe('Builtin Tools - status tool', () => {
         Object.assign(new Error('permission denied'), { code: 'EACCES' }),
       );
       const ctxWithAudit = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -325,6 +337,7 @@ describe('Builtin Tools - status tool', () => {
         throw Object.assign(new Error('disk error'), { code: 'EIO' });
       });
       const ctxWithAudit = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',

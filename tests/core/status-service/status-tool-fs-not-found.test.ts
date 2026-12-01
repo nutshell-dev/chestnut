@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * status-tool FS_NOT_FOUND check — reverse test for phase 883 B1
  *
@@ -19,6 +20,7 @@ describe('status-tool FS_NOT_FOUND handling (phase 883 B1)', () => {
     } as unknown as NodeFileSystem;
 
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: '/tmp/test-claw',
       profile: 'full',
@@ -52,6 +54,7 @@ describe('status-tool FS_NOT_FOUND handling (phase 883 B1)', () => {
     } as unknown as NodeFileSystem;
 
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: '/tmp/test-claw',
       profile: 'full',

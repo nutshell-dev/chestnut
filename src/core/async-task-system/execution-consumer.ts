@@ -8,6 +8,10 @@ import { formatErr } from '../../foundation/node-utils/index.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import type { OwnedExecutionInputStore } from './execution-input-store.js';
 import { clearLLMWait, loadLLMWait } from './llm-wait-state.js';
+import {
+  clearExecutionResumeIntent,
+  loadExecutionResumeIntent,
+} from './execution-resume-intent.js';
 import type {
   FullTaskId,
   SubAgentTask,
@@ -28,7 +32,13 @@ export const EXECUTION_LINK_FILE = 'execution-link.json' as const;
 
 export class TaskExecutionConsumptionError extends Error {
   constructor(
-    readonly code: 'link_corrupt' | 'observation_unavailable' | 'resume_identity_missing' | 'shared_recovery_unavailable',
+    readonly code:
+      | 'link_corrupt'
+      | 'observation_unavailable'
+      | 'resume_identity_missing'
+      | 'execution_resume_intent_corrupt'
+      | 'execution_resume_intent_conflict'
+      | 'shared_recovery_unavailable',
     message: string,
     options?: { cause?: unknown },
   ) {
@@ -155,6 +165,24 @@ async function acquireReference(
   }
   const resumeIntent = wait?.kind === 'ok' ? wait.fact.resumeIntent : undefined;
   const waitIdentity = wait?.kind === 'ok' ? wait.fact.execution : undefined;
+  const executionResume = await loadExecutionResumeIntent(fs, {
+    taskId: task.id,
+    runId: task.id,
+    resultDir: resultDir(task),
+  });
+  if (executionResume?.kind === 'corrupt') {
+    throw new TaskExecutionConsumptionError(
+      'execution_resume_intent_corrupt',
+      `cannot resume ${task.id} with corrupt execution-context intent: ${executionResume.reason}`,
+    );
+  }
+  const executionIntent = executionResume?.kind === 'ok' ? executionResume.intent : undefined;
+  if (executionIntent && resumeIntent && waitIdentity?.attemptId !== executionIntent.previousAttemptId) {
+    throw new TaskExecutionConsumptionError(
+      'execution_resume_intent_conflict',
+      `task ${task.id} has conflicting LLM and execution-context resume intents`,
+    );
+  }
   const request = {
     runId: task.id,
     resultDir: resultDir(task),
@@ -162,6 +190,18 @@ async function acquireReference(
     signal,
     ...(originalDeadline(task) !== undefined ? { deadlineAtMs: originalDeadline(task) } : {}),
   };
+
+  if (executionIntent) {
+    // Only this ATS-owned intent authorizes execution-context resume. The owner
+    // attaches an already-created successor by previousAttemptId after a link crash.
+    const ref = await execution.resume({ ...request, previousAttemptId: executionIntent.previousAttemptId });
+    deps.onReference?.(ref);
+    await persistTaskExecutionLink(fs, task, ref.identity);
+    // Both cleanup operations happen only after the successor link is durable.
+    if (resumeIntent) await clearLLMWait(fs, resultDir(task));
+    await clearExecutionResumeIntent(fs, resultDir(task));
+    return ref;
+  }
 
   if (link && resumeIntent) {
     if (!waitIdentity || waitIdentity.attemptId !== link.attemptId
@@ -215,6 +255,15 @@ async function acquireReference(
   }
 }
 
+function executionContextCode(outcome: TaskSourceOutcome): string {
+  const cause = outcome.cause;
+  if (typeof cause === 'object' && cause !== null && 'code' in cause
+      && typeof cause.code === 'string' && cause.code.length > 0) {
+    return cause.code;
+  }
+  return 'execution_context';
+}
+
 function errorCategory(outcome: TaskSourceOutcome): string {
   if (typeof outcome.cause === 'object' && outcome.cause !== null
     && 'name' in outcome.cause && typeof outcome.cause.name === 'string') {
@@ -236,6 +285,25 @@ export async function consumeTaskExecution(
     sourceIsError: outcome.kind !== 'completed',
     ...(outcome.kind !== 'completed' ? { errorCategory: errorCategory(outcome) } : {}),
   };
+  if (outcome.recovery === 'execution_context') {
+    const settled = await ref.read();
+    if (settled.state !== 'settled' || settled.outcome?.recovery !== 'execution_context') {
+      throw new TaskExecutionConsumptionError(
+        'observation_unavailable',
+        `execution-context outcome for ${task.id} was not durably published`,
+      );
+    }
+    return {
+      ...base,
+      blocked: {
+        kind: 'execution_context',
+        code: executionContextCode(outcome),
+        content: outcome.content,
+        ...(outcome.evidenceRef !== undefined ? { evidenceRef: outcome.evidenceRef } : {}),
+        execution: outcome.identity,
+      },
+    };
+  }
   if (outcome.kind !== 'failed') return base;
 
   if (outcome.recovery === 'uncertain_side_effect') {

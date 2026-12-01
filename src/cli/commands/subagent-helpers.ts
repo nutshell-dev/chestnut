@@ -47,6 +47,8 @@ export const SUBAGENT_STATUS_VALUES = [
   'completed',
   'interrupted',
   'failed',
+  'blocked',
+  'unavailable',
   'error',
 ] as const;
 export type SubagentStatus = typeof SUBAGENT_STATUS_VALUES[number];
@@ -133,7 +135,9 @@ export function inferStatus(deps: { fsFactory: (baseDir: string) => FileSystem }
   if (failedResult.value || handlerFailedResult.value || startFailedResult.value) return 'failed';
   if (completedResult.value) return 'completed';
 
-  return 'running';
+  // Without an owner attempt there is no basis to invent a binding failure.
+  // Completed/failed legacy facts above retain their historical classification.
+  return 'unavailable';
 }
 
 async function getStartedAt(deps: { fsFactory: (baseDir: string) => FileSystem; shortIdIndex?: TaskIdResolver }, resultDir: string, id: string, clawDir: string): Promise<Date | undefined> {
@@ -186,6 +190,8 @@ export interface SubagentEntry {
   state?: SubagentExecutionState;
   reason?: unknown;
   outcome?: SubagentFinalOutcome;
+  blockedReason?: string;
+  evidenceRef?: string;
   persistence?: SubagentExecutionPersistence;
   degraded?: readonly SubagentExecutionDegraded[];
   error?: { readonly reason: string; readonly path?: string };
@@ -197,7 +203,7 @@ export interface SubagentEntry {
 
 type SubagentEntryObservation = Pick<
   SubagentEntry,
-  'status' | 'source' | 'identity' | 'sequence' | 'state' | 'reason' | 'outcome' | 'persistence' | 'degraded' | 'error' | 'contractId' | 'contractCorrelation'
+  'status' | 'source' | 'identity' | 'sequence' | 'state' | 'reason' | 'outcome' | 'blockedReason' | 'evidenceRef' | 'persistence' | 'degraded' | 'error' | 'contractId' | 'contractCorrelation'
 >;
 
 function projectContractCorrelation(
@@ -278,8 +284,14 @@ async function observeSubagentStatus(
   }
 
   const { view } = observation;
+  const blocked = view.outcome?.recovery === 'execution_context';
+  const unavailable = view.state === 'recovery_required' && view.outcome === undefined;
   return {
-    status: view.state === 'settled' && view.outcome ? view.outcome.kind : view.state,
+    status: blocked
+      ? 'blocked'
+      : unavailable
+        ? 'unavailable'
+        : view.state === 'settled' && view.outcome ? view.outcome.kind : view.state,
     source: 'execution',
     identity: view.identity,
     sequence: view.sequence,
@@ -290,6 +302,13 @@ async function observeSubagentStatus(
       persistence: view.outcome.persistence,
       degraded: view.outcome.degraded,
     } : { degraded: [] }),
+    ...(blocked && view.outcome ? {
+      blockedReason: view.outcome.content,
+      ...(view.outcome.evidenceRef !== undefined ? { evidenceRef: view.outcome.evidenceRef } : {}),
+    } : {}),
+    ...(unavailable ? {
+      error: { reason: 'execution outcome is unavailable; recovery cannot be confirmed' },
+    } : {}),
     ...correlation,
   };
 }

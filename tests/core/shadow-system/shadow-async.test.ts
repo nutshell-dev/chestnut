@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * shadow async tests (phase 1087)
  *
@@ -82,6 +83,8 @@ describe('shadow tool async (phase 1087)', () => {
     (taskSystem as any).schedule = mockSchedule;
     parentController = new AbortController();
     baseCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       clawId: 'test-claw',
       clawDir: tempDir,
       syncDir: path.join(tempDir, 'tasks', 'sync'),

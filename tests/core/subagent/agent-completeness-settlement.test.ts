@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * phase 1858 Step D (SA-D3): artifact completeness 纳入结算。
  *
@@ -116,6 +117,8 @@ function makeHarness(overrides: {
 
   const runReact = vi.fn();
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: messageStore as any,

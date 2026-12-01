@@ -81,6 +81,8 @@ async function runCli(
       ...process.env,
       CHESTNUT_ROOT: state.root,
       CHESTNUT_CALLER_AGENT_ID: undefined,
+      CHESTNUT_AGENT_INVOCATION: undefined,
+      CHESTNUT_SUBAGENT_TASK_ID: undefined,
       NODE_ENV: 'test',
       GIT_CONFIG_NOSYSTEM: '1',
     },

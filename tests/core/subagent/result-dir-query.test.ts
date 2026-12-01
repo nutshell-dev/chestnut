@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * phase 1879 Step C: resolveSubagentRunDir（SubAgent 两命名空间存在性归 owner）。
  *
@@ -141,8 +142,20 @@ describe('Phase 2249 Step D: persisted execution correlation projection', () => 
     const cases: Array<{ name: string; input: (resultDir: string) => unknown; correlation: object }> = [
       { name: 'legacy absent', input: resultDir => legacyInput(resultDir), correlation: { kind: 'absent' } },
       {
+        name: 'current run options known',
+        input: resultDir => ({
+          ...legacyInput(resultDir, 'contract-a'),
+          schema_version: 2,
+          inheritedAccess: makeTestAgentAccess(),
+          parentActorId: 'test-parent',
+        }),
+        correlation: { kind: 'known', currentContractId: 'contract-a' },
+      },
+      {
         name: 'prepared absent',
         input: () => prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
           prompt: 'prepared input', tools: { manifest: registry.freeze() },
         }),
         correlation: { kind: 'absent' },
@@ -159,7 +172,7 @@ describe('Phase 2249 Step D: persisted execution correlation projection', () => 
       },
       {
         name: 'unknown version',
-        input: resultDir => ({ ...legacyInput(resultDir, 'contract-a'), schema_version: 2 }),
+        input: resultDir => ({ ...legacyInput(resultDir, 'contract-a'), schema_version: 3 }),
         correlation: { kind: 'unavailable', reason: 'unsupported execution input schema version' },
       },
       {

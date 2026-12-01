@@ -1,0 +1,480 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as path from 'node:path';
+import { rmSync } from 'node:fs';
+import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { createTempDir } from '../../utils/temp.js';
+import {
+  makeTestAgentAccess,
+  makeTestPreparedSubagentInput,
+} from '../../helpers/agent-access.js';
+import {
+  createSubagentExecutionRunner,
+  inspectSubagentInputAccess,
+  prepareLegacySubagentInput,
+  createSubAgentRecoveryStore,
+  type SubagentExecutionDriver,
+  type SubagentExecutionRunner,
+} from '../../../src/core/subagent/index.js';
+import { createCanonicalToolManifestFromDefinitions } from '../../../src/foundation/tools/index.js';
+import type { CompleteLLMResponse } from '../../../src/core/step-executor/index.js';
+import {
+  makeFullTaskId,
+  makeShortTaskId,
+  type SubAgentTask,
+  type TaskExecutionPort,
+} from '../../../src/core/async-task-system/types.js';
+import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
+import { consumeTaskExecution, EXECUTION_LINK_FILE } from '../../../src/core/async-task-system/execution-consumer.js';
+import { createExecutionInputStore } from '../../../src/core/async-task-system/execution-input-store.js';
+import { recoverTasks } from '../../../src/core/async-task-system/task-recovery.js';
+import {
+  EXECUTION_RESUME_INTENT_FILE,
+  loadExecutionResumeIntent,
+  persistExecutionResumeIntent,
+} from '../../../src/core/async-task-system/execution-resume-intent.js';
+import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
+
+const roots: string[] = [];
+afterEach(() => {
+  vi.restoreAllMocks();
+  while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true });
+});
+
+function audit(): AuditLog {
+  return { write: vi.fn(), preview: String, message: String, summary: String };
+}
+
+function makeTask(input: unknown, id = '550e8400-e29b-41d4-a716-446655440000'): SubAgentTask {
+  return {
+    kind: 'subagent',
+    id: makeFullTaskId(id),
+    shortId: makeShortTaskId(id.slice(0, 8)),
+    intent: 'preserve accepted work',
+    timeoutMs: 60_000,
+    parentClawId: 'parent',
+    createdAt: '2026-01-01T00:00:00.000Z',
+    executionInput: { schema_version: 1, input },
+  };
+}
+
+interface Harness {
+  readonly fs: NodeFileSystem;
+  readonly task: SubAgentTask;
+  readonly resultDir: string;
+  readonly runningPath: string;
+  readonly pendingPath: string;
+  readonly executions: number;
+  readonly runner: (access?: ReturnType<typeof makeTestAgentAccess>) => SubagentExecutionRunner;
+  readonly newRunner: (access?: ReturnType<typeof makeTestAgentAccess>) => SubagentExecutionRunner;
+}
+
+async function harness(input: unknown = makeTestPreparedSubagentInput('accepted task', 60_000)): Promise<Harness> {
+  const root = await createTempDir('ats-execution-context-');
+  roots.push(root);
+  const fs = new NodeFileSystem({ baseDir: root });
+  const task = makeTask(input);
+  const resultDir = `tasks/queues/results/${task.id}`;
+  const runningPath = `tasks/queues/running/${task.id}.json`;
+  const pendingPath = `tasks/queues/pending/${task.id}.json`;
+  await Promise.all([
+    fs.ensureDir('tasks/queues/running'), fs.ensureDir('tasks/queues/pending'),
+    fs.ensureDir('tasks/queues/done'), fs.ensureDir('tasks/queues/failed'), fs.ensureDir(resultDir),
+  ]);
+  await fs.writeAtomic(runningPath, JSON.stringify(task));
+  await checkpoint(fs, resultDir);
+
+  let executions = 0;
+  let attempts = 0;
+  const newAttemptId = () => `attempt-${++attempts}`;
+  const runner = (boundAccess = makeTestAgentAccess()): SubagentExecutionRunner => {
+    const driver: SubagentExecutionDriver = {
+      inspectInput: request => inspectSubagentInputAccess(request.input, boundAccess, { resume: request.resume }),
+      createAttempt: request => {
+        executions += 1;
+        return {
+          completion: (async () => {
+            const loaded = await createSubAgentRecoveryStore({ fs, resultDir }).loadCursorStrict();
+            if (loaded.kind !== 'valid') {
+              throw new Error(`checkpoint unavailable: ${loaded.kind === 'unreadable' ? loaded.reason : 'missing'}`);
+            }
+            return { content: `${request.resume ? 'resumed' : 'started'}:${loaded.cursor.kind}` };
+          })(),
+          close: () => {},
+        };
+      },
+    };
+    return createSubagentExecutionRunner({ fs, newAttemptId, boundAccess, driver });
+  };
+  return {
+    fs, task, resultDir, runningPath, pendingPath,
+    get executions() { return executions; },
+    runner,
+    newRunner: runner,
+  };
+}
+
+async function checkpoint(fs: NodeFileSystem, resultDir: string): Promise<void> {
+  const response: CompleteLLMResponse = {
+    response: { content: [{ type: 'text', text: 'committed progress' }], stop_reason: 'end_turn' },
+    llmInfo: { model: 'fixture', inputTokens: 1, outputTokens: 1, latencyMs: 1 },
+    committedAtMs: 1,
+  };
+  const store = createSubAgentRecoveryStore({ fs, resultDir });
+  await store.llmResponseCommitted(response);
+  await store.commitConversation();
+}
+
+async function executeBlocked(h: Harness): Promise<{ moveDone: ReturnType<typeof vi.fn>; moveFailed: ReturnType<typeof vi.fn>; deliver: ReturnType<typeof vi.fn> }> {
+  const moveDone = vi.fn();
+  const moveFailed = vi.fn();
+  const deliver = vi.fn();
+  const execution = h.runner(makeTestAgentAccess({ scope: 'c'.repeat(64) }));
+  await executeSubAgentTask(h.task, new AbortController().signal, {
+    fs: h.fs,
+    auditWriter: audit(),
+    postProcessors: new Map(),
+    moveTaskToDone: moveDone,
+    moveTaskToFailed: moveFailed,
+    execution,
+    inputStore: createExecutionInputStore(h.fs),
+    deliverySink: { deliver },
+  });
+  return { moveDone, moveFailed, deliver };
+}
+
+async function recover(h: Harness, execution: TaskExecutionPort = h.runner()): Promise<void> {
+  await recoverTasks({ fs: h.fs, auditWriter: audit(), execution });
+}
+
+function intentQuery(h: Harness) {
+  return { taskId: h.task.id, runId: h.task.id, resultDir: h.resultDir };
+}
+
+describe('Phase 2284 F1 execution-context blocking and recovery', () => {
+  it('keeps an accepted task blocked without post-processing, terminal moves or LLM waiting', async () => {
+    const h = await harness();
+    const { moveDone, moveFailed, deliver } = await executeBlocked(h);
+
+    expect(moveDone).not.toHaveBeenCalled();
+    expect(moveFailed).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(h.executions).toBe(0);
+    expect(await h.fs.exists(`${h.resultDir}/post-process-input.json`)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${LLM_WAIT_FILE}`)).toBe(false);
+    const opened = await h.runner(makeTestAgentAccess({ scope: 'c'.repeat(64) })).open({
+      runId: h.task.id, resultDir: h.resultDir,
+    });
+    expect(opened).toMatchObject({
+      kind: 'found',
+      view: { state: 'settled', outcome: { recovery: 'execution_context' } },
+    });
+  });
+
+  it('restores matching v2 access, persists intent before pending and continues the real checkpoint once', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const restored = h.runner();
+    const resume = vi.spyOn(restored, 'resume');
+
+    await recover(h, restored);
+
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    expect(await h.fs.exists(h.runningPath)).toBe(false);
+    expect(resume).not.toHaveBeenCalled();
+    const intent = await loadExecutionResumeIntent(h.fs, intentQuery(h));
+    expect(intent).toMatchObject({ kind: 'ok', intent: { reason: 'execution_context', previousAttemptId: 'attempt-1' } });
+
+    const outcome = await consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    });
+    expect(outcome).toMatchObject({ sourceIsError: false, content: 'resumed:next-llm' });
+    expect(h.executions).toBe(1);
+    expect(resume).toHaveBeenCalledTimes(1);
+    expect(resume.mock.calls[0][0]).toMatchObject({
+      previousAttemptId: 'attempt-1',
+      deadlineAtMs: Date.parse(h.task.createdAt) + h.task.timeoutMs,
+    });
+    expect(JSON.parse(await h.fs.read(`${h.resultDir}/${EXECUTION_LINK_FILE}`))).toMatchObject({ attemptId: 'attempt-2' });
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+    const successorClaim = JSON.parse(await h.fs.read(`${h.resultDir}/execution/attempts/2/claim.json`)) as Record<string, unknown>;
+    expect(successorClaim).toMatchObject({
+      startBasis: { kind: 'resume', previousAttemptId: 'attempt-1' },
+      deadlineAtMs: Date.parse(h.task.createdAt) + h.task.timeoutMs,
+    });
+  });
+
+  it('keeps legacy input blocked on startup and never writes a resume intent', async () => {
+    const legacy = prepareLegacySubagentInput({
+      prompt: 'legacy without inherited access',
+      tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
+      budget: { timeoutMs: 60_000 },
+    });
+    const h = await harness(legacy);
+    const moveDone = vi.fn();
+    const moveFailed = vi.fn();
+    await executeSubAgentTask(h.task, new AbortController().signal, {
+      fs: h.fs, auditWriter: audit(), postProcessors: new Map(), moveTaskToDone: moveDone, moveTaskToFailed: moveFailed,
+      execution: h.runner(), inputStore: createExecutionInputStore(h.fs), deliverySink: { deliver: vi.fn() },
+    });
+    expect(moveDone).not.toHaveBeenCalled();
+    expect(moveFailed).not.toHaveBeenCalled();
+
+    const restored = h.runner();
+    const resume = vi.spyOn(restored, 'resume');
+    await recover(h, restored);
+    expect(h.executions).toBe(0);
+    expect(resume).not.toHaveBeenCalled();
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+    await expect(restored.inspectRecoveryReadiness({ runId: h.task.id, resultDir: h.resultDir })).resolves.toMatchObject({
+      kind: 'blocked', reason: 'missing_binding',
+    });
+  });
+
+  it('does not turn an outcome publication failure into stable blocked or post-process it', async () => {
+    const h = await harness();
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    let failed = false;
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content): Promise<AtomicWriteResult> => {
+      if (!failed && recordPath.includes('/.outcome.json.staging-')) {
+        failed = true;
+        throw new Error('injected outcome publication failure');
+      }
+      return originalWrite(recordPath, content);
+    });
+    const moveDone = vi.fn();
+    const moveFailed = vi.fn();
+    const deliver = vi.fn();
+    await expect(executeSubAgentTask(h.task, new AbortController().signal, {
+      fs: h.fs, auditWriter: audit(), postProcessors: new Map(), moveTaskToDone: moveDone, moveTaskToFailed: moveFailed,
+      execution: h.runner(makeTestAgentAccess({ scope: 'c'.repeat(64) })),
+      inputStore: createExecutionInputStore(h.fs), deliverySink: { deliver },
+    })).rejects.toThrow(/not durably published/);
+
+    expect(moveDone).not.toHaveBeenCalled();
+    expect(moveFailed).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(await h.fs.exists(`${h.resultDir}/post-process-input.json`)).toBe(false);
+    const reopened = h.runner(makeTestAgentAccess({ scope: 'c'.repeat(64) }));
+    const observation = await reopened.open({ runId: h.task.id, resultDir: h.resultDir });
+    expect(observation).toMatchObject({ kind: 'found', view: { state: 'recovery_required' } });
+    expect(observation.kind === 'found' ? observation.view.outcome : undefined).toBeUndefined();
+    const actualOpen = reopened.open.bind(reopened);
+    vi.spyOn(reopened, 'open').mockImplementation(async query => {
+      const observed = await actualOpen(query);
+      return observed.kind === 'found' && observed.owner === 'alive'
+        ? { ...observed, owner: 'gone' as const }
+        : observed;
+    });
+    const readiness = vi.spyOn(reopened, 'inspectRecoveryReadiness');
+    await recover(h, reopened);
+    expect(readiness).not.toHaveBeenCalled();
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+  });
+});
+
+describe('Phase 2284 F1 resume-intent crash boundaries', () => {
+  it('does not migrate pending when intent persistence fails', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) throw new Error('injected intent write failure');
+      return originalWrite(recordPath, content);
+    });
+    const restored = h.runner();
+    const resume = vi.spyOn(restored, 'resume');
+
+    await recover(h, restored);
+    expect(resume).not.toHaveBeenCalled();
+    expect(h.executions).toBe(0);
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(h.pendingPath)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+  });
+
+  it('retains intent across a pending-move failure and resumes only after replay', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const originalMove = h.fs.move.bind(h.fs);
+    let failMove = true;
+    vi.spyOn(h.fs, 'move').mockImplementation(async (from, to) => {
+      if (failMove && from === h.runningPath && to === h.pendingPath) {
+        failMove = false;
+        throw new Error('injected pending migration failure');
+      }
+      return originalMove(from, to);
+    });
+    const restored = h.runner();
+    await recover(h, restored);
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(true);
+    expect(h.executions).toBe(0);
+
+    await recover(h, restored);
+    expect(await h.fs.exists(h.pendingPath)).toBe(true);
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(h.executions).toBe(1);
+  });
+
+  it('retains intent when resume itself fails and never falls back to start', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const restored = h.runner();
+    await recover(h, restored);
+    const actualResume = restored.resume.bind(restored);
+    const start = vi.spyOn(restored, 'start');
+    let failResume = true;
+    const resume = vi.spyOn(restored, 'resume').mockImplementation(async request => {
+      if (failResume) {
+        failResume = false;
+        throw new Error('injected resume admission failure');
+      }
+      return actualResume(request);
+    });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toThrow('injected resume admission failure');
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(true);
+    expect(start).not.toHaveBeenCalled();
+    expect(h.executions).toBe(0);
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(resume).toHaveBeenCalledTimes(2);
+    expect(start).not.toHaveBeenCalled();
+    expect(h.executions).toBe(1);
+  });
+
+  it('reconnects an existing successor after the final link write fails without starting a third attempt', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const restored = h.runner();
+    await recover(h, restored);
+    const resume = vi.spyOn(restored, 'resume');
+    const originalWrite = h.fs.writeAtomic.bind(h.fs);
+    let failSuccessorLink = true;
+    vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+      if (failSuccessorLink && recordPath.endsWith(EXECUTION_LINK_FILE) && content.includes('attempt-2')) {
+        failSuccessorLink = false;
+        throw new Error('injected final link failure');
+      }
+      return originalWrite(recordPath, content);
+    });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toThrow('injected final link failure');
+    const linkedResume = await resume.mock.results[0]?.value;
+    if (!linkedResume) throw new Error('expected successor resume reference');
+    await linkedResume.completion;
+    expect(h.executions).toBe(1);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(true);
+    expect(await h.fs.exists(`${h.resultDir}/execution/attempts/2/claim.json`)).toBe(true);
+
+    // A new owner instance follows previousAttemptId; it must attach ordinal 2,
+    // not call start or acquire ordinal 3.
+    const restarted = h.newRunner();
+    const start = vi.spyOn(restarted, 'start');
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restarted, inputStore: createExecutionInputStore(h.fs),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(start).not.toHaveBeenCalled();
+    expect(h.executions).toBe(1);
+    expect(await h.fs.exists(`${h.resultDir}/execution/attempts/3/claim.json`)).toBe(false);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+  });
+
+  it('keeps intent after link success when cleanup fails and converges without re-execution', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const restored = h.runner();
+    await recover(h, restored);
+    const cleanupResume = vi.spyOn(restored, 'resume');
+    const originalDelete = h.fs.delete.bind(h.fs);
+    let failCleanup = true;
+    vi.spyOn(h.fs, 'delete').mockImplementation(async recordPath => {
+      if (failCleanup && recordPath.endsWith(EXECUTION_RESUME_INTENT_FILE)) {
+        failCleanup = false;
+        throw new Error('injected intent cleanup failure');
+      }
+      return originalDelete(recordPath);
+    });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toThrow('injected intent cleanup failure');
+    const cleanedResume = await cleanupResume.mock.results[0]?.value;
+    if (!cleanedResume) throw new Error('expected successor resume reference');
+    await cleanedResume.completion;
+    expect(h.executions).toBe(1);
+    expect(JSON.parse(await h.fs.read(`${h.resultDir}/${EXECUTION_LINK_FILE}`))).toMatchObject({ attemptId: 'attempt-2' });
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: h.newRunner(), inputStore: createExecutionInputStore(h.fs),
+    })).resolves.toMatchObject({ sourceIsError: false });
+    expect(h.executions).toBe(1);
+    expect(await h.fs.exists(`${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`)).toBe(false);
+  });
+
+  it('blocks conflicting LLM and execution-context intents instead of choosing one', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const previous = { runId: h.task.id, resultDir: h.resultDir, attemptId: 'attempt-1' };
+    await persistExecutionResumeIntent(h.fs, {
+      schema_version: 1, taskId: h.task.id, runId: h.task.id, resultDir: h.resultDir,
+      previousAttemptId: previous.attemptId, reason: 'execution_context', createdAtMs: 10,
+    });
+    await h.fs.writeAtomic(`${h.resultDir}/${LLM_WAIT_FILE}`, JSON.stringify({
+      schema_version: 1, orchestrator_instance: 'claw-process', nextProbeAt: 10, recordedAt: 5,
+      expiresAt: 1000, reason: 'shared', execution: { ...previous, attemptId: 'different-attempt' },
+      resumeIntent: { target: 'pending', decidedAt: 10 },
+    }));
+    const restored = h.runner();
+    const resume = vi.spyOn(restored, 'resume');
+
+    await recover(h, restored);
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(resume).not.toHaveBeenCalled();
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toMatchObject({ code: 'execution_resume_intent_conflict' });
+    expect(resume).not.toHaveBeenCalled();
+    expect(h.executions).toBe(0);
+  });
+});
+
+describe('Phase 2284 F1 strict recovery observations', () => {
+  it('holds a corrupt execution resume intent without deleting it or resuming', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    const intentPath = `${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`;
+    await h.fs.writeAtomic(intentPath, JSON.stringify({ schema_version: 1, previousAttemptId: 'attempt-1' }));
+    const restored = h.runner();
+    const resume = vi.spyOn(restored, 'resume');
+
+    await recover(h, restored);
+    expect(await h.fs.exists(h.runningPath)).toBe(true);
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(resume).not.toHaveBeenCalled();
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toMatchObject({ code: 'execution_resume_intent_corrupt' });
+    expect(h.executions).toBe(0);
+  });
+
+  it('returns unavailable for corrupt owner records instead of claiming a stable binding block', async () => {
+    const h = await harness();
+    await executeBlocked(h);
+    await h.fs.writeAtomic(path.join(h.resultDir, 'execution/attempts/1/claim.json'), '{not-json');
+    await expect(h.runner().inspectRecoveryReadiness({ runId: h.task.id, resultDir: h.resultDir })).resolves.toMatchObject({
+      kind: 'unavailable', reason: expect.stringContaining('corrupt'),
+    });
+  });
+});

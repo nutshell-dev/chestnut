@@ -33,6 +33,8 @@ import {
   type SubagentFinalOutcome,
   type SubagentRunner,
   type SubagentStartRequest,
+  requireSubagentParentAccess,
+  SUBAGENT_ACCESS_ADMISSION_MESSAGE,
 } from '../subagent/index.js';
 
 import { synthesizeFormB } from './_helpers.js';
@@ -54,6 +56,7 @@ const FAILURE_ERROR_CODE: Record<ShadowRunFailure['kind'], string> = {
   registry_unavailable: 'registry_unavailable',
   manifest_mismatch: 'shadow_manifest_revision_mismatch',
   llm_unavailable: 'llm_unavailable',
+  permission_unavailable: 'permission_unavailable',
 };
 
 /** phase 1865 (SH-D5)：kind → FAILED 事件的 phase col（留痕阶段标识）。 */
@@ -63,6 +66,7 @@ const FAILURE_AUDIT_PHASE: Record<ShadowRunFailure['kind'], string> = {
   registry_unavailable: 'registry',
   manifest_mismatch: 'manifest',
   llm_unavailable: 'llm',
+  permission_unavailable: 'permission',
 };
 
 /** phase 1865 (SH-D5)：失败统一产出——一条 FAILED 留痕 + typed outcome 派生的工具层返回。 */
@@ -155,6 +159,17 @@ function failShadowOutcome(
 }
 
 export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
+  let inheritedAccess;
+  try {
+    inheritedAccess = requireSubagentParentAccess(opts.ctx);
+  } catch (error) {
+    return {
+      success: false,
+      content: SUBAGENT_ACCESS_ADMISSION_MESSAGE,
+      error: 'subagent_access_binding',
+      metadata: { cause: error },
+    };
+  }
   // phase 1865 (SH-D3)：单一身份上下文（isShadow 事实派生自此，不再硬编码）。
   const identity = createShadowIdentity({ originClawId: opts.ctx.clawId });
   const shadowId = identity.shadowId;
@@ -251,6 +266,11 @@ export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
     const detail = 'LLM not available in execution context';
     return failShadow(opts.ctx, shadowId, { kind: 'llm_unavailable', detail }, `[chestnut shadow] llm unavailable: ${detail}`, detail);
   }
+  const permissionChecker = opts.ctx.permissionChecker;
+  if (!permissionChecker) {
+    const detail = 'Permission checker not available in execution context';
+    return failShadow(opts.ctx, shadowId, { kind: 'permission_unavailable', detail }, `[chestnut shadow] permission unavailable: ${detail}`, detail);
+  }
 
   let liveManifestRevision: string | undefined;
   if (typeof baseRegistry.getManifest === 'function') {
@@ -286,6 +306,8 @@ export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
 
     const request: RunSubagentOptions = {
       agentId: shadowId,
+      parentActorId: opts.ctx.clawId,
+      boundAccess: inheritedAccess,
       toolProfile: 'full',
       clawDir: opts.ctx.clawDir,
       fs: opts.ctx.fs,
@@ -313,13 +335,15 @@ export async function runShadow(opts: RunShadowOptions): Promise<ToolResult> {
       // Phase 2248 H2: only synchronous Shadow inherits the parent signal. The
       // SubAgent runner keeps it attached until actual convergence; G4 async stays detached.
       signal: opts.ctx.signal,
-      permissionChecker: opts.ctx.permissionChecker,
+      permissionChecker,
     };
 
     let result: RunSubagentResult;
     if (opts.subagentRunner) {
       const timeoutMs = opts.timeoutMs ?? SHADOW_DEFAULT_TIMEOUT_MS;
       const input = prepareSubagentInput({
+        inheritedAccess,
+        parentActorId: opts.ctx.clawId,
         prompt: '',
         systemPrompt: restoredSystemPrompt,
         messages: synthesizedMessages,

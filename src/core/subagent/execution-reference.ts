@@ -7,6 +7,7 @@
 import * as path from 'node:path';
 import { formatErr } from '../../foundation/node-utils/index.js';
 import { SUBAGENT_EXECUTION_DIR } from './constants.js';
+import { inspectSubagentInputAccess } from './access-binding.js';
 import {
   normalizeSubagentLocation,
   SubagentExecutionStore,
@@ -26,6 +27,7 @@ import type {
   SubagentExecutionQuery,
   SubagentExecutionRef,
   SubagentExecutionView,
+  SubagentRecoveryReadiness,
   SubagentFinalOutcome,
   SubagentObservation,
   SubagentRunner,
@@ -133,6 +135,12 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
     // when stop-intent persistence failed; only actual convergence may settle it.
     if (receipt.accepted) this.runtime?.stop(reason);
     return receipt;
+  }
+
+  /** @internal The digest already owned by this claim; no private store access escapes. */
+  get claimedInputDigest(): string {
+    if (!this.writer) throw new SubagentExecutionStoreError('conflict', 'read-only reference has no claimed input digest');
+    return this.writer.claim.inputDigest;
   }
 
   /** @internal Owner capability used by Step D, never by open/read-only references. */
@@ -370,6 +378,43 @@ export class SubagentRunnerImpl implements SubagentRunner {
     return ref;
   }
 
+  async inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness> {
+    const normalized = normalizeQuery(query);
+    const boundAccess = this.options.boundAccess;
+    if (!boundAccess) {
+      return { kind: 'unavailable', reason: 'fixed SubAgent access capability is unavailable' };
+    }
+    try {
+      const store = this.store(normalized.location);
+      const read = await store.read(normalized.location.runId, normalized.attemptId);
+      if (read.kind !== 'found') {
+        return {
+          kind: 'unavailable',
+          reason: read.kind === 'not_found'
+            ? 'original execution input or latest attempt is unavailable'
+            : read.reason,
+        };
+      }
+      const inspected = inspectSubagentInputAccess(read.input.input, boundAccess, { resume: true });
+      if (inspected.kind === 'allowed') {
+        return { kind: 'ready', previousAttemptId: read.claim.attemptId };
+      }
+      return {
+        kind: 'blocked',
+        reason: inspected.error.reason,
+        evidenceRef: read.view.outcome?.evidenceRef ?? path.join(
+          normalized.location.resultDir,
+          SUBAGENT_EXECUTION_DIR,
+          'attempts',
+          String(read.claim.ordinal),
+          'outcome.json',
+        ),
+      };
+    } catch (error) {
+      return { kind: 'unavailable', reason: formatErr(error) };
+    }
+  }
+
   async open(query: SubagentExecutionQuery): Promise<SubagentObservation> {
     const normalized = normalizeQuery(query);
     const store = this.store(normalized.location);
@@ -394,7 +439,13 @@ export class SubagentRunnerImpl implements SubagentRunner {
     let view = read.view;
     if (activeRef) {
       try {
-        view = await activeRef.read();
+        const activeView = await activeRef.read();
+        // An in-memory final outcome whose publication failed is private
+        // convergence evidence, not a stable external recovery fact. Expose only
+        // the disk recovery_required view to ATS/CLI observers in that case.
+        view = activeView.state === 'recovery_required' && read.view.outcome === undefined
+          ? read.view
+          : activeView;
       } catch (error) {
         return this.corruptObservation(normalized.location, error);
       }

@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, expect, it, vi } from 'vitest';
 import { ToolExecutorImpl } from '../../../src/foundation/tools/executor.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -11,6 +12,7 @@ import { createNotifyClawTool } from '../../../src/core/claw-topology/tools/noti
 
 function context(execution?: ExecContextImpl['execution']) {
   return new ExecContextImpl({
+      access: makeTestAgentAccess(),
     clawId: 'caller',
     clawDir: '/tmp',
     profile: 'full',

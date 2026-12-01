@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * verifier invariants merged test file (test reorganization — mechanical merge,
  * 不改任何断言逻辑)
@@ -53,6 +54,8 @@ const { mockRunSubagentRobustness } = vi.hoisted(() => ({
 describe('phase 993: verifier-job D.1 signal + D.2 catch audit emit', () => {
   function makeConfig(overrides: Partial<VerifierConfig> = {}): VerifierConfig {
     return {
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'verifier-test',
       clawId: 'claw-test',
       clawDir: '/tmp/claw',
@@ -140,6 +143,8 @@ describe('phase 993: verifier-job D.1 signal + D.2 catch audit emit', () => {
 describe('phase 1080: verifier-job cancel skip', () => {
   function makeConfig(overrides: Partial<VerifierConfig> = {}): VerifierConfig {
     return {
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'verifier-test-contract-1',
       clawId: 'claw-test',
       clawDir: '/tmp/claw',
@@ -433,6 +438,8 @@ describe('phase 1133 C fork — contract verifier robustness', () => {
 
   function makeConfig(overrides: Partial<VerifierConfig> = {}): VerifierConfig {
     return {
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'verifier-test',
       clawId: 'claw-test',
       clawDir: '/tmp/claw',

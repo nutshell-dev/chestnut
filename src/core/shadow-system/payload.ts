@@ -17,10 +17,15 @@ import { synthesizeFormB } from './_helpers.js';
 import { SHADOW_DEFAULT_TIMEOUT_MS, SHADOW_DETACHED } from './constants.js';
 import {
   DONE_TOOL_NAME,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
+  requireSubagentParentAccess,
+  type LegacyPreparedSubagentInputV1,
+  type LegacySubagentInputDeclaration,
   type PreparedSubagentInput,
 } from '../subagent/index.js';
 import type {
+  LegacyShadowExecutorPayload,
   LegacyShadowPayloadDecodeResult,
   ShadowExecutorPayload,
   ShadowIdentity,
@@ -57,6 +62,8 @@ export function buildShadowPayload(opts: SpawnShadowSubagentOptions): ShadowExec
   });
 
   return {
+    inheritedAccess: requireSubagentParentAccess(opts.ctx),
+    parentActorId: opts.ctx.clawId,
     systemPrompt: opts.systemPrompt,
     messages,
     toolsForLLM: structuredClone(opts.toolsForLLM),
@@ -77,15 +84,16 @@ export function buildShadowPayload(opts: SpawnShadowSubagentOptions): ShadowExec
 /** Shadow's established agent-loop cap; ordinary SubAgent defaults do not replace it. */
 const SHADOW_MAX_STEPS_DEFAULT = 100;
 
-/** Freeze Shadow's parent snapshot and execution restrictions before submission. */
-export function prepareShadowInput(payload: ShadowExecutorPayload): PreparedSubagentInput {
+function shadowDeclaration(
+  payload: ShadowExecutorPayload | LegacyShadowExecutorPayload,
+): LegacySubagentInputDeclaration {
   const manifest = createCanonicalToolManifestFromDefinitions(payload.toolsForLLM);
   if (manifest.revision !== payload.manifestRevision) {
     throw new TypeError(
       `shadow manifest revision mismatch: parent=${payload.manifestRevision} canonical=${manifest.revision}`,
     );
   }
-  return prepareSubagentInput({
+  return {
     prompt: '',
     systemPrompt: payload.systemPrompt,
     messages: payload.messages,
@@ -107,7 +115,23 @@ export function prepareShadowInput(payload: ShadowExecutorPayload): PreparedSuba
         : {}),
     },
     resultCapture: { toolName: DONE_TOOL_NAME },
+  };
+}
+
+/** Freeze Shadow's parent snapshot and execution restrictions before submission. */
+export function prepareShadowInput(payload: ShadowExecutorPayload): PreparedSubagentInput {
+  return prepareSubagentInput({
+    ...shadowDeclaration(payload),
+    inheritedAccess: payload.inheritedAccess,
+    parentActorId: payload.parentActorId,
   });
+}
+
+/** Historical migration only: emit v1 without inventing access or parent facts. */
+export function prepareLegacyShadowInput(
+  payload: LegacyShadowExecutorPayload,
+): LegacyPreparedSubagentInputV1 {
+  return prepareLegacySubagentInput(shadowDeclaration(payload));
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -124,7 +148,7 @@ function isOptionalNonNegativeNumber(value: unknown): boolean {
 }
 
 /** Exhaustive legacy owner-shape validation; no field is stripped or defaulted. */
-function isShadowExecutorPayload(value: unknown): value is ShadowExecutorPayload {
+function isShadowExecutorPayload(value: unknown): value is LegacyShadowExecutorPayload {
   if (!isRecord(value) || !hasOnlyKeys(value, [
     'systemPrompt', 'messages', 'toolsForLLM', 'manifestRevision', 'promptRevision',
     'identity', 'detached', 'budget', 'postProcessor',
@@ -164,7 +188,7 @@ export function decodeLegacyShadowPayload(payload: unknown): LegacyShadowPayload
     return { kind: 'invalid', reason: 'legacy Shadow executor payload failed owner-shape validation' };
   }
   try {
-    prepareShadowInput(payload);
+    prepareLegacyShadowInput(payload);
     return { kind: 'decoded', value: structuredClone(payload) };
   } catch (error) {
     // silent: the original validation failure is returned as an explicit invalid fact.

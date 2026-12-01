@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * Tool Executor tests - Phase 2 质量审查补充
  * 
@@ -37,6 +38,7 @@ describe('ToolExecutor', () => {
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     auditWriter = new AuditWriter(mockFs, 'audit.tsv');
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       profile: 'full',
@@ -342,6 +344,7 @@ describe('ToolExecutor', () => {
       
       const failingAuditWriter = new AuditWriter(mockFs, 'readonly/audit.tsv');
       const readonlyCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',
@@ -398,6 +401,7 @@ describe('ToolExecutor', () => {
       });
 
       const signalCtx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
         clawId: 'test-claw',
         clawDir: tempDir,
         profile: 'full',

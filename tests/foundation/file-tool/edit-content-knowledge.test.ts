@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'crypto';
 import { promises as fs } from 'fs';
@@ -85,6 +86,7 @@ describe('Phase 2281 Step D: edit content knowledge survives recovery without wi
     }) as FileSystem;
     const audit = makeAudit();
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       workspaceDir,

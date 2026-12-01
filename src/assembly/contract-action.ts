@@ -26,6 +26,8 @@ import { loadSubAgentTask } from '../core/async-task-system/index.js';
 import { wireClawTopology } from './wire-claw-topology.js';
 import { createCrossTargetAccess } from './cross-target-access.js';
 import { createContractCancellationDelivery } from './contract-cancellation-delivery.js';
+import { describeAgentExecutionAccess, rootPermissionOptions } from './agent-access.js';
+import { createClawPermissionChecker } from '../core/permissions/index.js';
 
 export interface ContractActionFsDeps {
   fsFactory: (baseDir: string) => FileSystem;
@@ -115,6 +117,12 @@ async function buildContractActionContext(
   const clawFs = deps.fsFactory(clawDir);
   const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
   const audit = createSystemAudit(clawFs, clawDir);
+  const agentAccess = describeAgentExecutionAccess({
+    chestnutRoot,
+    clawId,
+    clawDir,
+    fs: deps.fsFactory(chestnutRoot),
+  });
   const toolRegistry = createToolRegistry();
 
   let summonPolicy: ReturnType<typeof createSummonVerifyPolicy> | undefined;
@@ -141,6 +149,7 @@ async function buildContractActionContext(
       audit,
       toolRegistry,
       isMotion,
+      agentAccess,
       // phase 1864 Step G（CT-D10）：跨目标 capability 装配期授予。
       crossTargetAccess: createCrossTargetAccess({
         grantedBy: 'claw-cross-target',
@@ -160,6 +169,12 @@ async function buildContractActionContext(
     clawId: makeClawId(clawId),
     fs: clawFs,
     audit,
+    access: agentAccess,
+    permissionChecker: createClawPermissionChecker({
+      ...rootPermissionOptions(clawDir),
+      audit,
+      fs: clawFs,
+    }),
     toolRegistry,
     fsFactory: deps.fsFactory,
     notifyClaw: (targetClawId, message) => clawNotifier.notify(targetClawId, message),

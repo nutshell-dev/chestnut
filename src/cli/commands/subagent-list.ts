@@ -94,6 +94,8 @@ export async function subagentListCommand(deps: { fsFactory: (baseDir: string) =
         persistence: e.persistence ?? null,
         degraded: e.degraded ?? [],
         outcome: e.outcome ?? null,
+        blockedReason: e.blockedReason ?? null,
+        evidenceRef: e.evidenceRef ?? null,
         error: e.error ?? null,
         started_at: e.startedAt ? e.startedAt.toISOString() : null,
         duration_ms: e.durationMs ?? null,
@@ -138,6 +140,11 @@ export async function subagentListCommand(deps: { fsFactory: (baseDir: string) =
     }
 
     console.log('─'.repeat(92));
+    for (const e of entries) {
+      if (e.status === 'blocked') {
+        console.log(`Blocked: ${e.id}: ${e.blockedReason ?? 'execution context recovery is blocked'}${e.evidenceRef ? ` (evidence: ${e.evidenceRef})` : ''}`);
+      }
+    }
     console.log(`\nTotal: ${entries.length} entries`);
   }
   for (const issue of correlationIssues) {

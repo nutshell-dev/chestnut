@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /** SubAgent task executor tests — prepared owner input and ATS lifecycle. */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
@@ -31,6 +32,8 @@ function makeTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
 function makeDeps(task: SubAgentTask, failure?: Error) {
   const parentStreamLog = { write: vi.fn() };
   const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'test-parent',
     prompt: task.intent,
     ...(task.systemPrompt !== undefined ? { systemPrompt: task.systemPrompt } : {}),
     tools: { manifest: createCanonicalToolManifest([]) },

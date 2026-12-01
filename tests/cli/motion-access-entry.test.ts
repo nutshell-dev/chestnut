@@ -3,12 +3,19 @@ import { initCommand } from '../../src/cli/commands/init.js';
 import { startCommand as startWatchdog } from '../../src/cli/commands/watchdog-cli.js';
 import { dispatchSkillListCommand } from '../../src/cli/commands/dispatch-skill-list.js';
 import { notifyRunningDaemons } from '../../src/cli/commands/config.js';
-import { captureCliCallerIdentity } from '../../src/cli/motion-cli-guard.js';
-import { CALLER_AGENT_ID_ENV } from '../../src/foundation/command-tool/index.js';
+import { captureCliCallerIdentity, registerMotionCliGuard } from '../../src/cli/motion-cli-guard.js';
+import { AGENT_INVOCATION_ENV, CALLER_AGENT_ID_ENV, encodeAgentInvocation } from '../../src/foundation/command-tool/index.js';
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
+import { Command } from 'commander';
 
 describe('direct Motion command entry capability checks', () => {
   beforeEach(() => {
+    const access = makeTestAgentAccess({ subject: 'alice' });
+    registerMotionCliGuard(new Command(), {
+      describeAccess: (clawId) => makeTestAgentAccess({ subject: clawId }),
+    });
     vi.stubEnv(CALLER_AGENT_ID_ENV, 'alice');
+    vi.stubEnv(AGENT_INVOCATION_ENV, encodeAgentInvocation({ actorId: 'alice', access }));
     captureCliCallerIdentity();
   });
 

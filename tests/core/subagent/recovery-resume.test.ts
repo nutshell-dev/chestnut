@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 1933 Step D: SubAgent 通用安全续跑测试。
  *
@@ -160,6 +161,8 @@ function makeAgent(
     formatForLLM: vi.fn(() => []),
   };
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: AGENT_ID,
     resultDir,
     messageStore,
@@ -492,6 +495,9 @@ describe('Phase 1933 Step D: SubAgent 通用安全续跑', () => {
     const registry = createToolRegistry();
 
     const result = await runSubagent({
+      parentActorId: 'test-parent',
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
       agentId: 'fresh-agent',
       clawDir: 'claw',
       fs,

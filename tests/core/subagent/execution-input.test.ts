@@ -1,7 +1,10 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { describe, expect, it } from 'vitest';
 import { createCanonicalToolManifestFromDefinitions } from '../../../src/foundation/tools/index.js';
 import {
+  decodeStoredSubagentInput,
   decodeSubagentInput,
+  prepareLegacySubagentInput,
   prepareSubagentInput,
   resolveSubagentSystemPrompt,
   type PreparedSubagentInput,
@@ -9,6 +12,9 @@ import {
 } from '../../../src/core/subagent/execution-input.js';
 import { DEFAULT_SUBAGENT_SYSTEM_PROMPT, SUBAGENT_WORKSPACE_PROMPT_TEMPLATE } from '../../../src/templates/prompts/subagent.js';
 import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
+
+const inheritedAccess = makeTestAgentAccess();
+const identity = { inheritedAccess, parentActorId: 'caller' };
 
 const manifest = createCanonicalToolManifestFromDefinitions([
   {
@@ -20,6 +26,7 @@ const manifest = createCanonicalToolManifestFromDefinitions([
 
 function declaration(): SubagentInputDeclaration {
   return {
+    ...identity,
     prompt: 'perform the delegated task',
     systemPrompt: {
       kind: 'template',
@@ -56,9 +63,9 @@ function roundTrip(value: PreparedSubagentInput): PreparedSubagentInput {
 
 describe('Phase 2248 Step E PreparedSubagentInput', () => {
   it('prepares ordinary defaults and preserves them through an equivalent JSON round trip', () => {
-    const prepared = prepareSubagentInput({ prompt: 'ordinary task', tools: { manifest } });
+    const prepared = prepareSubagentInput({ ...identity, prompt: 'ordinary task', tools: { manifest } });
     expect(prepared).toMatchObject({
-      schema_version: 1,
+      schema_version: 2,
       kind: 'prepared_subagent_input',
       prompt: 'ordinary task',
       systemPrompt: { kind: 'text', text: DEFAULT_SUBAGENT_SYSTEM_PROMPT },
@@ -94,7 +101,10 @@ describe('Phase 2248 Step E PreparedSubagentInput', () => {
 
   it('rejects missing required prepared capabilities instead of applying legacy defaults during decode', () => {
     const prepared = prepareSubagentInput(declaration());
-    for (const field of ['systemPrompt', 'tools', 'execution', 'toolProfile', 'budget', 'resultCapture'] as const) {
+    for (const field of [
+      'systemPrompt', 'tools', 'execution', 'toolProfile', 'budget', 'resultCapture',
+      'inheritedAccess', 'parentActorId',
+    ] as const) {
       const incomplete: Record<string, unknown> = { ...structuredClone(prepared) };
       delete incomplete[field];
       expect(() => decodeSubagentInput(incomplete)).toThrow(TypeError);
@@ -140,9 +150,9 @@ describe('Phase 2248 Step E PreparedSubagentInput', () => {
 
   it('preserves and rejects unsupported input and template versions', () => {
     const prepared = prepareSubagentInput(declaration());
-    const future = { ...structuredClone(prepared), schema_version: 2 };
+    const future = { ...structuredClone(prepared), schema_version: 3 };
     const before = JSON.stringify(future);
-    expect(() => decodeSubagentInput(future)).toThrow(/unsupported PreparedSubagentInput schema_version: 2/);
+    expect(() => decodeSubagentInput(future)).toThrow(/unsupported PreparedSubagentInput schema_version: 3/);
     expect(JSON.stringify(future)).toBe(before);
 
     const futureTemplate = structuredClone(prepared);
@@ -154,5 +164,18 @@ describe('Phase 2248 Step E PreparedSubagentInput', () => {
     const templateBefore = JSON.stringify(templateWithFutureVersion);
     expect(() => decodeSubagentInput(templateWithFutureVersion)).toThrow(/unsupported template version: 2/);
     expect(JSON.stringify(templateWithFutureVersion)).toBe(templateBefore);
+  });
+
+  it('keeps legacy v1 bytes readable without granting execution or changing its digest', () => {
+    const { inheritedAccess: _access, parentActorId: _parent, ...legacyDeclaration } = declaration();
+    const legacy = prepareLegacySubagentInput(legacyDeclaration);
+    const bytes = JSON.stringify(legacy);
+    const restored = decodeStoredSubagentInput(JSON.parse(bytes));
+
+    expect(legacy.schema_version).toBe(1);
+    expect(legacy).not.toHaveProperty('inheritedAccess');
+    expect(legacy).not.toHaveProperty('parentActorId');
+    expect(JSON.stringify(restored)).toBe(bytes);
+    expect(() => decodeSubagentInput(JSON.parse(bytes))).toThrow(/unsupported PreparedSubagentInput schema_version: 1/);
   });
 });

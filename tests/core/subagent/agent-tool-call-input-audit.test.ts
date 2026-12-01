@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * Phase 1411 (reframe of phase 1409) — subagent onToolCallInput audit emit reverse.
  *
@@ -78,6 +79,8 @@ function makeSubAgent() {
   const sw = { write: vi.fn() };
 
   const agent = new SubAgent({
+      inheritedAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
     agentId: 'test-agent',
     resultDir: 'tasks/queues/results/test-agent',
     messageStore: { save: vi.fn().mockResolvedValue(undefined) } as any,

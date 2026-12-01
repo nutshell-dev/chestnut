@@ -48,6 +48,8 @@ describe('Phase 2248 I: AsyncTaskSystem minimal execution/delivery surface', () 
     expect(executor).not.toContain('createPerTaskRegistry');
     const business = read('src/assembly/business-systems.ts');
     expect(business).toContain('createDefaultSubagentExecutionRunner({');
+    expect(business).toContain('boundAccess: agentAccess');
+    expect(business).toContain('permissionChecker,');
     expect(business).toContain('const execution: TaskExecutionPort = subagentRunner;');
     expect(business).not.toContain('createSubagentTaskExecutor');
     expect(business).not.toContain('runSubagent');

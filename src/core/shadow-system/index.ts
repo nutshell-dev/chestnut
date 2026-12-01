@@ -26,10 +26,12 @@ export { spawnShadowSubagent } from './spawn-shadow-subagent.js';
 export {
   buildShadowPayload,
   decodeLegacyShadowPayload,
+  prepareLegacyShadowInput,
   prepareShadowInput,
 } from './payload.js';
 export { migrateShadowTaskInputs } from './task-input-migration.js';
 export type {
+  LegacyShadowExecutorPayload,
   LegacyShadowPayloadDecodeResult,
   ShadowExecutorPayload,
   ShadowTaskInputMigrationResult,

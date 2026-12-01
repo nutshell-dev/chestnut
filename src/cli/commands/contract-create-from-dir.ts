@@ -14,6 +14,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import { makeContractId } from '../../core/contract/index.js';
 import { parseAndValidateContractYaml, notifyContractCreated } from './contract-helpers.js';
 import { CliError } from '../errors.js';
+import { getCapturedCliSubagentTaskId } from '../motion-cli-guard.js';
 
 // phase 324 H10: 拷贝硬化常量；脚本资产宿主中立发布，执行支持由 L1 裁决。
 const COPY_ALLOWED_EXTENSIONS = new Set(['.sh', '.cmd', '.bat', '.md', '.txt', '.json', '.yaml', '.yml']);
@@ -103,7 +104,7 @@ export async function contractCreateFromDirCommand(
   try {
     contractId = await deps.contractSystem.create({
       contract,
-      subagentTaskId: process.env.CHESTNUT_SUBAGENT_TASK_ID,
+      subagentTaskId: getCapturedCliSubagentTaskId(),
       clawDir: clawId,
       verificationAssets: assets,
     });

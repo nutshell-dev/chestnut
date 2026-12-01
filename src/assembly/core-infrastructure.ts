@@ -58,6 +58,9 @@ import {
 import { AssemblyConstructionError } from './construction-failure.js';
 import { ensureClawPrimaryEntryId, loadClawConfig } from './config/config-load.js';
 import type { AssembleConfig, AssemblyContributions } from './types.js';
+import { createClawPermissionChecker } from '../core/permissions/index.js';
+import { describeAgentExecutionAccess, rootPermissionOptions } from './agent-access.js';
+import type { AgentAccessBinding } from '../foundation/tools/index.js';
 
 interface CoreInfraInput {
   config: AssembleConfig;
@@ -94,6 +97,9 @@ export interface CoreInfraOutput {
   clawDir: string;
   clawId: string;
   topology: ClawTopology;
+  /** Fixed root access/checker shared by Contract, Runtime and business systems. */
+  agentAccess: AgentAccessBinding;
+  permissionChecker: ReturnType<typeof createClawPermissionChecker>;
 }
 
 /**
@@ -341,6 +347,18 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
 
     // phase 1406: 单一 truth source（提前到 toolRegistry 装配前供 wireClawTopology 使用）
     const chestnutRoot = resolveChestnutRoot(clawDir, isMotion);
+    // Root capabilities are fixed after audit/fs readiness and before Contract.
+    const agentAccess = describeAgentExecutionAccess({
+      chestnutRoot,
+      clawId,
+      clawDir,
+      fs: fsFactory(chestnutRoot),
+    });
+    const permissionChecker = createClawPermissionChecker({
+      ...rootPermissionOptions(clawDir),
+      audit: auditWriter,
+      fs: clawFs,
+    });
 
     // --- L3-L5: toolRegistry（空；SummonTool 留给 Runtime） ---
     let toolRegistry: ToolRegistry;
@@ -364,6 +382,7 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
         audit: auditWriter,
         toolRegistry,
         isMotion,
+        agentAccess,
         // phase 1864 Step G（CT-D10）：跨目标 capa 装配期授予（motion / claw 面主体）。
         crossTargetAccess: createCrossTargetAccess({
           grantedBy: isMotion ? 'motion-cross-target' : 'claw-cross-target',
@@ -439,6 +458,8 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       // bridge/summonQuery）不传 bootReconcile、保持不 init（详 manager.ts deps 注释）。
       contractManager = await createContractSystem({
         clawDir, clawId: makeClawId(clawId), fs: systemFs, audit: auditWriter, llm,
+        access: agentAccess,
+        permissionChecker,
         toolRegistry,   // phase 704: toolRegistry 注入 ContractSystem
         toolTimeoutMs,  // phase 1029 / F-2
         fsFactory,
@@ -501,6 +522,8 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       clawDir,
       clawId,
       topology,
+      agentAccess,
+      permissionChecker,
     };
   } catch (e) {
     // Cleanup remains observable without delaying the primary construction error.

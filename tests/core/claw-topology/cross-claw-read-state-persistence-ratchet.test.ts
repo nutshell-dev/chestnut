@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
  * Phase 1229 Step B: cross-claw read-state persistence ratchet.
  *
@@ -60,6 +61,7 @@ describe('cross-claw read-state persistence ratchet (Phase 1229 Step B)', () => 
     const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
     const motionFs = fsFactory(motionDir);
     const ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawsDir: path.join(tempDir, 'claws'),
       clawId: 'motion',
       clawDir: motionDir,

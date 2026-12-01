@@ -113,7 +113,7 @@ const outcomeSchema = z.object({
   evidenceRef: z.string().optional(),
   rawResult: jsonValueSchema.optional(),
   cause: z.unknown().optional(),
-  recovery: z.enum(['none', 'shared_dependency', 'uncertain_side_effect']),
+  recovery: z.enum(['none', 'shared_dependency', 'uncertain_side_effect', 'execution_context']),
   artifacts: z.array(z.object({ kind: z.string().min(1), path: z.string().min(1) }).strict()),
   degraded: z.array(z.object({
     stage: z.enum(['event', 'state', 'outcome', 'artifact']),

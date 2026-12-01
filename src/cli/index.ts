@@ -51,11 +51,11 @@ import { createSubagentCommand } from './commands/subagent.js';
 import { motionStepsCommand, motionStepCommand } from './commands/motion-steps.js';
 import { actionAuditFor } from './action-scope.js';
 import { CLI_AUDIT_EVENTS } from './audit-events.js';
-import { getChestnutRoot, getClawDir } from '../foundation/claw-identity/index.js';
+import { getChestnutRoot, getClawDir, getNamedSubrootDir } from '../foundation/claw-identity/index.js';
 import { MOTION_CLAW_ID } from '../core/claw-topology/index.js';
 // phase 1301 Step A：CLI composition root 只从 Assembly barrel 取 factory，
 // 在 fsFactory 定义后集中创建一次 RootConfig，index 自身 guard 与 router 共用同一实例。
-import { createRootConfig, createContractActionContext } from '../assembly/index.js';
+import { createRootConfig, createContractActionContext, describeAgentExecutionAccess } from '../assembly/index.js';
 import { createLLMConfiguration } from '../core/llm-configuration/index.js';
 import { AUDIT_FILE_STEM } from '../foundation/audit/index.js';
 // phase 1874 Step L: motion 族命令形状经 CLIProtocol catalog 投影（summary/options 单源）
@@ -109,6 +109,18 @@ program
 
 // phase 1986 Step G：motion CLI 调用者守卫——全局 preAction 钩子，早于一切 action/supervision/audit
 registerMotionCliGuard(program, {
+  describeAccess: (clawId) => {
+    const chestnutRoot = getChestnutRoot();
+    const clawDir = clawId === MOTION_CLAW_ID
+      ? getNamedSubrootDir(MOTION_CLAW_ID)
+      : getClawDir(clawId);
+    return describeAgentExecutionAccess({
+      chestnutRoot,
+      clawId,
+      clawDir,
+      fs: fsFactory(chestnutRoot),
+    });
+  },
   onDenied: (error) => {
     const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
     audit.write(
@@ -116,6 +128,8 @@ registerMotionCliGuard(program, {
       `caller=${error.callerKind}`,
       `operation=${error.operation}`,
       `command=${error.commandName}`,
+      ...(error.actorId !== undefined ? [`actor=${error.actorId}`] : []),
+      ...(error.subject !== undefined ? [`subject=${error.subject}`] : []),
     );
     void audit.dispose?.();
   },

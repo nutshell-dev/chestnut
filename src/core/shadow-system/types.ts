@@ -8,7 +8,11 @@ import type {
   TaskExecutionInputStore,
   TaskId,
 } from '../async-task-system/index.js';
-import type { PreparedSubagentInput } from '../subagent/index.js';
+import type {
+  LegacyPreparedSubagentInputV1,
+  SubagentAccessBindingError,
+} from '../subagent/index.js';
+import type { AgentAccessBinding } from '../../foundation/tools/index.js';
 import type { SHADOW_DETACHED } from './constants.js';
 
 
@@ -46,7 +50,7 @@ export interface SpawnShadowSubagentOptions {
 
 export type SpawnShadowSubagentResult =
   | { taskId: TaskId; shadowId: string }
-  | { success: false; content: string; error: string };
+  | { success: false; content: string; error: string; admissionError?: SubagentAccessBindingError };
 
 /**
  * phase 1865 (SH-D5)：shadow 运行失败 typed outcome——各早退点产出同构记录
@@ -57,7 +61,8 @@ export type ShadowRunFailure =
   | { readonly kind: 'prefix_synthesis'; readonly error: string }
   | { readonly kind: 'registry_unavailable'; readonly detail: string }
   | { readonly kind: 'manifest_mismatch'; readonly detail: string }
-  | { readonly kind: 'llm_unavailable'; readonly detail: string };
+  | { readonly kind: 'llm_unavailable'; readonly detail: string }
+  | { readonly kind: 'permission_unavailable'; readonly detail: string };
 
 /**
  * phase 1865 (SH-D3)：单一身份上下文（执行 owner 生成——async 路径经 buildShadowPayload /
@@ -75,7 +80,7 @@ export interface ShadowIdentity {
  * ATS 侧 opaque 消费与字段形态迁移归 phase 1863 E。
  */
 export type LegacyShadowPayloadDecodeResult =
-  | { readonly kind: 'decoded'; readonly value: ShadowExecutorPayload }
+  | { readonly kind: 'decoded'; readonly value: LegacyShadowExecutorPayload }
   | { readonly kind: 'not_applicable' }
   | { readonly kind: 'invalid'; readonly reason: string };
 
@@ -86,7 +91,7 @@ export type ShadowTaskInputMigrationStore = Pick<
 >;
 
 export type ShadowTaskInputMigrationResult =
-  | { readonly kind: 'migrated'; readonly taskId: FullTaskId; readonly input: PreparedSubagentInput }
+  | { readonly kind: 'migrated'; readonly taskId: FullTaskId; readonly input: LegacyPreparedSubagentInputV1 }
   | { readonly kind: 'not_applicable'; readonly taskId: FullTaskId }
   | { readonly kind: 'invalid'; readonly taskId: FullTaskId; readonly reason: string }
   | { readonly kind: 'source_changed'; readonly taskId: FullTaskId; readonly cause: unknown }
@@ -98,6 +103,9 @@ export type ShadowTaskInputMigrationResult =
     };
 
 export interface ShadowExecutorPayload {
+  /** Direct parent facts captured before asynchronous acceptance. */
+  readonly inheritedAccess: AgentAccessBinding;
+  readonly parentActorId: string;
   /** shadow 视角完整 system prompt（KV cache 对齐 main）。 */
   readonly systemPrompt: string;
   /** shadow 视角消息序列（synthesizeFormB 产物）。 */
@@ -119,3 +127,6 @@ export interface ShadowExecutorPayload {
   /** 结果处理（postProcessor 名——business adapter 面）。 */
   readonly postProcessor?: string;
 }
+
+/** Historical payload deliberately has no authorization facts and is migration-only. */
+export type LegacyShadowExecutorPayload = Omit<ShadowExecutorPayload, 'inheritedAccess' | 'parentActorId'>;

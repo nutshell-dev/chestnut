@@ -1,3 +1,4 @@
+import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
 /**
  * evolution misc invariants — updated for Phase 1206 Step C disk-state architecture.
  */
@@ -115,6 +116,8 @@ describe('boot-reconcile', () => {
         clawsBaseDir: fixtures.clawsBaseDir,
         clawFsFactory: (clawDir: string) => new NodeFileSystem({ baseDir: clawDir }),
         clawContractManagerFactory: (clawDir, targetClaw, fs) => new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
           clawDir,
           clawId: targetClaw,
           fs,
@@ -200,6 +203,8 @@ describe('system-contract-factory', () => {
 
       const factorySpy = vi.fn().mockImplementation((clawDir: string, targetClawName: string, fs: NodeFileSystem) => {
         return new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
           clawDir,
           clawId: targetClawName,
           fs,
@@ -278,6 +283,8 @@ describe('system-clawfs-factory', () => {
         clawsBaseDir,
         clawFsFactory: factory,
         clawContractManagerFactory: (clawDir, targetClawName, fs) => new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
           clawDir,
           clawId: targetClawName,
           fs,
@@ -316,6 +323,8 @@ describe('system-clawfs-factory', () => {
         clawsBaseDir,
         clawFsFactory: factory,
         clawContractManagerFactory: (clawDir, targetClawName, fs) => new ContractSystem({
+      access: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
           clawDir,
           clawId: targetClawName,
           fs,

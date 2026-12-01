@@ -25,6 +25,14 @@ export { applyRestrictedOverrides } from './restricted-tools.js';
 // Context
 export { ExecContextImpl } from './context.js';
 
+// Neutral effective-access protocol
+export { decodeAgentAccessBinding, sameAgentAccess } from './agent-access.js';
+export type {
+  AccessSubject,
+  AgentAccessBinding,
+  AgentInvocationIdentity,
+} from './agent-access.js';
+
 
 
 

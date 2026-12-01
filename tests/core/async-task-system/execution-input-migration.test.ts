@@ -17,7 +17,7 @@ import { createCanonicalToolManifestFromDefinitions } from '../../../src/foundat
 import type { ToolDefinition } from '../../../src/foundation/llm-provider/types.js';
 import {
   migrateShadowTaskInputs,
-  type ShadowExecutorPayload,
+  type LegacyShadowExecutorPayload,
 } from '../../../src/core/shadow-system/index.js';
 import {
   makeFullTaskId,
@@ -30,6 +30,7 @@ import {
   createMockWatcherFactory,
   makeTaskExecutionStub,
 } from '../../helpers/task-system.js';
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 
 const roots: string[] = [];
 afterEach(() => { while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true }); });
@@ -61,7 +62,7 @@ function legacySystem(root: string, fs: NodeFileSystem): AsyncTaskSystem {
   return new AsyncTaskSystem(root, fs, {
     auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
     fsFactory: () => fs,
-    execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn() },
+    execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     deliverySink: { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
   });
 }
@@ -80,7 +81,7 @@ const shadowTools: ToolDefinition[] = [{
 }];
 const shadowManifest = createCanonicalToolManifestFromDefinitions(shadowTools);
 
-function legacyShadowPayload(): ShadowExecutorPayload {
+function legacyShadowPayload(): LegacyShadowExecutorPayload {
   return {
     systemPrompt: 'frozen parent prompt',
     messages: [{ role: 'user', content: 'frozen Shadow instruction' }],
@@ -94,6 +95,24 @@ function legacyShadowPayload(): ShadowExecutorPayload {
 }
 
 describe('Phase 2248 F execution input migration', () => {
+  it('rejects new ordinary writers without prepared input instead of invoking the legacy hook', async () => {
+    const { root, fs } = await fixture();
+    const prepareLegacyInput = vi.fn(() => ({ schema_version: 1, kind: 'prepared_subagent_input' }));
+    const system = new AsyncTaskSystem(root, fs, {
+      auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
+      access: makeTestAgentAccess(), fsFactory: () => fs,
+      execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
+      prepareLegacyInput,
+      deliverySink: { deliver: vi.fn() },
+    });
+    const item = prepared();
+
+    await expect(system.schedule('subagent', item.payload)).rejects.toThrow(/prepared executionInput/);
+    expect(prepareLegacyInput).not.toHaveBeenCalled();
+    expect(await fs.exists('tasks/queues/pending')).toBe(false);
+    await system.shutdown(1);
+  });
+
   it('task schema accepts a strict versioned shell without removing legacy fields', () => {
     const item = taskFrom(prepared({ owner: 'shadow', nested: { keep: true } }));
     const withInput = { ...item, executionInput: { schema_version: 1, input: { owner_validated: true } } };
@@ -143,7 +162,7 @@ describe('Phase 2248 F execution input migration', () => {
     const system = new AsyncTaskSystem(root, fs, {
       auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
       fsFactory: () => fs,
-      execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn() },
+      execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
       prepareLegacyInput,
       deliverySink: { deliver: vi.fn() },
     });
@@ -313,6 +332,49 @@ describe('Phase 2248 F execution input migration', () => {
     expect(execution.open).not.toHaveBeenCalled();
     expect(execution.resume).not.toHaveBeenCalled();
     await system.shutdown(1);
+  });
+
+  it('a migrated legacy task becomes non-terminal blocked and stays blocked on restart', async () => {
+    const { root, fs } = await fixture();
+    const execution = makeTaskExecutionStub(async identity => ({
+      identity,
+      kind: 'failed',
+      content: 'Subagent recovery is blocked because the system could not restore its inherited permissions. Its recorded progress has been preserved.',
+      evidenceRef: `tasks/queues/results/${identity.runId}/execution/attempts/1/outcome.json`,
+      recovery: 'execution_context',
+    }));
+    const deliver = vi.fn(async () => ({ kind: 'delivered' as const }));
+    const system = new AsyncTaskSystem(root, fs, {
+      auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
+      access: makeTestAgentAccess(), fsFactory: () => fs, execution,
+      prepareLegacyInput: declaration => ({ legacy: declaration.prompt }),
+      deliverySink: { deliver }, createWatcher: createMockWatcherFactory(fs).factory,
+    });
+    const preparation = prepared();
+    await system.schedulePrepared('subagent', preparation);
+    await system.initialize();
+    await system.startDispatch();
+    await vi.waitFor(() => expect(execution.start).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
+
+    expect(deliver).not.toHaveBeenCalled();
+    expect(await fs.exists(`tasks/queues/running/${preparation.id}.json`)).toBe(true);
+    expect(await fs.exists(`tasks/queues/done/${preparation.id}.json`)).toBe(false);
+    expect(await fs.exists(`tasks/queues/failed/${preparation.id}.json`)).toBe(false);
+    expect(await fs.exists(`tasks/queues/results/${preparation.id}/execution-resume-intent.json`)).toBe(false);
+    await system.shutdown(1);
+
+    const restarted = new AsyncTaskSystem(root, fs, {
+      auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
+      access: makeTestAgentAccess(), fsFactory: () => fs, execution,
+      deliverySink: { deliver }, createWatcher: createMockWatcherFactory(fs).factory,
+    });
+    await restarted.initialize();
+    expect(execution.inspectRecoveryReadiness).toHaveBeenCalled();
+    expect(execution.resume).not.toHaveBeenCalled();
+    expect(await fs.exists(`tasks/queues/running/${preparation.id}.json`)).toBe(true);
+    expect(await fs.exists(`tasks/queues/pending/${preparation.id}.json`)).toBe(false);
+    await restarted.shutdown(1);
   });
 
   it('source hash changes fail explicitly before no-replace publication', async () => {

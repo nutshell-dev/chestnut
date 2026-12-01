@@ -1,25 +1,31 @@
 /**
  * @module L4.ClawTopology.MotionAccess
  *
- * Caller-scoped access to Motion topology. The CLI owns marker capture; this
- * module owns the typed capability and its authorization invariant. Neither
- * resolver nor capability construction reads process.env.
+ * Caller-scoped access to Motion topology. The CLI owns one-time transport
+ * capture; this module owns effective-subject admission and typed capabilities.
  */
 
+import {
+  sameAgentAccess,
+  type AgentAccessBinding,
+  type AgentInvocationIdentity,
+} from '../../foundation/tools/index.js';
 import { MOTION_CLAW_ID } from './motion-claw-id.js';
 
 export type MotionCaller =
   | { readonly kind: 'system'; readonly source: 'internal' }
   | { readonly kind: 'user'; readonly source: 'terminal' }
-  | { readonly kind: 'motion-agent'; readonly agentId: typeof MOTION_CLAW_ID }
-  | { readonly kind: 'agent'; readonly agentId: string };
+  /** agentId is the effective subject; actorId is the real executing actor. */
+  | { readonly kind: 'motion-agent'; readonly agentId: typeof MOTION_CLAW_ID; readonly actorId: string }
+  /** agentId is the effective subject; actorId is the real executing actor. */
+  | { readonly kind: 'agent'; readonly agentId: string; readonly actorId: string };
 
 export type MotionOperation = 'read' | 'configure' | 'start' | 'stop' | 'dispatch' | 'audit';
 
 export type MotionAccessCapability = Readonly<{
   caller: MotionCaller;
   operation: MotionOperation;
-  evidence: 'captured-cli-marker' | 'internal-system' | 'user-terminal';
+  evidence: 'captured-agent-invocation' | 'internal-system' | 'user-terminal';
 }>;
 
 const ISSUED_CAPABILITIES = new WeakSet<MotionAccessCapability>();
@@ -31,12 +37,25 @@ function issueMotionAccess(capability: MotionAccessCapability): MotionAccessCapa
   return issued;
 }
 
+export class AgentAccessMismatchError extends Error {
+  constructor(
+    public readonly actorId: string,
+    public readonly operation: MotionOperation,
+    public readonly reason = 'access-mismatch',
+  ) {
+    super(`captured agent access mismatch: operation=${operation} reason=${reason}`);
+    this.name = 'AgentAccessMismatchError';
+  }
+}
+
 export class MotionAccessDeniedError extends Error {
   constructor(
     public readonly callerKind: MotionCaller['kind'] | 'missing',
     public readonly operation: MotionOperation,
     public readonly commandName: string,
     reason: 'missing-capability' | 'untrusted-capability' | 'operation-mismatch' | 'caller-not-allowed',
+    public readonly actorId?: string,
+    public readonly subject?: string,
   ) {
     super(
       `motion access denied: caller=${callerKind} operation=${operation} ` +
@@ -46,16 +65,20 @@ export class MotionAccessDeniedError extends Error {
   }
 }
 
-/** Convert the one-time CLI capture into a capability; never re-read the marker. */
-export function createCapturedCliMotionAccess(
-  capturedCallerAgentId: string | undefined,
+/** Re-verify binding equality and issue an operation-scoped effective-subject capability. */
+export function createCapturedAgentMotionAccess(
+  identity: AgentInvocationIdentity,
+  expectedAccess: AgentAccessBinding,
   operation: MotionOperation,
 ): MotionAccessCapability {
-  if (capturedCallerAgentId === undefined) return createUserMotionAccess(operation);
-  const caller: MotionCaller = capturedCallerAgentId === MOTION_CLAW_ID
-    ? { kind: 'motion-agent', agentId: MOTION_CLAW_ID }
-    : { kind: 'agent', agentId: capturedCallerAgentId };
-  return issueMotionAccess({ caller, operation, evidence: 'captured-cli-marker' });
+  if (!sameAgentAccess(identity.access, expectedAccess)) {
+    throw new AgentAccessMismatchError(identity.actorId, operation);
+  }
+  const subject: string = identity.access.subject;
+  const caller: MotionCaller = subject === MOTION_CLAW_ID
+    ? { kind: 'motion-agent', agentId: MOTION_CLAW_ID, actorId: identity.actorId }
+    : { kind: 'agent', agentId: subject, actorId: identity.actorId };
+  return issueMotionAccess({ caller, operation, evidence: 'captured-agent-invocation' });
 }
 
 export function createUserMotionAccess(operation: MotionOperation): MotionAccessCapability {
@@ -108,6 +131,8 @@ export function requireMotionAccess(
       operation,
       commandName,
       'caller-not-allowed',
+      capability.caller.actorId,
+      capability.caller.agentId,
     );
   }
 }

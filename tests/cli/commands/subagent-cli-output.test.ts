@@ -161,6 +161,37 @@ describe('subagent-list', () => {
     });
   });
 
+  it('shows blocked reason and evidence in JSON and human output while retaining legacy completion', async () => {
+    const blocked: SubagentEntry = {
+      id: 'run-blocked', kind: 'spawn', status: 'blocked', source: 'execution',
+      blockedReason: 'inherited permissions cannot be restored',
+      evidenceRef: 'tasks/sync/spawn/run-blocked/execution/attempts/1/outcome.json',
+    };
+    vi.mocked(scanSubagentResults).mockResolvedValue([
+      blocked,
+      { id: 'old-complete', kind: 'spawn', status: 'completed', source: 'legacy' },
+      { id: 'old-unavailable', kind: 'spawn', status: 'unavailable', source: 'legacy' },
+    ]);
+
+    await subagentListCommand({ fsFactory }, { claw: 'test-claw', json: true });
+    const parsed = JSON.parse(consoleLogSpy.mock.calls.flat().join('\n'));
+    expect(parsed.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        id: 'run-blocked', status: 'blocked', blockedReason: blocked.blockedReason, evidenceRef: blocked.evidenceRef,
+      }),
+      expect.objectContaining({ id: 'old-complete', status: 'completed', blockedReason: null, evidenceRef: null }),
+      expect.objectContaining({ id: 'old-unavailable', status: 'unavailable', blockedReason: null }),
+    ]));
+
+    consoleLogSpy.mockClear();
+    await subagentListCommand({ fsFactory }, { claw: 'test-claw' });
+    const output = consoleLogSpy.mock.calls.flat().join('\n');
+    expect(output).toContain(`Blocked: run-blocked: ${blocked.blockedReason}`);
+    expect(output).toContain(`evidence: ${blocked.evidenceRef}`);
+    expect(output).toContain('old-complete');
+    expect(output).toContain('unavailable');
+  });
+
   it('filters the new stopping lifecycle status without changing text output fields', async () => {
     const stopping: SubagentEntry = {
       id: 'run-stopping',

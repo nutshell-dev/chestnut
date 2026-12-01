@@ -1,3 +1,4 @@
+import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * executor race-loser audit tests — phase 816 Step B2
  *
@@ -33,6 +34,7 @@ describe('executor race-loser audit (phase 816 B2)', () => {
     mockFs = new NodeFileSystem({ baseDir: tempDir });
     auditWriter = new AuditWriter(mockFs, 'audit.tsv');
     ctx = new ExecContextImpl({
+      access: makeTestAgentAccess(),
       clawId: 'test-claw',
       clawDir: tempDir,
       profile: 'full',
