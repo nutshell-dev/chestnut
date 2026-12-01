@@ -1434,3 +1434,66 @@ describe('Phase 2286 Step C link failure matrix at every call point', () => {
   }
 });
 
+describe('Phase 2286 Step C RL03 real runner rebuild', () => {
+  it.each([
+    'committed_platform_limited',
+    'committed_durability_unknown',
+  ] as const)('rebuilds the consumer after a %s link without a second successor', async kind => {
+    const h = await harness();
+    await executeBlocked(h);
+    const restored = h.runner();
+    await recover(h, restored);
+    const intentPath = `${h.resultDir}/${EXECUTION_RESUME_INTENT_FILE}`;
+    const linkFile = `${h.resultDir}/${EXECUTION_LINK_FILE}`;
+    const inputPath = `${h.resultDir}/execution/input.json`;
+    const cursorPath = `${h.resultDir}/recovery/cursor.json`;
+    const inputBefore = await h.fs.read(inputPath);
+    const digestBefore = (JSON.parse(inputBefore) as { inputDigest: string }).inputDigest;
+    const cursorBefore = await h.fs.read(cursorPath);
+    const deadline = Date.parse(h.task.createdAt) + h.task.timeoutMs;
+    const failure = installLinkFailure(h, kind);
+    const firstResume = vi.spyOn(restored, 'resume');
+
+    await expect(consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restored, inputStore: createExecutionInputStore(h.fs),
+    })).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+    failure.restore();
+
+    const firstRef = await firstResume.mock.results[0]?.value as TaskExecutionRef;
+    await firstRef.completion;
+    expect(firstResume).toHaveBeenCalledTimes(1);
+    expect(h.executions).toBe(1);
+    expect(await h.fs.exists(intentPath)).toBe(true);
+    expect(await h.fs.exists(linkFile)).toBe(true);
+    const claim2 = JSON.parse(await h.fs.read(`${h.resultDir}/execution/attempts/2/claim.json`)) as {
+      inputDigest: string;
+      deadlineAtMs: number;
+      startBasis: { kind: string; previousAttemptId?: string };
+    };
+    expect(claim2).toMatchObject({
+      inputDigest: digestBefore,
+      deadlineAtMs: deadline,
+      startBasis: { kind: 'resume', previousAttemptId: 'attempt-1' },
+    });
+    expect(await h.fs.read(cursorPath)).toBe(cursorBefore);
+    const linkBeforeRetry = await h.fs.read(linkFile);
+
+    const restarted = h.newRunner();
+    const start = vi.spyOn(restarted, 'start');
+    const write = vi.spyOn(h.fs, 'writeAtomic');
+    const outcome = await consumeTaskExecution(h.task, new AbortController().signal, {
+      fs: h.fs, execution: restarted, inputStore: createExecutionInputStore(h.fs),
+    });
+
+    expect(outcome).toMatchObject({ sourceIsError: false });
+    expect(start).not.toHaveBeenCalled();
+    expect(h.executions).toBe(1);
+    expect(await h.fs.exists(`${h.resultDir}/execution/attempts/3/claim.json`)).toBe(false);
+    expect(await h.fs.read(inputPath)).toBe(inputBefore);
+    expect((JSON.parse(await h.fs.read(inputPath)) as { inputDigest: string }).inputDigest).toBe(digestBefore);
+    expect(await h.fs.read(cursorPath)).toBe(cursorBefore);
+    expect(await h.fs.read(linkFile)).toBe(linkBeforeRetry);
+    expect(write.mock.calls.filter(([recordPath]) => recordPath.endsWith(EXECUTION_LINK_FILE))).toEqual([]);
+    expect(await h.fs.exists(intentPath)).toBe(false);
+  }, 30_000); // time-fixture: real runner rebuild budget
+});
