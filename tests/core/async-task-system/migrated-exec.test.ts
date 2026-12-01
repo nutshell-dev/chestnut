@@ -280,7 +280,7 @@ async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
 
   if (!mustTerminate) {
     try {
-      await waitUntilGone(input.runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      await waitForOwnedRunningTaskGone(input.runningFile, ASYNC_SETTLE_TIMEOUT_MS);
     } catch (error) {
       retainFailure(input.failures, error);
       mustTerminate = true;
@@ -342,6 +342,27 @@ async function waitUntilGone(file: string, timeoutMs = ASYNC_SETTLE_TIMEOUT_MS):
       await fs.access(file);
     } catch {
       return;
+    }
+    await sleepMs(WAIT_POLL_INTERVAL_MS);
+  }
+  throw new Error(`Timed out waiting for ${file} to disappear`);
+}
+
+const ownedRunningTaskAccess = {
+  access: (file: string): Promise<void> => fs.access(file),
+};
+
+async function waitForOwnedRunningTaskGone(
+  file: string,
+  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+): Promise<void> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    try {
+      await ownedRunningTaskAccess.access(file);
+    } catch (error) {
+      if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
+      throw error;
     }
     await sleepMs(WAIT_POLL_INTERVAL_MS);
   }
@@ -1007,7 +1028,7 @@ describe('createAsyncExecWrapper', () => {
 
       // Wait for the process to finish naturally and the background chain to deliver output.
       await fs.writeFile(releaseFile, 'go', 'utf-8');
-      await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      await waitForOwnedRunningTaskGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
 
       const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
       const output = await fs.readFile(resultFile, 'utf-8');
@@ -1539,6 +1560,104 @@ describe('createAsyncExecWrapper', () => {
       });
       expect(failures).toEqual([]);
       expect(handle.terminate).not.toHaveBeenCalled();
+    });
+
+    it.each(['EACCES', 'EIO'])('Phase 2285 C: preserves %s from the owned running-file read and still terminates', async code => {
+      const readError = Object.assign(new Error(`controlled ${code}`), { code });
+      const expectedGone = new ProcessExecError({
+        message: 'terminated',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
+      });
+      const handlePromise = Promise.reject(expectedGone);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => ({ status: 'gone' })),
+      } as unknown as ExecHandle;
+      const handleSettlement = observeSettlement(handlePromise);
+      const failures: unknown[] = [];
+      const spy = vi.spyOn(ownedRunningTaskAccess, 'access').mockRejectedValueOnce(readError);
+      try {
+        await cleanupMigratedExecution({
+          handle: () => handle,
+          handleSettlement: () => handleSettlement,
+          releaseFile: path.join(tmpDir, `release-${code}`),
+          runningFile: path.join(tmpDir, `controlled-${code}-running.json`),
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+
+        expect(failures).toEqual([readError]);
+        expect(handle.terminate).toHaveBeenCalledTimes(1);
+        expect(spy).toHaveBeenCalledTimes(1);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('Phase 2285 C: treats ENOENT as gone without extra termination', async () => {
+      const absent = Object.assign(new Error('controlled ENOENT'), { code: 'ENOENT' });
+      const handle = {
+        promise: Promise.resolve({} as ExecResult),
+        terminate: vi.fn(),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+      const spy = vi.spyOn(ownedRunningTaskAccess, 'access').mockRejectedValueOnce(absent);
+      try {
+        await cleanupMigratedExecution({
+          handle: () => handle,
+          handleSettlement: () => observeSettlement(handle.promise),
+          releaseFile: path.join(tmpDir, 'release-ENOENT'),
+          runningFile: path.join(tmpDir, 'controlled-ENOENT-running.json'),
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+
+        expect(failures).toEqual([]);
+        expect(handle.terminate).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('Phase 2285 C: accepts a successful read followed by ENOENT', async () => {
+      const absent = Object.assign(new Error('controlled ENOENT after present'), { code: 'ENOENT' });
+      const handle = {
+        promise: Promise.resolve({} as ExecResult),
+        terminate: vi.fn(),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+      const spy = vi.spyOn(ownedRunningTaskAccess, 'access')
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(absent);
+      try {
+        await cleanupMigratedExecution({
+          handle: () => handle,
+          handleSettlement: () => observeSettlement(handle.promise),
+          releaseFile: path.join(tmpDir, 'release-present-then-ENOENT'),
+          runningFile: path.join(tmpDir, 'controlled-present-then-ENOENT-running.json'),
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+
+        expect(failures).toEqual([]);
+        expect(spy).toHaveBeenCalledTimes(2);
+        expect(handle.terminate).not.toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('Phase 2285 C: does not misclassify a file that remains through the deadline', async () => {
+      const file = path.join(tmpDir, 'controlled-still-present-running.json');
+      const spy = vi.spyOn(ownedRunningTaskAccess, 'access').mockResolvedValue(undefined);
+      try {
+        await expect(waitForOwnedRunningTaskGone(file, 5)).rejects.toThrow(`Timed out waiting for ${file} to disappear`);
+        expect(spy).toHaveBeenCalled();
+      } finally {
+        spy.mockRestore();
+      }
     });
   });
 
