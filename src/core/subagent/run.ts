@@ -425,7 +425,11 @@ function createRunDriver(opts: SubagentRunDriverOptions): SubagentExecutionDrive
         if (jsonCapture !== undefined) rawResult.capturedResult = jsonCapture;
         if (degraded.length > 0) rawResult.degraded = degraded.map(item => ({ ...item }));
         return {
-          content: text,
+          // Public text for a normally completed default driver: a valid captured
+          // result wins (including the empty string); absent/malformed capture falls
+          // back to the original text. `text` itself stays untouched for compatibility
+          // projection and raw evidence.
+          content: getDisplayResult(text, capturedResult),
           rawResult,
           artifacts: [
             { kind: 'dialog', path: `${resultDir}/messages.json` },

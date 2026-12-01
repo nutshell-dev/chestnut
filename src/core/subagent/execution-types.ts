@@ -82,6 +82,7 @@ export interface SubagentOutcomeDocument {
   readonly ordinal: number;
   readonly sequence: number;
   readonly kind: SubagentOutcomeKind;
+  /** Public text supplied by the driver; the default driver uses a valid capture for normal completion. */
   readonly content: string;
   readonly evidenceRef?: string;
   readonly rawResult?: SubagentJsonValue;
@@ -103,6 +104,7 @@ export interface SubagentExecutionPersistence {
 export interface SubagentFinalOutcome {
   readonly identity: SubagentExecutionIdentity;
   readonly kind: SubagentOutcomeKind;
+  /** Driver-provided public text. For a normally completed default run this is the valid capture result. */
   readonly content: string;
   readonly evidenceRef?: string;
   readonly rawResult?: SubagentJsonValue;

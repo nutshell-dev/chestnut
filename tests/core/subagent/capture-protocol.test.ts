@@ -12,7 +12,11 @@
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { makeSubagentRunFs } from '../../helpers/subagent-run-fs.js';
-import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/agent-access.js';
+import {
+  makeTestAgentAccess,
+  makeTestPermissionChecker,
+  makeTestPreparedSubagentInput,
+} from '../../helpers/agent-access.js';
 
 vi.mock('../../../src/core/agent-executor/loop.js', () => ({
   runReact: vi.fn(),
@@ -31,7 +35,14 @@ vi.mock('../../../src/foundation/dialog-store/index.js', async (importOriginal) 
   }),
 }));
 
-import { runSubagent, getDisplayResult } from '../../../src/core/subagent/run.js';
+import {
+  createDefaultSubagentExecutionRunner,
+  getDisplayResult,
+  projectSubagentResult,
+  runSubagent,
+  startSubagent,
+} from '../../../src/core/subagent/run.js';
+import { createSubagentExecutionStore } from '../../../src/core/subagent/execution-store.js';
 import { parseCapturedResult } from '../../../src/core/subagent/tools/done.js';
 import { SUBAGENT_AUDIT_EVENTS } from '../../../src/core/subagent/audit-events.js';
 import { runReact } from '../../../src/core/agent-executor/loop.js';
@@ -157,5 +168,288 @@ describe('phase 1858 Step H: run 边界登记（SA-D7）', () => {
     expect(result.capturedResult).toEqual({ result: 'structured' });
     expect(getDisplayResult(result.text, result.capturedResult)).toBe('structured');
     expect(auditRows.filter((r) => r[0] === SUBAGENT_AUDIT_EVENTS.CAPTURE_PROTOCOL_MALFORMED)).toHaveLength(0);
+  });
+});
+
+/**
+ * Phase 2289 Step B: the public result of a normally completed default driver is
+ * the valid captured result (B01-B09). These cases go through the real default
+ * runner start/completion boundary; only the LLM loop, audit sink and dialog store
+ * remain the pre-existing vi.mock seams.
+ */
+describe('Phase 2289 Step B: public result projection', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function makeRegistry(customCapture?: unknown) {
+    return {
+      getAll: vi.fn().mockReturnValue([]),
+      formatForLLM: vi.fn().mockReturnValue([]),
+      getForProfile: vi.fn().mockReturnValue([]),
+      has: vi.fn((name: string) => name === 'done'),
+      // bindRunCapture substitutes 'done'; the custom result tool is read directly
+      // from the caller registry by the compatibility projection.
+      get: vi.fn((name: string) => (
+        name === 'custom_result' ? { name, capturedResult: customCapture } : undefined
+      )),
+      register: vi.fn(),
+      replace: vi.fn(),
+      unregister: vi.fn(),
+      freeze: vi.fn(),
+    } as any;
+  }
+
+  function makeRunOpts(agentId: string, options?: { customCapture?: unknown; resultTool?: string }) {
+    return {
+      parentActorId: 'test-parent',
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
+      agentId,
+      clawDir: '/tmp/test',
+      fs: makeFs(),
+      llm: {} as any,
+      registry: makeRegistry(options?.customCapture),
+      prompt: 'do something',
+      systemPrompt: 'system',
+      resultDir: `/tmp/test/result-${agentId}`,
+      syncDir: '/tmp/test/tasks/sync',
+      toolsForLLM: [],
+      ...(options?.resultTool !== undefined ? { resultTool: options.resultTool } : {}),
+    };
+  }
+
+  async function runWithDone(agentId: string, text: string, captured: string) {
+    runReactMock.mockImplementation(async (input: any) => {
+      const done = input.registry.get('done');
+      const result = await done.execute({ result: captured }, { requestStop: vi.fn() });
+      expect(result.success).toBe(true);
+      return { finalText: text, stopReason: 'end_turn' };
+    });
+    const ref = await startSubagent(makeRunOpts(agentId));
+    return ref.completion;
+  }
+
+  async function runWithText(agentId: string, text: string) {
+    runReactMock.mockResolvedValue({ finalText: text, stopReason: 'end_turn' });
+    const ref = await startSubagent(makeRunOpts(agentId));
+    return ref.completion;
+  }
+
+  async function runWithCustomCapture(agentId: string, text: string, capture: unknown) {
+    runReactMock.mockResolvedValue({ finalText: text, stopReason: 'end_turn' });
+    const ref = await startSubagent(makeRunOpts(agentId, {
+      customCapture: capture,
+      resultTool: 'custom_result',
+    }));
+    return ref.completion;
+  }
+
+  it('B01: a valid default done result becomes the public and persisted outcome content', async () => {
+    const fs = makeFs();
+    runReactMock.mockImplementation(async (input: any) => {
+      const done = input.registry.get('done');
+      await done.execute({ result: 'captured reason' }, { requestStop: vi.fn() });
+      return { finalText: '', stopReason: 'end_turn' };
+    });
+    const opts = { ...makeRunOpts('b01'), fs };
+    const ref = await startSubagent(opts);
+    const outcome = await ref.completion;
+
+    expect(outcome.kind).toBe('completed');
+    expect(outcome.content).toBe('captured reason');
+    expect(outcome.rawResult).toEqual({ text: '', capturedResult: { result: 'captured reason' } });
+
+    const persisted = JSON.parse(await fs.read('result-b01/execution/attempts/1/outcome.json'));
+    expect(persisted).toMatchObject({
+      kind: 'completed',
+      content: 'captured reason',
+      rawResult: { text: '', capturedResult: { result: 'captured reason' } },
+    });
+  });
+
+  it('B02: capture wins while raw text and projectSubagentResult.text keep the original text', async () => {
+    const outcome = await runWithDone('b02', 'supplemental text', 'captured reason');
+
+    expect(outcome.content).toBe('captured reason');
+    expect(outcome.rawResult).toMatchObject({ text: 'supplemental text' });
+    expect(projectSubagentResult(outcome)).toMatchObject({
+      text: 'supplemental text',
+      capturedResult: { result: 'captured reason' },
+    });
+  });
+
+  it('B03: no capture returns the original text verbatim (non-empty and empty)', async () => {
+    await expect(runWithText('b03-nonempty', 'plain final text')).resolves.toMatchObject({
+      content: 'plain final text',
+      rawResult: { text: 'plain final text' },
+    });
+    await expect(runWithText('b03-empty', '')).resolves.toMatchObject({
+      content: '',
+      rawResult: { text: '' },
+    });
+  });
+
+  it('B04: a legal empty or whitespace capture wins over non-empty text without trim/truthy fallback', async () => {
+    await expect(runWithCustomCapture('b04-empty', 'non-empty fallback', { result: '' }))
+      .resolves.toMatchObject({ content: '' });
+    await expect(runWithCustomCapture('b04-whitespace', 'non-empty fallback', { result: ' \n\t ' }))
+      .resolves.toMatchObject({ content: ' \n\t ' });
+  });
+
+  it('B05: malformed captures fall back to text, are audited once, and keep the original value', async () => {
+    const { createAuditWriter } = await import('../../../src/foundation/audit/index.js');
+    const auditRows: unknown[][] = [];
+    (createAuditWriter as unknown as ReturnType<typeof vi.fn>).mockReturnValue({
+      write: vi.fn((event: string, ...cols: unknown[]) => { auditRows.push([event, ...cols]); }),
+      summary: (s: string) => s,
+      message: (s: string) => s,
+      preview: (s: string) => s,
+    });
+
+    for (const [label, capture] of [
+      ['null', null],
+      ['string', 'plain string'],
+      ['missing result', { passed: true }],
+      ['non-string result', { result: 42 }],
+    ] as const) {
+      auditRows.length = 0;
+      const outcome = await runWithCustomCapture(`b05-${label.replaceAll(' ', '-')}`, 'text fallback', capture);
+      expect(outcome.content, label).toBe('text fallback');
+      expect(outcome.rawResult, label).toMatchObject({ text: 'text fallback' });
+      const malformed = auditRows.filter(row => row[0] === SUBAGENT_AUDIT_EVENTS.CAPTURE_PROTOCOL_MALFORMED);
+      expect(malformed, label).toHaveLength(1);
+    }
+
+    const legal = await runWithCustomCapture('b05-extra-key', 'text fallback', {
+      result: 'structured', extra: { keep: true },
+    });
+    expect(legal.content).toBe('structured');
+    expect(legal.rawResult).toMatchObject({
+      capturedResult: { result: 'structured', extra: { keep: true } },
+    });
+  });
+
+  it('B05: an unserializable capture keeps the owner error path instead of pretending completion', async () => {
+    runReactMock.mockResolvedValue({ finalText: 'text', stopReason: 'end_turn' });
+    const ref = await startSubagent(makeRunOpts('b05-bigint', {
+      customCapture: { result: 10n },
+      resultTool: 'custom_result',
+    }));
+    const outcome = await ref.completion;
+    expect(outcome.kind).toBe('failed');
+    expect(outcome.content).toContain('serialize a BigInt');
+    expect(outcome.cause).toBeInstanceOf(TypeError);
+  });
+
+  it('B06: multi-line Unicode and long captures are preserved byte-for-byte', async () => {
+    const capture = '第一行\n第二行 ✓\n' + 'x'.repeat(20_000) + '\nEND-2289';
+    const outcome = await runWithDone('b06', 'ignored', capture);
+    expect(outcome.content).toBe(capture);
+    expect(outcome.content.endsWith('\nEND-2289')).toBe(true);
+  });
+
+  it('B07: existing custom resultTool follows the same projection', async () => {
+    const outcome = await runWithCustomCapture('b07-custom', 'text fallback', { result: 'custom structured' });
+    expect(outcome.content).toBe('custom structured');
+    expect(outcome.rawResult).toMatchObject({ text: 'text fallback' });
+  });
+
+  it('B07: two concurrent default done runs keep independent capture channels', async () => {
+    runReactMock.mockImplementation(async (input: any) => {
+      const done = input.registry.get('done');
+      await done.execute({ result: `result-${input.ctx.clawId}` }, { requestStop: vi.fn() });
+      return { finalText: `text-${input.ctx.clawId}`, stopReason: 'end_turn' };
+    });
+
+    const [left, right] = await Promise.all([
+      startSubagent(makeRunOpts('b07-left')),
+      startSubagent(makeRunOpts('b07-right')),
+    ]);
+    const [leftOutcome, rightOutcome] = await Promise.all([left.completion, right.completion]);
+
+    expect(leftOutcome).toMatchObject({ content: 'result-b07-left', rawResult: { text: 'text-b07-left' } });
+    expect(rightOutcome).toMatchObject({ content: 'result-b07-right', rawResult: { text: 'text-b07-right' } });
+  });
+
+  it('B09: a new outcome is readable through a new reference without overriding the original text', async () => {
+    const opts = makeRunOpts('b09');
+    runReactMock.mockResolvedValue({ finalText: 'original text', stopReason: 'end_turn' });
+    const ref = await startSubagent(opts);
+    const outcome = await ref.completion;
+    expect(outcome.content).toBe('original text');
+
+    const store = createSubagentExecutionStore({ fs: opts.fs, resultDir: 'result-b09' });
+    const read = await store.read('b09');
+    expect(read.kind).toBe('found');
+    if (read.kind !== 'found') throw new Error('expected readable outcome');
+    expect(read.view.outcome).toMatchObject({
+      content: 'original text',
+      rawResult: { text: 'original text' },
+    });
+
+    const outcomePath = 'result-b09/execution/attempts/1/outcome.json';
+    const before = await opts.fs.read(outcomePath);
+    const runner = createDefaultSubagentExecutionRunner({
+      clawDir: opts.clawDir,
+      syncDir: opts.syncDir,
+      fs: opts.fs,
+      llm: opts.llm,
+      registry: opts.registry,
+      boundAccess: opts.boundAccess,
+      permissionChecker: opts.permissionChecker,
+    });
+    const opened = await runner.open({ runId: 'b09', resultDir: 'result-b09' });
+    expect(opened.kind).toBe('found');
+    if (opened.kind !== 'found') throw new Error('expected openable execution');
+    expect(opened.view.outcome?.content).toBe('original text');
+    expect(await opts.fs.read(outcomePath)).toBe(before);
+    const attempts = await opts.fs.list('result-b09/execution/attempts');
+    expect(attempts.map(entry => entry.name)).toEqual(['1']);
+  });
+
+  it('B09: an already committed legacy outcome keeps its content/raw/hash and is not retried', async () => {
+    const fs = makeFs();
+    const store = createSubagentExecutionStore({ fs, resultDir: 'result-b09-legacy' });
+    const location = { runId: 'b09-legacy', resultDir: 'result-b09-legacy' };
+    const prepared = await store.prepareInput(location, makeTestPreparedSubagentInput('legacy run'));
+    const claimed = await store.claimAttempt({
+      location,
+      inputDigest: prepared.document.inputDigest,
+      ordinal: 1,
+      parentAttemptId: null,
+      startBasis: 'start',
+    });
+    if (claimed.kind !== 'claimed') throw new Error('expected legacy claim');
+    await claimed.writer.transition({ state: 'prepared' });
+    await claimed.writer.transition({ state: 'running' });
+    await claimed.writer.settle({
+      kind: 'completed',
+      content: '',
+      rawResult: { text: '', capturedResult: { result: 'old reason kept as evidence' } },
+    });
+
+    const outcomePath = 'result-b09-legacy/execution/attempts/1/outcome.json';
+    const before = await fs.read(outcomePath);
+    const runner = createDefaultSubagentExecutionRunner({
+      clawDir: '/tmp/test',
+      syncDir: '/tmp/test/tasks/sync',
+      fs,
+      llm: {} as never,
+      registry: makeRegistry(),
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
+    });
+    const opened = await runner.open(location);
+    expect(opened.kind).toBe('found');
+    if (opened.kind !== 'found') throw new Error('expected legacy execution to open');
+    expect(opened.view.outcome).toMatchObject({
+      content: '',
+      rawResult: { text: '', capturedResult: { result: 'old reason kept as evidence' } },
+    });
+    expect(await fs.read(outcomePath)).toBe(before);
+    const attempts = await fs.list('result-b09-legacy/execution/attempts');
+    expect(attempts.map(entry => entry.name)).toEqual(['1']);
+    expect(runReactMock).not.toHaveBeenCalled();
   });
 });
