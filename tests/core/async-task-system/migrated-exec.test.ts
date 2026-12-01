@@ -60,6 +60,23 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
 }
 
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+async function waitForRunningTaskFile(dir: string, timeoutMs = ASYNC_SETTLE_TIMEOUT_MS): Promise<string> {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const names = await fs.readdir(dir).catch(() => [] as string[]);
+    const found = names.find(name => name.endsWith('.json'));
+    if (found !== undefined) return found;
+    await sleepMs(WAIT_POLL_INTERVAL_MS);
+  }
+  throw new Error(`Timed out waiting for a running task file in ${dir}`);
+}
+
 function makeMockAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
   const audit: AuditLog = {
@@ -520,14 +537,27 @@ describe('createAsyncExecWrapper', () => {
     expect(auditEvents.some(event => event[0] === 'exec_long_blocking_rejected')).toBe(true);
   });
 
-  it('should handle execWithHandle throwing', async () => {
+  it('propagates the original spawn rejection and removes the parent abort listener', async () => {
+    const spawnError = new Error('spawn denied');
+    const controller = new AbortController();
+    const addListener = vi.spyOn(controller.signal, 'addEventListener');
+    const removeListener = vi.spyOn(controller.signal, 'removeEventListener');
+    let proxySignal: AbortSignal | undefined;
     const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => { throw new Error('spawn denied'); },
+      execWithHandle: async (_args, ctx) => {
+        proxySignal = ctx.signal;
+        throw spawnError;
+      },
       softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
     });
 
-    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
-    await expect(tool.execute({ command: 'true' }, ctx)).rejects.toThrow('spawn denied');
+    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+    await expect(tool.execute({ command: 'true' }, ctx)).rejects.toBe(spawnError);
+
+    const installed = addListener.mock.calls.find(call => call[0] === 'abort')?.[1];
+    expect(installed).toBeTypeOf('function');
+    expect(removeListener).toHaveBeenCalledWith('abort', installed);
+    expect(proxySignal?.aborted).toBe(false);
   });
 
   it('should respect AbortSignal', async () => {
@@ -549,10 +579,75 @@ describe('createAsyncExecWrapper', () => {
     expect(result.content).toMatch(/aborted/i);
   });
 
-  it('should not kill process when original signal aborts after migration', async () => {
+  it('preserves the parent abort reason when the signal is already aborted', async () => {
+    const reason = { kind: 'pre-abort', detail: new Error('parent cancelled before spawn') };
+    const controller = new AbortController();
+    controller.abort(reason);
+    const addListener = vi.spyOn(controller.signal, 'addEventListener');
+    let proxySignal: AbortSignal | undefined;
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => execWithHandle(args, ctx),
+      execWithHandle: (args, ctx) => {
+        proxySignal = ctx.signal;
+        return execWithHandle(args, ctx);
+      },
+      softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
+    });
+    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+
+    const result = await tool.execute({ command: 'true' }, ctx);
+
+    expect(proxySignal?.aborted).toBe(true);
+    expect(proxySignal?.reason).toBe(reason);
+    expect(addListener).not.toHaveBeenCalled();
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('Command not started: abort signal already aborted');
+    const runningFiles = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR)).catch(() => [] as string[]);
+    expect(runningFiles).toHaveLength(0);
+  });
+
+  it('forwards the parent abort reason to the execution factory before migration', async () => {
+    const reason = new Error('cancel-before-migration');
+    const entered = deferred();
+    let proxySignal: AbortSignal | undefined;
+    const execWithHandle = createExecWithHandle();
+    const tool = system.createAsyncExecWrapper({
+      execWithHandle: async (args, ctx) => {
+        proxySignal = ctx.signal;
+        entered.resolve();
+        return execWithHandle(args, ctx);
+      },
+      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+    });
+    const controller = new AbortController();
+    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
+
+    const execPromise = tool.execute({
+      command: 'while [ ! -f release-before-migration ]; do sleep 0.01; done',
+    }, ctx);
+    await entered.promise;
+    await waitForRunningTaskFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
+    controller.abort(reason);
+
+    const result = await execPromise;
+    expect(proxySignal?.reason).toBe(reason);
+    expect(result.success).toBe(false);
+    expect(result.content).toMatch(/aborted/i);
+    const termEvents = auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_MIGRATED_EXEC_TERMINATION);
+    expect(termEvents).toHaveLength(1);
+    expect(termEvents[0]).toContain('trigger=abort');
+    expect(termEvents[0]).toContain('context=caller_abort');
+    expect(termEvents[0].some(c => c === 'status=gone')).toBe(true);
+  });
+
+  it('should not kill process when original signal aborts after migration', async () => {
+    let proxySignal: AbortSignal | undefined;
+    const execWithHandle = createExecWithHandle();
+    const tool = system.createAsyncExecWrapper({
+      execWithHandle: (args, ctx) => {
+        proxySignal = ctx.signal;
+        return execWithHandle(args, ctx);
+      },
       softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
     });
 
@@ -574,11 +669,14 @@ describe('createAsyncExecWrapper', () => {
     const pid = task.migratedExecution.leaderPid as number;
     expect(pid).toBeGreaterThan(0);
 
-    // Abort the original turn signal after migration.
-    controller.abort();
+    // Abort the original turn signal after migration with an explicit reason.
+    const reason = new Error('parent cancelled after migration');
+    controller.abort(reason);
     await sleepMs(POST_ABORT_SURVIVAL_OBSERVATION_MS);
 
-    // The process must still be alive because we detached the proxy signal.
+    // The proxy was detached from the parent, so the reason never reaches it and
+    // the process must still be alive because we detached the proxy signal.
+    expect(proxySignal?.aborted).toBe(false);
     expect(isAlive(pid)).toBe(true);
 
     // Wait for the process to finish naturally and the background chain to deliver output.
