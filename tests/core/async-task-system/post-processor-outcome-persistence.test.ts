@@ -33,7 +33,7 @@ import {
   RESULT_ENVELOPE_FILE,
 } from '../../../src/core/async-task-system/dirs.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
-import type { SubAgentTask, ToolRegistry } from '../../../src/core/async-task-system/types.js';
+import type { DeliverySink, SubAgentTask, TaskExecutionPort, ToolRegistry } from '../../../src/core/async-task-system/types.js';
 import type { ProcessedTaskResult } from '../../../src/core/async-task-system/result-delivery-types.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -42,10 +42,14 @@ import type { Tool } from '../../../src/foundation/tools/index.js';
 import type { PostProcessor } from '../../../src/core/async-task-system/post-processors/types.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { makePreparedInputStore, makeTaskExecutionStub } from '../../helpers/task-system.js';
+import { createSummonCreationClaimStore } from '../../../src/core/summon-system/creation-claim-store.js';
+import { createSummonContractExtractPostProcessor } from '../../../src/core/summon-system/post-processors/contract-extract.js';
+import { sendResult } from '../../../src/core/async-task-system/result-delivery.js';
 
 interface InMemoryFs extends FileSystem {
   files: Map<string, string>;
   setFailOnWrite(path: string): void;
+  clearFailOnWrite(path: string): void;
 }
 
 function makeInMemoryFs(): InMemoryFs {
@@ -101,6 +105,9 @@ function makeInMemoryFs(): InMemoryFs {
     setFailOnWrite(path: string) {
       failOnWrite.add(path);
     },
+    clearFailOnWrite(path: string) {
+      failOnWrite.delete(path);
+    },
   } as unknown as InMemoryFs;
 
   return fs;
@@ -132,11 +139,12 @@ function makeSubAgentTask(overrides?: Partial<SubAgentTask>): SubAgentTask {
 }
 
 function executorDeps(fs: FileSystem, auditWriter: AuditLog, overrides?: {
-  deliver?: (task: SubAgentTask, envelope: ProcessedTaskResult) => Promise<void>;
+  deliver?: DeliverySink['deliver'];
   postProcessors?: Map<string, PostProcessor>;
   execute?: () => Promise<{ content: string; sourceIsError: boolean; errorCategory?: string }>;
   moveTaskToDone?: (taskId: SubAgentTask['id']) => Promise<void>;
   moveTaskToFailed?: (taskId: SubAgentTask['id']) => Promise<void>;
+  execution?: TaskExecutionPort;
 }) {
   return {
     fs,
@@ -146,7 +154,7 @@ function executorDeps(fs: FileSystem, auditWriter: AuditLog, overrides?: {
     postProcessors: overrides?.postProcessors ?? new Map(),
     moveTaskToDone: overrides?.moveTaskToDone ?? vi.fn().mockResolvedValue(undefined),
     moveTaskToFailed: overrides?.moveTaskToFailed ?? vi.fn().mockResolvedValue(undefined),
-    execution: makeTaskExecutionStub(async identity => {
+    execution: overrides?.execution ?? makeTaskExecutionStub(async identity => {
       const outcome = await (overrides?.execute ?? (async () => ({ content: 'raw result', sourceIsError: false })))();
       return {
         identity,
@@ -921,5 +929,324 @@ describe('Phase 1396 Step L: recovery classification from the committed envelope
     });
     expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
     expect(fs.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(false);
+  });
+});
+
+/**
+ * Phase 2289 Step D08–D12: final write / catch / repeat-recovery boundaries with
+ * the real Summon processor, the real processed-result-store and recoverTasks.
+ * Injected failures are throws on the existing filesystem seam; the non-durable
+ * receipt gap (ATS-RESULT-WRITE-RECEIPT-GATE) is intentionally out of scope.
+ */
+describe('Phase 2289 Step D: final result write, delivery and recovery boundaries', () => {
+  let fs: InMemoryFs;
+  let audit: ReturnType<typeof makeAudit>;
+  const REPORT = 'real report\nsecond line';
+
+  beforeEach(() => {
+    fs = makeInMemoryFs();
+    audit = makeAudit();
+    vi.clearAllMocks();
+  });
+
+  function seedRunningTask(task: SubAgentTask): void {
+    const taskPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
+    fs.files.set(taskPath, JSON.stringify(task));
+    fs.list = vi.fn().mockImplementation(async (dir: string) => {
+      if (dir === TASKS_QUEUES_RUNNING_DIR) {
+        return [{ name: `${task.id}.json`, path: taskPath }];
+      }
+      const prefix = `${dir.replace(/\/$/, '')}/`;
+      const entries = [...fs.files.keys()]
+        .filter(key => key.startsWith(prefix))
+        .map(key => key.slice(prefix.length))
+        .filter(name => !name.includes('/'));
+      return entries.map(name => ({ name, path: `${dir}/${name}` }));
+    });
+  }
+
+  function makeSummonPostProcessor(
+    filesystem: FileSystem,
+    readOverride?: (summonId: string) => Promise<unknown>,
+  ) {
+    const store = createSummonCreationClaimStore({ fs: filesystem });
+    const claimStore = readOverride
+      ? { ...store, read: readOverride }
+      : store;
+    const processor = vi.fn(createSummonContractExtractPostProcessor({
+      claimStore: claimStore as never,
+      contractQuery: { exists: vi.fn(async () => false) },
+    }));
+    return { processor, postProcessors: new Map([['summon-contract-extract', processor]]) };
+  }
+
+  function countingExecution(content: string) {
+    let runs = 0;
+    const execution = makeTaskExecutionStub(identity => {
+      runs += 1;
+      return { identity, kind: 'completed', content, recovery: 'none' };
+    });
+    return { execution, runs: () => runs };
+  }
+
+  async function runExecutor(
+    task: SubAgentTask,
+    overrides: Parameters<typeof executorDeps>[2],
+  ): Promise<void> {
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(fs, audit.audit, overrides));
+  }
+
+  it('D08: post-process-input write throw keeps source/running; re-entry reuses the owner result', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    fs.setFailOnWrite(inputPath);
+    const { processor, postProcessors } = makeSummonPostProcessor(fs);
+    const { execution, runs } = countingExecution(REPORT);
+    const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    expect(runs()).toBe(1);
+    expect(processor).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(moveTaskToFailed).not.toHaveBeenCalled();
+    expect(fs.files.has(inputPath)).toBe(false);
+    expect(fs.files.has(envelopePath)).toBe(false);
+    expect(audit.events.some(row =>
+      row[0] === TASK_AUDIT_EVENTS.RESULT_WRITE_FAILED && row.some(c => String(c).includes('post_process_input_persist')),
+    )).toBe(true);
+
+    fs.clearFailOnWrite(inputPath);
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    expect(runs()).toBe(1); // link/open reuses the completed owner, no second LLM execution
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(fs.files.has(inputPath)).toBe(true);
+    expect(JSON.parse(fs.files.get(inputPath)!).content).toBe(REPORT);
+    expect(JSON.parse(fs.files.get(envelopePath)!).content)
+      .toBe(`Summon failed: no contract was created.\n\nTask report:\n${REPORT}`);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
+  });
+
+  it('D09: the first typed system fault is deferred without an envelope, then a new processor succeeds from the same input', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    let first = true;
+    const realStore = createSummonCreationClaimStore({ fs });
+    const realRead = realStore.read.bind(realStore);
+    const readOverride = vi.fn(async (summonId: string) => {
+      if (first) {
+        first = false;
+        throw new Error('claim transient fault');
+      }
+      return realRead(summonId);
+    });
+    const { processor, postProcessors } = makeSummonPostProcessor(fs, readOverride as never);
+    const { execution, runs } = countingExecution(REPORT);
+    const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(fs.files.has(inputPath)).toBe(true);
+    expect(fs.files.has(envelopePath)).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(audit.events.some(row => row[0] === TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED)).toBe(true);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    expect(runs()).toBe(1);
+    expect(processor).toHaveBeenCalledTimes(2);
+    const expected = `Summon failed: no contract was created.\n\nTask report:\n${REPORT}`;
+    expect(JSON.parse(fs.files.get(envelopePath)!).content).toBe(expected);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
+  });
+
+  it('D10: envelope commit throw leaves input; recovery post-processes from input exactly', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    seedRunningTask(task);
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    fs.setFailOnWrite(envelopePath);
+    const { processor, postProcessors } = makeSummonPostProcessor(fs);
+    const { execution, runs } = countingExecution(REPORT);
+    const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    expect(runs()).toBe(1);
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(fs.files.has(envelopePath)).toBe(false);
+    expect(deliver).not.toHaveBeenCalled();
+    expect(moveTaskToFailed).not.toHaveBeenCalled();
+    expect(audit.events.some(row =>
+      row[0] === TASK_AUDIT_EVENTS.RESULT_WRITE_FAILED && row.some(c => String(c).includes('envelope_commit_failed')),
+    )).toBe(true);
+
+    fs.clearFailOnWrite(envelopePath);
+    const sendResultSpy = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    await recoverTasks({ fs, auditWriter: audit.audit, postProcessors, sendResult: sendResultSpy });
+
+    const expected = `Summon failed: no contract was created.\n\nTask report:\n${REPORT}`;
+    expect(processor).toHaveBeenCalledTimes(2);
+    expect(JSON.parse(fs.files.get(envelopePath)!).content).toBe(expected);
+    expect(sendResultSpy).toHaveBeenCalledTimes(1);
+    expect(sendResultSpy.mock.calls[0][3]).toMatchObject({ content: expected, isError: true });
+    expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+    expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(false);
+  });
+
+  it('D11: result.txt projection throw leaves the envelope deliverable; ref-inbox failure falls back inline with full envelope', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    const resultTextPath = `${resultDir}/result.txt`;
+    fs.setFailOnWrite(resultTextPath);
+    const { postProcessors } = makeSummonPostProcessor(fs);
+    const { execution } = countingExecution(REPORT);
+    const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+    const envelopeAfterProjectionFailure = fs.files.get(envelopePath);
+    expect(envelopeAfterProjectionFailure).toBeDefined();
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
+    expect(audit.events.some(row =>
+      row[0] === TASK_AUDIT_EVENTS.RESULT_WRITE_FAILED && row.some(c => String(c).includes('result_text_projection_failed')),
+    )).toBe(true);
+
+    // A fresh delivery where the ref-message inbox write fails: the inline retry
+    // must carry the whole envelope, not only the summary.
+    const fallbackFs = makeInMemoryFs();
+    const fallbackTask = makeSubAgentTask({
+      id: makeFullTaskId('550e8400-e29b-41d4-a716-446655440099'),
+      postProcessor: 'summon-contract-extract',
+    });
+    const fallbackResultDir = `${TASKS_QUEUES_RESULTS_DIR}/${fallbackTask.id}`;
+    const fallbackPost = makeSummonPostProcessor(fallbackFs);
+    const fallbackExecution = countingExecution(REPORT).execution;
+    const messages: Array<Record<string, any>> = [];
+    let inboxCalls = 0;
+    const writeInboxAsync = vi.fn(async (_fs: FileSystem, _dir: string, message: Record<string, any>) => {
+      inboxCalls += 1;
+      if (inboxCalls === 1) throw new Error('ref inbox write failed');
+      messages.push(message);
+    });
+    const fallbackDeliver = (deliveryTask: SubAgentTask, envelope: ProcessedTaskResult, runtime: { fs: FileSystem; auditWriter: AuditLog }) =>
+      sendResult(runtime.fs, runtime.auditWriter, deliveryTask, envelope, { writeInboxAsync: writeInboxAsync as never });
+
+    await executeSubAgentTask(fallbackTask, new AbortController().signal, executorDeps(fallbackFs, audit.audit, {
+      postProcessors: fallbackPost.postProcessors,
+      execution: fallbackExecution,
+      deliver: fallbackDeliver,
+      moveTaskToFailed: vi.fn().mockResolvedValue(undefined),
+    }));
+
+    expect(inboxCalls).toBe(2);
+    expect(messages).toHaveLength(1);
+    const inline = JSON.parse(messages[0].content) as Record<string, any>;
+    const expected = `Summon failed: no contract was created.\n\nTask report:\n${REPORT}`;
+    expect(inline).toMatchObject({
+      result: expected,
+      is_error: true,
+      metadata: { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false' },
+    });
+    expect(inline.resultRef).toBeUndefined();
+    expect(inline.summary).toBeUndefined();
+    const fallbackEnvelope = fallbackFs.files.get(`${fallbackResultDir}/${RESULT_ENVELOPE_FILE}`);
+    expect(fallbackEnvelope).toBeDefined();
+    expect(JSON.parse(fallbackEnvelope!).content).toBe(expected);
+  });
+
+  it('D12: all inbox attempts fail leaves the envelope/running; recovery resends without re-running the processor', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    seedRunningTask(task);
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    const resultTextPath = `${resultDir}/result.txt`;
+    const { processor, postProcessors } = makeSummonPostProcessor(fs);
+    const { execution } = countingExecution(REPORT);
+    const failingInbox = vi.fn().mockRejectedValue(new Error('inbox down'));
+    const failingDeliver = (deliveryTask: SubAgentTask, envelope: ProcessedTaskResult, runtime: { fs: FileSystem; auditWriter: AuditLog }) =>
+      sendResult(runtime.fs, runtime.auditWriter, deliveryTask, envelope, { writeInboxAsync: failingInbox as never });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, {
+      postProcessors, execution, deliver: failingDeliver, moveTaskToFailed,
+    });
+
+    const envelopeBytes = fs.files.get(envelopePath);
+    expect(envelopeBytes).toBeDefined();
+    expect(fs.files.has(resultTextPath)).toBe(true);
+    expect(moveTaskToFailed).not.toHaveBeenCalled();
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(audit.events.some(row => row[0] === TASK_AUDIT_EVENTS.RESULT_DELIVERY_FAILED)).toBe(true);
+
+    const retried: Array<Record<string, any>> = [];
+    const retryInbox = vi.fn(async (_fs: FileSystem, _dir: string, message: Record<string, any>) => {
+      retried.push(message);
+    });
+    await recoverTasks({ fs, auditWriter: audit.audit, postProcessors, writeInboxAsync: retryInbox as never });
+
+    const expected = `Summon failed: no contract was created.\n\nTask report:\n${REPORT}`;
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(fs.files.get(envelopePath)).toBe(envelopeBytes);
+    expect(retried).toHaveLength(1);
+    expect(JSON.parse(retried[0].content)).toMatchObject({ result: expected, is_error: true });
+    expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+  });
+
+  it('D12: sent-marker write throw keeps the at-least-once resend window with identical content/classification', async () => {
+    const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    seedRunningTask(task);
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    const markerPath = `${resultDir}/result.txt.sent`;
+    fs.setFailOnWrite(markerPath);
+    const { processor, postProcessors } = makeSummonPostProcessor(fs);
+    const { execution } = countingExecution(REPORT);
+    const firstMessages: Array<Record<string, any>> = [];
+    const firstInbox = vi.fn(async (_fs: FileSystem, _dir: string, message: Record<string, any>) => {
+      firstMessages.push(message);
+    });
+    const deliver = (deliveryTask: SubAgentTask, envelope: ProcessedTaskResult, runtime: { fs: FileSystem; auditWriter: AuditLog }) =>
+      sendResult(runtime.fs, runtime.auditWriter, deliveryTask, envelope, { writeInboxAsync: firstInbox as never });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+
+    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+
+    const envelopeBytes = fs.files.get(envelopePath);
+    expect(envelopeBytes).toBeDefined();
+    expect(firstMessages).toHaveLength(1);
+    expect(fs.files.has(markerPath)).toBe(false);
+    expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
+    expect(processor).toHaveBeenCalledTimes(1);
+
+    fs.clearFailOnWrite(markerPath);
+    const resent: Array<Record<string, any>> = [];
+    const retryInbox = vi.fn(async (_fs: FileSystem, _dir: string, message: Record<string, any>) => {
+      resent.push(message);
+    });
+    await recoverTasks({ fs, auditWriter: audit.audit, postProcessors, writeInboxAsync: retryInbox as never });
+
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(fs.files.get(envelopePath)).toBe(envelopeBytes);
+    expect(resent).toHaveLength(1);
+    const first = JSON.parse(firstMessages[0].content) as Record<string, any>;
+    const second = JSON.parse(resent[0].content) as Record<string, any>;
+    expect(second.result).toBe(first.result);
+    expect(second.is_error).toBe(first.is_error);
+    expect(second.metadata).toEqual(first.metadata);
+    expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
   });
 });
