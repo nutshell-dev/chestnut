@@ -139,17 +139,24 @@ export function mergeSignals(
   if (!b) return { signal: a, cleanup: () => {} };
   const ctrl = new AbortController();
   if (a.aborted || b.aborted) {
-    ctrl.abort();
+    // Both pre-aborted inputs have no reconstructable event order; parameter a
+    // is the stable local contract. The winning source reason object is passed
+    // through verbatim, never rebuilt or stringified.
+    ctrl.abort(a.aborted ? a.reason : b.reason);
     return { signal: ctrl.signal, cleanup: () => {} };
   }
-  const abort = () => ctrl.abort();
-  a.addEventListener('abort', abort, { once: true });
-  b.addEventListener('abort', abort, { once: true });
+  // Each listener closes over its own source signal; cleanup removes the same
+  // function references. AbortController.abort is itself idempotent, so a
+  // later cancellation never overwrites the first reason.
+  const abortA = (): void => ctrl.abort(a.reason);
+  const abortB = (): void => ctrl.abort(b.reason);
+  a.addEventListener('abort', abortA, { once: true });
+  b.addEventListener('abort', abortB, { once: true });
   return {
     signal: ctrl.signal,
     cleanup: () => {
-      a.removeEventListener('abort', abort);
-      b.removeEventListener('abort', abort);
+      a.removeEventListener('abort', abortA);
+      b.removeEventListener('abort', abortB);
     },
   };
 }
