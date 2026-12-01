@@ -1,10 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
 import { cleanupTempDirSync, createScopedTempDirSync } from './temp.js';
-import type { RetentionScope } from './resource-retention.js';
+import {
+  beginRetentionScope,
+  inspectRetention,
+  RETENTION_RECORD_FILENAME,
+  RetentionWriteError,
+  type RetentionScope,
+} from './resource-retention.js';
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
 const EXTERNAL_TIMEOUT_MS = 10_000;
@@ -75,11 +81,64 @@ function runExternal(
   });
 }
 
-afterEach(() => {
-  for (const scoped of scopes.splice(0)) {
-    scoped.retention.complete();
+function finishScopes(entries: typeof scopes, failed: boolean, errors?: unknown): void {
+  for (const scoped of entries) {
+    if (failed) {
+      scoped.retention.retain({ code: 'test_failed', error: errors });
+    } else {
+      scoped.retention.complete();
+    }
     cleanupTempDirSync(scoped.dir);
   }
+}
+
+type ControlledScope = {
+  entries: typeof scopes;
+  runRoot: string;
+  fixture: string;
+  sentinel: string;
+  bytes: Buffer;
+};
+
+function controlledScope(label: string): ControlledScope {
+  const owner = createScopedTempDirSync(`external-global-setup-${label}-`);
+  scopes.push(owner);
+  const runRoot = path.join(owner.dir, 'controlled-run-root');
+  const fixture = path.join(runRoot, 'fixture');
+  fs.mkdirSync(fixture, { recursive: true });
+  const sentinel = path.join(fixture, 'sentinel.bin');
+  const bytes = Buffer.from([0, 1, 128, 255]);
+  fs.writeFileSync(sentinel, bytes);
+  const retention = beginRetentionScope({
+    runRoot,
+    protectedPaths: [fixture],
+    label: `external setup ${label}`,
+  });
+  return { entries: [{ dir: fixture, retention }], runRoot, fixture, sentinel, bytes };
+}
+
+function withRunRoot<T>(runRoot: string, action: () => T): T {
+  const previous = process.env.CHESTNUT_RUN_ROOT;
+  process.env.CHESTNUT_RUN_ROOT = runRoot;
+  try {
+    return action();
+  } finally {
+    if (previous === undefined) delete process.env.CHESTNUT_RUN_ROOT;
+    else process.env.CHESTNUT_RUN_ROOT = previous;
+  }
+}
+
+function finishControlledScopes(current: ControlledScope, failed: boolean, errors?: unknown): void {
+  withRunRoot(current.runRoot, () => finishScopes(current.entries, failed, errors));
+}
+
+function retentionEvents(runRoot: string): Array<Record<string, any>> {
+  return fs.readFileSync(path.join(runRoot, RETENTION_RECORD_FILENAME), 'utf8')
+    .trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as Record<string, any>);
+}
+
+afterEach(context => {
+  finishScopes(scopes.splice(0), context.task.result?.state === 'fail', context.task.result?.errors);
 });
 
 describe('external global setup dependency snapshot', () => {
@@ -157,5 +216,58 @@ describe('external global setup dependency snapshot', () => {
     expect(result.stderr).toContain('process-action-evidence');
     expect(fs.existsSync(current.runRoot)).toBe(true);
     expect(fs.existsSync(path.join(current.runRoot, 'sentinel.bin'))).toBe(true);
+  });
+
+  it('2287 R1 cleans a controlled scope after a successful test', () => {
+    const current = controlledScope('success');
+    finishControlledScopes(current, false);
+    expect(fs.existsSync(current.fixture)).toBe(false);
+    expect(inspectRetention(current.runRoot, current.fixture)).toEqual({ kind: 'allow' });
+  });
+
+  it('2287 R1 retains original bytes and the assertion error after a failed test', () => {
+    const current = controlledScope('failed');
+    const failure = new Error('controlled external setup assertion failure');
+    finishControlledScopes(current, true, [failure]);
+
+    expect(fs.readFileSync(current.sentinel)).toEqual(current.bytes);
+    expect(inspectRetention(current.runRoot, current.fixture)).toMatchObject({
+      kind: 'preserve',
+      scopeIds: [current.entries[0].retention.id],
+      reasons: ['test_failed'],
+    });
+    expect(retentionEvents(current.runRoot)).toContainEqual(expect.objectContaining({
+      type: 'scope_retained',
+      code: 'test_failed',
+      error: [expect.objectContaining({ message: failure.message })],
+    }));
+    withRunRoot(current.runRoot, () => cleanupTempDirSync(current.fixture));
+    expect(fs.readFileSync(current.sentinel)).toEqual(current.bytes);
+  });
+
+  it('2287 R1 keeps pending protection and bytes when failure recording fails', () => {
+    const current = controlledScope('retain-write-failure');
+    vi.spyOn(fs, 'writeSync').mockReturnValueOnce(0);
+    let recording: unknown;
+    try {
+      finishControlledScopes(current, true, [new Error('primary assertion remains pending')]);
+    } catch (error) {
+      recording = error;
+    } finally {
+      vi.restoreAllMocks();
+    }
+
+    expect(recording).toBeInstanceOf(RetentionWriteError);
+    expect(recording).toMatchObject({ publication: 'indeterminate' });
+    expect(inspectRetention(current.runRoot, current.fixture)).toMatchObject({
+      kind: 'preserve',
+      scopeIds: [current.entries[0].retention.id],
+      reasons: ['scope_pending'],
+    });
+    const events = retentionEvents(current.runRoot);
+    expect(events.some(event => event.type === 'scope_retained')).toBe(false);
+    expect(events.some(event => event.type === 'scope_completed')).toBe(false);
+    withRunRoot(current.runRoot, () => cleanupTempDirSync(current.fixture));
+    expect(fs.readFileSync(current.sentinel)).toEqual(current.bytes);
   });
 });
