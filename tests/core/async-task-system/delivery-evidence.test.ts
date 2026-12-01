@@ -66,8 +66,9 @@ describe('delivery evidence (phase 1863 AT-D12)', () => {
     mockFs = {
       writeAtomic: vi.fn((p: string, c: string) => {
         writeAtomicCalls.push([p, c]);
-        return Promise.resolve();
+        return Promise.resolve({ kind: 'durable' });
       }),
+      syncSync: vi.fn(),
       ensureDir: vi.fn().mockResolvedValue(undefined),
       ensureDirSync: vi.fn(),
       read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),

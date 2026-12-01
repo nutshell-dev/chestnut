@@ -61,11 +61,13 @@ function makeInMemoryFs(): InMemoryFs {
         return Promise.reject(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
       }
       files.set(filePath, content);
-      return Promise.resolve(undefined);
+      return Promise.resolve({ kind: 'durable' });
     }),
     writeAtomicSync: vi.fn().mockImplementation((filePath: string, content: string) => {
       files.set(filePath, content);
+      return { kind: 'durable' };
     }),
+    syncSync: vi.fn(),
     read: vi.fn().mockImplementation((filePath: string) => {
       if (!files.has(filePath)) {
         return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
