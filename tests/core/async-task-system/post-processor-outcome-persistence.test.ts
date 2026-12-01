@@ -1014,9 +1014,12 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
 
   it('D08: post-process-input write throw keeps source/running; re-entry reuses the owner result', async () => {
     const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    seedRunningTask(task);
     const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
     const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
     const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+    const linkPath = `${resultDir}/execution-link.json`;
+    const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
     fs.setFailOnWrite(inputPath);
     const { processor, postProcessors } = makeSummonPostProcessor(fs);
     const { execution, runs } = countingExecution(REPORT);
@@ -1031,6 +1034,8 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
     expect(moveTaskToFailed).not.toHaveBeenCalled();
     expect(fs.files.has(inputPath)).toBe(false);
     expect(fs.files.has(envelopePath)).toBe(false);
+    expect(fs.files.has(linkPath)).toBe(true);
+    expect(fs.files.has(runningPath)).toBe(true);
     expect(audit.events.some(row =>
       row[0] === TASK_AUDIT_EVENTS.RESULT_WRITE_FAILED && row.some(c => String(c).includes('post_process_input_persist')),
     )).toBe(true);
