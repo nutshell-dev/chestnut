@@ -1155,3 +1155,282 @@ describe('Phase 2286 Step C execution-link durability and cleanup order', () => 
     expect(await h.fs.exists(h.runningPath)).toBe(false);
   });
 });
+
+type LinkFailureMode = 'committed_platform_limited' | 'committed_durability_unknown' | 'write_link_throw';
+
+const linkFailureModes: readonly LinkFailureMode[] = [
+  'committed_platform_limited',
+  'committed_durability_unknown',
+  'write_link_throw',
+];
+
+function completedExecutionRef(
+  h: StubHarness,
+  attemptId: string,
+  content = 'ok',
+): TaskExecutionRef {
+  const identity: TaskExecutionIdentity = { runId: h.task.id, resultDir: h.resultDir, attemptId };
+  const outcome: TaskSourceOutcome = { identity, kind: 'completed', content, recovery: 'none' };
+  const view = { identity, sequence: 1, state: 'settled' as const, outcome };
+  return {
+    identity,
+    completion: Promise.resolve(outcome),
+    read: async () => view,
+    observe: () => () => {},
+    requestStop: vi.fn(async () => ({
+      accepted: true, state: 'stopping' as const, persisted: true, durable: true,
+    })),
+  };
+}
+
+function attachReplacementStub(h: StubHarness): TaskExecutionPort {
+  const ref = completedExecutionRef(h, 'attempt-2', 'attached replacement');
+  return {
+    start: vi.fn(),
+    resume: vi.fn(),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity: ref.identity,
+      view: await ref.read(),
+      ref: {
+        identity: ref.identity,
+        read: () => ref.read(),
+        observe: () => () => {},
+      },
+      owner: 'settled' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'attach fixture' })),
+  } as TaskExecutionPort;
+}
+
+function startExecutionStub(h: StubHarness): TaskExecutionPort {
+  const ref = completedExecutionRef(h, 'attempt-1', 'started result');
+  return {
+    start: vi.fn(async () => ref),
+    resume: vi.fn(),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity: ref.identity,
+      view: await ref.read(),
+      ref: {
+        identity: ref.identity,
+        read: () => ref.read(),
+        observe: () => () => {},
+      },
+      owner: 'settled' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'start fixture' })),
+  } as TaskExecutionPort;
+}
+
+function startThrowsOpenStub(h: StubHarness, startError: Error): TaskExecutionPort {
+  const ref = completedExecutionRef(h, 'attempt-1', 'recovered via open');
+  return {
+    start: vi.fn().mockRejectedValue(startError),
+    resume: vi.fn(),
+    open: vi.fn(async () => ({
+      kind: 'found' as const,
+      runId: h.task.id,
+      resultDir: h.resultDir,
+      identity: ref.identity,
+      view: await ref.read(),
+      ref: {
+        identity: ref.identity,
+        read: () => ref.read(),
+        observe: () => () => {},
+      },
+      owner: 'settled' as const,
+    })),
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'open recovery fixture' })),
+  } as TaskExecutionPort;
+}
+
+function installLinkFailure(
+  h: StubHarness,
+  mode: LinkFailureMode,
+): { readonly events: string[]; readonly restore: () => void } {
+  const events: string[] = [];
+  const originalWrite = h.fs.writeAtomic.bind(h.fs);
+  const spy = vi.spyOn(h.fs, 'writeAtomic').mockImplementation(async (recordPath, content) => {
+    if (!recordPath.endsWith(EXECUTION_LINK_FILE)) return originalWrite(recordPath, content);
+    events.push('link_write');
+    if (mode === 'write_link_throw') throw fsSyncError(recordPath, 'EIO', 5);
+    await originalWrite(recordPath, content);
+    return committedReceipt(mode, recordPath);
+  });
+  return { events, restore: () => spy.mockRestore() };
+}
+
+describe('Phase 2286 Step C link failure matrix at every call point', () => {
+  const callPoints = [
+    'execution-context',
+    'llm-wait',
+    'attach-replacement',
+    'start',
+    'start-exception-open',
+    'startup',
+  ] as const;
+
+  for (const callPoint of callPoints) {
+    describe(callPoint, () => {
+      it.each(linkFailureModes)('RL01 %s: link failure is observable and the next admission converges', async mode => {
+        const h = await stubHarness();
+        let intentPath: string | undefined;
+        let waitPath: string | undefined;
+        let execution: TaskExecutionPort;
+        let invoke: () => Promise<unknown>;
+        let retry: () => Promise<unknown>;
+        const onReference = vi.fn();
+        const aw = audit();
+        let startError: Error | undefined;
+
+        if (callPoint === 'execution-context') {
+          intentPath = await writeExistingIntent(h);
+          execution = executionStub(h);
+          const consume = () => consumeTaskExecution(h.task, new AbortController().signal, {
+            fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+          });
+          invoke = consume;
+          retry = consume;
+        } else if (callPoint === 'llm-wait') {
+          await writeExistingLink(h, 'attempt-1');
+          waitPath = await writeExistingWait(h, 'attempt-1');
+          execution = executionStub(h);
+          const consume = () => consumeTaskExecution(h.task, new AbortController().signal, {
+            fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+          });
+          invoke = consume;
+          retry = consume;
+        } else if (callPoint === 'attach-replacement') {
+          await writeExistingLink(h, 'attempt-1');
+          execution = attachReplacementStub(h);
+          const consume = () => consumeTaskExecution(h.task, new AbortController().signal, {
+            fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+          });
+          invoke = consume;
+          retry = consume;
+        } else if (callPoint === 'start') {
+          execution = startExecutionStub(h);
+          const consume = () => consumeTaskExecution(h.task, new AbortController().signal, {
+            fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+          });
+          invoke = consume;
+          retry = consume;
+        } else if (callPoint === 'start-exception-open') {
+          startError = new Error('injected start failure');
+          execution = startThrowsOpenStub(h, startError);
+          const consume = () => consumeTaskExecution(h.task, new AbortController().signal, {
+            fs: h.fs, execution, inputStore: stubInputStore(), onReference,
+          });
+          invoke = consume;
+          retry = consume;
+        } else {
+          execution = startupExecutionStub(h);
+          invoke = () => recoverTasks(recoveryDeps(h, aw, execution));
+          retry = () => recoverTasks(recoveryDeps(h, audit(), execution));
+        }
+
+        const failure = installLinkFailure(h, mode);
+        const error = await invoke().catch(cause => cause);
+
+        if (callPoint === 'startup') {
+          expect(error).toBeUndefined();
+        } else {
+          expect(error).toBeDefined();
+        }
+        expect(failure.events).toEqual(callPoint === 'start' && mode === 'write_link_throw'
+          ? ['link_write', 'link_write']
+          : ['link_write']);
+        expect(await h.fs.exists(h.runningPath)).toBe(true);
+        expect(await h.fs.exists(h.pendingPath)).toBe(false);
+
+        const linkExists = await h.fs.exists(linkPath(h));
+        if (callPoint === 'start-exception-open') {
+          expect(error).toBeInstanceOf(AggregateError);
+          expect((error as AggregateError).errors[0]).toBe(startError);
+          expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(1);
+          expect(onReference).toHaveBeenCalledTimes(1);
+          expect(linkExists).toBe(mode !== 'write_link_throw');
+        } else if (callPoint === 'start') {
+          if (mode === 'write_link_throw') {
+            expect(error).toBeInstanceOf(AggregateError);
+            expect((error as AggregateError).errors[0]).toMatchObject({ code: 'EIO', errno: 5 });
+            expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(1);
+            expect(onReference).toHaveBeenCalledTimes(2);
+          } else {
+            expect(error).toBeInstanceOf(ExecutionRecordDurabilityError);
+            expect(vi.mocked(execution.open)).not.toHaveBeenCalled();
+            expect(onReference).toHaveBeenCalledTimes(1);
+          }
+          expect(linkExists).toBe(mode !== 'write_link_throw');
+        } else if (callPoint === 'startup') {
+          expect(linkExists).toBe(mode !== 'write_link_throw');
+          const failureEvent = vi.mocked(aw.write).mock.calls
+            .map(args => args.join(' '))
+            .find(event => event.includes('context=recover_running'));
+          if (mode === 'write_link_throw') {
+            // A thrown write is not a receipt: the original EIO propagates and
+            // no record location/receipt is fabricated in the audit.
+            expect(failureEvent).toContain('[EIO]');
+            expect(failureEvent).not.toContain('"recordKind"');
+          } else {
+            expect(failureEvent).toContain('"recordKind":"execution_link"');
+            expect(failureEvent).toContain('"stage":"write_receipt"');
+            expect(failureEvent).toContain(`"receiptKind":"${mode}"`);
+            expect(failureEvent).toContain('"errno":22');
+          }
+        } else {
+          if (mode === 'write_link_throw') {
+            expect(error).toMatchObject({ code: 'EIO', errno: 5 });
+          } else {
+            expect(error).toBeInstanceOf(ExecutionRecordDurabilityError);
+            expect((error as ExecutionRecordDurabilityError).receipt).toMatchObject({ kind: mode });
+          }
+          expect(onReference).toHaveBeenCalledTimes(1);
+          if (callPoint === 'execution-context') {
+            expect(linkExists).toBe(mode !== 'write_link_throw');
+          } else {
+            expect(linkExists).toBe(true);
+            const linkedAttempt = JSON.parse(await h.fs.read(linkPath(h))) as { attemptId: string };
+            expect(linkedAttempt.attemptId).toBe(mode === 'write_link_throw' ? 'attempt-1' : 'attempt-2');
+          }
+        }
+
+        failure.restore();
+
+        if (callPoint === 'startup') {
+          await expect(retry()).resolves.toBeUndefined();
+          expect(await h.fs.exists(h.pendingPath)).toBe(true);
+          expect(await h.fs.exists(h.runningPath)).toBe(false);
+        } else if (callPoint === 'start-exception-open') {
+          await expect(retry()).resolves.toMatchObject({ sourceIsError: false });
+          expect(vi.mocked(execution.start)).toHaveBeenCalledTimes(mode === 'write_link_throw' ? 2 : 1);
+          expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(2);
+        } else if (callPoint === 'start') {
+          await expect(retry()).resolves.toMatchObject({ sourceIsError: false });
+          expect(vi.mocked(execution.start)).toHaveBeenCalledTimes(mode === 'write_link_throw' ? 2 : 1);
+          expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(1);
+          expect(await h.fs.exists(linkPath(h))).toBe(true);
+        } else if (callPoint === 'attach-replacement') {
+          await expect(retry()).resolves.toMatchObject({ sourceIsError: false });
+          expect(vi.mocked(execution.open)).toHaveBeenCalledTimes(2);
+          expect(vi.mocked(execution.start)).not.toHaveBeenCalled();
+          expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+        } else if (callPoint === 'llm-wait') {
+          await expect(retry()).resolves.toMatchObject({ sourceIsError: false });
+          expect(await h.fs.exists(waitPath!)).toBe(false);
+          expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+        } else {
+          await expect(retry()).resolves.toMatchObject({ sourceIsError: false });
+          expect(await h.fs.exists(intentPath!)).toBe(false);
+          expect(JSON.parse(await h.fs.read(linkPath(h)))).toMatchObject({ attemptId: 'attempt-2' });
+        }
+      });
+    });
+  }
+});
+
