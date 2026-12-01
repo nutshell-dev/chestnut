@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { inspect } from 'node:util';
 
 const WORKER_PATH = fileURLToPath(import.meta.url);
 const WORKSPACE_JOB = 'process-workspace-isolation';
@@ -52,11 +53,23 @@ function isRecord(value) {
   return typeof value === 'object' && value !== null;
 }
 
+function reportFailure(label, error) {
+  process.stderr.write(`worker: ${label}: ${inspect(error, {
+    depth: null,
+    maxArrayLength: null,
+    maxStringLength: null,
+    colors: false,
+    customInspect: false,
+    getters: false,
+  })}\n`);
+}
+
 async function runWorkspaceStage(sample) {
   const { runSuite } = await import(sample.acceptanceModuleUrl);
   const calls = [];
   const outDir = sample.outDir;
   let result;
+  let failed = false;
   try {
     result = await runSuite({
       suite: 'workspace',
@@ -78,10 +91,17 @@ async function runWorkspaceStage(sample) {
         return spawn(process.execPath, [WORKER_PATH, sample.path, ...args], options);
       },
     });
-  } finally {
-    fs.writeFileSync(sample.callsPath, `${JSON.stringify(calls, null, 2)}\n`);
+  } catch (error) {
+    failed = true;
+    reportFailure('workspace runSuite', error);
   }
-  process.exitCode = result.exitCode;
+  try {
+    fs.writeFileSync(sample.callsPath, `${JSON.stringify(calls, null, 2)}\n`);
+  } catch (error) {
+    failed = true;
+    reportFailure('workspace calls write', error);
+  }
+  process.exitCode = failed ? 1 : result.exitCode;
 }
 
 async function main() {
@@ -141,7 +161,7 @@ const isMain = process.argv[1] !== undefined
   && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
   main().catch(error => {
-    process.stderr.write(`worker: ${error instanceof Error ? error.stack ?? error.message : String(error)}\n`);
+    reportFailure('main', error);
     process.exitCode = 1;
   });
 }
