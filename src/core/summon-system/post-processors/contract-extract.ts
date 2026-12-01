@@ -147,18 +147,26 @@ export class SummonSystemFaultError extends Error {
   }
 }
 
-function buildFailureResult(failure: SummonCreationFailure): ProcessedTaskResult {
+function buildFailureResult(
+  failure: SummonCreationFailure,
+  sourceContent: string,
+): ProcessedTaskResult {
   // metadata 是 string map（delivery envelope 契约）——kind 供程序分支、布尔/原因取字符串形态
   const metadata: Record<string, string> =
     failure.kind === 'creation_rejected'
       ? { kind: failure.kind, cause: failure.cause, sourceError: String(failure.sourceError) }
       : { kind: failure.kind, reason: failure.reason, sourceError: String(failure.sourceError) };
-  // phase 1866 Step G（SU-D7）对外文本净化：content 只给 human 陈述，
-  // 内部 kind/cause/reason 留在 metadata（程序面），不直出内部码与实现词。
-  const content =
+  // phase 1866 Step G（SU-D7）对外文本净化只约束系统撰写的固定框架：
+  // 内部 kind/cause/reason 留在 metadata（程序面），固定 header 不直出内部码与实现词。
+  // Phase 2289 Step C：任务自报告是执行事实，非空时逐字附在固定 header 之后；
+  // 不 trim/截断/抽取关键词，也不让报告参与创建事实判定。
+  const header =
     failure.kind === 'creation_rejected'
       ? 'Summon failed: no contract was created.'
       : 'Summon failed: the contract creation did not complete.';
+  const content = sourceContent.length === 0
+    ? header
+    : `${header}\n\nTask report:\n${sourceContent}`;
   return {
     schema_version: 1,
     content,
@@ -231,7 +239,7 @@ export interface SummonContractExtractDeps {
 export function createSummonContractExtractPostProcessor(
   deps: SummonContractExtractDeps,
 ): PostProcessor {
-  return async ({ content: _content, sourceIsError }, task, _fs, audit) => {
+  return async ({ content, sourceIsError }, task, _fs, audit) => {
     const subAuditPath = `tasks/queues/results/${task.id}/audit.tsv`;
 
     // 1. claim 是创建事实的恢复锚点（success/error 两条路径都先读）
@@ -285,7 +293,7 @@ export function createSummonContractExtractPostProcessor(
         kind: 'creation_rejected',
         cause: 'no_contract_created',
         sourceError: sourceIsError,
-      });
+      }, content);
     }
 
     // 5. 契约域：有 claim 时经 ContractSystem query capability 核实创建事实
@@ -316,7 +324,7 @@ export function createSummonContractExtractPostProcessor(
         kind: 'execution_failed',
         reason: 'contract_not_committed',
         sourceError: sourceIsError,
-      });
+      }, content);
     }
 
     // 6. contract 已提交 → 成功事实成立（error envelope 恢复为成功、重建回执）。
