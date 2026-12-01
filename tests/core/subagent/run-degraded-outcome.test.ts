@@ -36,7 +36,15 @@ import {
   projectSubagentResult,
   runSubagent,
 } from '../../../src/core/subagent/run.js';
-import { prepareSubagentInput } from '../../../src/core/subagent/execution-input.js';
+import { SubagentExecutionContextError } from '../../../src/core/subagent/execution-context-error.js';
+import {
+  SUBAGENT_EXECUTION_CONTEXT_MESSAGE,
+  SUBAGENT_RECOVERY_BLOCKED_MESSAGE,
+} from '../../../src/core/subagent/access-binding.js';
+import {
+  prepareLegacySubagentInput,
+  prepareSubagentInput,
+} from '../../../src/core/subagent/execution-input.js';
 import { createCanonicalToolManifest } from '../../../src/foundation/tools/index.js';
 import { runReact } from '../../../src/core/agent-executor/loop.js';
 import type { SubagentFinalOutcome } from '../../../src/core/subagent/execution-types.js';
@@ -230,5 +238,139 @@ describe('phase 1858 Step G: degraded 并入 outcome（SA-D6）', () => {
       expect.objectContaining({ text: 'shared execution' }),
       expect.objectContaining({ text: 'shared execution' }),
     ]);
+  });
+});
+
+describe('Phase 2286 Step D execution-context projection', () => {
+  function contextOutcome(
+    content: string,
+    cause?: unknown,
+    kind: 'failed' | 'interrupted' = 'failed',
+  ): SubagentFinalOutcome {
+    const identity = { runId: 'context-run', attemptId: 'attempt-1', resultDir: 'results/context-run' };
+    return {
+      identity,
+      kind,
+      content,
+      recovery: 'execution_context',
+      ...(cause !== undefined ? { cause } : {}),
+      evidenceRef: `${identity.resultDir}/execution/attempts/1/outcome.json`,
+      artifacts: [{ kind: 'outcome', path: `${identity.resultDir}/execution/attempts/1/outcome.json` }],
+      degraded: [{ stage: 'artifact', artifact: 'messages.json', error: 'injected EIO' }],
+      persistence: {
+        executionDir: `${identity.resultDir}/execution`,
+        outcome: {
+          path: `${identity.resultDir}/execution/attempts/1/outcome.json`,
+          kind: 'durable', persisted: true, durable: true,
+        },
+        events: [], stops: [],
+      },
+    };
+  }
+
+  it.each([
+    ['M02', SUBAGENT_EXECUTION_CONTEXT_MESSAGE],
+    ['M03', SUBAGENT_RECOVERY_BLOCKED_MESSAGE],
+  ] as const)('%s projects as the named error with the whole owner outcome', (_label, content) => {
+    const cause = Object.assign(new Error('admission mismatch'), {
+      code: 'scope_mismatch', errno: 22, syscall: 'inspect', path: 'claimed-input',
+    });
+    const outcome = contextOutcome(content, cause);
+    let error: SubagentExecutionContextError | undefined;
+    try {
+      projectSubagentResult(outcome);
+      expect.unreachable('execution-context outcome must not project as success');
+    } catch (caught) {
+      expect(caught).toBeInstanceOf(SubagentExecutionContextError);
+      error = caught as SubagentExecutionContextError;
+    }
+    expect(error!.message).toBe(content);
+    expect(error!.outcome).toBe(outcome);
+    expect(error!.cause).toBe(cause);
+    expect(error!.outcome.identity).toEqual(outcome.identity);
+    expect(error!.outcome.evidenceRef).toBe(outcome.evidenceRef);
+    expect(error!.outcome.degraded).toEqual(outcome.degraded);
+    expect(error!.outcome.artifacts).toEqual(outcome.artifacts);
+    expect(error!.outcome.persistence).toEqual(outcome.persistence);
+  });
+
+  it('preserves two distinct errno diagnostics instead of projecting {}', () => {
+    for (const code of ['EIO', 'ENOSPC'] as const) {
+      const cause = Object.assign(new Error(`${code} failure`), {
+        code, errno: code === 'EIO' ? 5 : 28, syscall: 'fsync', path: `record-${code}`,
+      });
+      const outcome = contextOutcome(SUBAGENT_EXECUTION_CONTEXT_MESSAGE, cause);
+      const error = (() => {
+        try {
+          projectSubagentResult(outcome);
+        } catch (caught) {
+          return caught as SubagentExecutionContextError;
+        }
+        throw new Error('expected execution-context rejection');
+      })();
+      expect(error.cause).toBe(cause);
+      expect((error.cause as NodeJS.ErrnoException).code).toBe(code);
+      expect(JSON.stringify(error.outcome)).toContain(`record-${code}`);
+    }
+  });
+
+  it('keeps a real runner input-admission rejection as the M02 owner content', async () => {
+    const boundAccess = makeTestAgentAccess({ scope: 'c'.repeat(64) });
+    const runner = createDefaultSubagentExecutionRunner({
+      clawDir: '/tmp/phase2286-d',
+      syncDir: '/tmp/phase2286-d/tasks/sync',
+      fs: makeFs(),
+      llm: {} as never,
+      registry: { getAll: vi.fn().mockReturnValue([]) } as never,
+      boundAccess,
+      permissionChecker: makeTestPermissionChecker(),
+    });
+    const input = prepareSubagentInput({
+      inheritedAccess: makeTestAgentAccess(),
+      parentActorId: 'phase2286-parent',
+      prompt: 'admission rejection',
+      tools: { manifest: createCanonicalToolManifest([]) },
+    });
+    const ref = await runner.start({ runId: 'phase2286-m02', resultDir: 'result-m02', input });
+    const outcome = await ref.completion;
+    expect(outcome).toMatchObject({ kind: 'failed', recovery: 'execution_context', content: SUBAGENT_EXECUTION_CONTEXT_MESSAGE });
+    expect(() => projectSubagentResult(outcome)).toThrow(SubagentExecutionContextError);
+  });
+
+  it('keeps a real runner legacy-input rejection as the M03 owner content', async () => {
+    const runner = createDefaultSubagentExecutionRunner({
+      clawDir: '/tmp/phase2286-d',
+      syncDir: '/tmp/phase2286-d/tasks/sync',
+      fs: makeFs(),
+      llm: {} as never,
+      registry: { getAll: vi.fn().mockReturnValue([]) } as never,
+      boundAccess: makeTestAgentAccess(),
+      permissionChecker: makeTestPermissionChecker(),
+    });
+    const input = prepareLegacySubagentInput({
+      prompt: 'legacy input without binding',
+      tools: { manifest: createCanonicalToolManifest([]) },
+      budget: { timeoutMs: 1_000 },
+    });
+    const ref = await runner.start({ runId: 'phase2286-m03', resultDir: 'result-m03', input });
+    const outcome = await ref.completion;
+    expect(outcome).toMatchObject({ kind: 'failed', recovery: 'execution_context', content: SUBAGENT_RECOVERY_BLOCKED_MESSAGE });
+    expect(() => projectSubagentResult(outcome)).toThrow(SubagentExecutionContextError);
+  });
+
+  it('does not wrap abort, timeout, ordinary errors or non-Error causes from other classifications', () => {
+    const completed = contextOutcome('unused', undefined);
+    const ordinary = new Error('ordinary failure');
+    expect(() => projectSubagentResult({
+      ...completed, kind: 'failed', recovery: 'none', content: ordinary.message, cause: ordinary,
+    })).toThrow(ordinary);
+    const timeout = new Error('timed out');
+    timeout.name = 'ToolTimeoutError';
+    expect(() => projectSubagentResult({
+      ...completed, kind: 'interrupted', recovery: 'none', content: 'timed out', cause: timeout,
+    })).toThrow(timeout);
+    expect(() => projectSubagentResult({
+      ...completed, kind: 'failed', recovery: 'none', content: 'string cause', cause: 'boom',
+    })).toThrow('boom');
   });
 });
