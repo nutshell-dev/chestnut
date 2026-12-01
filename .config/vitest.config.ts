@@ -356,6 +356,8 @@ const RESOURCE_FILES = [
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
+  'tests/utils/external-global-setup.integration.test.ts',
   // Phase 2284 Step G: real Assembly/SubAgent/CommandTool plus isolated dist/cli.js subprocesses.
   'tests/integration/subagent-inherited-access.test.ts',
   'tests/utils/resource-retention.integration.test.ts',

@@ -11,6 +11,7 @@ import {
   RetentionWriteError,
   type RetentionDecision,
 } from './resource-retention.js';
+import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
 import {
   cleanupAllTrackedDirs,
   cleanupTempDir,
@@ -28,22 +29,6 @@ const hosts: string[] = [];
 const processGroups = new Set<number>();
 const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
 const retentionModuleUrl = pathToFileURL(path.resolve(__dirname, 'resource-retention.ts')).href;
-
-function externalGlobalSetupModuleUrl(runRoot: string): string {
-  const configDir = path.join(runRoot, '.config');
-  const utilsDir = path.join(runRoot, 'tests/utils');
-  fs.mkdirSync(configDir, { recursive: true });
-  fs.mkdirSync(utilsDir, { recursive: true });
-  const globalSetup = fs.readFileSync(
-    path.resolve(__dirname, '../../.config/vitest-global-setup.ts'), 'utf8',
-  ).replace('../tests/utils/resource-retention.js', '../tests/utils/resource-retention.ts');
-  fs.writeFileSync(path.join(configDir, 'vitest-global-setup.ts'), globalSetup);
-  fs.copyFileSync(
-    path.resolve(__dirname, 'resource-retention.ts'),
-    path.join(utilsDir, 'resource-retention.ts'),
-  );
-  return pathToFileURL(path.join(configDir, 'vitest-global-setup.ts')).href;
-}
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));

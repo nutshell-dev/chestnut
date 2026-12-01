@@ -4,7 +4,6 @@ import * as http from 'node:http';
 import * as net from 'node:net';
 import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { pathToFileURL } from 'node:url';
 import { createHash } from 'node:crypto';
 import {
   ConfigRepairSessionError,
@@ -25,6 +24,7 @@ import {
 } from '../../src/foundation/process-exec/index.js';
 import { inspectRetention, type RetentionScope } from '../utils/resource-retention.js';
 import { cleanupTempDir, createScopedTempDirSync, untrackTempDir } from '../utils/temp.js';
+import { externalGlobalSetupModuleUrl } from '../utils/external-global-setup.js';
 
 const EXIT_WAIT_TIMEOUT_MS = 5_000;
 const SESSION_TIMEOUT_TEST_MS = 1_000;
@@ -186,22 +186,6 @@ function finishIsolatedHosts(outcome: IsolatedHostOutcome): void {
   if (errors.length > 0) {
     throw new AggregateError(errors, 'One or more isolated hosts could not be settled', { cause: errors[0] });
   }
-}
-
-function externalGlobalSetupModuleUrl(runRoot: string): string {
-  const configDir = path.join(runRoot, '.config');
-  const utilsDir = path.join(runRoot, 'tests', 'utils');
-  fs.mkdirSync(configDir, { recursive: true });
-  fs.mkdirSync(utilsDir, { recursive: true });
-  const globalSetup = fs.readFileSync(
-    path.resolve(__dirname, '../../.config/vitest-global-setup.ts'), 'utf8',
-  ).replace('../tests/utils/resource-retention.js', '../tests/utils/resource-retention.ts');
-  fs.writeFileSync(path.join(configDir, 'vitest-global-setup.ts'), globalSetup);
-  fs.copyFileSync(
-    path.resolve(__dirname, '../utils/resource-retention.ts'),
-    path.join(utilsDir, 'resource-retention.ts'),
-  );
-  return pathToFileURL(path.join(configDir, 'vitest-global-setup.ts')).href;
 }
 
 type ExternalRetentionFixture = {
