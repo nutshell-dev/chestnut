@@ -134,6 +134,57 @@ function isTerminatedGoneSettlement(settlement: Settlement<ExecResult>): boolean
     && settlement.error.termination?.status === 'gone';
 }
 
+function isTestInitiatedGoneSettlement(settlement: Settlement<ExecResult>): boolean {
+  if (settlement.kind !== 'rejected' || !(settlement.error instanceof ProcessExecError)) return false;
+  const termination = settlement.error.termination;
+  return termination?.status === 'gone'
+    && (termination.trigger === 'abort' || termination.trigger === 'caller_requested');
+}
+
+function retainFailure(failures: unknown[], error: unknown): void {
+  const identityBearing = error !== null && (typeof error === 'object' || typeof error === 'function');
+  if (identityBearing && failures.some(item => item === error)) return;
+  failures.push(error);
+}
+
+async function terminateAndObserveHandle(
+  handle: ExecHandle,
+  failures: unknown[],
+  timeoutMs: number,
+): Promise<void> {
+  try {
+    const outcome = await settleWithin(
+      handle.terminate('caller_requested'),
+      timeoutMs,
+      'test-owned execution termination',
+    );
+    if (outcome.status !== 'gone') {
+      retainFailure(failures, new Error('test-owned execution termination is unconfirmed', { cause: outcome }));
+    }
+  } catch (error) {
+    retainFailure(failures, error);
+  }
+
+  try {
+    const finalSettlement = await settleWithin(
+      observeSettlement(handle.promise),
+      timeoutMs,
+      'handle settlement after terminate',
+    );
+    if (!isTestInitiatedGoneSettlement(finalSettlement)) {
+      if (finalSettlement.kind === 'rejected') {
+        retainFailure(failures, finalSettlement.error);
+      } else {
+        retainFailure(failures, new Error('cleanup terminate did not produce a gone settlement', {
+          cause: finalSettlement,
+        }));
+      }
+    }
+  } catch (error) {
+    retainFailure(failures, error);
+  }
+}
+
 async function runWithCleanup(
   exercise: () => Promise<void>,
   cleanup: (failures: unknown[]) => Promise<void>,
@@ -142,12 +193,12 @@ async function runWithCleanup(
   try {
     await exercise();
   } catch (error) {
-    failures.push(error);
+    retainFailure(failures, error);
   }
   try {
     await cleanup(failures);
   } catch (error) {
-    failures.push(error);
+    retainFailure(failures, error);
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1) throw new AggregateError(failures, 'exec test and cleanup failed');
@@ -159,55 +210,52 @@ interface RunInProgressCleanup {
   handle: () => ExecHandle | undefined;
   handleSettlement: () => Promise<Settlement<ExecResult>> | undefined;
   failures: unknown[];
+  cleanupTimeoutMs?: number;
 }
 
 async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> {
+  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
   if (!input.parent.signal.aborted) {
     try {
       input.parent.abort(new Error('R2 cleanup: abort test-owned execution'));
     } catch (error) {
-      input.failures.push(error);
+      retainFailure(input.failures, error);
     }
   }
 
-  const handle = input.handle();
-  const settlementPromise = input.handleSettlement();
+  let handle = input.handle();
+  let settlementPromise = input.handleSettlement();
+  let observedSettlementPromise: Promise<Settlement<ExecResult>> | undefined;
   let settlement: Settlement<ExecResult> | undefined;
-  if (settlementPromise !== undefined) {
+  const observeHandleBeforeTermination = async (): Promise<void> => {
+    if (settlementPromise === undefined || settlementPromise === observedSettlementPromise) return;
+    observedSettlementPromise = settlementPromise;
     try {
-      settlement = await settleWithin(settlementPromise, EXEC_CLEANUP_TIMEOUT_MS, 'handle settlement');
+      settlement = await settleWithin(settlementPromise, timeoutMs, 'handle settlement');
+      if (settlement.kind === 'rejected' && !isExpectedAbortSettlement(settlement)) {
+        retainFailure(input.failures, settlement.error);
+      }
     } catch (error) {
-      input.failures.push(error);
+      retainFailure(input.failures, error);
     }
-  }
+  };
+  await observeHandleBeforeTermination();
 
   try {
-    await settleWithin(input.execSettlement, EXEC_CLEANUP_TIMEOUT_MS, 'tool execution settlement');
+    const toolSettlement = await settleWithin(input.execSettlement, timeoutMs, 'tool execution settlement');
+    if (toolSettlement.kind === 'rejected') retainFailure(input.failures, toolSettlement.error);
   } catch (error) {
-    input.failures.push(error);
+    retainFailure(input.failures, error);
   }
 
-  if (settlement?.kind === 'rejected' && !isExpectedAbortSettlement(settlement)) {
-    input.failures.push(settlement.error);
-  }
+  // Factory completion and tool settlement can cross an await. Re-read both so
+  // a handle acquired during the tool wait cannot escape its cleanup consumer.
+  handle = input.handle();
+  settlementPromise = input.handleSettlement();
+  await observeHandleBeforeTermination();
 
   if (handle !== undefined && (settlement === undefined || !isExpectedAbortSettlement(settlement))) {
-    try {
-      const outcome = await handle.terminate('caller_requested');
-      if (outcome.status !== 'gone') {
-        input.failures.push(new Error(`cleanup terminate outcome=${outcome.status}`));
-      }
-      const finalSettlement = await settleWithin(
-        observeSettlement(handle.promise),
-        EXEC_CLEANUP_TIMEOUT_MS,
-        'handle settlement after terminate',
-      );
-      if (!isTerminatedGoneSettlement(finalSettlement)) {
-        input.failures.push(new Error('cleanup terminate did not produce a gone settlement'));
-      }
-    } catch (error) {
-      input.failures.push(error);
-    }
+    await terminateAndObserveHandle(handle, input.failures, timeoutMs);
   }
 }
 
@@ -217,14 +265,16 @@ interface MigratedCleanup {
   releaseFile: string;
   runningFile: string;
   failures: unknown[];
+  cleanupTimeoutMs?: number;
 }
 
 async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
+  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
   let mustTerminate = false;
   try {
     await fs.writeFile(input.releaseFile, 'go', 'utf-8');
   } catch (error) {
-    input.failures.push(error);
+    retainFailure(input.failures, error);
     mustTerminate = true;
   }
 
@@ -232,7 +282,7 @@ async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
     try {
       await waitUntilGone(input.runningFile, ASYNC_SETTLE_TIMEOUT_MS);
     } catch (error) {
-      input.failures.push(error);
+      retainFailure(input.failures, error);
       mustTerminate = true;
     }
   }
@@ -240,28 +290,21 @@ async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
   if (mustTerminate) {
     const handle = input.handle();
     if (handle === undefined) {
-      input.failures.push(new Error('cleanup has no held handle to terminate'));
+      retainFailure(input.failures, new Error('cleanup has no held handle to terminate'));
     } else {
-      try {
-        const outcome = await handle.terminate('caller_requested');
-        if (outcome.status !== 'gone') {
-          input.failures.push(new Error(`cleanup terminate outcome=${outcome.status}`));
-        }
-      } catch (error) {
-        input.failures.push(error);
-      }
+      await terminateAndObserveHandle(handle, input.failures, timeoutMs);
     }
   }
 
   const settlementPromise = input.handleSettlement();
   if (settlementPromise !== undefined) {
     try {
-      const settlement = await settleWithin(settlementPromise, EXEC_CLEANUP_TIMEOUT_MS, 'migrated handle settlement');
-      if (settlement.kind === 'rejected' && !isTerminatedGoneSettlement(settlement)) {
-        input.failures.push(settlement.error);
+      const settlement = await settleWithin(settlementPromise, timeoutMs, 'migrated handle settlement');
+      if (settlement.kind === 'rejected' && !isTestInitiatedGoneSettlement(settlement)) {
+        retainFailure(input.failures, settlement.error);
       }
     } catch (error) {
-      input.failures.push(error);
+      retainFailure(input.failures, error);
     }
   }
 }
@@ -1293,6 +1336,209 @@ describe('createAsyncExecWrapper', () => {
       } finally {
         if (heldHandle !== undefined) await heldHandle.terminate('caller_requested').catch(() => { /* already gone */ });
       }
+    });
+
+    it('Phase 2285 B: preserves exercise and tagged tool rejection objects', async () => {
+      const primary = new Error('exercise failed');
+      const secondary = new Error('tool execution failed');
+      const caught = await runWithCleanup(async () => {
+        throw primary;
+      }, async failures => {
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement: Promise.resolve({ kind: 'rejected', error: secondary }),
+          handle: () => undefined,
+          handleSettlement: () => undefined,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+
+      expect(caught).toBeInstanceOf(AggregateError);
+      expect((caught as AggregateError).errors).toEqual([primary, secondary]);
+    });
+
+    it('Phase 2285 B: deduplicates only the same object, not equal messages or primitives', async () => {
+      const shared = new Error('shared failure');
+      await expect(runWithCleanup(async () => {
+        throw shared;
+      }, async failures => {
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement: Promise.resolve({ kind: 'rejected', error: shared }),
+          handle: () => undefined,
+          handleSettlement: () => undefined,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      })).rejects.toBe(shared);
+
+      for (const primitive of [null, undefined]) {
+        const caught = await runWithCleanup(async () => {
+          throw primitive;
+        }, async failures => {
+          await cleanupRunInProgress({
+            parent: new AbortController(),
+            execSettlement: Promise.resolve({ kind: 'rejected', error: primitive }),
+            handle: () => undefined,
+            handleSettlement: () => undefined,
+            failures,
+            cleanupTimeoutMs: 10,
+          });
+        }).then(() => undefined, error => error);
+        expect(caught).toBeInstanceOf(AggregateError);
+        expect((caught as AggregateError).errors).toEqual([primitive, primitive]);
+      }
+
+      const first = new Error('same message');
+      const second = new Error('same message');
+      const caught = await runWithCleanup(async () => {
+        throw first;
+      }, async failures => {
+        await cleanupRunInProgress({
+          parent: new AbortController(),
+          execSettlement: Promise.resolve({ kind: 'rejected', error: second }),
+          handle: () => undefined,
+          handleSettlement: () => undefined,
+          failures,
+          cleanupTimeoutMs: 10,
+        });
+      }).then(() => undefined, error => error);
+      expect((caught as AggregateError).errors).toEqual([first, second]);
+    });
+
+    it('Phase 2285 B: keeps a raw rejection that arrives when terminate settles the same handle', async () => {
+      const rawError = new Error('raw rejection after terminate');
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      const handleSettlement = observeSettlement(handlePromise);
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          rejectHandle(rawError);
+          return { status: 'gone' };
+        }),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+
+      await cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
+        handle: () => handle,
+        handleSettlement: () => handleSettlement,
+        failures,
+        cleanupTimeoutMs: 10,
+      });
+
+      expect(handle.terminate).toHaveBeenCalledTimes(1);
+      expect(failures).toContain(rawError);
+      expect(failures.some(error => error instanceof Error && error.message.includes('handle settlement'))).toBe(true);
+    });
+
+    it('Phase 2285 B: retains the complete non-gone termination outcome as cause', async () => {
+      const outcome = {
+        status: 'indeterminate',
+        identity: { leaderPid: 41, processGroupId: 41 },
+        trigger: 'caller_requested',
+        termSent: true,
+        killSent: false,
+        checkedAt: 'controlled',
+        reason: 'controlled_unknown',
+        evidence: { controlled: true },
+      };
+      const expectedGone = new ProcessExecError({
+        message: 'terminated',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
+      });
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      const handle = {
+        promise: handlePromise,
+        terminate: vi.fn(async () => {
+          rejectHandle(expectedGone);
+          return outcome;
+        }),
+      } as unknown as ExecHandle;
+      const failures: unknown[] = [];
+
+      await cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
+        handle: () => handle,
+        handleSettlement: () => undefined,
+        failures,
+        cleanupTimeoutMs: 10,
+      });
+
+      const unconfirmed = failures.find(error => error instanceof Error && error.cause === outcome);
+      expect(unconfirmed).toBeInstanceOf(Error);
+      expect((unconfirmed as Error & { cause: typeof outcome }).cause).toBe(outcome);
+      expect((unconfirmed as Error & { cause: typeof outcome }).cause.identity).toEqual(outcome.identity);
+      expect((unconfirmed as Error & { cause: typeof outcome }).cause.evidence).toBe(outcome.evidence);
+    });
+
+    it('Phase 2285 B: rereads a handle acquired while awaiting tool settlement', async () => {
+      let heldHandle: ExecHandle | undefined;
+      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
+      let rejectHandle!: (error: unknown) => void;
+      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
+      const handle = { promise: handlePromise, terminate: vi.fn() } as unknown as ExecHandle;
+      let publishHandle!: () => void;
+      const execSettlement = new Promise<Settlement<unknown>>(resolve => {
+        publishHandle = () => {
+          heldHandle = handle;
+          handleSettlement = observeSettlement(handlePromise);
+          resolve({ kind: 'resolved', value: undefined });
+        };
+      });
+      const failures: unknown[] = [];
+      let completed = false;
+      const cleanup = cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement,
+        handle: () => heldHandle,
+        handleSettlement: () => handleSettlement,
+        failures,
+        cleanupTimeoutMs: 100,
+      }).then(() => { completed = true; });
+
+      publishHandle();
+      await sleepMs(20);
+      expect(completed).toBe(false);
+      const expectedAbort = new ProcessExecError({
+        message: 'aborted',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
+      });
+      rejectHandle(expectedAbort);
+      await cleanup;
+
+      expect(failures).toEqual([]);
+      expect(handle.terminate).not.toHaveBeenCalled();
+    });
+
+    it('Phase 2285 B: accepts resolved tool and expected-abort controls without failures', async () => {
+      const expectedAbort = new ProcessExecError({
+        message: 'aborted',
+        exitCode: null,
+        killed: true,
+        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
+      });
+      const failures: unknown[] = [];
+      const handle = { promise: Promise.reject(expectedAbort), terminate: vi.fn() } as unknown as ExecHandle;
+      await cleanupRunInProgress({
+        parent: new AbortController(),
+        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
+        handle: () => handle,
+        handleSettlement: () => observeSettlement(handle.promise),
+        failures,
+        cleanupTimeoutMs: 10,
+      });
+      expect(failures).toEqual([]);
+      expect(handle.terminate).not.toHaveBeenCalled();
     });
   });
 
