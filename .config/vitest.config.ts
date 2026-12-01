@@ -360,6 +360,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/utils/external-global-setup.integration.test.ts',
   // Phase 2284 Step G: real Assembly/SubAgent/CommandTool plus isolated dist/cli.js subprocesses.
   'tests/integration/subagent-inherited-access.test.ts',
+  // Phase 2289 Step D: real async result delivery and disk recovery slices.
+  'tests/integration/subagent-result-delivery.test.ts',
   'tests/utils/resource-retention.integration.test.ts',
   'tests/foundation/command-tool/agent-invocation.test.ts',
   'tests/cli/agent-invocation.test.ts',
