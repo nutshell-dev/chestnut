@@ -43,7 +43,10 @@ import type { PostProcessor } from '../../../src/core/async-task-system/post-pro
 import { makeAudit } from '../../helpers/audit.js';
 import { makePreparedInputStore, makeTaskExecutionStub } from '../../helpers/task-system.js';
 import { createSummonCreationClaimStore } from '../../../src/core/summon-system/creation-claim-store.js';
-import { createSummonContractExtractPostProcessor } from '../../../src/core/summon-system/post-processors/contract-extract.js';
+import {
+  createSummonContractExtractPostProcessor,
+  SummonSystemFaultError,
+} from '../../../src/core/summon-system/post-processors/contract-extract.js';
 import { sendResult } from '../../../src/core/async-task-system/result-delivery.js';
 
 interface InMemoryFs extends FileSystem {
@@ -989,6 +992,19 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
     return { execution, runs: () => runs };
   }
 
+  /** New filesystem model from string entries only; no old Map/mocks/closure. */
+  function restoreFileModel(snapshot: ReadonlyArray<readonly [string, string]>): InMemoryFs {
+    const next = makeInMemoryFs();
+    for (const [key, value] of snapshot) next.files.set(key, value);
+    next.list = vi.fn(async (dir: string) => {
+      const prefix = `${dir.replace(/\/$/, '')}/`;
+      return [...next.files.keys()]
+        .filter(key => key.startsWith(prefix) && !key.slice(prefix.length).includes('/'))
+        .map(key => ({ name: key.slice(prefix.length), path: key }));
+    });
+    return next;
+  }
+
   async function runExecutor(
     task: SubAgentTask,
     overrides: Parameters<typeof executorDeps>[2],
@@ -1032,42 +1048,156 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
     expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
   });
 
-  it('D09: the first typed system fault is deferred without an envelope, then a new processor succeeds from the same input', async () => {
+  it('D09: typed defer survives a file-model rebuild, a fresh consumer recovers once, and a third consumer does not repeat', async () => {
     const task = makeSubAgentTask({ postProcessor: 'summon-contract-extract' });
+    seedRunningTask(task);
     const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
     const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
     const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
-    let first = true;
-    const realStore = createSummonCreationClaimStore({ fs });
-    const realRead = realStore.read.bind(realStore);
-    const readOverride = vi.fn(async (summonId: string) => {
-      if (first) {
-        first = false;
-        throw new Error('claim transient fault');
-      }
-      return realRead(summonId);
-    });
-    const { processor, postProcessors } = makeSummonPostProcessor(fs, readOverride as never);
+    const markerPath = `${resultDir}/result.txt.sent`;
+    const counterPath = `${resultDir}/post-process.defer-count`;
+    const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
+    const failedPath = `${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`;
+    const donePath = `${TASKS_QUEUES_DONE_DIR}/${task.id}.json`;
+    const fault = new Error('claim transient fault');
+    const firstQuery = vi.fn(async () => true);
+    const firstClaimRead = vi.fn(async () => { throw fault; });
+    const firstStore = createSummonCreationClaimStore({ fs });
+    const firstProcessor = vi.fn(createSummonContractExtractPostProcessor({
+      claimStore: { ...firstStore, read: firstClaimRead } as never,
+      contractQuery: { exists: firstQuery },
+    }));
+    const firstPostProcessors = new Map([['summon-contract-extract', firstProcessor]]);
     const { execution, runs } = countingExecution(REPORT);
     const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToDone = vi.fn().mockResolvedValue(undefined);
     const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
 
-    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
-
-    expect(processor).toHaveBeenCalledTimes(1);
-    expect(fs.files.has(inputPath)).toBe(true);
-    expect(fs.files.has(envelopePath)).toBe(false);
-    expect(deliver).not.toHaveBeenCalled();
-    expect(audit.events.some(row => row[0] === TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED)).toBe(true);
-
-    await runExecutor(task, { postProcessors, execution, deliver, moveTaskToFailed });
+    // Phase 1: real executor leaves a typed defer with durable input and a running task.
+    await runExecutor(task, {
+      postProcessors: firstPostProcessors,
+      execution,
+      deliver,
+      moveTaskToDone,
+      moveTaskToFailed,
+    });
 
     expect(runs()).toBe(1);
-    expect(processor).toHaveBeenCalledTimes(2);
+    expect(firstProcessor).toHaveBeenCalledTimes(1);
+    expect(firstQuery).not.toHaveBeenCalled();
+    expect(deliver).not.toHaveBeenCalled();
+    expect(moveTaskToDone).not.toHaveBeenCalled();
+    expect(moveTaskToFailed).not.toHaveBeenCalled();
+    expect(fs.files.has(runningPath)).toBe(true);
+    const inputBytes = fs.files.get(inputPath);
+    expect(inputBytes).toBeDefined();
+    expect(JSON.parse(inputBytes!)).toEqual({
+      schema_version: 1, content: REPORT, source_is_error: false,
+    });
+    expect(fs.files.has(envelopePath)).toBe(false);
+    expect(fs.files.has(markerPath)).toBe(false);
+    expect(fs.files.get(counterPath)).toBe('1');
+    expect(audit.events.some(row => row[0] === TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED)).toBe(true);
+
+    const firstInvocation = firstProcessor.mock.results[0].value as Promise<unknown>;
+    await expect(firstInvocation).rejects.toBeInstanceOf(SummonSystemFaultError);
+    let faultError: unknown;
+    try {
+      await firstInvocation;
+    } catch (error) {
+      faultError = error;
+    }
+    expect(faultError).toMatchObject({ stage: 'claim_read', cause: fault });
+    const snapshot = [...fs.files.entries()] as Array<readonly [string, string]>;
+
+    // Phase 2: new FS/map/claim store/processor; only copied file strings enter.
+    const restoredFs = restoreFileModel(snapshot);
+    expect(restoredFs).not.toBe(fs);
+    expect(restoredFs.files).not.toBe(fs.files);
+    const restoredAudit = makeAudit();
+    const restoredQuery = vi.fn(async () => true);
+    const restoredProcessor = vi.fn(createSummonContractExtractPostProcessor({
+      claimStore: createSummonCreationClaimStore({ fs: restoredFs }),
+      contractQuery: { exists: restoredQuery },
+    }));
+    const restoredPostProcessors = new Map([['summon-contract-extract', restoredProcessor]]);
+    const inboxWrites: Array<Record<string, any>> = [];
+    const captureInboxWrite = vi.fn(async (
+      _fs: FileSystem, _dir: string, message: Record<string, any>,
+    ) => { inboxWrites.push(message); });
+
+    await recoverTasks({
+      fs: restoredFs,
+      auditWriter: restoredAudit.audit,
+      postProcessors: restoredPostProcessors,
+      writeInboxAsync: captureInboxWrite as never,
+    });
+
     const expected = `Summon failed: no contract was created.\n\nTask report:\n${REPORT}`;
-    expect(JSON.parse(fs.files.get(envelopePath)!).content).toBe(expected);
-    expect(deliver).toHaveBeenCalledTimes(1);
-    expect(moveTaskToFailed).toHaveBeenCalledWith(task.id);
+    const expectedMetadata = {
+      kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false',
+    };
+    expect(restoredFs).not.toBe(fs);
+    expect(restoredPostProcessors).not.toBe(firstPostProcessors);
+    expect(restoredProcessor).not.toBe(firstProcessor);
+    expect(restoredProcessor).toHaveBeenCalledTimes(1);
+    expect(firstProcessor).toHaveBeenCalledTimes(1);
+    expect(runs()).toBe(1);
+    expect(restoredProcessor.mock.calls[0][0]).toEqual({
+      content: REPORT, sourceIsError: false,
+    });
+    expect(restoredQuery).not.toHaveBeenCalled();
+    expect(restoredFs.files.get(inputPath)).toBe(inputBytes);
+    expect(restoredFs.files.get(counterPath)).toBe('1');
+    expect(JSON.parse(restoredFs.files.get(envelopePath)!)).toEqual({
+      schema_version: 1,
+      content: expected,
+      is_error: true,
+      metadata: expectedMetadata,
+    });
+    expect(restoredFs.files.get(`${resultDir}/result.txt`)).toBe(expected);
+    expect(restoredFs.files.get(markerPath)).toBe('1');
+    expect(restoredFs.files.has(failedPath)).toBe(true);
+    expect(restoredFs.files.has(runningPath)).toBe(false);
+    expect(restoredFs.files.has(donePath)).toBe(false);
+    expect(inboxWrites).toHaveLength(1);
+    expect(JSON.parse(inboxWrites[0].content)).toMatchObject({
+      fullTaskId: task.id,
+      result: expected,
+      is_error: true,
+      metadata: expectedMetadata,
+    });
+    expect(deliver).not.toHaveBeenCalled();
+
+    // Phase 3: another new FS from the final file strings must stay terminal.
+    const thirdFs = restoreFileModel([...restoredFs.files.entries()] as Array<readonly [string, string]>);
+    const thirdAudit = makeAudit();
+    const thirdProcessor = vi.fn(createSummonContractExtractPostProcessor({
+      claimStore: createSummonCreationClaimStore({ fs: thirdFs }),
+      contractQuery: { exists: vi.fn(async () => true) },
+    }));
+    const thirdPostProcessors = new Map([['summon-contract-extract', thirdProcessor]]);
+    const thirdWrites: Array<Record<string, any>> = [];
+    const captureThirdInboxWrite = vi.fn(async (
+      _fs: FileSystem, _dir: string, message: Record<string, any>,
+    ) => { thirdWrites.push(message); });
+
+    await recoverTasks({
+      fs: thirdFs,
+      auditWriter: thirdAudit.audit,
+      postProcessors: thirdPostProcessors,
+      writeInboxAsync: captureThirdInboxWrite as never,
+    });
+
+    expect(thirdProcessor).not.toHaveBeenCalled();
+    expect(thirdWrites).toHaveLength(0);
+    expect(await thirdFs.list(TASKS_QUEUES_RUNNING_DIR)).toEqual([]);
+    expect(thirdAudit.events.some(row => row[0] === TASK_AUDIT_EVENTS.RECOVERY_FAILED)).toBe(false);
+    expect(thirdFs.files.get(envelopePath)).toBe(restoredFs.files.get(envelopePath));
+    expect(thirdFs.files.get(inputPath)).toBe(inputBytes);
+    expect(thirdFs.files.has(failedPath)).toBe(true);
+    expect(thirdFs.files.has(runningPath)).toBe(false);
+    expect(thirdFs.files.has(donePath)).toBe(false);
   });
 
   it('D10: envelope commit throw leaves input; recovery post-processes from input exactly', async () => {
