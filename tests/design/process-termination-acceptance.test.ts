@@ -2579,6 +2579,40 @@ describe('process termination acceptance evidence', () => {
     expect(JSON.stringify(foreignResult.errors)).toContain('archiveDir mismatch');
   });
 
+  it('2287 C preserves identity and path semantics across repeated relocation', () => {
+    const root = stageRoot();
+    expect(sealRoot(root).ok).toBe(true);
+    const metadataPath = path.join(root, 'metadata.json');
+    const metadata = readFixtureJson(metadataPath) as Record<string, unknown>;
+    const moved = `${root} relocated'`;
+    fs.renameSync(root, moved);
+    roots[roots.indexOf(root)] = moved;
+    expect(fs.existsSync(root)).toBe(false);
+    expect(readFixtureJson(path.join(moved, 'metadata.json'))).toEqual(metadata);
+    expect(verifyRoot({ root: moved, sha: SHA, platform: 'macOS', nodeMajor: '22' }).errors).toEqual([]);
+
+    const movedAgain = `${moved} again`;
+    fs.renameSync(moved, movedAgain);
+    roots[roots.indexOf(moved)] = movedAgain;
+    expect(verifyRoot({ root: movedAgain, sha: SHA, platform: 'macOS', nodeMajor: '22' }).errors).toEqual([]);
+  });
+
+  it('2287 C rejects absent and non-absolute recorded roots without a cwd fallback', () => {
+    for (const value of [undefined, 'relative/root', '/recorded\0root']) {
+      const root = stageRoot();
+      expect(sealRoot(root).ok).toBe(true);
+      const metadataPath = path.join(root, 'metadata.json');
+      const metadata = readFixtureJson(metadataPath) as Record<string, any>;
+      if (value === undefined) delete metadata.root;
+      else metadata.root = value;
+      writeFixtureJson(metadataPath, metadata);
+      refreshFilesManifestEntry(root, 'metadata.json');
+      const verified = verifyRoot({ root, sha: SHA, platform: 'macOS', nodeMajor: '22' });
+      expect(verified.ok).toBe(false);
+      expect(JSON.stringify(verified.errors)).toContain('recorded root must be an absolute POSIX path');
+    }
+  });
+
   it('E08-W7 rejects a missing fixture case and missing isolation job facts', () => {
     const missing = stageRoot();
     expect(sealRoot(missing).ok).toBe(true);

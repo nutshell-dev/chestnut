@@ -73,6 +73,21 @@ function scopedDir(prefix: string): ScopedRootEntry {
   return scoped;
 }
 
+function snapshotAllRegularFileHashes(root: string): Record<string, string> {
+  const snapshot: Record<string, string> = {};
+  const visit = (relative: string): void => {
+    for (const entry of fs.readdirSync(path.join(root, relative), { withFileTypes: true })) {
+      const child = relative === '' ? entry.name : `${relative}/${entry.name}`;
+      if (entry.isDirectory()) visit(child);
+      else if (entry.isFile()) {
+        snapshot[child] = createHash('sha256').update(fs.readFileSync(path.join(root, child))).digest('hex');
+      }
+    }
+  };
+  visit('');
+  return snapshot;
+}
+
 function preserveDelivery(dir: string, code: string, evidence?: unknown): void {
   const entry = roots.find(item => item.dir === dir);
   if (entry === undefined) throw new Error(`unknown scoped root: ${dir}`);
@@ -702,6 +717,8 @@ describe('process termination acceptance real verify CLI', () => {
     fs.writeFileSync(path.join(root, '.hidden', 'raw.jsonl'), 'hidden evidence\n');
     fs.mkdirSync(path.join(root, 'empty-dir'));
     expect(sealRoot(root).ok).toBe(true);
+    const before = snapshotAllRegularFileHashes(root);
+    expect(runVerify(root).status).toBe(0);
     const transport = scopedDir('acceptance-tar-transport-').dir;
     const archive = archiveRoot({ root, out: transport });
     expect(archive.ok).toBe(true);
@@ -712,12 +729,92 @@ describe('process termination acceptance real verify CLI', () => {
     expect(listing.status).toBe(0);
     expect(listing.stdout).toContain('.hidden/raw.jsonl');
     expect(listing.stdout).toContain('empty-dir');
-    const extract = scopedDir('acceptance-tar-extract-').dir;
+    const extract = scopedDir("acceptance-tar-extract-' ").dir;
     const unpack = spawnSync('tar', ['-xf', tarPath, '-C', extract], { encoding: 'utf8' });
     expect(unpack.status).toBe(0);
+    expect(snapshotAllRegularFileHashes(extract)).toEqual(before);
     const verified = runVerify(extract);
     expect(verified.status, verified.stderr).toBe(0);
     expect(verified.parsed?.ok).toBe(true);
+
+    const retainedParent = scopedDir('acceptance-tar-original-owner-').dir;
+    fs.renameSync(root, path.join(retainedParent, 'unreadable-original-root'));
+    expect(fs.existsSync(root)).toBe(false);
+    expect(runVerify(extract).status).toBe(0);
+    const second = archiveExtractVerify(extract, 'Linux');
+    expect(second.relocated.status, second.relocated.stderr).toBe(0);
+    expect(snapshotAllRegularFileHashes(second.extract)).toEqual(before);
+  });
+
+  it('2287 C rejects a foreign recorded root with the same path suffix', () => {
+    const root = scopedRoot('linux');
+    const reportPath = path.join(root, 'workspace', 'fixtures', 'T03-fixture-report.json');
+    const report = readJsonFile(reportPath) as Record<string, any>;
+    report.archiveDir = `${root}-foreign/workspace/fixtures/T03-fixture`;
+    writeJsonFile(reportPath, report);
+    expect(sealRoot(root).ok).toBe(true);
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('archiveDir mismatch');
+  });
+
+  it('2287 C rejects missing, relative, NUL and wrong metadata roots through the CLI', () => {
+    const cases: Array<{ name: string; root: (root: string) => unknown; expected: string }> = [
+      { name: 'missing', root: () => undefined, expected: 'recorded root must be an absolute POSIX path' },
+      { name: 'relative', root: () => 'relative/root', expected: 'recorded root must be an absolute POSIX path' },
+      { name: 'NUL', root: () => '/recorded\0root', expected: 'recorded root must be an absolute POSIX path' },
+      { name: 'wrong', root: root => `${root}-wrong`, expected: 'workspace command 0 argv mismatch' },
+    ];
+    for (const item of cases) {
+      const root = scopedRoot('linux');
+      expect(sealRoot(root).ok).toBe(true);
+      const metadataPath = path.join(root, 'metadata.json');
+      const metadata = readJsonFile(metadataPath) as Record<string, any>;
+      if (item.name === 'missing') delete metadata.root;
+      else metadata.root = item.root(root);
+      writeJsonFile(metadataPath, metadata);
+      refreshFilesManifestEntry(root, 'metadata.json');
+      const verified = runVerify(root);
+      expect(verified.status, item.name).toBe(1);
+      expect(JSON.stringify(verified.parsed?.errors), item.name).toContain(item.expected);
+    }
+  });
+
+  it('2287 C still rejects missing and corrupted fixture files after relocation', () => {
+    const missingRoot = scopedRoot('linux');
+    expect(sealRoot(missingRoot).ok).toBe(true);
+    const missing = archiveExtractVerify(missingRoot, 'Linux');
+    expect(missing.relocated.status).toBe(0);
+    const relative = 'workspace/fixtures/T18-fixture/files/process-actions.jsonl';
+    fs.rmSync(path.join(missing.extract, relative));
+    const missingResult = runVerify(missing.extract);
+    expect(missingResult.status).toBe(1);
+    expect(JSON.stringify(missingResult.parsed?.errors)).toContain(relative);
+    expect(JSON.stringify(missingResult.parsed?.errors)).toContain('archived file invalid');
+
+    const corruptRoot = scopedRoot('linux');
+    expect(sealRoot(corruptRoot).ok).toBe(true);
+    const corrupt = archiveExtractVerify(corruptRoot, 'Linux');
+    expect(corrupt.relocated.status).toBe(0);
+    fs.appendFileSync(path.join(corrupt.extract, relative), 'corruption\n');
+    const corruptResult = runVerify(corrupt.extract);
+    expect(corruptResult.status).toBe(1);
+    expect(JSON.stringify(corruptResult.parsed?.errors)).toContain('archived file invalid');
+    expect(JSON.stringify(corruptResult.parsed?.errors)).toContain('tampered file');
+  });
+
+  it('2287 C rejects an unsafe fixtureId without reading outside the package', () => {
+    const root = scopedRoot('linux');
+    expect(sealRoot(root).ok).toBe(true);
+    const reportPath = path.join(root, 'workspace', 'fixtures', 'T03-fixture-report.json');
+    const report = readJsonFile(reportPath) as Record<string, any>;
+    report.fixtureId = 'T03-../../../../outside';
+    writeJsonFile(reportPath, report);
+    refreshFilesManifestEntry(root, 'workspace/fixtures/T03-fixture-report.json');
+    const verified = runVerify(root);
+    expect(verified.status).toBe(1);
+    expect(JSON.stringify(verified.parsed?.errors)).toContain('unsafe fixtureId');
+    expect(fs.existsSync(path.join(root, 'workspace', 'outside'))).toBe(false);
   });
 
   it('D9-05 delivers a partial tar with safe files through the real archive CLI', () => {

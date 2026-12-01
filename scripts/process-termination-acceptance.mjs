@@ -2264,7 +2264,29 @@ function outsideDirectedActionFiles(root) {
     .map(entry => ({ path: entry.path, code: 'outside-directed-scope' }));
 }
 
-function verifyStageStatus(metadata, root, errors) {
+function recordedRootOf(metadata, errors) {
+  const value = metadata.root;
+  if (typeof value !== 'string' || value.length === 0
+    || value.includes('\0') || !path.posix.isAbsolute(value)) {
+    errors.push({ check: 'metadata', error: 'recorded root must be an absolute POSIX path' });
+    return null;
+  }
+  return path.posix.normalize(value);
+}
+
+/** Compare a recorded absolute path with a known internal layout; never reads the old root. */
+function matchesRecordedPath(value, originalRoot, relative) {
+  return originalRoot !== null && typeof value === 'string'
+    && !value.includes('\0') && path.posix.isAbsolute(value)
+    && path.posix.normalize(value) === path.posix.join(originalRoot, relative);
+}
+
+function isSafeFixtureId(value) {
+  return typeof value === 'string' && value !== '.' && value !== '..'
+    && /^[A-Za-z0-9._-]+$/.test(value);
+}
+
+function verifyStageStatus(metadata, root, originalRoot, errors) {
   const original = readRequiredJson(root, 'stage-status.json', 'stage-status', errors);
   if (!isRecordValue(original)) return;
   if (metadata.stageStatus !== undefined && !isDeepStrictEqual(original, metadata.stageStatus)) {
@@ -2325,7 +2347,7 @@ function verifyStageStatus(metadata, root, errors) {
         const prefix = expected.slice(0, -1);
         if (argv === null || argv.length !== expected.length
           || !isDeepStrictEqual(argv.slice(0, -1), prefix)
-          || path.resolve(String(argv.at(-1))) !== path.join(path.resolve(root), 'workspace')) {
+          || !matchesRecordedPath(argv.at(-1), originalRoot, 'workspace')) {
           errors.push({ check: 'stage-status', error: `${name} command ${index} argv mismatch` });
           continue;
         }
@@ -2623,7 +2645,7 @@ function verifyFixtureActions(archiveDir, paths, fixtureId, reportTargets, expec
   }
 }
 
-function verifyWorkspaceFixtureEvidence(root, run, errors) {
+function verifyWorkspaceFixtureEvidence(root, run, originalRoot, errors) {
   const evidenceDirName = run.workspace?.evidenceDir;
   if (!isRelativeSafePath(evidenceDirName)) {
     errors.push({ check: 'workspace-fixtures', error: 'fixture evidence directory fact is unsafe' });
@@ -2663,14 +2685,19 @@ function verifyWorkspaceFixtureEvidence(root, run, errors) {
     for (const { report } of matches) {
       const fixtureId = report.fixtureId;
       const label = `${expected.id}:${fixtureId}`;
+      if (!isSafeFixtureId(fixtureId)) {
+        errors.push({ check: 'workspace-fixtures', error: `${label}: unsafe fixtureId` });
+        continue;
+      }
       if (report.archive !== 'durable' || report.retention !== 'ok'
         || report.removedSource !== true || !Array.isArray(report.errors)
         || report.errors.length !== 0) {
         errors.push({ check: 'workspace-fixtures', error: `${label}: terminal fixture facts not complete` });
       }
       const archiveDir = path.join(evidenceDir, fixtureId);
-      if (typeof report.archiveDir !== 'string'
-        || path.resolve(report.archiveDir) !== path.resolve(archiveDir)) {
+      if (!matchesRecordedPath(
+        report.archiveDir, originalRoot, path.posix.join('workspace', evidenceDirName, fixtureId),
+      )) {
         errors.push({ check: 'workspace-fixtures', error: `${label}: archiveDir mismatch` });
       }
       if (!Array.isArray(report.targets) || report.targets.length === 0) {
@@ -2773,7 +2800,9 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     }
   }
   let identity = {};
+  let originalRoot = null;
   if (isRecordValue(metadata)) {
+    originalRoot = recordedRootOf(metadata, errors);
     if (metadata.schemaVersion !== SCHEMA_VERSION) {
       fail('metadata', `schemaVersion=${metadata.schemaVersion}`
         + (HISTORY_SCHEMA_VERSIONS.includes(metadata.schemaVersion)
@@ -2794,7 +2823,7 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     for (const error of identityErrors) fail('identity', error);
     checks.push({ name: 'metadata-identity', ok: identityErrors.length === 0, detail: identityErrors.join('; ') || 'ok' });
     verifyPresteps(metadata, rootDir, errors);
-    verifyStageStatus(metadata, rootDir, errors);
+    verifyStageStatus(metadata, rootDir, originalRoot, errors);
 
     for (const rel of ['build-before.json', 'build-after.json']) {
       const original = readRequiredJson(rootDir, rel, 'build', errors);
@@ -2899,7 +2928,7 @@ export function verifyRoot({ root, sha, platform, nodeMajor }) {
     if (!isRecordValue(suite('workspace').runResult.workspace)) {
       fail('workspace', 'workspace run-result lacks its isolation facts');
     }
-    verifyWorkspaceFixtureEvidence(rootDir, suite('workspace').runResult, errors);
+    verifyWorkspaceFixtureEvidence(rootDir, suite('workspace').runResult, originalRoot, errors);
     checks.push({
       name: 'workspace-fixtures',
       ok: errors.length === beforeFixtures,
