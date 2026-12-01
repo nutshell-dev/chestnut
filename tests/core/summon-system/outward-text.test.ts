@@ -43,12 +43,12 @@ describe('phase 1866 Step G: summon outward text', () => {
     };
   }
 
-  it('creation_rejected 失败文本 human 化（内部码只在 metadata）', async () => {
+  it('creation_rejected 固定 header human 化（内部码只在 metadata）', async () => {
     const claimStore = makeClaimStore();
     const { postProcessor, audit } = makeProcessor(claimStore, true);
 
     const result = await postProcessor(
-      { content: 'Done.', sourceIsError: false },
+      { content: '', sourceIsError: false },
       { id: 'task-text-a' } as never,
       fs,
       audit,
@@ -59,13 +59,13 @@ describe('phase 1866 Step G: summon outward text', () => {
     expect(result.metadata?.kind).toBe('creation_rejected');
   });
 
-  it('execution_failed 失败文本 human 化（内部码只在 metadata）', async () => {
+  it('execution_failed 固定 header human 化（内部码只在 metadata）', async () => {
     const claimStore = makeClaimStore();
     await claimStore.claim({ summonId: 'task-text-b', targetExecutorId: 'claw-a', contractId: 'c-b' });
     const { postProcessor, audit } = makeProcessor(claimStore, false);
 
     const result = await postProcessor(
-      { content: 'Done.', sourceIsError: false },
+      { content: '', sourceIsError: false },
       { id: 'task-text-b' } as never,
       fs,
       audit,
@@ -74,6 +74,41 @@ describe('phase 1866 Step G: summon outward text', () => {
     expect(result.content).toBe('Summon failed: the contract creation did not complete.');
     expect(result.content).not.toMatch(INTERNAL_IN_CONTENT);
     expect(result.metadata?.kind).toBe('execution_failed');
+  });
+
+  it('C04: 源任务报告含内部词时逐字保留，净化只约束固定 header', async () => {
+    const claimStore = makeClaimStore();
+    const { postProcessor, audit } = makeProcessor(claimStore, true);
+    const report = 'subagent shadow claw 子代理 分身 mining retry 恢复\n第二行';
+
+    const result = await postProcessor(
+      { content: report, sourceIsError: false },
+      { id: 'task-text-report-c04' } as never,
+      fs,
+      audit,
+    );
+
+    const split = '\n\nTask report:\n';
+    const index = result.content.indexOf(split);
+    expect(index).toBeGreaterThan(0);
+    const header = result.content.slice(0, index);
+    expect(header).toBe('Summon failed: no contract was created.');
+    expect(header).not.toMatch(INTERNAL_IN_CONTENT);
+    expect(result.content.slice(index + split.length)).toBe(report);
+  });
+
+  it('C04: 空白报告（长度非零）不被 trim，仍附在 header 后', async () => {
+    const claimStore = makeClaimStore();
+    const { postProcessor, audit } = makeProcessor(claimStore, true);
+
+    const result = await postProcessor(
+      { content: '  \n ', sourceIsError: false },
+      { id: 'task-text-report-blank' } as never,
+      fs,
+      audit,
+    );
+
+    expect(result.content).toBe('Summon failed: no contract was created.\n\nTask report:\n  \n ');
   });
 
   it('工具 description / 拒绝文案 / accepted 文案无实现词（含 metadata 之外的面向面）', async () => {

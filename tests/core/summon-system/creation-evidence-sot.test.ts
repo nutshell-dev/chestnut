@@ -106,3 +106,75 @@ describe('phase 1866 Step C: creation evidence single source of truth', () => {
     });
   });
 });
+
+/**
+ * Phase 2289 Step C07: a self-report or audit evidence claiming success (or a
+ * different contract id) is never a creation authority. The delivered failure
+ * carries that report verbatim, but classification still follows claim+query.
+ */
+describe('Phase 2289 Step C: report/evidence cannot manufacture creation facts', () => {
+  let tempDir: string;
+  let fs: NodeFileSystem;
+
+  beforeEach(async () => {
+    tempDir = await createTempDir();
+    fs = new NodeFileSystem({ baseDir: tempDir });
+  });
+
+  afterEach(async () => {
+    await cleanupTempDir(tempDir);
+  });
+
+  it('C07: no claim + report/audit claim a contract -> still M02 and report is preserved', async () => {
+    const claimStore = createSummonCreationClaimStore({ fs });
+    const { audit, events } = makeAudit();
+    const processor = createSummonContractExtractPostProcessor({
+      claimStore,
+      contractQuery: { exists: vi.fn(async () => true) },
+    });
+    await fs.ensureDir('tasks/queues/results/task-c07-sot');
+    await fs.writeAtomic(
+      'tasks/queues/results/task-c07-sot/audit.tsv',
+      '2026-01-01T00:00:00.000Z\t1\ttool_exec\texec\tok\telapsed_ms=1\tsummary=Contract created: c-orphan for claw claw-x\n',
+    );
+
+    const result = await processor(
+      { content: 'Contract created: c-orphan', sourceIsError: false },
+      { id: 'task-c07-sot' } as never,
+      fs,
+      audit,
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe('Summon failed: no contract was created.\n\nTask report:\nContract created: c-orphan');
+    expect(result.metadata).toMatchObject({ kind: 'creation_rejected', cause: 'no_contract_created' });
+    expect(events).toContainEqual([
+      'summon_creation_evidence_mismatch',
+      'taskId=task-c07-sot',
+      'claimContractId=(none)',
+      'evidenceContractIds=c-orphan',
+    ]);
+  });
+
+  it('C07: claim+query false + report claims another contract -> still M03 with the original report', async () => {
+    const claimStore = createSummonCreationClaimStore({ fs });
+    await claimStore.claim({ summonId: 'task-c07-sot-miss', targetExecutorId: 'claw-a', contractId: 'c-real' });
+    const { audit, events } = makeAudit();
+    const processor = createSummonContractExtractPostProcessor({
+      claimStore,
+      contractQuery: { exists: vi.fn(async () => false) },
+    });
+
+    const result = await processor(
+      { content: 'Contract created: c-other', sourceIsError: false },
+      { id: 'task-c07-sot-miss' } as never,
+      fs,
+      audit,
+    );
+
+    expect(result.isError).toBe(true);
+    expect(result.content).toBe('Summon failed: the contract creation did not complete.\n\nTask report:\nContract created: c-other');
+    expect(result.metadata).toMatchObject({ kind: 'execution_failed', reason: 'contract_not_committed' });
+    expect(events.some(row => row[0] === 'summon_creation_evidence_mismatch')).toBe(false);
+  });
+});
