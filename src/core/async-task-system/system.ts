@@ -1996,6 +1996,46 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   /**
+   * Best-effort daemon overload notice, deduplicated per overflow window.
+   * This is a system-level operational signal, not the task result delivery;
+   * it never gates the task's terminal state or the owner's packet commit.
+   */
+  private _notifyOverflowSystem(fullId: FullTaskId, shortId: ShortTaskId, pendingCount: number): void {
+    if (!this.selfInbox || this.overflowNotified) return;
+    try {
+      this.selfInbox.writeSync({
+        type: 'task_queue_overflow',
+        source: 'async-task-system',
+        priority: 'critical',
+        body: taskQueueOverflowBody({
+          taskId: fullId,
+          queueLength: pendingCount,
+          cap: this.pendingQueueMax,
+        }),
+        idPrefix: `${Date.now()}_overflow`,
+        extraFields: {
+          cap: String(this.pendingQueueMax),
+          queue_length: String(pendingCount),
+        },
+      });
+      emitPendingQueueOverflowNotified(this.auditWriter, {
+        fullTaskId: fullId,
+        shortTaskId: shortId,
+        queueLength: pendingCount,
+        cap: this.pendingQueueMax,
+      });
+      this.overflowNotified = true;
+    } catch (notifyErr) {
+      emitMoveFailed(this.auditWriter, {
+        fullTaskId: fullId,
+        shortTaskId: shortId,
+        context: 'overflow_notify_failed',
+        error: formatErr(notifyErr),
+      });
+    }
+  }
+
+  /**
    * Enqueue a validated task (with cap check) and trigger dispatch.
    * The task file is already persisted in pending/; this method only drives the
    * dispatcher and handles overflow by moving the file to failed/.
@@ -2050,6 +2090,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             context: 'cap_overflow_completion_pending',
             error: receipt.kind,
           });
+        } else {
+          // The result delivery is now the owner's packet/driver obligation.
+          // The daemon-facing overload notice is independent of that delivery
+          // and must keep the old dedup/audit semantics.
+          this._notifyOverflowSystem(fullId, shortId, pendingCount);
         }
         return;
       }
@@ -3358,7 +3403,18 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 function stripTaskIdentityFields(
   task: SubAgentTask,
 ): Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'> {
-  const { id: _id, shortId: _shortId, createdAt: _createdAt, ...rest } = task;
+  // R1 adds completionProtocol/deliveryMode as protocol metadata on every new
+  // task. They are not caller identity payload: replaying the same prepared
+  // schedule must hash the same regardless of whether the winner was written
+  // before or after R1, and regardless of its delivery mode.
+  const {
+    id: _id,
+    shortId: _shortId,
+    createdAt: _createdAt,
+    completionProtocol: _completionProtocol,
+    deliveryMode: _deliveryMode,
+    ...rest
+  } = task;
   return rest as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
 }
 
