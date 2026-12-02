@@ -9,6 +9,28 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import type { InboxMessage } from '../../foundation/messaging/index.js';
 import type { ToolResult } from '../../foundation/tool-protocol/index.js';
 
+/** Phase 2296 Step C: recursive JSON value accepted by the v2 completion record. */
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | JsonValue[]
+  | { [key: string]: JsonValue };
+
+/**
+ * Phase 2296 Step C: final result content (in-memory camelCase).
+ * `error` and `metadata` are optional; `metadata` is recursive JSON so
+ * ToolResult metadata arrays/numbers/objects (including output.ownerBounded)
+ * survive without a string-only narrowing.
+ */
+export interface TaskCompletionResult {
+  readonly content: string;
+  readonly isError: boolean;
+  readonly error?: string;
+  readonly metadata?: Record<string, JsonValue>;
+}
+
 /**
  * Phase 1396 Step J: authoritative processed task outcome.
  *

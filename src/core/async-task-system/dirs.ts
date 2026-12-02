@@ -25,6 +25,9 @@ export const POST_PROCESS_INPUT_FILE = 'post-process-input.json' as const;
 export const RESULT_META_FILE = 'result-meta.json' as const;
 // Phase 1396 Step L: single-file authoritative final outcome (processed-result-store owner)
 export const RESULT_ENVELOPE_FILE = 'result-envelope.json' as const;
+// Phase 2296 Step C: complete display copy of the final result (incl. metadata).
+// It is separate from exec's original result.txt/exit.json artifacts.
+export const DELIVERY_RESULT_FILE = 'delivery-result.json' as const;
 // phase 693 Step A: async-task 模块声明自家 ephemeral 资源 ignore list (M#3 single owner)
 // Assembly 装配期 aggregate 各 owner 声明、注入 Snapshot ctor (per architecture §29)
 // 用 dir prefix (trailing /) 形态：snapshot 按 dir 整忽略、与既有 TASKS_QUEUES_* (完整 path) 互补不重复
