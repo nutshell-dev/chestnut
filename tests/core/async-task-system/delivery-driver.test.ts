@@ -190,6 +190,7 @@ describe('Phase 2296 Step E: delivery driver', () => {
       auditWriter: opts.audit ?? audit,
       writeInboxAsync: opts.send ?? vi.fn(async () => undefined),
       now: clock.now,
+      monotonicNow: clock.now,
       setTimeoutFn: clock.setTimeoutFn,
       clearTimeoutFn: clock.clearTimeoutFn,
       maxConcurrentPackets: opts.maxConcurrentPackets,

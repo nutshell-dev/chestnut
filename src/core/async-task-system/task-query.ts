@@ -191,9 +191,10 @@ function mergeAttempts(read: DeliveryAttemptsRead): TaskCompletionAttemptView[] 
   }
   for (const outcome of read.outcomes) {
     const prior = byId.get(outcome.attemptId);
+    const operation = prior?.operation ?? outcome.operation;
     byId.set(outcome.attemptId, {
       attemptId: outcome.attemptId,
-      ...(prior?.operation !== undefined ? { operation: prior.operation } : {}),
+      ...(operation !== undefined ? { operation } : {}),
       ...(prior?.startedAt !== undefined ? { startedAt: prior.startedAt } : {}),
       result: outcome.result,
       endedAt: outcome.endedAt,

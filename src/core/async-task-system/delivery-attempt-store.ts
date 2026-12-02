@@ -39,6 +39,8 @@ export interface DeliveryOutcomeRecord {
   readonly version: 1;
   readonly packetId: string;
   readonly attemptId: string;
+  /** Optional for backward compatibility; new outcomes always carry it. */
+  readonly operation?: DeliveryOperation;
   readonly endedAt: string;
   readonly nextAt: string | null;
   readonly result: 'submitted' | 'failed';
@@ -90,6 +92,7 @@ const OutcomeSchema = z.object({
   version: z.literal(1),
   packetId: z.string(),
   attemptId: z.string(),
+  operation: z.enum(['send', 'ack']).optional(),
   endedAt: z.string(),
   nextAt: z.string().nullable(),
   result: z.enum(['submitted', 'failed']),
@@ -321,7 +324,7 @@ export async function readDeliveryAttempts(fs: FileSystem, packetId: string): Pr
       if (!isFileNotFound(error)) unknown.push({ path: outcomePath, reason: formatErr(error) });
     }
   }
-  begins.sort((a, b) => a.startedAt.localeCompare(b.startedAt));
-  outcomes.sort((a, b) => a.endedAt.localeCompare(b.endedAt));
+  begins.sort((a, b) => a.startedAt.localeCompare(b.startedAt) || a.attemptId.localeCompare(b.attemptId));
+  outcomes.sort((a, b) => a.endedAt.localeCompare(b.endedAt) || a.attemptId.localeCompare(b.attemptId));
   return { begins, outcomes, unknown };
 }

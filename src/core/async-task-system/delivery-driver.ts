@@ -1,5 +1,5 @@
 /**
- * Phase 2296 Step E: the single delivery driver.
+ * Phase 2296 Step E/R4: the single delivery driver.
  *
  * It owns packet retry/acknowledgement, not task execution. A completed task
  * stays completed whether or not delivery succeeds. Each packet has at most one
@@ -8,6 +8,12 @@
  * exhaustion. On resolve the submission is written immediately; if that write
  * fails the process retains the confirmed fact and retries only the ack, never
  * the send. After a restart without that fact the same packet may be resent.
+ *
+ * R4 adds per-packet/send+ack and per-scan deadlines. `wake()` only requests a
+ * fresh scan: it can never make a failed packet eligible early. The in-memory
+ * gates are a cache derived from the durable attempt/outcome records, not a
+ * replacement for the delivery obligation. A persisted wall-clock due is
+ * converted to a monotonic deadline exactly once.
  *
  * Shutdown closes admission and clears the timer but never cancels an in-flight
  * send/ack; callers observe it as active until it settles (or observe a timeout
@@ -33,6 +39,7 @@ import {
   writeDeliveryBegin,
   writeDeliveryOutcome,
   writeDeliverySubmission,
+  type DeliveryOperation,
   type DeliverySubmissionRecord,
 } from './delivery-attempt-store.js';
 
@@ -55,6 +62,7 @@ export interface DeliveryDriverObservation {
   readonly inFlight: readonly string[];
   readonly pendingAck: readonly string[];
   readonly nextAttemptAt: string | null;
+  readonly scanning: boolean;
   readonly stopped: boolean;
 }
 
@@ -68,6 +76,8 @@ export interface DeliveryDriverDeps {
   readonly writeInboxAsync?: WriteInboxAsync;
   /** Wall clock in ms (injectable for deterministic backoff tests). */
   readonly now?: () => number;
+  /** Monotonic clock in ms; gates must not follow wall-clock jumps. */
+  readonly monotonicNow?: () => number;
   readonly setTimeoutFn?: (callback: () => void, ms: number) => unknown;
   readonly clearTimeoutFn?: (timer: unknown) => void;
   readonly maxConcurrentPackets?: number;
@@ -79,6 +89,11 @@ export interface DeliveryDriverDeps {
 interface PendingAck {
   readonly submission: DeliverySubmissionRecord;
   readonly attemptId: string;
+}
+
+interface RetryGate {
+  readonly dueMonoMs: number;
+  readonly dueWallMs: number;
 }
 
 interface PacketDue {
@@ -105,12 +120,19 @@ function backoffMs(attemptNumber: number): number {
   return Math.min(DELIVERY_BACKOFF_CAP_MS, DELIVERY_BACKOFF_BASE_MS * Math.pow(2, exponent));
 }
 
+function defaultMonotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function'
+    ? performance.now()
+    : Date.now();
+}
+
 export class DeliveryDriver {
   private readonly fs: FileSystem;
   private readonly auditWriter: AuditLog;
   private readonly writeInbox: WriteInboxAsync;
   private readonly heldWork: DeliveryHeldWork | undefined;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
   private readonly setTimeoutFn: (callback: () => void, ms: number) => unknown;
   private readonly clearTimeoutFn: (timer: unknown) => void;
   private readonly maxConcurrentPackets: number;
@@ -123,6 +145,9 @@ export class DeliveryDriver {
   private active = 0;
   private readonly inFlight = new Set<string>();
   private readonly pendingAck = new Map<string, PendingAck>();
+  private readonly retryGates = new Map<string, RetryGate>();
+  private readonly restoredPersistedDue = new Set<string>();
+  private completionRetryGate: RetryGate | undefined;
   private idleResolvers: Array<() => void> = [];
 
   constructor(private readonly deps: DeliveryDriverDeps) {
@@ -131,6 +156,7 @@ export class DeliveryDriver {
     this.writeInbox = deps.writeInboxAsync ?? defaultWriteInboxAsync;
     this.heldWork = deps.heldWork;
     this.now = deps.now ?? (() => Date.now());
+    this.monotonicNow = deps.monotonicNow ?? defaultMonotonicNow;
     this.setTimeoutFn = deps.setTimeoutFn ?? ((callback, ms) => setTimeout(callback, ms));
     this.clearTimeoutFn = deps.clearTimeoutFn ?? ((timer) => clearTimeout(timer as ReturnType<typeof setTimeout>));
     this.maxConcurrentPackets = Math.max(1, deps.maxConcurrentPackets ?? DELIVERY_MAX_CONCURRENT_PACKETS);
@@ -160,6 +186,7 @@ export class DeliveryDriver {
       inFlight: [...this.inFlight],
       pendingAck: [...this.pendingAck.keys()],
       nextAttemptAt: this.timerAtMs === null ? null : new Date(this.timerAtMs).toISOString(),
+      scanning: this.scanning,
       stopped: this.stopped,
     };
   }
@@ -182,9 +209,51 @@ export class DeliveryDriver {
     for (const resolve of waiters) resolve();
   }
 
+  private clampDelay(delayMs: number): number {
+    return Math.max(0, Math.min(DELIVERY_BACKOFF_CAP_MS, delayMs));
+  }
+
+  /** Extend a packet gate to at least `delayMs` from the monotonic now. */
+  private extendGate(packetId: string, delayMs: number): RetryGate {
+    const delay = this.clampDelay(delayMs);
+    const dueMonoMs = this.monotonicNow() + delay;
+    const existing = this.retryGates.get(packetId);
+    if (existing !== undefined && existing.dueMonoMs >= dueMonoMs) return existing;
+    const gate: RetryGate = { dueMonoMs, dueWallMs: this.now() + delay };
+    this.retryGates.set(packetId, gate);
+    return gate;
+  }
+
+  private clearGate(packetId: string): void {
+    this.retryGates.delete(packetId);
+    this.restoredPersistedDue.delete(packetId);
+  }
+
+  private gateRemainingMs(packetId: string): number {
+    const gate = this.retryGates.get(packetId);
+    if (gate === undefined) return 0;
+    return Math.max(0, gate.dueMonoMs - this.monotonicNow());
+  }
+
+  private gateEligible(packetId: string): boolean {
+    return this.gateRemainingMs(packetId) === 0;
+  }
+
+  private extendCompletionRetryGate(delayMs: number): void {
+    const delay = this.clampDelay(delayMs);
+    const dueMonoMs = this.monotonicNow() + delay;
+    if (this.completionRetryGate !== undefined && this.completionRetryGate.dueMonoMs >= dueMonoMs) return;
+    this.completionRetryGate = { dueMonoMs, dueWallMs: this.now() + delay };
+  }
+
+  private completionRetryRemainingMs(): number {
+    if (this.completionRetryGate === undefined) return 0;
+    return Math.max(0, this.completionRetryGate.dueMonoMs - this.monotonicNow());
+  }
+
   private armTimer(delayMs: number, force: boolean): void {
     if (this.stopped) return;
-    const clamped = Math.max(0, Math.min(DELIVERY_BACKOFF_CAP_MS, delayMs));
+    const clamped = this.clampDelay(delayMs);
     const at = this.now() + clamped;
     if (!force && this.timer !== undefined && this.timerAtMs !== null && this.timerAtMs <= at) return;
     this.disarmTimer();
@@ -206,6 +275,12 @@ export class DeliveryDriver {
     this.timerAtMs = null;
   }
 
+  private armTimerForRemaining(remainingMs: number): void {
+    // The timer is expressed on the wall clock but the duration comes from the
+    // monotonic gate, so a wall-clock jump cannot shift an already-created gate.
+    this.armTimer(remainingMs, false);
+  }
+
   private async scanNow(): Promise<void> {
     if (this.stopped) return;
     if (this.scanning) {
@@ -216,35 +291,55 @@ export class DeliveryDriver {
     this.disarmTimer();
     let nextDueMs: number | null = null;
     try {
-      if (this.deps.retryPendingCompletions !== undefined) {
-        try {
-          await this.deps.retryPendingCompletions();
-        } catch (error) {
-          // silent: the original error is retained in the blocked audit/retry schedule.
-          this.emitBlocked('completion_retry_scan', error, null);
-          nextDueMs = this.now() + DELIVERY_ERROR_RECHECK_MS;
+      if (this.deps.retryPendingCompletions !== undefined && !this.stopped) {
+        const completionRemaining = this.completionRetryRemainingMs();
+        if (completionRemaining > 0) {
+          nextDueMs = this.earliest(nextDueMs, this.now() + completionRemaining);
+        } else {
+          try {
+            await this.deps.retryPendingCompletions();
+            this.completionRetryGate = undefined;
+          } catch (error) {
+            // silent: the original error is retained in the blocked audit/retry schedule.
+            this.emitBlocked('completion_retry_scan', error, null);
+            this.extendCompletionRetryGate(DELIVERY_ERROR_RECHECK_MS);
+            nextDueMs = this.earliest(nextDueMs, this.now() + this.completionRetryRemainingMs());
+          }
         }
       }
 
       const scan = await scanDeliveryPackets(this.fs);
       if (scan.unknown.length > 0) {
+        // A corrupt packet is isolated to itself: record the evidence and keep
+        // the 60s recheck, but do not turn the whole scan into an empty set.
         for (const unknown of scan.unknown) this.emitBlocked('packet_scan', new Error(`${unknown.path}: ${unknown.reason}`), unknown.packetId);
         nextDueMs = this.now() + DELIVERY_ERROR_RECHECK_MS;
-        return;
       }
 
       for (const packet of scan.packets) {
         if (this.stopped) break;
         const state = await this.packetState(packet);
-        if (state.kind === 'submitted') continue;
+        if (state.kind === 'submitted') {
+          this.clearGate(packet.packetId);
+          this.pendingAck.delete(packet.packetId);
+          continue;
+        }
         if (state.kind === 'blocked') {
           if (state.stage === 'submission_conflict') this.emitConflict(packet.packetId, state.error);
           this.emitBlocked(state.stage, state.error, packet.packetId);
-          nextDueMs = this.earliest(nextDueMs, this.now() + DELIVERY_ERROR_RECHECK_MS);
+          this.extendGate(packet.packetId, DELIVERY_ERROR_RECHECK_MS);
+          nextDueMs = this.earliest(nextDueMs, this.now() + this.gateRemainingMs(packet.packetId));
           continue;
         }
-        if (state.dueAtMs > this.now()) {
-          nextDueMs = this.earliest(nextDueMs, state.dueAtMs);
+        // Restore a persisted wall-clock due into a monotonic gate exactly once.
+        // Later scans (including wall-clock rollback) never re-extend it.
+        if (state.dueAtMs > this.now() && !this.restoredPersistedDue.has(packet.packetId)) {
+          this.extendGate(packet.packetId, state.dueAtMs - this.now());
+          this.restoredPersistedDue.add(packet.packetId);
+        }
+        const remaining = this.gateRemainingMs(packet.packetId);
+        if (remaining > 0) {
+          nextDueMs = this.earliest(nextDueMs, this.now() + remaining);
           continue;
         }
         if (this.inFlight.has(packet.packetId) || this.pendingAck.has(packet.packetId)) continue;
@@ -259,6 +354,11 @@ export class DeliveryDriver {
       for (const [packetId, ack] of this.pendingAck) {
         if (this.stopped) break;
         if (this.inFlight.has(packetId)) continue;
+        const remaining = this.gateRemainingMs(packetId);
+        if (remaining > 0) {
+          nextDueMs = this.earliest(nextDueMs, this.now() + remaining);
+          continue;
+        }
         if (this.active >= this.maxConcurrentPackets) {
           nextDueMs = this.earliest(nextDueMs, this.now() + 1_000);
           continue;
@@ -272,7 +372,7 @@ export class DeliveryDriver {
     } finally {
       this.scanning = false;
       if (!this.stopped) {
-        if (nextDueMs !== null) this.armTimer(nextDueMs - this.now(), false);
+        if (nextDueMs !== null) this.armTimerForRemaining(nextDueMs - this.now());
         this.notifyIdle();
       }
       if (this.rescanRequested) {
@@ -309,7 +409,14 @@ export class DeliveryDriver {
       return { kind: 'blocked', stage: 'attempt_read', error: new Error(attempts.unknown.map(u => `${u.path}: ${u.reason}`).join('; ')) };
     }
     const latest = attempts.outcomes[attempts.outcomes.length - 1];
-    const attemptNumber = Math.max(attempts.outcomes.length, attempts.begins.length) + 1;
+    const operationOf = (attemptId: string): DeliveryOperation =>
+      attempts.begins.find(begin => begin.attemptId === attemptId)?.operation ?? 'send';
+    const sendAttempts = new Set<string>();
+    for (const begin of attempts.begins) if (begin.operation === 'send') sendAttempts.add(begin.attemptId);
+    for (const outcome of attempts.outcomes) {
+      if ((outcome.operation ?? operationOf(outcome.attemptId)) === 'send') sendAttempts.add(outcome.attemptId);
+    }
+    const attemptNumber = sendAttempts.size + 1;
     if (latest?.result === 'failed') {
       const due = latest.nextAt === null ? this.now() : Date.parse(latest.nextAt);
       return {
@@ -335,6 +442,7 @@ export class DeliveryDriver {
   }
 
   private startSend(packet: DeliveryPacket, attemptNumber: number): void {
+    if (!this.gateEligible(packet.packetId)) return;
     const release = this.beginWork(packet.packetId);
     if (release === undefined) return;
     this.active++;
@@ -349,11 +457,14 @@ export class DeliveryDriver {
         this.inFlight.delete(packet.packetId);
         release();
         this.notifyIdle();
+        // Request a recomputation; the per-packet gate keeps a failed packet in
+        // its own deadline instead of making it eligible now.
         if (!this.stopped) this.wake();
       });
   }
 
   private startAck(packetId: string, ack: PendingAck): void {
+    if (!this.gateEligible(packetId)) return;
     const release = this.beginWork(packetId);
     if (release === undefined) return;
     this.active++;
@@ -368,7 +479,34 @@ export class DeliveryDriver {
         this.inFlight.delete(packetId);
         release();
         this.notifyIdle();
+        if (!this.stopped) this.wake();
       });
+  }
+
+  private async persistFailedOutcome(
+    packetId: string,
+    attemptId: string,
+    operation: DeliveryOperation,
+    failure: unknown,
+    nextAtMs: number,
+  ): Promise<unknown | undefined> {
+    try {
+      await writeDeliveryOutcome(this.fs, {
+        version: 1,
+        packetId,
+        attemptId,
+        operation,
+        endedAt: new Date(this.now()).toISOString(),
+        nextAt: new Date(nextAtMs).toISOString(),
+        result: 'failed',
+        error: projectDeliveryError(failure),
+      });
+      return undefined;
+    } catch (outcomeError) {
+      // silent: the caller pairs this with the original failure in audit and
+      // keeps the in-memory retry gate; never loses the primary error.
+      return outcomeError;
+    }
   }
 
   private async sendAttempt(packet: DeliveryPacket, attemptNumber: number): Promise<void> {
@@ -386,7 +524,17 @@ export class DeliveryDriver {
       });
     } catch (error) {
       this.emitBlocked('begin_write', error, packet.packetId);
-      this.armTimer(DELIVERY_ERROR_RECHECK_MS, false);
+      // Best effort: leave a failed outcome even when begin was not confirmed,
+      // so a reader never guesses the message was sent.
+      const outcomeError = await this.persistFailedOutcome(
+        packet.packetId,
+        attemptId,
+        'send',
+        error,
+        this.now() + DELIVERY_ERROR_RECHECK_MS,
+      );
+      if (outcomeError !== undefined) this.emitFailurePair('begin_and_outcome_write', error, outcomeError, packet.packetId);
+      this.extendGate(packet.packetId, DELIVERY_ERROR_RECHECK_MS);
       return;
     }
     this.safeAudit(
@@ -399,33 +547,36 @@ export class DeliveryDriver {
     // Single-flight re-check: another actor may have confirmed while this
     // attempt was starting.
     const existing = await readDeliverySubmission(this.fs, packet.packetId);
-    if (existing.kind === 'found') return;
+    if (existing.kind === 'found') {
+      this.clearGate(packet.packetId);
+      return;
+    }
     if (existing.kind === 'unknown') {
       this.emitBlocked('submission_read', new Error(existing.reason), packet.packetId);
-      this.armTimer(DELIVERY_ERROR_RECHECK_MS, false);
+      this.extendGate(packet.packetId, DELIVERY_ERROR_RECHECK_MS);
       return;
     }
 
     try {
       await this.writeInbox(this.fs, '.', packet.message, this.auditWriter);
     } catch (sendError) {
-      const nextAt = new Date(this.now() + backoffMs(attemptNumber)).toISOString();
-      try {
-        await writeDeliveryOutcome(this.fs, {
-          version: 1,
-          packetId: packet.packetId,
-          attemptId,
-          endedAt: new Date(this.now()).toISOString(),
-          nextAt,
-          result: 'failed',
-          error: projectDeliveryError(sendError),
-        });
-      } catch (outcomeError) {
-        // silent: the original outcome write error is retained in the blocked audit.
-        this.emitBlocked('outcome_write', outcomeError, packet.packetId);
+      const delay = backoffMs(attemptNumber);
+      const outcomeError = await this.persistFailedOutcome(
+        packet.packetId,
+        attemptId,
+        'send',
+        sendError,
+        this.now() + delay,
+      );
+      if (outcomeError !== undefined) {
+        // No durable outcome: keep both errors associated in audit and hold the
+        // packet at the error recheck deadline in this process.
+        this.emitFailurePair('send_and_outcome_write', sendError, outcomeError, packet.packetId);
+        this.extendGate(packet.packetId, DELIVERY_ERROR_RECHECK_MS);
+        return;
       }
-      this.emitRetry(packet.packetId, attemptId, nextAt, sendError);
-      this.armTimer(backoffMs(attemptNumber), false);
+      this.emitRetry(packet.packetId, attemptId, new Date(this.now() + delay).toISOString(), sendError);
+      this.extendGate(packet.packetId, delay);
       return;
     }
 
@@ -443,32 +594,72 @@ export class DeliveryDriver {
       // retry the confirmation. Never resend from this state.
       this.pendingAck.set(packet.packetId, { submission, attemptId });
       this.emitBlocked('submission_write', ackError, packet.packetId);
-      this.armTimer(DELIVERY_ERROR_RECHECK_MS, false);
+      this.extendGate(packet.packetId, DELIVERY_ERROR_RECHECK_MS);
       return;
     }
-    await this.writeSubmittedOutcome(packet.packetId, attemptId, submission.submittedAt);
+    await this.writeSubmittedOutcome(packet.packetId, attemptId, 'send', submission.submittedAt);
+    this.clearGate(packet.packetId);
     this.emitSubmitted(packet.packetId, attemptId, submission.submittedAt);
   }
 
   private async ackAttempt(packetId: string, ack: PendingAck): Promise<void> {
+    const attemptId = newUuid();
+    const startedAt = new Date(this.now()).toISOString();
+    try {
+      await writeDeliveryBegin(this.fs, {
+        version: 1,
+        packetId,
+        packetSha256: ack.submission.packetSha256,
+        attemptId,
+        operation: 'ack',
+        startedAt,
+      });
+    } catch (error) {
+      this.emitBlocked('ack_begin_write', error, packetId);
+      const outcomeError = await this.persistFailedOutcome(
+        packetId,
+        attemptId,
+        'ack',
+        error,
+        this.now() + DELIVERY_ERROR_RECHECK_MS,
+      );
+      if (outcomeError !== undefined) this.emitFailurePair('ack_begin_and_outcome_write', error, outcomeError, packetId);
+      this.extendGate(packetId, DELIVERY_ERROR_RECHECK_MS);
+      return;
+    }
     try {
       await writeDeliverySubmission(this.fs, ack.submission);
     } catch (error) {
       this.emitBlocked('submission_write', error, packetId);
-      this.armTimer(DELIVERY_ERROR_RECHECK_MS, false);
+      const outcomeError = await this.persistFailedOutcome(
+        packetId,
+        attemptId,
+        'ack',
+        error,
+        this.now() + DELIVERY_ERROR_RECHECK_MS,
+      );
+      if (outcomeError !== undefined) this.emitFailurePair('submission_and_outcome_write', error, outcomeError, packetId);
+      this.extendGate(packetId, DELIVERY_ERROR_RECHECK_MS);
       return;
     }
     this.pendingAck.delete(packetId);
-    await this.writeSubmittedOutcome(packetId, ack.attemptId, ack.submission.submittedAt);
+    this.clearGate(packetId);
+    await this.writeSubmittedOutcome(packetId, attemptId, 'ack', ack.submission.submittedAt);
     this.emitSubmitted(packetId, ack.attemptId, ack.submission.submittedAt);
   }
 
-  private async writeSubmittedOutcome(packetId: string, attemptId: string, endedAt: string): Promise<void> {
+  private async writeSubmittedOutcome(
+    packetId: string,
+    attemptId: string,
+    operation: DeliveryOperation,
+    endedAt: string,
+  ): Promise<void> {
     try {
       await writeDeliveryOutcome(this.fs, {
         version: 1,
         packetId,
         attemptId,
+        operation,
         endedAt,
         nextAt: null,
         result: 'submitted',
@@ -504,6 +695,16 @@ export class DeliveryDriver {
       TASK_AUDIT_EVENTS.DELIVERY_CONFLICT,
       `packetId=${packetId}`,
       `reason=${this.auditMessage(error)}`,
+    );
+  }
+
+  private emitFailurePair(stage: string, primary: unknown, secondary: unknown, packetId: string): void {
+    this.safeAudit(
+      TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
+      `packetId=${packetId}`,
+      `stage=${stage}`,
+      `error=${this.auditMessage(primary)}`,
+      `secondaryError=${this.auditMessage(secondary)}`,
     );
   }
 
