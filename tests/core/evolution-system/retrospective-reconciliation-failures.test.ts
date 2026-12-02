@@ -491,6 +491,13 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
         rowPath(f.contractId, 'dispatching'),
       );
       expect(failureEvent).toBeDefined();
+      const reason = failureEvent!.find(
+        col => typeof col === 'string' && col.startsWith('reason='),
+      );
+      expect(reason).toBeTypeOf('string');
+      expect(reason).toContain(`[${moveError.code}] ${moveError.message}`);
+      expect(reason).toContain(`[${queryError.code}] ${queryError.message}`);
+      expect(reason).toContain(`exists path=${rowPath(f.contractId, 'dispatching')}`);
       expect(failureEvent?.some(col => typeof col === 'string' && col.includes('missing_work_item'))).toBe(false);
       expect(await taskFiles(f.motionFs)).toEqual([]);
       probe.restore();
@@ -531,6 +538,13 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
         rowPath(f.contractId, 'submitted'),
       );
       expect(failureEvent).toBeDefined();
+      const reason = failureEvent!.find(
+        col => typeof col === 'string' && col.startsWith('reason='),
+      );
+      expect(reason).toBeTypeOf('string');
+      expect(reason).toContain(`[${moveError.code}] ${moveError.message}`);
+      expect(reason).toContain(`[${queryError.code}] ${queryError.message}`);
+      expect(reason).toContain(`exists path=${rowPath(f.contractId, 'submitted')}`);
       expect(await f.motionFs.read(rowPath(f.contractId, 'dispatching'))).toBe(dispatchingBytes);
       expect(await readOptional(f.motionFs, rowPath(f.contractId, 'submitted'))).toBeNull();
       const taskFile = `${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`;
@@ -576,6 +590,13 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
         retiredPath(f.contractId),
       );
       expect(failureEvent).toBeDefined();
+      const reason = failureEvent!.find(
+        col => typeof col === 'string' && col.startsWith('reason='),
+      );
+      expect(reason).toBeTypeOf('string');
+      expect(reason).toContain(`[${moveError.code}] ${moveError.message}`);
+      expect(reason).toContain(`[${queryError.code}] ${queryError.message}`);
+      expect(reason).toContain(`exists path=${retiredPath(f.contractId)}`);
       const outcomeBytes = await f.motionFs.read(outcomePath(f.contractId));
       expect(await f.motionFs.read(rowPath(f.contractId, 'dispatching'))).toBe(dispatchingBytes);
       expect(await readOptional(f.motionFs, retiredPath(f.contractId))).toBeNull();
@@ -615,9 +636,20 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      expect(await f.store.markSubmitted(f.contractId)).toBe('already_submitted');
+      const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
+      const recoveredStore = new RetrospectiveStore({
+        fs: recoveredFs,
+        audit: makeAudit().audit,
+      });
+      expect(await recoveredStore.markSubmitted(f.contractId)).toBe('already_submitted');
       expect(await f.motionFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
       expect(await readOptional(f.motionFs, rowPath(f.contractId, 'dispatching'))).toBeNull();
+      expect(await recoveredFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
+      expect(await readOptional(recoveredFs, rowPath(f.contractId, 'dispatching'))).toBeNull();
+
+      expect(await recoveredStore.markSubmitted(f.contractId)).toBe('already_submitted');
+      expect(await recoveredFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
+      expect(await readOptional(recoveredFs, rowPath(f.contractId, 'dispatching'))).toBeNull();
     });
 
     it('preserves the dispatching row when the move did not commit', async () => {
@@ -643,8 +675,19 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      expect(await f.store.markSubmitted(f.contractId)).toBe('submitted');
+      const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
+      const recoveredStore = new RetrospectiveStore({
+        fs: recoveredFs,
+        audit: makeAudit().audit,
+      });
+      expect(await recoveredStore.markSubmitted(f.contractId)).toBe('submitted');
       expect(await f.motionFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
+      expect(await recoveredFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
+      expect(await readOptional(recoveredFs, rowPath(f.contractId, 'dispatching'))).toBeNull();
+
+      expect(await recoveredStore.markSubmitted(f.contractId)).toBe('already_submitted');
+      expect(await recoveredFs.read(rowPath(f.contractId, 'submitted'))).toBe(originalBytes);
+      expect(await readOptional(recoveredFs, rowPath(f.contractId, 'dispatching'))).toBeNull();
     });
   });
 
