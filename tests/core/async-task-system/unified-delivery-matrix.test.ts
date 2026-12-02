@@ -299,6 +299,25 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     await settle();
   }
 
+  /**
+   * Advance to each timer the driver actually scheduled and drain the scan it
+   * starts before reading the next schedule. ManualClock.advance only fires
+   * timers that already exist when it starts; a scan completing after that
+   * window can arm its retry at an already-passed instant, so a single fixed
+   * jump can stop one timer short of the observed submission.
+   */
+  async function advanceToScheduledRetry(driver: DeliveryDriver): Promise<void> {
+    for (let step = 0; step < 16; step++) {
+      await driver.whenIdle();
+      await settle();
+      const next = driver.observe().nextAttemptAt;
+      if (next === null) return;
+      const delayMs = Math.max(0, Date.parse(next) - clock.now());
+      await clock.advance(delayMs);
+    }
+    throw new Error('delivery retry did not converge within the scheduled attempts');
+  }
+
   async function drainInbox(fsImpl: FileSystem = nodeFs) {
     const reader = createInboxReader(fsImpl, audit, '.');
     expect(await reader.init()).toMatchObject({ kind: 'ready' });
@@ -664,9 +683,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     expect((await readDeliverySubmission(nodeFs, packetId)).kind).toBe('absent');
     expect(driver.observe().pendingAck).toEqual([packetId]);
     expect((await drainInbox()).length).toBe(1);
-    await clock.advance(DELIVERY_ERROR_RECHECK_MS);
-    await driver.whenIdle();
-    await settle();
+    await advanceToScheduledRetry(driver);
     expect((await readDeliverySubmission(nodeFs, packetId)).kind).toBe('found');
     expect((await drainInbox()).length).toBe(0);
     driver.requestStop();
@@ -698,9 +715,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
       .outcomes[0];
     expect(failedOutcome.result).toBe('failed');
     throwAudit = false;
-    await clock.advance(DELIVERY_ERROR_RECHECK_MS);
-    await auditDriver.whenIdle();
-    await settle();
+    await advanceToScheduledRetry(auditDriver);
     const auditPacketId = (await scanDeliveryPackets(nodeFs)).packets
       .find(packet => packet.members.some(m => String(m.taskId) === auditId))!.packetId;
     expect((await readDeliverySubmission(nodeFs, auditPacketId)).kind).toBe('found');
