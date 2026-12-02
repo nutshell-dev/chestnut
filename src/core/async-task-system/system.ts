@@ -41,6 +41,11 @@ import {
 import { executeToolTask } from './tool-executor.js';
 import { createAsyncExecWrapper, type AsyncExecWrapperParams, ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS } from './async-exec-wrapper.js';
 import { assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import {
+  cancelledBeforeExecutionResult,
+  cancelledWhileWaitingResult,
+  overflowResult,
+} from './terminal-disposition.js';
 import { createPendingWatcher, type PendingWatcherHandle } from './pending-watcher.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { STREAM_TASK_EVENTS } from './stream-events.js';
@@ -136,6 +141,8 @@ export type CancelOutcome =
   | { kind: 'running_cancelled'; taskId: FullTaskId; settle: RunningCancelSettle; terminal: 'converged' | 'not_observed' }
   | { kind: 'cancelled'; from: 'pending' | 'pending_corrupt' | 'running_waiting' }
   | { kind: 'pending_notification_failure'; taskId: FullTaskId; path: string; error: string }
+  | { kind: 'completion_pending'; taskId: FullTaskId; reason: string; evidence?: unknown }
+  | { kind: 'already_terminal'; taskId: FullTaskId; observedTerminal: 'done' | 'failed' }
   | { kind: 'race_lost_to_dispatch'; taskId: FullTaskId }
   | { kind: 'not_found'; taskId: TaskId };
 
@@ -168,6 +175,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private fsFactory: (baseDir: string) => FileSystem;
   private readonly shortIdIndex: ShortIdIndex;
   private readonly pendingQueueMax: number;
+  private readonly terminalCompletion?: import('./types.js').TaskTerminalCompletionPort;
   private readonly sendResult: SendResult<SubAgentTask>;
   private readonly sendFallbackResult: SendFallbackResult<SubAgentTask | ToolTask>;
   private readonly sendToolResult: SendToolResult<ToolTask>;
@@ -448,6 +456,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     this.fsFactory = options.fsFactory;
     this.shortIdIndex = options.shortIdIndex;
     this.pendingQueueMax = options.pendingQueueMax ?? PENDING_QUEUE_MAX;
+    this.terminalCompletion = options.terminalCompletion;
     this.sendResult = options.sendResult ?? sendResult;
     this.sendFallbackResult = options.sendFallbackResult ?? sendFallbackResult;
     this.sendToolResult = options.sendToolResult ?? sendToolResult;
@@ -1933,6 +1942,25 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         throw e;
       }
 
+      if (this.terminalCompletion !== undefined) {
+        // Phase 2296 Step H: overflow is a rejected execution disposition with
+        // the original cap facts; no notification success gate.
+        const receipt = await this.terminalCompletion.commit(
+          task,
+          overflowResult(pendingCount, this.pendingQueueMax),
+          { terminal: 'failed', disposition: 'rejected', delivery: 'inbox' },
+        );
+        if (receipt.kind !== 'committed') {
+          emitMoveFailed(this.auditWriter, {
+            fullTaskId: fullId,
+            shortTaskId: shortId,
+            context: 'cap_overflow_completion_pending',
+            error: receipt.kind,
+          });
+        }
+        return;
+      }
+
       // Phase 887: send notification. If it fails, don't move; leave the task in
       // pending so _getPendingTasks can retry on the next dispatch cycle.
       let notified = false;
@@ -2602,6 +2630,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         case 'pending_notification_failure':
           // legacy 语义：通知失败曾静默 void（任务留 pending 可重试）；typed evidence 见 outcome
           return;
+        case 'already_terminal':
+          return;
+        case 'completion_pending':
+          throw new Error(`Task ${outcome.taskId} completion is pending confirmation: ${outcome.reason}`);
         case 'race_lost_to_dispatch':
           throw new Error(`Cancel race lost: task ${this.shortIdIndex.canonicalShortId(outcome.taskId) ?? this.shortIdIndex.deriveShortId(outcome.taskId)} already dispatched to running`);
         case 'not_found':
@@ -2780,6 +2812,26 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         return { kind: 'cancelled', from: 'pending_corrupt' };
       }
 
+      if (task !== undefined && this.terminalCompletion !== undefined) {
+        // Phase 2296 Step H: persist the cancellation result+terminal first;
+        // notification is no longer a precondition for the task being cancelled.
+        const receipt = await this.terminalCompletion.commit(
+          task,
+          cancelledBeforeExecutionResult(),
+          { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' },
+        );
+        if (receipt.kind === 'committed') {
+          emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending' });
+          return { kind: 'cancelled', from: 'pending' };
+        }
+        return {
+          kind: 'completion_pending',
+          taskId: fullId,
+          reason: receipt.kind,
+          evidence: receipt,
+        };
+      }
+
       // Phase 906: notify BEFORE committing terminal state. If notification fails,
       // stay in pending so the dispatcher/recovery can retry.
       let notified = false;
@@ -2893,6 +2945,19 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         context: 'cancel_waiting_load',
         error: formatErr(e),
       });
+    }
+
+    if (task !== undefined && this.terminalCompletion !== undefined) {
+      const receipt = await this.terminalCompletion.commit(
+        task,
+        cancelledWhileWaitingResult(),
+        { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' },
+      );
+      if (receipt.kind === 'committed') {
+        emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'running_waiting' });
+        return { kind: 'cancelled', from: 'running_waiting' };
+      }
+      return { kind: 'completion_pending', taskId: fullId, reason: receipt.kind, evidence: receipt };
     }
 
     // Phase 906 语义保持：通知先于终态提交；通知失败留 running 可重试。

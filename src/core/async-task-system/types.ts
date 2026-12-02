@@ -166,6 +166,26 @@ export interface TaskDeliveryDriverLifecycle {
   whenIdle(): Promise<void>;
 }
 
+/** Phase 2296 Step H: narrow ATS-generated terminal commit port (no type cycle). */
+export type TaskTerminalDispositionName =
+  | 'returned'
+  | 'execution_failed'
+  | 'cancelled'
+  | 'rejected'
+  | 'wait_expired';
+
+export interface TaskTerminalCompletionPort {
+  commit(
+    task: SubAgentTask | ToolTask,
+    result: import('./result-delivery-types.js').TaskCompletionResult,
+    options: {
+      readonly terminal: 'done' | 'failed';
+      readonly disposition: TaskTerminalDispositionName;
+      readonly delivery: 'inbox' | 'foreground';
+    },
+  ): Promise<{ readonly kind: 'committed' | 'pending_confirmation' | 'conflict' | 'invalid_result'; readonly [key: string]: unknown }>;
+}
+
 export interface AsyncTaskSystemOptions {
   maxConcurrent?: number;
   auditWriter: AuditLog;
@@ -220,6 +240,8 @@ export interface AsyncTaskSystemOptions {
   onWaitScheduled?: (fact: LLMWaitFact) => void;
   /** Phase 2296 Step E: optional delivery driver lifecycle (wired at activation). */
   deliveryDriver?: TaskDeliveryDriverLifecycle;
+  /** Phase 2296 Step H: opt-in v2 commit for ATS-generated terminal dispositions. */
+  terminalCompletion?: TaskTerminalCompletionPort;
 }
 
 
