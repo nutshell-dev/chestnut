@@ -84,6 +84,7 @@ describe('phase 878: schedule writeAtomic failure index consistency', () => {
     saveSpy = vi.spyOn(shortIdIndex, 'save');
 
     mockFs = {
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       ensureDir: vi.fn().mockResolvedValue(undefined),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -440,6 +441,7 @@ describe('phase 884: tool not found keeps running file', () => {
 describe('shortIdIndexAuditWriter JSON serialization (phase 858)', () => {
   function makeMockFs(): FileSystem {
     return {
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       existsSync: vi.fn(() => false),
       listSync: vi.fn(() => []),
     } as unknown as FileSystem;

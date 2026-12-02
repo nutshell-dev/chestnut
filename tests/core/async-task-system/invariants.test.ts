@@ -189,7 +189,7 @@ describe('async-task save invariant (phase 239 Step A)', () => {
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
-        read: vi.fn().mockResolvedValue(''),
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         writeAtomic: vi.fn().mockImplementation((p: string, c: string) => {
@@ -232,7 +232,7 @@ describe('async-task save invariant (phase 239 Step A)', () => {
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
-        read: vi.fn().mockResolvedValue(''),
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         writeAtomic: vi.fn().mockImplementation((p: string, c: string) => {

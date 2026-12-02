@@ -240,7 +240,11 @@ describe('phase 541: silent catch fixes', () => {
         summary: (s: string) => s,
       };
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      const queueFs = {
+        ...mockFs,
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
+      } as unknown as FileSystem;
+      system = new AsyncTaskSystem('/tmp/claw', queueFs, {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),

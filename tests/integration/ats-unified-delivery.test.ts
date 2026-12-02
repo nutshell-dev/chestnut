@@ -14,6 +14,9 @@ import * as path from 'node:path';
 import { runChildProcess, type ChildProcessResult } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createInboxReader, writeInboxAsync } from '../../src/foundation/messaging/index.js';
+import { buildDeliveryInboxMessage } from '../../src/core/async-task-system/delivery-message.js';
+import { InheritedAccessFixture } from '../helpers/inherited-access-fixture.js';
 import { makeFullTaskId, makeShortTaskId } from '../../src/core/async-task-system/types.js';
 import type { ToolTask } from '../../src/core/async-task-system/types.js';
 import {
@@ -185,5 +188,49 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
     expect(JSON.parse(await fresh.read(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/result-envelope.json`)).result.content)
       .toBe(content);
     expect(fs.existsSync(path.join(claw, TASKS_QUEUES_RESULTS_DIR, taskId, 'delivery-result.json'))).toBe(true);
+  });
+
+  it('A22: a real Runtime formats the delivered task_result without losing bytes', async () => {
+    const fixture = await InheritedAccessFixture.create();
+    try {
+      const motion = await fixture.root('motion');
+      const fs = new NodeFileSystem({ baseDir: motion.clawDir });
+      const packetId = idFor(900);
+      const content = JSON.stringify({
+        schema_version: 2,
+        taskId: packetId.slice(0, 8),
+        fullTaskId: packetId,
+        task_state: 'done',
+        toolName: 'exec',
+        result: '多字节-final-内容',
+        is_error: false,
+        metadata: { exitCode: 0, text: '元数据' },
+      });
+      await writeInboxAsync(fs, '.', buildDeliveryInboxMessage({
+        packetId,
+        parentClawId: 'motion',
+        priority: 'normal',
+        createdAt: '2026-12-02T00:00:00.000Z',
+        content,
+      }), motion.instances.auditWriter);
+
+      const reader = createInboxReader(fs, motion.instances.auditWriter, '.');
+      expect(await reader.init()).toMatchObject({ kind: 'ready' });
+      const batch = await reader.drainAndDeliver();
+      expect(batch.kind).toBe('complete');
+      expect(batch.entries).toHaveLength(1);
+      const formatted = await motion.runtime.formatPreparedInbox({
+        entries: batch.entries.map((entry, index) => ({
+          message: entry.message,
+          handle: batch.handles[index],
+        })),
+      });
+      expect(formatted.count).toBe(1);
+      const injected = formatted.injected.map(message => String(message.content)).join('\n');
+      expect(injected).toContain('多字节-final-内容');
+      expect(injected).toContain('元数据');
+    } finally {
+      await fixture.dispose();
+    }
   });
 });
