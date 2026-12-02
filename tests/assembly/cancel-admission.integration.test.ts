@@ -113,6 +113,8 @@ interface FixtureOptions {
   readonly clearError?: { readonly clawId: string; readonly error: Error };
   readonly auditError?: { readonly event: string; readonly clawId: string; readonly error: Error };
   readonly onAudit?: (event: string, cols: readonly string[]) => void;
+  readonly heartbeatTs?: number;
+  readonly onHeartbeatRead?: () => void;
 }
 
 function recoveryState(status: SupervisorRecoveryState['status'], nextAttemptAt = 0): SupervisorRecoveryState {
@@ -283,6 +285,12 @@ async function createAssemblyFixture(options: FixtureOptions = {}) {
   vi.spyOn(CronRunner.prototype, 'start').mockImplementation(function (this: CronRunner) {
     captured.jobs = (this as unknown as { jobs: CronJob[] }).jobs;
   });
+  const globalConfig = buildTestGlobalConfig({
+    cron: { enabled: true, tick_interval_ms: 60_000 },
+    motion: { heartbeat_interval_ms: 0 },
+  });
+  const staleTimeout = globalConfig.cron.jobs.executor_supervisor.heartbeat_stale_timeout_ms;
+  const heartbeatTs = options.heartbeatTs ?? (Date.now() - staleTimeout - 1);
   const addons = await createMotionAddons({
     core,
     business,
@@ -300,18 +308,18 @@ async function createAssemblyFixture(options: FixtureOptions = {}) {
             logFile: path.join(motionDir, 'controlled-executor.log'),
           };
         },
-        readHeartbeat: () => ({
-          kind: 'ok' as const,
-          ts: Date.now() - 180_001,
-          pid: 4242,
-          generationId: 'generation',
-          startTime: 'start',
-        }),
+        readHeartbeat: () => {
+          options.onHeartbeatRead?.();
+          return {
+            kind: 'ok' as const,
+            ts: heartbeatTs,
+            pid: 4242,
+            generationId: 'generation',
+            startTime: 'start',
+          };
+        },
       },
-      globalConfig: buildTestGlobalConfig({
-        cron: { enabled: true, tick_interval_ms: 60_000 },
-        motion: { heartbeat_interval_ms: 0 },
-      }),
+      globalConfig,
     },
     streamWriter: {} as never,
     snapshot: {} as never,
@@ -334,6 +342,8 @@ async function createAssemblyFixture(options: FixtureOptions = {}) {
     runtime,
     audits,
     spawnInputs,
+    heartbeatTs,
+    staleTimeout,
     cleanup: [] as Array<() => void>,
   };
   if (options.loadGate) fixture.cleanup.push(() => options.loadGate!.release.resolve());
@@ -403,7 +413,14 @@ describe('Phase 2262 Step I: Assembly cancel-admission composition', () => {
     expect(vi.mocked(fixture.processManager.ensureRunning)).not.toHaveBeenCalled();
   });
 
-  it('S04: cancellation after controlled stop still finishes ensure and durable recovery settlement', async () => {
+  it.each([
+    { label: 'real clock', advance: undefined },
+    { label: 'fixed clock', advance: 0 },
+    { label: 'read advances 1ms', advance: 1 },
+  ])('S04: $label cancellation after controlled stop still finishes ensure and durable recovery settlement', async ({ advance }) => {
+    let clockNow = 1_800_000_000_000;
+    if (advance !== undefined) vi.spyOn(Date, 'now').mockImplementation(() => clockNow);
+    const onHeartbeatRead = vi.fn(() => { if (advance !== undefined) clockNow += advance; });
     const stopResult = deferred<StopProcessOutcome>();
     const stopStarted = deferred<void>();
     const ensureResult = deferred<EnsureRunningOutcome>();
@@ -419,6 +436,7 @@ describe('Phase 2262 Step I: Assembly cancel-admission composition', () => {
     });
     const fixture = await createAssemblyFixture({
       liveness: staleLiveness(),
+      onHeartbeatRead,
       stop,
       ensureRunning,
       clearGate,
@@ -430,7 +448,21 @@ describe('Phase 2262 Step I: Assembly cancel-admission composition', () => {
     );
 
     fixture.runner.tick();
-    await stopStarted.promise;
+    // Fail at the wrong branch instead of waiting for a stop that cannot happen.
+    const firstGate = await Promise.race([
+      stopStarted.promise.then(() => 'stop'),
+      clearGate.started.promise.then(() => 'clear'),
+    ]);
+    expect(firstGate).toBe('stop');
+    expect(onHeartbeatRead).toHaveBeenCalledTimes(1);
+    if (advance !== undefined) expect(clockNow).toBe(1_800_000_000_000 + advance);
+    const staleAudit = fixture.audits.find(record => record.event === EV.HEARTBEAT_STALE);
+    expect(staleAudit).toBeDefined();
+    const observedAt = Number(staleAudit!.cols.find(col => col.startsWith('observed_at='))!.split('=')[1]);
+    expect(observedAt - fixture.heartbeatTs).toBeGreaterThan(fixture.staleTimeout);
+    expect(staleAudit!.cols).toEqual(expect.arrayContaining([
+      `heartbeat_ts=${fixture.heartbeatTs}`, `stale_timeout_ms=${fixture.staleTimeout}`,
+    ]));
     const handle = fixture.runner.requestStop();
     expect(vi.mocked(fixture.processManager.ensureRunning)).not.toHaveBeenCalled();
 
@@ -451,6 +483,40 @@ describe('Phase 2262 Step I: Assembly cancel-admission composition', () => {
     expect(fs.existsSync(statePath)).toBe(false);
     expect(vi.mocked(fixture.processManager.stop)).toHaveBeenCalledTimes(1);
     expect(vi.mocked(fixture.processManager.ensureRunning)).toHaveBeenCalledTimes(1);
+  });
+
+  it('S04 healthy boundary: matching live heartbeat clears recovery without stop or ensure', async () => {
+    let clockNow = 1_800_000_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => clockNow);
+    const staleTimeout = buildTestGlobalConfig().cron.jobs.executor_supervisor.heartbeat_stale_timeout_ms;
+    const clearGate = { started: deferred<void>(), release: deferred<void>() };
+    const onHeartbeatRead = vi.fn(() => { clockNow += 1; });
+    const fixture = await createAssemblyFixture({
+      liveness: staleLiveness(),
+      heartbeatTs: clockNow - staleTimeout,
+      onHeartbeatRead,
+      clearGate,
+      recoveryStates: { clawA: recoveryState('retrying') },
+    });
+    fixture.runner.tick();
+    await clearGate.started.promise;
+    expect(onHeartbeatRead).toHaveBeenCalledTimes(1);
+    expect(clockNow).toBe(1_800_000_000_001);
+    expect(fixture.processManager.stop).not.toHaveBeenCalled();
+    expect(fixture.processManager.stopGeneration).not.toHaveBeenCalled();
+    expect(fixture.processManager.ensureRunning).not.toHaveBeenCalled();
+    expect(fixture.audits.some(record => record.event === EV.HEARTBEAT_STALE)).toBe(false);
+    const statePath = path.join(fixture.clawsRoot, 'clawA', SUPERVISOR_RECOVERY_STATE_FILE);
+    expect(JSON.parse(fs.readFileSync(statePath, 'utf8'))).toMatchObject({ status: 'retrying', attempt: 2 });
+    const handle = fixture.runner.requestStop();
+    expect(handle.snapshot().work).toBe('active');
+    clearGate.release.resolve();
+    expect(await handle.completion).toMatchObject({ work: 'quiesced', pending: [], failures: [] });
+    expect(fs.existsSync(statePath)).toBe(false);
+    expect(fixture.audits).toContainEqual(expect.objectContaining({
+      event: EV.RECOVERY_CLEARED,
+      cols: expect.arrayContaining(['reason=observed_healthy']),
+    }));
   });
 
   it('S07: real Cron retains multi-claw action/storage/audit/clear failures after all admitted work settles', async () => {
