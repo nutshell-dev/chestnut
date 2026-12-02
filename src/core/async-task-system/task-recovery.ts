@@ -50,7 +50,10 @@ import {
   recordProcessorDefer,
   PostProcessorDeferredError,
   MAX_POST_PROCESSOR_DEFERS,
+  readPostProcessInput,
+  PostProcessInputRecordError,
 } from './subagent-executor.js';
+import { ExecutionRecordDurabilityError } from './execution-durability.js';
 import { createProcessedResultStore, type ProcessedResultStore } from './processed-result-store.js';
 import { persistTaskExecutionLink } from './execution-consumer.js';
 import {
@@ -1059,9 +1062,20 @@ async function _recoverSubAgentTask(
     return await _recoverWithEnvelope(deps, filePath, task, envelope);
   }
 
-  if (await deps.fs.exists(inputPath)) {
+  let inputPresent = false;
+  try {
+    inputPresent = await deps.fs.exists(inputPath);
+  } catch (err) {
+    emitRecoveryFailed(deps.auditWriter, {
+      taskId: task.id,
+      context: 'post_process_input_read_failed',
+      error: formatErr(err),
+    });
+    return 0;
+  }
+  if (inputPresent) {
     // Durable input present but envelope not committed; replay the processor once.
-    return await _recoverWithInput(deps, filePath, task, inputPath, store);
+    return await _recoverWithInput(deps, filePath, task, resultDir, store);
   }
 
   // Step J intermediate (result.txt + result-meta.json): migrate once into an envelope.
@@ -1168,31 +1182,38 @@ async function _recoverSubAgentTask(
 }
 
 async function _recoverWithInput(
-  deps: RecoverTasksDeps, filePath: string, task: SubAgentTask, inputPath: string, store: ProcessedResultStore,
+  deps: RecoverTasksDeps, filePath: string, task: SubAgentTask, resultDir: string, store: ProcessedResultStore,
 ): Promise<number> {
   const sendResult = deps.sendResult ?? defaultSendResult;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
 
-  let raw: string;
+  let input;
   try {
-    raw = await deps.fs.read(inputPath);
+    input = await readPostProcessInput(deps.fs, resultDir);
   } catch (err) {
+    // Durability failures keep their typed stage/receipt/cause and use the new
+    // context. Parse/shape failures keep the existing corrupt/read surfaces.
+    const durabilityFailure = err instanceof ExecutionRecordDurabilityError;
+    const corrupt = err instanceof PostProcessInputRecordError
+      && (err.reason === 'corrupt' || err.reason === 'unsupported_version');
     emitRecoveryFailed(deps.auditWriter, {
       taskId: task.id,
-      context: 'post_process_input_read_failed',
+      context: durabilityFailure
+        ? 'post_process_input_durability_failed'
+        : corrupt
+          ? 'post_process_input_corrupt'
+          : 'post_process_input_read_failed',
       error: formatErr(err),
     });
     return 0;
   }
-
-  let input: { content: string; source_is_error: boolean };
-  try {
-    input = JSON.parse(raw) as { content: string; source_is_error: boolean };
-  } catch (err) {
+  if (input === undefined) {
+    // Present at the decision check but gone when read: do not fall through to
+    // "no result" (which would re-execute the LLM); hold running this round.
     emitRecoveryFailed(deps.auditWriter, {
       taskId: task.id,
-      context: 'post_process_input_corrupt',
-      error: formatErr(err),
+      context: 'post_process_input_read_failed',
+      error: 'post-process input disappeared after presence check',
     });
     return 0;
   }

@@ -14,14 +14,21 @@
  */
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
+import {
+  executeSubAgentTask,
+  readPostProcessInput,
+  writePostProcessInput,
+  PostProcessInputRecordError,
+} from '../../../src/core/async-task-system/subagent-executor.js';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import {
   createProcessedResultStore,
+  ProcessedResultConflictError,
   ProcessedResultCorruptError,
   ProcessedResultUnsupportedVersionError,
   ProcessedResultReadError,
 } from '../../../src/core/async-task-system/processed-result-store.js';
+import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-system/execution-durability.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import {
   TASKS_QUEUES_RUNNING_DIR,
@@ -35,7 +42,7 @@ import {
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import type { DeliverySink, SubAgentTask, TaskExecutionPort, ToolRegistry } from '../../../src/core/async-task-system/types.js';
 import type { ProcessedTaskResult } from '../../../src/core/async-task-system/result-delivery-types.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { LLMOrchestrator } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { Tool } from '../../../src/foundation/tools/index.js';
@@ -53,11 +60,14 @@ interface InMemoryFs extends FileSystem {
   files: Map<string, string>;
   setFailOnWrite(path: string): void;
   clearFailOnWrite(path: string): void;
+  setReceiptOnWrite(path: string, receipt: AtomicWriteResult | undefined): void;
+  clearReceiptOnWrite(path: string): void;
 }
 
 function makeInMemoryFs(): InMemoryFs {
   const files = new Map<string, string>();
   const failOnWrite = new Set<string>();
+  const receiptOnWrite = new Map<string, AtomicWriteResult | undefined>();
 
   const fs = {
     files,
@@ -68,6 +78,7 @@ function makeInMemoryFs(): InMemoryFs {
         return Promise.reject(Object.assign(new Error('disk full'), { code: 'ENOSPC' }));
       }
       files.set(filePath, content);
+      if (receiptOnWrite.has(filePath)) return Promise.resolve(receiptOnWrite.get(filePath));
       return Promise.resolve({ kind: 'durable' });
     }),
     writeAtomicSync: vi.fn().mockImplementation((filePath: string, content: string) => {
@@ -110,6 +121,12 @@ function makeInMemoryFs(): InMemoryFs {
     },
     clearFailOnWrite(path: string) {
       failOnWrite.delete(path);
+    },
+    setReceiptOnWrite(path: string, receipt: AtomicWriteResult | undefined) {
+      receiptOnWrite.set(path, receipt);
+    },
+    clearReceiptOnWrite(path: string) {
+      receiptOnWrite.delete(path);
     },
   } as unknown as InMemoryFs;
 
@@ -1383,5 +1400,359 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
     expect(second.is_error).toBe(first.is_error);
     expect(second.metadata).toEqual(first.metadata);
     expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+  });
+});
+
+/**
+ * Phase 2292 Step B: post-process input write/recovery durability gate.
+ * I01–I06 bind the receipt/stage/path and the forbidden handler/delivery/move.
+ */
+describe('Phase 2292 Step B: post-process input durability gate', () => {
+  const task = makeSubAgentTask({ postProcessor: 'gate' });
+  const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+  const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
+  const linkPath = `${resultDir}/execution-link.json`;
+
+  function inputReceipt(kind: 'committed_platform_limited' | 'committed_durability_unknown'): AtomicWriteResult {
+    return { kind, error: Object.assign(new Error(`phase2292 input ${kind}`), {
+      code: kind === 'committed_platform_limited' ? 'EINVAL' : 'EIO',
+      errno: kind === 'committed_platform_limited' ? -22 : -5,
+      syscall: 'fsync',
+      path: inputPath,
+      dest: inputPath,
+    }) };
+  }
+
+  function seedRunning(filesystem: InMemoryFs, runningTask: SubAgentTask): void {
+    const taskPath = `${TASKS_QUEUES_RUNNING_DIR}/${runningTask.id}.json`;
+    filesystem.files.set(taskPath, JSON.stringify(runningTask));
+    filesystem.list = vi.fn().mockImplementation(async (dir: string) => {
+      if (dir === TASKS_QUEUES_RUNNING_DIR) return [{ name: `${runningTask.id}.json`, path: taskPath }];
+      const prefix = `${dir.replace(/\/$/, '')}/`;
+      return [...filesystem.files.keys()]
+        .filter(key => key.startsWith(prefix) && !key.slice(prefix.length).includes('/'))
+        .map(key => ({ name: key.slice(prefix.length), path: key }));
+    });
+  }
+
+  function recoveryDeps(filesystem: InMemoryFs, auditWriter: AuditLog, processor?: PostProcessor): RecoverTasksDeps {
+    return {
+      fs: filesystem,
+      auditWriter,
+      sendResult: vi.fn().mockResolvedValue(undefined),
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: processor
+        ? new Map<string, PostProcessor>([['gate', processor]])
+        : new Map<string, PostProcessor>(),
+    };
+  }
+
+  function restore(filesystem: InMemoryFs): InMemoryFs {
+    const next = makeInMemoryFs();
+    for (const [key, value] of filesystem.files) next.files.set(key, value);
+    seedRunning(next, task);
+    return next;
+  }
+
+  function auditRows(audit: ReturnType<typeof makeAudit>, context: string): Array<[string, ...(string | number)[]]> {
+    return audit.events.filter(row => row.some(col => String(col).includes(context)));
+  }
+
+  it('I01: executor Phase 2 × W — only durable admits handler/delivery/moves', async () => {
+    {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+        schema_version: 1 as const, content: input.content, isError: input.sourceIsError,
+      }));
+      const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+      const moveTaskToDone = vi.fn().mockResolvedValue(undefined);
+      const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+      await executeSubAgentTask(task, new AbortController().signal, executorDeps(fs, audit.audit, {
+        postProcessors: new Map<string, PostProcessor>([['gate', processor]]),
+        deliver, moveTaskToDone, moveTaskToFailed,
+      }));
+      expect(processor).toHaveBeenCalledTimes(1);
+      expect(deliver).toHaveBeenCalledTimes(1);
+      expect(moveTaskToDone).toHaveBeenCalledTimes(1);
+      expect(moveTaskToFailed).not.toHaveBeenCalled();
+    }
+
+    const cases: Array<{ name: string; receipt?: AtomicWriteResult; throwWrite?: boolean }> = [
+      { name: 'platform_limited', receipt: inputReceipt('committed_platform_limited') },
+      { name: 'durability_unknown', receipt: inputReceipt('committed_durability_unknown') },
+      { name: 'undefined_receipt', receipt: undefined },
+      { name: 'throw', throwWrite: true },
+    ];
+    for (const item of cases) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+        schema_version: 1 as const, content: input.content, isError: input.sourceIsError,
+      }));
+      const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+      const moveTaskToDone = vi.fn().mockResolvedValue(undefined);
+      const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+      if (item.throwWrite) fs.setFailOnWrite(inputPath);
+      else fs.setReceiptOnWrite(inputPath, item.receipt);
+      await executeSubAgentTask(task, new AbortController().signal, executorDeps(fs, audit.audit, {
+        postProcessors: new Map<string, PostProcessor>([['gate', processor]]),
+        deliver, moveTaskToDone, moveTaskToFailed,
+      }));
+      expect(processor, item.name).not.toHaveBeenCalled();
+      expect(deliver, item.name).not.toHaveBeenCalled();
+      expect(moveTaskToDone, item.name).not.toHaveBeenCalled();
+      expect(moveTaskToFailed, item.name).not.toHaveBeenCalled();
+      expect(fs.files.has(inputPath), item.name).toBe(!item.throwWrite);
+      expect(fs.files.has(linkPath), item.name).toBe(true);
+      const rows = auditRows(audit, 'post_process_input_persist');
+      expect(rows.length, item.name).toBe(1);
+      const text = rows[0].join(' ');
+      if (item.throwWrite) {
+        expect(text).toContain('ENOSPC');
+      } else if (item.receipt !== undefined) {
+        expect(text).toContain('"recordKind":"post_process_input"');
+        expect(text).toContain(`"receiptKind":"${item.receipt.kind}"`);
+        expect(text).toContain('"stage":"write_receipt"');
+        expect(text).toContain(item.receipt.kind === 'committed_platform_limited' ? 'EINVAL' : 'EIO');
+      } else {
+        expect(text).toContain('"recordKind":"post_process_input"');
+        expect(text).toContain('"stage":"write_receipt"');
+        expect(text).toContain('no AtomicWriteResult receipt');
+      }
+    }
+  });
+
+  it('I02: rewriting the same existing input × S — no rewrite; success proceeds, failure keeps bytes', async () => {
+    for (const kind of ['committed_platform_limited', 'committed_durability_unknown'] as const) {
+      const first = makeInMemoryFs();
+      first.setReceiptOnWrite(inputPath, inputReceipt(kind));
+      await expect(writePostProcessInput(first, resultDir, 'same content', false))
+        .rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+      const bytes = first.files.get(inputPath);
+      expect(bytes).toBeDefined();
+
+      for (const stage of ['sync_file', 'sync_parent'] as const) {
+        const next = makeInMemoryFs();
+        for (const [key, value] of first.files) next.files.set(key, value);
+        const cause = Object.assign(new Error(`phase2292 ${stage} EIO`), {
+          code: 'EIO', errno: -5, syscall: 'fsync',
+          path: stage === 'sync_file' ? inputPath : resultDir,
+        });
+        next.syncSync = vi.fn((syncPath: string) => {
+          if (stage === 'sync_file' && syncPath === inputPath) throw cause;
+          if (stage === 'sync_parent' && syncPath === resultDir) throw cause;
+        });
+        await expect(writePostProcessInput(next, resultDir, 'same content', false)).rejects.toMatchObject({
+          name: 'ExecutionRecordDurabilityError',
+          location: { kind: 'post_process_input', path: inputPath },
+          stage,
+          cause,
+        });
+        expect(next.files.get(inputPath)).toBe(bytes);
+        expect(vi.mocked(next.writeAtomic).mock.calls.filter(([p]) => p === inputPath)).toHaveLength(0);
+      }
+
+      const success = makeInMemoryFs();
+      for (const [key, value] of first.files) success.files.set(key, value);
+      const syncCalls: string[] = [];
+      success.syncSync = vi.fn((syncPath: string) => { syncCalls.push(syncPath); });
+      await expect(writePostProcessInput(success, resultDir, 'same content', false)).resolves.toBeUndefined();
+      expect(success.files.get(inputPath)).toBe(bytes);
+      expect(vi.mocked(success.writeAtomic).mock.calls.filter(([p]) => p === inputPath)).toHaveLength(0);
+      expect(syncCalls).toEqual([inputPath, resultDir]);
+    }
+  });
+
+  it('I03: recovery input-only × S × source_is_error — failure holds with counters untouched; success replays once', async () => {
+    for (const sourceIsError of [false, true]) {
+      for (const fault of ['none', 'sync_file', 'sync_parent'] as const) {
+        const fs = makeInMemoryFs();
+        const audit = makeAudit();
+        seedRunning(fs, task);
+        const bytes = JSON.stringify({ schema_version: 1, content: 'raw from disk', source_is_error: sourceIsError });
+        fs.files.set(inputPath, bytes);
+        fs.files.set(`${resultDir}/post-process.defer-count`, '1');
+        fs.files.set(`${resultDir}/result.txt.retry-count`, '2');
+        if (fault !== 'none') {
+          fs.syncSync = vi.fn((syncPath: string) => {
+            if (fault === 'sync_file' && syncPath === inputPath) {
+              throw Object.assign(new Error('phase2292 input sync EIO'), { code: 'EIO', syscall: 'fsync', path: inputPath });
+            }
+            if (fault === 'sync_parent' && syncPath === resultDir) {
+              throw Object.assign(new Error('phase2292 parent sync EIO'), { code: 'EIO', syscall: 'fsync', path: resultDir });
+            }
+          });
+        }
+        const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+          schema_version: 1 as const, content: `replayed:${input.content}`, isError: input.sourceIsError,
+        }));
+        const deps = recoveryDeps(fs, audit.audit, processor);
+        await recoverTasks(deps);
+
+        if (fault === 'none') {
+          expect(processor, `${sourceIsError}/${fault}`).toHaveBeenCalledTimes(1);
+          expect(processor.mock.calls[0][0]).toEqual({ content: 'raw from disk', sourceIsError });
+          expect(deps.sendResult).toHaveBeenCalledTimes(1);
+          expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(sourceIsError);
+          expect(fs.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(!sourceIsError);
+          expect(fs.files.get(inputPath)).toBe(bytes);
+        } else {
+          expect(processor, `${sourceIsError}/${fault}`).not.toHaveBeenCalled();
+          expect(deps.sendResult, `${sourceIsError}/${fault}`).not.toHaveBeenCalled();
+          expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+          expect(fs.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(false);
+          expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(false);
+          expect(fs.files.get(inputPath)).toBe(bytes);
+          expect(fs.files.get(`${resultDir}/post-process.defer-count`)).toBe('1');
+          expect(fs.files.get(`${resultDir}/result.txt.retry-count`)).toBe('2');
+          const rows = auditRows(audit, 'post_process_input_durability_failed');
+          expect(rows).toHaveLength(1);
+          expect(rows[0].join(' ')).toContain(fault);
+          expect(rows[0].join(' ')).toContain('"recordKind":"post_process_input"');
+        }
+      }
+    }
+  });
+
+  it('I04: different existing input is a typed conflict with the complete candidate; empty/whitespace are legal', async () => {
+    const fs = makeInMemoryFs();
+    const originalBytes = JSON.stringify({ schema_version: 1, content: 'old', source_is_error: false });
+    fs.files.set(inputPath, originalBytes);
+    const longCandidate = `${'多字节-'.repeat(80)}END-2292`;
+    let conflict: unknown;
+    try {
+      await writePostProcessInput(fs, resultDir, longCandidate, false);
+    } catch (err) {
+      conflict = err;
+    }
+    expect(conflict).toBeInstanceOf(PostProcessInputRecordError);
+    expect(conflict).toMatchObject({ path: inputPath, reason: 'conflict' });
+    const message = (conflict as Error).message;
+    expect(message).toContain('conflict');
+    expect(message).toContain('candidate');
+    expect(message).toContain(longCandidate);
+    expect(message).toContain('END-2292');
+    expect(fs.files.get(inputPath)).toBe(originalBytes);
+
+    await expect(writePostProcessInput(fs, resultDir, 'old', true)).rejects.toMatchObject({
+      path: inputPath, reason: 'conflict',
+    });
+    expect(fs.files.get(inputPath)).toBe(originalBytes);
+
+    for (const content of ['', '  \n\t']) {
+      fs.files.set(inputPath, JSON.stringify({ schema_version: 1, content, source_is_error: false }));
+      const writesBefore = vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === inputPath).length;
+      await expect(writePostProcessInput(fs, resultDir, content, false)).resolves.toBeUndefined();
+      expect(fs.files.get(inputPath)).toBe(JSON.stringify({ schema_version: 1, content, source_is_error: false }));
+      expect(vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === inputPath).length).toBe(writesBefore);
+    }
+  });
+
+  it('I05: read/parse/shape failures are typed and preserve the original; disappearance does not re-execute', async () => {
+    const corruptCases: Array<{ name: string; raw: string; reason: string }> = [
+      { name: 'bad-json', raw: '{not json', reason: 'corrupt' },
+      { name: 'missing-version', raw: JSON.stringify({ content: 'c', source_is_error: false }), reason: 'corrupt' },
+      { name: 'future-version', raw: JSON.stringify({ schema_version: 2, content: 'c', source_is_error: false }), reason: 'unsupported_version' },
+      { name: 'bad-content', raw: JSON.stringify({ schema_version: 1, content: 3, source_is_error: false }), reason: 'corrupt' },
+      { name: 'bad-boolean', raw: JSON.stringify({ schema_version: 1, content: 'c', source_is_error: 'false' }), reason: 'corrupt' },
+    ];
+    for (const item of corruptCases) {
+      const local = makeInMemoryFs();
+      local.files.set(inputPath, item.raw);
+      await expect(readPostProcessInput(local, resultDir), item.name).rejects.toMatchObject({
+        name: 'PostProcessInputRecordError', path: inputPath, reason: item.reason,
+      });
+      expect(local.files.get(inputPath), item.name).toBe(item.raw);
+      expect(vi.mocked(local.writeAtomic).mock.calls.filter(([p]) => p === inputPath), item.name).toHaveLength(0);
+    }
+
+    const io = makeInMemoryFs();
+    const ioError = Object.assign(new Error('phase2292 input read EIO'), {
+      code: 'EIO', errno: -5, syscall: 'read', path: inputPath,
+    });
+    io.read = vi.fn(async (readPath: string) => {
+      if (readPath === inputPath) throw ioError;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    });
+    await expect(readPostProcessInput(io, resultDir)).rejects.toMatchObject({
+      name: 'PostProcessInputRecordError', path: inputPath, reason: 'read', cause: ioError,
+    });
+
+    const disappeared = makeInMemoryFs();
+    const audit = makeAudit();
+    seedRunning(disappeared, task);
+    const realExists = disappeared.exists;
+    disappeared.exists = vi.fn(async (p: string) => p === inputPath ? true : realExists(p));
+    const realRead = disappeared.read;
+    disappeared.read = vi.fn(async (p: string) => {
+      if (p === inputPath) throw Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
+      return realRead(p);
+    });
+    const processor = vi.fn();
+    const deps = recoveryDeps(disappeared, audit.audit, processor as unknown as PostProcessor);
+    await recoverTasks(deps);
+    expect(processor).not.toHaveBeenCalled();
+    expect(deps.sendResult).not.toHaveBeenCalled();
+    expect(disappeared.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+    expect(auditRows(audit, 'post_process_input_read_failed')).toHaveLength(1);
+  });
+
+  it('I06: non-durable input → second FS confirmation failure → third FS succeeds once, no second LLM', async () => {
+    const first = makeInMemoryFs();
+    const firstAudit = makeAudit();
+    seedRunning(first, task);
+    first.setReceiptOnWrite(inputPath, inputReceipt('committed_durability_unknown'));
+    const runs = { count: 0 };
+    const execution = makeTaskExecutionStub(identity => {
+      runs.count += 1;
+      return { identity, kind: 'completed', content: 'raw from disk', recovery: 'none' };
+    });
+    const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+      schema_version: 1 as const, content: `processed:${input.content}`, isError: input.sourceIsError,
+    }));
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(first, firstAudit.audit, {
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      execution,
+    }));
+    expect(runs.count).toBe(1);
+    expect(processor).not.toHaveBeenCalled();
+    const bytes = first.files.get(inputPath);
+    expect(bytes).toBeDefined();
+    expect(first.files.has(linkPath)).toBe(true);
+    const linkBytes = first.files.get(linkPath);
+
+    const second = restore(first);
+    const secondCause = Object.assign(new Error('phase2292 second input sync EIO'), {
+      code: 'EIO', errno: -5, syscall: 'fsync', path: inputPath,
+    });
+    second.syncSync = vi.fn((syncPath: string) => {
+      if (syncPath === inputPath) throw secondCause;
+    });
+    const secondAudit = makeAudit();
+    const secondProcessor = vi.fn();
+    const secondDeps = recoveryDeps(second, secondAudit.audit, secondProcessor as unknown as PostProcessor);
+    await recoverTasks(secondDeps);
+    expect(secondProcessor).not.toHaveBeenCalled();
+    expect(secondDeps.sendResult).not.toHaveBeenCalled();
+    expect(second.files.get(inputPath)).toBe(bytes);
+    expect(second.files.get(linkPath)).toBe(linkBytes);
+    expect(second.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+    expect(runs.count).toBe(1);
+    expect(auditRows(secondAudit, 'post_process_input_durability_failed')).toHaveLength(1);
+
+    const third = restore(second);
+    const thirdAudit = makeAudit();
+    const thirdProcessor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+      schema_version: 1 as const, content: `processed:${input.content}`, isError: input.sourceIsError,
+    }));
+    const thirdDeps = recoveryDeps(third, thirdAudit.audit, thirdProcessor as PostProcessor);
+    await recoverTasks(thirdDeps);
+    expect(thirdProcessor).toHaveBeenCalledTimes(1);
+    expect(thirdDeps.sendResult).toHaveBeenCalledTimes(1);
+    expect(third.files.get(inputPath)).toBe(bytes);
+    expect(runs.count).toBe(1);
+    expect(third.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(true);
   });
 });
