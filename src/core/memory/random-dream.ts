@@ -70,6 +70,8 @@ export interface RandomDreamCompletionRead {
   readonly kind: 'not_found' | 'active' | 'terminal' | 'unknown';
   readonly queue?: string;
   readonly evidence?: unknown;
+  /** ATS-owned verified result + SubAgent log location; never a private path guess. */
+  readonly content?: import('../async-task-system/index.js').TaskCompletionContent;
 }
 
 export type RandomDreamCompletionReader = (fullId: string) => Promise<RandomDreamCompletionRead>;
@@ -667,21 +669,24 @@ export async function waitForTaskResult(
         continue;
       }
       if (read.kind === 'terminal') {
-        const log = await completionGate.logReader({
-          runId: String(taskId),
-          resultDir: path.join('tasks', 'queues', 'results', String(taskId)),
-        });
+        const content = read.content;
+        if (content === undefined || content.kind !== 'available') {
+          pulseCount++;
+          await sleepUntilPulse(Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())), signal);
+          continue;
+        }
+        const location = content.log.kind === 'available'
+          ? content.log.location
+          : { runId: String(taskId), resultDir: path.join('tasks', 'queues', 'results', String(taskId)) };
+        const log = await completionGate.logReader(location);
         if (log.kind === 'found') return { kind: 'completed', content: log.text };
         if (log.kind === 'unknown') {
           pulseCount++;
           await sleepUntilPulse(Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())), signal);
           continue;
         }
-        try {
-          return { kind: 'completed', content: motionFs.readSync(donePath) };
-        } catch (e) {
-          if (!isFileNotFound(e)) throw e;
-        }
+        // Only an explicit log absence falls back to the verified envelope content.
+        return { kind: 'completed', content: content.result.content };
       }
     } else if (motionFs.existsSync(donePath)) {
       // 完成信号出现，读取日志内容；成功读取后不再重新 gate，空正文也是完成。
@@ -926,9 +931,20 @@ async function sweepLateSettlePending(
         continue;
       }
       if (read.kind !== 'terminal') continue; // active/not_found keep waiting
-      const logRead = await opts.completionGate.logReader({ runId: String(lateTaskIdForPaths), resultDir: path.join('tasks', 'queues', 'results', lateTaskIdForPaths) });
+      const content = read.content;
+      if (content === undefined || content.kind !== 'available') {
+        attemptAudit(
+          () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING, `taskId=${entry.taskId}`, 'wait_outcome=content_unavailable'),
+          error => recordSettlementFailure(settlementFailures, context, 'content_unavailable_audit', error),
+        );
+        continue;
+      }
+      const location = content.log.kind === 'available'
+        ? content.log.location
+        : { runId: String(lateTaskIdForPaths), resultDir: path.join('tasks', 'queues', 'results', lateTaskIdForPaths) };
+      const logRead = await opts.completionGate.logReader(location);
       if (logRead.kind === 'found') log = logRead.text;
-      else if (logRead.kind === 'absent') log = opts.motionFs.readSync(donePath);
+      else if (logRead.kind === 'absent') log = content.result.content;
       else {
         attemptAudit(
           () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING, `taskId=${entry.taskId}`, 'wait_outcome=log_unknown'),

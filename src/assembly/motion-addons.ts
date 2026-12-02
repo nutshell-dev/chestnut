@@ -135,6 +135,18 @@ interface MotionAddonsOutput {
   disposeContractSystems?: () => Promise<ContractBridgeDisposeResult>;
 }
 
+/**
+ * R2: fixed Memory resource entry. Both capabilities are bound to the motion
+ * system root; Memory never receives a FileSystem and never guesses ATS paths.
+ */
+export function createMemoryCompletionGate(fs: import('../foundation/fs/index.js').FileSystem) {
+  const reader = createTaskCompletionReader(fs);
+  return {
+    reader: (fullId: string) => reader.read(fullId),
+    logReader: (location: Parameters<typeof readSubagentLog>[1]) => readSubagentLog(fs, location),
+  };
+}
+
 export async function createMotionAddons(
   input: MotionAddonsInput,
 ): Promise<MotionAddonsOutput> {
@@ -355,13 +367,7 @@ export async function createMotionAddons(
           notifyMotion: (msg) => clawNotifier.notifyAsync(MOTION_CLAW_ID, msg),
           // phase 1162 Step C: DI callback for deep-dream notify target claw inbox (fail-loud async)
           notifyClaw: (targetClawId, msg) => clawNotifier.notifyAsync(targetClawId, msg),
-          completionGate: (() => {
-            const reader = createTaskCompletionReader(chestnutFs);
-            return {
-              reader: (fullId: string) => reader.read(fullId),
-              logReader: (location: { runId: string; resultDir: string }) => readSubagentLog(chestnutFs, location),
-            };
-          })(),
+          completionGate: createMemoryCompletionGate(systemFs),
         });
       } catch (e) {
         auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=memory_system`, `phase=construct`, `reason=${formatErr(e)}`);

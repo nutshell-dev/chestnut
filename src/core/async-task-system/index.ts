@@ -158,6 +158,7 @@ export {
   resolveFullTaskIdForQuery,
 } from './task-query.js';
 export type {
+  TaskCompletionContent,
   TaskCompletionRead,
   TaskCompletionReader,
   TaskCompletionDeliveryState,

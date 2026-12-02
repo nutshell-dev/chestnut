@@ -157,6 +157,7 @@ export const ALLOWED_EXPORTS: readonly string[] = [
   'TaskCompletionList',
   'TaskCompletionListError',
   'TaskCompletionQueueState',
+  'TaskCompletionContent',
   'TaskCompletionRead',
   'TaskCompletionReader',
   'TaskCompletionRecord',

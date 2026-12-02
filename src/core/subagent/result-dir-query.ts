@@ -146,9 +146,27 @@ export type SubagentLogRead =
  * unknown and must not be reinterpreted as a result file by Memory.
  */
 export async function readSubagentLog(
-  fs: Pick<FileSystem, 'read'>,
+  fs: FileSystem,
   location: SubagentExecutionLocation,
 ): Promise<SubagentLogRead> {
+  // Validate the owner's execution identity/location before reading its log.
+  const observed = await querySubagentExecution(fs, location);
+  if (observed.kind === 'not_found') return { kind: 'absent' };
+  const queryAttemptId = (location as SubagentExecutionQuery).attemptId;
+  if (observed.kind === 'corrupt') {
+    return { kind: 'unknown', evidence: JSON.stringify({ kind: 'execution_corrupt', path: observed.path, reason: observed.reason }) };
+  }
+  if (observed.kind === 'legacy' && queryAttemptId !== undefined) {
+    return { kind: 'unknown', evidence: JSON.stringify({ kind: 'attempt_missing_in_legacy_execution', attemptId: queryAttemptId }) };
+  }
+  if (observed.kind === 'found') {
+    if (observed.identity.runId !== location.runId || observed.identity.resultDir !== location.resultDir) {
+      return { kind: 'unknown', evidence: JSON.stringify({ kind: 'execution_identity_mismatch', expected: location, observed: observed.identity }) };
+    }
+    if (queryAttemptId !== undefined && observed.identity.attemptId !== queryAttemptId) {
+      return { kind: 'unknown', evidence: JSON.stringify({ kind: 'attempt_identity_mismatch', expected: queryAttemptId, observed: observed.identity.attemptId }) };
+    }
+  }
   const logPath = path.join(location.resultDir, 'daemon.log');
   try {
     return { kind: 'found', text: await fs.read(logPath) };
