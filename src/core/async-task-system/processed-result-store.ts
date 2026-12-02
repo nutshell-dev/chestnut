@@ -22,6 +22,10 @@ import { formatErr } from '../../foundation/node-utils/index.js';
 import { TASKS_QUEUES_RESULTS_DIR, RESULT_META_FILE, RESULT_ENVELOPE_FILE } from './dirs.js';
 import type { ProcessedTaskResult } from './result-delivery-types.js';
 import type { SubAgentTask, TaskId } from './types.js';
+import {
+  confirmExistingRecordDurability,
+  requireDurableRecordWrite,
+} from './execution-durability.js';
 
 /** Authoritative disk schema (snake_case). Strict: unknown keys are corruption. */
 export const ProcessedTaskResultSchema = z.object({
@@ -60,6 +64,29 @@ export class ProcessedResultUnsupportedVersionError extends Error {
     super(`processed result envelope for task ${taskId} has unsupported schema_version=${String(version)}`);
     this.name = 'ProcessedResultUnsupportedVersionError';
   }
+}
+
+/** A different result already owns this task's envelope; never overwrite it. */
+export class ProcessedResultConflictError extends Error {
+  readonly name = 'ProcessedResultConflictError';
+
+  constructor(readonly taskId: TaskId, readonly candidateJson: string) {
+    super(JSON.stringify({
+      taskId,
+      path: `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`,
+      candidate: candidateJson,
+    }));
+  }
+}
+
+/** Semantic equality; metadata insertion order is not part of the value. */
+function sameResult(a: ProcessedTaskResult, b: ProcessedTaskResult): boolean {
+  if (a.schema_version !== b.schema_version || a.content !== b.content || a.isError !== b.isError) return false;
+  if ((a.metadata === undefined) !== (b.metadata === undefined)) return false;
+  const keysA = Object.keys(a.metadata ?? {}).sort();
+  const keysB = Object.keys(b.metadata ?? {}).sort();
+  return keysA.length === keysB.length
+    && keysA.every((key, i) => key === keysB[i] && a.metadata?.[key] === b.metadata?.[key]);
 }
 
 /** In-memory → disk codec (snake_case). The only envelope serializer. */
@@ -116,24 +143,43 @@ export function createProcessedResultStore(fs: FileSystem): ProcessedResultStore
   const resultDir = (taskId: TaskId): string => `${TASKS_QUEUES_RESULTS_DIR}/${taskId}`;
   const envelopePath = (taskId: TaskId): string => `${resultDir(taskId)}/${RESULT_ENVELOPE_FILE}`;
 
+  async function read(taskId: TaskId): Promise<ProcessedTaskResult | undefined> {
+    let raw: string;
+    try {
+      raw = await fs.read(envelopePath(taskId));
+    } catch (err) {
+      if (isFileNotFound(err)) return undefined;
+      throw new ProcessedResultReadError(taskId, err);
+    }
+    const parsed = parseEnvelope(raw, taskId);
+    // A merely visible envelope authorizes nothing until the file and parent
+    // directory are confirmed. Durability errors pass through unwrapped so the
+    // stage/receipt/cause evidence survives.
+    confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: envelopePath(taskId) });
+    return parsed;
+  }
+
   async function commit(taskId: TaskId, result: ProcessedTaskResult): Promise<void> {
+    // Read (and confirm) any existing authority first. Same semantics is a
+    // no-op; a different result is a typed conflict and the old bytes stay.
+    const current = await read(taskId);
+    if (current !== undefined) {
+      if (!sameResult(current, result)) {
+        throw new ProcessedResultConflictError(taskId, envelopeToDiskJson(result));
+      }
+      return;
+    }
     await fs.ensureDir(resultDir(taskId));
-    await fs.writeAtomic(envelopePath(taskId), envelopeToDiskJson(result));
+    requireDurableRecordWrite(
+      { kind: 'result_envelope', path: envelopePath(taskId) },
+      await fs.writeAtomic(envelopePath(taskId), envelopeToDiskJson(result)),
+    );
   }
 
   return {
     commit,
 
-    async read(taskId: TaskId): Promise<ProcessedTaskResult | undefined> {
-      let raw: string;
-      try {
-        raw = await fs.read(envelopePath(taskId));
-      } catch (err) {
-        if (isFileNotFound(err)) return undefined;
-        throw new ProcessedResultReadError(taskId, err);
-      }
-      return parseEnvelope(raw, taskId);
-    },
+    read,
 
     async projectText(taskId: TaskId, result: ProcessedTaskResult): Promise<void> {
       await fs.writeAtomic(`${resultDir(taskId)}/result.txt`, result.content);
