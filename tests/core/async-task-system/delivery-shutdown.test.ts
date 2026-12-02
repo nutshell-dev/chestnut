@@ -243,7 +243,9 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
     await settle();
     expect(events).toContain('task_delivery_blocked');
     expect(send).toHaveBeenCalledTimes(1);
-    expect(driver.observe().nextAttemptAt).not.toBeNull();
+    // A wake-triggered scan may be between disarm and re-arm; wait for the
+    // actual 60s recheck instead of sampling the transient null.
+    await waitFor(() => driver.observe().nextAttemptAt !== null);
     driver.requestStop();
   });
 });
