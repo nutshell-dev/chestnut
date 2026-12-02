@@ -9,6 +9,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { SHUTDOWN_DRAIN_GRACE_MS } from '../../../src/core/async-task-system/constants.js';
@@ -103,7 +104,7 @@ describe('phase883.test.ts', () => {
         }),
       } as unknown as FileSystem;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex,
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -173,7 +174,7 @@ describe('phase883.test.ts', () => {
         }),
       } as unknown as FileSystem;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex,
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -300,7 +301,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
       read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
     } as unknown as FileSystem;
   }
 
@@ -313,7 +314,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
     const { audit, events } = makeMockAudit();
     auditEvents = events;
 
-    system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+    system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
       createWatcher: makeMockWatcherFactory(),
@@ -428,7 +429,7 @@ describe('phase885.test.ts', () => {
       read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
     } as unknown as FileSystem;
   }
 
@@ -602,7 +603,7 @@ describe('phase885.test.ts', () => {
         }),
       } as unknown as FileSystem;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex,
         auditWriter: audit,
         createWatcher: makeBaseMockWatcherFactory(),
@@ -647,7 +648,7 @@ describe('phase885.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         createWatcher: makeBaseMockWatcherFactory(),
@@ -728,7 +729,7 @@ describe('phase905.test.ts', () => {
       read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
-      writeAtomic: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
     } as unknown as FileSystem;
   }
 
@@ -750,7 +751,7 @@ describe('phase905.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         createWatcher: makeBaseMockWatcherFactory(),
@@ -800,7 +801,7 @@ describe('phase905.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         createWatcher: makeBaseMockWatcherFactory(),
@@ -845,7 +846,7 @@ describe('phase905.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         createWatcher: makeBaseMockWatcherFactory(),
@@ -858,7 +859,7 @@ describe('phase905.test.ts', () => {
       await system.shutdown(1).catch(() => { /* silent: shutdown */ });
     });
 
-    it('sends fallback error for cancelled pending subagent task', async () => {
+    it('persists cancelled completion instead of using the legacy fallback sender', async () => {
       const fullId = '550e8400-e29b-41d4-a716-446655440905';
       const shortId = fullId.slice(0, 8);
       const pendingPath = `tasks/queues/pending/${fullId}.json`;
@@ -884,7 +885,7 @@ describe('phase905.test.ts', () => {
           return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
         }
         if (p === pendingPath) return Promise.resolve(JSON.stringify(task));
-        return Promise.resolve('');
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       });
       mockFs.exists = vi.fn().mockImplementation((p: string) => {
         if (p === pendingPath) return Promise.resolve(true);
@@ -895,10 +896,13 @@ describe('phase905.test.ts', () => {
       await system.initialize();
       await system.cancel(shortId);
 
-      expect(mockSendFallbackResult).toHaveBeenCalledTimes(1);
-      const calledTask = mockSendFallbackResult.mock.calls[0][2];
-      expect(calledTask.id).toBe(fullId);
-      expect(calledTask.kind).toBe('subagent');
+      // R1: cancellation persists the v2 failed/cancelled result before any
+      // delivery. The legacy fallback sender is no longer the terminal path.
+      expect(mockSendFallbackResult).not.toHaveBeenCalled();
+      expect(mockFs.writeAtomic).toHaveBeenCalledWith(
+        `tasks/queues/results/${fullId}/result-envelope.json`,
+        expect.stringContaining('"disposition":"cancelled"'),
+      );
 
       const cancelledEvents = auditEvents.filter(
         e => e[0] === TASK_AUDIT_EVENTS.CANCELLED && e.some(c => typeof c === 'string' && c === `fullTaskId=${fullId}`),

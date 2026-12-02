@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -73,7 +74,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         summary: (s: string) => s,
       };
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs, { stubMissingWriteAtomic: true }), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -112,7 +113,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
             createdAt: new Date().toISOString(),
           }));
         }
-        return Promise.resolve('');
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       });
 
       let resolveExists!: (v: boolean) => void;
@@ -305,7 +306,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         summary: (s: string) => s,
       };
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs, { stubMissingWriteAtomic: true }), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -393,7 +394,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
             createdAt: new Date().toISOString(),
           }));
         }
-        return Promise.resolve('');
+        return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
       });
 
       let resolveExists!: (v: boolean) => void;

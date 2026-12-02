@@ -6,6 +6,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import { sendToolResult } from '../../../src/core/async-task-system/result-delivery.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -244,7 +245,7 @@ describe('phase 541: silent catch fixes', () => {
         ...mockFs,
         read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       } as unknown as FileSystem;
-      system = new AsyncTaskSystem('/tmp/claw', queueFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(queueFs), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),
