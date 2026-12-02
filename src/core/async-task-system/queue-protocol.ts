@@ -22,6 +22,7 @@
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { confirmExistingRecordDurability, requireDurableRecordWrite } from './execution-durability.js';
 
 /** Root protocol marker path, owned by ATS; external callers must not read it. */
 export const TASKS_QUEUES_PROTOCOL_FILE = 'tasks/queues/protocol.json' as const;
@@ -136,5 +137,41 @@ export async function assertQueueProtocol(
   const read = await readQueueProtocol(fs, protocolPath);
   if (read.version > supportedVersion) {
     throw new QueueProtocolUnsupportedError(protocolPath, read.version, supportedVersion);
+  }
+}
+
+/**
+ * Phase 2296 Step I: persist the activated root version before any v2 data.
+ * Idempotent for the same/higher known version; an existing marker is confirmed
+ * (file + parent) rather than rewritten. Callers must invoke this before the
+ * first v2 task/envelope/migration write.
+ */
+export async function activateQueueProtocol(
+  fs: Pick<FileSystem, 'read' | 'writeAtomic' | 'ensureDir' | 'syncSync'>,
+  version: QueueProtocolVersion = 2,
+  protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
+): Promise<void> {
+  const current = await readQueueProtocol(fs, protocolPath);
+  if (current.source === 'file' && current.version === version) {
+    confirmExistingRecordDurability(fs as FileSystem, { kind: 'result_envelope', path: protocolPath });
+    return;
+  }
+  if (current.source === 'file' && current.version > version) {
+    throw new QueueProtocolUnsupportedError(protocolPath, current.version, version);
+  }
+  await fs.ensureDir('tasks/queues');
+  const receipt = await fs.writeAtomic(protocolPath, JSON.stringify({ version }));
+  requireDurableRecordWrite({ kind: 'result_envelope', path: protocolPath }, receipt);
+  confirmExistingRecordDurability(fs as FileSystem, { kind: 'result_envelope', path: protocolPath });
+}
+
+/** Activation must be exactly at/above v2 before migration writes new data. */
+export async function requireActivatedQueueProtocol(
+  fs: Pick<FileSystem, 'read'>,
+  protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
+): Promise<void> {
+  const current = await readQueueProtocol(fs, protocolPath);
+  if (current.version < 2) {
+    throw new QueueProtocolUnavailableError(protocolPath, 'corrupt', `queue protocol is ${current.version}; v2 data requires an activated version 2 marker`);
   }
 }

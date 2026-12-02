@@ -153,6 +153,21 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step I: explicit legacy -> v2 completion migration (capability).
+export {
+  MIGRATION_DIR,
+  MIGRATION_MANIFEST_FILE,
+  MIGRATION_TASK_FILE,
+  MIGRATION_ENVELOPE_FILE,
+  MIGRATION_TRANSITION_FILE,
+  migrateLegacyTaskToV2,
+} from './completion-migration.js';
+export type {
+  LegacyTaskMigrationDeps,
+  LegacyTaskMigrationInput,
+  LegacyTaskMigrationResult,
+} from './completion-migration.js';
+
 // Phase 2296 Step H: ATS-generated terminal disposition texts (M05).
 export {
   CANCELLED_BEFORE_EXECUTION_TEXT,
@@ -280,6 +295,8 @@ export {
   QueueProtocolUnavailableError,
   readQueueProtocol,
   assertQueueProtocol,
+  activateQueueProtocol,
+  requireActivatedQueueProtocol,
 } from './queue-protocol.js';
 export type { QueueProtocolVersion, QueueProtocolReadResult } from './queue-protocol.js';
 
