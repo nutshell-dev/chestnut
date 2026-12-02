@@ -21,10 +21,18 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+
+
+/** Stable synthetic UUID so legacy test labels satisfy v2 FullTaskId. */
+function stableId(label: string): string {
+  if (label.length === 36) return label;
+  const hex = createHash('sha256').update(label).digest('hex').slice(0, 32);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 const MIGRATED_TASK_EXPIRY_MARGIN_MS = 1000; // 早于当前时间 1s，确保 migrated 任务超过硬超时。
 const TEST_RESTART_SHUTDOWN_TIMEOUT_MS = 1000; // 1s 有界 teardown，避免恢复测试悬挂。
@@ -72,7 +80,8 @@ describe('phase 886', () => {
     fs.mkdirSync(path.join(baseDir, 'inbox', 'pending'), { recursive: true });
   }
 
-  function writePendingFile(baseDir: string, id: string, extra: Record<string, unknown> = {}): void {
+  function writePendingFile(baseDir: string, rawId: string, extra: Record<string, unknown> = {}): void {
+    const id = stableId(rawId);
     const p = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${id}.json`);
     fs.writeFileSync(p, JSON.stringify({
       id,
@@ -102,7 +111,7 @@ describe('phase 886', () => {
     }
   });
 
-  it('sends fallback error to parent on overflow', async () => {
+  it('commits rejected completion and delivers the overflow result through the owner packet', async () => {
     setupBaseDir();
     const { audit } = makeAudit();
     const realFs = new NodeFileSystem({ baseDir });
@@ -119,13 +128,14 @@ describe('phase 886', () => {
       createWatcher: mockWatcherFactory,
     });
 
-    writePendingFile(baseDir, 'overflow-task');
+    const id = stableId('overflow-task');
+    writePendingFile(baseDir, id);
     for (let i = 0; i < 3; i++) {
       writePendingFile(baseDir, `task-${i}`);
     }
 
     await (system as any)._enqueueAndDispatch({
-      id: 'overflow-task',
+      id,
       kind: 'tool',
       toolName: 'test',
       args: {},
@@ -133,18 +143,22 @@ describe('phase 886', () => {
       parentClawId: 'parent-claw',
     } as any);
 
-    expect(mockSendFallbackResult).toHaveBeenCalledTimes(1);
-    const callArgs = (mockSendFallbackResult as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(callArgs[2]).toMatchObject({ id: 'overflow-task' });
-    expect((callArgs[3] as { content: string }).content).toContain('pending queue overflow');
-
-    const failedFile = path.join(baseDir, TASKS_QUEUES_FAILED_DIR, 'overflow-task.json');
-    expect(fs.existsSync(failedFile)).toBe(true);
+    // R1 contract: the legacy fallback sender is not the delivery path; the
+    // final result and failed/rejected disposition are persisted together.
+    expect(mockSendFallbackResult).not.toHaveBeenCalled();
+    const envelope = JSON.parse(fs.readFileSync(
+      path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, id, 'result-envelope.json'), 'utf8',
+    ));
+    expect(envelope).toMatchObject({ schema_version: 2, terminal: 'failed', disposition: 'rejected' });
+    expect(envelope.result.error).toContain('pending queue overflow');
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${id}.json`))).toBe(true);
+    const packetsDir = path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, 'delivery-packets');
+    expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1);
 
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  it('keeps task in pending and retries move on next dispatch cycle when overflow move fails', async () => {
+  it('keeps the pending artifact and retries only the task move through the owner', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
     const realFs = new NodeFileSystem({ baseDir });
@@ -162,18 +176,14 @@ describe('phase 886', () => {
       createWatcher: mockWatcherFactory,
     });
 
-    // Use a UUID-length task id so _loadTaskFromFile can validate the shape on retry.
     const taskId = '550e8400-e29b-41d4-a716-446655440000';
-
-    // Replace move with one that rejects for the overflow path only.
     let moveAttempts = 0;
     const originalMove = realFs.move.bind(realFs);
     realFs.move = async (from: string, to: string) => {
       if (from.includes(`tasks/queues/pending/${taskId}.json`)) {
         moveAttempts++;
         if (moveAttempts === 1) {
-          const err = Object.assign(new Error('EACCES'), { code: 'EACCES' });
-          throw err;
+          throw Object.assign(new Error('EACCES'), { code: 'EACCES' });
         }
       }
       return originalMove(from, to);
@@ -184,8 +194,6 @@ describe('phase 886', () => {
       writePendingFile(baseDir, `550e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`);
     }
 
-    // Phase 887: overflow move failure no longer throws; the task stays in pending
-    // with terminalState='failed' and is retried on the next dispatch cycle.
     await (system as any)._enqueueAndDispatch({
       id: taskId,
       kind: 'tool',
@@ -198,20 +206,17 @@ describe('phase 886', () => {
       retryCount: 0,
     } as any);
 
-    const moveFailedEvents = events.filter(
-      e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('context=cap_overflow_move')),
-    );
-    expect(moveFailedEvents.length).toBe(1);
-
-    // Task file must remain in pending so the dispatcher can retry.
+    // The completion authority is durable, but the move failed: the task stays
+    // pending and the owner retains the completion-retry obligation. No legacy
+    // notification/move loop is involved.
     const pendingFile = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`);
     expect(fs.existsSync(pendingFile)).toBe(true);
-    const pendingContent = JSON.parse(fs.readFileSync(pendingFile, 'utf-8'));
-    expect(pendingContent.terminalState).toBe('failed');
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, taskId, 'result-envelope.json'))).toBe(true);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(false);
+    expect(mockSendFallbackResult).not.toHaveBeenCalled();
 
-    // Next dispatch cycle: _getPendingTasks sees terminalState='failed' and retries.
-    const pendingTasks = await (system as any)._getPendingTasks();
-    expect(pendingTasks.some((t: { id: string }) => t.id === taskId)).toBe(false);
+    // Next owner retry only advances the directory; it never executes again.
+    await (system as any).completionOwner.retryPendingCompletions();
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(true);
     expect(fs.existsSync(pendingFile)).toBe(false);
 
@@ -281,28 +286,28 @@ describe('phase 886', () => {
     }
 
     // MAX-th task is accepted.
-    writePendingFile(baseDir, 'max-task');
+    writePendingFile(baseDir, stableId('max-task'));
     await (system as any)._enqueueAndDispatch({
-      id: 'max-task',
+      id: stableId('max-task'),
       kind: 'tool',
       toolName: 'test',
       args: {},
       parentClawDir: baseDir,
       parentClawId: 'parent-claw',
     } as any);
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, 'max-task.json'))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${stableId('max-task')}.json`))).toBe(false);
 
     // MAX+1-th task is rejected.
-    writePendingFile(baseDir, 'over-max-task');
+    writePendingFile(baseDir, stableId('over-max-task'));
     await (system as any)._enqueueAndDispatch({
-      id: 'over-max-task',
+      id: stableId('over-max-task'),
       kind: 'tool',
       toolName: 'test',
       args: {},
       parentClawDir: baseDir,
       parentClawId: 'parent-claw',
     } as any);
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, 'over-max-task.json'))).toBe(true);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${stableId('over-max-task')}.json`))).toBe(true);
 
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
@@ -337,7 +342,8 @@ describe('phase 887', () => {
     fs.mkdirSync(path.join(baseDir, 'inbox', 'pending'), { recursive: true });
   }
 
-  function writeToolPendingFile(baseDir: string, id: string, extra: Record<string, unknown> = {}): void {
+  function writeToolPendingFile(baseDir: string, rawId: string, extra: Record<string, unknown> = {}): void {
+    const id = stableId(rawId);
     const p = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${id}.json`);
     fs.writeFileSync(p, JSON.stringify({
       id,
@@ -467,9 +473,9 @@ describe('phase 887', () => {
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  it('keeps task in pending when overflow notification fails, then retries on next cycle', async () => {
+  it('commits terminal failure even when the legacy fallback sender is down', async () => {
     setupBaseDir();
-    const { audit, events } = makeAudit();
+    const { audit } = makeAudit();
     const realFs = new NodeFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -479,7 +485,7 @@ describe('phase 887', () => {
       registry: {} as any,
       pendingQueueMax: 3,
       sendResult: mockSendResult,
-      sendFallbackResult: mockSendFallbackResult,
+      sendFallbackResult: async () => { throw new Error('notify-down'); },
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
@@ -489,18 +495,7 @@ describe('phase 887', () => {
     for (let i = 0; i < 3; i++) {
       writeToolPendingFile(baseDir, `550e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`);
     }
-    // Ensure queue is at capacity so the overflow task triggers rejection.
-    expect(fs.readdirSync(path.join(baseDir, TASKS_QUEUES_PENDING_DIR)).length).toBe(4);
 
-    let callCount = 0;
-    (mockSendFallbackResult as ReturnType<typeof vi.fn>).mockImplementation(async () => {
-      callCount++;
-      if (callCount === 1) {
-        throw new Error('notify-down');
-      }
-    });
-
-    // First overflow attempt: notification fails
     await (system as any)._enqueueAndDispatch({
       id: taskId,
       kind: 'tool',
@@ -513,25 +508,14 @@ describe('phase 887', () => {
       retryCount: 0,
     } as any);
 
-    // File remains in pending with terminalState='failed'
-    const pendingFile = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`);
-    expect(fs.existsSync(pendingFile)).toBe(true);
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(false);
-    const pendingContent = JSON.parse(fs.readFileSync(pendingFile, 'utf-8'));
-    expect(pendingContent.terminalState).toBe('failed');
-
-    const notifyFailedEvents = events.filter(
-      e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('context=cap_overflow_notify_failed')),
-    );
-    expect(notifyFailedEvents.length).toBe(1);
-
-    // Next dispatch cycle: _getPendingTasks retries notification
-    const pendingTasks = await (system as any)._getPendingTasks();
-    expect(pendingTasks.some((t: { id: string }) => t.id === taskId)).toBe(false);
-
-    expect(callCount).toBeGreaterThanOrEqual(2);
+    // The legacy sender is not the terminal gate: the v2 record and failed move
+    // are committed, and delivery is a separate retry obligation.
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(true);
-    expect(fs.existsSync(pendingFile)).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`))).toBe(false);
+    const envelope = JSON.parse(fs.readFileSync(
+      path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, taskId, 'result-envelope.json'), 'utf8',
+    ));
+    expect(envelope).toMatchObject({ terminal: 'failed', disposition: 'rejected' });
 
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });

@@ -27,6 +27,8 @@ import {
   type RunSubagentOptions,
 } from '../../src/core/subagent/index.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
+import { readTaskCompletionRecord } from '../../src/core/async-task-system/processed-result-store.js';
+import { scanDeliveryPackets } from '../../src/core/async-task-system/delivery-packet-store.js';
 import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
 import {
   LLM_WAIT_DEADLINE_FILE,
@@ -361,8 +363,14 @@ describe('Phase 2248 K execution delivery composition', () => {
 
     gate.release({ success: true, content: 'ATS gate really settled' });
     await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
-    expect(deliver).toHaveBeenCalledTimes(1);
+    // R1: the injected legacy sink is not the delivery path for a v2 task.
+    expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
+    expect(await readTaskCompletionRecord(fs, item.id)).toMatchObject({ terminal: 'failed' });
+    const packets = await scanDeliveryPackets(fs);
+    expect(packets.unknown).toEqual([]);
+    expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
+      .toHaveLength(1);
     expect(await fs.exists(`tasks/queues/results/${item.id}/execution/attempts/1/outcome.json`)).toBe(true);
     expect(gate.execute).toHaveBeenCalledTimes(1);
     await system.shutdown(1);

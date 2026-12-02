@@ -159,17 +159,22 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
     expect(sendFallback).not.toHaveBeenCalled();
   });
 
-  it('without the opt-in port the legacy pending-notification failure path is preserved', async () => {
+  it('without an explicitly injected port the default owner still commits before delivery', async () => {
     const sendFallback = vi.fn(async () => { throw new Error('legacy notify failure'); });
     const system = makeSystem({ sendFallbackResult: sendFallback });
     await system.initialize();
     const shortId = await system.schedule('subagent', payload('legacy cancel'));
 
     const outcome = await system.cancelDetailed(shortId);
-    expect(outcome.kind).toBe('pending_notification_failure');
-    const fullId = system.resolveFullTaskId(shortId);
-    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR, `${fullId}.json`))).toBe(true);
-    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`))).toBe(false);
-    expect(await readTaskCompletionRecord(nodeFs, fullId)).toBeUndefined();
+    expect(outcome.kind).toBe('cancelled');
+    const fullId = system.resolveFullTaskId(shortId)!;
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR, `${fullId}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`))).toBe(true);
+    expect(await readTaskCompletionRecord(nodeFs, fullId)).toMatchObject({
+      terminal: 'failed',
+      disposition: 'cancelled',
+      result: { content: CANCELLED_BEFORE_EXECUTION_TEXT },
+    });
+    expect(sendFallback).not.toHaveBeenCalled();
   });
 });
