@@ -37,7 +37,8 @@ import {
 } from '../../foundation/process-exec/index.js';
 import type { ProcessEvidence } from '../../foundation/process-exec/index.js';
 import {
-  SENT_MARKER,
+  hasConfirmedSentMarker,
+  persistSentMarker,
   sendResult as defaultSendResult,
   sendFallbackResult as defaultSendFallbackResult,
   sendToolResult as defaultSendToolResult,
@@ -570,7 +571,6 @@ export async function recoverMigratedToolTask(
   let recoveryExitRecord: MigratedExecResultRecord | undefined;
   let pidForAudit: number | undefined = task.migratedPid;
   const resultPath = `${resultDir}/result.txt`;
-  const sentMarkerPath = `${resultDir}/result.txt.sent`;
   const exitPath = `${resultDir}/exit.json`;
 
   // Checkpoint failure has failed-business intent but no delivery semantics.
@@ -584,7 +584,7 @@ export async function recoverMigratedToolTask(
   // crash-after-delivery idempotency without consulting stale process/exit data.
   let alreadySent = false;
   try {
-    alreadySent = await fs.exists(sentMarkerPath);
+    alreadySent = await hasConfirmedSentMarker(fs, task.id);
   } catch (err) {
     emitRecoveryFailed(auditWriter, {
       taskId: task.id,
@@ -812,7 +812,7 @@ export async function recoverMigratedToolTask(
       // Persist sent marker BEFORE moving to done. If the move fails, the marker
       // guarantees the next recovery will skip re-delivery and only retry the move.
       try {
-        await fs.writeAtomic(sentMarkerPath, '1');
+        await persistSentMarker(fs, task.id);
       } catch (err) {
         emitRecoveryFailed(auditWriter, {
           taskId: task.id,
@@ -1038,7 +1038,19 @@ async function _recoverSubAgentTask(
   const waitOutcome = await _recoverLLMWait(deps, filePath, task, resultDir);
   if (waitOutcome.handled) return waitOutcome.recovered;
 
-  const alreadySent = await deps.fs.exists(SENT_MARKER(task.id));
+  let alreadySent = false;
+  try {
+    alreadySent = await hasConfirmedSentMarker(deps.fs, task.id);
+  } catch (err) {
+    // A visible marker that cannot be confirmed authorizes nothing: do not read
+    // input, resend, re-process, or move. The marker stays for a later recovery.
+    emitRecoveryFailed(deps.auditWriter, {
+      taskId: task.id,
+      context: 'sent_marker_durability_failed',
+      error: formatErr(err),
+    });
+    return 0;
+  }
 
   if (alreadySent) {
     await _recoverAlreadySent(deps, filePath, task, store);
@@ -1504,16 +1516,18 @@ async function _recoverWithEnvelope(
   }
 
   const completeDelivery = async (): Promise<void> => {
-    // phase 789: defensive idempotent backup after direct or aggregated delivery.
+    // phase 789 / phase 2292 D: marker durability is the precondition for
+    // consuming the delivery fact. Hold running without touching the retry
+    // counter or moving terminal; never treat this as an inbox/delivery failure.
     try {
-      await fs.writeAtomic(SENT_MARKER(task.id), '1');
+      await persistSentMarker(fs, task.id);
     } catch (e) {
       emitRecoveryFailed(auditWriter, {
         taskId: task.id,
         context: 'sent_marker_persist_failed',
         error: formatErr(e),
       });
-      throw e;
+      return;
     }
     await fs.delete(retryPath).catch((err) => {
       if (!isFileNotFound(err)) {

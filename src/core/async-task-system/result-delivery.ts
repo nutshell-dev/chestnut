@@ -9,6 +9,10 @@ import {
   emitResultDeliveryEnsureDirFailed,
 } from './audit-emit.js';
 import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
+import {
+  confirmExistingRecordDurability,
+  requireDurableRecordWrite,
+} from './execution-durability.js';
 
 import type { SubAgentTask, ToolTask, FullTaskId, ShortTaskId, DeliverySink } from './types.js';
 import type { WriteInboxAsync, DeliveryEvidence } from './result-delivery-types.js';
@@ -22,6 +26,28 @@ import type { ResultDeliveryDeps, ProcessedTaskResult } from './result-delivery-
 export const SENT_MARKER = (taskId: TaskId): string =>
   `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/result.txt.sent`;
 
+/**
+ * Confirm an existing sent marker. Existence alone is not durability: the file
+ * and its parent directory must sync before recovery may consume the marker.
+ * ENOENT during confirmation is not a second "safe absence" — it throws.
+ */
+export async function hasConfirmedSentMarker(fs: FileSystem, taskId: TaskId): Promise<boolean> {
+  const markerPath = SENT_MARKER(taskId);
+  if (!(await fs.exists(markerPath))) return false;
+  confirmExistingRecordDurability(fs, { kind: 'sent_marker', path: markerPath });
+  return true;
+}
+
+/** Write the marker only when absent; an existing marker is confirmed, not rewritten. */
+export async function persistSentMarker(fs: FileSystem, taskId: TaskId): Promise<void> {
+  if (await hasConfirmedSentMarker(fs, taskId)) return;
+  const markerPath = SENT_MARKER(taskId);
+  requireDurableRecordWrite(
+    { kind: 'sent_marker', path: markerPath },
+    await fs.writeAtomic(markerPath, '1'),
+  );
+}
+
 async function writeSentMarker(
   fs: FileSystem,
   auditWriter: AuditLog,
@@ -29,7 +55,7 @@ async function writeSentMarker(
   shortId?: ShortTaskId,
 ): Promise<boolean> {
   try {
-    await fs.writeAtomic(SENT_MARKER(taskId), '1');
+    await persistSentMarker(fs, taskId);
     return true;
   } catch (markerErr) {
     // 不 throw：marker 写失败仅影响 future recovery 重发 → at-least-once 投递（≤ 10ms race window 已 design ratify ⚓ accepted-stable by phase 875、consumer 容忍重发、详 design/modules/l4_async_task_system.md §7.B B.sent-marker-residual-race-window）

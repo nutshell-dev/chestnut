@@ -16,7 +16,8 @@ export type ExecutionRecordKind =
   | 'resume_intent'
   | 'execution_link'
   | 'post_process_input'
-  | 'result_envelope';
+  | 'result_envelope'
+  | 'sent_marker';
 
 export interface ExecutionRecordLocation {
   readonly kind: ExecutionRecordKind;

@@ -206,7 +206,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         ensureDir: vi.fn().mockResolvedValue(undefined),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+        syncSync: vi.fn(),
       } as unknown as FileSystem;
 
       mockSendResult.mockRejectedValue(new Error('send failed'));
@@ -254,7 +255,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         }),
         delete: vi.fn().mockResolvedValue(undefined),
         ensureDir: vi.fn().mockResolvedValue(undefined),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+        syncSync: vi.fn(),
       } as unknown as FileSystem;
 
       mockSendResult.mockRejectedValue(new Error('send failed'));
@@ -479,7 +481,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         ensureDir: vi.fn().mockResolvedValue(undefined),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+        syncSync: vi.fn(),
       } as unknown as FileSystem;
 
       mockSendResult.mockRejectedValue(new Error('send failed'));
@@ -542,7 +545,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         ensureDir: vi.fn().mockResolvedValue(undefined),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+        syncSync: vi.fn(),
       } as unknown as FileSystem;
 
       mockSendResult.mockRejectedValue(new Error('send failed'));
@@ -586,7 +590,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         ensureDir: vi.fn().mockResolvedValue(undefined),
-        writeAtomic: vi.fn().mockResolvedValue(undefined),
+        writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+        syncSync: vi.fn(),
       } as unknown as FileSystem;
 
       mockSendResult.mockResolvedValue(undefined);
