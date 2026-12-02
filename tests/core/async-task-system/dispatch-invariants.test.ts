@@ -14,6 +14,7 @@ import * as path from 'path';
 import { readFileSync } from 'fs';
 import { fileURLToPath } from 'url';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { makeFullTaskId, deriveShortIdFromTaskId } from '../../../src/core/async-task-system/types.js';
@@ -96,7 +97,7 @@ describe('phase 878: schedule writeAtomic failure index consistency', () => {
       writeAtomic: vi.fn().mockRejectedValue(new Error('disk full')),
     } as unknown as FileSystem;
 
-    system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+    system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex,
       auditWriter: makeMockAudit(),
       ...makeTaskSystemDeps(),
@@ -180,7 +181,7 @@ describe('phase 871: move failure keeps running file', () => {
     const { audit, events } = makeMockAudit();
     auditEvents = events;
 
-    system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+    system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
       ...makeTaskSystemDeps(),
@@ -310,7 +311,7 @@ describe('phase 884: tool not found keeps running file', () => {
     const { audit, events } = makeMockAudit();
     auditEvents = events;
 
-    system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+    system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
       ...makeTaskSystemDeps(),
@@ -477,7 +478,7 @@ describe('shortIdIndexAuditWriter JSON serialization (phase 858)', () => {
       fsFactory: () => fs,
       shortIdIndex: makeMockShortIdIndex(),
     };
-    return new AsyncTaskSystem('/tmp', fs, options);
+    return new AsyncTaskSystem('/tmp', withQueueProtocol(fs), options);
   }
 
   it('serializes string/number/boolean with String() (no extra quotes)', () => {

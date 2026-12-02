@@ -122,8 +122,9 @@ function makeInMemoryFs(seed: Record<string, string> = {}): FileSystem {
       fileMap.set(p, content);
       const dir = p.slice(0, p.lastIndexOf('/'));
       updateList(dir);
-      return Promise.resolve(undefined);
+      return Promise.resolve({ kind: 'durable' });
     }),
+    syncSync: vi.fn(),
   } as unknown as FileSystem;
 }
 
@@ -222,7 +223,7 @@ describe('phase 906: cancel notification failure keeps task in pending', () => {
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  it('leaves pending task in place when sendFallbackResult rejects', async () => {
+  it('commits failed/cancelled even when the legacy fallback sender rejects', async () => {
     vi.mocked(sendFallbackResult).mockRejectedValue(new Error('notify failed'));
 
     const fullId = '550e8400-e29b-41d4-a716-446655440906';
@@ -249,22 +250,12 @@ describe('phase 906: cancel notification failure keeps task in pending', () => {
     await system.initialize();
     await system.cancel(shortId);
 
-    // Notification attempted but failed.
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-
-    // Pending file must NOT have been moved to failed.
-    expect(fs.move).not.toHaveBeenCalled();
-
-    // CANCELLED must NOT be emitted.
-    const cancelledEvents = auditEvents.filter(
-      (e) => e[0] === TASK_AUDIT_EVENTS.CANCELLED,
-    );
-    expect(cancelledEvents.length).toBe(0);
-
-    // Failure must be audited.
-    const notifyFailedEvents = auditEvents.filter(
-      (e) => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some((c) => typeof c === 'string' && c.includes('cancel_notify_failed')),
-    );
-    expect(notifyFailedEvents.length).toBe(1);
+    // The legacy sender is not called or used as the terminal gate.
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(fs.move).toHaveBeenCalled();
+    const envelope = JSON.parse(await fs.read(`tasks/queues/results/${fullId}/result-envelope.json`));
+    expect(envelope).toMatchObject({ terminal: 'failed', disposition: 'cancelled' });
+    const cancelledEvents = auditEvents.filter((e) => e[0] === TASK_AUDIT_EVENTS.CANCELLED);
+    expect(cancelledEvents.length).toBe(1);
   });
 });

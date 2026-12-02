@@ -10,6 +10,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { sendToolResult, sendFallbackResult, sendResult } from '../../../src/core/async-task-system/result-delivery.js';
 import { executeToolTask } from '../../../src/core/async-task-system/tool-executor.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -231,7 +232,7 @@ describe('phase881.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', makeMockFsForCancelMoveError('EACCES'), {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(makeMockFsForCancelMoveError('EACCES'), { stubMissingWriteAtomic: true }), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -257,7 +258,7 @@ describe('phase881.test.ts', () => {
       const { audit, events } = makeMockAudit();
       auditEvents = events;
 
-      system = new AsyncTaskSystem('/tmp/claw', makeMockFsForCancelMoveError('ENOENT'), {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(makeMockFsForCancelMoveError('ENOENT'), { stubMissingWriteAtomic: true }), {
         shortIdIndex: new InMemoryShortIdIndex(),
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -302,7 +303,7 @@ describe('phase881.test.ts', () => {
         }),
       } as unknown as FileSystem;
 
-      const system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      const system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex,
         auditWriter: audit,
         ...makeTaskSystemDeps(),
@@ -584,7 +585,7 @@ describe('phase882.test.ts', () => {
         }),
       } as unknown as FileSystem;
 
-      system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
         shortIdIndex,
         auditWriter: audit,
         ...makeTaskSystemDeps(),
