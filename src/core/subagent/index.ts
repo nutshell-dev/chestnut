@@ -119,3 +119,7 @@ export type { ResumeCursor, RecoveryCursorLoadResult, RecoveryCursorStrictLoad, 
 // phase 1789: agent turn 生命周期 wire 事件语义 owner（自 agent-executor 迁回）
 export { SUBAGENT_EVENTS } from './stream-events.js';
 export type { SubagentEvent } from './stream-events.js';
+
+// Phase 2296 Step J: read-only log owner entry.
+export { readSubagentLog } from './result-dir-query.js';
+export type { SubagentLogRead } from './result-dir-query.js';

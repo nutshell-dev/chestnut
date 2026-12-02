@@ -9,6 +9,7 @@
 import * as path from 'node:path';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
+import { isFileNotFound } from '../../foundation/fs/index.js';
 import { TASKS_SYNC_SUBAGENT_DIR, TASKS_SUBAGENTS_DIR, SUBAGENT_EXECUTION_DIR } from './constants.js';
 import { projectExecutionCorrelation, type SubagentExecutionCorrelation } from './execution-correlation.js';
 import {
@@ -130,5 +131,29 @@ export async function querySubagentExecution(
   } catch (error) {
     // silent: returned verbatim as an explicit corrupt observation for the caller.
     return corruptObservation(location, error);
+  }
+}
+
+// ─── Phase 2296 Step J: read-only SubAgent log owner entry ───────────────────
+export type SubagentLogRead =
+  | { readonly kind: 'found'; readonly text: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unknown'; readonly evidence: string };
+
+/**
+ * Read the owner's own daemon.log at an already validated execution location.
+ * Found includes empty content; only ENOENT is absent. Any other I/O failure is
+ * unknown and must not be reinterpreted as a result file by Memory.
+ */
+export async function readSubagentLog(
+  fs: Pick<FileSystem, 'read'>,
+  location: SubagentExecutionLocation,
+): Promise<SubagentLogRead> {
+  const logPath = path.join(location.resultDir, 'daemon.log');
+  try {
+    return { kind: 'found', text: await fs.read(logPath) };
+  } catch (error) {
+    if (isFileNotFound(error)) return { kind: 'absent' };
+    return { kind: 'unknown', evidence: `${logPath}: ${formatErr(error)}` };
   }
 }
