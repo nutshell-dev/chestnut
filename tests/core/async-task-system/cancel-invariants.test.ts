@@ -63,6 +63,11 @@ describe('phase 878: cancel pending move non-ENOENT failure', () => {
       ensureDir: vi.fn().mockResolvedValue(undefined),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
+      // Real FS semantics: a missing protocol marker is ENOENT, not a missing method.
+      read: vi.fn().mockImplementation((p: string) => {
+        const err = Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }) as NodeJS.ErrnoException;
+        return Promise.reject(err);
+      }),
       existsSync: vi.fn().mockReturnValue(false),
       listSync: vi.fn().mockReturnValue([]),
       exists: vi.fn().mockImplementation((path: string) => {
@@ -199,6 +204,11 @@ describe('phase 1011 D.3: cancel race lost to dispatch', () => {
       ensureDir: vi.fn().mockResolvedValue(undefined),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
+      // Real FS semantics: a missing protocol marker is ENOENT, not a missing method.
+      read: vi.fn().mockImplementation((p: string) => {
+        const err = Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' }) as NodeJS.ErrnoException;
+        return Promise.reject(err);
+      }),
       existsSync: vi.fn().mockReturnValue(false),
       listSync: vi.fn().mockReturnValue([]),
       exists: vi.fn().mockImplementation((path: string) => {
