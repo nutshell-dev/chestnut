@@ -11,6 +11,20 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { makeMockCreateSkillVersions } from '../helpers/skill-versions.js';
+import { createTempDir, cleanupTempDir } from '../utils/temp.js';
+import { prepareRetroInputForTest } from '../core/evolution-system/execution-input-fixture.js';
+import { isFileNotFound } from '../../src/foundation/fs/index.js';
+import { sha256Hex } from '../../src/foundation/node-utils/index.js';
+import {
+  CLAIMS_DIR,
+  READY_DIR,
+  DISPATCHING_DIR,
+  SUBMITTED_DIR,
+  RETIRED_DIR,
+  ORPHAN_OUTCOMES_DIR,
+} from '../../src/core/evolution-system/retrospective-store.js';
+import { RETRO_AUDIT_EVENTS } from '../../src/core/evolution-system/retro-audit-events.js';
+import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 
 // 重依赖延迟加载：collect 段不执行 assembly 大图顶层代码
 let assemble: typeof import('../../src/assembly/assemble.js').assemble;
@@ -295,7 +309,11 @@ vi.mock('../../src/foundation/monitor/monitor.js', () => ({
   }),
 }));
 
-vi.mock('../../src/foundation/tools/registry.js', () => ({
+vi.mock('../../src/foundation/tools/registry.js', async (importOriginal) => ({
+  // Phase 2291 Step C：真实 retro prepared 构造需要同模块的
+  // createCanonicalToolManifestFromDefinitions；整模块 mock 会把它抹掉，
+  // 使 scheduler 之前就失败。保留既有 registry 工厂覆盖，其余导出取真实值。
+  ...(await importOriginal<typeof import('../../src/foundation/tools/registry.js')>()),
   ToolRegistryImpl: vi.fn(function () {
     return {
       register: vi.fn(),
@@ -1106,4 +1124,574 @@ describe('phase1396-execution-recovery-wiring', () => {
       presentation: 'system',
     });
   });
+});
+
+/**
+ * Phase 2291 Step C：真实装配回调 → 真实 ContractObserver → 磁盘 state 的永久回归。
+ *
+ * 只隔离无关的模型/进程/定时器边界与只读 ContractSystem 数据；EvolutionSystem、
+ * RetrospectiveStore、NodeFileSystem、runContractObserver 均通过 importActual
+ * 接入真实源码，水位断言读取 motion 磁盘上的 contract-observer-state.json。
+ */
+describe('phase2291 — real assembly callback → observer durable delivery', () => {
+  let RealNodeFileSystem: typeof import('../../src/foundation/fs/node-fs.js').NodeFileSystem;
+  let RealEvolutionSystem: typeof import('../../src/core/evolution-system/system.js').EvolutionSystem;
+  let RealRetrospectiveStore: typeof import('../../src/core/evolution-system/retrospective-store.js').RetrospectiveStore;
+  let realRunContractObserver: typeof import('../../src/core/contract/jobs/contract-observer.js').runContractObserver;
+
+  beforeAll(async () => {
+    RealNodeFileSystem = (await vi.importActual<
+      typeof import('../../src/foundation/fs/node-fs.js')
+    >('../../src/foundation/fs/node-fs.js')).NodeFileSystem;
+    RealEvolutionSystem = (await vi.importActual<
+      typeof import('../../src/core/evolution-system/system.js')
+    >('../../src/core/evolution-system/system.js')).EvolutionSystem;
+    RealRetrospectiveStore = (await vi.importActual<
+      typeof import('../../src/core/evolution-system/retrospective-store.js')
+    >('../../src/core/evolution-system/retrospective-store.js')).RetrospectiveStore;
+    realRunContractObserver = (await vi.importActual<
+      typeof import('../../src/core/contract/jobs/contract-observer.js')
+    >('../../src/core/contract/jobs/contract-observer.js')).runContractObserver;
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockAuditWrite.mockClear();
+    mockSnapshot.init.mockResolvedValue({ ok: true });
+    mockSnapshot.commit.mockResolvedValue({ ok: true });
+    mockSnapshot.maintain.mockResolvedValue({ kind: 'completed' });
+    capturedContractObserverDeps = undefined;
+  });
+
+  const CLAW_A = 'claw-a';
+  const CLAW_B = 'claw-b';
+  // 本相位真实装配链自带临时磁盘/Observer 多实例，使用文件内命名预算而非裸数字。
+  const PHASE2291_CHAIN_TEST_TIMEOUT_MS = 60_000;
+
+  interface AuditEvent extends Array<unknown> {
+    0: string;
+  }
+
+  interface Chain {
+    root: string;
+    motionDir: string;
+    clawsDir: string;
+    parentFs: InstanceType<typeof RealNodeFileSystem>;
+    motionFs: InstanceType<typeof RealNodeFileSystem>;
+    events: AuditEvent[];
+    audit: { write: (type: string, ...cols: unknown[]) => void; preview: (v: string) => string; message: (v: string) => string; summary: (v: string) => string };
+    scheduled: any[];
+    scheduler: { schedulePrepared: ReturnType<typeof vi.fn> };
+    notified: any[];
+    clawIds: string[];
+    statePath: string;
+  }
+
+  function makeAuditFixture() {
+    const events: AuditEvent[] = [];
+    const audit = {
+      write: (type: string, ...cols: unknown[]) => { events.push([type, ...cols] as unknown as AuditEvent); },
+      preview: (value: string) => value,
+      message: (value: string) => value,
+      summary: (value: string) => value,
+    };
+    return { events, audit };
+  }
+
+  async function createChain(clawIds: string[] = [CLAW_A]): Promise<Chain> {
+    const root = await createTempDir('phase2291-chain-');
+    const motionDir = path.join(root, 'motion');
+    const clawsDir = path.join(root, 'claws');
+    const parentFs = new RealNodeFileSystem({ baseDir: root });
+    const motionFs = new RealNodeFileSystem({ baseDir: motionDir });
+    await parentFs.ensureDir('motion/status');
+    const { events, audit } = makeAuditFixture();
+    const scheduled: any[] = [];
+    const scheduler = {
+      schedulePrepared: vi.fn(async (_kind: string, prepared: any) => {
+        scheduled.push(prepared);
+        return { taskId: prepared.id, disposition: 'created' };
+      }),
+    };
+    const notified: any[] = [];
+    const statePath = path.join(motionDir, 'status/contract-observer-state.json');
+    return {
+      root, motionDir, clawsDir, parentFs, motionFs, events, audit,
+      scheduled, scheduler, notified, clawIds, statePath,
+    };
+  }
+
+  function cursorOf(contractId: string, completedAt: string) {
+    return { archivedAt: Date.parse(completedAt), lastContractId: contractId };
+  }
+
+  async function writeCompletedArchive(
+    chain: Chain,
+    clawId: string,
+    contractId: string,
+    completedAt: string,
+  ): Promise<void> {
+    const dir = `claws/${clawId}/contract/archive/completed/${contractId}`;
+    await chain.parentFs.ensureDir(dir);
+    await chain.parentFs.writeAtomic(`${dir}/progress.json`, JSON.stringify({
+      schema_version: 1,
+      contract_id: contractId,
+      status: 'completed',
+      subtasks: { s1: { status: 'completed', completed_at: completedAt } },
+    }));
+    await chain.parentFs.writeAtomic(
+      `${dir}/contract.yaml`,
+      `contract_id: ${contractId}\nintent: phase2291 assembly chain`,
+    );
+  }
+
+  function emptyState(): any {
+    return {
+      version: 7,
+      lastCheckTs: 0,
+      clawWatermarks: {},
+      bootstrapDone: true,
+      completedWatermarks: {},
+      cancelledWatermarks: {},
+      crashedWatermarks: {},
+      reportedCorrupted: {},
+      reportedActiveState: {},
+      retrospectiveWatermarks: {},
+    };
+  }
+
+  async function seedState(chain: Chain, state: any): Promise<void> {
+    await chain.parentFs.writeAtomic('motion/status/contract-observer-state.json', JSON.stringify(state));
+  }
+
+  async function readState(chain: Chain): Promise<any> {
+    return JSON.parse(await chain.parentFs.read('motion/status/contract-observer-state.json'));
+  }
+
+  function makeContext(chain: Chain, motionFs: InstanceType<typeof RealNodeFileSystem>) {
+    return {
+      motionFs,
+      motionBaseDir: chain.motionDir,
+      motionAudit: chain.audit,
+      clawsBaseDir: chain.clawsDir,
+      clawFsFactory: (dir: string) => new RealNodeFileSystem({ baseDir: dir }),
+      clawContractManagerFactory: async (clawDir: string) => {
+        const clawFs = new RealNodeFileSystem({ baseDir: clawDir });
+        return {
+          getProgress: async (contractId: string) => {
+            try {
+              return JSON.parse(await clawFs.read(`contract/archive/completed/${contractId}/progress.json`));
+            } catch (err) {
+              if (isFileNotFound(err)) return null;
+              throw err;
+            }
+          },
+          readContractYamlRaw: async (contractId: string) =>
+            clawFs.read(`contract/archive/completed/${contractId}/contract.yaml`),
+        };
+      },
+    };
+  }
+
+  function makeRealSystem(
+    chain: Chain,
+    motionFs: InstanceType<typeof RealNodeFileSystem>,
+    scheduler = chain.scheduler,
+  ) {
+    return new RealEvolutionSystem({
+      fs: motionFs,
+      audit: chain.audit as any,
+      taskSystem: scheduler as any,
+      prepareSubagentInput: prepareRetroInputForTest,
+      contractManager: {} as any,
+      skillVersions: { formatPublishedForContext: async () => 'No skills loaded' } as any,
+    });
+  }
+
+  async function assembleChain(
+    chain: Chain,
+    opts?: { motionFs?: InstanceType<typeof RealNodeFileSystem>; scheduler?: Chain['scheduler'] },
+  ): Promise<{ callback: (clawId: string, contractId: string) => Promise<void>; motionFs: InstanceType<typeof RealNodeFileSystem> }> {
+    const motionFs = opts?.motionFs ?? chain.motionFs;
+    const scheduler = opts?.scheduler ?? chain.scheduler;
+    const context = makeContext(chain, motionFs);
+    const factory = createEvolutionSystem as unknown as ReturnType<typeof vi.fn>;
+    factory.mockImplementationOnce(async (deps: any) => {
+      // 使用生产装配创建的同一个 motionReviewContext 身份，替换其资源为真实磁盘/只读数据。
+      Object.assign(deps.motionReviewContext, context);
+      return new RealEvolutionSystem({
+        ...deps,
+        fs: motionFs,
+        audit: chain.audit as any,
+        taskSystem: scheduler as any,
+        prepareSubagentInput: prepareRetroInputForTest,
+      });
+    });
+    mockAuditWrite.mockClear();
+    await assemble({
+      identity: 'motion',
+      clawId: 'motion',
+      clawDir: chain.motionDir,
+      globalConfig: buildTestGlobalConfig({
+        cron: { enabled: true, tick_interval_ms: 1000 },
+        watchdog: { disk_warning_mb: 500 },
+        motion: {
+          heartbeat_interval_ms: 5000,
+          max_steps: 30,
+          max_concurrent_tasks: 5,
+        },
+        tool_timeout_ms: 30000,
+      }),
+    }, undefined, { createSkillSystem: mockSkillFactory, createSkillVersions: mockCreateSkillVersions });
+    expect(capturedContractObserverDeps?.onCompletedContract).toBeDefined();
+    return { callback: capturedContractObserverDeps.onCompletedContract, motionFs };
+  }
+
+  async function runObserverTick(
+    chain: Chain,
+    onCompletedContract?: (clawId: string, contractId: string) => Promise<void>,
+    observerFs?: InstanceType<typeof RealNodeFileSystem>,
+  ): Promise<void> {
+    await realRunContractObserver({
+      clawTopology: {
+        enumerate: () => chain.clawIds,
+        resolve: (clawId: any) => ({ kind: 'local' as const, clawDir: path.join(chain.clawsDir, String(clawId)) }),
+      } as any,
+      motionDir: chain.motionDir,
+      fs: observerFs ?? chain.parentFs,
+      motionAudit: chain.audit as any,
+      notifyMotion: async (message: any) => { chain.notified.push(message); },
+      onCompletedContract,
+    });
+  }
+
+  function handlerFailures(): any[][] {
+    return mockAuditWrite.mock.calls.filter(
+      (call: any[]) => call[0] === CONTRACT_AUDIT_EVENTS.CONTRACT_COMPLETED_HANDLER_FAILED,
+    );
+  }
+
+  function retroTriggered(): any[][] {
+    return mockAuditWrite.mock.calls.filter(
+      (call: any[]) => call[0] === RETRO_AUDIT_EVENTS.RETRO_TRIGGERED,
+    );
+  }
+
+  function contractRefOf(prepared: any): string | undefined {
+    return prepared?.payload?.correlation?.ref;
+  }
+
+  it('C01 unconfirmed ensure failure blocks retro/total watermarks; fresh assembly retries only retro', async () => {
+    const chain = await createChain();
+    let ensureSpy: any;
+    try {
+      const completedAt = '2026-12-01T00:00:00.000Z';
+      await writeCompletedArchive(chain, CLAW_A, 'c1', completedAt);
+      await seedState(chain, emptyState());
+
+      const first = await assembleChain(chain);
+      const fault = Object.assign(new Error('injected C01 ensure EACCES'), { code: 'EACCES' });
+      let failEnsureDir = true;
+      const originalEnsureDir = first.motionFs.ensureDir.bind(first.motionFs);
+      ensureSpy = vi.spyOn(first.motionFs, 'ensureDir').mockImplementation(async (p: string) => {
+        if (failEnsureDir) throw fault;
+        return originalEnsureDir(p);
+      });
+
+      await runObserverTick(chain, first.callback);
+
+      const state1 = await readState(chain);
+      expect(state1.retrospectiveWatermarks[CLAW_A]).toBeUndefined();
+      expect(state1.clawWatermarks[CLAW_A]).toBeUndefined();
+      expect(state1.completedWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(await chain.motionFs.exists(`${READY_DIR}/c1.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${DISPATCHING_DIR}/c1.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c1.json`)).toBe(false);
+      expect(chain.scheduled).toHaveLength(0);
+
+      // 原 owner audit 保留 code/message；Assembly 与 Observer 各有一条失败审计。
+      const ownerFailure = chain.events.find(event => event[0] === RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED);
+      expect(ownerFailure).toBeDefined();
+      expect(ownerFailure).toEqual(expect.arrayContaining([
+        'state=observe',
+        expect.stringContaining('[EACCES]'),
+        expect.stringContaining('injected C01 ensure EACCES'),
+      ]));
+      expect(handlerFailures()).toHaveLength(1);
+      expect(handlerFailures()[0]).toEqual(expect.arrayContaining([
+        'contractId=c1',
+        expect.stringContaining('[EACCES]'),
+      ]));
+      expect(chain.events.some(event => event[0] === 'contract_observer_event_failed' &&
+        event.some(col => typeof col === 'string' && col.includes('retro_callback_failed')))).toBe(true);
+      expect(retroTriggered()).toHaveLength(0);
+      // Motion 通知成功并独立推进 completed 水位，但不得重发。
+      expect(chain.notified).toHaveLength(1);
+
+      failEnsureDir = false;
+      ensureSpy.mockRestore();
+      ensureSpy = undefined;
+
+      // 新 NodeFileSystem/System/装配回调读同一磁盘 state，不复制内存游标。
+      const secondMotionFs = new RealNodeFileSystem({ baseDir: chain.motionDir });
+      const second = await assembleChain(chain, { motionFs: secondMotionFs });
+      await runObserverTick(chain, second.callback, new RealNodeFileSystem({ baseDir: chain.root }));
+
+      const state2 = await readState(chain);
+      expect(state2.retrospectiveWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(state2.clawWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(chain.notified).toHaveLength(1);
+      const submitted = JSON.parse(await chain.motionFs.read(`${SUBMITTED_DIR}/c1.json`));
+      expect(submitted.contract_id).toBe('c1');
+      expect(submitted.task_id).toBe(chain.scheduled[0].id);
+      // 第二 tick 只补 retro：成功通知不重发，也不再产生 handler 失败。
+      expect(retroTriggered()).toHaveLength(1);
+      expect(retroTriggered()[0]).toEqual(expect.arrayContaining([
+        'contractId=c1',
+        'status=submitted',
+      ]));
+      expect(handlerFailures()).toHaveLength(0);
+    } finally {
+      ensureSpy?.mockRestore();
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+
+  it('C02 keeps per-claw continuous prefix, isolates other claws and retries only unreceived items', async () => {
+    const chain = await createChain([CLAW_A, CLAW_B]);
+    let writeSpy: any;
+    try {
+      const a1At = '2026-12-01T00:00:01.000Z';
+      const a2At = '2026-12-01T00:00:02.000Z';
+      const a3At = '2026-12-01T00:00:03.000Z';
+      const b1At = '2026-12-01T00:00:01.500Z';
+      await writeCompletedArchive(chain, CLAW_A, 'a1', a1At);
+      await writeCompletedArchive(chain, CLAW_A, 'a2', a2At);
+      await writeCompletedArchive(chain, CLAW_A, 'a3', a3At);
+      await writeCompletedArchive(chain, CLAW_B, 'b1', b1At);
+      await seedState(chain, emptyState());
+
+      const first = await assembleChain(chain);
+      const fault = Object.assign(new Error('injected C02 a2 ready EACCES'), { code: 'EACCES' });
+      const a2Ready = `${READY_DIR}/a2.json`;
+      let failA2 = true;
+      const originalWriteExclusive = first.motionFs.writeExclusive.bind(first.motionFs);
+      writeSpy = vi.spyOn(first.motionFs, 'writeExclusive').mockImplementation(async (p: string, content: string) => {
+        if (failA2 && p === a2Ready) throw fault;
+        return originalWriteExclusive(p, content);
+      });
+
+      await runObserverTick(chain, first.callback);
+
+      const state1 = await readState(chain);
+      // claw-a 只推进到 a1 的连续成功前缀；a2 失败后 a3 本 tick 不交付。
+      expect(state1.retrospectiveWatermarks[CLAW_A]).toEqual(cursorOf('a1', a1At));
+      expect(state1.clawWatermarks[CLAW_A]).toEqual(cursorOf('a1', a1At));
+      // claw-b 独立推进到 b1。
+      expect(state1.retrospectiveWatermarks[CLAW_B]).toEqual(cursorOf('b1', b1At));
+      expect(state1.clawWatermarks[CLAW_B]).toEqual(cursorOf('b1', b1At));
+      // Motion 通知是另一消费者，仍推进到 a3/b1。
+      expect(state1.completedWatermarks[CLAW_A]).toEqual(cursorOf('a3', a3At));
+      expect(state1.completedWatermarks[CLAW_B]).toEqual(cursorOf('b1', b1At));
+      expect(chain.scheduled.map(contractRefOf)).toEqual(['a1', 'b1']);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/a1.json`)).toBe(true);
+      // a2 的首次 ready row 写入失败：只有已持久化的 claim，没有 row、没有提交。
+      expect(await chain.motionFs.exists(`${CLAIMS_DIR}/a2.json`)).toBe(true);
+      expect(await chain.motionFs.exists(`${READY_DIR}/a2.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/a2.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${READY_DIR}/a3.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/a3.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/b1.json`)).toBe(true);
+      expect(chain.notified).toHaveLength(1);
+
+      failA2 = false;
+      writeSpy.mockRestore();
+      writeSpy = undefined;
+
+      const secondMotionFs = new RealNodeFileSystem({ baseDir: chain.motionDir });
+      const second = await assembleChain(chain, { motionFs: secondMotionFs });
+      await runObserverTick(chain, second.callback, new RealNodeFileSystem({ baseDir: chain.root }));
+
+      const state2 = await readState(chain);
+      expect(state2.retrospectiveWatermarks[CLAW_A]).toEqual(cursorOf('a3', a3At));
+      expect(state2.clawWatermarks[CLAW_A]).toEqual(cursorOf('a3', a3At));
+      expect(state2.retrospectiveWatermarks[CLAW_B]).toEqual(cursorOf('b1', b1At));
+      expect(state2.clawWatermarks[CLAW_B]).toEqual(cursorOf('b1', b1At));
+      expect(chain.notified).toHaveLength(1);
+      // 只补 a2/a3；a1、b1 已接收不重复派发。
+      expect(chain.scheduled.map(contractRefOf)).toEqual(['a1', 'b1', 'a2', 'a3']);
+      for (const id of ['a1', 'a2', 'a3', 'b1']) {
+        expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/${id}.json`)).toBe(true);
+      }
+    } finally {
+      writeSpy?.mockRestore();
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+
+  it('C02 all-retro-failure tick rejects without overwriting the prior state bytes', async () => {
+    const chain = await createChain();
+    let ensureSpy: any;
+    try {
+      const completedAt = '2026-12-01T00:00:00.000Z';
+      await writeCompletedArchive(chain, CLAW_A, 'c1', completedAt);
+      const seeded = emptyState();
+      // 预种 completed 水位隔离 Motion 通知，只剩唯一的 retro 消费者。
+      seeded.lastCheckTs = 123;
+      seeded.completedWatermarks[CLAW_A] = cursorOf('c1', completedAt);
+      await seedState(chain, seeded);
+      const before = await chain.parentFs.read('motion/status/contract-observer-state.json');
+
+      const assembled = await assembleChain(chain);
+      const fault = Object.assign(new Error('injected C02 all-failure EACCES'), { code: 'EACCES' });
+      ensureSpy = vi.spyOn(assembled.motionFs, 'ensureDir').mockImplementation(async () => { throw fault; });
+
+      await expect(runObserverTick(chain, assembled.callback)).rejects.toBe(fault);
+
+      expect(chain.notified).toHaveLength(0);
+      expect(await chain.parentFs.read('motion/status/contract-observer-state.json')).toBe(before);
+      expect(await chain.motionFs.exists(`${READY_DIR}/c1.json`)).toBe(false);
+      expect(chain.scheduled).toHaveLength(0);
+    } finally {
+      ensureSpy?.mockRestore();
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+
+  it('C03 accepted dispatch failure advances watermarks, next contract continues, archived row retires once', async () => {
+    const chain = await createChain();
+    try {
+      const c1At = '2026-12-01T00:00:01.000Z';
+      const c2At = '2026-12-01T00:00:02.000Z';
+      await writeCompletedArchive(chain, CLAW_A, 'c1', c1At);
+      await writeCompletedArchive(chain, CLAW_A, 'c2', c2At);
+      await seedState(chain, emptyState());
+
+      const schedulerFault = new Error('injected C03 scheduler failure');
+      let failContract: string | undefined = 'c1';
+      const scheduler = {
+        schedulePrepared: vi.fn(async (_kind: string, prepared: any) => {
+          chain.scheduled.push(prepared);
+          if (contractRefOf(prepared) === failContract) {
+            failContract = undefined;
+            throw schedulerFault;
+          }
+          return { taskId: prepared.id, disposition: 'created' };
+        }),
+      };
+      const assembled = await assembleChain(chain, { scheduler });
+      await runObserverTick(chain, assembled.callback);
+
+      const state1 = await readState(chain);
+      // 已接收 = retro/总水位可越过 c1，并继续 c2。
+      expect(state1.retrospectiveWatermarks[CLAW_A]).toEqual(cursorOf('c2', c2At));
+      expect(state1.clawWatermarks[CLAW_A]).toEqual(cursorOf('c2', c2At));
+      const c1Row = await chain.motionFs.read(`${DISPATCHING_DIR}/c1.json`);
+      const c1TaskId = JSON.parse(c1Row).task_id;
+      const store = new RealRetrospectiveStore({ fs: chain.motionFs, audit: chain.audit as any });
+      const c1Item = await store.readDispatching('c1' as any);
+      expect(c1Item).not.toBeNull();
+      expect(c1Item!.task_id).toBe(c1TaskId);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c1.json`)).toBe(false);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c2.json`)).toBe(true);
+      // 明确 accepted 审计，不伪称提交成功。
+      expect(retroTriggered()).toHaveLength(2);
+      expect(retroTriggered()).toContainEqual(expect.arrayContaining(['contractId=c1', 'status=accepted_for_recovery']));
+      expect(retroTriggered()).toContainEqual(expect.arrayContaining(['contractId=c2', 'status=submitted']));
+      expect(chain.events).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
+        'contractId=c1',
+        'state=dispatching',
+        expect.stringContaining('injected C03 scheduler failure'),
+      ]));
+
+      // 两次新实例启动恢复：第一次按 2185 生命周期 retire；第二次无重复迁移。
+      const recoveredFs1 = new RealNodeFileSystem({ baseDir: chain.motionDir });
+      const system1 = makeRealSystem(chain, recoveredFs1, scheduler);
+      const recovery1 = await system1.recoverRetrospectives(makeContext(chain, recoveredFs1) as any);
+      expect(recovery1).toEqual({ failed: 0, recovered: 0, driven: 0, retired: 1 });
+      expect(await recoveredFs1.exists(`${DISPATCHING_DIR}/c1.json`)).toBe(false);
+      const retiredBytes = await chain.motionFs.read(`${RETIRED_DIR}/c1.json`);
+      expect(retiredBytes).toBe(c1Row);
+      const outcomeBytes = await chain.motionFs.read(`${ORPHAN_OUTCOMES_DIR}/c1.json`);
+      const outcome = JSON.parse(outcomeBytes);
+      expect(outcome).toMatchObject({
+        schema_version: 1,
+        outcome: 'retired_archived',
+        contract_id: 'c1',
+        task_id: c1TaskId,
+        dispatching_sha256: sha256Hex(c1Row),
+        dispatching_bytes: c1Row,
+      });
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c1.json`)).toBe(false);
+
+      const recoveredFs2 = new RealNodeFileSystem({ baseDir: chain.motionDir });
+      const system2 = makeRealSystem(chain, recoveredFs2, scheduler);
+      const recovery2 = await system2.recoverRetrospectives(makeContext(chain, recoveredFs2) as any);
+      expect(recovery2).toEqual({ failed: 0, recovered: 0, driven: 0, retired: 0 });
+      expect(await chain.motionFs.read(`${RETIRED_DIR}/c1.json`)).toBe(retiredBytes);
+      expect(await chain.motionFs.read(`${ORPHAN_OUTCOMES_DIR}/c1.json`)).toBe(outcomeBytes);
+      // c1 只被调度一次，未因归档恢复被伪称重派成功。
+      expect(chain.scheduled.filter(prepared => contractRefOf(prepared) === 'c1')).toHaveLength(1);
+    } finally {
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+
+  it('C04 v6 migration does not replay archived history through the real callback', async () => {
+    const chain = await createChain();
+    try {
+      const completedAt = '2026-12-01T00:00:00.000Z';
+      await writeCompletedArchive(chain, CLAW_A, 'c1', completedAt);
+      const v6 = {
+        version: 6,
+        lastCheckTs: 50,
+        clawWatermarks: { [CLAW_A]: cursorOf('c1', completedAt) },
+        bootstrapDone: true,
+        completedWatermarks: { [CLAW_A]: cursorOf('c1', completedAt) },
+        cancelledWatermarks: {},
+        crashedWatermarks: {},
+        reportedCorrupted: {},
+        reportedActiveState: {},
+      };
+      await seedState(chain, v6);
+
+      const assembled = await assembleChain(chain);
+      await runObserverTick(chain, assembled.callback);
+
+      expect(chain.scheduled).toHaveLength(0);
+      expect(chain.notified).toHaveLength(0);
+      expect(retroTriggered()).toHaveLength(0);
+      expect(handlerFailures()).toHaveLength(0);
+      const state = await readState(chain);
+      expect(state.version).toBe(7);
+      expect(state.retrospectiveWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c1.json`)).toBe(false);
+    } finally {
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+
+  it('C04 no retrospective consumer keeps the existing observer watermark semantics', async () => {
+    const chain = await createChain();
+    try {
+      const completedAt = '2026-12-01T00:00:00.000Z';
+      await writeCompletedArchive(chain, CLAW_A, 'c1', completedAt);
+      await seedState(chain, emptyState());
+
+      const assembled = await assembleChain(chain);
+      await runObserverTick(chain, undefined);
+
+      const state = await readState(chain);
+      expect(state.retrospectiveWatermarks[CLAW_A]).toBeUndefined();
+      expect(state.clawWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(state.completedWatermarks[CLAW_A]).toEqual(cursorOf('c1', completedAt));
+      expect(chain.notified).toHaveLength(1);
+      expect(chain.scheduled).toHaveLength(0);
+      expect(await chain.motionFs.exists(`${SUBMITTED_DIR}/c1.json`)).toBe(false);
+      expect(assembled.callback).toEqual(expect.any(Function));
+    } finally {
+      await cleanupTempDir(chain.root);
+    }
+  }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
 });
