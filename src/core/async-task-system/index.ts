@@ -151,6 +151,19 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step F: producer-side v2 completion adapters (opt-in until activation).
+export {
+  createUnifiedCompletionPort,
+  toolResultToCompletion,
+  thrownExecutionToCompletion,
+  processedToCompletion,
+  subagentTerminalOptions,
+} from './unified-producer.js';
+export type {
+  UnifiedCompletionPort,
+  UnifiedCompletionPortDeps,
+} from './unified-producer.js';
+
 // Phase 2296 Step E: delivery driver and durable attempt/submission records.
 export { DeliveryDriver, createDeliveryDriver } from './delivery-driver.js';
 export type {
