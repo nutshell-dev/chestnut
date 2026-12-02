@@ -6,7 +6,7 @@ import type { ProgressData } from '../contract/index.js';
 import { runDeepDream } from './deep-dream.js';
 import type { DeepDreamOptions } from './deep-dream.js';
 import { runRandomDream } from './random-dream.js';
-import type { PrepareRandomDreamInput, RandomDreamOptions } from './random-dream.js';
+import type { PrepareRandomDreamInput, RandomDreamOptions, RandomDreamCompletionGate } from './random-dream.js';
 import type { ContractId } from '../contract/index.js';
 import type { RandomDreamNotifyMotionFn } from './random-dream.js';
 import type { DeepDreamNotifyClawFn } from './deep-dream.js';
@@ -39,6 +39,8 @@ interface MemorySystemOptions {
   runDeepDream?: (opts: DeepDreamOptions) => Promise<void>;
   /** phase 1031: random-dream factory DI seam — tests inject mock, production defaults to real runRandomDream */
   runRandomDream?: (opts: RandomDreamOptions) => Promise<void>;
+  /** Phase 2296 Step J: ATS completion + SubAgent log owner capabilities. */
+  completionGate?: RandomDreamCompletionGate;
 }
 
 export class MemorySystem {
@@ -74,6 +76,7 @@ export class MemorySystem {
       notifyMotion: this.opts.notifyMotion,
       signal: opts?.signal,
       getContractProgress: this.opts.getContractProgress,
+      completionGate: this.opts.completionGate,
     });
   }
 }
