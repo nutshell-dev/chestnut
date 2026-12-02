@@ -76,3 +76,108 @@ export function resolveTaskResultDir(
   const rel = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}`;
   return fs.existsSync(rel) ? rel : null;
 }
+
+// ─── Phase 2296 Step J: read-only completion query (ATS owner) ────────────────
+import { readTaskCompletionRecord, type TaskCompletionRecord } from './processed-result-store.js';
+import { scanDeliveryPackets } from './delivery-packet-store.js';
+import { readDeliverySubmission } from './delivery-attempt-store.js';
+
+export type TaskCompletionDeliveryState =
+  | 'foreground'
+  | 'pending'
+  | 'submitted'
+  | 'historical_unknown'
+  | 'unknown';
+
+export type TaskCompletionRead =
+  | { readonly kind: 'not_found' }
+  | { readonly kind: 'active'; readonly queue: 'pending' | 'running'; readonly evidence?: unknown }
+  | {
+      readonly kind: 'terminal';
+      readonly queue: 'done' | 'failed';
+      readonly record?: TaskCompletionRecord;
+      readonly delivery: TaskCompletionDeliveryState;
+      readonly packetId?: string;
+      readonly evidence?: unknown;
+    }
+  | { readonly kind: 'unknown'; readonly observedQueue?: string; readonly evidence: unknown };
+
+export interface TaskCompletionReader {
+  read(fullId: string): Promise<TaskCompletionRead>;
+}
+
+async function locate(taskId: string, fs: Pick<FileSystem, 'exists'>): Promise<{ queue: 'pending' | 'running' | 'done' | 'failed'; path: string }[]> {
+  const present: Array<{ queue: 'pending' | 'running' | 'done' | 'failed'; path: string }> = [];
+  for (const [queue, dir] of [
+    ['pending', TASKS_QUEUES_PENDING_DIR],
+    ['running', TASKS_QUEUES_RUNNING_DIR],
+    ['done', TASKS_QUEUES_DONE_DIR],
+    ['failed', TASKS_QUEUES_FAILED_DIR],
+  ] as const) {
+    const path = `${dir}/${taskId}.json`;
+    if (await fs.exists(path)) present.push({ queue, path });
+  }
+  return present;
+}
+
+/**
+ * Pure read: no fsync, migration, dispatch or delivery. A record's presence is
+ * not treated as a terminal directory; both facts are combined. Directory races
+ * are retried three times before returning unknown with evidence.
+ */
+export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader {
+  return {
+    async read(fullId) {
+      let present = await locate(fullId, fs);
+      for (let attempt = 0; attempt < 2 && present.length > 1; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+        present = await locate(fullId, fs);
+      }
+      if (present.length > 1) {
+        return { kind: 'unknown', observedQueue: present.map(p => p.queue).join(','), evidence: present };
+      }
+      if (present.length === 0) return { kind: 'not_found' };
+      const current = present[0];
+      if (current.queue === 'pending' || current.queue === 'running') {
+        return { kind: 'active', queue: current.queue };
+      }
+
+      let record: TaskCompletionRecord | undefined;
+      try {
+        record = await readTaskCompletionRecord(fs, fullId);
+      } catch (error) {
+        // silent: the original read error is returned as typed unknown evidence.
+        return { kind: 'unknown', observedQueue: current.queue, evidence: error };
+      }
+      if (record === undefined) {
+        // Old terminal history without a v2 record: readable but delivery intent
+        // is unknown; it is never auto-resent by the query.
+        return { kind: 'terminal', queue: current.queue, delivery: 'historical_unknown' };
+      }
+
+      const deliveryMode = record.delivery;
+      if (deliveryMode === 'foreground') {
+        return { kind: 'terminal', queue: current.queue, record, delivery: 'foreground' };
+      }
+      try {
+        const scan = await scanDeliveryPackets(fs);
+        const packet = scan.packets.find(p => p.members.some(m => m.taskId === record!.taskId));
+        if (packet === undefined) {
+          return { kind: 'terminal', queue: current.queue, record, delivery: 'pending' };
+        }
+        const submission = await readDeliverySubmission(fs, packet.packetId);
+        return {
+          kind: 'terminal',
+          queue: current.queue,
+          record,
+          delivery: submission.kind === 'found' ? 'submitted' : 'pending',
+          packetId: packet.packetId,
+          ...(submission.kind === 'unknown' ? { evidence: submission } : {}),
+        };
+      } catch (error) {
+        // silent: the original delivery-query error is returned as evidence.
+        return { kind: 'terminal', queue: current.queue, record, delivery: 'unknown', evidence: error };
+      }
+    },
+  };
+}

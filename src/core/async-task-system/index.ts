@@ -148,7 +148,8 @@ export { readTaskQueueCounts } from './task-queue-snapshot.js';
 export type { TaskQueueCounts } from './task-queue-snapshot.js';
 
 // phase 1872 Step D: task 单条只读查询（assembly-async-task-storage-bypass 收口）
-export { loadSubAgentTask } from './task-query.js';
+export { loadSubAgentTask, createTaskCompletionReader } from './task-query.js';
+export type { TaskCompletionRead, TaskCompletionReader, TaskCompletionDeliveryState } from './task-query.js';
 // phase 1879 Step C: task result 目录存在性查询（results 命名空间布局归 owner）
 export { resolveTaskResultDir } from './task-query.js';
 
