@@ -6,6 +6,7 @@ import {
   MISC_COMMAND_CATALOG,
   MOTION_COMMAND_CATALOG,
   SUBAGENT_COMMAND_CATALOG,
+  TASK_COMMAND_CATALOG,
 } from '../../../src/cli-protocol/index.js';
 import { MOTION_CLI_COMMAND_REGISTRY } from '../../../src/cli/motion-cli-command-registry.js';
 
@@ -72,6 +73,7 @@ describe('Motion access architecture boundary', () => {
       ...CONTRACT_COMMAND_CATALOG.map((spec) => ({ ...spec, id: `contract/${spec.id}` })),
       ...MISC_COMMAND_CATALOG,
       ...SUBAGENT_COMMAND_CATALOG,
+      ...TASK_COMMAND_CATALOG,
     ].filter((spec) => spec.options?.some((option) => option.flag.includes('--claw')))
       .map((spec) => spec.id);
     expect(targetIds.length).toBeGreaterThan(0);

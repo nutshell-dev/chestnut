@@ -148,8 +148,27 @@ export { readTaskQueueCounts } from './task-queue-snapshot.js';
 export type { TaskQueueCounts } from './task-queue-snapshot.js';
 
 // phase 1872 Step D: task 单条只读查询（assembly-async-task-storage-bypass 收口）
-export { loadSubAgentTask, createTaskCompletionReader } from './task-query.js';
-export type { TaskCompletionRead, TaskCompletionReader, TaskCompletionDeliveryState } from './task-query.js';
+// Phase 2296 Step K: owner-only list/query view for the CLI; never reads private
+// queue schema outside ATS.
+export {
+  loadSubAgentTask,
+  createTaskCompletionReader,
+  queryTaskCompletion,
+  listTaskCompletions,
+  resolveFullTaskIdForQuery,
+} from './task-query.js';
+export type {
+  TaskCompletionRead,
+  TaskCompletionReader,
+  TaskCompletionDeliveryState,
+  TaskCompletionView,
+  TaskCompletionList,
+  TaskCompletionListError,
+  TaskCompletionViewQueueState,
+  TaskCompletionResultState,
+  TaskCompletionAttemptView,
+  TaskCompletionHistoryEntry,
+} from './task-query.js';
 // phase 1879 Step C: task result 目录存在性查询（results 命名空间布局归 owner）
 export { resolveTaskResultDir } from './task-query.js';
 

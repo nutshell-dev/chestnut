@@ -6,6 +6,9 @@
 
 import type { CommandShapeSpec } from './command-shape.js';
 
+/** Shared with the task family catalog so the top-level summary has one literal. */
+export const TASK_GROUP_SUMMARY = 'Inspect async task execution and result delivery';
+
 export const ROOT_COMMAND_CATALOG = [
   { id: 'stop', summary: 'Stop all chestnut processes (watchdog → motion → claws)' },
   { id: 'status', summary: 'Show status of all chestnut processes' },
@@ -24,6 +27,8 @@ export const ROOT_COMMAND_CATALOG = [
     ],
   },
   { id: 'init', summary: 'Initialize chestnut workspace' },
+  // Phase 2296 Step K: task family（只读执行/投递查询）
+  { id: 'task', summary: TASK_GROUP_SUMMARY },
 ] as const satisfies readonly CommandShapeSpec[];
 
 export type RootCommandId = typeof ROOT_COMMAND_CATALOG[number]['id'];

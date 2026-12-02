@@ -62,13 +62,15 @@ function toolTask(overrides: Partial<ToolTask> = {}): ToolTask {
   };
 }
 
+const PRODUCER_TIMEOUT_MS = 10_000;
+
 function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
   return {
     kind: 'subagent',
     id: makeFullTaskId(SUB_ID),
     shortId: makeShortTaskId(SUB_ID.slice(0, 8)),
     intent: 'producer test',
-    timeoutMs: 10_000,
+    timeoutMs: PRODUCER_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     createdAt: '2026-12-02T00:00:00.000Z',
     postProcessor: 'gate',

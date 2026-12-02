@@ -65,6 +65,10 @@ const CLAW_OPTION_ENTRIES: readonly RegistryEntry[] = [
   { path: 'subagent/list', operation: 'read', commandName: 'subagent/list' },
   { path: 'subagent/steps', operation: 'read', commandName: 'subagent/steps' },
   { path: 'subagent/step', operation: 'read', commandName: 'subagent/step' },
+  // Phase 2296 Step K: task execution/delivery query is read-only for any claw,
+  // including Motion (registered so the guard never silently falls through).
+  { path: 'task/status', operation: 'read', commandName: 'task/status' },
+  { path: 'task/deliveries', operation: 'read', commandName: 'task/deliveries' },
   { path: 'skill/install', operation: 'configure', commandName: 'skill/install' },
   { path: 'skill/list', operation: 'read', commandName: 'skill/list' },
 ];

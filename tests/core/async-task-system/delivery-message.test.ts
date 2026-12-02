@@ -47,13 +47,15 @@ function toolTask(overrides: Partial<ToolTask> = {}): ToolTask {
   };
 }
 
+const MEASURED_EXEC_TIMEOUT_MS = 1_000;
+
 function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
   return {
     kind: 'subagent',
     id: makeFullTaskId(ID),
     shortId: makeShortTaskId(ID.slice(0, 8)),
     intent: 'test',
-    timeoutMs: 1_000,
+    timeoutMs: MEASURED_EXEC_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     createdAt: '2026-12-02T00:00:00.000Z',
     completionProtocol: 2,
