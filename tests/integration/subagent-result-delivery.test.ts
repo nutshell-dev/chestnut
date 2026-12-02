@@ -250,6 +250,9 @@ function makeRecoveryRoot(fixture: InheritedAccessFixture, label: string): strin
   for (const dir of ['running', 'pending', 'failed', 'done', 'results']) {
     mkdirSync(path.join(root, 'tasks', 'queues', dir), { recursive: true });
   }
+  // A claw root has the Messaging inbox layout even before the first delivery;
+  // recovery's "no new message" assertions need an observable empty directory.
+  mkdirSync(path.join(root, 'inbox', 'pending'), { recursive: true });
   return root;
 }
 

@@ -430,13 +430,15 @@ describe('phase881.test.ts', () => {
       const operationLog: Array<{ op: string; path: string }> = [];
       const mockFs: FileSystem = {
         ensureDir: vi.fn().mockResolvedValue(undefined),
+        exists: vi.fn().mockResolvedValue(false),
+        syncSync: vi.fn(),
         delete: vi.fn().mockImplementation((path: string) => {
           operationLog.push({ op: 'delete', path });
           return Promise.resolve(undefined);
         }),
         writeAtomic: vi.fn().mockImplementation((path: string, content: string) => {
           operationLog.push({ op: 'writeAtomic', path });
-          return Promise.resolve(undefined);
+          return Promise.resolve({ kind: 'durable' });
         }),
       } as unknown as FileSystem;
 
@@ -504,6 +506,8 @@ describe('phase882.test.ts', () => {
       const writtenPaths: string[] = [];
       const mockFs: FileSystem = {
         ensureDir: vi.fn().mockResolvedValue(undefined),
+        exists: vi.fn().mockResolvedValue(false),
+        syncSync: vi.fn(),
         delete: vi.fn().mockImplementation((path: string) => {
           deletedPaths.push(path);
           return Promise.resolve(undefined);
@@ -513,7 +517,7 @@ describe('phase882.test.ts', () => {
           if (path.endsWith('.sent')) {
             return Promise.reject(new Error('marker write failed'));
           }
-          return Promise.resolve(undefined);
+          return Promise.resolve({ kind: 'durable' });
         }),
       } as unknown as FileSystem;
 
