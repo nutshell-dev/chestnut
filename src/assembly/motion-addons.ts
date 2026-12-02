@@ -25,6 +25,8 @@ import { createDreamTriggerJob } from '../core/memory/index.js';
 import { createMemorySystem, memorySearchTool } from '../core/memory/index.js';
 import type { MemorySystem } from '../core/memory/index.js';
 import { createClawContractBridge } from '../core/memory/index.js';
+import { createTaskCompletionReader } from '../core/async-task-system/index.js';
+import { readSubagentLog } from '../core/subagent/index.js';
 import {
   createContractObserverJob,
   createExecutorSupervisorJob,
@@ -353,6 +355,13 @@ export async function createMotionAddons(
           notifyMotion: (msg) => clawNotifier.notifyAsync(MOTION_CLAW_ID, msg),
           // phase 1162 Step C: DI callback for deep-dream notify target claw inbox (fail-loud async)
           notifyClaw: (targetClawId, msg) => clawNotifier.notifyAsync(targetClawId, msg),
+          completionGate: (() => {
+            const reader = createTaskCompletionReader(chestnutFs);
+            return {
+              reader: (fullId: string) => reader.read(fullId),
+              logReader: (location: { runId: string; resultDir: string }) => readSubagentLog(chestnutFs, location),
+            };
+          })(),
         });
       } catch (e) {
         auditWriter.write(ASSEMBLY_AUDIT_EVENTS.ASSEMBLE_FAILED, `module=memory_system`, `phase=construct`, `reason=${formatErr(e)}`);
