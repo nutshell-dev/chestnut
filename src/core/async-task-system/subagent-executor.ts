@@ -485,62 +485,84 @@ export async function executeSubAgentTask(
       return;
     }
 
-    // Phase 3 — post-processor: decide the business outcome. Bounded-deferred keeps
-    // the task in running with the durable input for startup recovery replay.
-    let envelope: ProcessedTaskResult;
-    try {
-      envelope = await applyPostProcessor(source, task, postProcessors, fs, auditWriter);
-    } catch (processorErr) {
-      if (processorErr instanceof PostProcessorDeferredError) {
-        // phase 1863 (AT-D14)：未注册=永久（装配面 initialize 后冻结）→ terminal failed，不再留 running。
-        if (processorErr.kind === 'not_registered') {
-          emitTaskPostProcessorMissing(auditWriter, {
-            fullTaskId: task.id as FullTaskId,
-            shortTaskId: taskShortId(task),
-            processorName: task.postProcessor ?? '',
-            reason: 'not_registered',
-          });
-          outcome = 'failed';
-          return;
-        }
-        // handler 内部 defer：有界重试（累计 defer 次数达上限 → terminal failed）。
-        const deferCount = await recordProcessorDefer(fs, auditWriter, task);
-        if (deferCount >= MAX_POST_PROCESSOR_DEFERS) {
-          emitTaskPostProcessorMissing(auditWriter, {
-            fullTaskId: task.id as FullTaskId,
-            shortTaskId: taskShortId(task),
-            processorName: task.postProcessor ?? '',
-            reason: 'defer_bounded',
-          });
-          outcome = 'failed';
-          return;
-        }
-        auditWriter.write(
-          TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED,
-          `taskId=${task.id}`,
-          `reason=${auditWriter.message(processorErr.message)}`,
-          `deferCount=${deferCount}`,
-        );
-        return;
-      }
-      throw processorErr;
-    }
-
-    // Phase 4 — commit the final envelope (single atomic write; the only
-    // business commit point). After this succeeds the processor is never
-    // re-run for this task. The result.txt projection is non-authoritative:
-    // its failure is audited but blocks neither delivery nor the terminal move.
+    // Phase 3 — an already committed envelope is authority. Confirm/read it
+    // BEFORE any handler runs: a visible-but-unconfirmed envelope must hold the
+    // task in running instead of producing a second business outcome.
     const resultStore = createProcessedResultStore(fs);
+    let existingEnvelope: ProcessedTaskResult | undefined;
     try {
-      await resultStore.commit(task.id, envelope);
-    } catch (commitErr) {
+      existingEnvelope = await resultStore.read(task.id);
+    } catch (envelopeErr) {
+      // Confirm/read failure is not a handler defer: hold running and audit the
+      // existing result-write failure surface (never fall back to input replay).
       emitResultWriteFailed(auditWriter, {
         fullTaskId: task.id as FullTaskId,
         shortTaskId: taskShortId(task),
-        context: 'envelope_commit_failed',
-        error: formatErr(commitErr),
+        context: 'envelope_read_failed',
+        error: formatErr(envelopeErr),
       });
-      return; // leave in running; recovery replays the durable input
+      return;
+    }
+
+    let envelope: ProcessedTaskResult;
+    if (existingEnvelope !== undefined) {
+      envelope = existingEnvelope;
+    } else {
+      // Post-processor: decide the business outcome. Bounded-deferred keeps
+      // the task in running with the durable input for startup recovery replay.
+      try {
+        envelope = await applyPostProcessor(source, task, postProcessors, fs, auditWriter);
+      } catch (processorErr) {
+        if (processorErr instanceof PostProcessorDeferredError) {
+          // phase 1863 (AT-D14)：未注册=永久（装配面 initialize 后冻结）→ terminal failed，不再留 running。
+          if (processorErr.kind === 'not_registered') {
+            emitTaskPostProcessorMissing(auditWriter, {
+              fullTaskId: task.id as FullTaskId,
+              shortTaskId: taskShortId(task),
+              processorName: task.postProcessor ?? '',
+              reason: 'not_registered',
+            });
+            outcome = 'failed';
+            return;
+          }
+          // handler 内部 defer：有界重试（累计 defer 次数达上限 → terminal failed）。
+          const deferCount = await recordProcessorDefer(fs, auditWriter, task);
+          if (deferCount >= MAX_POST_PROCESSOR_DEFERS) {
+            emitTaskPostProcessorMissing(auditWriter, {
+              fullTaskId: task.id as FullTaskId,
+              shortTaskId: taskShortId(task),
+              processorName: task.postProcessor ?? '',
+              reason: 'defer_bounded',
+            });
+            outcome = 'failed';
+            return;
+          }
+          auditWriter.write(
+            TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED,
+            `taskId=${task.id}`,
+            `reason=${auditWriter.message(processorErr.message)}`,
+            `deferCount=${deferCount}`,
+          );
+          return;
+        }
+        throw processorErr;
+      }
+
+      // Phase 4 — commit the final envelope (single atomic write; the only
+      // business commit point). After this succeeds the processor is never
+      // re-run for this task. The result.txt projection is non-authoritative:
+      // its failure is audited but blocks neither delivery nor the terminal move.
+      try {
+        await resultStore.commit(task.id, envelope);
+      } catch (commitErr) {
+        emitResultWriteFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          context: 'envelope_commit_failed',
+          error: formatErr(commitErr),
+        });
+        return; // leave in running; recovery replays the durable input
+      }
     }
     try {
       await resultStore.projectText(task.id, envelope);

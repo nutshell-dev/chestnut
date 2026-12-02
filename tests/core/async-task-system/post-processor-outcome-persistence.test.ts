@@ -32,6 +32,7 @@ import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-sys
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import {
   TASKS_QUEUES_RUNNING_DIR,
+  TASKS_QUEUES_PENDING_DIR,
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
   TASKS_QUEUES_RESULTS_DIR,
@@ -1754,5 +1755,562 @@ describe('Phase 2292 Step B: post-process input durability gate', () => {
     expect(third.files.get(inputPath)).toBe(bytes);
     expect(runs.count).toBe(1);
     expect(third.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(true);
+  });
+});
+
+/**
+ * Phase 2292 Step C: result-envelope commit/read confirmation and reuse.
+ * E01–E07 bind the three commit entries and both read entry points.
+ */
+describe('Phase 2292 Step C: result envelope durability gate', () => {
+  const task = makeSubAgentTask({ postProcessor: 'gate' });
+  const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+  const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
+  const envelopePath = `${resultDir}/${RESULT_ENVELOPE_FILE}`;
+  const markerPath = `${resultDir}/result.txt.sent`;
+  const retryPath = `${resultDir}/result.txt.retry-count`;
+
+  type Fault = { name: string; receipt?: AtomicWriteResult; throwWrite?: boolean };
+
+  function envelopeReceipt(kind: 'committed_platform_limited' | 'committed_durability_unknown'): AtomicWriteResult {
+    return { kind, error: Object.assign(new Error(`phase2292 envelope ${kind}`), {
+      code: kind === 'committed_platform_limited' ? 'EINVAL' : 'EIO',
+      errno: kind === 'committed_platform_limited' ? -22 : -5,
+      syscall: 'fsync',
+      path: envelopePath,
+      dest: envelopePath,
+    }) };
+  }
+
+  const faults: Fault[] = [
+    { name: 'durable' },
+    { name: 'platform_limited', receipt: envelopeReceipt('committed_platform_limited') },
+    { name: 'durability_unknown', receipt: envelopeReceipt('committed_durability_unknown') },
+    { name: 'undefined_receipt', receipt: undefined },
+    { name: 'throw', throwWrite: true },
+  ];
+
+  function applyFault(filesystem: InMemoryFs, fault: Fault): void {
+    if (fault.throwWrite) filesystem.setFailOnWrite(envelopePath);
+    else if (fault.name !== 'durable') filesystem.setReceiptOnWrite(envelopePath, fault.receipt);
+  }
+
+  function seedRunning(filesystem: InMemoryFs): void {
+    const taskPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
+    filesystem.files.set(taskPath, JSON.stringify(task));
+    filesystem.list = vi.fn().mockImplementation(async (dir: string) => {
+      if (dir === TASKS_QUEUES_RUNNING_DIR) return [{ name: `${task.id}.json`, path: taskPath }];
+      const prefix = `${dir.replace(/\/$/, '')}/`;
+      return [...filesystem.files.keys()]
+        .filter(key => key.startsWith(prefix) && !key.slice(prefix.length).includes('/'))
+        .map(key => ({ name: key.slice(prefix.length), path: key }));
+    });
+  }
+
+  function restore(filesystem: InMemoryFs): InMemoryFs {
+    const next = makeInMemoryFs();
+    for (const [key, value] of filesystem.files) next.files.set(key, value);
+    seedRunning(next);
+    return next;
+  }
+
+  function auditRows(audit: ReturnType<typeof makeAudit>, context: string): Array<[string, ...(string | number)[]]> {
+    return audit.events.filter(row => row.some(col => String(col).includes(context)));
+  }
+
+  it('E01: live commit × W — only durable authorizes projection/delivery/terminal', async () => {
+    for (const fault of faults) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      applyFault(fs, fault);
+      const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+        schema_version: 1 as const, content: `processed:${input.content}`, isError: input.sourceIsError,
+      }));
+      const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+      const moveTaskToDone = vi.fn().mockResolvedValue(undefined);
+      const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+      await executeSubAgentTask(task, new AbortController().signal, executorDeps(fs, audit.audit, {
+        postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+        deliver, moveTaskToDone, moveTaskToFailed,
+      }));
+      const inputBytes = JSON.stringify({ schema_version: 1, content: 'raw result', source_is_error: false });
+
+      if (fault.name === 'durable') {
+        expect(processor, fault.name).toHaveBeenCalledTimes(1);
+        expect(deliver, fault.name).toHaveBeenCalledTimes(1);
+        expect(moveTaskToDone, fault.name).toHaveBeenCalledTimes(1);
+        continue;
+      }
+      expect(processor, fault.name).toHaveBeenCalledTimes(1);
+      expect(deliver, fault.name).not.toHaveBeenCalled();
+      expect(moveTaskToDone, fault.name).not.toHaveBeenCalled();
+      expect(moveTaskToFailed, fault.name).not.toHaveBeenCalled();
+      expect(fs.files.get(inputPath), fault.name).toBe(inputBytes);
+      expect(fs.files.has(envelopePath), fault.name).toBe(!fault.throwWrite);
+      expect(fs.files.has(`${resultDir}/result.txt`), fault.name).toBe(false);
+      const rows = auditRows(audit, 'envelope_commit_failed');
+      expect(rows.length, fault.name).toBe(1);
+      if (fault.receipt !== undefined) {
+        expect(rows[0].join(' ')).toContain('"recordKind":"result_envelope"');
+        expect(rows[0].join(' ')).toContain(`"receiptKind":"${fault.receipt.kind}"`);
+      }
+    }
+  });
+
+  it('E01: recovery input replay commit × W — non-durable never delivers or moves', async () => {
+    for (const fault of faults) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      seedRunning(fs);
+      const inputBytes = JSON.stringify({ schema_version: 1, content: 'raw from disk', source_is_error: true });
+      fs.files.set(inputPath, inputBytes);
+      applyFault(fs, fault);
+      const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+        schema_version: 1 as const, content: `replayed:${input.content}`, isError: input.sourceIsError,
+      }));
+      const sendResult = vi.fn().mockResolvedValue(undefined);
+      const sendFallbackResult = vi.fn().mockResolvedValue(undefined);
+      await recoverTasks({
+        fs, auditWriter: audit.audit, sendResult, sendFallbackResult,
+        sendToolResult: vi.fn().mockResolvedValue(undefined),
+        postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      });
+
+      expect(processor, fault.name).toHaveBeenCalledTimes(1);
+      if (fault.name === 'durable') {
+        expect(sendResult, fault.name).toHaveBeenCalledTimes(1);
+        expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), fault.name).toBe(true);
+        continue;
+      }
+      expect(sendResult, fault.name).not.toHaveBeenCalled();
+      expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`), fault.name).toBe(true);
+      expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), fault.name).toBe(false);
+      expect(fs.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`), fault.name).toBe(false);
+      expect(fs.files.get(inputPath), fault.name).toBe(inputBytes);
+      expect(fs.files.has(envelopePath), fault.name).toBe(!fault.throwWrite);
+    }
+  });
+
+  it('E01: Step J migrate commit × W — migration stays indeterminate without authority', async () => {
+    for (const fault of faults) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      seedRunning(fs);
+      const metaBytes = JSON.stringify({ schema_version: 1, is_error: true, metadata: { contractId: 'c-2292' } });
+      const textBytes = 'step J content';
+      fs.files.set(`${resultDir}/${RESULT_META_FILE}`, metaBytes);
+      fs.files.set(`${resultDir}/result.txt`, textBytes);
+      applyFault(fs, fault);
+      const sendResult = vi.fn().mockResolvedValue(undefined);
+      await recoverTasks({
+        fs, auditWriter: audit.audit, sendResult,
+        sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+        sendToolResult: vi.fn().mockResolvedValue(undefined),
+        postProcessors: new Map(),
+      });
+
+      expect(fs.files.get(`${resultDir}/${RESULT_META_FILE}`), fault.name).toBe(metaBytes);
+      expect(fs.files.get(`${resultDir}/result.txt`), fault.name).toBe(textBytes);
+      if (fault.name === 'durable') {
+        expect(sendResult, fault.name).toHaveBeenCalledTimes(1);
+        expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), fault.name).toBe(true);
+        continue;
+      }
+      expect(sendResult, fault.name).not.toHaveBeenCalled();
+      expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`), fault.name).toBe(true);
+      expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), fault.name).toBe(false);
+      expect(fs.files.has(envelopePath), fault.name).toBe(!fault.throwWrite);
+      expect(auditRows(audit, 'stepj_intermediate_migrate_failed').length, fault.name).toBe(1);
+    }
+  });
+
+  it('E02: ordinary recovery store.read × S — confirmation failure holds and cannot fall back to input', async () => {
+    const envelope: ProcessedTaskResult = { schema_version: 1, content: 'authoritative', isError: false };
+    for (const stage of ['sync_file', 'sync_parent'] as const) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      seedRunning(fs);
+      fs.files.set(inputPath, JSON.stringify({ schema_version: 1, content: 'must not replay', source_is_error: false }));
+      fs.files.set(envelopePath, envelopeDiskJson(envelope));
+      fs.files.set(retryPath, '2');
+      fs.syncSync = vi.fn((syncPath: string) => {
+        if (stage === 'sync_file' && syncPath === envelopePath) {
+          throw Object.assign(new Error('phase2292 envelope file EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
+        }
+        if (stage === 'sync_parent' && syncPath === resultDir) {
+          throw Object.assign(new Error('phase2292 envelope parent EIO'), { code: 'EIO', syscall: 'fsync', path: resultDir });
+        }
+      });
+      const processor = vi.fn();
+      const sendResult = vi.fn().mockResolvedValue(undefined);
+      await recoverTasks({
+        fs, auditWriter: audit.audit, sendResult,
+        sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+        sendToolResult: vi.fn().mockResolvedValue(undefined),
+        postProcessors: new Map<string, PostProcessor>([['gate', processor as unknown as PostProcessor]]),
+      });
+      expect(processor, stage).not.toHaveBeenCalled();
+      expect(sendResult, stage).not.toHaveBeenCalled();
+      expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`), stage).toBe(true);
+      expect(fs.files.has(`${TASKS_QUEUES_PENDING_DIR}/${task.id}.json`), stage).toBe(false);
+      expect(fs.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`), stage).toBe(false);
+      expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), stage).toBe(false);
+      expect(fs.files.get(retryPath), stage).toBe('2');
+      expect(auditRows(audit, 'envelope_read_failed').length, stage).toBe(1);
+    }
+
+    const success = makeInMemoryFs();
+    const successAudit = makeAudit();
+    seedRunning(success);
+    success.files.set(envelopePath, envelopeDiskJson(envelope));
+    const successSend = vi.fn().mockResolvedValue(undefined);
+    await recoverTasks({
+      fs: success, auditWriter: successAudit.audit, sendResult: successSend,
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: new Map(),
+    });
+    expect(successSend).toHaveBeenCalledTimes(1);
+    expect(successSend.mock.calls[0][3]).toEqual(envelope);
+    expect(success.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(true);
+  });
+
+  it('E02: sent recovery store.read × S — no resend/processor/move while the envelope is unconfirmed', async () => {
+    const envelope: ProcessedTaskResult = { schema_version: 1, content: 'sent authority', isError: true };
+    for (const stage of ['sync_file', 'sync_parent'] as const) {
+      const fs = makeInMemoryFs();
+      const audit = makeAudit();
+      seedRunning(fs);
+      fs.files.set(markerPath, '1');
+      fs.files.set(envelopePath, envelopeDiskJson(envelope));
+      fs.syncSync = vi.fn((syncPath: string) => {
+        if (stage === 'sync_file' && syncPath === envelopePath) {
+          throw Object.assign(new Error('phase2292 sent envelope EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
+        }
+        if (stage === 'sync_parent' && syncPath === resultDir) {
+          throw Object.assign(new Error('phase2292 sent parent EIO'), { code: 'EIO', syscall: 'fsync', path: resultDir });
+        }
+      });
+      const sendResult = vi.fn().mockResolvedValue(undefined);
+      const processor = vi.fn();
+      await recoverTasks({
+        fs, auditWriter: audit.audit, sendResult,
+        sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+        sendToolResult: vi.fn().mockResolvedValue(undefined),
+        postProcessors: new Map<string, PostProcessor>([['gate', processor as unknown as PostProcessor]]),
+      });
+      expect(sendResult, stage).not.toHaveBeenCalled();
+      expect(processor, stage).not.toHaveBeenCalled();
+      expect(fs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`), stage).toBe(true);
+      expect(fs.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`), stage).toBe(false);
+      expect(fs.files.get(markerPath), stage).toBe('1');
+      expect(auditRows(audit, 'sent_envelope_read_failed').length, stage).toBe(1);
+    }
+
+    const success = makeInMemoryFs();
+    const successAudit = makeAudit();
+    seedRunning(success);
+    success.files.set(markerPath, '1');
+    success.files.set(envelopePath, envelopeDiskJson(envelope));
+    const successSend = vi.fn().mockResolvedValue(undefined);
+    await recoverTasks({
+      fs: success, auditWriter: successAudit.audit, sendResult: successSend,
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: new Map(),
+    });
+    expect(successSend).not.toHaveBeenCalled();
+    expect(success.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+  });
+
+  it('E02: Step J migrated then second read × S — a later unconfirmed read never re-runs or re-sends', async () => {
+    const first = makeInMemoryFs();
+    const audit = makeAudit();
+    seedRunning(first);
+    first.files.set(`${resultDir}/${RESULT_META_FILE}`, JSON.stringify({ schema_version: 1, is_error: true }));
+    first.files.set(`${resultDir}/result.txt`, 'step J body');
+    const firstSend = vi.fn().mockRejectedValue(new Error('inbox down'));
+    const firstFallback = vi.fn().mockRejectedValue(new Error('inbox still down'));
+    await recoverTasks({
+      fs: first, auditWriter: audit.audit, sendResult: firstSend, sendFallbackResult: firstFallback,
+      sendToolResult: vi.fn().mockResolvedValue(undefined), postProcessors: new Map(),
+    });
+    const migratedBytes = first.files.get(envelopePath);
+    expect(migratedBytes).toBeDefined();
+    expect(first.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+
+    const second = restore(first);
+    second.syncSync = vi.fn((syncPath: string) => {
+      if (syncPath === envelopePath) {
+        throw Object.assign(new Error('phase2292 migrated envelope EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
+      }
+    });
+    const secondAudit = makeAudit();
+    const secondSend = vi.fn().mockResolvedValue(undefined);
+    const secondProcessor = vi.fn();
+    await recoverTasks({
+      fs: second, auditWriter: secondAudit.audit, sendResult: secondSend,
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: new Map<string, PostProcessor>([['gate', secondProcessor as unknown as PostProcessor]]),
+    });
+    expect(secondProcessor).not.toHaveBeenCalled();
+    expect(secondSend).not.toHaveBeenCalled();
+    expect(second.files.get(envelopePath)).toBe(migratedBytes);
+    expect(second.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+    expect(auditRows(secondAudit, 'envelope_read_failed')).toHaveLength(1);
+
+    const third = restore(second);
+    const thirdAudit = makeAudit();
+    const thirdSend = vi.fn().mockResolvedValue(undefined);
+    await recoverTasks({
+      fs: third, auditWriter: thirdAudit.audit, sendResult: thirdSend,
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined), postProcessors: new Map(),
+    });
+    expect(thirdSend).toHaveBeenCalledTimes(1);
+    expect(thirdSend.mock.calls[0][3]).toEqual({ schema_version: 1, content: 'step J body', isError: true });
+    expect(third.files.get(envelopePath)).toBe(migratedBytes);
+    expect(third.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+  });
+
+  it('E03: live re-entry — a non-durable envelope never re-runs the handler before confirmation', async () => {
+    const first = makeInMemoryFs();
+    const firstAudit = makeAudit();
+    seedRunning(first);
+    first.setReceiptOnWrite(envelopePath, envelopeReceipt('committed_durability_unknown'));
+    const runs = { count: 0 };
+    const execution = makeTaskExecutionStub(identity => {
+      runs.count += 1;
+      return { identity, kind: 'completed', content: 'raw result', recovery: 'none' };
+    });
+    const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+      schema_version: 1 as const, content: `processed:${input.content}`, isError: true,
+    }));
+    const firstDeliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(first, firstAudit.audit, {
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      execution, deliver: firstDeliver,
+    }));
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(firstDeliver).not.toHaveBeenCalled();
+    const envelopeBytes = first.files.get(envelopePath);
+    const inputBytes = first.files.get(inputPath);
+    expect(envelopeBytes).toBeDefined();
+
+    const second = makeInMemoryFs();
+    for (const [key, value] of first.files) second.files.set(key, value);
+    seedRunning(second);
+    second.syncSync = vi.fn((syncPath: string) => {
+      if (syncPath === envelopePath) {
+        throw Object.assign(new Error('phase2292 reentry envelope EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
+      }
+    });
+    const secondAudit = makeAudit();
+    const secondDeliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(second, secondAudit.audit, {
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      execution, deliver: secondDeliver,
+    }));
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(secondDeliver).not.toHaveBeenCalled();
+    expect(second.files.get(envelopePath)).toBe(envelopeBytes);
+    expect(second.files.get(inputPath)).toBe(inputBytes);
+    expect(runs.count).toBe(1);
+    expect(auditRows(secondAudit, 'envelope_read_failed')).toHaveLength(1);
+
+    const third = makeInMemoryFs();
+    for (const [key, value] of second.files) third.files.set(key, value);
+    seedRunning(third);
+    const thirdAudit = makeAudit();
+    const thirdDeliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(third, thirdAudit.audit, {
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      execution, deliver: thirdDeliver, moveTaskToFailed,
+    }));
+    expect(processor).toHaveBeenCalledTimes(1);
+    expect(thirdDeliver).toHaveBeenCalledTimes(1);
+    expect(thirdDeliver.mock.calls[0][1]).toEqual({ schema_version: 1, content: 'processed:raw result', isError: true });
+    expect(third.files.get(envelopePath)).toBe(envelopeBytes);
+    expect(third.files.get(inputPath)).toBe(inputBytes);
+    expect(runs.count).toBe(1);
+    expect(moveTaskToFailed).toHaveBeenCalledTimes(1);
+  });
+
+  it('E04: same result is a no-op; metadata order is irrelevant; semantic differences conflict', async () => {
+    const fs = makeInMemoryFs();
+    const store = createProcessedResultStore(fs);
+    const original: ProcessedTaskResult = {
+      schema_version: 1, content: 'authority', isError: false, metadata: { alpha: '1', beta: '2' },
+    };
+    await store.commit(task.id, original);
+    const bytes = fs.files.get(envelopePath);
+    const writesAfterFirst = vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length;
+
+    await store.commit(task.id, { ...original });
+    expect(vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length).toBe(writesAfterFirst);
+
+    await store.commit(task.id, {
+      schema_version: 1, content: 'authority', isError: false, metadata: { beta: '2', alpha: '1' },
+    });
+    expect(vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length).toBe(writesAfterFirst);
+    expect(fs.files.get(envelopePath)).toBe(bytes);
+
+    const conflicts: ProcessedTaskResult[] = [
+      { schema_version: 1, content: 'different', isError: false, metadata: { alpha: '1', beta: '2' } },
+      { schema_version: 1, content: 'authority', isError: true, metadata: { alpha: '1', beta: '2' } },
+      { schema_version: 1, content: 'authority', isError: false, metadata: { alpha: '1', beta: '3' } },
+      { schema_version: 1, content: 'authority', isError: false },
+      { schema_version: 1, content: 'authority', isError: false, metadata: {} },
+    ];
+    for (const candidate of conflicts) {
+      let err: unknown;
+      try {
+        await store.commit(task.id, candidate);
+      } catch (caught) {
+        err = caught;
+      }
+      expect(err).toBeInstanceOf(ProcessedResultConflictError);
+      expect((err as ProcessedResultConflictError).taskId).toBe(task.id);
+      expect((err as ProcessedResultConflictError).message).toContain(task.id);
+      expect((err as ProcessedResultConflictError).message).toContain(envelopePath);
+      expect((err as ProcessedResultConflictError).message).toContain('candidate');
+      expect(fs.files.get(envelopePath)).toBe(bytes);
+      expect(vi.mocked(fs.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length).toBe(writesAfterFirst);
+    }
+  });
+
+  it('E05: parse/read failures stay typed; durability errors are not rewritten as read/corrupt; recovery holds', async () => {
+    const fs = makeInMemoryFs();
+    const store = createProcessedResultStore(fs);
+    const badCases: Array<{ raw: string; expected: 'corrupt' | 'future' | 'unknown' }> = [
+      { raw: '{bad', expected: 'corrupt' },
+      { raw: JSON.stringify({ schema_version: 2, content: 'c', is_error: false }), expected: 'future' },
+      { raw: JSON.stringify({ schema_version: 1, content: 'c', is_error: false, unknown: true }), expected: 'unknown' },
+    ];
+    for (const item of badCases) {
+      fs.files.set(envelopePath, item.raw);
+      const caught = await store.read(task.id).then(() => undefined, (err: unknown) => err);
+      if (item.expected === 'future') {
+        expect(caught).toBeInstanceOf(ProcessedResultUnsupportedVersionError);
+      } else {
+        expect(caught).toBeInstanceOf(ProcessedResultCorruptError);
+      }
+      expect(fs.files.get(envelopePath)).toBe(item.raw);
+    }
+
+    fs.files.set(envelopePath, envelopeDiskJson({ schema_version: 1, content: 'io', isError: false }));
+    const ioError = Object.assign(new Error('phase2292 envelope read EIO'), {
+      code: 'EIO', errno: -5, syscall: 'read', path: envelopePath,
+    });
+    const ioFs = makeInMemoryFs();
+    ioFs.files.set(envelopePath, envelopeDiskJson({ schema_version: 1, content: 'io', isError: false }));
+    ioFs.read = vi.fn(async (readPath: string) => {
+      if (readPath === envelopePath) throw ioError;
+      throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    });
+    await expect(createProcessedResultStore(ioFs).read(task.id)).rejects.toBeInstanceOf(ProcessedResultReadError);
+
+    const durabilityFs = makeInMemoryFs();
+    durabilityFs.files.set(envelopePath, envelopeDiskJson({ schema_version: 1, content: 'durable?', isError: false }));
+    durabilityFs.syncSync = vi.fn((syncPath: string) => {
+      if (syncPath === envelopePath) {
+        throw Object.assign(new Error('phase2292 durability EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
+      }
+    });
+    await expect(createProcessedResultStore(durabilityFs).read(task.id)).rejects.toBeInstanceOf(ExecutionRecordDurabilityError);
+
+    const recoveryFs = makeInMemoryFs();
+    const audit = makeAudit();
+    seedRunning(recoveryFs);
+    recoveryFs.files.set(envelopePath, '{corrupt');
+    recoveryFs.files.set(inputPath, JSON.stringify({ schema_version: 1, content: 'must not replay', source_is_error: false }));
+    const processor = vi.fn();
+    await recoverTasks({
+      fs: recoveryFs, auditWriter: audit.audit, sendResult: vi.fn().mockResolvedValue(undefined),
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as unknown as PostProcessor]]),
+    });
+    expect(processor).not.toHaveBeenCalled();
+    expect(recoveryFs.files.has(`${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`)).toBe(true);
+    expect(recoveryFs.files.has(`${TASKS_QUEUES_PENDING_DIR}/${task.id}.json`)).toBe(false);
+    expect(auditRows(audit, 'envelope_read_failed')).toHaveLength(1);
+  });
+
+  it('E06: visible limited/unknown envelope is reused on the next recovery without handler or JSON rewrite', async () => {
+    for (const kind of ['committed_platform_limited', 'committed_durability_unknown'] as const) {
+      const first = makeInMemoryFs();
+      const firstAudit = makeAudit();
+      seedRunning(first);
+      first.setReceiptOnWrite(envelopePath, envelopeReceipt(kind));
+      const processor = vi.fn(async (input: { content: string; sourceIsError: boolean }) => ({
+        schema_version: 1 as const, content: `envelope:${input.content}`, isError: false,
+      }));
+      const firstDeliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+      await executeSubAgentTask(task, new AbortController().signal, executorDeps(first, firstAudit.audit, {
+        postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+        deliver: firstDeliver,
+      }));
+      expect(processor, kind).toHaveBeenCalledTimes(1);
+      expect(firstDeliver, kind).not.toHaveBeenCalled();
+      const envelopeBytes = first.files.get(envelopePath);
+      expect(envelopeBytes, kind).toBeDefined();
+
+      const second = restore(first);
+      const writesBefore = vi.mocked(second.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length;
+      const secondAudit = makeAudit();
+      const secondProcessor = vi.fn();
+      const secondSend = vi.fn().mockResolvedValue(undefined);
+      await recoverTasks({
+        fs: second, auditWriter: secondAudit.audit, sendResult: secondSend,
+        sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+        sendToolResult: vi.fn().mockResolvedValue(undefined),
+        postProcessors: new Map<string, PostProcessor>([['gate', secondProcessor as unknown as PostProcessor]]),
+      });
+      expect(secondProcessor, kind).not.toHaveBeenCalled();
+      expect(secondSend, kind).toHaveBeenCalledTimes(1);
+      expect(secondSend.mock.calls[0][3]).toEqual({ schema_version: 1, content: 'envelope:raw result', isError: false });
+      expect(second.files.get(envelopePath), kind).toBe(envelopeBytes);
+      expect(vi.mocked(second.writeAtomic).mock.calls.filter(([p]) => p === envelopePath).length, kind).toBe(writesBefore);
+      expect(second.files.has(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`), kind).toBe(true);
+    }
+  });
+
+  it('E07: envelope is business authority; projection failure and source/result disagreement do not change it', async () => {
+    const fs = makeInMemoryFs();
+    const audit = makeAudit();
+    fs.setFailOnWrite(`${resultDir}/result.txt`);
+    const processor = vi.fn(async () => ({ schema_version: 1 as const, content: 'result classification', isError: false }));
+    const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
+    const moveTaskToDone = vi.fn().mockResolvedValue(undefined);
+    await executeSubAgentTask(task, new AbortController().signal, executorDeps(fs, audit.audit, {
+      postProcessors: new Map<string, PostProcessor>([['gate', processor as PostProcessor]]),
+      execute: async () => ({ content: 'source failed', sourceIsError: true, errorCategory: 'Error' }),
+      deliver, moveTaskToDone,
+    }));
+    const envelope = JSON.parse(fs.files.get(envelopePath)!) as Record<string, unknown>;
+    expect(envelope).toMatchObject({ content: 'result classification', is_error: false });
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][1]).toMatchObject({ content: 'result classification', isError: false });
+    expect(moveTaskToDone).toHaveBeenCalledTimes(1);
+    expect(auditRows(audit, 'result_text_projection_failed')).toHaveLength(1);
+
+    const old = makeInMemoryFs();
+    const oldAudit = makeAudit();
+    seedRunning(old);
+    old.files.set(envelopePath, envelopeDiskJson({ schema_version: 1, content: 'old authority', isError: true }));
+    const oldProcessor = vi.fn(async () => ({ schema_version: 1 as const, content: 'new rules', isError: false }));
+    const oldSend = vi.fn().mockResolvedValue(undefined);
+    await recoverTasks({
+      fs: old, auditWriter: oldAudit.audit, sendResult: oldSend,
+      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
+      sendToolResult: vi.fn().mockResolvedValue(undefined),
+      postProcessors: new Map<string, PostProcessor>([['gate', oldProcessor as PostProcessor]]),
+    });
+    expect(oldProcessor).not.toHaveBeenCalled();
+    expect(oldSend.mock.calls[0][3]).toEqual({ schema_version: 1, content: 'old authority', isError: true });
+    expect(old.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
   });
 });
