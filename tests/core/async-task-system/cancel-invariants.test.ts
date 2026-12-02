@@ -61,6 +61,8 @@ describe('phase 878: cancel pending move non-ENOENT failure', () => {
 
     mockFs = {
       ensureDir: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      syncSync: vi.fn(),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
       // Real FS semantics: a missing protocol marker is ENOENT, not a missing method.
@@ -151,6 +153,8 @@ describe('phase 1013 E.4: cancel pending parse fail audit', () => {
   beforeEach(() => {
     mockFs = {
       ensureDir: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      syncSync: vi.fn(),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
       exists: vi.fn().mockResolvedValue(true),
@@ -202,6 +206,8 @@ describe('phase 1011 D.3: cancel race lost to dispatch', () => {
   function makeMockFsForCancelRace(): FileSystem {
     return {
       ensureDir: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      syncSync: vi.fn(),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
       // Real FS semantics: a missing protocol marker is ENOENT, not a missing method.

@@ -17,7 +17,7 @@ import {
 import { createSpawnTool } from '../core/spawn-system/index.js';
 import { createInboxWriter } from '../foundation/messaging/index.js';
 import type { InboxWriter } from '../foundation/messaging/index.js';
-import { createAsyncTaskSystem, createStandardDeliverySink } from '../core/async-task-system/index.js';
+import { createAsyncTaskSystem } from '../core/async-task-system/index.js';
 import { TASK_AUDIT_EVENTS } from '../core/async-task-system/index.js';
 import type { TaskExecutionPort } from '../core/async-task-system/index.js';
 import { PersistentShortIdIndex, type AsyncTaskSystem } from '../core/async-task-system/index.js';
@@ -182,7 +182,6 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   });
   // Compile-time structural handoff: SubAgent does not import the ATS port.
   const execution: TaskExecutionPort = subagentRunner;
-  const deliverySink = createStandardDeliverySink();
   // Phase 849: dual-key shortId ↔ fullId index
   const shortIdIndex = new PersistentShortIdIndex(systemFs);
   let taskSystem: AsyncTaskSystem;
@@ -198,7 +197,6 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
       access: core.agentAccess,
       sharedRecovery: llm,
       prepareLegacyInput: prepareLegacyBoundSubagentInput,
-      deliverySink,
       // phase 1872 Step F: parentStreamLog 构造参数一次固定（原
       // setParentStreamLog 构造后注入退役）；Phase 833 语义保持。
       parentStreamLog: streamWriter,

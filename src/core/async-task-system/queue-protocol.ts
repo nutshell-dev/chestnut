@@ -31,11 +31,11 @@ export const TASKS_QUEUES_PROTOCOL_FILE = 'tasks/queues/protocol.json' as const;
 export type QueueProtocolVersion = 1 | 2;
 
 /**
- * Current supported version. Step B intentionally keeps 1: the queue is still
- * written with legacy semantics. The activation step raises this to 2 only
- * after every fixed writer/reader has switched.
+ * Current supported version. R1 raises this to 2 after the fixed production
+ * writers/readers switch; a durable version-2 marker is written before the first
+ * v2 task/envelope/migration record.
  */
-export const QUEUE_PROTOCOL_SUPPORTED_VERSION: QueueProtocolVersion = 1;
+export const QUEUE_PROTOCOL_SUPPORTED_VERSION: QueueProtocolVersion = 2;
 
 /** A queue marker exists but declares a version newer than this build. */
 export class QueueProtocolUnsupportedError extends Error {

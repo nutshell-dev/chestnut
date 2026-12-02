@@ -17,6 +17,7 @@ import type { ToolRegistry } from '../../foundation/tools/index.js';
 import type { InboxWriter } from '../../foundation/messaging/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import {
+  RESULT_ENVELOPE_FILE,
   TASKS_QUEUES_PENDING_DIR,
   TASKS_QUEUES_RUNNING_DIR,
   TASKS_QUEUES_DONE_DIR,
@@ -40,7 +41,10 @@ import {
 } from './execution-input-store.js';
 import { executeToolTask } from './tool-executor.js';
 import { createAsyncExecWrapper, type AsyncExecWrapperParams, ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS } from './async-exec-wrapper.js';
-import { assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import { activateQueueProtocol, assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from './completion-owner.js';
+import { createDeliveryDriver } from './delivery-driver.js';
+import { migrateLegacyTaskToV2 } from './completion-migration.js';
 import {
   cancelledBeforeExecutionResult,
   cancelledWhileWaitingResult,
@@ -175,7 +179,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private fsFactory: (baseDir: string) => FileSystem;
   private readonly shortIdIndex: ShortIdIndex;
   private readonly pendingQueueMax: number;
-  private readonly terminalCompletion?: import('./types.js').TaskTerminalCompletionPort;
+  private readonly terminalCompletion: import('./types.js').TaskTerminalCompletionPort;
+  private readonly completionOwner: InternalTaskCompletionOwner;
+  private readonly deliveryDriver: import('./types.js').TaskDeliveryDriverLifecycle;
   private readonly sendResult: SendResult<SubAgentTask>;
   private readonly sendFallbackResult: SendFallbackResult<SubAgentTask | ToolTask>;
   private readonly sendToolResult: SendToolResult<ToolTask>;
@@ -319,8 +325,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private _snapshotShutdown(operation: ShutdownOperation): TaskShutdownObservation {
     const pending = new Set<string>(operation.unknownPending);
     for (const slot of this.heldWork.values()) pending.add(slot.workRef);
-    for (const packetId of this.options.deliveryDriver?.observe().inFlight ?? []) pending.add(`delivery:${packetId}`);
-    const deliveryActive = (this.options.deliveryDriver?.observe().active ?? 0) > 0;
+    const deliveryObservation = this.deliveryDriver.observe();
+    for (const packetId of deliveryObservation.inFlight) pending.add(`delivery:${packetId}`);
+    if (deliveryObservation.scanning) pending.add('delivery:scan');
+    const deliveryActive = deliveryObservation.active > 0 || deliveryObservation.scanning;
     return {
       observedAt: new Date().toISOString(),
       phase: operation.finalState ?? (operation.finalState === null && (this.heldWork.size > 0 || deliveryActive) ? 'draining' : 'requested'),
@@ -347,9 +355,13 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private async _driveShutdown(operation: ShutdownOperation): Promise<void> {
     // Event-driven only: no disk polling and no grace timer that can release or
     // clear real work. Late failures are recorded before their slots unregister.
-    const driver = this.options.deliveryDriver;
-    while (this.heldWork.size > 0 || (driver?.observe().active ?? 0) > 0) {
-      if ((driver?.observe().active ?? 0) > 0) await driver!.whenIdle();
+    const driver = this.deliveryDriver;
+    const deliveryBusy = (): boolean => {
+      const observation = driver.observe();
+      return observation.active > 0 || observation.scanning;
+    };
+    while (this.heldWork.size > 0 || deliveryBusy()) {
+      if (deliveryBusy()) await driver.whenIdle();
       else await this._waitForWorkDrain();
     }
     operation.finalState = operation.unknownPending.size > 0 ? 'unknown' : 'quiesced';
@@ -419,6 +431,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       sendToolResult: this.sendToolResult,
       sendFallbackResult: this.sendFallbackResult,
       writeInboxAsync: this.writeInboxAsync,
+      unifiedCompletion: { commit: (t, r, o) => this.completionOwner.complete(t, r, o) },
     });
   }
 
@@ -441,22 +454,47 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     const deliverySink = options.deliverySink ?? createStandardDeliverySink({ writeInboxAsync: options.writeInboxAsync });
     this.deliverySink = {
       deliver: async (task, envelope, runtime) => {
+        // Legacy delivery surface retained only for pre-v2 history/tests. New
+        // tasks commit through completionOwner and never reach this sink.
         try {
           return await deliverySink.deliver(task, envelope, runtime);
         } catch (error) {
-          // The executor preserves the durable result and returns normally here;
-          // retain the original delivery failure in the shutdown result as well.
           this._recordFailure('result_delivery', error, String(task.id));
           throw error;
         }
       },
     };
+    let ownerRef: InternalTaskCompletionOwner | undefined;
+    const deliveryDriver = options.deliveryDriver ?? createDeliveryDriver({
+      fs,
+      auditWriter: options.auditWriter,
+      ...(options.writeInboxAsync !== undefined ? { writeInboxAsync: options.writeInboxAsync } : {}),
+      retryPendingCompletions: async () => {
+        if (ownerRef !== undefined) await ownerRef.retryPendingCompletions();
+      },
+    });
+    const completionOwner = createTaskCompletionOwner({
+      fs,
+      auditWriter: options.auditWriter,
+      deliveryDriver,
+    });
+    ownerRef = completionOwner;
+    this.deliveryDriver = deliveryDriver;
+    this.completionOwner = completionOwner;
     this.selfInbox = options.selfInbox;
     this.registry = options.registry;
     this.fsFactory = options.fsFactory;
     this.shortIdIndex = options.shortIdIndex;
     this.pendingQueueMax = options.pendingQueueMax ?? PENDING_QUEUE_MAX;
-    this.terminalCompletion = options.terminalCompletion;
+    this.terminalCompletion = options.terminalCompletion ?? {
+      commit: async (task, result, opts) => {
+        const receipt = await completionOwner.complete(task, result, opts);
+        return receipt as unknown as {
+          readonly kind: 'committed' | 'pending_confirmation' | 'conflict' | 'invalid_result';
+          readonly [key: string]: unknown;
+        };
+      },
+    };
     this.sendResult = options.sendResult ?? sendResult;
     this.sendFallbackResult = options.sendFallbackResult ?? sendFallbackResult;
     this.sendToolResult = options.sendToolResult ?? sendToolResult;
@@ -512,6 +550,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           sendToolResult: this.sendToolResult,
           sendFallbackResult: this.sendFallbackResult,
           writeInboxAsync: this.writeInboxAsync,
+          unifiedCompletion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
         });
       },
       subagent: async (task, signal) => {
@@ -539,6 +578,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             if (this._shuttingDown) this._requestExecutionStop(fullId, ref);
           },
           deliverySink: this.deliverySink,
+          unifiedCompletion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
           // Phase 1933 Step F：等待事实落盘后的进程内通知钩子（装配注入探针调度）
           // Phase 1934 Step D：ATS 同时安排本任务 expiresAt 到期检查（探针时间归 owner）
           onWaitScheduled: (fact) => {
@@ -573,6 +613,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // queue directory or recovering a task. Absence is protocol 1; a marker
     // newer than this build is refused with zero task/execution side effects.
     await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+    // R1 activation order: a durable version-2 marker must exist before any v2
+    // task/envelope/migration write. A newer marker was already refused above.
+    await activateQueueProtocol(this.fs, 2);
 
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
@@ -599,6 +642,15 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // Ordinary legacy declarations go only to the injected lower prepare capability.
     // Unknown owner payloads remain listed and paused; no Shadow callback is installed.
     await this._prepareOrdinaryLegacyInputs();
+
+    // R1: import active v1 completions before execution recovery. Old terminal
+    // directories are read-only history and are never converted here.
+    await this._migrateActiveLegacyTasks();
+
+    // R1: recover durable v2 completions/packets before the legacy execution
+    // recovery. A saved completion is advanced to done/failed here, so recovery
+    // never re-runs its callback/processor.
+    await this.completionOwner.initialize();
 
     // Cold-start recovery: running tasks are moved back to pending by recoverTasks.
     // No in-memory pending queue is kept; pending state is derived from fs on demand.
@@ -629,9 +681,44 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // expiresAt 安排到期检查（LLM 探针时间归 orchestrator owner，不在此排）。
     await this._rescheduleWaitDeadlineFromDisk();
 
-    // Phase 2296 Step E: lifecycle only. Producers still use the legacy send
-    // path until the activation step; an absent queue simply means no packets.
-    await this.options.deliveryDriver?.initialize();
+  }
+
+  /**
+   * R1/§4.5: active legacy tasks with a complete v1 envelope are converted to
+   * v2 before any execution recovery. The migration writes the durable
+   * conversion intent and replaces the same envelope path; it never deletes v1
+   * first and never restores v1 after v2 is visible.
+   */
+  private async _migrateActiveLegacyTasks(): Promise<void> {
+    for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR]) {
+      let entries;
+      try {
+        entries = await this.fs.list(dir, { includeDirs: false });
+      } catch {
+        continue;
+      }
+      for (const entry of entries) {
+        if (!entry.name.endsWith('.json')) continue;
+        const taskPath = `${dir}/${entry.name}`;
+        let task: SubAgentTask | ToolTask;
+        try {
+          task = JSON.parse(await this.fs.read(taskPath)) as SubAgentTask | ToolTask;
+        } catch {
+          continue;
+        }
+        const taskId = String(task.id);
+        const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
+        if (!(await this.fs.exists(envelopePath))) continue;
+        const result = await migrateLegacyTaskToV2({ fs: this.fs }, { task });
+        this.auditWriter.write(
+          TASK_AUDIT_EVENTS.DELIVERY_MIGRATED,
+          `taskId=${taskId}`,
+          `kind=${result.kind}`,
+          ...(result.kind === 'migrated' ? [`backupDir=${result.backupDir}`] : []),
+          ...(result.kind === 'not_migratable' ? [`reason=${result.reason}`] : []),
+        );
+      }
+    }
   }
 
   private async _prepareOrdinaryLegacyInputs(): Promise<void> {
@@ -1093,6 +1180,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       id: fullId,
       shortId: shortId,
       createdAt: new Date().toISOString(),
+      // R1: new production tasks are born on the v2 completion protocol and
+      // deliver through the inbox, never through the legacy sender.
+      completionProtocol: 2,
+      deliveryMode: 'inbox',
     } as SubAgentTask;
 
     await this._persistSubagentTask(task, taskKind, 'schedule_subagent');
@@ -1154,6 +1245,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       id: fullId,
       shortId,
       createdAt: prepared.createdAt,
+      completionProtocol: 2,
+      deliveryMode: 'inbox',
     } as SubAgentTask;
 
     assertTaskShapeOnSave(task, this.auditWriter, 'schedule_prepared');
@@ -3096,7 +3189,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     this._dispatchRunning = false;
     this._wakeupRequested = false;
     try {
-      this.options.deliveryDriver?.requestStop();
+      this.deliveryDriver.requestStop();
     } catch (error) {
       // silent: stop failure is retained in the shutdown observation.
       this._recordFailure('delivery_driver_stop', error);

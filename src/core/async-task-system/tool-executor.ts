@@ -26,6 +26,7 @@ import {
   thrownExecutionToCompletion,
   type UnifiedCompletionPort,
 } from './unified-producer.js';
+import { decodeMigratedExecResult, toMigratedTaskCompletion } from './migrated-exec-result.js';
 
 
 interface ExecuteToolTaskDeps {
@@ -55,6 +56,19 @@ async function readMigratedResult(fs: FileSystem, taskId: TaskId): Promise<strin
     }
     throw err;
   }
+}
+
+/** A migrated completion is only terminal when the owner left a decodable exit record. */
+async function readMigratedExit(fs: FileSystem, taskId: TaskId) {
+  let raw: string;
+  try {
+    raw = await fs.read(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/exit.json`);
+  } catch (err) {
+    if (isFileNotFound(err)) return undefined;
+    throw err;
+  }
+  const decoded = decodeMigratedExecResult(raw, String(taskId));
+  return decoded.kind === 'legacy' ? undefined : decoded.record;
 }
 
 /**
@@ -110,6 +124,26 @@ async function executeMigratedToolTask(
       `actual=${observation.observedStartTime ?? 'unavailable'}`,
     );
     const errorMsg = 'Migrated process PID reused';
+    if (deps.unifiedCompletion !== undefined) {
+      const receipt = await deps.unifiedCompletion.commit(
+        task,
+        { content: errorMsg, isError: true, error: errorMsg },
+        {
+          terminal: 'failed',
+          disposition: 'execution_failed',
+          delivery: task.deliveryMode === 'foreground' ? 'foreground' : 'inbox',
+        },
+      );
+      if (receipt.kind !== 'committed' && receipt.kind !== 'pending_confirmation') {
+        emitHandlerFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          context: 'unified_completion_not_committed',
+          error: receipt.kind,
+        });
+      }
+      return;
+    }
     await sendToolResult(fs, auditWriter, task, errorMsg, true, resultDeliveryDeps).catch((sendErr) => {
       emitHandlerFailed(auditWriter, {
         fullTaskId: task.id as FullTaskId,
@@ -132,8 +166,57 @@ async function executeMigratedToolTask(
   }
 
   // The wrapper already waited for the process to exit and wrote the full
-  // result.txt; just read and deliver it.
+  // result.txt. The exit record is the terminal authority; result.txt is the
+  // exact output bytes.
   const resultContent = await readMigratedResult(fs, task.id);
+  if (deps.unifiedCompletion !== undefined) {
+    const exit = await readMigratedExit(fs, task.id);
+    if (exit === undefined) {
+      emitHandlerFailed(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        context: 'migrated_completion_missing_exit',
+        error: 'no decodable exit record for migrated task',
+      });
+      return; // stay running; recovery owns the unknown terminal
+    }
+    const completion = toMigratedTaskCompletion(exit, resultContent, 'completed');
+    if (completion.kind !== 'terminal') {
+      emitHandlerFailed(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        context: 'migrated_completion_non_terminal',
+        error: completion.reason,
+      });
+      return;
+    }
+    const receipt = await deps.unifiedCompletion.commit(
+      task,
+      completion.completion.result,
+      {
+        terminal: completion.completion.terminal,
+        disposition: completion.completion.disposition,
+        delivery: 'inbox',
+      },
+    );
+    if (receipt.kind !== 'committed' && receipt.kind !== 'pending_confirmation') {
+      emitHandlerFailed(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        context: 'unified_completion_not_committed',
+        error: receipt.kind,
+      });
+    }
+    emitTaskCompleted(auditWriter, {
+      fullTaskId: task.id as FullTaskId,
+      shortTaskId: taskShortId(task),
+      status: completion.completion.result.isError ? 'err' : 'ok',
+      kind: 'tool',
+      toolName: task.toolName,
+      elapsedMs: Date.now() - taskStartTime,
+    });
+    return;
+  }
   const result: ToolResult = { success: true, content: resultContent };
 
   try {

@@ -35,6 +35,7 @@ export type MigratedExecTerminalIntentStage =
   | 'short_id_index_save'
   | 'identity_checkpoint_audit'
   | 'migration_index_save'
+  | 'migration_inbox_intent'
   | 'output_append'
   | 'exit_record_write';
 

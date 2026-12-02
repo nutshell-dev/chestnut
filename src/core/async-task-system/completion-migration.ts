@@ -27,12 +27,14 @@ import {
   createProcessedResultStore,
   readTaskCompletionRecord,
   serializeTaskCompletionRecord,
+  validateTaskCompletionResult,
+  writeTaskCompletionRecord,
   type TaskCompletionRecord,
 } from './processed-result-store.js';
 import { createTaskCompletionCommitter } from './completion-commit.js';
 import { requireDurableRecordWrite, confirmExistingRecordDurability } from './execution-durability.js';
 import { requireActivatedQueueProtocol } from './queue-protocol.js';
-import type { SubAgentTask, ToolTask } from './types.js';
+import { readFullTaskId, type SubAgentTask, type ToolTask } from './types.js';
 
 export const MIGRATION_DIR = 'migration-v2' as const;
 export const MIGRATION_MANIFEST_FILE = 'manifest.json' as const;
@@ -191,45 +193,85 @@ export async function migrateLegacyTaskToV2(
 
   const terminal = task.terminalState ?? (envelope.isError ? 'failed' : 'done');
   const disposition = terminal === 'done' ? 'returned' : 'execution_failed';
-
-  // The v1 bytes are already durable in the backup directory. Remove the old
-  // file before the v2 committer reads the authority; otherwise the v1 schema
-  // is correctly rejected as a different authority version. If the commit does
-  // not complete, restore v1 unless a v2 record was already published.
   const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
-  try {
-    await fs.delete(envelopePath);
-  } catch (error) {
-    if (!isFileNotFound(error)) {
-      return { kind: 'not_migratable', reason: `could not retire v1 envelope: ${formatErr(error)}`, evidence: error, backupDir: backup.dir };
+  const sourceEnvelopeHash = sha256Hex(await fs.read(envelopePath));
+
+  // Conversion intent is durable BEFORE the v2 bytes. A restart reuses the
+  // fixed completedAt/target selection and never re-derives business meaning.
+  const intentPath = `${backup.dir}/conversion-intent.json`;
+  const intentBody = JSON.stringify({
+    schema_version: 1,
+    taskId,
+    sourceTaskHash: backup.inputHashes[MIGRATION_TASK_FILE],
+    sourceEnvelopeHash,
+    terminal,
+    disposition,
+    delivery: 'inbox',
+    completedAt: deps.now?.() ?? new Date().toISOString(),
+  }, null, 2);
+  const existingIntent = await readOptional(fs, intentPath);
+  let intent: {
+    completedAt: string;
+    terminal: 'done' | 'failed';
+    disposition: 'returned' | 'execution_failed';
+    sourceEnvelopeHash: string;
+  };
+  if (existingIntent !== undefined) {
+    const parsed = JSON.parse(existingIntent) as typeof intent;
+    if (parsed.sourceEnvelopeHash !== sourceEnvelopeHash) {
+      return { kind: 'not_migratable', reason: 'conversion intent source hash no longer matches current envelope', backupDir: backup.dir };
     }
-  }
-  const restoreV1 = async (): Promise<void> => {
-    const v2 = await readTaskCompletionRecord(fs, taskId).catch(() => undefined);
-    if (v2 !== undefined) return;
-    const backupBytes = await readOptional(fs, `${backup.dir}/${MIGRATION_ENVELOPE_FILE}`);
-    if (backupBytes === undefined) return;
+    intent = parsed;
+  } else {
     requireDurableRecordWrite(
-      { kind: 'result_envelope', path: envelopePath },
-      await fs.writeAtomic(envelopePath, backupBytes),
+      { kind: 'result_envelope', path: intentPath },
+      await fs.writeAtomic(intentPath, intentBody),
     );
-    confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: envelopePath });
+    confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: intentPath });
+    intent = JSON.parse(intentBody) as typeof intent;
+  }
+
+  const recordTaskId = readFullTaskId(taskId);
+  if (recordTaskId === undefined) {
+    return { kind: 'not_migratable', reason: 'task id is not a full UUID', backupDir: backup.dir };
+  }
+  const validated = validateTaskCompletionResult(importedResult(envelope));
+  if (!validated.ok) {
+    return { kind: 'not_migratable', reason: 'v1 envelope content is not a valid v2 result', evidence: validated.diagnostics, backupDir: backup.dir };
+  }
+  const record: TaskCompletionRecord = {
+    schema_version: 2,
+    taskId: recordTaskId,
+    terminal: intent.terminal,
+    disposition: intent.disposition,
+    completedAt: intent.completedAt,
+    delivery: 'inbox',
+    result: {
+      content: validated.value.content,
+      is_error: validated.value.isError,
+      ...(validated.value.error !== undefined ? { error: validated.value.error } : {}),
+      ...(validated.value.metadata !== undefined ? { metadata: validated.value.metadata } : {}),
+    },
   };
 
-  const committer = createTaskCompletionCommitter({ fs, now: deps.now });
-  let receipt;
-  try {
-    receipt = await committer.commitTaskCompletion(task, importedResult(envelope), {
-      terminal,
-      disposition,
-      delivery: 'inbox',
-    });
-  } catch (error) {
-    await restoreV1();
-    return { kind: 'not_migratable', reason: `v2 commit failed: ${formatErr(error)}`, evidence: error, backupDir: backup.dir };
-  }
+  // Atomic replacement at the SAME path: v1 bytes stay untouched on failure and
+  // v2 is never rolled back to v1 once visible. The committer then confirms the
+  // record and advances the lifecycle directory idempotently.
+  const written = await writeTaskCompletionRecord(fs, record);
+  requireDurableRecordWrite({ kind: 'result_envelope', path: envelopePath }, written);
+  confirmTaskCompletionDurability(fs, taskId);
+  const committer = createTaskCompletionCommitter({ fs, now: () => intent.completedAt });
+  const receipt = await committer.commitTaskCompletion(task, {
+    content: record.result.content,
+    isError: record.result.is_error,
+    ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+    ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}),
+  }, {
+    terminal: record.terminal,
+    disposition: record.disposition,
+    delivery: record.delivery,
+  });
   if (receipt.kind !== 'committed') {
-    await restoreV1();
     return { kind: 'pending_confirmation', receipt, backupDir: backup.dir };
   }
 
