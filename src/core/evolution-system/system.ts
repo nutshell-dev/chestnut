@@ -53,6 +53,33 @@ interface RetroResult {
 }
 
 /**
+ * Phase 2291 Step B：私有提交路径的正常结果。observe 只允许以已确认的接收
+ * 结果 resolve，因此 submit 不再可能返回 error/missing。
+ */
+type SubmittedRetroResult = Omit<RetroResult, 'status'> & {
+  status: 'submitted' | 'already_submitted';
+};
+
+/**
+ * Phase 2291 Step B：observe 的确认契约。
+ *
+ * - submitted / already_submitted：工作项已耐久落位为 submitted。
+ * - accepted_for_recovery：已读到有效 dispatching row，工作项由本模块耐久
+ *   接收，但立即派发未确认；原始 row 留在 dispatching，由既有恢复模型
+ *   继续负责。taskId 始终是 row 上的稳定身份。
+ *
+ * 未取得可确认的接收事实时 observe 必须 reject（原对象/原错误），不得用
+ * `status=error` resolve 让调用方误以为确认成功。
+ */
+type ObservedContractResult =
+  | SubmittedRetroResult
+  | {
+    status: 'accepted_for_recovery';
+    taskId: string;
+    detail: string;
+  };
+
+/**
  * Phase 1396 Step M: 跨模块传递的已完成契约稳定身份。
  * completedAt / archive path / observer cursor / summon source 都不跨边界。
  */
@@ -99,12 +126,16 @@ export class EvolutionSystem {
   /**
    * Phase 1396 Step M: contract completed 事实入口（ContractObserver 经 Assembly 喂入）。
    * EvolutionSystem 先幂等提交 v2 work item，再 acquire/dispatch；重复观察由
-   * durable row 吸收。注册/派发失败保留 durable 状态，由 recoverRetrospectives 恢复。
+   * durable row 吸收。
+   *
+   * Phase 2291 Step B：resolve 仅表示明确耐久接收。ensure/查询/迁移失败、
+   * ensure 后 row 消失、acquire 后读不到 row 都 reject；只有已取得有效
+   * dispatching row 后的立即派发失败以 accepted_for_recovery resolve。
    */
   async observeContractCompleted(
     ref: CompletedContractRef,
     ctx: MotionReviewContext,
-  ): Promise<RetroResult> {
+  ): Promise<ObservedContractResult> {
     // 1. 先幂等提交 v2 work item —— 只有落盘成功后才允许推进 observer 水位。
     try {
       await this.store.ensure({
@@ -112,28 +143,30 @@ export class EvolutionSystem {
         targetExecutorId: ref.executorId,
       });
     } catch (e) {
+      // 审计保留完整 code/message；原错误原样上抛，不重新构造 Error 丢 code/cause。
       this.deps.audit.write(
         RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
         `contractId=${ref.contractId}`,
         `state=observe`,
         `reason=${formatErr(e)}`,
       );
-      return { status: 'error', detail: formatErr(e) };
+      throw e;
     }
 
     // 2. acquire dispatch authority；'busy' = 上次崩于 dispatching（或并发在飞）——
     //    原地重投同一 durable row（task_id 稳定、幂等），使 observer 重试同 boot 内收敛。
+    //    beginDispatch 的查询/迁移异常继续直传，不折叠成 business disposition。
     const disposition = await this.store.beginDispatch(ref.contractId);
     if (disposition === 'submitted') return { status: 'already_submitted' };
     if (disposition === 'missing') {
-      // ensure 刚写成功却读不到：防御分支，audit 可观察。
+      // ensure 刚写成功却读不到：防御分支，audit 可观察；仍不得确认成功。
       this.deps.audit.write(
         RETRO_AUDIT_EVENTS.RETRO_STORE_CORRUPT,
         `contractId=${ref.contractId}`,
         `state=ready`,
         `reason=row_disappeared_after_ensure`,
       );
-      return { status: 'error', detail: 'work_item_lost_after_ensure' };
+      throw new Error(`work_item_lost_after_ensure: contractId=${ref.contractId}`);
     }
 
     const item = await this.store.readDispatching(ref.contractId);
@@ -144,9 +177,12 @@ export class EvolutionSystem {
         `state=dispatching`,
         `reason=row_disappeared_after_acquire`,
       );
-      return { status: 'error', detail: 'dispatching_row_lost' };
+      throw new Error(`dispatching_row_lost: contractId=${ref.contractId}`);
     }
 
+    // 3. 到这里 item 已是有效 dispatching row：工作项已被本模块耐久接收。
+    //    仅包住立即派发；prepare/schedule/markSubmitted 失败显式表达“已接收、
+    //    未确认派发”，不伪称 submitted，也不把 catch 扩大到上面的接收判定。
     try {
       return await this.submitDispatching(item, ctx);
     } catch (e) {
@@ -157,7 +193,11 @@ export class EvolutionSystem {
         `state=dispatching`,
         `reason=${formatErr(e)}`,
       );
-      return { status: 'error', detail: formatErr(e) };
+      return {
+        status: 'accepted_for_recovery',
+        taskId: item.task_id,
+        detail: formatErr(e),
+      };
     }
   }
 
@@ -232,11 +272,15 @@ export class EvolutionSystem {
   /**
    * Single path for submitting a dispatching row. Keeps the row in dispatching
    * on schedule/markSubmitted failure so recovery can retry.
+   *
+   * Phase 2291 Step B：正常结果只有 submitted/already_submitted；失败由
+   * observe 的已接收边界转成 accepted_for_recovery，notify/recover 入口的
+   * 旧 RetroResult 语义不变。
    */
   private async submitDispatching(
     item: RetrospectiveWorkItem,
     ctx: MotionReviewContext,
-  ): Promise<RetroResult> {
+  ): Promise<SubmittedRetroResult> {
     // A durable ATS task is the prepared declaration. Replay it byte-for-byte by
     // payload value; never inject new defaults, prompt text or skill summaries.
     const persisted = await this._readPersistedPreparedRetroTask(item, ctx);

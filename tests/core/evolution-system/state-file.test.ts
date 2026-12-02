@@ -7,7 +7,12 @@ import { randomUUID } from 'crypto';
 import { EvolutionSystem } from '../../../src/core/evolution-system/system.js';
 import type { MotionReviewContext } from '../../../src/core/evolution-system/system.js';
 import { RetrospectiveStore } from '../../../src/core/evolution-system/retrospective-store.js';
-import { READY_DIR, DISPATCHING_DIR, SUBMITTED_DIR } from '../../../src/core/evolution-system/retrospective-store.js';
+import {
+  CLAIMS_DIR,
+  READY_DIR,
+  DISPATCHING_DIR,
+  SUBMITTED_DIR,
+} from '../../../src/core/evolution-system/retrospective-store.js';
 import { RETRO_AUDIT_EVENTS } from '../../../src/core/evolution-system/retro-audit-events.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../../src/core/evolution-system/index.js';
@@ -36,6 +41,7 @@ const { mockSchedulePrepared } = vi.hoisted(() => ({
 interface TestFixtures {
   tmpBase: string;
   motionDir: string;
+  motionFs: NodeFileSystem;
   clawsBaseDir: string;
   contractId: string;
   ctx: MotionReviewContext;
@@ -91,6 +97,27 @@ async function setupFixtures(overrides?: {
 
 async function cleanupFixtures(tmpBase: string) {
   await fs.rm(tmpBase, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
+}
+
+/**
+ * Phase 2291：用同一磁盘夹具构造全新 NodeFileSystem/EvolutionSystem，
+ * 模拟进程重启后只依据持久 row/claim 的恢复路径。
+ */
+function makeFreshSystem(fixtures: TestFixtures, motionFs: NodeFileSystem) {
+  const ctx: MotionReviewContext = { ...fixtures.ctx, motionFs };
+  const evolutionSystem = new EvolutionSystem({
+    fs: motionFs,
+    audit: fixtures.mockAudit as any,
+    taskSystem: { schedulePrepared: mockSchedulePrepared } as any,
+    prepareSubagentInput: prepareRetroInputForTest,
+    contractManager: {} as any,
+    skillVersions: mockSkillVersions as any,
+  });
+  return { evolutionSystem, ctx };
+}
+
+function faultOf(code: string, message: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(message), { code });
 }
 
 describe('EvolutionSystem disk-state dispatch', () => {
@@ -272,19 +299,34 @@ describe('EvolutionSystem disk-state dispatch', () => {
       expect(mockSchedulePrepared).toHaveBeenCalledTimes(1);
     });
 
-    it('conflicting executor on duplicate observation → error + conflict audit, no dispatch', async () => {
+    it('conflicting executor on duplicate observation rejects + conflict audit, no dispatch, bytes unchanged', async () => {
       fixtures = await setupFixtures();
-      const { contractId, ctx, evolutionSystem, mockAudit } = fixtures;
+      const { contractId, ctx, evolutionSystem, mockAudit, motionFs } = fixtures;
 
       await evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx);
       mockSchedulePrepared.mockClear();
 
-      const conflict = await evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-b' as any }, ctx);
-      expect(conflict.status).toBe('error');
+      const submittedPath = `${SUBMITTED_DIR}/${contractId}.json`;
+      const claimPath = `${CLAIMS_DIR}/${contractId}.json`;
+      const before = {
+        submitted: await motionFs.read(submittedPath),
+        claim: await motionFs.read(claimPath),
+      };
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-b' as any }, ctx),
+      ).rejects.toThrow(`Retrospective registration conflict for ${contractId}`);
       expect(mockSchedulePrepared).not.toHaveBeenCalled();
       expect(mockAudit.write.mock.calls).toContainEqual(
         expect.arrayContaining([RETRO_AUDIT_EVENTS.RETRO_STORE_REGISTRATION_CONFLICT]),
       );
+      expect(mockAudit.write.mock.calls).toContainEqual(
+        expect.arrayContaining([RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED, 'state=observe']),
+      );
+      // 原 claim/row 全字节不变，冲突观察不删不写既有身份事实。
+      expect(await motionFs.read(submittedPath)).toBe(before.submitted);
+      expect(await motionFs.read(claimPath)).toBe(before.claim);
+      expect(await motionFs.exists(`${READY_DIR}/${contractId}.json`)).toBe(false);
     });
 
     it('crash after row commit before dispatch → re-observation dispatches the same durable row', async () => {
@@ -301,19 +343,325 @@ describe('EvolutionSystem disk-state dispatch', () => {
       expect(mockSchedulePrepared.mock.calls[0][1].id).toBe(committed.taskId);
     });
 
-    it('dispatch failure keeps dispatching row + audit; retry resubmits and succeeds once', async () => {
+    it('dispatch failure keeps dispatching row + stable taskId; retry resubmits and succeeds once', async () => {
       fixtures = await setupFixtures();
-      const { contractId, ctx, evolutionSystem, motionFs } = fixtures;
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
 
+      mockSchedulePrepared.mockImplementation(async (_kind: string, prepared: { id: string }) => ({
+        taskId: prepared.id,
+        disposition: 'created',
+      }));
       mockSchedulePrepared.mockRejectedValueOnce(new Error('scheduler down'));
       const first = await evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx);
-      expect(first.status).toBe('error');
+      expect(first.status).toBe('accepted_for_recovery');
+      expect(first.detail).toContain('scheduler down');
       expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(true);
+      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+      const dispatchingRow = JSON.parse(await motionFs.read(`${DISPATCHING_DIR}/${contractId}.json`));
+      expect((first as { taskId: string }).taskId).toBe(dispatchingRow.task_id);
+      // accepted 不伪造 submitted，也不写 submitted 审计。
+      expect(mockAudit.write.mock.calls).toContainEqual(
+        expect.arrayContaining([RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED, 'state=dispatching']),
+      );
+      expect(mockAudit.write.mock.calls.some(
+        call => call[0] === RETRO_AUDIT_EVENTS.RETRO_DISPATCH_SUBMITTED,
+      )).toBe(false);
 
       const second = await evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx);
       expect(second.status).toBe('submitted');
+      expect((second as { taskId: string }).taskId).toBe(dispatchingRow.task_id);
       expect(mockSchedulePrepared).toHaveBeenCalledTimes(2);
+      expect(mockSchedulePrepared.mock.calls[1][1].id).toBe(dispatchingRow.task_id);
       expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(true);
+      expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(false);
+    });
+  });
+
+  describe('Phase 2291 Step B: durable receive-result boundary', () => {
+    for (const code of ['EACCES', 'EIO'] as const) {
+      it(`B01 rejects the original ensureDir ${code} with no claim/row/task and no success confirmation`, async () => {
+        fixtures = await setupFixtures();
+        const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+        const fault = faultOf(code, `injected ensureDir ${code}`);
+        const ensureDirSpy = vi.spyOn(motionFs, 'ensureDir').mockRejectedValueOnce(fault);
+
+        await expect(
+          evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+        ).rejects.toBe(fault);
+
+        expect(ensureDirSpy).toHaveBeenCalled();
+        expect(await motionFs.exists(`${READY_DIR}/${contractId}.json`)).toBe(false);
+        expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(false);
+        expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+        expect(await motionFs.exists(`${CLAIMS_DIR}/${contractId}.json`)).toBe(false);
+        expect(mockSchedulePrepared).not.toHaveBeenCalled();
+        const entry = mockAudit.write.mock.calls.find(
+          call => call[0] === RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
+        );
+        expect(entry).toEqual(expect.arrayContaining([
+          'contractId=' + contractId,
+          'state=observe',
+          expect.stringContaining(`[${code}]`),
+          expect.stringContaining(`injected ensureDir ${code}`),
+        ]));
+
+        // 撤除故障：同一实例重观察收敛，证明失败没有留下身份/row。
+        const retried = await evolutionSystem.observeContractCompleted(
+          { contractId, executorId: 'claw-a' as any },
+          ctx,
+        );
+        expect(retried.status).toBe('submitted');
+        expect(mockSchedulePrepared).toHaveBeenCalledTimes(1);
+        expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(true);
+        ensureDirSpy.mockRestore();
+      });
+    }
+
+    it('B02 first ready writeExclusive failure keeps the claim and a new System recovers the same task identity', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, motionDir } = fixtures;
+      const readyPath = `${READY_DIR}/${contractId}.json`;
+      const claimPath = `${CLAIMS_DIR}/${contractId}.json`;
+      const fault = faultOf('EACCES', 'injected ready-row EACCES');
+      const originalWriteExclusive = motionFs.writeExclusive.bind(motionFs);
+      const writeSpy = vi.spyOn(motionFs, 'writeExclusive').mockImplementation(async (p, content) => {
+        if (p === readyPath) throw fault;
+        return originalWriteExclusive(p, content);
+      });
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+      ).rejects.toBe(fault);
+
+      expect(await motionFs.exists(claimPath)).toBe(true);
+      expect(await motionFs.exists(readyPath)).toBe(false);
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      const claimBytes = await motionFs.read(claimPath);
+      const claim = JSON.parse(claimBytes);
+      writeSpy.mockRestore();
+
+      // 新 NodeFileSystem/EvolutionSystem 只读取原磁盘事实，采用 claim 中的原 task id。
+      const recoveredFs = new NodeFileSystem({ baseDir: motionDir });
+      const recovered = makeFreshSystem(fixtures, recoveredFs);
+      const first = await recovered.evolutionSystem.observeContractCompleted(
+        { contractId, executorId: 'claw-a' as any },
+        recovered.ctx,
+      );
+      expect(first.status).toBe('submitted');
+      expect(mockSchedulePrepared).toHaveBeenCalledTimes(1);
+      expect(mockSchedulePrepared.mock.calls[0][1].id).toBe(claim.task_id);
+      const submitted = JSON.parse(await recoveredFs.read(`${SUBMITTED_DIR}/${contractId}.json`));
+      expect(submitted.task_id).toBe(claim.task_id);
+      // 原 claim 字节未被恢复重写。
+      expect(await recoveredFs.read(claimPath)).toBe(claimBytes);
+
+      const again = await recovered.evolutionSystem.observeContractCompleted(
+        { contractId, executorId: 'claw-a' as any },
+        recovered.ctx,
+      );
+      expect(again.status).toBe('already_submitted');
+      expect(mockSchedulePrepared).toHaveBeenCalledTimes(1);
+    });
+
+    it('B04 rejects work_item_lost_after_ensure when the row disappears between ensure and beginDispatch', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const readyPath = `${READY_DIR}/${contractId}.json`;
+      const originalEnsure = RetrospectiveStore.prototype.ensure;
+      let hideReady = false;
+      const ensureSpy = vi.spyOn(RetrospectiveStore.prototype, 'ensure').mockImplementation(
+        async function (this: RetrospectiveStore, input: any) {
+          const result = await originalEnsure.call(this, input);
+          // 防御分支注入：真实 ensure 成功后，让 beginDispatch 的查询看不到已存在的 ready row。
+          hideReady = true;
+          return result;
+        },
+      );
+      const originalExists = motionFs.exists.bind(motionFs);
+      const existsSpy = vi.spyOn(motionFs, 'exists').mockImplementation(
+        async (candidate: string) => (hideReady && candidate === readyPath ? false : originalExists(candidate)),
+      );
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+      ).rejects.toThrow(`work_item_lost_after_ensure: contractId=${contractId}`);
+
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      expect(await motionFs.read(readyPath)).toBeTruthy();
+      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+      expect(mockAudit.write.mock.calls).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.RETRO_STORE_CORRUPT,
+        `contractId=${contractId}`,
+        'state=ready',
+        'reason=row_disappeared_after_ensure',
+      ]));
+      ensureSpy.mockRestore();
+      existsSpy.mockRestore();
+    });
+
+    it('B04 rejects dispatching_row_lost when the acquired dispatching row is unreadable', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const dispatchingPath = `${DISPATCHING_DIR}/${contractId}.json`;
+      const originalRead = motionFs.read.bind(motionFs);
+      const readSpy = vi.spyOn(motionFs, 'read').mockImplementation(async (p: string) => {
+        if (p === dispatchingPath) throw faultOf('ENOENT', 'injected dispatching ENOENT');
+        return originalRead(p);
+      });
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+      ).rejects.toThrow(`dispatching_row_lost: contractId=${contractId}`);
+
+      readSpy.mockRestore();
+      expect(await motionFs.exists(dispatchingPath)).toBe(true);
+      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      expect(mockAudit.write.mock.calls).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.RETRO_STORE_CORRUPT,
+        `contractId=${contractId}`,
+        'state=dispatching',
+        'reason=row_disappeared_after_acquire',
+      ]));
+    });
+
+    it('B05 propagates an unknown beginDispatch I/O error without accepted_for_recovery', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const readyPath = `${READY_DIR}/${contractId}.json`;
+      const fault = faultOf('EIO', 'injected beginDispatch EIO');
+      const originalEnsure = RetrospectiveStore.prototype.ensure;
+      let armed = false;
+      const ensureSpy = vi.spyOn(RetrospectiveStore.prototype, 'ensure').mockImplementation(
+        async function (this: RetrospectiveStore, input: any) {
+          const result = await originalEnsure.call(this, input);
+          armed = true;
+          return result;
+        },
+      );
+      const originalExists = motionFs.exists.bind(motionFs);
+      const existsSpy = vi.spyOn(motionFs, 'exists').mockImplementation(async (candidate: string) => {
+        if (armed && candidate === readyPath) throw fault;
+        return originalExists(candidate);
+      });
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+      ).rejects.toBe(fault);
+
+      ensureSpy.mockRestore();
+      existsSpy.mockRestore();
+      expect(await motionFs.exists(readyPath)).toBe(true);
+      expect(await motionFs.exists(`${CLAIMS_DIR}/${contractId}.json`)).toBe(true);
+      expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(false);
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      // 未进入 accepted 边界：observe 没有写 dispatching 失败审计。
+      expect(mockAudit.write.mock.calls.some(
+        call => call[0] === RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED &&
+          call.some((col: unknown) => col === 'state=dispatching'),
+      )).toBe(false);
+    });
+
+    it('B05 propagates an unknown readDispatching error without entering the submit catch', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const fault = faultOf('EIO', 'injected readDispatching EIO');
+      const readSpy = vi.spyOn(RetrospectiveStore.prototype, 'readDispatching')
+        .mockRejectedValueOnce(fault);
+
+      await expect(
+        evolutionSystem.observeContractCompleted({ contractId, executorId: 'claw-a' as any }, ctx),
+      ).rejects.toBe(fault);
+
+      readSpy.mockRestore();
+      expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(true);
+      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+      expect(await motionFs.exists(`${CLAIMS_DIR}/${contractId}.json`)).toBe(true);
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      expect(mockAudit.write.mock.calls.some(
+        call => call[0] === RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED &&
+          call.some((col: unknown) => col === 'state=dispatching'),
+      )).toBe(false);
+    });
+
+    it('B06 prepare failure is accepted_for_recovery with the dispatching row task id and no fake submitted', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const prepareFault = new Error('prepare boom');
+      (ctx.clawContractManagerFactory as any).mockReturnValueOnce({
+        readContractYamlRaw: vi.fn().mockRejectedValue(prepareFault),
+        getProgress: vi.fn().mockResolvedValue({ completed_at: new Date().toISOString() }),
+      });
+
+      const result = await evolutionSystem.observeContractCompleted(
+        { contractId, executorId: 'claw-a' as any },
+        ctx,
+      );
+
+      expect(result.status).toBe('accepted_for_recovery');
+      expect(result.detail).toContain('prepare boom');
+      const dispatchingRow = JSON.parse(await motionFs.read(`${DISPATCHING_DIR}/${contractId}.json`));
+      expect((result as { taskId: string }).taskId).toBe(dispatchingRow.task_id);
+      expect(mockSchedulePrepared).not.toHaveBeenCalled();
+      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(false);
+      expect(mockAudit.write.mock.calls).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.YAML_FAILED,
+        `contractId=${contractId}`,
+      ]));
+      expect(mockAudit.write.mock.calls).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
+        `contractId=${contractId}`,
+        'state=dispatching',
+        expect.stringContaining('prepare boom'),
+      ]));
+    });
+
+    it('B06 markSubmitted move failure is accepted_for_recovery; row stays dispatching and retry converges', async () => {
+      fixtures = await setupFixtures();
+      const { contractId, ctx, evolutionSystem, motionFs, mockAudit } = fixtures;
+      const dispatchingPath = `${DISPATCHING_DIR}/${contractId}.json`;
+      const submittedPath = `${SUBMITTED_DIR}/${contractId}.json`;
+      const fault = faultOf('EACCES', 'injected markSubmitted EACCES');
+      const originalMove = motionFs.move.bind(motionFs);
+      const moveSpy = vi.spyOn(motionFs, 'move').mockImplementation(async (from: string, to: string) => {
+        if (from === dispatchingPath && to === submittedPath) throw fault;
+        return originalMove(from, to);
+      });
+      mockSchedulePrepared.mockImplementation(async (_kind: string, prepared: { id: string }) => ({
+        taskId: prepared.id,
+        disposition: 'created',
+      }));
+
+      const result = await evolutionSystem.observeContractCompleted(
+        { contractId, executorId: 'claw-a' as any },
+        ctx,
+      );
+      expect(result.status).toBe('accepted_for_recovery');
+      expect(result.detail).toContain('[EACCES]');
+      expect(result.detail).toContain('injected markSubmitted EACCES');
+      const dispatchingRow = JSON.parse(await motionFs.read(dispatchingPath));
+      expect((result as { taskId: string }).taskId).toBe(dispatchingRow.task_id);
+      expect(await motionFs.exists(submittedPath)).toBe(false);
+      expect(mockAudit.write.mock.calls.some(
+        call => call[0] === RETRO_AUDIT_EVENTS.RETRO_DISPATCH_SUBMITTED,
+      )).toBe(false);
+      expect(mockAudit.write.mock.calls).toContainEqual(expect.arrayContaining([
+        RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
+        `contractId=${contractId}`,
+        'state=dispatching',
+        expect.stringContaining('[EACCES]'),
+      ]));
+
+      moveSpy.mockRestore();
+      const retry = await evolutionSystem.observeContractCompleted(
+        { contractId, executorId: 'claw-a' as any },
+        ctx,
+      );
+      expect(retry.status).toBe('submitted');
+      expect((retry as { taskId: string }).taskId).toBe(dispatchingRow.task_id);
+      expect(mockSchedulePrepared).toHaveBeenCalledTimes(2);
+      const submitted = JSON.parse(await motionFs.read(submittedPath));
+      expect(submitted.task_id).toBe(dispatchingRow.task_id);
     });
   });
 

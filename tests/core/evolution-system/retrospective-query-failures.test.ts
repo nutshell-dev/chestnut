@@ -691,7 +691,7 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
         probe.restore();
       });
 
-      it(`observeContractCompleted keeps ${queryFault.code} in error detail and audit`, async () => {
+      it(`observeContractCompleted rejects ${queryFault.code} and keeps code/message in the observe audit`, async () => {
         fixture = await createFixture();
         const f = fixture;
         const fault = faultOf(queryFault.code, queryFault.sentinel);
@@ -700,14 +700,13 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
           error: fault,
         }]);
 
-        const result = await f.system.observeContractCompleted({
+        // Phase 2291 Step B：查询异常不是接收确认，必须 reject 原对象而不是
+        // 以 status=error resolve 让调用方推进水位。
+        await expect(f.system.observeContractCompleted({
           contractId: f.contractId,
           executorId: 'claw-a',
-        }, f.ctx);
+        }, f.ctx)).rejects.toBe(fault);
 
-        expect(result.status).toBe('error');
-        expect(result.detail).toContain(`[${queryFault.code}]`);
-        expect(result.detail).toContain(`injected query ${queryFault.sentinel}`);
         const entry = auditEvent(
           f.audit.events,
           RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
@@ -716,7 +715,14 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
           `injected query ${queryFault.sentinel}`,
         );
         expect(entry).toBeDefined();
-        expect((await rowSnapshot(f.motionFs, f.contractId))[rowPath(f.contractId, 'ready')]).toBeNull();
+        expect(await rowSnapshot(f.motionFs, f.contractId)).toEqual({
+          [rowPath(f.contractId, 'ready')]: null,
+          [rowPath(f.contractId, 'dispatching')]: null,
+          [rowPath(f.contractId, 'submitted')]: null,
+          [`${CLAIMS_DIR}/${f.contractId}.json`]: null,
+          [`${RETIRED_DIR}/${f.contractId}.json`]: null,
+          [`${ORPHAN_OUTCOMES_DIR}/${f.contractId}.json`]: null,
+        });
         expect(await taskFiles(f.motionFs)).toEqual([]);
         probe.restore();
       });
@@ -774,5 +780,59 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
         expect((JSON.parse(await recoveredFs.read(tasks[0])) as { id: string }).id).toBe(taskId);
       });
     }
+
+    it('B06 markSubmitted failure keeps the unique real ATS task, original prepared bytes and stable task id', async () => {
+      fixture = await createFixture();
+      const f = fixture;
+      const dispatchingPath = rowPath(f.contractId, 'dispatching');
+      const submittedPath = rowPath(f.contractId, 'submitted');
+      const fault = faultOf('EACCES', 'injected markSubmitted submit move');
+      let failSubmitMove = true;
+      const originalMove = f.motionFs.move.bind(f.motionFs);
+      const moveSpy = vi.spyOn(f.motionFs, 'move').mockImplementation(async (from: string, to: string) => {
+        if (failSubmitMove && from === dispatchingPath && to === submittedPath) throw fault;
+        return originalMove(from, to);
+      });
+
+      const accepted = await f.system.observeContractCompleted({
+        contractId: f.contractId,
+        executorId: 'claw-a',
+      }, f.ctx);
+
+      expect(accepted.status).toBe('accepted_for_recovery');
+      expect(accepted.detail).toContain('[EACCES]');
+      const dispatchingBytes = await f.motionFs.read(dispatchingPath);
+      const taskId = taskIdFromBytes(dispatchingBytes);
+      expect((accepted as { taskId: string }).taskId).toBe(taskId);
+      expect(await readOptional(f.motionFs, submittedPath)).toBeNull();
+      const tasks = await taskFiles(f.motionFs);
+      expect(tasks).toEqual([`${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`]);
+      const preparedBytes = await f.motionFs.read(tasks[0]);
+      expect((JSON.parse(preparedBytes) as { id: string }).id).toBe(taskId);
+      expect(auditEvent(
+        f.audit.events,
+        RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED,
+        'state=dispatching',
+        '[EACCES]',
+        'injected markSubmitted submit move',
+      )).toBeDefined();
+      // accepted 不写 submitted 事实。
+      expect(auditEvent(f.audit.events, RETRO_AUDIT_EVENTS.RETRO_DISPATCH_SUBMITTED)).toBeUndefined();
+
+      failSubmitMove = false;
+      const submitted = await f.system.observeContractCompleted({
+        contractId: f.contractId,
+        executorId: 'claw-a',
+      }, f.ctx);
+      expect(submitted.status).toBe('submitted');
+      expect((submitted as { taskId: string }).taskId).toBe(taskId);
+      // 真实 ATS 幂等：同一 task id 只有一个 task 文件，prepared 字节原样保留。
+      expect(await taskFiles(f.motionFs)).toEqual(tasks);
+      expect(await f.motionFs.read(tasks[0])).toBe(preparedBytes);
+      expect(taskIdFromBytes(await f.motionFs.read(submittedPath))).toBe(taskId);
+      expect(await readOptional(f.motionFs, dispatchingPath)).toBeNull();
+      expect(auditEvent(f.audit.events, RETRO_AUDIT_EVENTS.RETRO_DISPATCH_SUBMITTED)).toBeDefined();
+      moveSpy.mockRestore();
+    });
   });
 });
