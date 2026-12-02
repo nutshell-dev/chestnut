@@ -376,8 +376,11 @@ describe('Step E-5: waiting 任务 cancelDetailed → 通知 + failed，不 not_
     if (outcome.kind === 'cancelled') {
       expect(outcome.from).toBe('running_waiting');
     }
-    // parent 收到 fallback 通知
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
+    // R1: cancellation persists the v2 result; the legacy fallback sender is
+    // no longer the terminal gate or the delivery path.
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    const envelope = JSON.parse(fileMap.get(`tasks/queues/results/${task.id}/result-envelope.json`)!);
+    expect(envelope).toMatchObject({ terminal: 'failed', disposition: 'cancelled' });
     // 任务到 failed、不误转 done
     expect(fileMap.has(`tasks/queues/failed/${task.id}.json`)).toBe(true);
     expect(fileMap.has(`tasks/queues/running/${task.id}.json`)).toBe(false);

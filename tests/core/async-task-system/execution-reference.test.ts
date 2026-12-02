@@ -7,6 +7,8 @@ import { createExecutionInputStore } from '../../../src/core/async-task-system/e
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { recoverTasks } from '../../../src/core/async-task-system/task-recovery.js';
+import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import { scanDeliveryPackets } from '../../../src/core/async-task-system/delivery-packet-store.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -122,13 +124,22 @@ describe('Phase 2248 F execution references', () => {
     expect(cancelled).toMatchObject({ kind: 'running_cancelled', settle: { kind: 'timeout' }, terminal: 'not_observed' });
     expect(system.getInProcessRunningCount()).toBe(1);
     expect(ref.requestStop).toHaveBeenCalledTimes(1);
+    // R1: the injected legacy sink is not the delivery path.
     expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(false);
 
     pending.resolve(outcome(identity, 'interrupted'));
     await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
-    expect(deliver).toHaveBeenCalledTimes(1);
+    // Exactly one v2 completion + packet membership is the delivery authority;
+    // the legacy sink must never be called for this v2 task.
+    expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
+    const record = await readTaskCompletionRecord(fs, item.id);
+    expect(record).toMatchObject({ terminal: 'failed', disposition: 'execution_failed' });
+    const packets = await scanDeliveryPackets(fs);
+    expect(packets.unknown).toEqual([]);
+    expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
+      .toHaveLength(1);
     await system.shutdown(1);
   });
 

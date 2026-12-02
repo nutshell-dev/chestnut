@@ -254,7 +254,11 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     expect(start).toHaveBeenCalledTimes(0);
     expect(await fs.exists(pendingPath)).toBe(false);
     expect(await fs.exists(runningPath)).toBe(true);
-    expect(JSON.parse(await fs.read(runningPath))).toEqual(task);
+    expect(JSON.parse(await fs.read(runningPath))).toMatchObject(task);
+    expect(JSON.parse(await fs.read(runningPath))).toMatchObject({
+      completionProtocol: 2,
+      deliveryMode: 'inbox',
+    });
     expect(observation).toMatchObject({
       work: 'quiesced',
       pending: [],
@@ -267,7 +271,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     )).toBe(true);
   });
 
-  it('B4: result persistence does not complete shutdown while finally is pending, and its failure is retained', async () => {
+  it('B4: result persistence does not complete shutdown while finally is pending; failure stays a retry reference', async () => {
     const task = makeTask();
     const completion = deferred<TaskSourceOutcome>();
     const identity: TaskExecutionIdentity = {
@@ -283,8 +287,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
     class FinallyGateFs extends NodeFileSystem {
       override async writeAtomic(path: string, content: string) {
-        const terminalWrite = path === runningPath
-          && (JSON.parse(content) as { terminalState?: string }).terminalState === 'done';
+        const terminalWrite = path.endsWith(`/${RESULT_ENVELOPE_FILE}`);
         if (terminalWrite) {
           finallyStarted.resolve();
           await releaseFinally.promise;
@@ -310,25 +313,22 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     expect(handle.snapshot()).toMatchObject({ work: 'active' });
     expect(handle.snapshot().pending).toContain(task.id);
     const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}/${RESULT_ENVELOPE_FILE}`;
-    expect(JSON.parse(await fs.read(envelopePath))).toMatchObject({
-      schema_version: 1,
-      content: 'ok',
-      is_error: false,
-    });
+    // The v2 record write is the gated persistence step; it is not visible
+    // until the gate releases, and shutdown must not claim quiescence yet.
+    expect(await fs.exists(envelopePath)).toBe(false);
 
     releaseFinally.resolve();
     const observation = await handle.completion;
     expect(observation.work).toBe('quiesced');
     expect(observation.pending).toEqual([]);
-    expect(observation.failures).toEqual([
-      expect.objectContaining({
-        stage: 'execution',
-        workRef: task.id,
-        error: expect.stringContaining(finallyError.message),
-      }),
-    ]);
+    // R1: a failed completion write is a pending-confirmation obligation owned
+    // by the completion owner, not an execution failure. Shutdown observes the
+    // execution as settled; the running artifact remains the retry reference and
+    // no terminal directory/record was fabricated.
+    expect(observation.failures).toEqual([]);
     expect(await fs.exists(runningPath)).toBe(true);
     expect(await fs.exists(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(false);
+    expect(await fs.exists(envelopePath)).toBe(false);
   });
 
   it('B5: a late execution failure after observation timeout remains observable without an unhandled rejection', async () => {

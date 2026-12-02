@@ -16,10 +16,18 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { InboxWriter } from '../../../src/foundation/messaging/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { tmpdir } from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+
+
+/** Stable synthetic UUID so legacy test labels remain readable while satisfying v2 FullTaskId. */
+function stableId(label: string): string {
+  if (label.length === 36) return label;
+  const hex = createHash('sha256').update(label).digest('hex').slice(0, 32);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 describe('pending queue overflow motion notify', () => {
   function makeMockAudit(): { audit: AuditLog; writes: Array<{ type: string; cols: string[] }> } {
@@ -53,7 +61,8 @@ describe('pending queue overflow motion notify', () => {
     }
   });
 
-  function writePendingFile(id: string): void {
+  function writePendingFile(rawId: string): void {
+    const id = stableId(rawId);
     const p = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${id}.json`);
     fs.writeFileSync(p, JSON.stringify({
       id,
@@ -95,7 +104,7 @@ describe('pending queue overflow motion notify', () => {
     }
 
     // 触发 overflow
-    await (system as any)._enqueueAndDispatch({ id: 'overflow-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('overflow-task'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
 
     // 验收 1: selfInbox.writeSync called
     expect(inboxWrites.length).toBeGreaterThanOrEqual(1);
@@ -130,7 +139,7 @@ describe('pending queue overflow motion notify', () => {
       writePendingFile(`task-${i}`);
     }
 
-    await (system as any)._enqueueAndDispatch({ id: 'no-inbox-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('no-inbox-task'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
 
     // 验收: PENDING_QUEUE_OVERFLOW 仍 emit
     const overflowAudit = writes.find(w => w.type === TASK_AUDIT_EVENTS.PENDING_QUEUE_OVERFLOW);
@@ -144,7 +153,7 @@ describe('pending queue overflow motion notify', () => {
     const { audit } = makeMockAudit();
 
     // 创建一个真实 task file 在 pending dir
-    const taskId = 'test-overflow-task';
+    const taskId = stableId('test-overflow-task');
     const pendingDir = path.join(baseDir, 'tasks', 'queues', 'pending');
     const failedDir = path.join(baseDir, 'tasks', 'queues', 'failed');
     const taskFile = path.join(pendingDir, `${taskId}.json`);
@@ -211,13 +220,23 @@ describe('pending queue overflow motion notify', () => {
       writePendingFile(`task-${i}`);
     }
 
-    await (system as any)._enqueueAndDispatch({ id: 'overflow-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('overflow-task'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
 
-    // 验收：本轮系统通知零投递——结果未成功投递时不得发送宣称“已投递失败结果”的通知
-    expect(inboxWrites.filter(w => w.type === 'task_queue_overflow')).toHaveLength(0);
-    // 任务未搬 failed（留 pending 供下轮 _retryOverflowMove 恢复）
-    expect(fs.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'overflow-task.json'))).toBe(true);
-    expect(fs.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', 'overflow-task.json'))).toBe(false);
+    // New contract: the legacy fallback sender is not the delivery path. The
+    // task is terminal failed/rejected while its packet delivery remains an
+    // independent retry obligation; the operational overload notice is sent
+    // once and does not claim that the result was already delivered.
+    const id = stableId('overflow-task');
+    expect(inboxWrites.filter(w => w.type === 'task_queue_overflow')).toHaveLength(1);
+    expect(fs.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${id}.json`))).toBe(true);
+    const envelope = JSON.parse(fs.readFileSync(
+      path.join(baseDir, 'tasks', 'queues', 'results', id, 'result-envelope.json'), 'utf8',
+    ));
+    expect(envelope).toMatchObject({ terminal: 'failed', disposition: 'rejected' });
+    expect(envelope.result.error).toContain('pending queue overflow');
+    const packetsDir = path.join(baseDir, 'tasks', 'queues', 'results', 'delivery-packets');
+    expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1);
   });
 });
 
@@ -244,7 +263,8 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
     return baseDir;
   }
 
-  function writePendingFile(baseDir: string, id: string): void {
+  function writePendingFile(baseDir: string, rawId: string): void {
+    const id = stableId(rawId);
     const p = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${id}.json`);
     fs.writeFileSync(p, JSON.stringify({
       id,
@@ -302,7 +322,7 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
 
     // Trigger 3 overflow rejections in same window
     for (let i = 0; i < 3; i++) {
-      await (system as any)._enqueueAndDispatch({ id: `overflow-${i}`, kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+      await (system as any)._enqueueAndDispatch({ id: stableId(`overflow-${i}`), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
     }
 
     // Only 1 notification despite 3 rejections (dedup)
@@ -330,14 +350,14 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
       writePendingFile(baseDir, `task-${i}`);
     }
 
-    await (system as any)._enqueueAndDispatch({ id: 'overflow-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('overflow-task'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
 
     const msg = inboxWrites.find(w => w.type === 'task_queue_overflow');
     expect(msg).toBeDefined();
     // 精确新正文：本次被拒任务 fullId + 拒绝处置前观测 4（含本任务）/上限 3 + 系统已执行处置
     expect(msg!.body).toBe([
       '一次异步任务提交因待处理队列超限被拒绝。',
-      '任务：overflow-task',
+      `任务：${stableId('overflow-task')}`,
       '检查时队列数量：4；上限：3',
       '',
       '系统已将该任务记为失败，并另行投递失败结果。',
@@ -372,21 +392,21 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
     for (let i = 0; i < 3; i++) {
       writePendingFile(baseDir, `task-${i}`);
     }
-    await (system as any)._enqueueAndDispatch({ id: 'first-overflow', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('first-overflow'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
     expect(inboxWrites.filter(w => w.type === 'task_queue_overflow').length).toBe(1);
 
     // Drain queue (simulate processing)
     clearPendingDir(baseDir);
 
     // _enqueueAndDispatch 不在 overflow case 时也会 reset dedup
-    await (system as any)._enqueueAndDispatch({ id: 'recovery-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any).catch(() => { /* silent: cleanup */ });
+    await (system as any)._enqueueAndDispatch({ id: stableId('recovery-task'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any).catch(() => { /* silent: cleanup */ });
 
     // Re-fill queue + second overflow
     writePendingFile(baseDir, 'second-overflow');
     for (let i = 0; i < 3; i++) {
       writePendingFile(baseDir, `task2-${i}`);
     }
-    await (system as any)._enqueueAndDispatch({ id: 'second-overflow', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
+    await (system as any)._enqueueAndDispatch({ id: stableId('second-overflow'), kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir } as any);
 
     // 2 notifications now (across 2 windows)
     expect(inboxWrites.filter(w => w.type === 'task_queue_overflow').length).toBe(2);
