@@ -311,9 +311,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private _snapshotShutdown(operation: ShutdownOperation): TaskShutdownObservation {
     const pending = new Set<string>(operation.unknownPending);
     for (const slot of this.heldWork.values()) pending.add(slot.workRef);
+    for (const packetId of this.options.deliveryDriver?.observe().inFlight ?? []) pending.add(`delivery:${packetId}`);
+    const deliveryActive = (this.options.deliveryDriver?.observe().active ?? 0) > 0;
     return {
       observedAt: new Date().toISOString(),
-      phase: operation.finalState ?? (operation.finalState === null && this.heldWork.size > 0 ? 'draining' : 'requested'),
+      phase: operation.finalState ?? (operation.finalState === null && (this.heldWork.size > 0 || deliveryActive) ? 'draining' : 'requested'),
       work: operation.finalState ?? 'active',
       pending: [...pending],
       failures: operation.failures.map(failure => ({ ...failure })),
@@ -337,7 +339,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private async _driveShutdown(operation: ShutdownOperation): Promise<void> {
     // Event-driven only: no disk polling and no grace timer that can release or
     // clear real work. Late failures are recorded before their slots unregister.
-    while (this.heldWork.size > 0) await this._waitForWorkDrain();
+    const driver = this.options.deliveryDriver;
+    while (this.heldWork.size > 0 || (driver?.observe().active ?? 0) > 0) {
+      if ((driver?.observe().active ?? 0) > 0) await driver!.whenIdle();
+      else await this._waitForWorkDrain();
+    }
     operation.finalState = operation.unknownPending.size > 0 ? 'unknown' : 'quiesced';
     try {
       const snapshot = this._snapshotShutdown(operation);
@@ -613,6 +619,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // Phase 1934 Step D：startup 重建等待订阅——扫 running/ 残留等待事实，按最早
     // expiresAt 安排到期检查（LLM 探针时间归 orchestrator owner，不在此排）。
     await this._rescheduleWaitDeadlineFromDisk();
+
+    // Phase 2296 Step E: lifecycle only. Producers still use the legacy send
+    // path until the activation step; an absent queue simply means no packets.
+    await this.options.deliveryDriver?.initialize();
   }
 
   private async _prepareOrdinaryLegacyInputs(): Promise<void> {
@@ -3020,6 +3030,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     this._shuttingDown = true;
     this._dispatchRunning = false;
     this._wakeupRequested = false;
+    try {
+      this.options.deliveryDriver?.requestStop();
+    } catch (error) {
+      // silent: stop failure is retained in the shutdown observation.
+      this._recordFailure('delivery_driver_stop', error);
+    }
     const initialIds = Array.from(this.executingTasks.keys());
     let completeObservation!: (observation: TaskShutdownObservation) => void;
     const completion = new Promise<TaskShutdownObservation>(resolve => { completeObservation = resolve; });

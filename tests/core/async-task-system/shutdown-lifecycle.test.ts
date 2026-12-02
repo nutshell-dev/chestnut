@@ -114,6 +114,7 @@ interface SystemOptions {
   }) => unknown | Promise<unknown>;
   readonly fs?: FileSystem;
   readonly createFs?: (root: string) => FileSystem;
+  readonly deliveryDriver?: import('../../../src/core/async-task-system/types.js').TaskDeliveryDriverLifecycle;
 }
 
 async function makeSystem(options: SystemOptions) {
@@ -130,6 +131,7 @@ async function makeSystem(options: SystemOptions) {
     deliverySink: options.deliverySink ?? { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
     createWatcher: options.createWatcher ?? createMockWatcherFactory(fs).factory,
     ...(options.prepareLegacyInput ? { prepareLegacyInput: options.prepareLegacyInput } : {}),
+    ...(options.deliveryDriver ? { deliveryDriver: options.deliveryDriver } : {}),
   });
   systems.push(system);
   return { root, fs, system, events: audit.events };
@@ -383,5 +385,44 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     } finally {
       process.off('unhandledRejection', onUnhandled);
     }
+  });
+});
+
+
+describe('Phase 2296 Step E: delivery driver shutdown wiring', () => {
+  it('closes delivery admission and reports active delivery instead of quiesced', async () => {
+    let stopCalls = 0;
+    let active = 1;
+    let resolveIdle!: () => void;
+    let idle = new Promise<void>(resolve => { resolveIdle = resolve; });
+    const driver = {
+      initialize: async () => undefined,
+      requestStop: () => { stopCalls++; },
+      observe: () => ({
+        active,
+        inFlight: active > 0 ? ['p1'] : [],
+        pendingAck: [],
+        nextAttemptAt: null,
+        stopped: false,
+      }),
+      whenIdle: () => idle,
+    };
+    const { system } = await makeSystem({
+      execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() } as unknown as TaskExecutionPort,
+      deliveryDriver: driver,
+    });
+    await system.initialize();
+
+    const outcome = await system.shutdown(20);
+    expect(stopCalls).toBe(1);
+    expect(outcome.kind).toBe('timed_out');
+
+    const handle = system.requestShutdown();
+    expect(handle.snapshot().pending).toContain('delivery:p1');
+    active = 0;
+    idle = Promise.resolve();
+    resolveIdle();
+    const final = await handle.completion;
+    expect(final.work).toBe('quiesced');
   });
 });

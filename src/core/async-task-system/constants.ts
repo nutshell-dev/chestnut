@@ -57,3 +57,14 @@ export const PREPARED_CLAIM_STAGING_PREFIX = '.claim-staging-';
  */
 export const ASYNC_EXEC_SOFT_TIMEOUT_MS = 10_000;
 
+
+
+// ─── Phase 2296 Step E: delivery retry policy ─────────────────────────────────
+/** First retry delay; doubles per attempt up to the cap. */
+export const DELIVERY_BACKOFF_BASE_MS = 1_000;
+/** Hard cap for retry delay and for any runtime timer comparison. */
+export const DELIVERY_BACKOFF_CAP_MS = 60_000;
+/** Independent of task execution slots. */
+export const DELIVERY_MAX_CONCURRENT_PACKETS = 3;
+/** Recheck interval for scan/begin/outcome/ack failures. */
+export const DELIVERY_ERROR_RECHECK_MS = 60_000;

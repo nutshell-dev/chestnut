@@ -60,6 +60,7 @@ export type {
   PreparedExecutionInputRecord,
   DeliverySink,
   TaskDeliveryRuntime,
+  TaskDeliveryDriverLifecycle,
 } from './types.js';
 export { makeShortTaskId, makeFullTaskId, deriveShortIdFromTaskId } from './types.js';
 // phase 1863 (AT-D11)：反序列化入口（宽容读）+ legacy 采纳（读路径专用）
@@ -150,6 +151,38 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step E: delivery driver and durable attempt/submission records.
+export { DeliveryDriver, createDeliveryDriver } from './delivery-driver.js';
+export type {
+  DeliveryDriverDeps,
+  DeliveryDriverObservation,
+  DeliveryHeldWork,
+} from './delivery-driver.js';
+export {
+  DELIVERY_BACKOFF_BASE_MS,
+  DELIVERY_BACKOFF_CAP_MS,
+  DELIVERY_ERROR_RECHECK_MS,
+  DELIVERY_MAX_CONCURRENT_PACKETS,
+} from './delivery-driver.js';
+export {
+  DELIVERY_BEGIN_FILE,
+  DELIVERY_OUTCOME_FILE,
+  DELIVERY_SUBMISSION_FILE,
+  projectDeliveryError,
+  readDeliveryAttempts,
+  readDeliverySubmission,
+} from './delivery-attempt-store.js';
+export type {
+  DeliveryBeginRecord,
+  DeliveryOutcomeRecord,
+  DeliverySubmissionRecord,
+  DeliveryAttemptsRead,
+  DeliverySubmissionRead,
+  DeliveryErrorProjection,
+  DiagnosticValue,
+  DeliveryOperation,
+} from './delivery-attempt-store.js';
+
 // Phase 2296 Step D: immutable packet authority, allocation, and message shape.
 export {
   DELIVERY_PACKETS_DIR,
