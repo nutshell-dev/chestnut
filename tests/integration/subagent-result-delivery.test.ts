@@ -25,10 +25,25 @@ import {
   type RootHandle,
 } from '../helpers/inherited-access-fixture.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../src/foundation/fs/index.js';
 import { createInboxReader } from '../../src/foundation/messaging/index.js';
 import { createSummonCreationClaimStore } from '../../src/core/summon-system/creation-claim-store.js';
 import { createSummonContractExtractPostProcessor } from '../../src/core/summon-system/post-processors/contract-extract.js';
 import { recoverTasks } from '../../src/core/async-task-system/task-recovery.js';
+import {
+  writePostProcessInput,
+} from '../../src/core/async-task-system/subagent-executor.js';
+import {
+  createProcessedResultStore,
+} from '../../src/core/async-task-system/processed-result-store.js';
+import {
+  sendResult,
+  SENT_MARKER,
+} from '../../src/core/async-task-system/result-delivery.js';
+import { ExecutionRecordDurabilityError } from '../../src/core/async-task-system/execution-durability.js';
+import { TASKS_QUEUES_RESULTS_DIR } from '../../src/core/async-task-system/dirs.js';
+import type { ProcessedTaskResult } from '../../src/core/async-task-system/result-delivery-types.js';
+import { makeFullTaskId, type SubAgentTask } from '../../src/core/async-task-system/types.js';
 import { makeAudit } from '../helpers/audit.js';
 import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
@@ -484,3 +499,262 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     expect(emptyDelivery.parsed.result).not.toContain('Task report');
   }, D_RUNNER_TIMEOUT_MS);
 });
+
+/**
+ * Phase 2292 Step E: real-disk, real-inbox composition of the three durability
+ * gates. Non-durable receipts are injected only AFTER the real write committed
+ * the file; sync failures are exact-path errors on a fresh NodeFileSystem.
+ * These are disk-state recovery slices, not power-loss or process-kill tests.
+ */
+type StepEResource = 'I' | 'E' | 'M';
+type StepEReceiptKind = 'limited' | 'unknown';
+
+const STEP_E_RECEIPT_KINDS: StepEReceiptKind[] = ['limited', 'unknown'];
+
+function stepEReceipt(kind: StepEReceiptKind, path: string): AtomicWriteResult {
+  return {
+    kind: kind === 'limited' ? 'committed_platform_limited' : 'committed_durability_unknown',
+    error: Object.assign(new Error(`phase2292 ${kind} receipt for ${path}`), {
+      code: kind === 'limited' ? 'EINVAL' : 'EIO',
+      errno: kind === 'limited' ? -22 : -5,
+      syscall: 'fsync',
+      path,
+      dest: path,
+    }),
+  };
+}
+
+function stepESyncError(kind: StepEReceiptKind, path: string): NodeJS.ErrnoException {
+  return Object.assign(new Error(`phase2292 ${kind} sync failure at ${path}`), {
+    code: 'EIO',
+    errno: -5,
+    syscall: 'fsync',
+    path,
+  });
+}
+
+function injectStepEReceipt(fs: NodeFileSystem, target: string, receipt: AtomicWriteResult): void {
+  const realWrite = fs.writeAtomic.bind(fs);
+  vi.spyOn(fs, 'writeAtomic').mockImplementation(async (filePath: string, content: string) => {
+    const result = await realWrite(filePath, content);
+    return filePath === target ? receipt : result;
+  });
+}
+
+function injectStepESyncFailure(fs: NodeFileSystem, target: string, error: NodeJS.ErrnoException): void {
+  const realSync = fs.syncSync.bind(fs);
+  vi.spyOn(fs, 'syncSync').mockImplementation((filePath: string) => {
+    if (filePath === target) throw error;
+    realSync(filePath);
+  });
+}
+
+function readSourceEnvelope(resultPath: string): ProcessedTaskResult {
+  const disk = readJson(path.join(resultPath, 'result-envelope.json'));
+  return {
+    schema_version: 1,
+    content: disk.content as string,
+    isError: disk.is_error as boolean,
+    ...(disk.metadata !== undefined ? { metadata: disk.metadata as Record<string, string> } : {}),
+  };
+}
+
+function readRunningTask(root: string, fullTaskId: string): SubAgentTask {
+  return readJson(path.join(root, 'tasks', 'queues', 'running', `${fullTaskId}.json`)) as unknown as SubAgentTask;
+}
+
+async function drainRealInbox(root: string, auditWriter: RootHandle['instances']['auditWriter']) {
+  const reader = createInboxReader(new NodeFileSystem({ baseDir: root }), auditWriter, '.');
+  const initialized = await reader.init();
+  expect(initialized).toMatchObject({ kind: 'ready' });
+  const drained = await reader.drainAndDeliver();
+  expect(drained.kind).toBe('complete');
+  return drained.kind === 'complete' ? drained.entries : [];
+}
+
+for (const kind of STEP_E_RECEIPT_KINDS) {
+  it(`P2292-I ${kind}: real input write is non-durable, next-FS file sync fails, third FS processes once`, async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence(`phase2292-I-${kind}`);
+    const motion = await fixture.root('motion');
+    const report = `phase2292 I ${kind} report\nEND-I-${kind}`;
+    const source = await runRefusalChain(fixture, motion, `p2292-i-${kind}-child`, report);
+    const failedTaskPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${source.actorId}.json`);
+    const root = makeRecoveryRoot(fixture, `p2292-i-${kind}`);
+    copyTaskToRunning(root, failedTaskPath, source.actorId);
+
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${source.actorId}`;
+    const inputPath = `${resultDir}/post-process-input.json`;
+    const firstFs = new NodeFileSystem({ baseDir: root });
+    const firstAudit = makeAudit();
+    injectStepEReceipt(firstFs, inputPath, stepEReceipt(kind, inputPath));
+    let typed: unknown;
+    try {
+      await writePostProcessInput(firstFs, resultDir, report, false);
+    } catch (err) {
+      typed = err;
+    }
+    expect(typed).toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(typed).toMatchObject({
+      location: { kind: 'post_process_input', path: inputPath },
+      stage: 'write_receipt',
+      receipt: { kind: kind === 'limited' ? 'committed_platform_limited' : 'committed_durability_unknown' },
+    });
+    expect(firstAudit.events).toHaveLength(0);
+    const inputBytes = readFileSync(path.join(root, inputPath), 'utf8');
+    expect(JSON.parse(inputBytes)).toEqual({ schema_version: 1, content: report, source_is_error: false });
+
+    const secondFs = new NodeFileSystem({ baseDir: root });
+    const secondAudit = makeAudit();
+    injectStepESyncFailure(secondFs, inputPath, stepESyncError(kind, inputPath));
+    const secondProcessor = recoveryProcessor(secondFs);
+    await recoverTasks({ fs: secondFs, auditWriter: secondAudit.audit, postProcessors: secondProcessor.postProcessors });
+    expect(secondProcessor.processor).not.toHaveBeenCalled();
+    expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'running', `${source.actorId}.json`))).toBe(true);
+    expect(readFileSync(path.join(root, inputPath), 'utf8')).toBe(inputBytes);
+    expect(secondAudit.events.some(row => row.some(col => String(col).includes('post_process_input_durability_failed')))).toBe(true);
+
+    const thirdFs = new NodeFileSystem({ baseDir: root });
+    const thirdAudit = makeAudit();
+    const thirdProcessor = recoveryProcessor(thirdFs);
+    await recoverTasks({ fs: thirdFs, auditWriter: thirdAudit.audit, postProcessors: thirdProcessor.postProcessors });
+    expect(thirdProcessor.processor).toHaveBeenCalledTimes(1);
+    expect(readFileSync(path.join(root, inputPath), 'utf8')).toBe(inputBytes);
+    const delivered = await waitForTaskResultAt(root, thirdAudit.audit, source.actorId);
+    const expected = expectedFailure(report, 'Summon failed: no contract was created.');
+    expect(delivered.parsed).toMatchObject({
+      fullTaskId: source.actorId,
+      result: expected,
+      is_error: true,
+      metadata: { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false' },
+    });
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
+  }, D_RUNNER_TIMEOUT_MS);
+
+  it(`P2292-E ${kind}: real envelope write is non-durable, next-FS parent sync fails, third FS reuses bytes`, async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence(`phase2292-E-${kind}`);
+    const motion = await fixture.root('motion');
+    const report = `phase2292 E ${kind} report`;
+    const source = await runRefusalChain(fixture, motion, `p2292-e-${kind}-child`, report);
+    const failedTaskPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${source.actorId}.json`);
+    const root = makeRecoveryRoot(fixture, `p2292-e-${kind}`);
+    copyTaskToRunning(root, failedTaskPath, source.actorId);
+    copyResultFile(root, source.actorId, 'post-process-input.json',
+      path.join(source.resultPath, 'post-process-input.json'));
+    const envelope = readSourceEnvelope(source.resultPath);
+    const taskId = makeFullTaskId(source.actorId);
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${source.actorId}`;
+    const envelopePath = `${resultDir}/result-envelope.json`;
+
+    const firstFs = new NodeFileSystem({ baseDir: root });
+    const firstAudit = makeAudit();
+    injectStepEReceipt(firstFs, envelopePath, stepEReceipt(kind, envelopePath));
+    const store = createProcessedResultStore(firstFs);
+    let typed: unknown;
+    try {
+      await store.commit(taskId, envelope);
+    } catch (err) {
+      typed = err;
+    }
+    expect(typed).toBeInstanceOf(ExecutionRecordDurabilityError);
+    expect(typed).toMatchObject({
+      location: { kind: 'result_envelope', path: envelopePath },
+      stage: 'write_receipt',
+      receipt: { kind: kind === 'limited' ? 'committed_platform_limited' : 'committed_durability_unknown' },
+    });
+    expect(existsSync(path.join(root, envelopePath))).toBe(true);
+    const envelopeBytes = readFileSync(path.join(root, envelopePath), 'utf8');
+    const envelopeMtime = statSync(path.join(root, envelopePath)).mtimeMs;
+
+    const secondFs = new NodeFileSystem({ baseDir: root });
+    const secondAudit = makeAudit();
+    injectStepESyncFailure(secondFs, resultDir, stepESyncError(kind, resultDir));
+    const secondProcessor = recoveryProcessor(secondFs);
+    await recoverTasks({ fs: secondFs, auditWriter: secondAudit.audit, postProcessors: secondProcessor.postProcessors });
+    expect(secondProcessor.processor).not.toHaveBeenCalled();
+    expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'running', `${source.actorId}.json`))).toBe(true);
+    expect(readFileSync(path.join(root, envelopePath), 'utf8')).toBe(envelopeBytes);
+    expect(statSync(path.join(root, envelopePath)).mtimeMs).toBe(envelopeMtime);
+    expect(secondAudit.events.some(row => row.some(col => String(col).includes('envelope_read_failed')))).toBe(true);
+
+    const thirdFs = new NodeFileSystem({ baseDir: root });
+    const thirdAudit = makeAudit();
+    const thirdWrite = vi.spyOn(thirdFs, 'writeAtomic');
+    const thirdProcessor = recoveryProcessor(thirdFs);
+    await recoverTasks({ fs: thirdFs, auditWriter: thirdAudit.audit, postProcessors: thirdProcessor.postProcessors });
+    expect(thirdProcessor.processor).not.toHaveBeenCalled();
+    expect(thirdWrite.mock.calls.filter(([p]) => p === envelopePath)).toHaveLength(0);
+    expect(readFileSync(path.join(root, envelopePath), 'utf8')).toBe(envelopeBytes);
+    expect(statSync(path.join(root, envelopePath)).mtimeMs).toBe(envelopeMtime);
+    const delivered = await waitForTaskResultAt(root, thirdAudit.audit, source.actorId);
+    expect(delivered.parsed.result).toBe(envelope.content);
+    expect(delivered.parsed.is_error).toBe(envelope.isError);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
+  }, D_RUNNER_TIMEOUT_MS);
+
+  it(`P2292-M ${kind}: real inbox succeeds, real marker write is non-durable, next-FS marker sync fails, third FS only settles`, async () => {
+    const fixture = await createFixture();
+    fixture.retainEvidence(`phase2292-M-${kind}`);
+    const motion = await fixture.root('motion');
+    const report = `phase2292 M ${kind} report`;
+    const source = await runRefusalChain(fixture, motion, `p2292-m-${kind}-child`, report);
+    const failedTaskPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${source.actorId}.json`);
+    const root = makeRecoveryRoot(fixture, `p2292-m-${kind}`);
+    copyTaskToRunning(root, failedTaskPath, source.actorId);
+    copyResultFile(root, source.actorId, 'post-process-input.json',
+      path.join(source.resultPath, 'post-process-input.json'));
+    copyResultFile(root, source.actorId, 'result-envelope.json',
+      path.join(source.resultPath, 'result-envelope.json'));
+    const envelope = readSourceEnvelope(source.resultPath);
+    const task = readRunningTask(root, source.actorId);
+    const taskId = makeFullTaskId(source.actorId);
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${source.actorId}`;
+    const markerPath = SENT_MARKER(taskId);
+    const envelopePath = `${resultDir}/result-envelope.json`;
+    expect(markerPath).toBe(`${resultDir}/result.txt.sent`);
+
+    const firstFs = new NodeFileSystem({ baseDir: root });
+    const firstAudit = makeAudit();
+    injectStepEReceipt(firstFs, markerPath, stepEReceipt(kind, markerPath));
+    const evidence = await sendResult(firstFs, firstAudit.audit, task, envelope);
+    expect(evidence).toEqual({ kind: 'delivered', atLeastOnceWindow: true });
+    expect(existsSync(path.join(root, markerPath))).toBe(true);
+    expect(firstAudit.events.some(row => row.some(col => String(col).includes('sent_marker_persist_failed')))).toBe(true);
+    const firstInbox = await drainRealInbox(root, firstAudit.audit);
+    expect(firstInbox.filter(entry => entry.message.type === 'task_result')).toHaveLength(1);
+    const envelopeBytes = readFileSync(path.join(root, envelopePath), 'utf8');
+    const markerBytes = readFileSync(path.join(root, markerPath), 'utf8');
+    const envelopeMtime = statSync(path.join(root, envelopePath)).mtimeMs;
+    const markerMtime = statSync(path.join(root, markerPath)).mtimeMs;
+
+    const secondFs = new NodeFileSystem({ baseDir: root });
+    const secondAudit = makeAudit();
+    injectStepESyncFailure(secondFs, markerPath, stepESyncError(kind, markerPath));
+    const secondProcessor = recoveryProcessor(secondFs);
+    await recoverTasks({ fs: secondFs, auditWriter: secondAudit.audit, postProcessors: secondProcessor.postProcessors });
+    expect(secondProcessor.processor).not.toHaveBeenCalled();
+    expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'running', `${source.actorId}.json`))).toBe(true);
+    expect(readFileSync(path.join(root, envelopePath), 'utf8')).toBe(envelopeBytes);
+    expect(readFileSync(path.join(root, markerPath), 'utf8')).toBe(markerBytes);
+    expect(statSync(path.join(root, envelopePath)).mtimeMs).toBe(envelopeMtime);
+    expect(statSync(path.join(root, markerPath)).mtimeMs).toBe(markerMtime);
+    expect(secondAudit.events.some(row => row.some(col => String(col).includes('sent_marker_durability_failed')))).toBe(true);
+
+    const thirdFs = new NodeFileSystem({ baseDir: root });
+    const thirdAudit = makeAudit();
+    const thirdProcessor = recoveryProcessor(thirdFs);
+    await recoverTasks({ fs: thirdFs, auditWriter: thirdAudit.audit, postProcessors: thirdProcessor.postProcessors });
+    expect(thirdProcessor.processor).not.toHaveBeenCalled();
+    expect(await thirdFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
+    expect(readFileSync(path.join(root, envelopePath), 'utf8')).toBe(envelopeBytes);
+    expect(readFileSync(path.join(root, markerPath), 'utf8')).toBe(markerBytes);
+    expect(statSync(path.join(root, envelopePath)).mtimeMs).toBe(envelopeMtime);
+    expect(statSync(path.join(root, markerPath)).mtimeMs).toBe(markerMtime);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
+    expect(existsSync(path.join(root, 'tasks', 'queues', 'running', `${source.actorId}.json`))).toBe(false);
+  }, D_RUNNER_TIMEOUT_MS);
+}
