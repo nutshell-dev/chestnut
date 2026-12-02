@@ -151,6 +151,14 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step G: shared migrated-exec completion adapter (live/recovery).
+export { toMigratedTaskCompletion } from './migrated-exec-result.js';
+export type {
+  MigratedExecTaskDisposition,
+  MigratedTaskCompletion,
+  MigratedTaskCompletionOutcome,
+} from './migrated-exec-result.js';
+
 // Phase 2296 Step F: producer-side v2 completion adapters (opt-in until activation).
 export {
   createUnifiedCompletionPort,
