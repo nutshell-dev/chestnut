@@ -198,6 +198,7 @@ describe('phase881.test.ts', () => {
 
   function makeMockFsForCancelMoveError(code: string): FileSystem {
     return {
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       ensureDir: vi.fn().mockResolvedValue(undefined),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -286,6 +287,7 @@ describe('phase881.test.ts', () => {
 
       const files = new Map<string, string>();
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -429,6 +431,7 @@ describe('phase881.test.ts', () => {
 
       const operationLog: Array<{ op: string; path: string }> = [];
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         exists: vi.fn().mockResolvedValue(false),
         syncSync: vi.fn(),
@@ -505,6 +508,7 @@ describe('phase882.test.ts', () => {
       const deletedPaths: string[] = [];
       const writtenPaths: string[] = [];
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         exists: vi.fn().mockResolvedValue(false),
         syncSync: vi.fn(),
@@ -565,6 +569,7 @@ describe('phase882.test.ts', () => {
 
       const files = new Map<string, string>();
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),

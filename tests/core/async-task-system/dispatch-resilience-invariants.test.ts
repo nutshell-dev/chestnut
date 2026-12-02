@@ -88,6 +88,7 @@ describe('phase883.test.ts', () => {
 
       const files = new Map<string, string>();
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -157,6 +158,7 @@ describe('phase883.test.ts', () => {
 
       const files = new Map<string, string>();
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -228,7 +230,7 @@ describe('phase883.test.ts', () => {
         }),
         read: vi.fn().mockImplementation((path: string) => {
           const content = fileMap.get(path);
-          if (content === undefined) return Promise.reject(new Error('ENOENT'));
+          if (content === undefined) return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
           return Promise.resolve(content);
         }),
         move: vi.fn().mockImplementation((from: string, to: string) => {
@@ -295,7 +297,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
       exists: vi.fn().mockResolvedValue(true),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
-      read: vi.fn().mockResolvedValue(''),
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue(undefined),
@@ -423,7 +425,7 @@ describe('phase885.test.ts', () => {
       exists: vi.fn().mockResolvedValue(true),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
-      read: vi.fn().mockResolvedValue(''),
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue(undefined),
@@ -464,7 +466,7 @@ describe('phase885.test.ts', () => {
         }),
         read: vi.fn().mockImplementation((path: string) => {
           const content = fileMap.get(path);
-          if (content === undefined) return Promise.reject(new Error('ENOENT'));
+          if (content === undefined) return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
           return Promise.resolve(content);
         }),
         move: vi.fn().mockImplementation((from: string, to: string) => {
@@ -528,7 +530,7 @@ describe('phase885.test.ts', () => {
         }),
         read: vi.fn().mockImplementation((path: string) => {
           const content = fileMap.get(path);
-          if (content === undefined) return Promise.reject(new Error('ENOENT'));
+          if (content === undefined) return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
           return Promise.resolve(content);
         }),
         move: vi.fn().mockImplementation((from: string, to: string) => {
@@ -580,6 +582,7 @@ describe('phase885.test.ts', () => {
 
       const files = new Map<string, string>();
       const mockFs: FileSystem = {
+        read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
@@ -722,7 +725,7 @@ describe('phase905.test.ts', () => {
       exists: vi.fn().mockResolvedValue(true),
       list: vi.fn().mockResolvedValue([]),
       resolve: vi.fn((p: string) => `/abs/${p}`),
-      read: vi.fn().mockResolvedValue(''),
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue(undefined),
@@ -877,6 +880,9 @@ describe('phase905.test.ts', () => {
       };
 
       mockFs.read = vi.fn().mockImplementation((p: string) => {
+        if (p === 'tasks/queues/protocol.json') {
+          return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+        }
         if (p === pendingPath) return Promise.resolve(JSON.stringify(task));
         return Promise.resolve('');
       });
