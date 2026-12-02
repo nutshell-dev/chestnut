@@ -52,10 +52,16 @@ function toolTask(id = ID, overrides: Partial<ToolTask> = {}): ToolTask {
   };
 }
 
+interface EnvelopeWriteGate {
+  entered: () => void;
+  wait: Promise<void>;
+}
+
 interface Faults {
   envelopeReceipt?: 'committed_platform_limited' | 'committed_durability_unknown';
   syncThrowsFor?: (p: string) => boolean;
   moveThrows?: 'before' | 'after';
+  envelopeWriteGate?: EnvelopeWriteGate;
 }
 
 function faultyFs(inner: NodeFileSystem, faults: Faults): FileSystem {
@@ -63,6 +69,10 @@ function faultyFs(inner: NodeFileSystem, faults: Faults): FileSystem {
     get(target, prop) {
       if (prop === 'writeAtomic') {
         return async (p: string, content: string) => {
+          if (faults.envelopeWriteGate !== undefined && p.endsWith(`/${RESULT_ENVELOPE_FILE}`)) {
+            faults.envelopeWriteGate.entered();
+            await faults.envelopeWriteGate.wait;
+          }
           const receipt = await target.writeAtomic(p, content);
           if (faults.envelopeReceipt !== undefined && p.endsWith(`/${RESULT_ENVELOPE_FILE}`)) {
             const error = new Error('injected durability limitation') as NodeJS.ErrnoException;
@@ -117,6 +127,26 @@ const RESULT: TaskCompletionResult = {
 };
 
 const OPTIONS = { terminal: 'done' as const, disposition: 'returned' as const, delivery: 'inbox' as const };
+
+interface EnvelopeGateControl {
+  readonly entered: Promise<void>;
+  readonly wait: Promise<void>;
+  readonly signalEntered: () => void;
+  readonly release: () => void;
+}
+
+function envelopeGateControl(): EnvelopeGateControl {
+  let signalEntered!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(resolve => { signalEntered = resolve; });
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  return { entered, wait, signalEntered: () => signalEntered(), release: () => release() };
+}
+
+async function tick(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0));
+}
+
 
 function envelopePath(clawDir: string, id = ID): string {
   return path.join(clawDir, 'tasks/queues/results', id, RESULT_ENVELOPE_FILE);
@@ -192,6 +222,79 @@ describe('Phase 2296 Step C: unified completion commit', () => {
     if (second.kind !== 'committed') throw new Error('unexpected receipt');
     expect(second.record.completedAt).toBe(first.record.completedAt);
     expect(fs.readFileSync(envelopePath(clawDir), 'utf8')).toBe(bytesBefore);
+  });
+
+  it('R3-05 queues an in-flight same-id same-value commit until the first authority write releases', async () => {
+    writeActive(toolTask());
+    const gate = envelopeGateControl();
+    let clock = '2026-12-02T01:00:00.000Z';
+    const committer = createTaskCompletionCommitter({
+      fs: faultyFs(nodeFs, {
+        envelopeWriteGate: { entered: gate.signalEntered, wait: gate.wait },
+      }),
+      now: () => clock,
+    });
+
+    const first = committer.commitTaskCompletion(toolTask(), RESULT, OPTIONS);
+    await gate.entered;
+    clock = '2026-12-02T09:00:00.000Z';
+    let secondState: 'pending' | 'resolved' | 'rejected' = 'pending';
+    const second = committer.commitTaskCompletion(toolTask(), RESULT, OPTIONS);
+    second.then(() => { secondState = 'resolved'; }, () => { secondState = 'rejected'; });
+    await tick();
+    expect(secondState).toBe('pending');
+
+    gate.release();
+    const [a, b] = await Promise.all([first, second]);
+    expect(a.kind).toBe('committed');
+    expect(b.kind).toBe('committed');
+    if (a.kind !== 'committed' || b.kind !== 'committed') throw new Error('unexpected receipt');
+    expect(a.record.completedAt).toBe('2026-12-02T01:00:00.000Z');
+    expect(b.record.completedAt).toBe(a.record.completedAt);
+    expect(fs.readFileSync(envelopePath(clawDir), 'utf8')).toContain('"completedAt":"2026-12-02T01:00:00.000Z"');
+    expect(fs.readdirSync(path.join(clawDir, 'tasks/queues/results', ID))).toEqual([RESULT_ENVELOPE_FILE]);
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${ID}.json`))).toBe(true);
+  });
+
+  it('R3-06 keeps the first authority and preserves candidate evidence when the queued commit differs', async () => {
+    writeActive(toolTask());
+    const gate = envelopeGateControl();
+    let clock = '2026-12-02T01:00:00.000Z';
+    const committer = createTaskCompletionCommitter({
+      fs: faultyFs(nodeFs, {
+        envelopeWriteGate: { entered: gate.signalEntered, wait: gate.wait },
+      }),
+      now: () => clock,
+    });
+
+    const first = committer.commitTaskCompletion(toolTask(), RESULT, OPTIONS);
+    await gate.entered;
+    clock = '2026-12-02T09:00:00.000Z';
+    const changed: TaskCompletionResult = { ...RESULT, content: 'late different content' };
+    let secondState: 'pending' | 'resolved' | 'rejected' = 'pending';
+    const second = committer.commitTaskCompletion(toolTask(), changed, OPTIONS);
+    second.then(() => { secondState = 'resolved'; }, () => { secondState = 'rejected'; });
+    await tick();
+    expect(secondState).toBe('pending');
+
+    gate.release();
+    const firstReceipt = await first;
+    const secondReceipt = await second;
+    expect(firstReceipt.kind).toBe('committed');
+    expect(secondReceipt.kind).toBe('conflict');
+    if (firstReceipt.kind !== 'committed' || secondReceipt.kind !== 'conflict') throw new Error('unexpected receipt');
+    expect(secondReceipt.existing?.result.content).toBe(RESULT.content);
+    expect(secondReceipt.candidate.result.content).toBe('late different content');
+    expect(secondReceipt.candidatePath).toBeDefined();
+
+    const envelopeBytes = fs.readFileSync(envelopePath(clawDir), 'utf8');
+    expect(JSON.parse(envelopeBytes).result.content).toBe(RESULT.content);
+    expect(JSON.parse(envelopeBytes).completedAt).toBe('2026-12-02T01:00:00.000Z');
+    const candidate = JSON.parse(
+      fs.readFileSync(path.join(clawDir, String(secondReceipt.candidatePath)), 'utf8'),
+    ) as { candidate: { result: { content: string } } };
+    expect(candidate.candidate.result.content).toBe('late different content');
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${ID}.json`))).toBe(true);
   });
 
   it('preserves the old authority, candidate evidence and task directory on conflict', async () => {

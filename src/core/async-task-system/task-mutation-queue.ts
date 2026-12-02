@@ -7,11 +7,15 @@
  * the task/completion/cancel-intent files remain the authority across restarts.
  *
  * Rules enforced here:
- * - the same id never runs two actions concurrently;
- * - re-entering the same id from inside its action throws instead of
- *   deadlocking (callers must not hold this lock while waiting on anything);
- * - the lock is released in `finally`, including after a rejected action;
- * - different ids proceed independently.
+ * - same-id external calls are queued in registration order and never run
+ *   concurrently, including a call that arrives after the first action began;
+ * - different ids proceed independently;
+ * - the lock is released in `finally`, including after a rejected action, and
+ *   one action's rejection never poisons the calls queued behind it.
+ *
+ * Call-structure constraint (not a runtime detector): code inside an action,
+ * and anything it awaits, must not call `run` again for the same id. The
+ * `held` set is observation only and must never turn "busy" into a rejection.
  *
  * It deliberately has no knowledge of executors, LLM, Messaging, or shutdown.
  */
@@ -28,9 +32,6 @@ export class TaskMutationQueue {
   }
 
   async run<T>(taskId: string, action: () => Promise<T> | T): Promise<T> {
-    if (this.held.has(taskId)) {
-      throw new Error(`TaskMutationQueue: recursive acquisition for task ${taskId}`);
-    }
     const previous = this.tails.get(taskId) ?? Promise.resolve();
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
