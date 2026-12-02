@@ -362,6 +362,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/integration/subagent-inherited-access.test.ts',
   // Phase 2289 Step D: real async result delivery and disk recovery slices.
   'tests/integration/subagent-result-delivery.test.ts',
+  // Phase 2296 Step L: production ATS completion/delivery in fresh Node processes.
+  'tests/integration/ats-unified-delivery.test.ts',
   'tests/utils/resource-retention.integration.test.ts',
   'tests/foundation/command-tool/agent-invocation.test.ts',
   'tests/cli/agent-invocation.test.ts',
@@ -425,6 +427,8 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  // Phase 2296 Step L: A01-A25 matrix over real FS, Messaging and ATS owners.
+  'tests/core/async-task-system/unified-delivery-matrix.test.ts',
   // Phase 2284 Step F1: real execution records, checkpoint resume and crash boundaries.
   'tests/core/async-task-system/execution-context-blocked.test.ts',
   // Phase 2284 Step E: real two-claw broadcast search and borrowed-grant rejection.
