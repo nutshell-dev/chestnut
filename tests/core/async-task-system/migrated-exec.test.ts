@@ -60,6 +60,23 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
 }
 
+/**
+ * Fake timers pause Date/setTimeout, but the wrapper still performs real async
+ * queue-protocol I/O before spawning and arming its soft-timeout timer. If the
+ * test advances the fake clock before that prelude completes, the soft timer is
+ * registered at the already-advanced instant and migration never fires. Poll
+ * real event-loop turns until the expected fake timers exist.
+ */
+async function waitForFakeTimersArmed(expected: number, label: string): Promise<void> {
+  const startedAt = performance.now();
+  while (vi.getTimerCount() < expected) {
+    if (performance.now() - startedAt > ASYNC_SETTLE_TIMEOUT_MS) {
+      throw new Error(`Timed out waiting for ${label}`);
+    }
+    await new Promise<void>(resolve => setImmediate(resolve));
+  }
+}
+
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
   const promise = new Promise<void>(r => { resolve = r; });
@@ -3086,6 +3103,10 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
     const resultP = tool.execute({ command: 'sleep 30' }, ctx);
+    // Both the fake handle's L1 deadline timer and the wrapper's soft-timeout
+    // timer must be armed before advancing fake time; otherwise the soft timer
+    // is armed after the advance and migration never fires.
+    await waitForFakeTimersArmed(2, 'the L1 deadline and soft-timeout timers');
     await vi.advanceTimersByTimeAsync(SOFT_TIMEOUT_MS + MIGRATION_TIMER_SLACK_MS); // migrate
     const result = await resultP;
     expect(result.success).toBe(true);
@@ -3151,6 +3172,9 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
     try {
       const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
       const resultP = tool.execute({ command: 'sleep 30' }, ctx);
+      // See the L1 race case: wait for the wrapper to reach its prelude before
+      // advancing fake time, or the soft-timeout timer is armed too late.
+      await waitForFakeTimersArmed(2, 'the L1 rejection and soft-timeout timers');
       await vi.advanceTimersByTimeAsync(SOFT_TIMEOUT_MS + MIGRATION_TIMER_SLACK_MS); // migrate
       const result = await resultP;
       expect(result.success).toBe(true);
