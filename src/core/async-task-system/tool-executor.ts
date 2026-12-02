@@ -21,6 +21,11 @@ import {
 import { TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import type { TaskId } from './types.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
+import {
+  toolResultToCompletion,
+  thrownExecutionToCompletion,
+  type UnifiedCompletionPort,
+} from './unified-producer.js';
 
 
 interface ExecuteToolTaskDeps {
@@ -32,6 +37,8 @@ interface ExecuteToolTaskDeps {
   sendToolResult?: SendToolResult<ToolTask>;
   sendFallbackResult?: SendFallbackResult<ToolTask>;
   writeInboxAsync?: WriteInboxAsync;
+  /** Phase 2296 Step F: opt-in v2 completion; absent keeps the legacy path. */
+  unifiedCompletion?: UnifiedCompletionPort;
 }
 
 
@@ -190,6 +197,12 @@ export async function executeToolTask(
   const sendFallbackResult = deps.sendFallbackResult ?? defaultSendFallbackResult;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
   const taskStartTime = Date.now();
+  const unified = deps.unifiedCompletion;
+  const unifiedOptions = {
+    terminal: 'done' as const,
+    disposition: 'returned' as const,
+    delivery: task.deliveryMode === 'foreground' ? 'foreground' as const : 'inbox' as const,
+  };
   let lastError: string | undefined;
   let success = false;
   const maxAttempts = task.maxRetries + 1; // Initial + retries
@@ -203,19 +216,34 @@ export async function executeToolTask(
 
     try {
       const result = await executeCallback();
-      // Success - send result and mark success
-      try {
-        await sendToolResult(fs, auditWriter, task, result, false, resultDeliveryDeps);
-      } catch (sendErr) {
-        // sendToolResult 本身失败：降级写最小通知，不进入重试（执行已成功）
-        await sendFallbackResult(fs, auditWriter, task, { schema_version: 1, content: 'Failed to send result', isError: true }, resultDeliveryDeps).catch((e) => {
+      if (unified !== undefined) {
+        // Phase 2296 Step F: commit result+terminal only. Delivery is a later,
+        // independent attempt; a send failure can never re-enter this callback.
+        const receipt = await unified.commit(task, toolResultToCompletion(result), unifiedOptions);
+        if (receipt.kind !== 'committed') {
           emitHandlerFailed(auditWriter, {
             fullTaskId: task.id as FullTaskId,
             shortTaskId: taskShortId(task),
-            context: 'sendFallbackResult_error_path',
-            error: formatErr(e),
+            context: 'unified_completion_not_committed',
+            error: receipt.kind,
           });
-        });
+          return;
+        }
+      } else {
+        // Legacy path retained until activation.
+        try {
+          await sendToolResult(fs, auditWriter, task, result, false, resultDeliveryDeps);
+        } catch (sendErr) {
+          // sendToolResult 本身失败：降级写最小通知，不进入重试（执行已成功）
+          await sendFallbackResult(fs, auditWriter, task, { schema_version: 1, content: 'Failed to send result', isError: true }, resultDeliveryDeps).catch((e) => {
+            emitHandlerFailed(auditWriter, {
+              fullTaskId: task.id as FullTaskId,
+              shortTaskId: taskShortId(task),
+              context: 'sendFallbackResult_error_path',
+              error: formatErr(e),
+            });
+          });
+        }
       }
       success = true;
       emitTaskCompleted(auditWriter, {
@@ -288,18 +316,33 @@ export async function executeToolTask(
   // If not successful after all attempts, send error result
   if (!success) {
     const finalError = lastError || 'Unknown error';
-    try {
-      await sendToolResult(
-        fs,
-        auditWriter,
+    if (unified !== undefined) {
+      const receipt = await unified.commit(
         task,
-        task.maxRetries > 0
-          ? `Execution failed after ${task.retryCount} retries: ${finalError}`
-          : finalError,
-        true,
-        resultDeliveryDeps
+        thrownExecutionToCompletion(finalError, task.retryCount),
+        { ...unifiedOptions, terminal: 'failed', disposition: 'execution_failed' },
       );
-    } catch (sendErr) {
+      if (receipt.kind !== 'committed') {
+        emitHandlerFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          context: 'unified_completion_not_committed',
+          error: receipt.kind,
+        });
+      }
+    } else {
+      try {
+        await sendToolResult(
+          fs,
+          auditWriter,
+          task,
+          task.maxRetries > 0
+            ? `Execution failed after ${task.retryCount} retries: ${finalError}`
+            : finalError,
+          true,
+          resultDeliveryDeps
+        );
+      } catch (sendErr) {
       // sendToolResult 失败：降级写最小通知
       await sendFallbackResult(fs, auditWriter, task, { schema_version: 1, content: finalError, isError: true }, resultDeliveryDeps).catch((e) => {
         emitHandlerFailed(auditWriter, {
@@ -309,6 +352,7 @@ export async function executeToolTask(
           error: formatErr(e),
         });
       });
+      }
     }
 
     emitHandlerFailed(auditWriter, {
@@ -329,7 +373,8 @@ export async function executeToolTask(
     });
   }
 
-  // Move from running to done/failed based on success
+  // The v2 committer owns the lifecycle move when selected; never double-move.
+  if (unified !== undefined) return;
   if (success) {
     await moveTaskToDone(task.id);
   } else {

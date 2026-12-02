@@ -39,6 +39,11 @@ import type { PostProcessor } from './post-processors/types.js';
 import type { SubAgentTask, FullTaskId, DeliverySink, TaskExecutionPort, TaskExecutionRef, TaskSharedRecovery } from './types.js';
 import { taskShortId } from './types.js';
 import type { TaskId } from './types.js';
+import {
+  processedToCompletion,
+  subagentTerminalOptions,
+  type UnifiedCompletionPort,
+} from './unified-producer.js';
 
 
 
@@ -70,6 +75,8 @@ interface ExecuteSubAgentTaskDeps {
    * 通知语义——异常经 audit 留证，不影响任务状态）。
    */
   onWaitScheduled?: (fact: LLMWaitFact) => void;
+  /** Phase 2296 Step F: opt-in v2 completion; absent keeps the legacy path. */
+  unifiedCompletion?: UnifiedCompletionPort;
 }
 
 /**
@@ -318,6 +325,23 @@ export async function executeSubAgentTask(
   // outcome: 'done'|'failed' = terminal move performed; undefined = leave in
   // running for recovery (delivery or processor deferral).
   let outcome: 'done' | 'failed' | undefined = undefined;
+  let unifiedCommitted = false;
+  const commitProcessorFailure = async (reason: string): Promise<void> => {
+    const receipt = await deps.unifiedCompletion!.commit(
+      task,
+      { content: reason, isError: true, error: reason },
+      { terminal: 'failed', disposition: 'execution_failed', delivery: 'inbox' },
+    );
+    if (receipt.kind === 'committed') unifiedCommitted = true;
+    else {
+      emitHandlerFailed(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        context: 'unified_completion_not_committed',
+        error: receipt.kind,
+      });
+    }
+  };
 
   // Per-task result dir + TASK_ATTEMPT_START stream marker（async 特有生命周期）
   const taskResultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
@@ -522,6 +546,7 @@ export async function executeSubAgentTask(
               processorName: task.postProcessor ?? '',
               reason: 'not_registered',
             });
+            if (deps.unifiedCompletion !== undefined) await commitProcessorFailure(processorErr.message);
             outcome = 'failed';
             return;
           }
@@ -534,6 +559,7 @@ export async function executeSubAgentTask(
               processorName: task.postProcessor ?? '',
               reason: 'defer_bounded',
             });
+            if (deps.unifiedCompletion !== undefined) await commitProcessorFailure(processorErr.message);
             outcome = 'failed';
             return;
           }
@@ -552,16 +578,19 @@ export async function executeSubAgentTask(
       // business commit point). After this succeeds the processor is never
       // re-run for this task. The result.txt projection is non-authoritative:
       // its failure is audited but blocks neither delivery nor the terminal move.
-      try {
-        await resultStore.commit(task.id, envelope);
-      } catch (commitErr) {
-        emitResultWriteFailed(auditWriter, {
-          fullTaskId: task.id as FullTaskId,
-          shortTaskId: taskShortId(task),
-          context: 'envelope_commit_failed',
-          error: formatErr(commitErr),
-        });
-        return; // leave in running; recovery replays the durable input
+      if (deps.unifiedCompletion === undefined) {
+        // Legacy v1 authority (activation switches this to v2 below).
+        try {
+          await resultStore.commit(task.id, envelope);
+        } catch (commitErr) {
+          emitResultWriteFailed(auditWriter, {
+            fullTaskId: task.id as FullTaskId,
+            shortTaskId: taskShortId(task),
+            context: 'envelope_commit_failed',
+            error: formatErr(commitErr),
+          });
+          return; // leave in running; recovery replays the durable input
+        }
       }
     }
     try {
@@ -579,30 +608,50 @@ export async function executeSubAgentTask(
     // committed envelope/content/isError stay untouched, the task stays in
     // running, and startup recovery resends the committed envelope.
     // phase 1863 (AT-D5)：投递经最小交付面（DeliverySink）。
-    let deliveryEvidence: import('./result-delivery-types.js').DeliveryEvidence;
-    try {
-      deliveryEvidence = await deps.deliverySink.deliver(task, envelope, { fs, auditWriter });
-    } catch (deliveryErr) {
-      emitResultDeliveryFailed(auditWriter, {
-        fullTaskId: task.id as FullTaskId,
-        shortTaskId: taskShortId(task),
-        reason: 'delivery_failed',
-        error: formatErr(deliveryErr),
-      });
-      return;
-    }
-
-    // phase 1863 (AT-D12)：lifecycle 可见投递状态——证据 kind 参与终态判定前的可观测面
-    // （delivered 才进入终态；其余 kind 视为投递未完成、留 running 待恢复——当前标准实现仅返 delivered）。
-    if (deliveryEvidence.kind !== 'delivered') {
-      auditWriter.write(
-        TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED,   // 复用既有 deferred 面：投递未完成留 running
-        `taskId=${task.id}`,
-        `reason=delivery_${deliveryEvidence.kind}${deliveryEvidence.reason ? `_${deliveryEvidence.reason}` : ''}`,
+    if (deps.unifiedCompletion !== undefined) {
+      // Phase 2296 Step F: commit processed result+terminal. No delivery send in
+      // this control flow; the delivery driver owns every later attempt.
+      const receipt = await deps.unifiedCompletion.commit(
+        task,
+        processedToCompletion(envelope),
+        subagentTerminalOptions(envelope),
       );
-      return;
+      if (receipt.kind === 'committed') {
+        unifiedCommitted = true;
+      } else {
+        emitHandlerFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          context: 'unified_completion_not_committed',
+          error: receipt.kind,
+        });
+      }
+    } else {
+      let deliveryEvidence: import('./result-delivery-types.js').DeliveryEvidence;
+      try {
+        deliveryEvidence = await deps.deliverySink.deliver(task, envelope, { fs, auditWriter });
+      } catch (deliveryErr) {
+        emitResultDeliveryFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          reason: 'delivery_failed',
+          error: formatErr(deliveryErr),
+        });
+        return;
+      }
+
+      // phase 1863 (AT-D12)：lifecycle 可见投递状态——证据 kind 参与终态判定前的可观测面
+      // （delivered 才进入终态；其余 kind 视为投递未完成、留 running 待恢复——当前标准实现仅返 delivered）。
+      if (deliveryEvidence.kind !== 'delivered') {
+        auditWriter.write(
+          TASK_AUDIT_EVENTS.POST_PROCESSOR_DEFERRED,   // 复用既有 deferred 面：投递未完成留 running
+          `taskId=${task.id}`,
+          `reason=delivery_${deliveryEvidence.kind}${deliveryEvidence.reason ? `_${deliveryEvidence.reason}` : ''}`,
+        );
+        return;
+      }
+      outcome = envelope.isError ? 'failed' : 'done';
     }
-    outcome = envelope.isError ? 'failed' : 'done';
 
     // task_completed records the SOURCE execution outcome (status=ok|err) after
     // successful delivery — it is the post-inbox-write causal signal. The
@@ -622,7 +671,9 @@ export async function executeSubAgentTask(
     });
   } finally {
     try {
-      if (outcome === 'done') {
+      if (unifiedCommitted) {
+        // v2 commit already advanced the directory; never double-move.
+      } else if (outcome === 'done') {
         await moveTaskToDone(task.id);
       } else if (outcome === 'failed') {
         await moveTaskToFailed(task.id);
