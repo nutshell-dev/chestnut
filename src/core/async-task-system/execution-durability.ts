@@ -17,7 +17,9 @@ export type ExecutionRecordKind =
   | 'execution_link'
   | 'post_process_input'
   | 'result_envelope'
-  | 'sent_marker';
+  | 'sent_marker'
+  | 'task_file'
+  | 'task_dir';
 
 export interface ExecutionRecordLocation {
   readonly kind: ExecutionRecordKind;

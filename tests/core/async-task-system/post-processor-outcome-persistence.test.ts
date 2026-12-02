@@ -27,6 +27,7 @@ import {
   ProcessedResultCorruptError,
   ProcessedResultUnsupportedVersionError,
   ProcessedResultReadError,
+  readTaskCompletionRecord,
 } from '../../../src/core/async-task-system/processed-result-store.js';
 import { ExecutionRecordDurabilityError } from '../../../src/core/async-task-system/execution-durability.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
@@ -2318,5 +2319,31 @@ describe('Phase 2292 Step C: result envelope durability gate', () => {
     expect(oldProcessor).not.toHaveBeenCalled();
     expect(oldSend.mock.calls[0][3]).toEqual({ schema_version: 1, content: 'old authority', isError: true });
     expect(old.files.has(`${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)).toBe(true);
+  });
+});
+
+
+describe('Phase 2296 Step C: v2 authority is a separate codec from v1', () => {
+  it('keeps a legacy v1 envelope byte-identical and refuses to read it as v2', async () => {
+    const mem = makeInMemoryFs();
+    const taskId = makeFullTaskId('550e8401-e29b-41d4-a716-446655440201');
+    const path = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
+    const legacyBytes = envelopeDiskJson({
+      schema_version: 1,
+      content: 'legacy authority',
+      isError: false,
+      metadata: { k: 'v' },
+    });
+    mem.files.set(path, legacyBytes);
+
+    const v1 = createProcessedResultStore(mem);
+    await expect(v1.read(taskId)).resolves.toEqual({
+      schema_version: 1,
+      content: 'legacy authority',
+      isError: false,
+      metadata: { k: 'v' },
+    });
+    await expect(readTaskCompletionRecord(mem, taskId)).rejects.toBeInstanceOf(ProcessedResultUnsupportedVersionError);
+    expect(mem.files.get(path)).toBe(legacyBytes);
   });
 });

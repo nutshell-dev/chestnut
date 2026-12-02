@@ -65,7 +65,41 @@ export { makeShortTaskId, makeFullTaskId, deriveShortIdFromTaskId } from './type
 // phase 1863 (AT-D11)：反序列化入口（宽容读）+ legacy 采纳（读路径专用）
 export { readFullTaskId, readShortTaskId, adoptLegacyFullTaskId, adoptLegacyShortTaskId } from './types.js';
 export type { PostProcessor } from './post-processors/types.js';
-export type { ProcessedTaskResult } from './result-delivery-types.js';
+export type { ProcessedTaskResult, JsonValue, TaskCompletionResult } from './result-delivery-types.js';
+
+// Phase 2296 Step C: v2 completion authority, commit receipt and per-task queue.
+export { TaskMutationQueue } from './task-mutation-queue.js';
+export { createTaskCompletionCommitter } from './completion-commit.js';
+export type {
+  CompletionCommitReceipt,
+  CompletionCommitStage,
+  TaskCompletionCommitOptions,
+  TaskCompletionCommitter,
+  TaskCompletionCommitterDeps,
+  TaskCompletionQueueState,
+} from './completion-commit.js';
+export {
+  TASK_COMPLETION_SCHEMA_VERSION,
+  TASK_COMPLETION_TERMINALS,
+  TASK_COMPLETION_DISPOSITIONS,
+  TASK_COMPLETION_DELIVERIES,
+  TaskCompletionRecordSchema,
+  validateTaskCompletionResult,
+  readTaskCompletionRecord,
+  writeTaskCompletionRecord,
+  confirmTaskCompletionDurability,
+  sameTaskCompletionAuthority,
+  completionEnvelopePath,
+} from './processed-result-store.js';
+export type {
+  TaskCompletionRecord,
+  TaskCompletionRecordResult,
+  TaskCompletionTerminal,
+  TaskCompletionDisposition,
+  TaskCompletionDelivery,
+  TaskCompletionDiagnostic,
+  TaskCompletionValidation,
+} from './processed-result-store.js';
 
 // phase 1863 (AT-D10) 收口：processed-result-store 机制面内化（barrel 撤出）——
 // ProcessedResultStore/createProcessedResultStore/ProcessedTaskResultSchema/3 错误类

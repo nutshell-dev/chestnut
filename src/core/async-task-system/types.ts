@@ -236,6 +236,10 @@ interface CommonSubAgentTaskFields {
   summonDecision?: SummonDecisionMetadata;
   /** Phase 873/874: persisted terminal intent for recovery routing. */
   terminalState?: 'done' | 'failed';
+  /** Phase 2296: v2 completion authority. New writers always set 2. */
+  completionProtocol?: 2;
+  /** Phase 2296: whether the final result must be delivered through the inbox. */
+  deliveryMode?: 'foreground' | 'inbox';
 }
 
 // phase 1863 (AT-D7): 去 standard/shadow discriminated union——mode 降为 opaque 可选字段
@@ -620,4 +624,8 @@ export interface ToolTask {
   terminalState?: 'done' | 'failed';
   /** Phase 2150: unconfirmed migrated-exec failure cleanup intent; not a terminal fact. */
   migratedExecTerminalIntent?: MigratedExecTerminalIntent;
+  /** Phase 2296: v2 completion authority. New writers always set 2. */
+  completionProtocol?: 2;
+  /** Phase 2296: foreground exec results return synchronously; inbox results are delivered. */
+  deliveryMode?: 'foreground' | 'inbox';
 }

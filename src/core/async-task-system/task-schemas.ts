@@ -93,6 +93,9 @@ const commonSubAgentFields = {
   summonDecision: SummonDecisionMetadataSchema.optional(),
   // Phase 874: persisted terminal intent for recovery routing
   terminalState: z.enum(['done', 'failed']).optional(),
+  // Phase 2296: v2 completion authority + delivery intent (optional for legacy).
+  completionProtocol: z.literal(2).optional(),
+  deliveryMode: z.enum(['foreground', 'inbox']).optional(),
 };
 
 // phase 1863 (AT-D7): 去 standard/shadow discriminated union——mode 降为 opaque 可选字符串
@@ -137,6 +140,9 @@ export const ToolTaskSchema = z.object({
   // Phase 2150: decoded by migrated-exec-result; malformed/future intent must
   // keep the running artifact recoverable instead of corrupting the whole task.
   migratedExecTerminalIntent: z.unknown().optional(),
+  // Phase 2296: v2 completion authority + delivery intent (optional for legacy).
+  completionProtocol: z.literal(2).optional(),
+  deliveryMode: z.enum(['foreground', 'inbox']).optional(),
 });
 
 export const TaskSchema = z.union([
