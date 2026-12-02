@@ -58,7 +58,9 @@ function makeMockFsForS1(opts: { moveReject?: boolean; deleteReject?: boolean } 
       return Promise.resolve();
     }),
     ensureDir: vi.fn().mockResolvedValue(undefined),
-    writeAtomic: vi.fn().mockResolvedValue(undefined),
+    writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+    // Existing marker/envelope confirmation uses the real file+parent sync seam.
+    syncSync: vi.fn(),
   } as unknown as FileSystem;
 }
 
