@@ -94,6 +94,14 @@ async function readLink(fs: FileSystem, task: SubAgentTask): Promise<TaskExecuti
   }
 }
 
+/** Read-only link query for the completion/CLI consumer; same decoder as recovery. */
+export async function readTaskExecutionLinkForQuery(
+  fs: FileSystem,
+  taskId: FullTaskId,
+): Promise<TaskExecutionLink | undefined> {
+  return readLink(fs, { id: taskId } as SubAgentTask);
+}
+
 export async function persistTaskExecutionLink(fs: FileSystem, task: SubAgentTask, identity: TaskExecutionIdentity): Promise<void> {
   if (identity.runId !== task.id || identity.resultDir !== resultDir(task)) {
     throw new TaskExecutionConsumptionError('observation_unavailable', `execution owner returned a different identity for ${task.id}`);

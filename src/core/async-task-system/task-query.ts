@@ -86,6 +86,7 @@ import {
   readDeliverySubmission,
   type DeliveryAttemptsRead,
 } from './delivery-attempt-store.js';
+import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
 
 export type TaskCompletionDeliveryState =
   | 'foreground'
@@ -119,6 +120,17 @@ export type TaskCompletionHistoryEntry = {
   readonly detail?: string;
 };
 
+export type TaskCompletionContent =
+  | {
+      readonly kind: 'available';
+      readonly result: import('./result-delivery-types.js').TaskCompletionResult;
+      readonly log:
+        | { readonly kind: 'available'; readonly location: import('./types.js').TaskExecutionQuery }
+        | { readonly kind: 'absent' }
+        | { readonly kind: 'unknown'; readonly evidence: unknown };
+    }
+  | { readonly kind: 'unavailable'; readonly evidence: unknown };
+
 export type TaskCompletionRead =
   | { readonly kind: 'not_found' }
   | { readonly kind: 'active'; readonly queue: 'pending' | 'running'; readonly evidence?: unknown }
@@ -126,6 +138,7 @@ export type TaskCompletionRead =
       readonly kind: 'terminal';
       readonly queue: 'done' | 'failed';
       readonly record?: TaskCompletionRecord;
+      readonly content?: TaskCompletionContent;
       readonly delivery: TaskCompletionDeliveryState;
       readonly packetId?: string;
       readonly attempts: readonly TaskCompletionAttemptView[];
@@ -243,6 +256,38 @@ interface DeliveryEvidence {
   readonly latestErrors: readonly unknown[];
   readonly history: readonly TaskCompletionHistoryEntry[];
   readonly evidence?: unknown;
+}
+
+async function buildCompletionContent(
+  fs: FileSystem,
+  record: TaskCompletionRecord,
+): Promise<TaskCompletionContent> {
+  const result = {
+    content: record.result.content,
+    isError: record.result.is_error,
+    ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+    ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}),
+  };
+  try {
+    const link = await readTaskExecutionLinkForQuery(fs, record.taskId);
+    return {
+      kind: 'available',
+      result,
+      log: link === undefined
+        ? { kind: 'absent' }
+        : {
+            kind: 'available',
+            location: { runId: link.runId, resultDir: link.resultDir, attemptId: link.attemptId },
+          },
+    };
+  } catch (error) {
+    // silent: a corrupt link is explicit evidence; the verified result remains available.
+    return {
+      kind: 'available',
+      result,
+      log: { kind: 'unknown', evidence: error },
+    };
+  }
 }
 
 async function readDeliveryEvidence(
@@ -368,6 +413,7 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
         // is unknown; it is never auto-resent by the query.
         return {
           kind: 'terminal', queue: current.queue, delivery: 'historical_unknown',
+          content: { kind: 'unavailable', evidence: { kind: 'historical_unknown', taskId: fullId } },
           attempts: [], latestErrors: [], history: [],
         };
       }
@@ -384,10 +430,11 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
         };
       }
 
+      const content = await buildCompletionContent(fs, record);
       const deliveryMode = record.delivery;
       if (deliveryMode === 'foreground') {
         return {
-          kind: 'terminal', queue: current.queue, record, delivery: 'foreground',
+          kind: 'terminal', queue: current.queue, record, content, delivery: 'foreground',
           attempts: [], latestErrors: [], history: buildHistory(record, undefined, undefined, []),
         };
       }
@@ -397,6 +444,7 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
           kind: 'terminal',
           queue: current.queue,
           record,
+          content,
           delivery: evidence.delivery,
           ...(evidence.packetId !== undefined ? { packetId: evidence.packetId } : {}),
           attempts: evidence.attempts,
@@ -408,7 +456,7 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
       } catch (error) {
         // silent: the original delivery-query error is returned as evidence.
         return {
-          kind: 'terminal', queue: current.queue, record, delivery: 'unknown',
+          kind: 'terminal', queue: current.queue, record, content, delivery: 'unknown',
           attempts: [], latestErrors: [], history: buildHistory(record, undefined, undefined, []),
           evidence: error,
         };

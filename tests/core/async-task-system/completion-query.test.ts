@@ -92,13 +92,18 @@ describe('Phase 2296 Step J: Memory completion gate', () => {
     const nodeFs2 = new NodeFileSystem({ baseDir: clawDir });
     const id = '550e8401-e29b-41d4-a716-446655440702';
     fs.mkdirSync(path.join(clawDir, 'tasks/queues/results', id), { recursive: true });
-    fs.writeFileSync(path.join(clawDir, 'tasks/queues/results', id, 'result.txt'), 'fallback result');
+    fs.writeFileSync(path.join(clawDir, 'tasks/queues/results', id, 'result.txt'), 'PRIVATE result.txt must not be read');
+    const available = {
+      kind: 'available' as const,
+      result: { content: 'envelope result', isError: false },
+      log: { kind: 'available' as const, location: { runId: id, resultDir: `tasks/queues/results/${id}` } },
+    };
     let calls = 0;
     const reader = async () => {
       calls++;
       if (calls === 1) return { kind: 'unknown' as const, evidence: 'EIO' };
       if (calls === 2) return { kind: 'active' as const, queue: 'running' };
-      return { kind: 'terminal' as const, queue: 'done' };
+      return { kind: 'terminal' as const, queue: 'done', content: available };
     };
     const outcome = await waitForTaskResult(nodeFs2, id as never, 2000, 1, undefined, false, undefined, {
       reader,
@@ -109,10 +114,10 @@ describe('Phase 2296 Step J: Memory completion gate', () => {
 
     let calls2 = 0;
     const absentOutcome = await waitForTaskResult(nodeFs2, id as never, 2000, 1, undefined, false, undefined, {
-      reader: async () => { calls2++; return { kind: 'terminal' as const, queue: 'done' }; },
+      reader: async () => { calls2++; return { kind: 'terminal' as const, queue: 'done', content: available }; },
       logReader: async () => ({ kind: 'absent' }),
     });
-    expect(absentOutcome).toEqual({ kind: 'completed', content: 'fallback result' });
+    expect(absentOutcome).toEqual({ kind: 'completed', content: 'envelope result' });
     expect(calls2).toBe(1);
     await cleanupTempDir(tmpDir);
   });
