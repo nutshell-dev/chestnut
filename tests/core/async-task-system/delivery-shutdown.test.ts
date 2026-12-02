@@ -1,0 +1,318 @@
+/**
+ * Phase 2296 Step E: delivery shutdown/lifecycle behavior.
+ *
+ * Started sends/acks remain active until they settle; stop closes admission and
+ * clears the timer but never claims the work stopped. Pending retries are
+ * durable recovery references, not work that shutdown must finish.
+ */
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { waitFor } from '../../helpers/wait-for.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
+import { makeTaskSystemDeps } from '../../helpers/task-system.js';
+import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
+import {
+  buildDeliveryInboxMessage,
+} from '../../../src/core/async-task-system/delivery-message.js';
+import {
+  publishDeliveryPacket,
+  type DeliveryPacket,
+} from '../../../src/core/async-task-system/delivery-packet-store.js';
+import {
+  createDeliveryDriver,
+  type DeliveryDriver,
+} from '../../../src/core/async-task-system/delivery-driver.js';
+import {
+  deliveryPacketSha256,
+  readDeliverySubmission,
+  writeDeliveryBegin,
+  writeDeliveryOutcome,
+} from '../../../src/core/async-task-system/delivery-attempt-store.js';
+
+function makeAudit(): AuditLog {
+  return {
+    write: () => { /* no-op */ },
+    preview: (s: string) => s,
+    message: (s: string) => s,
+    summary: (s: string) => s,
+  };
+}
+
+function uuidFor(n: number): string {
+  return `${n.toString(16).padStart(8, '0')}-e29b-41d4-a716-${n.toString(16).padStart(12, '0')}`;
+}
+
+function makePacket(n: number): DeliveryPacket {
+  const packetId = uuidFor(n);
+  const createdAt = new Date(Date.parse('2026-12-02T00:00:00.000Z') + n * 1000).toISOString();
+  const taskId = makeFullTaskId(uuidFor(1000 + n));
+  return {
+    version: 1,
+    packetId,
+    createdAt,
+    members: [{ taskId, resultSha256: `sha-${n}` }],
+    message: buildDeliveryInboxMessage({
+      packetId,
+      parentClawId: 'parent-claw',
+      priority: 'normal',
+      createdAt,
+      content: '{}',
+    }),
+  };
+}
+
+async function settle(): Promise<void> {
+  for (let i = 0; i < 30; i++) await new Promise(resolve => setImmediate(resolve));
+}
+
+describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
+  let tmpDir: string;
+  let clawDir: string;
+  let nodeFs: NodeFileSystem;
+
+  beforeEach(async () => {
+    tmpDir = await createTrackedTempDir('phase2296-delivery-shutdown-');
+    clawDir = path.join(tmpDir, 'claw');
+    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  });
+
+  afterEach(async () => {
+    await cleanupTempDir(tmpDir);
+  });
+
+  async function publish(packet: DeliveryPacket): Promise<void> {
+    await publishDeliveryPacket(nodeFs, packet);
+  }
+
+  function makeDriver(opts: {
+    send?: (fs: FileSystem, root: string, msg: import('../../../src/foundation/messaging/index.js').InboxMessage, audit: AuditLog) => Promise<void>;
+    heldWork?: { begin(ref: string): () => void };
+    retryPendingCompletions?: () => Promise<void>;
+    audit?: AuditLog;
+  } = {}): DeliveryDriver {
+    return createDeliveryDriver({
+      fs: nodeFs,
+      auditWriter: opts.audit ?? makeAudit(),
+      writeInboxAsync: opts.send ?? vi.fn(async () => undefined),
+      heldWork: opts.heldWork,
+      retryPendingCompletions: opts.retryPendingCompletions,
+    });
+  }
+
+  it('closes admission, clears the timer and keeps an in-flight send active until it settles', async () => {
+    const packet = makePacket(1);
+    await publish(packet);
+    let resolveSend!: () => void;
+    const send = vi.fn(() => new Promise<void>(resolve => { resolveSend = resolve; }));
+    const driver = makeDriver({ send });
+    await driver.initialize();
+    await waitFor(() => send.mock.calls.length === 1);
+    expect(driver.observe().active).toBe(1);
+
+    driver.requestStop();
+    const stopped = driver.observe();
+    expect(stopped.stopped).toBe(true);
+    expect(stopped.nextAttemptAt).toBeNull();
+    expect(stopped.active).toBe(1);
+    expect(stopped.inFlight).toEqual([packet.packetId]);
+
+    resolveSend();
+    await driver.whenIdle();
+    await settle();
+    expect(driver.observe().active).toBe(0);
+    // Late settlement still writes the durable confirmation.
+    expect((await readDeliverySubmission(nodeFs, packet.packetId)).kind).toBe('found');
+  });
+
+  it('does not report a never-settling send as stopped', async () => {
+    const packet = makePacket(1);
+    await publish(packet);
+    const send = vi.fn(() => new Promise<void>(() => { /* never settles */ }));
+    const driver = makeDriver({ send });
+    await driver.initialize();
+    await settle();
+    driver.requestStop();
+    await settle();
+
+    const winner = await Promise.race([
+      driver.whenIdle().then(() => 'idle' as const),
+      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 20)),
+    ]);
+    expect(winner).toBe('timeout');
+    expect(driver.observe().active).toBe(1);
+    expect(driver.observe().stopped).toBe(true);
+  });
+
+  it('treats a pure backoff packet as a durable recovery reference across stop/restart', async () => {
+    const packet = makePacket(1);
+    await publish(packet);
+    await writeDeliveryBegin(nodeFs, {
+      version: 1,
+      packetId: packet.packetId,
+      packetSha256: deliveryPacketSha256(packet),
+      attemptId: uuidFor(5001),
+      operation: 'send',
+      startedAt: '2026-12-02T00:00:00.000Z',
+    });
+    await writeDeliveryOutcome(nodeFs, {
+      version: 1,
+      packetId: packet.packetId,
+      attemptId: uuidFor(5001),
+      endedAt: '2026-12-02T00:00:01.000Z',
+      nextAt: new Date(Date.now() + 500).toISOString(),
+      result: 'failed',
+      error: { message: 'prior transport failure' },
+    });
+
+    const firstSend = vi.fn(async () => undefined);
+    const first = makeDriver({ send: firstSend });
+    await first.initialize();
+    await settle();
+    first.requestStop();
+    expect(firstSend).not.toHaveBeenCalled();
+
+    // The persisted nextAttemptAt is the recovery reference; once due, a fresh
+    // driver must retry the same packet without any in-memory state.
+    await new Promise(resolve => setTimeout(resolve, 600));
+    const secondSend = vi.fn(async () => undefined);
+    const second = makeDriver({ send: secondSend });
+    await second.initialize();
+    await second.whenIdle();
+    await settle();
+    expect(secondSend).toHaveBeenCalledTimes(1);
+    expect((await readDeliverySubmission(nodeFs, packet.packetId)).kind).toBe('found');
+    second.requestStop();
+  });
+
+  it('registers send/ack work through the held-work hook and releases on settle', async () => {
+    const packet = makePacket(1);
+    await publish(packet);
+    const refs: string[] = [];
+    let resolveSend!: () => void;
+    const send = vi.fn(() => new Promise<void>(resolve => { resolveSend = resolve; }));
+    const driver = makeDriver({
+      send,
+      heldWork: {
+        begin(ref) {
+          refs.push(`begin:${ref}`);
+          return () => refs.push(`end:${ref}`);
+        },
+      },
+    });
+    await driver.initialize();
+    await waitFor(() => send.mock.calls.length === 1);
+    expect(refs).toEqual([`begin:delivery:${packet.packetId}`]);
+    resolveSend();
+    await driver.whenIdle();
+    await settle();
+    expect(refs).toEqual([
+      `begin:delivery:${packet.packetId}`,
+      `end:delivery:${packet.packetId}`,
+    ]);
+    driver.requestStop();
+  });
+
+  it('retains a scan error and schedules a 60s recheck without blocking packet sends', async () => {
+    const packet = makePacket(1);
+    await publish(packet);
+    const send = vi.fn(async () => undefined);
+    const audit = makeAudit();
+    const events: string[] = [];
+    const captured: AuditLog = {
+      ...audit,
+      write: (event: string) => { events.push(event); },
+    };
+    const driver = makeDriver({
+      send,
+      audit: captured,
+      retryPendingCompletions: async () => { throw new Error('completion retry scan failed'); },
+    });
+    await driver.initialize();
+    await driver.whenIdle();
+    await settle();
+    expect(events).toContain('task_delivery_blocked');
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(driver.observe().nextAttemptAt).not.toBeNull();
+    driver.requestStop();
+  });
+});
+
+describe('Phase 2296 Step E: system delivery-driver lifecycle', () => {
+  let tmpDir: string;
+  let clawDir: string;
+  let nodeFs: NodeFileSystem;
+
+  beforeEach(async () => {
+    tmpDir = await createTrackedTempDir('phase2296-delivery-lifecycle-');
+    clawDir = path.join(tmpDir, 'claw');
+    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    fs.mkdirSync(clawDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await cleanupTempDir(tmpDir);
+  });
+
+  function makeSystem(driver: import('../../../src/core/async-task-system/types.js').TaskDeliveryDriverLifecycle): AsyncTaskSystem {
+    return new AsyncTaskSystem(clawDir, nodeFs, {
+      auditWriter: makeAudit(),
+      shortIdIndex: new InMemoryShortIdIndex(),
+      ...makeTaskSystemDeps(undefined, nodeFs, clawDir),
+      deliveryDriver: driver,
+    });
+  }
+
+  it('initializes the driver and closes it on shutdown', async () => {
+    let initialized = 0;
+    let stopped = 0;
+    const driver = {
+      initialize: async () => { initialized++; },
+      requestStop: () => { stopped++; },
+      observe: () => ({ active: 0, inFlight: [], pendingAck: [], nextAttemptAt: null, stopped: false }),
+      whenIdle: async () => undefined,
+    };
+    const system = makeSystem(driver);
+    await system.initialize();
+    expect(initialized).toBe(1);
+    const outcome = await system.shutdown(1_000);
+    expect(outcome.kind).toBe('converged');
+    expect(stopped).toBe(1);
+  });
+
+  it('observes an active delivery as pending work and a timeout is not "stopped"', async () => {
+    let active = 1;
+    let resolveIdle!: () => void;
+    let idle = new Promise<void>(resolve => { resolveIdle = resolve; });
+    const driver = {
+      initialize: async () => undefined,
+      requestStop: () => { /* admission closes, work stays active */ },
+      observe: () => ({
+        active,
+        inFlight: active > 0 ? ['packet-1'] : [],
+        pendingAck: [],
+        nextAttemptAt: null,
+        stopped: false,
+      }),
+      whenIdle: () => idle,
+    };
+    const system = makeSystem(driver);
+    await system.initialize();
+
+    const timedOut = await system.shutdown(20);
+    expect(timedOut.kind).toBe('timed_out');
+    const handle = system.requestShutdown();
+    expect(handle.snapshot().pending).toContain('delivery:packet-1');
+
+    active = 0;
+    idle = Promise.resolve();
+    resolveIdle();
+    const final = await handle.completion;
+    expect(final.work).toBe('quiesced');
+  });
+});

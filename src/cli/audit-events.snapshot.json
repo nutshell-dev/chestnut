@@ -10,23 +10,71 @@
       {
         "type": "disassemble_owner_completed",
         "cols": [
-          { "name": "owner", "type": "string", "required": true },
-          { "name": "phase", "type": "string", "required": true },
-          { "name": "observed_at", "type": "string", "required": true },
-          { "name": "work", "type": "string", "required": true },
-          { "name": "pending", "type": "string", "required": true },
-          { "name": "failures", "type": "string", "required": true }
+          {
+            "name": "owner",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "observed_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "work",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "pending",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "failures",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       {
         "type": "disassemble_owner_requested",
         "cols": [
-          { "name": "owner", "type": "string", "required": true },
-          { "name": "phase", "type": "string", "required": true },
-          { "name": "observed_at", "type": "string", "required": true },
-          { "name": "work", "type": "string", "required": true },
-          { "name": "pending", "type": "string", "required": true },
-          { "name": "failures", "type": "string", "required": true }
+          {
+            "name": "owner",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "observed_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "work",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "pending",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "failures",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       "disassemble_step_failed"
@@ -81,12 +129,36 @@
       {
         "type": "llm_context_overflow_observed",
         "cols": [
-          { "name": "provider", "type": "string", "required": true },
-          { "name": "model", "type": "string", "required": true },
-          { "name": "kind", "type": "string", "required": true },
-          { "name": "input_tokens", "type": "number", "required": true },
-          { "name": "context_window", "type": "number", "required": true },
-          { "name": "stop_reason", "type": "string", "required": true }
+          {
+            "name": "provider",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "model",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "input_tokens",
+            "type": "number",
+            "required": true
+          },
+          {
+            "name": "context_window",
+            "type": "number",
+            "required": true
+          },
+          {
+            "name": "stop_reason",
+            "type": "string",
+            "required": true
+          }
         ]
       }
     ],
@@ -302,33 +374,77 @@
       {
         "type": "task_shutdown_completed",
         "cols": [
-          { "name": "phase", "type": "string", "required": true },
-          { "name": "work", "type": "string", "required": true },
-          { "name": "pending", "type": "string", "required": true },
-          { "name": "failures", "type": "string", "required": true },
-          { "name": "recovery_refs", "type": "string", "required": true }
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "work",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "pending",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "failures",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "recovery_refs",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       {
         "type": "task_shutdown_failed",
         "cols": [
-          { "name": "stage", "type": "string", "required": true },
-          { "name": "work_ref", "type": "string", "required": true },
-          { "name": "error", "type": "string", "required": true }
+          {
+            "name": "stage",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "work_ref",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       {
         "type": "task_shutdown_pending",
         "cols": [
-          { "name": "phase", "type": "string", "required": true },
-          { "name": "pending", "type": "string", "required": true }
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "pending",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       "task_shutdown_pending_cleanups_drained",
       {
         "type": "task_shutdown_requested",
         "cols": [
-          { "name": "phase", "type": "string", "required": true }
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       "task_shutdown_timeout",
@@ -355,7 +471,122 @@
           }
         ]
       },
-      "tool_task_retry"
+      "tool_task_retry",
+      {
+        "type": "task_delivery_attempt_started",
+        "cols": [
+          {
+            "name": "packet_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "attempt_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "attempt",
+            "type": "string",
+            "required": true
+          }
+        ]
+      },
+      {
+        "type": "task_delivery_submitted",
+        "cols": [
+          {
+            "name": "packet_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "attempt_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "submitted_at",
+            "type": "string",
+            "required": true
+          }
+        ]
+      },
+      {
+        "type": "task_delivery_retry_scheduled",
+        "cols": [
+          {
+            "name": "packet_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "attempt_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "next_attempt_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "required": true
+          }
+        ]
+      },
+      {
+        "type": "task_delivery_blocked",
+        "cols": [
+          {
+            "name": "stage",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "error",
+            "type": "string",
+            "required": true
+          }
+        ]
+      },
+      {
+        "type": "task_delivery_conflict",
+        "cols": [
+          {
+            "name": "packet_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "reason",
+            "type": "string",
+            "required": true
+          }
+        ]
+      },
+      {
+        "type": "task_delivery_migrated",
+        "cols": [
+          {
+            "name": "task_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "input_hash",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "output_hash",
+            "type": "string",
+            "required": true
+          }
+        ]
+      }
     ],
     "core_context_manager_audit-events": [
       "context_trim_archived",
@@ -601,7 +832,7 @@
       "runtime_reactive_trim_triggered",
       "runtime_root_access_bound",
       "runtime_session_repair_failed",
-    "runtime_trim_window_unavailable",
+      "runtime_trim_window_unavailable",
       "runtime_turn_contract_id_cache_failed",
       "session_loaded",
       "session_repaired",
@@ -811,42 +1042,142 @@
       {
         "type": "daemon_shutdown_final_observation",
         "cols": [
-          { "name": "shutdown_id", "type": "string", "required": true },
-          { "name": "schema_version", "type": "string", "required": true },
-          { "name": "generation", "type": "string", "required": true },
-          { "name": "first_cause", "type": "string", "required": true },
-          { "name": "requested_at", "type": "string", "required": true },
-          { "name": "observed_at", "type": "string", "required": true },
-          { "name": "state", "type": "string", "required": true },
-          { "name": "summary", "type": "string", "required": true }
+          {
+            "name": "shutdown_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "schema_version",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "generation",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "first_cause",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "requested_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "observed_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "state",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "summary",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       {
         "type": "daemon_shutdown_owner_observed",
         "cols": [
-          { "name": "shutdown_id", "type": "string", "required": true },
-          { "name": "generation", "type": "string", "required": true },
-          { "name": "owner", "type": "string", "required": true },
-          { "name": "phase", "type": "string", "required": true },
-          { "name": "observed_at", "type": "string", "required": true },
-          { "name": "work", "type": "string", "required": true },
-          { "name": "pending", "type": "string", "required": true },
-          { "name": "failures", "type": "string", "required": true },
-          { "name": "recovery_refs", "type": "string", "required": true }
+          {
+            "name": "shutdown_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "generation",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "owner",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "phase",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "observed_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "work",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "pending",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "failures",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "recovery_refs",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       "daemon_shutdown_reentry_suppressed",
       {
         "type": "daemon_shutdown_started",
         "cols": [
-          { "name": "shutdown_id", "type": "string", "required": true },
-          { "name": "generation", "type": "string", "required": true },
-          { "name": "cause", "type": "string", "required": true },
-          { "name": "requested_at", "type": "string", "required": true },
-          { "name": "budget", "type": "string", "required": true },
-          { "name": "timeout_ms", "type": "string", "required": false },
-          { "name": "deadline_at", "type": "string", "required": false },
-          { "name": "failures", "type": "string", "required": true }
+          {
+            "name": "shutdown_id",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "generation",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "cause",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "requested_at",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "budget",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "timeout_ms",
+            "type": "string",
+            "required": false
+          },
+          {
+            "name": "deadline_at",
+            "type": "string",
+            "required": false
+          },
+          {
+            "name": "failures",
+            "type": "string",
+            "required": true
+          }
         ]
       },
       "daemon_start",

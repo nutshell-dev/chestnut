@@ -149,6 +149,23 @@ export interface ShortIdIndex extends TaskIdResolver {
 /** F2 consumes only the existing Messaging write capability, never Messaging business logic. */
 export type ExecutionContextNoticeInbox = Pick<InboxWriter, 'write'>;
 
+/**
+ * Phase 2296 Step E: narrow delivery-driver lifecycle consumed by ATS.
+ * The driver owns packet retry/ack; ATS only starts it and observes shutdown.
+ */
+export interface TaskDeliveryDriverLifecycle {
+  initialize(): Promise<void>;
+  requestStop(): void;
+  observe(): {
+    readonly active: number;
+    readonly inFlight: readonly string[];
+    readonly pendingAck: readonly string[];
+    readonly nextAttemptAt: string | null;
+    readonly stopped: boolean;
+  };
+  whenIdle(): Promise<void>;
+}
+
 export interface AsyncTaskSystemOptions {
   maxConcurrent?: number;
   auditWriter: AuditLog;
@@ -201,6 +218,8 @@ export interface AsyncTaskSystemOptions {
    * hook 是通知语义——异常经 audit 留证，不影响任务状态）。
    */
   onWaitScheduled?: (fact: LLMWaitFact) => void;
+  /** Phase 2296 Step E: optional delivery driver lifecycle (wired at activation). */
+  deliveryDriver?: TaskDeliveryDriverLifecycle;
 }
 
 

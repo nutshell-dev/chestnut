@@ -650,3 +650,76 @@ export function emitUncertainSideEffect(
     `reason=${audit.message(opts.reason)}`,
   );
 }
+
+// ─── Phase 2296 Step E: delivery attempt/submission events ────────────────────
+export function emitDeliveryAttemptStarted(
+  audit: AuditLog,
+  opts: { packetId: string; attemptId: string; attempt: number },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_ATTEMPT_STARTED,
+    `packetId=${opts.packetId}`,
+    `attemptId=${opts.attemptId}`,
+    `attempt=${opts.attempt}`,
+  );
+}
+
+export function emitDeliverySubmitted(
+  audit: AuditLog,
+  opts: { packetId: string; attemptId: string; submittedAt: string },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_SUBMITTED,
+    `packetId=${opts.packetId}`,
+    `attemptId=${opts.attemptId}`,
+    `submittedAt=${opts.submittedAt}`,
+  );
+}
+
+export function emitDeliveryRetryScheduled(
+  audit: AuditLog,
+  opts: { packetId: string; attemptId: string; nextAttemptAt: string; error: string },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_RETRY_SCHEDULED,
+    `packetId=${opts.packetId}`,
+    `attemptId=${opts.attemptId}`,
+    `nextAttemptAt=${opts.nextAttemptAt}`,
+    `error=${audit.message(opts.error)}`,
+  );
+}
+
+export function emitDeliveryBlocked(
+  audit: AuditLog,
+  opts: { packetId?: string; stage: string; error: string },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
+    ...(opts.packetId === undefined ? [] : [`packetId=${opts.packetId}`]),
+    `stage=${opts.stage}`,
+    `error=${audit.message(opts.error)}`,
+  );
+}
+
+export function emitDeliveryConflict(
+  audit: AuditLog,
+  opts: { packetId: string; reason: string },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_CONFLICT,
+    `packetId=${opts.packetId}`,
+    `reason=${audit.message(opts.reason)}`,
+  );
+}
+
+export function emitDeliveryMigrated(
+  audit: AuditLog,
+  opts: { taskId: string; inputHash: string; outputHash: string },
+): void {
+  audit.write(
+    TASK_AUDIT_EVENTS.DELIVERY_MIGRATED,
+    `taskId=${opts.taskId}`,
+    `inputHash=${opts.inputHash}`,
+    `outputHash=${opts.outputHash}`,
+  );
+}

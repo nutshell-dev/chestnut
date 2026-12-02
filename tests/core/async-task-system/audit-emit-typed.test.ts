@@ -13,6 +13,11 @@ import {
   emitRecoveryFailed,
   emitMoveFailed,
   emitPendingIngestFailed,
+  emitDeliveryAttemptStarted,
+  emitDeliverySubmitted,
+  emitDeliveryRetryScheduled,
+  emitDeliveryBlocked,
+  emitDeliveryConflict,
 } from '../../../src/core/async-task-system/audit-emit.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import {
@@ -202,5 +207,47 @@ describe('async-task-system typed audit emit (phase 1130)', () => {
       (c) => typeof c === 'string' && c.startsWith('task='),
     ).length;
     expect(taskKeyCount).toBe(0);
+  });
+});
+
+
+describe('Phase 2296 Step E: delivery audit emit', () => {
+  it('serializes attempt/submission/retry/blocked/conflict with their fixed columns', () => {
+    const audit = makeMockAudit();
+    emitDeliveryAttemptStarted(audit, { packetId: 'p1', attemptId: 'a1', attempt: 2 });
+    expect(audit.write).toHaveBeenLastCalledWith(
+      TASK_AUDIT_EVENTS.DELIVERY_ATTEMPT_STARTED,
+      'packetId=p1',
+      'attemptId=a1',
+      'attempt=2',
+    );
+    emitDeliverySubmitted(audit, { packetId: 'p1', attemptId: 'a1', submittedAt: '2026-12-02T00:00:00.000Z' });
+    expect(audit.write).toHaveBeenLastCalledWith(
+      TASK_AUDIT_EVENTS.DELIVERY_SUBMITTED,
+      'packetId=p1',
+      'attemptId=a1',
+      'submittedAt=2026-12-02T00:00:00.000Z',
+    );
+    emitDeliveryRetryScheduled(audit, { packetId: 'p1', attemptId: 'a1', nextAttemptAt: '2026-12-02T00:00:01.000Z', error: 'EIO' });
+    expect(audit.write).toHaveBeenLastCalledWith(
+      TASK_AUDIT_EVENTS.DELIVERY_RETRY_SCHEDULED,
+      'packetId=p1',
+      'attemptId=a1',
+      'nextAttemptAt=2026-12-02T00:00:01.000Z',
+      'error=EIO',
+    );
+    emitDeliveryBlocked(audit, { packetId: 'p1', stage: 'scan', error: 'bad' });
+    expect(audit.write).toHaveBeenLastCalledWith(
+      TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
+      'packetId=p1',
+      'stage=scan',
+      'error=bad',
+    );
+    emitDeliveryConflict(audit, { packetId: 'p1', reason: 'duplicate member' });
+    expect(audit.write).toHaveBeenLastCalledWith(
+      TASK_AUDIT_EVENTS.DELIVERY_CONFLICT,
+      'packetId=p1',
+      'reason=duplicate member',
+    );
   });
 });
