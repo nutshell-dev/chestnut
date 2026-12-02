@@ -12,7 +12,7 @@ import * as path from 'node:path';
 import type { AtomicWriteResult, FileSystem } from '../../foundation/fs/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
 
-export type ExecutionRecordKind = 'resume_intent' | 'execution_link';
+export type ExecutionRecordKind = 'resume_intent' | 'execution_link' | 'post_process_input';
 
 export interface ExecutionRecordLocation {
   readonly kind: ExecutionRecordKind;
