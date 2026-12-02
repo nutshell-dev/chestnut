@@ -288,6 +288,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
       auditWriter: opts.auditWriter ?? audit,
       ...(opts.send !== undefined ? { writeInboxAsync: opts.send } : {}),
       now: clock.now,
+      monotonicNow: clock.now,
       setTimeoutFn: clock.setTimeoutFn,
       clearTimeoutFn: clock.clearTimeoutFn,
     });
