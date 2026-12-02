@@ -7,6 +7,7 @@ interface Scenario {
   configPath: string;
   barrierDir: string;
   mode: 'hold' | 'exit-with-lock';
+  pauseBeforeReadyPublish?: boolean;
 }
 
 // Only a hang bound; readiness and release are file barriers, not timing races.
@@ -19,10 +20,10 @@ const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as Scenario;
 const readyPath = path.join(scenario.barrierDir, 'ready.json');
 const releasePath = path.join(scenario.barrierDir, 'release');
 
-async function waitForRelease(): Promise<void> {
+async function waitForRelease(barrierPath = releasePath): Promise<void> {
   const deadline = Date.now() + HANG_LIMIT_MS;
-  while (!fs.existsSync(releasePath)) {
-    if (Date.now() >= deadline) throw new Error(`release barrier timeout: ${releasePath}`);
+  while (!fs.existsSync(barrierPath)) {
+    if (Date.now() >= deadline) throw new Error(`release barrier timeout: ${barrierPath}`);
     await new Promise<void>(resolve => setTimeout(resolve, BARRIER_POLL_MS));
   }
 }
@@ -31,10 +32,16 @@ try {
   await withYamlConfigLockAsync({
     fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
   }, scenario.configPath, async () => {
-    fs.writeFileSync(readyPath, JSON.stringify({
+    const stagedPath = path.join(scenario.barrierDir, 'ready.json.tmp');
+    fs.writeFileSync(stagedPath, JSON.stringify({
       pid: process.pid,
       lockRaw: fs.readFileSync(scenario.configPath + '.lock', 'utf8'),
-    }));
+    }), { flag: 'wx' });
+    if (scenario.pauseBeforeReadyPublish) {
+      fs.writeFileSync(path.join(scenario.barrierDir, 'ready-staged'), '');
+      await waitForRelease(path.join(scenario.barrierDir, 'publish-ready'));
+    }
+    fs.renameSync(stagedPath, readyPath);
     if (scenario.mode === 'exit-with-lock') process.exit(0);
     await waitForRelease();
     fs.writeFileSync(path.join(scenario.barrierDir, 'completed'), 'completed');
