@@ -88,11 +88,11 @@ afterAll(async () => {
 
 const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
 
-function startHolder(mode: 'hold' | 'exit-with-lock'): ChildHandle {
+function startHolder(mode: 'hold' | 'exit-with-lock', pauseBeforeReadyPublish = false): ChildHandle {
   const barrierDir = path.join(tempDir, `barrier-${mode}`);
   fs.mkdirSync(barrierDir, { recursive: true });
   const scenarioPath = path.join(barrierDir, 'scenario.json');
-  fs.writeFileSync(scenarioPath, JSON.stringify({ configPath, barrierDir, mode }));
+  fs.writeFileSync(scenarioPath, JSON.stringify({ configPath, barrierDir, mode, pauseBeforeReadyPublish }));
   const proc = spawn(process.execPath, [fixtureBundle, scenarioPath], {
     stdio: ['ignore', 'pipe', 'pipe'],
     env: { ...process.env, NODE_ENV: 'test' },
@@ -130,6 +130,18 @@ async function waitForReady(handle: ChildHandle): Promise<{ pid: number; lockRaw
       throw new Error(`holder exited before ready\n${childDetail(handle)}`);
     }
     if (Date.now() >= deadline) throw new Error(`ready barrier timeout\n${childDetail(handle)}`);
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_POLL_MS));
+  }
+}
+
+async function waitForReadyStaged(handle: ChildHandle): Promise<void> {
+  const staged = path.join(tempDir, 'barrier-hold', 'ready-staged');
+  const deadline = Date.now() + WAIT_LIMIT_MS;
+  while (!fs.existsSync(staged)) {
+    if (handle.result.code !== null || handle.result.signal !== null) {
+      throw new Error(`holder exited before staged readiness\n${childDetail(handle)}`);
+    }
+    if (Date.now() >= deadline) throw new Error(`ready staging timeout\n${childDetail(handle)}`);
     await new Promise<void>(resolve => setTimeout(resolve, WAIT_POLL_MS));
   }
 }
@@ -204,6 +216,65 @@ function readEvidence(): EvidenceRecord[] {
 }
 
 describe.skipIf(!supported)('ConfigStore real child process observations', () => {
+  it('phase2297 ready becomes visible only after complete publication', async () => {
+    const holder = startHolder('hold', true);
+    await waitForReadyStaged(holder);
+    const barrier = path.join(tempDir, 'barrier-hold');
+    expect(fs.existsSync(path.join(barrier, 'ready.json'))).toBe(false);
+    const staged = JSON.parse(fs.readFileSync(path.join(barrier, 'ready.json.tmp'), 'utf8')) as {
+      pid: number;
+      lockRaw: string;
+    };
+    expect(staged).toEqual({
+      pid: holder.proc.pid,
+      lockRaw: fs.readFileSync(`${configPath}.lock`, 'utf8'),
+    });
+    const pending = waitForReady(holder).then(
+      value => ({ kind: 'ready' as const, value }),
+      error => ({ kind: 'error' as const, error }),
+    );
+    fs.writeFileSync(path.join(barrier, 'publish-ready'), '');
+    const result = await pending;
+    expect(result.kind).toBe('ready');
+    if (result.kind !== 'ready') throw result.error;
+    expect(result.value).toEqual(staged);
+    expect(fs.readFileSync(path.join(barrier, 'ready.json'), 'utf8')).toBe(JSON.stringify(staged));
+    expect(fs.existsSync(path.join(barrier, 'ready.json.tmp'))).toBe(false);
+    releaseHolder('hold');
+    await holder.done;
+    expect(holder.result.code, childDetail(holder)).toBe(0);
+    expect(fs.existsSync(`${configPath}.lock`)).toBe(false);
+  });
+
+  it('phase2297 child exit before publication rejects with diagnostics', async () => {
+    const holder = startHolder('hold', true);
+    await waitForReadyStaged(holder);
+    const pending = waitForReady(holder).then(
+      value => ({ kind: 'ready' as const, value }),
+      error => ({ kind: 'error' as const, error }),
+    );
+    expect(holder.proc.kill('SIGTERM')).toBe(true);
+    await holder.done;
+    const result = await pending;
+    expect(result.kind).toBe('error');
+    if (result.kind !== 'error') throw new Error('ready unexpectedly published');
+    expect(result.error).toBeInstanceOf(Error);
+    if (!(result.error instanceof Error)) throw result.error;
+    expect(result.error.message).toContain('holder exited before ready');
+    expect(result.error.message).toContain(`pid=${holder.proc.pid}`);
+    expect(result.error.message).toContain('signal=SIGTERM');
+    expect(fs.existsSync(path.join(tempDir, 'barrier-hold', 'ready.json'))).toBe(false);
+  });
+
+  it('phase2297 malformed published JSON remains an explicit failure', async () => {
+    const holder = startHolder('hold', true);
+    await waitForReadyStaged(holder);
+    fs.writeFileSync(path.join(tempDir, 'barrier-hold', 'ready.json'), '{');
+    await expect(waitForReady(holder)).rejects.toBeInstanceOf(SyntaxError);
+    expect(holder.proc.kill('SIGTERM')).toBe(true);
+    await holder.done;
+  });
+
   it('a live v2 holder excludes a competitor; normal release preserves evidence and permits acquisition', async () => {
     const holder = startHolder('hold');
     const ready = await waitForReady(holder);
