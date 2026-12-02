@@ -22,6 +22,7 @@ import { executeToolTask } from './tool-executor.js';
 import { sendToolResult as defaultSendToolResult, sendFallbackResult as defaultSendFallbackResult } from './result-delivery.js';
 import type { SendToolResult, SendFallbackResult, WriteInboxAsync } from './result-delivery-types.js';
 import { TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR } from './dirs.js';
+import { assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { STREAM_TASK_EVENTS } from './stream-events.js';
 import { emitHandlerFailed, emitMigratedExecTermination } from './audit-emit.js';
@@ -270,6 +271,10 @@ export function createAsyncExecWrapper(
       }
 
       // --- sync→async mode: no explicit timeout, use soft timeout + migration -
+      // Phase 2296 Step B: this branch publishes an exec checkpoint/running task.
+      // Admit the root queue protocol before spawning so an unsupported queue
+      // causes zero external execution and zero queue writes.
+      await assertQueueProtocol(fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
       // Create a proxy AbortController linked to the original signal. Before
       // migration we forward abort events so the spawned process is killed as
       // usual. During migration we detach the listener (and unref the child) so

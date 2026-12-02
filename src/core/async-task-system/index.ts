@@ -115,6 +115,17 @@ export { loadSubAgentTask } from './task-query.js';
 // phase 1879 Step C: task result 目录存在性查询（results 命名空间布局归 owner）
 export { resolveTaskResultDir } from './task-query.js';
 
+// Phase 2296 Step B: root queue protocol admission / rollback baseline.
+export {
+  TASKS_QUEUES_PROTOCOL_FILE,
+  QUEUE_PROTOCOL_SUPPORTED_VERSION,
+  QueueProtocolUnsupportedError,
+  QueueProtocolUnavailableError,
+  readQueueProtocol,
+  assertQueueProtocol,
+} from './queue-protocol.js';
+export type { QueueProtocolVersion, QueueProtocolReadResult } from './queue-protocol.js';
+
 // phase 1321: async-task-system 自有 stream 事件 const（分层拆件、恢复 1312 删的名）
 export { STREAM_TASK_EVENTS } from './stream-events.js';
 

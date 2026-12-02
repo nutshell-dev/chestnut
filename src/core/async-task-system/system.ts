@@ -40,6 +40,7 @@ import {
 } from './execution-input-store.js';
 import { executeToolTask } from './tool-executor.js';
 import { createAsyncExecWrapper, type AsyncExecWrapperParams, ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS } from './async-exec-wrapper.js';
+import { assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
 import { createPendingWatcher, type PendingWatcherHandle } from './pending-watcher.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { STREAM_TASK_EVENTS } from './stream-events.js';
@@ -553,6 +554,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   private async _initializeHeld(): Promise<void> {
+    // Phase 2296 Step B: establish the root queue protocol before touching any
+    // queue directory or recovering a task. Absence is protocol 1; a marker
+    // newer than this build is refused with zero task/execution side effects.
+    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
     await this.fs.ensureDir(TASKS_QUEUES_RUNNING_DIR);
@@ -642,6 +648,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   async commitPreparedInput(request: CommitPreparedExecutionInput): Promise<PreparedExecutionInputRecord> {
+    // Phase 2296 Step B: owner-driven migration writes are queue admissions too.
+    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
     return this._runHeldWork(
       'commit_prepared_input',
       request.taskId,
@@ -1041,6 +1049,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
     slot: HeldWork,
   ): Promise<ShortTaskId> {
+    // Phase 2296 Step B: no new task may be published before protocol admission.
+    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
     // New writers must persist a complete owner-prepared declaration. The legacy
     // preparer below is exclusively for already-registered disk migration.
     const effectivePayload = payload;
@@ -1113,6 +1123,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     taskKind: 'subagent',
     prepared: PreparedSubagentSchedule,
   ): Promise<PreparedScheduleResult> {
+    // Phase 2296 Step B: prepared scheduling (including replay) is an admission
+    // action; refuse an unsupported queue before reading/writing identity state.
+    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
     const fullId = prepared.id;
     const shortId = deriveShortIdFromTaskId(fullId);
 

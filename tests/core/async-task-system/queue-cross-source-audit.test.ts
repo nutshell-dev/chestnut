@@ -127,7 +127,16 @@ describe('async-task queue cross-source audit (phase 284)', () => {
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
-        read: vi.fn().mockResolvedValue(''),
+        // Phase 2296 Step B: a real FS reports a missing file as ENOENT, not as
+        // empty content. Model the absent root protocol marker faithfully.
+        read: vi.fn().mockImplementation((p: string) => {
+          if (p === 'tasks/queues/protocol.json') {
+            const err = new Error(`ENOENT: ${p}`) as NodeJS.ErrnoException;
+            err.code = 'ENOENT';
+            return Promise.reject(err);
+          }
+          return Promise.resolve('');
+        }),
         move: vi.fn().mockResolvedValue(undefined),
         delete: vi.fn().mockResolvedValue(undefined),
         writeAtomic: vi.fn().mockImplementation((p: string, c: string) => {
