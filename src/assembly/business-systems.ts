@@ -52,6 +52,7 @@ import { formatClawStatusHint } from '../cli-protocol/index.js';
 import {
   createInternalSystemMotionAccess,
   createNotifyClawTool,
+  CLAW_TOPOLOGY_INBOX_MESSAGE_TYPES,
   MOTION_CLAW_ID,
   resolveClawDaemonDir,
 } from '../core/claw-topology/index.js';
@@ -439,6 +440,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   registerInboxMessageTypes(formatterRegistry, ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES);
   registerInboxMessageTypes(formatterRegistry, MEMORY_INBOX_MESSAGE_TYPES);
   registerInboxMessageTypes(formatterRegistry, EVENTLOOP_INBOX_MESSAGE_TYPES);  // phase 1869 Step H
+  registerInboxMessageTypes(formatterRegistry, CLAW_TOPOLOGY_INBOX_MESSAGE_TYPES);
   // phase 1243 Step B: Daemon 等外部 lifecycle caller 的 declarations 由 contributions 传入。
   registerInboxMessageTypes(formatterRegistry, contributions?.inboxMessageTypes ?? []);
   if (isMotion) {

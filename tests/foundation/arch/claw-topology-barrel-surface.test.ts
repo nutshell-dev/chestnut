@@ -40,6 +40,7 @@ const VALUE_EXPORTS = [
   'createCrossClawSearchTool',
   'decodeOutboxSummaryGuidance',
   'createOutboxSummaryJob',
+  'CLAW_TOPOLOGY_INBOX_MESSAGE_TYPES',
 ] as const;
 
 /** 白名单：类型导出（仅编译期）。 */
