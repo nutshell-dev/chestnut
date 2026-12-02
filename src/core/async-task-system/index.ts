@@ -61,6 +61,8 @@ export type {
   DeliverySink,
   TaskDeliveryRuntime,
   TaskDeliveryDriverLifecycle,
+  TaskTerminalCompletionPort,
+  TaskTerminalDispositionName,
 } from './types.js';
 export { makeShortTaskId, makeFullTaskId, deriveShortIdFromTaskId } from './types.js';
 // phase 1863 (AT-D11)：反序列化入口（宽容读）+ legacy 采纳（读路径专用）
@@ -151,6 +153,20 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step H: ATS-generated terminal disposition texts (M05).
+export {
+  CANCELLED_BEFORE_EXECUTION_TEXT,
+  CANCELLED_WAITING_TEXT,
+  START_FAILED_PREFIX,
+  WAIT_EXPIRED_PREFIX,
+  cancelledBeforeExecutionResult,
+  cancelledWhileWaitingResult,
+  overflowResult,
+  startFailureResult,
+  waitExpiredResult,
+  cancelledResult,
+} from './terminal-disposition.js';
+
 // Phase 2296 Step G: shared migrated-exec completion adapter (live/recovery).
 export { toMigratedTaskCompletion } from './migrated-exec-result.js';
 export type {
