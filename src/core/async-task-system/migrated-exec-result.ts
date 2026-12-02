@@ -230,3 +230,100 @@ export function decodeMigratedExecResult(content: string, expectedTaskId?: strin
   };
   return { kind: 'v1', record };
 }
+
+// ─── Phase 2296 Step G: one migrated-exec result adapter for live/recovery ────
+export type MigratedExecTaskDisposition = 'completed' | 'cancelled' | 'termination_unknown';
+
+export interface MigratedTaskCompletion {
+  readonly terminal: 'done' | 'failed';
+  readonly disposition: 'returned' | 'cancelled' | 'execution_failed';
+  readonly delivery: 'inbox';
+  readonly result: import('./result-delivery-types.js').TaskCompletionResult;
+}
+
+export type MigratedTaskCompletionOutcome =
+  | { readonly kind: 'terminal'; readonly completion: MigratedTaskCompletion }
+  | { readonly kind: 'non_terminal'; readonly reason: string };
+
+function migratedClassificationError(classification: MigratedExecResultClassification): string | undefined {
+  switch (classification) {
+    case 'success':
+      return undefined;
+    case 'nonzero_exit':
+      return 'Command exited with a non-zero status';
+    case 'timeout':
+      return 'Command timed out';
+    case 'max_buffer':
+      return 'Command output exceeded the buffer limit';
+    case 'abort':
+      return 'Command aborted';
+    case 'error':
+      return 'Command execution errored';
+  }
+}
+
+/**
+ * D01/D07: command exit facts are result content, not task terminal. A completed
+ * tool call (exit 0 or non-zero, hard-timeout with confirmed gone, or an abort
+ * recorded as a completed call) is `done`; an ATS-cancelled task is `failed`.
+ * Indeterminate termination never fabricates a terminal. Live and recovery both
+ * call this function with the same decoded record and output.
+ */
+export function toMigratedTaskCompletion(
+  exit: MigratedExecResultRecord,
+  output: string,
+  taskDisposition: MigratedExecTaskDisposition,
+): MigratedTaskCompletionOutcome {
+  if (taskDisposition === 'termination_unknown') {
+    return { kind: 'non_terminal', reason: 'execution termination is unknown' };
+  }
+  if (exit.termination?.status === 'indeterminate') {
+    return { kind: 'non_terminal', reason: exit.termination.reason ?? 'termination indeterminate' };
+  }
+
+  const metadata: Record<string, import('./result-delivery-types.js').JsonValue> = {
+    classification: exit.classification,
+    exitCode: exit.exitCode ?? null,
+    ...(exit.stderr !== undefined ? { stderr: exit.stderr } : {}),
+    ...(exit.signal !== undefined ? { signal: exit.signal } : {}),
+    ...(exit.termination !== undefined
+      ? { termination: exit.termination as unknown as import('./result-delivery-types.js').JsonValue }
+      : {}),
+    ...(exit.evidence !== undefined
+      ? { evidence: exit.evidence as unknown as import('./result-delivery-types.js').JsonValue }
+      : {}),
+  };
+
+  if (taskDisposition === 'cancelled') {
+    return {
+      kind: 'terminal',
+      completion: {
+        terminal: 'failed',
+        disposition: 'cancelled',
+        delivery: 'inbox',
+        result: {
+          content: output,
+          isError: true,
+          error: 'Task cancelled',
+          metadata,
+        },
+      },
+    };
+  }
+
+  const error = migratedClassificationError(exit.classification);
+  return {
+    kind: 'terminal',
+    completion: {
+      terminal: 'done',
+      disposition: 'returned',
+      delivery: 'inbox',
+      result: {
+        content: output,
+        isError: exit.classification !== 'success',
+        ...(error !== undefined ? { error } : {}),
+        metadata,
+      },
+    },
+  };
+}
