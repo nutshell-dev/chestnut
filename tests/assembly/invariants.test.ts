@@ -6,7 +6,7 @@
  *  - assemble-evolution-guard.test.ts
  */
 
-import { describe, it, expect, vi, beforeEach, beforeAll } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { buildTestGlobalConfig } from '../helpers/global-config.js';
@@ -25,6 +25,16 @@ import {
 } from '../../src/core/evolution-system/retrospective-store.js';
 import { RETRO_AUDIT_EVENTS } from '../../src/core/evolution-system/retro-audit-events.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
+import { Runtime as RealRuntime } from '../../src/core/runtime/runtime.js';
+import { RUNTIME_AUDIT_EVENTS } from '../../src/core/runtime/runtime-audit-events.js';
+import type { PreparedInboxBatch } from '../../src/core/runtime/types.js';
+import { writeNewSummary } from '../../src/core/claw-topology/jobs/outbox-summary/write.js';
+import { decodeInbox, encodeInbox } from '../../src/foundation/messaging/codec-inbox.js';
+import {
+  createInboxMessageTypeRegistry,
+  registerInboxMessageTypes,
+} from '../../src/foundation/messaging/index.js';
+import type { InboxMessage } from '../../src/foundation/messaging/index.js';
 
 // 重依赖延迟加载：collect 段不执行 assembly 大图顶层代码
 let assemble: typeof import('../../src/assembly/assemble.js').assemble;
@@ -1694,4 +1704,231 @@ describe('phase2291 — real assembly callback → observer durable delivery', (
       await cleanupTempDir(chain.root);
     }
   }, PHASE2291_CHAIN_TEST_TIMEOUT_MS);
+});
+
+
+describe('phase2295 — outbox summary owner registration', () => {
+  const SUMMARY_TYPE = 'claw_outbox_summary';
+  const STANDARD_SYSTEM = { kind: 'standard', presentation: 'system' } as const;
+  const FIXED_NOW = Date.parse('2026-12-02T01:00:00.000Z');
+  let realCreateInboxMessageTypeRegistry: typeof createInboxMessageTypeRegistry;
+  let realRegisterInboxMessageTypes: typeof registerInboxMessageTypes;
+  let factoryBefore: any;
+  let helperBefore: any;
+  let dateSpy: any;
+
+  beforeAll(async () => {
+    const real = await vi.importActual<typeof import('../../src/foundation/messaging/index.js')>(
+      '../../src/foundation/messaging/index.js',
+    );
+    realCreateInboxMessageTypeRegistry = real.createInboxMessageTypeRegistry;
+    realRegisterInboxMessageTypes = real.registerInboxMessageTypes;
+  });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    capturedRuntimeDeps.length = 0;
+    factoryBefore = vi.mocked(createInboxMessageTypeRegistry).getMockImplementation();
+    helperBefore = vi.mocked(registerInboxMessageTypes).getMockImplementation();
+    dateSpy = vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
+    mockSnapshot.init.mockResolvedValue({ ok: true });
+    mockSnapshot.commit.mockResolvedValue({ ok: true });
+    mockSnapshot.maintain.mockResolvedValue({ kind: 'completed' });
+    vi.mocked(createInboxMessageTypeRegistry).mockImplementation(realCreateInboxMessageTypeRegistry);
+    vi.mocked(registerInboxMessageTypes).mockImplementation(realRegisterInboxMessageTypes);
+  });
+
+  afterEach(() => {
+    vi.mocked(createInboxMessageTypeRegistry).mockImplementation(factoryBefore);
+    vi.mocked(registerInboxMessageTypes).mockImplementation(helperBefore);
+    dateSpy.mockRestore();
+  });
+
+  function makeRealRuntime(deps: any, audit: any) {
+    return new RealRuntime({
+      clawId: 'motion',
+      clawDir: '/virtual/motion',
+      idleTimeoutMs: 0,
+      llmConfig: {
+        primary: {
+          name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1,
+          temperature: 0, timeoutMs: 1, apiFormat: 'anthropic',
+        },
+        maxAttempts: 1,
+        retryDelayMs: 0,
+      },
+      dependencies: { ...deps, auditWriter: audit },
+    });
+  }
+
+  async function setup(identity: 'motion' | 'claw' = 'motion') {
+    await assemble({
+      identity,
+      clawId: identity === 'motion' ? 'motion' : 'clawA',
+      clawDir: identity === 'motion' ? '/tmp/motion' : '/tmp/claws/clawA',
+      clawConfig: identity === 'claw' ? {
+        max_steps: 30,
+        tool_profile: 'full',
+        subagent_max_steps: 10,
+        max_concurrent_tasks: 5,
+      } : undefined,
+      globalConfig: buildTestGlobalConfig({ cron: { enabled: false } }),
+    }, undefined, {
+      createSkillSystem: mockSkillFactory,
+      createSkillVersions: mockCreateSkillVersions,
+    }).catch((error: any) => { throw error.cause ?? error; });
+    const deps = capturedRuntimeDeps.at(-1);
+    expect(deps).toBeDefined();
+    const audit = {
+      write: vi.fn(),
+      preview: (value: string) => value,
+      message: (value: string) => value,
+      summary: (value: string) => value,
+    };
+    const runtime = makeRealRuntime(deps, audit);
+    return { deps, runtime, audit };
+  }
+
+  async function producedSummary(): Promise<InboxMessage> {
+    let decoded: InboxMessage | undefined;
+    await writeNewSummary({
+      inboxWriter: {
+        write: async (message: InboxMessage, extra: Record<string, string>) => {
+          decoded = decodeInbox(encodeInbox(message, extra));
+        },
+      } as never,
+      audit: { write: vi.fn() },
+      now: () => Date.parse('2026-12-02T00:00:00.000Z'),
+    }, {
+      counts: { clawA: 3, clawB: 1 },
+      total_claws: 2,
+      total_msgs: 4,
+      file_set: ['clawA:m1.md', 'clawA:m2.md', 'clawA:m3.md', 'clawB:m4.md'],
+      hash: 'abc123def456',
+      previews: { clawA: 'hello', clawB: 'world' },
+      failed_claws: [],
+      incomplete: false,
+    });
+    expect(decoded).toBeDefined();
+    return decoded!;
+  }
+
+  function batchOf(message: InboxMessage): PreparedInboxBatch {
+    return {
+      entries: [{
+        message,
+        handle: {
+          filePath: '/virtual/inflight/probe.md',
+          originalFileName: 'probe.md',
+        } as PreparedInboxBatch['entries'][number]['handle'],
+      }],
+    };
+  }
+
+  function auditEvents(audit: any, event: string): any[][] {
+    return audit.write.mock.calls.filter((call: any[]) => call[0] === event);
+  }
+
+  function expectSummaryGuidance(content: string | undefined) {
+    expect(content).toContain('chestnut claw clawA outbox --limit 3');
+    expect(content).toContain('chestnut claw clawB outbox --limit 1');
+    expect(content).not.toContain('outbox-skip');
+  }
+
+  it('F01 motion Assembly resolves the owner declaration as standard/system', async () => {
+    const { deps } = await setup();
+    expect(deps.formatterRegistry.resolve(SUMMARY_TYPE)).toEqual(STANDARD_SYSTEM);
+  });
+
+  it('F01/F06 ordinary claw resolves the declaration without gaining motion guidance', async () => {
+    const { deps } = await setup('claw');
+    expect(deps.formatterRegistry.resolve(SUMMARY_TYPE)).toEqual(STANDARD_SYSTEM);
+    expect(deps.guidanceCompose).toBeUndefined();
+  });
+
+  it('F06 a cross-owner summary conflict is rejected without replacing the rendering', async () => {
+    const { deps } = await setup();
+    expect(() => deps.formatterRegistry.register({
+      owner: 'conflicting-owner',
+      type: SUMMARY_TYPE,
+      rendering: STANDARD_SYSTEM,
+    })).toThrow(/conflict: type="claw_outbox_summary" existingOwner="claw-topology" incomingOwner="conflicting-owner"/);
+    expect(deps.formatterRegistry.resolve(SUMMARY_TYPE)).toEqual(STANDARD_SYSTEM);
+  });
+
+  for (const shape of ['v1', 'legacy'] as const) {
+    it(`F02/F03 ${shape} final text and guidance are unchanged without unknown-type audit`, async () => {
+      const { deps, runtime, audit } = await setup();
+      const message = await producedSummary();
+      if (shape === 'legacy') {
+        delete message.metadata!.guidance_schema_version;
+        Object.assign(message.metadata!, {
+          hash: 'abc123def456',
+          failed_claws: '[]',
+          incomplete: 'false',
+        });
+      }
+
+      const result = await runtime.formatPreparedInbox(batchOf(message));
+      const content = result.injected[0]?.content;
+      expect(result.infos[0]).toBe(message);
+      expect(content).toContain(message.content);
+      expectSummaryGuidance(content);
+      expect(auditEvents(audit, RUNTIME_AUDIT_EVENTS.INBOX_UNKNOWN_TYPE)).toHaveLength(0);
+      expect(auditEvents(audit, RUNTIME_AUDIT_EVENTS.GUIDANCE_COMPOSER_FAILED)).toHaveLength(0);
+
+      // Independent fallback control: only its resolver is empty; the target registry is untouched.
+      const controlRegistry = realCreateInboxMessageTypeRegistry();
+      const controlAudit = {
+        write: vi.fn(),
+        preview: (value: string) => value,
+        message: (value: string) => value,
+        summary: (value: string) => value,
+      };
+      const controlRuntime = makeRealRuntime({ ...deps, formatterRegistry: controlRegistry }, controlAudit);
+      const control = await controlRuntime.formatPreparedInbox(batchOf(message));
+      expect(control.injected[0]?.content).toBe(content);
+      expect(auditEvents(controlAudit, RUNTIME_AUDIT_EVENTS.INBOX_UNKNOWN_TYPE)).toHaveLength(1);
+      expect(deps.formatterRegistry).not.toBe(controlRegistry);
+      expect(deps.formatterRegistry.resolve(SUMMARY_TYPE)).toEqual(STANDARD_SYSTEM);
+    });
+  }
+
+  it('F04 malformed metadata keeps the body and reports only the composer failure', async () => {
+    const { runtime, audit } = await setup();
+    const message = await producedSummary();
+    message.metadata!.counts = 'broken-json';
+
+    const result = await runtime.formatPreparedInbox(batchOf(message));
+    const content = result.injected[0]?.content;
+    expect(result.infos[0]).toBe(message);
+    expect(content).toContain(message.content);
+    expect(content).not.toContain('chestnut claw clawA outbox --limit');
+    expect(content).not.toContain('chestnut claw clawB outbox --limit');
+    const failures = auditEvents(audit, RUNTIME_AUDIT_EVENTS.GUIDANCE_COMPOSER_FAILED);
+    expect(failures).toHaveLength(1);
+    expect(failures[0].join(' ')).toMatch(/type=claw_outbox_summary.*reason=.*schema_invalid/);
+    expect(auditEvents(audit, RUNTIME_AUDIT_EVENTS.INBOX_UNKNOWN_TYPE)).toHaveLength(0);
+  });
+
+  it('F05 a genuinely unknown type keeps fallback body and its explicit audit', async () => {
+    const { runtime, audit } = await setup();
+    const message = await producedSummary();
+    message.type = 'phase2295_unregistered';
+
+    const result = await runtime.formatPreparedInbox(batchOf(message));
+    const content = result.injected[0]?.content;
+    expect(result.infos[0]).toBe(message);
+    expect(content).toContain(message.content);
+    expect(content).not.toContain('chestnut claw clawA outbox --limit');
+    expect(content).not.toContain('chestnut claw clawB outbox --limit');
+    const unknown = auditEvents(audit, RUNTIME_AUDIT_EVENTS.INBOX_UNKNOWN_TYPE);
+    expect(unknown).toHaveLength(1);
+    expect(unknown[0]).toEqual([
+      RUNTIME_AUDIT_EVENTS.INBOX_UNKNOWN_TYPE,
+      'type=phase2295_unregistered',
+      'from=system',
+    ]);
+    expect(auditEvents(audit, RUNTIME_AUDIT_EVENTS.GUIDANCE_COMPOSER_FAILED)).toHaveLength(0);
+  });
 });

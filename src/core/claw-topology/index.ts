@@ -39,3 +39,4 @@ export type { CrossTargetAccess } from './agent-tools.js';
 export { decodeOutboxSummaryGuidance } from './jobs/outbox-summary/guidance-state.js';
 export type { OutboxSummaryGuidanceState } from './jobs/outbox-summary/guidance-state.js';
 export { createOutboxSummaryJob } from './jobs/outbox-summary/index.js';
+export { CLAW_TOPOLOGY_INBOX_MESSAGE_TYPES } from './inbox-formatter.js';
