@@ -161,6 +161,7 @@ export interface TaskDeliveryDriverLifecycle {
     readonly inFlight: readonly string[];
     readonly pendingAck: readonly string[];
     readonly nextAttemptAt: string | null;
+    readonly scanning: boolean;
     readonly stopped: boolean;
   };
   whenIdle(): Promise<void>;
@@ -204,9 +205,10 @@ export interface AsyncTaskSystemOptions {
   /** Lower-owner preparation for ordinary legacy declarations; no Shadow callback is retained. */
   prepareLegacyInput?: LegacyExecutionInputPreparation;
   /**
-   * phase 1863 (AT-D5)：最小交付面（装配期注入；标准实现见 result-delivery.createStandardDeliverySink）。
+   * phase 1863 (AT-D5)：旧交付面。R1 起新任务只经 completionOwner，生产 Assembly
+   * 不再注入；保留可选仅为旧历史/测试路径。
    */
-  deliverySink: DeliverySink;
+  deliverySink?: DeliverySink;
   /**
    * Self inbox for overflow notification (本 daemon 自家 inbox).
    * phase 37: rename from `motionInbox` 命名 hygiene (实际是本 daemon 自家、

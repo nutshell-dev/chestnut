@@ -60,6 +60,7 @@ interface AsyncExecWrapperDeps {
   sendToolResult?: SendToolResult<ToolTask>;
   sendFallbackResult?: SendFallbackResult<ToolTask>;
   writeInboxAsync?: WriteInboxAsync;
+  unifiedCompletion?: import('./unified-producer.js').UnifiedCompletionPort;
 }
 
 const ASYNC_EXEC_SOFT_TIMEOUT_MS = 10_000;
@@ -113,6 +114,10 @@ function buildMigratedToolTask(
     // recompute `Date.now() + duration` here: runtime monitor and restart
     // recovery must consume the exact same value.
     migratedDeadlineMs: deadlineAtMs,
+    completionProtocol: 2,
+    // A checkpoint that stays foreground returns synchronously; only the
+    // explicit soft-timeout transition below persists deliveryMode: 'inbox'.
+    deliveryMode: 'foreground',
   };
 }
 
@@ -683,9 +688,29 @@ export function createAsyncExecWrapper(
       }
 
       // 6. Soft timeout: migrate to background async execution.
-      //    Detach from the original signal and unref the child so it can outlive
-      //    the caller's turn.
+      //    Persist the inbox delivery intent BEFORE detaching/returning
+      //    background acceptance. A failed intent keeps the current handle and
+      //    does not claim the command became background.
       originalSignal?.removeEventListener('abort', onOriginalAbort);
+      try {
+        task.deliveryMode = 'inbox';
+        const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
+        const receipt = fs.writeAtomicSync(runningPath, JSON.stringify(task, null, 2));
+        if (receipt.kind !== 'durable') {
+          throw new Error(`inbox intent write receipt is ${receipt.kind}`);
+        }
+        fs.syncSync(runningPath);
+        fs.syncSync(TASKS_QUEUES_RUNNING_DIR);
+      } catch (intentErr) {
+        auditOutputPersistenceFailure('async_exec_wrapper_inbox_intent_failed', intentErr);
+        return finalizeExecutionFailure(
+          resolvedHandle,
+          'migration_inbox_intent',
+          intentErr,
+          'persist_failed',
+          'Failed to persist background delivery intent',
+        );
+      }
       resolvedHandle.detach();
 
       try {
@@ -851,7 +876,11 @@ export function createAsyncExecWrapper(
             task,
             () => Promise.resolve({ success: true, content: '' }),
             new AbortController().signal,
-            { fs, auditWriter, retryBaseDelayMs, moveTaskToDone, moveTaskToFailed, sendToolResult, sendFallbackResult, writeInboxAsync: deps.writeInboxAsync },
+            {
+              fs, auditWriter, retryBaseDelayMs, moveTaskToDone, moveTaskToFailed,
+              sendToolResult, sendFallbackResult, writeInboxAsync: deps.writeInboxAsync,
+              ...(deps.unifiedCompletion !== undefined ? { unifiedCompletion: deps.unifiedCompletion } : {}),
+            },
           );
         } catch (execErr) {
           emitHandlerFailed(auditWriter, {

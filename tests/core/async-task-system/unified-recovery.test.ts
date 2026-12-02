@@ -107,7 +107,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     await activateQueueProtocol(nodeFs, 2);
     expect(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8')).toBe(bytes);
     await expect(assertQueueProtocol(nodeFs, 1)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
-    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(1);
+    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(2);
   });
 
   it('migrates an active v1 envelope after activation with backup hashes and no resend', async () => {
@@ -154,7 +154,13 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     expect(second.record.completedAt).toBe(first.record.completedAt);
     expect(fs.readFileSync(v2Path, 'utf8')).toBe(v2Bytes);
     expect(fs.readdirSync(path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, ID, MIGRATION_DIR)).sort())
-      .toEqual([MIGRATION_ENVELOPE_FILE, MIGRATION_MANIFEST_FILE, MIGRATION_TASK_FILE, MIGRATION_TRANSITION_FILE].sort());
+      .toEqual([
+        'conversion-intent.json',
+        MIGRATION_ENVELOPE_FILE,
+        MIGRATION_MANIFEST_FILE,
+        MIGRATION_TASK_FILE,
+        MIGRATION_TRANSITION_FILE,
+      ].sort());
   });
 
   it('classifies old terminal history without writing v2 or resending', async () => {

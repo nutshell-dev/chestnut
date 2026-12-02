@@ -114,15 +114,18 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
   });
 
   it('higher root version is refused with path/version/supportedVersion (rollback baseline)', async () => {
-    writeProtocol(clawDir, { version: 2 });
+    writeProtocol(clawDir, { version: 3 });
     await expect(assertQueueProtocol(nodeFs, QUEUE_PROTOCOL_SUPPORTED_VERSION)).rejects.toMatchObject({
       name: 'QueueProtocolUnsupportedError',
       path: TASKS_QUEUES_PROTOCOL_FILE,
-      version: 2,
-      supportedVersion: 1,
+      version: 3,
+      supportedVersion: 2,
     });
-    writeProtocol(clawDir, { version: 99 });
+    // A rollback-baseline build (supportedVersion=1) still refuses v2.
+    writeProtocol(clawDir, { version: 2 });
     await expect(assertQueueProtocol(nodeFs, 1)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
+    writeProtocol(clawDir, { version: 99 });
+    await expect(assertQueueProtocol(nodeFs, 2)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
   });
 
   it('corrupt marker is typed unknown, never defaulted to protocol 1', async () => {
@@ -150,12 +153,12 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     });
   });
 
-  it('initialize refuses version 2 before creating queue dirs or executing anything', async () => {
-    writeProtocol(clawDir, { version: 2 });
+  it('initialize refuses version 3 before creating queue dirs or executing anything', async () => {
+    writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
     await expect(system.initialize()).rejects.toMatchObject({
       name: 'QueueProtocolUnsupportedError',
-      version: 2,
+      version: 3,
     });
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR))).toBe(false);
@@ -177,15 +180,15 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
   });
 
-  it('direct schedule is refused for version 2 before writing a task', async () => {
-    writeProtocol(clawDir, { version: 2 });
+  it('direct schedule is refused for version 3 before writing a task', async () => {
+    writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
     await expect(system.schedule('subagent', SUBAGENT_PAYLOAD)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
   });
 
-  it('direct schedulePrepared is refused for version 2 before claim/task writes', async () => {
-    writeProtocol(clawDir, { version: 2 });
+  it('direct schedulePrepared is refused for version 3 before claim/task writes', async () => {
+    writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
     await expect(system.schedulePrepared('subagent', {
       id: makeFullTaskId('550e8401-e29b-41d4-a716-446655440001'),
@@ -196,8 +199,8 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     expect(fs.existsSync(path.join(clawDir, 'tasks/queues/claims'))).toBe(false);
   });
 
-  it('direct commitPreparedInput is refused for version 2 before writing input', async () => {
-    writeProtocol(clawDir, { version: 2 });
+  it('direct commitPreparedInput is refused for version 3 before writing input', async () => {
+    writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
     await expect(system.commitPreparedInput({
       taskId: makeFullTaskId('550e8401-e29b-41d4-a716-446655440001'),
@@ -208,8 +211,8 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     expect(fs.existsSync(path.join(clawDir, 'tasks/queues/results/550e8401-e29b-41d4-a716-446655440001'))).toBe(false);
   });
 
-  it('exec checkpoint is refused for version 2 with zero external execution and zero queue write', async () => {
-    writeProtocol(clawDir, { version: 2 });
+  it('exec checkpoint is refused for version 3 with zero external execution and zero queue write', async () => {
+    writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
     const execWithHandle = vi.fn();
     const tool = system.createAsyncExecWrapper({ execWithHandle });
