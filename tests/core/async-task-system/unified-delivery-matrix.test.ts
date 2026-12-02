@@ -1003,7 +1003,18 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     const unknown = await waitForTaskResult(
       nodeFs, id, 2_000, 1, undefined, false, undefined,
       {
-        reader: async () => { calls++; return calls === 1 ? { kind: 'unknown', evidence: 'EIO' } : { kind: 'terminal', queue: 'done' }; },
+        reader: async () => {
+          calls++;
+          if (calls === 1) return { kind: 'unknown', evidence: 'EIO' };
+          return {
+            kind: 'terminal', queue: 'done',
+            content: {
+              kind: 'available',
+              result: { content: 'fallback result', isError: false },
+              log: { kind: 'absent' },
+            },
+          };
+        },
         logReader: async () => ({ kind: 'found', text: logBytes }),
       },
     );
@@ -1124,9 +1135,9 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     const protocol = JSON.parse(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8'));
     expect(protocol).toEqual({ version: 2 });
     await expect(requireActivatedQueueProtocol(nodeFs)).resolves.toBeUndefined();
-    await expect(assertQueueProtocol(nodeFs, QUEUE_PROTOCOL_SUPPORTED_VERSION))
+    await expect(assertQueueProtocol(nodeFs, 1))
       .rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
-    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(1);
+    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(2);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR, `${id}.json`))).toBe(true);
   });
