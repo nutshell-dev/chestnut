@@ -150,6 +150,59 @@ export { loadSubAgentTask } from './task-query.js';
 export { resolveTaskResultDir } from './task-query.js';
 
 // Phase 2296 Step B: root queue protocol admission / rollback baseline.
+// Phase 2296 Step D: immutable packet authority, allocation, and message shape.
+export {
+  DELIVERY_PACKETS_DIR,
+  deliveryPacketDir,
+  deliveryPacketPath,
+  readDeliveryPacket,
+  scanDeliveryPackets,
+  publishDeliveryPacket,
+  confirmDeliveryPacket,
+  createDeliveryPacketPreparer,
+  PacketAllocationUnknownError,
+  PacketMemberConflictError,
+  PacketPublishConflictError,
+  PacketSourceInvalidError,
+  PacketUnrepresentableError,
+} from './delivery-packet-store.js';
+export type {
+  DeliveryPacket,
+  DeliveryPacketMember,
+  DeliveryPacketPreparer,
+  DeliveryPacketPreparerDeps,
+  PacketPreparation,
+  DeliveryPacketRead,
+  DeliveryPacketScan,
+} from './delivery-packet-store.js';
+export {
+  ATS_DELIVERY_BUDGET_BYTES,
+  DELIVERY_SUMMARY_MAX_CODE_POINTS,
+  DELIVERY_BATCH_MAX_ITEMS,
+  DELIVERY_RESULT_NOTE,
+  DELIVERY_BATCH_NOTICE,
+  summarizeDeliveryResult,
+  deliveryResultRef,
+  deliveryPriority,
+  buildInlineDeliveryItem,
+  buildReferencedDeliveryItem,
+  buildDeliveryItemView,
+  buildSingleMessageContent,
+  buildBatchMessageContent,
+  buildDeliveryInboxMessage,
+  ensureDeliveryResultReference,
+  readDeliveryResultReference,
+  DeliveryReferenceError,
+} from './delivery-message.js';
+export type {
+  DeliveryItemInput,
+  DeliveryItem,
+  InlineDeliveryItem,
+  ReferencedDeliveryItem,
+  DeliveryItemView,
+  DeliveryPriority,
+} from './delivery-message.js';
+
 export {
   TASKS_QUEUES_PROTOCOL_FILE,
   QUEUE_PROTOCOL_SUPPORTED_VERSION,

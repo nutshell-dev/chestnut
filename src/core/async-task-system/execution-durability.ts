@@ -19,7 +19,11 @@ export type ExecutionRecordKind =
   | 'result_envelope'
   | 'sent_marker'
   | 'task_file'
-  | 'task_dir';
+  | 'task_dir'
+  | 'delivery_packet'
+  | 'delivery_result'
+  | 'delivery_attempt'
+  | 'delivery_submission';
 
 export interface ExecutionRecordLocation {
   readonly kind: ExecutionRecordKind;

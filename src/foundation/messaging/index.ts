@@ -97,6 +97,10 @@ export {
 
 export { notifyInbox, notifyClaw, writeInboxAsync } from './notify.js';
 
+// Phase 2296 Step D: narrow wire-size query using the writer's own codec/limits.
+export { measureInboxMessage } from './message-size.js';
+export type { InboxMessageSize } from './message-size.js';
+
 // phase 1864 Step C（CT-D2）：cross-target claw 投递 adapter（Messaging own 发送；
 // 目标位置由拓扑 owner 经 resolver 注入）。
 export { createClawNotifier, clawNotifyPriority } from './claw-notify.js';
