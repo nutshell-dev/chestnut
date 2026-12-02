@@ -1983,12 +1983,18 @@ describe('Phase 2292 Step C: result envelope durability gate', () => {
       seedRunning(fs);
       fs.files.set(markerPath, '1');
       fs.files.set(envelopePath, envelopeDiskJson(envelope));
+      let parentSyncCount = 0;
       fs.syncSync = vi.fn((syncPath: string) => {
         if (stage === 'sync_file' && syncPath === envelopePath) {
           throw Object.assign(new Error('phase2292 sent envelope EIO'), { code: 'EIO', syscall: 'fsync', path: envelopePath });
         }
         if (stage === 'sync_parent' && syncPath === resultDir) {
-          throw Object.assign(new Error('phase2292 sent parent EIO'), { code: 'EIO', syscall: 'fsync', path: resultDir });
+          parentSyncCount += 1;
+          // The first parent sync belongs to marker confirmation; the second is
+          // the envelope read under test.
+          if (parentSyncCount >= 2) {
+            throw Object.assign(new Error('phase2292 sent parent EIO'), { code: 'EIO', syscall: 'fsync', path: resultDir });
+          }
         }
       });
       const sendResult = vi.fn().mockResolvedValue(undefined);

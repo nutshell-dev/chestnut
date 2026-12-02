@@ -682,9 +682,10 @@ describe('phase889.test.ts', () => {
       writeAtomic: vi.fn().mockImplementation((path: string, content: string) => {
         if (overrides?.writeAtomic) return overrides.writeAtomic(path, content, fileMap);
         fileMap.set(path, content);
-        return Promise.resolve(undefined);
+        return Promise.resolve({ kind: 'durable' });
       }),
       ensureDir: vi.fn().mockResolvedValue(undefined),
+      syncSync: vi.fn(),
       exists: vi.fn().mockImplementation((path: string) => {
         if (overrides?.exists) return overrides.exists(path, fileMap);
         return Promise.resolve(fileMap.has(path));
@@ -1191,9 +1192,10 @@ describe('phase 1119', () => {
       writeAtomic: vi.fn().mockImplementation((path: string, content: string) => {
         if (overrides?.writeAtomic) return overrides.writeAtomic(path, content, fileMap);
         fileMap.set(path, content);
-        return Promise.resolve(undefined);
+        return Promise.resolve({ kind: 'durable' });
       }),
       ensureDir: vi.fn().mockResolvedValue(undefined),
+      syncSync: vi.fn(),
       exists: vi.fn().mockImplementation((path: string) => {
         if (overrides?.exists) return overrides.exists(path, fileMap);
         return Promise.resolve(fileMap.has(path));
@@ -1499,5 +1501,204 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
     expect(sendToolResult).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_DONE_DIR, `${taskId}.json`))).toBe(true);
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`))).toBe(false);
+  });
+});
+
+/**
+ * Phase 2292 Step D: migrated tool marker read/write durability.
+ * M05/M06 use the real recoverMigratedToolTask decision path.
+ */
+describe('Phase 2292 Step D: migrated tool sent marker durability', () => {
+  const TASK_ID = '550e8400-e29b-41d4-a716-446655440077';
+  const SHORT_ID = '550e8400';
+  const RUNNING_PATH = `${TASKS_QUEUES_RUNNING_DIR}/${TASK_ID}.json`;
+  const DONE_PATH = `${TASKS_QUEUES_DONE_DIR}/${TASK_ID}.json`;
+  const RESULT_DIR = `${TASKS_QUEUES_RESULTS_DIR}/${TASK_ID}`;
+  const RESULT_PATH = `${RESULT_DIR}/result.txt`;
+  const EXIT_PATH = `${RESULT_DIR}/exit.json`;
+  const MARKER_PATH = `${RESULT_DIR}/result.txt.sent`;
+
+  interface MapFs extends FileSystem {
+    files: Map<string, string>;
+    writes: Array<[string, string]>;
+    syncCalls: string[];
+    setReceipt(path: string, receipt: import('../../../src/foundation/fs/types.js').AtomicWriteResult | undefined): void;
+    setWriteThrow(path: string, error: unknown): void;
+    setSyncThrow(path: string, error: unknown): void;
+  }
+
+  function makeMapFs(runningTask: Record<string, unknown>): MapFs {
+    const files = new Map<string, string>();
+    files.set(RUNNING_PATH, JSON.stringify(runningTask));
+    const receipts = new Map<string, import('../../../src/foundation/fs/types.js').AtomicWriteResult | undefined>();
+    const writeThrows = new Map<string, unknown>();
+    const syncThrows = new Map<string, unknown>();
+    const writes: Array<[string, string]> = [];
+    const syncCalls: string[] = [];
+    const missing = (p: string) => Object.assign(new Error(`ENOENT: ${p}`), { code: 'ENOENT' });
+    return {
+      files,
+      writes,
+      syncCalls,
+      list: vi.fn(async (dir: string) => dir === TASKS_QUEUES_RUNNING_DIR
+        ? [{ name: `${TASK_ID}.json`, path: RUNNING_PATH }]
+        : []),
+      read: vi.fn(async (p: string) => {
+        const content = files.get(p);
+        if (content === undefined) throw missing(p);
+        return content;
+      }),
+      writeAtomic: vi.fn(async (p: string, content: string) => {
+        if (writeThrows.has(p)) throw writeThrows.get(p);
+        writes.push([p, content]);
+        files.set(p, content);
+        if (receipts.has(p)) return receipts.get(p);
+        return { kind: 'durable' };
+      }),
+      exists: vi.fn(async (p: string) => files.has(p)),
+      syncSync: vi.fn((p: string) => {
+        syncCalls.push(p);
+        if (syncThrows.has(p)) throw syncThrows.get(p);
+      }),
+      ensureDir: vi.fn().mockResolvedValue(undefined),
+      move: vi.fn(async (from: string, to: string) => {
+        const content = files.get(from);
+        files.delete(from);
+        if (content !== undefined) files.set(to, content);
+      }),
+      delete: vi.fn(async (p: string) => { files.delete(p); }),
+      append: vi.fn(async (p: string, content: string) => { files.set(p, (files.get(p) ?? '') + content); }),
+      setReceipt(p: string, receipt: import('../../../src/foundation/fs/types.js').AtomicWriteResult | undefined) {
+        receipts.set(p, receipt);
+      },
+      setWriteThrow(p: string, error: unknown) { writeThrows.set(p, error); },
+      setSyncThrow(p: string, error: unknown) { syncThrows.set(p, error); },
+    } as unknown as MapFs;
+  }
+
+  function makeMigratedTask(): Record<string, unknown> {
+    return {
+      kind: 'tool',
+      id: TASK_ID,
+      shortId: SHORT_ID,
+      toolName: 'exec',
+      args: {},
+      parentClawDir: '/tmp',
+      parentClawId: 'parent',
+      createdAt: new Date().toISOString(),
+      isIdempotent: true,
+      maxRetries: 2,
+      retryCount: 0,
+      mode: 'migrated',
+      migratedPid: 12345,
+      migratedStartTime: String(Date.now()),
+    };
+  }
+
+  function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
+    const events: Array<[string, ...(string | number)[]]> = [];
+    return {
+      events,
+      audit: {
+        write: (type: string, ...cols: (string | number)[]) => { events.push([type, ...cols]); },
+        preview: (s: string) => s,
+        message: (s: string) => s,
+        summary: (s: string) => s,
+      },
+    };
+  }
+
+  function receipt(kind: 'committed_platform_limited' | 'committed_durability_unknown'): import('../../../src/foundation/fs/types.js').AtomicWriteResult {
+    return { kind, error: Object.assign(new Error(`phase2292 migrated marker ${kind}`), {
+      code: kind === 'committed_platform_limited' ? 'EINVAL' : 'EIO',
+      syscall: 'fsync', path: MARKER_PATH,
+    }) };
+  }
+
+  function seedResult(fs: MapFs): void {
+    fs.files.set(RESULT_PATH, 'complete output');
+    fs.files.set(EXIT_PATH, JSON.stringify({
+      version: 1,
+      taskId: TASK_ID,
+      completedAt: new Date().toISOString(),
+      classification: 'success',
+      exitCode: 0,
+    }));
+  }
+
+  it('M05: sendToolResult success then marker × W — non-durable/throw never moves or rewrites result/exit', async () => {
+    const cases: Array<{ name: string; receipt?: import('../../../src/foundation/fs/types.js').AtomicWriteResult; throwWrite?: boolean }> = [
+      { name: 'durable' },
+      { name: 'platform_limited', receipt: receipt('committed_platform_limited') },
+      { name: 'durability_unknown', receipt: receipt('committed_durability_unknown') },
+      { name: 'undefined_receipt', receipt: undefined },
+      { name: 'throw', throwWrite: true },
+    ];
+    for (const item of cases) {
+      const fs = makeMapFs(makeMigratedTask());
+      seedResult(fs);
+      if (item.throwWrite) fs.setWriteThrow(MARKER_PATH, Object.assign(new Error('phase2292 migrated marker EIO'), { code: 'EIO' }));
+      else if (item.name !== 'durable') fs.setReceipt(MARKER_PATH, item.receipt);
+      const audit = makeAudit();
+      const sendToolResult = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: false });
+      await recoverTasks({
+        fs, auditWriter: audit.audit, sendToolResult,
+        sendResult: vi.fn(), sendFallbackResult: vi.fn(),
+      });
+
+      expect(sendToolResult, item.name).toHaveBeenCalledTimes(1);
+      expect(fs.files.get(RESULT_PATH), item.name).toBe('complete output');
+      expect(fs.files.get(EXIT_PATH), item.name).toBeDefined();
+      if (item.name === 'durable') {
+        expect(fs.files.has(DONE_PATH), item.name).toBe(true);
+        expect(fs.files.get(MARKER_PATH), item.name).toBe('1');
+      } else {
+        expect(fs.files.has(DONE_PATH), item.name).toBe(false);
+        expect(fs.files.has(RUNNING_PATH), item.name).toBe(true);
+        expect(fs.files.has(MARKER_PATH), item.name).toBe(item.name !== 'throw');
+        const rows = audit.events.filter(row => row.some(col => String(col).includes('migrated_sent_marker_persist_failed')));
+        expect(rows, item.name).toHaveLength(1);
+        if (item.receipt !== undefined) {
+          expect(rows[0].join(' '), item.name).toContain('"recordKind":"sent_marker"');
+          expect(rows[0].join(' '), item.name).toContain(`"receiptKind":"${item.receipt.kind}"`);
+        }
+      }
+    }
+  });
+
+  it('M06: existing marker × S — confirmation failure does not resend, move, or touch marker bytes', async () => {
+    for (const stage of ['sync_file', 'sync_parent'] as const) {
+      const fs = makeMapFs(makeMigratedTask());
+      seedResult(fs);
+      fs.files.set(MARKER_PATH, '1');
+      const markerDir = RESULT_DIR;
+      fs.setSyncThrow(stage === 'sync_file' ? MARKER_PATH : markerDir,
+        Object.assign(new Error(`phase2292 migrated marker ${stage} EIO`), {
+          code: 'EIO', errno: -5, syscall: 'fsync', path: stage === 'sync_file' ? MARKER_PATH : markerDir,
+        }));
+      const audit = makeAudit();
+      const sendToolResult = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: false });
+      await recoverTasks({ fs, auditWriter: audit.audit, sendToolResult, sendResult: vi.fn(), sendFallbackResult: vi.fn() });
+
+      expect(sendToolResult, stage).not.toHaveBeenCalled();
+      expect(fs.files.get(MARKER_PATH), stage).toBe('1');
+      expect(fs.files.has(RUNNING_PATH), stage).toBe(true);
+      expect(fs.files.has(DONE_PATH), stage).toBe(false);
+      expect(fs.writes.filter(([p]) => p === MARKER_PATH), stage).toHaveLength(0);
+      const rows = audit.events.filter(row => row.some(col => String(col).includes('migrated_sent_marker_read_failed')));
+      expect(rows, stage).toHaveLength(1);
+      expect(rows[0].join(' '), stage).toContain(stage);
+    }
+
+    const success = makeMapFs(makeMigratedTask());
+    seedResult(success);
+    success.files.set(MARKER_PATH, '1');
+    const successAudit = makeAudit();
+    const successSend = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: false });
+    await recoverTasks({ fs: success, auditWriter: successAudit.audit, sendToolResult: successSend, sendResult: vi.fn(), sendFallbackResult: vi.fn() });
+    expect(successSend).not.toHaveBeenCalled();
+    expect(success.files.has(DONE_PATH)).toBe(true);
+    expect(success.files.get(MARKER_PATH)).toBe('1');
+    expect(success.writes.filter(([p]) => p === MARKER_PATH)).toHaveLength(0);
   });
 });

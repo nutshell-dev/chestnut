@@ -15,6 +15,7 @@ import {
   createStandardDeliverySink,
 } from '../../../src/core/async-task-system/result-delivery.js';
 import { executeSubAgentTask } from '../../../src/core/async-task-system/subagent-executor.js';
+import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import type { SubAgentTask, ToolTask } from '../../../src/core/async-task-system/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
@@ -133,5 +134,44 @@ describe('delivery evidence (phase 1863 AT-D12)', () => {
 
     expect(moveTaskToDone).not.toHaveBeenCalled();
     expect(moveTaskToFailed).not.toHaveBeenCalled();
+  });
+});
+
+describe('delivery evidence (phase 2292 D): marker confirmation does not redefine delivery', () => {
+  it('M01/M03: non-durable marker keeps delivered evidence and is audited; ToolTask never writes a marker', async () => {
+    const audit = makeMockAudit();
+    const events: Array<[string, ...(string | number)[]]> = [];
+    (audit.write as unknown as ReturnType<typeof vi.fn>).mockImplementation((...row: [string, ...(string | number)[]]) => {
+      events.push(row);
+    });
+    const writes: Array<[string, string]> = [];
+    const fs = {
+      ensureDir: vi.fn().mockResolvedValue(undefined),
+      ensureDirSync: vi.fn(),
+      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
+      exists: vi.fn().mockResolvedValue(false),
+      syncSync: vi.fn(),
+      delete: vi.fn().mockResolvedValue(undefined),
+      writeAtomic: vi.fn(async (path: string, content: string) => {
+        writes.push([path, content]);
+        if (path.endsWith('.sent')) {
+          return { kind: 'committed_durability_unknown', error: Object.assign(new Error('phase2292 marker EIO'), { code: 'EIO' }) };
+        }
+        return { kind: 'durable' };
+      }),
+    } as unknown as FileSystem;
+
+    const subagentEvidence = await sendResult(fs, audit, makeSubagentTask(),
+      { schema_version: 1, content: 'delivered body', isError: false }, { writeInboxAsync: vi.fn().mockResolvedValue(undefined) });
+    expect(subagentEvidence).toEqual({ kind: 'delivered', atLeastOnceWindow: true });
+    expect(writes.filter(([p]) => p.endsWith('.sent'))).toHaveLength(1);
+    expect(events.some(row => row[0] === TASK_AUDIT_EVENTS.RESULT_WRITE_FAILED
+      && row.some(col => String(col).includes('sent_marker_persist_failed')))).toBe(true);
+
+    const beforeTool = writes.length;
+    const toolEvidence = await sendToolResult(fs, audit, makeToolTask(), 'ok', false,
+      { writeInboxAsync: vi.fn().mockResolvedValue(undefined) });
+    expect(toolEvidence).toEqual({ kind: 'delivered', atLeastOnceWindow: false });
+    expect(writes.slice(beforeTool).filter(([p]) => p.endsWith('.sent'))).toHaveLength(0);
   });
 });
