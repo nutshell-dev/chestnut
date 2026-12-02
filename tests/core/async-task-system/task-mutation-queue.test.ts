@@ -13,8 +13,10 @@ function deferred<T = void>(): { promise: Promise<T>; resolve: (value: T) => voi
   return { promise, resolve };
 }
 
+const TICK_YIELD_MS = 0;
+
 async function tick(): Promise<void> {
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await new Promise(resolve => setTimeout(resolve, TICK_YIELD_MS));
 }
 
 describe('Phase 2296 Step C: TaskMutationQueue', () => {

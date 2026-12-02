@@ -48,6 +48,7 @@ import { createConfigCommand } from './commands/config.js';
 import { stopAllCommand } from './commands/stop.js';
 import { statusCommand } from './commands/status.js';
 import { createSubagentCommand } from './commands/subagent.js';
+import { createTaskCommand } from './commands/task.js';
 import { motionStepsCommand, motionStepCommand } from './commands/motion-steps.js';
 import { actionAuditFor } from './action-scope.js';
 import { CLI_AUDIT_EVENTS } from './audit-events.js';
@@ -644,5 +645,8 @@ auditCmd.on('command:*', (ops) => {
 
 // subagent command group
 program.addCommand(createSubagentCommand({ fsFactory }));
+
+// Phase 2296 Step K: read-only async task execution/result-delivery view.
+program.addCommand(createTaskCommand({ fsFactory }));
 
 program.parse();

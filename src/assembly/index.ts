@@ -66,6 +66,9 @@ export { createContractActionContext, createMotionContractActionContext, createC
 export type { ContractActionContext, ClawActionAudit, ContractActionFsDeps } from './contract-action.js';
 // phase 1879 Step C: subagent 结果目录跨 owner 组合解析（async→sync→legacy 顺序归 Assembly）
 export { resolveSubagentResultDir } from './subagent-result-query.js';
+// Phase 2296 Step K: read-only task execution/result-delivery composition for CLI.
+export { createTaskCompletionQuery } from './task-completion-query.js';
+export type { TaskCompletionQuery, TaskCompletionQueryDeps } from './task-completion-query.js';
 export { createCrossTargetAccess } from './cross-target-access.js';
 // Read-only effective-access description; does not assemble runtime services.
 export { describeAgentExecutionAccess } from './agent-access.js';

@@ -7,6 +7,9 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { TASKS_SYNC_SPAWN_DIR } from '../../src/core/spawn-system/constants.js';
 import { TASKS_SYNC_SHADOW_DIR } from '../../src/core/shadow-system/constants.js';
 import { TASKS_SYNC_SUBAGENT_DIR } from '../../src/core/subagent/constants.js';
+import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_RESULTS_DIR } from '../../src/core/async-task-system/dirs.js';
+
+const TASK_TIMEOUT_MS = 1_000;
 
 describe('subagent-helpers SubagentKind', () => {
   let tmpDir: string;
@@ -80,5 +83,42 @@ describe('subagent-helpers SubagentKind', () => {
       contractCorrelation: { kind: 'unknown', reason: 'legacy verifier name has no reliable contract association' },
     });
     expect(entries.find(e => e.id === attemptOnlyId)?.contractId).toBeUndefined();
+  });
+
+  it('task completion/delivery evidence does not replace the subagent execution view', async () => {
+    const id = '550e8401-e29b-41d4-a716-446655440799';
+    const task = {
+      kind: 'subagent',
+      id,
+      shortId: id.slice(0, 8),
+      intent: 'spawn work',
+      systemPrompt: 'work',
+      parentClawId: 'alice',
+      createdAt: '2026-12-02T00:00:00.000Z',
+      timeoutMs: TASK_TIMEOUT_MS,
+      completionProtocol: 2,
+      deliveryMode: 'inbox',
+    } as unknown as Record<string, unknown>;
+    fs.mkdirSync(path.join(tmpDir, TASKS_QUEUES_DONE_DIR), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${id}.json`), JSON.stringify(task));
+    const resultDir = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, id);
+    fs.mkdirSync(resultDir, { recursive: true });
+    fs.writeFileSync(path.join(resultDir, 'result.txt'), 'legacy execution result');
+    fs.writeFileSync(path.join(resultDir, 'result-envelope.json'), JSON.stringify({
+      schema_version: 2,
+      taskId: id,
+      terminal: 'done',
+      disposition: 'returned',
+      completedAt: '2026-12-02T01:00:00.000Z',
+      delivery: 'inbox',
+      result: { content: 'processed result', is_error: false },
+    }));
+
+    const entries = await scanSubagentResults({ fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }) }, tmpDir);
+    const entry = entries.find(e => e.id === id.slice(0, 8));
+    expect(entry).toBeDefined();
+    expect(entry).not.toHaveProperty('deliveryState');
+    expect(entry).not.toHaveProperty('resultState');
+    expect(entry).not.toHaveProperty('packetId');
   });
 });

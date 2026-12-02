@@ -150,3 +150,6 @@ export { CONFIG_COMMAND_CATALOG, getConfigCommandSpec } from './config-command-c
 export type { ConfigCommandId } from './config-command-catalog.js';
 export { ROOT_COMMAND_CATALOG, getRootCommandSpec } from './root-command-catalog.js';
 export type { RootCommandId } from './root-command-catalog.js';
+// Phase 2296 Step K: task execution/result-delivery query family.
+export { TASK_COMMAND_CATALOG, getTaskCommandSpec } from './task-command-catalog.js';
+export type { TaskCommandId } from './task-command-catalog.js';

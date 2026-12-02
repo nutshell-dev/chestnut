@@ -28,6 +28,11 @@ import {
   createDeliveryDriver,
   type DeliveryDriver,
 } from '../../../src/core/async-task-system/delivery-driver.js';
+
+/** Bounded probe for a still-active in-flight send at shutdown. */
+const SHUTDOWN_ACTIVE_PROBE_MS = 20;
+/** Bounded probe for a persisted retry becoming due in a fresh driver. */
+const SHUTDOWN_RETRY_DUE_PROBE_MS = 600;
 import {
   deliveryPacketSha256,
   readDeliverySubmission,
@@ -142,7 +147,7 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
 
     const winner = await Promise.race([
       driver.whenIdle().then(() => 'idle' as const),
-      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), 20)),
+      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), SHUTDOWN_ACTIVE_PROBE_MS)),
     ]);
     expect(winner).toBe('timeout');
     expect(driver.observe().active).toBe(1);
@@ -179,7 +184,7 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
 
     // The persisted nextAttemptAt is the recovery reference; once due, a fresh
     // driver must retry the same packet without any in-memory state.
-    await new Promise(resolve => setTimeout(resolve, 600));
+    await new Promise(resolve => setTimeout(resolve, SHUTDOWN_RETRY_DUE_PROBE_MS));
     const secondSend = vi.fn(async () => undefined);
     const second = makeDriver({ send: secondSend });
     await second.initialize();

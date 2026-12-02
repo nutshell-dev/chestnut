@@ -77,17 +77,47 @@ export function resolveTaskResultDir(
   return fs.existsSync(rel) ? rel : null;
 }
 
-// ─── Phase 2296 Step J: read-only completion query (ATS owner) ────────────────
+// ─── Phase 2296 Step J/K: read-only completion query (ATS owner) ──────────────
+import { formatErr } from '../../foundation/node-utils/index.js';
 import { readTaskCompletionRecord, type TaskCompletionRecord } from './processed-result-store.js';
 import { scanDeliveryPackets } from './delivery-packet-store.js';
-import { readDeliverySubmission } from './delivery-attempt-store.js';
+import {
+  readDeliveryAttempts,
+  readDeliverySubmission,
+  type DeliveryAttemptsRead,
+} from './delivery-attempt-store.js';
 
 export type TaskCompletionDeliveryState =
   | 'foreground'
   | 'pending'
   | 'submitted'
   | 'historical_unknown'
-  | 'unknown';
+  | 'unknown'
+  /** No final result exists yet (pending/running task). */
+  | 'not_applicable'
+  | 'not_found';
+
+export type TaskCompletionAttemptView = {
+  readonly attemptId: string;
+  readonly operation?: 'send' | 'ack';
+  readonly startedAt?: string;
+  readonly result?: 'submitted' | 'failed';
+  readonly endedAt?: string;
+  readonly nextAt?: string | null;
+  readonly error?: unknown;
+};
+
+export type TaskCompletionHistoryEntry = {
+  readonly at: string;
+  readonly kind:
+    | 'completed'
+    | 'packet_allocated'
+    | 'attempt_started'
+    | 'attempt_failed'
+    | 'attempt_submitted';
+  readonly attemptId?: string;
+  readonly detail?: string;
+};
 
 export type TaskCompletionRead =
   | { readonly kind: 'not_found' }
@@ -98,12 +128,195 @@ export type TaskCompletionRead =
       readonly record?: TaskCompletionRecord;
       readonly delivery: TaskCompletionDeliveryState;
       readonly packetId?: string;
+      readonly attempts: readonly TaskCompletionAttemptView[];
+      readonly nextAttemptAt?: string;
+      readonly latestErrors: readonly unknown[];
+      readonly history: readonly TaskCompletionHistoryEntry[];
       readonly evidence?: unknown;
     }
   | { readonly kind: 'unknown'; readonly observedQueue?: string; readonly evidence: unknown };
 
 export interface TaskCompletionReader {
   read(fullId: string): Promise<TaskCompletionRead>;
+}
+
+/** One row of the user-observable task view (D09/M06 field names). */
+export type TaskCompletionViewQueueState = 'pending' | 'running' | 'done' | 'failed' | 'unknown' | 'not_found';
+export type TaskCompletionResultState =
+  | 'active'
+  | 'completed'
+  | 'failed'
+  | 'historical_unknown'
+  | 'unknown'
+  | 'not_found';
+
+export interface TaskCompletionView {
+  readonly taskId: string;
+  readonly found: boolean;
+  readonly queueState: TaskCompletionViewQueueState;
+  readonly resultState: TaskCompletionResultState;
+  readonly deliveryState: TaskCompletionDeliveryState;
+  readonly terminal?: 'done' | 'failed';
+  readonly disposition?: 'returned' | 'execution_failed' | 'cancelled' | 'rejected' | 'wait_expired';
+  readonly completedAt?: string;
+  readonly isError?: boolean;
+  readonly exitCode?: number | null;
+  readonly error?: string;
+  readonly packetId?: string;
+  readonly attempts: readonly TaskCompletionAttemptView[];
+  readonly nextAttemptAt?: string;
+  readonly latestErrors: readonly unknown[];
+  readonly history: readonly TaskCompletionHistoryEntry[];
+  readonly evidence?: unknown;
+}
+
+export interface TaskCompletionListError {
+  readonly path: string;
+  readonly reason: string;
+}
+
+export interface TaskCompletionList {
+  readonly entries: readonly TaskCompletionView[];
+  readonly errors: readonly TaskCompletionListError[];
+}
+
+function mergeAttempts(read: DeliveryAttemptsRead): TaskCompletionAttemptView[] {
+  const byId = new Map<string, TaskCompletionAttemptView>();
+  for (const begin of read.begins) {
+    byId.set(begin.attemptId, {
+      attemptId: begin.attemptId,
+      operation: begin.operation,
+      startedAt: begin.startedAt,
+    });
+  }
+  for (const outcome of read.outcomes) {
+    const prior = byId.get(outcome.attemptId);
+    byId.set(outcome.attemptId, {
+      attemptId: outcome.attemptId,
+      ...(prior?.operation !== undefined ? { operation: prior.operation } : {}),
+      ...(prior?.startedAt !== undefined ? { startedAt: prior.startedAt } : {}),
+      result: outcome.result,
+      endedAt: outcome.endedAt,
+      nextAt: outcome.nextAt,
+      ...(outcome.error !== undefined ? { error: outcome.error } : {}),
+    });
+  }
+  return [...byId.values()].sort((a, b) =>
+    (a.startedAt ?? a.endedAt ?? '').localeCompare(b.startedAt ?? b.endedAt ?? ''));
+}
+
+function buildHistory(
+  record: TaskCompletionRecord | undefined,
+  packetId: string | undefined,
+  packetCreatedAt: string | undefined,
+  attempts: readonly TaskCompletionAttemptView[],
+): TaskCompletionHistoryEntry[] {
+  const history: TaskCompletionHistoryEntry[] = [];
+  if (record !== undefined) history.push({ at: record.completedAt, kind: 'completed' });
+  if (packetId !== undefined && packetCreatedAt !== undefined) {
+    history.push({ at: packetCreatedAt, kind: 'packet_allocated', detail: packetId });
+  }
+  for (const attempt of attempts) {
+    if (attempt.startedAt !== undefined) {
+      history.push({ at: attempt.startedAt, kind: 'attempt_started', attemptId: attempt.attemptId });
+    }
+    if (attempt.endedAt !== undefined && attempt.result !== undefined) {
+      history.push({
+        at: attempt.endedAt,
+        kind: attempt.result === 'submitted' ? 'attempt_submitted' : 'attempt_failed',
+        attemptId: attempt.attemptId,
+        ...(attempt.nextAt !== undefined && attempt.nextAt !== null
+          ? { detail: `next=${attempt.nextAt}` }
+          : {}),
+      });
+    }
+  }
+  return history.sort((a, b) => a.at.localeCompare(b.at));
+}
+
+interface DeliveryEvidence {
+  readonly delivery: TaskCompletionDeliveryState;
+  readonly packetId?: string;
+  readonly attempts: readonly TaskCompletionAttemptView[];
+  readonly nextAttemptAt?: string;
+  readonly latestErrors: readonly unknown[];
+  readonly history: readonly TaskCompletionHistoryEntry[];
+  readonly evidence?: unknown;
+}
+
+async function readDeliveryEvidence(
+  fs: FileSystem,
+  record: TaskCompletionRecord,
+): Promise<DeliveryEvidence> {
+  const scan = await scanDeliveryPackets(fs);
+  const matches = scan.packets.filter(packet =>
+    packet.members.some(member => member.taskId === record.taskId));
+  if (matches.length > 1) {
+    return {
+      delivery: 'unknown',
+      attempts: [],
+      latestErrors: [],
+      history: [],
+      evidence: {
+        kind: 'duplicate_packet_member',
+        taskId: record.taskId,
+        packetIds: matches.map(packet => packet.packetId),
+      },
+    };
+  }
+  const packet = matches[0];
+  if (packet === undefined) {
+    if (scan.unknown.length > 0) {
+      return {
+        delivery: 'unknown',
+        attempts: [],
+        latestErrors: [],
+        history: [],
+        evidence: { kind: 'packet_scan_unknown', unknown: scan.unknown },
+      };
+    }
+    return {
+      delivery: 'pending',
+      attempts: [],
+      latestErrors: [],
+      history: buildHistory(record, undefined, undefined, []),
+    };
+  }
+
+  const submission = await readDeliverySubmission(fs, packet.packetId);
+  const attemptsRead = await readDeliveryAttempts(fs, packet.packetId);
+  const attempts = mergeAttempts(attemptsRead);
+  const latestErrors = attemptsRead.outcomes
+    .filter(outcome => outcome.result === 'failed')
+    .slice(-5)
+    .map(outcome => outcome.error ?? { message: 'delivery attempt failed without a recorded error' });
+  const failed = attemptsRead.outcomes.filter(outcome => outcome.result === 'failed');
+  const nextAttemptAt = failed.length > 0 ? failed[failed.length - 1].nextAt ?? undefined : undefined;
+  const history = buildHistory(record, packet.packetId, packet.createdAt, attempts);
+
+  if (submission.kind === 'unknown') {
+    return {
+      delivery: 'unknown', packetId: packet.packetId, attempts, latestErrors, history,
+      ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
+      evidence: submission,
+    };
+  }
+  if (submission.kind === 'found') {
+    return {
+      delivery: 'submitted', packetId: packet.packetId, attempts, latestErrors, history,
+    };
+  }
+  if (attemptsRead.unknown.length > 0) {
+    return {
+      delivery: 'unknown', packetId: packet.packetId, attempts, latestErrors, history,
+      ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
+      evidence: { kind: 'attempt_evidence_unknown', unknown: attemptsRead.unknown },
+    };
+  }
+  return {
+    delivery: 'pending', packetId: packet.packetId, attempts, latestErrors, history,
+    ...(nextAttemptAt !== undefined ? { nextAttemptAt } : {}),
+  };
 }
 
 async function locate(taskId: string, fs: Pick<FileSystem, 'exists'>): Promise<{ queue: 'pending' | 'running' | 'done' | 'failed'; path: string }[]> {
@@ -152,32 +365,186 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
       if (record === undefined) {
         // Old terminal history without a v2 record: readable but delivery intent
         // is unknown; it is never auto-resent by the query.
-        return { kind: 'terminal', queue: current.queue, delivery: 'historical_unknown' };
+        return {
+          kind: 'terminal', queue: current.queue, delivery: 'historical_unknown',
+          attempts: [], latestErrors: [], history: [],
+        };
+      }
+      if (record.terminal !== current.queue) {
+        return {
+          kind: 'unknown',
+          observedQueue: current.queue,
+          evidence: {
+            kind: 'terminal_directory_conflict',
+            taskId: fullId,
+            directory: current.queue,
+            recordTerminal: record.terminal,
+          },
+        };
       }
 
       const deliveryMode = record.delivery;
       if (deliveryMode === 'foreground') {
-        return { kind: 'terminal', queue: current.queue, record, delivery: 'foreground' };
+        return {
+          kind: 'terminal', queue: current.queue, record, delivery: 'foreground',
+          attempts: [], latestErrors: [], history: buildHistory(record, undefined, undefined, []),
+        };
       }
       try {
-        const scan = await scanDeliveryPackets(fs);
-        const packet = scan.packets.find(p => p.members.some(m => m.taskId === record!.taskId));
-        if (packet === undefined) {
-          return { kind: 'terminal', queue: current.queue, record, delivery: 'pending' };
-        }
-        const submission = await readDeliverySubmission(fs, packet.packetId);
+        const evidence = await readDeliveryEvidence(fs, record);
         return {
           kind: 'terminal',
           queue: current.queue,
           record,
-          delivery: submission.kind === 'found' ? 'submitted' : 'pending',
-          packetId: packet.packetId,
-          ...(submission.kind === 'unknown' ? { evidence: submission } : {}),
+          delivery: evidence.delivery,
+          ...(evidence.packetId !== undefined ? { packetId: evidence.packetId } : {}),
+          attempts: evidence.attempts,
+          ...(evidence.nextAttemptAt !== undefined ? { nextAttemptAt: evidence.nextAttemptAt } : {}),
+          latestErrors: evidence.latestErrors,
+          history: evidence.history,
+          ...(evidence.evidence !== undefined ? { evidence: evidence.evidence } : {}),
         };
       } catch (error) {
         // silent: the original delivery-query error is returned as evidence.
-        return { kind: 'terminal', queue: current.queue, record, delivery: 'unknown', evidence: error };
+        return {
+          kind: 'terminal', queue: current.queue, record, delivery: 'unknown',
+          attempts: [], latestErrors: [], history: buildHistory(record, undefined, undefined, []),
+          evidence: error,
+        };
       }
     },
   };
+}
+
+/**
+ * Resolve a short task id through the owner's persisted short-id map. Read-only:
+ * a missing map or an unmapped id is returned unchanged and later reported as
+ * not_found rather than reconstructed from a guessed prefix.
+ */
+export async function resolveFullTaskIdForQuery(
+  fs: Pick<FileSystem, 'read'>,
+  taskId: string,
+): Promise<string> {
+  if (taskId.length === 36) return taskId;
+  try {
+    const raw = await fs.read('tasks/queues/short-id-map.json');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const mapped = (parsed as Record<string, unknown>)[taskId];
+      if (typeof mapped === 'string') return mapped;
+    }
+  } catch (error) {
+    if (!isFileNotFound(error)) throw error;
+  }
+  return taskId;
+}
+
+function viewFromRead(taskId: string, read: TaskCompletionRead): TaskCompletionView {
+  if (read.kind === 'not_found') {
+    return {
+      taskId, found: false, queueState: 'not_found', resultState: 'not_found',
+      deliveryState: 'not_found', attempts: [], latestErrors: [], history: [],
+    };
+  }
+  if (read.kind === 'active') {
+    return {
+      taskId, found: true, queueState: read.queue, resultState: 'active',
+      deliveryState: 'not_applicable', attempts: [], latestErrors: [], history: [],
+      ...(read.evidence !== undefined ? { evidence: read.evidence } : {}),
+    };
+  }
+  if (read.kind === 'unknown') {
+    const queue = read.observedQueue === 'pending' || read.observedQueue === 'running'
+      || read.observedQueue === 'done' || read.observedQueue === 'failed'
+      ? read.observedQueue
+      : 'unknown';
+    return {
+      taskId, found: true, queueState: queue, resultState: 'unknown',
+      deliveryState: 'unknown', attempts: [], latestErrors: [], history: [],
+      evidence: read.evidence,
+    };
+  }
+
+  const record = read.record;
+  const resultState: TaskCompletionResultState = record === undefined
+    ? 'historical_unknown'
+    : record.terminal === 'done' ? 'completed' : 'failed';
+  const metadata = record?.result.metadata;
+  const exitCode = metadata !== undefined && typeof metadata === 'object' && !Array.isArray(metadata)
+    ? (metadata as Record<string, unknown>).exitCode
+    : undefined;
+  return {
+    taskId,
+    found: true,
+    queueState: read.queue,
+    resultState,
+    deliveryState: read.delivery,
+    ...(record !== undefined ? {
+      terminal: record.terminal,
+      disposition: record.disposition,
+      completedAt: record.completedAt,
+      isError: record.result.is_error,
+      ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+      ...(typeof exitCode === 'number' || exitCode === null ? { exitCode } : {}),
+    } : {}),
+    ...(read.packetId !== undefined ? { packetId: read.packetId } : {}),
+    attempts: read.attempts,
+    ...(read.nextAttemptAt !== undefined ? { nextAttemptAt: read.nextAttemptAt } : {}),
+    latestErrors: read.latestErrors,
+    history: read.history,
+    ...(read.evidence !== undefined ? { evidence: read.evidence } : {}),
+  };
+}
+
+/** Read-only single-task view used by the CLI/query consumers. */
+export async function queryTaskCompletion(
+  fs: FileSystem,
+  requestedId: string,
+): Promise<TaskCompletionView> {
+  const taskId = await resolveFullTaskIdForQuery(fs, requestedId);
+  const read = await createTaskCompletionReader(fs).read(taskId);
+  return viewFromRead(taskId, read);
+}
+
+/**
+ * Read-only list of every queued task in one claw. Partial read failures keep
+ * the readable rows and report each unreadable directory as an error; they are
+ * never flattened into an empty list.
+ */
+export async function listTaskCompletions(fs: FileSystem): Promise<TaskCompletionList> {
+  const ids = new Set<string>();
+  const errors: TaskCompletionListError[] = [];
+  for (const dir of [
+    TASKS_QUEUES_PENDING_DIR,
+    TASKS_QUEUES_RUNNING_DIR,
+    TASKS_QUEUES_DONE_DIR,
+    TASKS_QUEUES_FAILED_DIR,
+  ] as const) {
+    let entries;
+    try {
+      entries = await fs.list(dir, { includeDirs: true });
+    } catch (error) {
+      if (!isFileNotFound(error)) {
+        errors.push({ path: dir, reason: formatErr(error) });
+      }
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.isDirectory || !entry.name.endsWith('.json')) continue;
+      ids.add(entry.name.slice(0, -'.json'.length));
+    }
+  }
+
+  const entries: TaskCompletionView[] = [];
+  for (const id of ids) {
+    const view = await queryTaskCompletion(fs, id);
+    if (view.found) entries.push(view);
+  }
+  entries.sort((a, b) => {
+    const at = a.completedAt ?? '';
+    const bt = b.completedAt ?? '';
+    if (at !== bt) return bt.localeCompare(at);
+    return a.taskId.localeCompare(b.taskId);
+  });
+  return { entries, errors };
 }

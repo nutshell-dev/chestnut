@@ -28,11 +28,13 @@ import {
 } from '../../../src/core/async-task-system/terminal-disposition.js';
 import type { SubAgentTask } from '../../../src/core/async-task-system/types.js';
 
+const TERMINAL_TIMEOUT_MS = 10_000;
+
 function payload(intent: string): Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'> {
   return {
     kind: 'subagent',
     intent,
-    timeoutMs: 10_000,
+    timeoutMs: TERMINAL_TIMEOUT_MS,
     parentClawId: 'parent-claw',
     executionInput: { schema_version: 1, input: { kind: 'fixture' } },
     completionProtocol: 2,
