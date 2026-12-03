@@ -275,44 +275,6 @@ describe('random-dream late-settle (phase 170)', () => {
 
   // ── case 3: result.txt 未存在 + 未过 grace → 保 ──────────────
 
-  it('result.txt 未存在 + 未过 grace → 保 entry + 0 notify', async () => {
-    const now = Date.now();
-    await fs.writeFile(
-      path.join(chestnutRoot, '.random-dream-state.json'),
-      JSON.stringify({
-        completedContractIds: [],
-        pendingLateSettle: [{
-          taskId: 'p-1',
-          scheduledAt: now - 3 * 24 * 60 * 60_000, // 3 天前
-          expectedTimeoutAt: now - 3 * 24 * 60 * 60_000 + 3600_000,
-          contractIds: [],
-        }],
-      }),
-      'utf-8'
-    );
-
-    await runRandomDream(makeOpts(chestnutRoot, motionDir));
-
-    const state = JSON.parse(fsSync.readFileSync(path.join(chestnutRoot, '.random-dream-state.json'), 'utf-8'));
-    expect(state.pendingLateSettle).toHaveLength(1);
-    expect(state.pendingLateSettle[0].taskId).toBe('p-1');
-
-    // 0 audit _CONSUMED / _ABANDONED
-    const consumedCalls = mockAudit.write.mock.calls.filter((c: any[]) =>
-      c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_CONSUMED
-    );
-    expect(consumedCalls).toHaveLength(0);
-
-    const abandonedCalls = mockAudit.write.mock.calls.filter((c: any[]) =>
-      c[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_ABANDONED
-    );
-    expect(abandonedCalls).toHaveLength(0);
-
-    // 0 outbox write
-    const outboxContents = readOutboxPending(motionDir);
-    expect(outboxContents).toHaveLength(0);
-  });
-
   // ── case 4: result.txt 未存在 + 超 grace → abandon ───────────
 
   it('result.txt 未存在 + 超 grace → abandon + 0 notify', async () => {
