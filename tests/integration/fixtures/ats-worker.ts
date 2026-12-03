@@ -1,3 +1,7 @@
+// Poll only for the durable delivery observation; this is not a latency assertion.
+const WORKER_OBSERVATION_POLL_MS = 10;
+// Fixture execution guard only; explicit barriers and terminal observations control ordering.
+const WORKER_EXECUTION_BUDGET_MS = 10_000;
 /**
  * Phase 2296 Step L worker: production ATS completion/delivery code in a fresh
  * Node process, driven by one JSON job file argument.
@@ -191,7 +195,7 @@ async function production(inner: NodeFileSystem): Promise<Record<string, unknown
   await system.initialize();
   if (!fsSync.existsSync(selectedId)) {
     const shortId = await system.schedule('subagent', { kind: 'subagent', parentClawId: 'alice', intent: 'worker',
-      timeoutMs: 10_000, postProcessor: 'persistent-count', executionInput: { schema_version: 1, input: { kind: 'external-fixture' } } });
+      timeoutMs: WORKER_EXECUTION_BUDGET_MS, postProcessor: 'persistent-count', executionInput: { schema_version: 1, input: { kind: 'external-fixture' } } });
     fsSync.writeFileSync(selectedId, JSON.stringify({ id: index.resolve(shortId) }));
   }
   const { id } = JSON.parse(fsSync.readFileSync(selectedId, 'utf8'));
@@ -199,7 +203,7 @@ async function production(inner: NodeFileSystem): Promise<Record<string, unknown
   const deadline = Date.now() + 10_000;
   while ((await queryTaskCompletion(fs, id)).deliveryState !== 'submitted') {
     if (Date.now() >= deadline) throw new Error('production task did not reach submitted');
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await new Promise(resolve => setTimeout(resolve, WORKER_OBSERVATION_POLL_MS));
   }
   await system.shutdown(5_000);
   return { id, view: await queryTaskCompletion(fs, id), counters: JSON.parse(fsSync.readFileSync(counterPath, 'utf8')) };

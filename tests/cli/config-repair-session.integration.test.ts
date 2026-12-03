@@ -3386,20 +3386,18 @@ describe('Phase 2250 F final execution observation regressions', () => {
   });
 
   it('2250 F04 preserves a final unknown wrapper observation and its reason', async () => {
-    let goneCalls = 0;
+    let finalCalls = 0;
     await runObservedSession({
-      observeWrapper: target => {
+      observeWrapper: (target, operation) => {
         const actual = observeExecutionTarget(target);
-        if (actual.kind === 'gone') {
-          goneCalls += 1;
-          if (goneCalls > 1) {
-            return { kind: 'unknown', reason: 'controlled_F04_final_unknown', target, evidence: actual.evidence };
-          }
+        if (operation === 'final_observe') {
+          finalCalls += 1;
+          return { kind: 'unknown', reason: 'controlled_F04_final_unknown', target, evidence: actual.evidence };
         }
         return actual;
       },
     }, failure => {
-      expect(goneCalls).toBeGreaterThan(1);
+      expect(finalCalls).toBe(1);
       expect(failure.result.wrapper.observation).toMatchObject({
         kind: 'unknown', reason: 'controlled_F04_final_unknown',
       });

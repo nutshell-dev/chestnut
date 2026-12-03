@@ -36,6 +36,8 @@ import {
 import { createTestTaskSystem } from '../../helpers/task-system.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
 
+const taskOwners: ReturnType<typeof createTestTaskSystem>[] = [];
+
 type AuditColumns = Array<string | number>;
 interface AuditFixture {
   audit: AuditLog;
@@ -135,6 +137,8 @@ async function createFixture(): Promise<Fixture> {
   const motionFs = new NodeFileSystem({ baseDir: motionDir });
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(motionDir, motionFs, audit.audit as never);
+  taskOwners.push(taskSystem);
+  await taskSystem.initialize();
   const ctx: MotionReviewContext = {
     motionFs,
     motionBaseDir: motionDir,
@@ -307,10 +311,12 @@ async function archiveActiveContract(f: Fixture): Promise<void> {
   );
 }
 
-function freshSystem(f: Fixture): EvolutionSystem {
+async function freshSystem(f: Fixture): Promise<EvolutionSystem> {
   const fs = new NodeFileSystem({ baseDir: f.motionDir });
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(f.motionDir, fs, audit.audit as never);
+  taskOwners.push(taskSystem);
+  await taskSystem.initialize();
   return new EvolutionSystem({
     fs,
     audit: audit.audit,
@@ -326,6 +332,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    for (const owner of taskOwners.splice(0)) await owner.requestShutdown().completion;
     if (fixture) await cleanupTempDir(fixture.baseDir);
     fixture = undefined;
   });
@@ -503,7 +510,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      const recovered = await freshSystem(f).recoverRetrospectives(f.ctx);
+      const recovered = await (await freshSystem(f)).recoverRetrospectives(f.ctx);
       expect(recovered).toEqual({ failed: 0, recovered: 0, driven: 1, retired: 0 });
       expect((JSON.parse(await f.motionFs.read(rowPath(f.contractId, 'submitted'))) as { task_id: string }).task_id)
         .toBe(taskId);
@@ -553,7 +560,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      const recovered = await freshSystem(f).recoverRetrospectives(f.ctx);
+      const recovered = await (await freshSystem(f)).recoverRetrospectives(f.ctx);
       expect(recovered).toEqual({ failed: 0, recovered: 1, driven: 0, retired: 0 });
       expect(await taskFiles(f.motionFs)).toEqual([taskFile]);
       expect(await f.motionFs.read(taskFile)).toBe(payloadBefore);
@@ -603,7 +610,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      const recovered = await freshSystem(f).recoverRetrospectives(f.ctx);
+      const recovered = await (await freshSystem(f)).recoverRetrospectives(f.ctx);
       expect(recovered).toEqual({ failed: 0, recovered: 0, driven: 0, retired: 1 });
       expect(await f.motionFs.read(retiredPath(f.contractId))).toBe(dispatchingBytes);
       expect(await f.motionFs.read(outcomePath(f.contractId))).toBe(outcomeBytes);

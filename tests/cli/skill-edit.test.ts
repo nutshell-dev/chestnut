@@ -516,7 +516,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       });
 
     const begin = await runCli(['dispatch-skill', 'edit', 'begin', 'alpha', '--reason', 'real chain edit']);
-    expect(begin.exitCode).toBe(0);
+    expect(begin.exitCode, begin.stderr).toBe(0);
     expect(begin.stderr).not.toContain('unattributed');
     const editId = /Edit began: (\S+)/.exec(begin.stdout)?.[1] ?? '';
     const workspace = readSkillEditWorkspace(begin.stdout);

@@ -146,6 +146,7 @@ function buildRuntime(
 // ─── 测试 ────────────────────────────────────────────────────
 
 describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链', () => {
+  const systems: AsyncTaskSystem[] = [];
   let baseDir: string;
   let inboxPendingDir: string;
   let realFs: NodeFileSystem;
@@ -169,6 +170,7 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
   });
 
   afterEach(async () => {
+    for (const owner of systems.splice(0)) await owner.requestShutdown().completion;
     await cleanupTempDir(baseDir);
     vi.clearAllMocks();
   });
@@ -189,7 +191,7 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
   }
 
   function makeSystem(overrides: Partial<AsyncTaskSystemOptions> = {}): AsyncTaskSystem {
-    return new AsyncTaskSystem(baseDir, realFs, {
+    const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
       llm: {} as never,
@@ -199,6 +201,8 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
       pendingQueueMax: 3,
       ...overrides,
     } as AsyncTaskSystemOptions);
+    systems.push(system);
+    return system;
   }
 
   const initialized = new WeakSet<AsyncTaskSystem>();
@@ -305,11 +309,11 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     expect(overflow!.content).toBe(expectedOverflowBody(stableId('overflow-task'), 4, 3));
   });
 
-  it('失败前置：terminal 写失败 → 拒绝链抛出，本轮系统通知零投递', async () => {
+  it('失败前置：完成凭据写失败保留待恢复状态和原错，本轮系统通知零投递', async () => {
     const origWriteAtomic = realFs.writeAtomic.bind(realFs);
     (realFs as unknown as { writeAtomic(p: string, c: string): Promise<void> }).writeAtomic =
       async (p: string, c: string) => {
-        if (p.endsWith(path.join('pending', `${stableId('overflow-task')}.json`))) {
+        if (p.endsWith(`${stableId('overflow-task')}/result-envelope.json`)) {
           throw new Error('injected terminal write failure');
         }
         return origWriteAtomic(p, c);
@@ -318,8 +322,9 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
 
-    await expect(triggerOverflow(system, stableId('overflow-task'))).rejects.toThrow('injected terminal write failure');
-    // 系统通知与 task_result 均零投递（terminalState 未提交，不得宣称任何处置）
+    await triggerOverflow(system, stableId('overflow-task'));
+    expect(events.some(row => row.some(col => String(col).includes('injected terminal write failure')))).toBe(true);
+    // 完成凭据未提交，不得宣称处置或投递；原错误必须可观察。
     expect(peekPendingMessages()).toHaveLength(0);
     expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${stableId('overflow-task')}.json`))).toBe(false);
     const persisted = JSON.parse(fsSync.readFileSync(

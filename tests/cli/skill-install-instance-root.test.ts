@@ -105,7 +105,7 @@ describe.skipIf(!gitAvailable)('skill install 事务入实例（Phase 1930 Step 
     const src = makeSkillSource('a', 'local origin', 'v1');
 
     const res = await runCli(['skill', 'install', src]);
-    expect(res.exitCode).toBe(0);
+    expect(res.exitCode, res.stderr).toBe(0);
 
     // 父目录零新增写入：skills/ 不存在（无 claim、无快照、无目标残留）
     expect(fsSync.existsSync(parentSkillsDir())).toBe(false);
@@ -129,7 +129,7 @@ describe.skipIf(!gitAvailable)('skill install 事务入实例（Phase 1930 Step 
 
     const src = makeSkillSource('a', 'local origin', 'v1');
     const res = await runCli(['skill', 'install', src]);
-    expect(res.exitCode).toBe(0);
+    expect(res.exitCode, res.stderr).toBe(0);
 
     expect(fsSync.readFileSync(userFile, 'utf-8')).toBe(userBytes);
     expect(fsSync.readdirSync(parentSkillsDir())).toEqual(['user-owned.txt']);
@@ -178,7 +178,7 @@ describe.skipIf(!gitAvailable)('skill install 事务入实例（Phase 1930 Step 
     fsSync.writeFileSync(claimPath(), JSON.stringify(claim, null, 2));
 
     const res = await runCli(['skill', 'install', src]);
-    expect(res.exitCode).toBe(0);
+    expect(res.exitCode, res.stderr).toBe(0);
     expect(res.stdout).toContain('resumed');
 
     // 恢复完成：池版本补齐、claim/快照收敛、父目录仍零写入

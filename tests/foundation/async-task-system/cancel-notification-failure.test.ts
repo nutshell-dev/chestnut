@@ -173,14 +173,14 @@ describe('phase 1790: cancelDetailed typed CancelOutcome', () => {
     expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(1);
   });
 
-  it('a second cancelAfter terminal is typed not_found instead of replaying the legacy notify retry', async () => {
+  it('a second cancellation returns already_terminal without replaying the legacy notify retry', async () => {
     await seedPending();
 
     const first = await system.cancelDetailed(SHORT_ID);
     expect(first).toEqual({ kind: 'cancelled', from: 'pending' } satisfies CancelOutcome);
 
     const second = await system.cancelDetailed(SHORT_ID);
-    expect(second.kind).toBe('not_found');
+    expect(second).toMatchObject({ kind: 'already_terminal', taskId: FULL_ID, observedTerminal: 'failed' });
     expect(await fs.exists(`${TASKS_QUEUES_FAILED_DIR}/${FULL_ID}.json`)).toBe(true);
     expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(1);
   });

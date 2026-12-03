@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from '../../core/memory/completion-gate-fixture.js';
 import { makeTestAgentAccess, makeTestConfirmedAudit } from '../../helpers/agent-access.js';
 /**
  * phase 1835 (M09 语义治理)：random_dream_completed 保存通知新语义的真实生产链组合验收。
@@ -171,6 +172,7 @@ describe('phase 1835: random_dream_completed 保存通知新语义真实生产�
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
       motionFs: new NodeFileSystem({ baseDir: motionDir }),
+      completionGate: fixtureCompletionGate(new NodeFileSystem({ baseDir: motionDir })),
       audit: audit as never,
       notifyMotion,
       subagentTimeoutMs: 1000,

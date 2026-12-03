@@ -21,6 +21,61 @@ import { makeAudit } from '../../helpers/audit.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { WatcherFactory, WatchEvent } from '../../../src/foundation/file-watcher/index.js';
 
+function makeInMemoryFs(seed: Record<string, string> = {}): FileSystem {
+  const fileMap = new Map<string, string>(Object.entries(seed));
+  const listMap = new Map<string, Array<{ name: string; path: string }>>();
+
+  const updateList = (dir: string): void => {
+    const entries: Array<{ name: string; path: string }> = [];
+    for (const [p] of fileMap) {
+      const lastSlash = p.lastIndexOf('/');
+      const fileDir = lastSlash >= 0 ? p.slice(0, lastSlash) : p;
+      if (fileDir === dir) entries.push({ name: p.slice(lastSlash + 1), path: p });
+    }
+    listMap.set(dir, entries);
+  };
+
+  for (const p of Object.keys(seed)) {
+    const lastSlash = p.lastIndexOf('/');
+    if (lastSlash >= 0) updateList(p.slice(0, lastSlash));
+  }
+
+  return {
+    ensureDir: vi.fn().mockResolvedValue(undefined),
+    exists: vi.fn().mockImplementation((p: string) => Promise.resolve(fileMap.has(p))),
+    list: vi.fn().mockImplementation((dir: string) => {
+      updateList(dir);
+      return Promise.resolve(listMap.get(dir) ?? []);
+    }),
+    resolve: vi.fn((p: string) => `/abs/${p}`),
+    read: vi.fn().mockImplementation((p: string) => {
+      const content = fileMap.get(p);
+      if (content === undefined) return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
+      return Promise.resolve(content);
+    }),
+    move: vi.fn().mockImplementation((from: string, to: string) => {
+      const content = fileMap.get(from);
+      if (content === undefined) return Promise.reject(new Error('ENOENT'));
+      fileMap.delete(from);
+      fileMap.set(to, content);
+      updateList(from.slice(0, from.lastIndexOf('/')));
+      updateList(to.slice(0, to.lastIndexOf('/')));
+      return Promise.resolve(undefined);
+    }),
+    delete: vi.fn().mockImplementation((p: string) => {
+      fileMap.delete(p);
+      updateList(p.slice(0, p.lastIndexOf('/')));
+      return Promise.resolve(undefined);
+    }),
+    writeAtomic: vi.fn().mockImplementation((p: string, content: string) => {
+      fileMap.set(p, content);
+      updateList(p.slice(0, p.lastIndexOf('/')));
+      return Promise.resolve({ kind: 'durable' });
+    }),
+    syncSync: vi.fn(),
+  } as unknown as FileSystem;
+}
+
 function makeMockWatcherFactory(): WatcherFactory {
   return (_path: string, _callback: (event: WatchEvent) => void) => ({
     close: vi.fn().mockResolvedValue(undefined),
@@ -35,12 +90,8 @@ describe('cancel running typed outcome (phase 1806)', () => {
   let auditEvents: Array<[string, ...(string | number)[]]>;
 
   function makeSystem(existsImpl?: (path: string) => Promise<boolean>) {
-    mockFs = {
-      ensureDir: vi.fn().mockResolvedValue(undefined),
-      list: vi.fn().mockResolvedValue([]),
-      resolve: vi.fn((p: string) => `/abs/${p}`),
-      ...(existsImpl ? { exists: vi.fn(existsImpl) } : {}),
-    } as unknown as FileSystem;
+    mockFs = makeInMemoryFs();
+    if (existsImpl) mockFs.exists = vi.fn(existsImpl);
     const { audit, events } = makeAudit();
     auditEvents = events;
     system = new AsyncTaskSystem('/tmp/claw', mockFs, {
@@ -65,7 +116,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
   }
 
   it('fulfilled：settle.kind=fulfilled + terminal=not_observed + CANCELLED audit 保留', async () => {
-    const taskId = 'task-fulfill-on-cancel';
+    const taskId = '550e8400-e29b-41d4-a716-000000000001';
     injectRunning(taskId, Promise.resolve());
 
     const outcome = await system.cancelDetailed(taskId);
@@ -85,7 +136,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
   });
 
   it('rejected：settle.kind=rejected 携带原始 error + CANCEL_PROMISE_REJECTED audit 保留', async () => {
-    const taskId = 'task-reject-on-cancel';
+    const taskId = '550e8400-e29b-41d4-a716-000000000002';
     const promise = Promise.reject(new Error('abort-cleanup-explosion'));
     promise.catch(() => { /* silent: prevent unhandled rejection */ });
     injectRunning(taskId, promise);
@@ -106,7 +157,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
 
   it('timeout：settle.kind=timeout 携带 timeoutMs + cancelDetailed 不 throw + 无 CANCELLED audit', async () => {
     vi.useFakeTimers();
-    const taskId = 'task-never-settles';
+    const taskId = '550e8400-e29b-41d4-a716-000000000003';
     injectRunning(taskId, new Promise<void>(() => { /* intentionally non-cooperative */ }));
 
     try {
@@ -131,7 +182,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
   });
 
   it('terminal converged：settle 后文件已落 done/ → terminal=converged', async () => {
-    const taskId = 'task-converged-on-disk';
+    const taskId = '550e8400-e29b-41d4-a716-000000000004';
     makeSystem(async (p: string) => p === `${TASKS_QUEUES_DONE_DIR}/${taskId}.json`);
     injectRunning(taskId, Promise.resolve());
 
@@ -143,7 +194,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
   });
 
   it('terminal not_observed：仍在 running（done/failed 均无）→ 不猜测 converged', async () => {
-    const taskId = 'task-still-running-on-disk';
+    const taskId = '550e8400-e29b-41d4-a716-000000000005';
     makeSystem(async () => false);
     injectRunning(taskId, Promise.resolve());
 
@@ -156,20 +207,20 @@ describe('cancel running typed outcome (phase 1806)', () => {
 
   it('legacy cancel() 投影：fulfilled/rejected → void；timeout → 维持 throw', async () => {
     // fulfilled → void
-    injectRunning('task-legacy-ok', Promise.resolve());
-    await expect(system.cancel('task-legacy-ok')).resolves.toBeUndefined();
+    injectRunning('550e8400-e29b-41d4-a716-000000000006', Promise.resolve());
+    await expect(system.cancel('550e8400-e29b-41d4-a716-000000000006')).resolves.toBeUndefined();
 
     // rejected → void（不抛原始 rejection）
     const rejecting = Promise.reject(new Error('legacy-boom'));
     rejecting.catch(() => { /* silent: prevent unhandled rejection */ });
-    injectRunning('task-legacy-reject', rejecting);
-    await expect(system.cancel('task-legacy-reject')).resolves.toBeUndefined();
+    injectRunning('550e8400-e29b-41d4-a716-000000000007', rejecting);
+    await expect(system.cancel('550e8400-e29b-41d4-a716-000000000007')).resolves.toBeUndefined();
 
     // timeout → 维持原 throw 行为
     vi.useFakeTimers();
     try {
-      injectRunning('task-legacy-timeout', new Promise<void>(() => { /* non-cooperative */ }));
-      const cancelPromise = system.cancel('task-legacy-timeout');
+      injectRunning('550e8400-e29b-41d4-a716-000000000008', new Promise<void>(() => { /* non-cooperative */ }));
+      const cancelPromise = system.cancel('550e8400-e29b-41d4-a716-000000000008');
       const rejection = expect(cancelPromise).rejects.toThrow(/cancellation timed out/);
       await vi.advanceTimersByTimeAsync(CANCEL_SETTLE_TIMEOUT_MS);
       await rejection;

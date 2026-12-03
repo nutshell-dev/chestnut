@@ -2806,6 +2806,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       };
     }
 
+    this.auditWriter.write(TASK_AUDIT_EVENTS.INVARIANT_VIOLATION,
+      'site=async-task-system/system.ts:cancel', 'kind=task_not_found',
+      `taskId=${taskId}`, `fullTaskId=${fullId}`, 'msg=No task or completion authority exists');
     return { kind: 'not_found', taskId };
   }
 

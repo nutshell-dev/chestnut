@@ -35,6 +35,8 @@ import {
 import { createTestTaskSystem } from '../../helpers/task-system.js';
 import { prepareRetroInputForTest } from './execution-input-fixture.js';
 
+const taskOwners: ReturnType<typeof createTestTaskSystem>[] = [];
+
 type AuditColumns = Array<string | number>;
 interface AuditFixture {
   audit: AuditLog;
@@ -134,6 +136,8 @@ async function createFixture(): Promise<Fixture> {
   const motionFs = new NodeFileSystem({ baseDir: motionDir });
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(motionDir, motionFs, audit.audit as never);
+  taskOwners.push(taskSystem);
+  await taskSystem.initialize();
   const ctx: MotionReviewContext = {
     motionFs,
     motionBaseDir: motionDir,
@@ -264,6 +268,7 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
 
   afterEach(async () => {
     vi.restoreAllMocks();
+    for (const owner of taskOwners.splice(0)) await owner.requestShutdown().completion;
     if (fixture) await cleanupTempDir(fixture.baseDir);
     fixture = undefined;
   });
@@ -758,6 +763,8 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
         const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
         const recoveredAudit = makeAudit();
         const recoveredTasks = createTestTaskSystem(f.motionDir, recoveredFs, recoveredAudit.audit as never);
+        taskOwners.push(recoveredTasks);
+        await recoveredTasks.initialize();
         const recoveredSystem = new EvolutionSystem({
           fs: recoveredFs,
           audit: recoveredAudit.audit,

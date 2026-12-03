@@ -1,3 +1,5 @@
+// Fixture execution guard only; explicit barriers and terminal observations control ordering.
+const FIXTURE_EXECUTION_BUDGET_MS = 30_000;
 import { vi } from 'vitest';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
@@ -34,7 +36,7 @@ export async function atsLifecycleFixture(options: { waitGate?: import('../../sr
   const schedule = async () => {
     const short = await system.schedule('subagent', {
       kind: 'subagent', intent: 'cancel concurrency fixture', parentClawId: 'motion',
-      timeoutMs: 30_000, // execution budget; barriers, not this timeout, control test ordering
+      timeoutMs: FIXTURE_EXECUTION_BUDGET_MS, // execution budget; barriers, not this timeout, control test ordering
       executionInput: { schema_version: 1, input: { kind: 'fixture' } },
     });
     const id = system.resolveFullTaskId(short);

@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from '../memory/completion-gate-fixture.js';
 /**
  * random-dream 测试
  *
@@ -53,6 +54,7 @@ function makeOpts(chestnutRoot: string, motionDir: string): RandomDreamOptions {
     prepareSubagentInput: prepareRandomDreamInputFixture,
     fs,
     motionFs: new NodeFileSystem({ baseDir: motionDir }),
+      completionGate: fixtureCompletionGate(new NodeFileSystem({ baseDir: motionDir })),
     audit: mockAudit as any,
     notifyMotion: (msg) =>
       createClawNotifier({

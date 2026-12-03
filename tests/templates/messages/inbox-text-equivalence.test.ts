@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from '../../core/memory/completion-gate-fixture.js';
 /**
  * Phase 1828：inbox 系统文案「迁移前 golden vs 迁移后入口输出」逐字节等价测试。
  *
@@ -601,6 +602,7 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
       motionFs: new NodeFileSystem({ baseDir: motionDir }),
+      completionGate: fixtureCompletionGate(new NodeFileSystem({ baseDir: motionDir })),
       audit: { write: () => {}, preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as never,
       notifyMotion: async (m: Record<string, unknown>) => { notified.push(m); },
       subagentTimeoutMs: 1000,
