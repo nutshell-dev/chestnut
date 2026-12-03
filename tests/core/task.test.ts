@@ -457,6 +457,10 @@ describe('Task System + SubAgent', () => {
       await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
       const { audit } = makeAudit();
       const attempts: Array<Record<string, unknown>> = [];
+      // Subagent final-text projection trims surrounding whitespace. Use a
+      // fixture without a trailing space so the expected value is the exact
+      // final result, not a raw-vs-projected mismatch.
+      const largeText = 'large result '.repeat(3_999) + 'large result';
       const sender = async (...args: Parameters<typeof writeInboxAsync>) => {
         const body = JSON.parse(args[2].content) as Record<string, unknown>;
         attempts.push(body);
@@ -466,7 +470,7 @@ describe('Task System + SubAgent', () => {
       const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
       const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, audit, createMockLLM([{
-        content: [{ type: 'text', text: 'large result '.repeat(4_000) }],
+        content: [{ type: 'text', text: largeText }],
         stop_reason: 'end_turn',
       }]), { createWatcher: patchedWatcher, writeInboxAsync: sender as never });
       ctx.replaceTaskSystem(failSystem);
@@ -496,7 +500,7 @@ describe('Task System + SubAgent', () => {
         `tasks/queues/results/${fullTaskId}/result-envelope.json`,
       ));
       expect(record).toMatchObject({ schema_version: 2, terminal: 'done', disposition: 'returned' });
-      expect(record.result.content).toBe('large result '.repeat(4_000));
+      expect(record.result.content).toBe(largeText);
     });
 
     test('should write fallback inbox message when movePendingToRunning fails', async ({ ctx }) => {
