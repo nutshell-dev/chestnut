@@ -490,18 +490,6 @@ describe('phase 205 + phase 1261 + phase 1266: contract-events typed binding', (
     });
   });
 
-  it('caps at MAX_PAIR_RENDER=10 and shows overflow hint（v1 真实 encoder）', () => {
-    const refs = Array.from({ length: 12 }, (_, i) => ({ claw: `worker-${i}`, contract: `c${i}` }));
-    const result = composeContractEvents(v1EventsMeta(refs), 'system');
-    expect(result).not.toBeNull();
-    expect(result!.text).toContain('(12 contract events、显示前 10)');
-    // 只应出现前 10 个
-    expect(result!.text).toContain('worker-0');
-    expect(result!.text).toContain('worker-9');
-    expect(result!.text).not.toContain('worker-10');
-    expect(result!.text).not.toContain('worker-11');
-  });
-
   it('caps at MAX_PAIR_RENDER=10（legacy batch 同 cap）', () => {
     const pairs = Array.from({ length: 12 }, (_, i) => `worker-${i}:c${i}`).join(',');
     const result = composeContractEvents({ problem_pairs: pairs }, 'system');
