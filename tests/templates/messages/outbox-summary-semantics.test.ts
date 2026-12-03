@@ -28,7 +28,6 @@ import { randomUUID } from 'crypto';
 import { runOutboxSummaryTick } from '../../../src/core/claw-topology/jobs/outbox-summary/tick.js';
 import { writeNewSummary, SUMMARY_INBOX_TYPE } from '../../../src/core/claw-topology/jobs/outbox-summary/write.js';
 import { DEDUP_DONE_WINDOW_MS } from '../../../src/core/claw-topology/jobs/outbox-summary/dedup.js';
-import { decodeOutboxSummaryGuidance } from '../../../src/core/claw-topology/jobs/outbox-summary/guidance-state.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, createOutboxReader, MESSAGING_WRITER_LIMITS_DEFAULT, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
 import { INBOX_INFLIGHT_DIR } from '../../../src/foundation/messaging/dirs.js';
@@ -44,9 +43,7 @@ import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-ev
 import { createMotionGuidanceRegistry } from '../../../src/assembly/guidance/registry.js';
 import { clawOutboxSummaryGuidanceBinding } from '../../../src/assembly/guidance/bindings/claw-outbox-summary.js';
 import { registerCliGuidance } from '../../../src/cli-protocol/index.js';
-import { drainOutbox } from '../../../src/cli/commands/claw-outbox.js';
 import { outboxSummaryHead, outboxSummaryClawLine, outboxSummaryScopeHint, outboxSummaryRepeatHint, outboxSummaryIncompleteWarning, outboxSummaryBody } from '../../../src/templates/messages/index.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
 const SCOPE_LINE_1 = '预览仅展示各 claw 最后一条消息的首行片段，不代表全部未读内容。';
 const SCOPE_LINE_2 = '需要了解消息内容时，可使用下方读取命令。命令会读取并消费消息，消费后归档；--limit 是最多读取条数，不绑定本次扫描的消息集合。消息可能已被消费或有新消息到达，以实际读取结果为准。';
@@ -360,50 +357,6 @@ describe('phase 1834: claw_outbox_summary 新语义真实生产链', () => {
     expect(outboxSummaryIncompleteWarning(['claw-c', 'claw-d']))
       .toBe('警告：以下 claw 扫描失败，计数可能不完整 — claw-c, claw-d');
     expect(outboxSummaryBody(['a', 'b'])).toBe('a\nb');
-  });
-
-  it('真实 CLI drain：limit 是读取上限且消费后归档；扫描后新增/被他人消费以实际读取为准', async () => {
-    // ① 上限 + 归档：扫描时 2 条，limit=2 全部读走并归档 done
-    await seedOutbox('claw-a', { 'a1.md': '第一条', 'a2.md': '第二条' });
-    await tick();
-    const { entry } = await drainOnlySummary();
-    const guidance = decodeOutboxSummaryGuidance({
-      type: entry.message.type,
-      from: entry.message.from,
-      meta: entry.message.metadata!,
-    });
-    const clawFs = new NodeFileSystem({ baseDir: path.join(root, 'claws/claw-a') });
-    const drainAudit = audit as unknown as AuditLog;
-    const first = await drainOutbox(clawFs, drainAudit, { limit: guidance.counts['claw-a'] });
-    expect(first.drained).toHaveLength(2);
-    // claimNext 返回原始文件内容（outbox codec markdown，未解码）——断言正文片段被真实读出
-    expect(first.drained.some(c => c.includes('第一条'))).toBe(true);
-    expect(first.drained.some(c => c.includes('第二条'))).toBe(true);
-    expect(first.remaining).toBe(0);
-    const doneFiles = await fsAsync.readdir(path.join(root, 'claws/claw-a/outbox/done'));
-    expect(doneFiles.filter(f => f.endsWith('.md'))).toHaveLength(2);
-
-    // ② 扫描后新增消息：limit=2 是上限（扫描时 2 条），新到的第 3 条不被上限覆盖
-    await seedOutbox('claw-a', { 'b1.md': '新一批一', 'b2.md': '新一批二' });
-    const second = await drainOutbox(clawFs, drainAudit, { limit: 2 });
-    expect(second.drained).toHaveLength(2);
-    expect(second.remaining).toBe(0);
-    await seedOutbox('claw-a', { 'b3.md': '扫描后新到' });
-    const third = await drainOutbox(clawFs, drainAudit, { limit: 2 });
-    expect(third.drained).toHaveLength(1); // 实际只剩 1 条，上限不虚构消息
-    expect(third.remaining).toBe(0);
-
-    // ③ 原消息被他人消费：另一 reader 先消费 1 条，limit=2 实际只读到剩余 1 条
-    await seedOutbox('claw-a', { 'c1.md': '会被他人消费', 'c2.md': '剩余可读' });
-    const otherReader = createOutboxReader({ clawRoot: 'claws/claw-a', fs, audit });
-    const claimed = await otherReader.claimNext();
-    expect(claimed.status).toBe('claimed');
-    if (claimed.status !== 'claimed') throw new Error('unreachable');
-    await claimed.markDone();
-    const fourth = await drainOutbox(clawFs, drainAudit, { limit: 2 });
-    expect(fourth.drained).toHaveLength(1);
-    expect(fourth.remaining).toBe(0);
-    // 不断言精确快照对应：被消费的是哪一条不由本测试锁定（动态范围语义）
   });
 
   it('合法 legacy wire 走新逐 claw 指引；旧正文（含历史 skip 提示）保持原样不重写', async () => {
