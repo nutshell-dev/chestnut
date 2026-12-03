@@ -17,7 +17,7 @@ import {
 import { SubAgent } from '../../src/core/subagent/agent.js';
 import { NoopStreamWriter, NoopAuditWriter } from '../../src/core/subagent/noop-writers.js';
 import { createDialogStore } from '../../src/foundation/dialog-store/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { IGNORE_PATTERN, NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { decodeInbox, writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -285,12 +285,18 @@ describe('Task System + SubAgent', () => {
 
       // R1: TASK_COMPLETED means the execution result is durably committed; the
       // owner packet/driver sends it asynchronously. done != delivered, so wait
-      // for the real inbox write instead of racing the driver.
+      // for the real inbox write instead of racing the driver. Atomic writes
+      // expose `.tmp_<uuid>` in the same directory while renaming; the inbox
+      // reader skips that prefix (inbox-reader.ts drain/peek), so the test uses
+      // the same documented visibility boundary instead of treating a temp file
+      // as a message.
       await waitFor(async () => {
-        const files = await fs.readdir(inboxDir).catch(() => [] as string[]);
+        const files = (await fs.readdir(inboxDir).catch(() => [] as string[]))
+          .filter(name => !name.startsWith(IGNORE_PATTERN));
         return files.length > 0;
       });
-      const inboxFiles = await fs.readdir(inboxDir).catch(() => [] as string[]);
+      const inboxFiles = (await fs.readdir(inboxDir).catch(() => [] as string[]))
+        .filter(name => !name.startsWith(IGNORE_PATTERN));
       expect(inboxFiles.length).toBeGreaterThan(0);
       expect(inboxFiles.every((f: string) => f.endsWith('.md'))).toBe(true);
 
