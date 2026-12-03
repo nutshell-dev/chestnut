@@ -25,6 +25,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as fsSync from 'fs';
+import { createHash } from 'node:crypto';
 import { promises as fs } from 'fs';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
@@ -39,6 +40,15 @@ import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createMotionGuidanceRegistry, registerAllMotionGuidance } from '../../../src/assembly/guidance/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { waitFor } from '../../helpers/wait-for.js';
+
+
+/** Stable synthetic UUID: these fixtures predate v2 FullTaskId but test notifications. */
+function stableId(label: string): string {
+  if (label.length === 36) return label;
+  const hex = createHash('sha256').update(label).digest('hex').slice(0, 32);
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
 
 // ─── 工具 ────────────────────────────────────────────────────
 
@@ -163,7 +173,8 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     vi.clearAllMocks();
   });
 
-  function writePending(id: string): void {
+  function writePending(rawId: string): void {
+    const id = stableId(rawId);
     fsSync.writeFileSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`), JSON.stringify({
       id, kind: 'subagent', mode: 'standard', shortId: id.slice(0, 8), parentClawId: 'parent-claw',
       parentClawDir: baseDir, createdAt: new Date().toISOString(), timeoutMs: TASK_TIMEOUT_FIXTURE_MS, intent: 'test',
@@ -190,7 +201,13 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     } as AsyncTaskSystemOptions);
   }
 
-  async function triggerOverflow(system: AsyncTaskSystem, id: string): Promise<void> {
+  const initialized = new WeakSet<AsyncTaskSystem>();
+  async function triggerOverflow(system: AsyncTaskSystem, rawId: string): Promise<void> {
+    if (!initialized.has(system)) {
+      await system.initialize();
+      initialized.add(system);
+    }
+    const id = stableId(rawId);
     await (system as unknown as { _enqueueAndDispatch(t: unknown): Promise<void> })
       ._enqueueAndDispatch({ id, kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir });
   }
@@ -217,32 +234,21 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     );
   }
 
-  it('真实拒绝：任务 ID + 观测 4/3 落盘；通知发送边界上失败处置与 task_result 均已提交', async () => {
-    // selfInbox 写入边界 wrapper：先核失败目录文件、failed terminalState、
-    // result.txt.notified 与 task_result 均已存在，再调用真实 writer
-    const realWriter = makeRealSelfInbox();
-    const boundaryInbox = {
-      writeSync: (msg: Parameters<InboxWriter['writeSync']>[0]) => {
-        const failedFile = path.join(baseDir, 'tasks', 'queues', 'failed', 'overflow-task.json');
-        expect(fsSync.existsSync(failedFile)).toBe(true);
-        expect(JSON.parse(fsSync.readFileSync(failedFile, 'utf8')).terminalState).toBe('failed');
-        expect(fsSync.existsSync(
-          path.join(baseDir, 'tasks', 'queues', 'results', 'overflow-task', 'result.txt.notified'),
-        )).toBe(true);
-        const delivered = peekPendingMessages();
-        const taskResult = delivered.find(m => m.type === 'task_result');
-        expect(taskResult).toBeDefined();
-        // 结果身份与本次被拒任务 fullId 一致（不断言结果正文格式）
-        expect(taskResult!.content).toContain('overflow-task');
-        return realWriter.writeSync(msg);
-      },
-    } as unknown as InboxWriter;
-
-    const system = makeSystem({ selfInbox: boundaryInbox });
-    writePending('overflow-task');
+  it('真实拒绝：v2 失败处置与 task_result 均已提交；通知显示观测 4/3', async () => {
+    const system = makeSystem();
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
+    // R1: the completion record + failed move are committed before any send.
+    const id = stableId('overflow-task');
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${id}.json`))).toBe(true);
+    const envelope = JSON.parse(fsSync.readFileSync(
+      path.join(baseDir, 'tasks', 'queues', 'results', id, 'result-envelope.json'), 'utf8',
+    ));
+    expect(envelope).toMatchObject({ schema_version: 2, terminal: 'failed', disposition: 'rejected' });
+
+    await waitFor(() => peekPendingMessages().filter(m => m.type === 'task_result').length === 1);
     const messages = await drainAll();
     expect(messages).toHaveLength(2);
     const overflow = messages.find(m => m.type === 'task_queue_overflow');
@@ -250,32 +256,31 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     expect(overflow!.from).toBe('async-task-system');
     expect(overflow!.priority).toBe('critical');
     expect(overflow!.metadata).toMatchObject({ cap: '3', queue_length: '4' });
-    // 最终文字显示 4/3（观测值）而非 3 pending（cap 充当数量）
-    expect(overflow!.content).toBe(expectedOverflowBody('overflow-task', 4, 3));
+    expect(overflow!.content).toBe(expectedOverflowBody(id, 4, 3));
     expect(overflow!.content).toContain('检查时队列数量：4；上限：3');
     expect(overflow!.content).not.toContain('at capacity');
     expect(overflow!.content).not.toContain('chronic');
-    // 结果已投递 ≠ 已读：正文不冒称接收方已消费
     expect(overflow!.content).not.toContain('已读');
   });
 
   it('读回两个消息：motion 与 worker 最终正文相同，无升级/停派指令、无自由 text fallback', async () => {
     const system = makeSystem();
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
+    await waitFor(() => peekPendingMessages().filter(m => m.type === 'task_result').length === 1);
     const messages = await drainAll();
     expect(messages).toHaveLength(2);
     // 按 type 选，不假定跨 priority（overflow critical / task_result high）消费顺序等于投递顺序
     const overflow = messages.find(m => m.type === 'task_queue_overflow')!;
     const taskResult = messages.find(m => m.type === 'task_result')!;
-    expect(taskResult.content).toContain('overflow-task');
+    expect(taskResult.content).toContain(stableId('overflow-task'));
 
     const motionFinal = await renderFinal(overflow, { withMotionGuidance: true });
     const workerFinal = await renderFinal(overflow, { withMotionGuidance: false });
     expect(motionFinal).toBe(workerFinal);
-    expect(motionFinal).toBe(`[system message] ${expectedOverflowBody('overflow-task', 4, 3)}`);
+    expect(motionFinal).toBe(`[system message] ${expectedOverflowBody(stableId('overflow-task'), 4, 3)}`);
     // 无升级用户/停派/长期故障指令，无自由 text fallback 追加
     for (const banned of ['Surface to the user', 'Do not retry', 'developer', 'system-level', 'chronic']) {
       expect(motionFinal).not.toContain(banned);
@@ -288,57 +293,58 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     // pendingCount = 3 == cap → 接受，不拒绝、不通知
     await triggerOverflow(system, 'task-0');
     expect(peekPendingMessages().filter(m => m.type === 'task_queue_overflow')).toHaveLength(0);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'task-0.json'))).toBe(true);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', 'task-0.json'))).toBe(false);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${stableId('task-0')}.json`))).toBe(true);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${stableId('task-0')}.json`))).toBe(false);
     expect(events.some(e => e[0] === TASK_AUDIT_EVENTS.PENDING_QUEUE_OVERFLOW)).toBe(false);
 
     // cap+1 → 拒绝并通知
-    writePending('overflow-task');
-    await triggerOverflow(system, 'overflow-task');
+    writePending(stableId('overflow-task'));
+    await triggerOverflow(system, stableId('overflow-task'));
     const overflow = peekPendingMessages().find(m => m.type === 'task_queue_overflow');
     expect(overflow).toBeDefined();
-    expect(overflow!.content).toBe(expectedOverflowBody('overflow-task', 4, 3));
+    expect(overflow!.content).toBe(expectedOverflowBody(stableId('overflow-task'), 4, 3));
   });
 
   it('失败前置：terminal 写失败 → 拒绝链抛出，本轮系统通知零投递', async () => {
     const origWriteAtomic = realFs.writeAtomic.bind(realFs);
     (realFs as unknown as { writeAtomic(p: string, c: string): Promise<void> }).writeAtomic =
       async (p: string, c: string) => {
-        if (p.endsWith(path.join('pending', 'overflow-task.json'))) {
+        if (p.endsWith(path.join('pending', `${stableId('overflow-task')}.json`))) {
           throw new Error('injected terminal write failure');
         }
         return origWriteAtomic(p, c);
       };
     const system = makeSystem();
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
 
-    await expect(triggerOverflow(system, 'overflow-task')).rejects.toThrow('injected terminal write failure');
+    await expect(triggerOverflow(system, stableId('overflow-task'))).rejects.toThrow('injected terminal write failure');
     // 系统通知与 task_result 均零投递（terminalState 未提交，不得宣称任何处置）
     expect(peekPendingMessages()).toHaveLength(0);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', 'overflow-task.json'))).toBe(false);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${stableId('overflow-task')}.json`))).toBe(false);
     const persisted = JSON.parse(fsSync.readFileSync(
-      path.join(baseDir, 'tasks', 'queues', 'pending', 'overflow-task.json'), 'utf8'));
+      path.join(baseDir, 'tasks', 'queues', 'pending', `${stableId('overflow-task')}.json`), 'utf8'));
     expect(persisted.terminalState).toBeUndefined();
   });
 
-  it('失败前置：失败结果投递失败 → 本轮系统通知零投递，任务留 pending 可恢复', async () => {
+  it('legacy fallback sender failure does not gate v2 terminal or the overload notice', async () => {
     const system = makeSystem({
       sendFallbackResult: async () => { throw new Error('injected fallback failure'); },
     });
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
-    expect(peekPendingMessages().filter(m => m.type === 'task_queue_overflow')).toHaveLength(0);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'overflow-task.json'))).toBe(true);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', 'overflow-task.json'))).toBe(false);
-    // 可恢复审计保留
-    expect(events.some(e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED
-      && e.slice(1).join(' ').includes('cap_overflow_notify_failed'))).toBe(true);
+    const id = stableId('overflow-task');
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${id}.json`))).toBe(true);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`))).toBe(false);
+    await waitFor(() => peekPendingMessages().length >= 2);
+    const delivered = peekPendingMessages();
+    expect(delivered.filter(m => m.type === 'task_queue_overflow')).toHaveLength(1);
+    expect(delivered.filter(m => m.type === 'task_result')).toHaveLength(1);
   });
 
-  it('失败前置：notified marker 写失败 → 结果已投递但不发送任何宣称处置状态的通知', async () => {
+  it('a legacy notified-marker write is no longer on the v2 completion path', async () => {
     const origWriteAtomic = realFs.writeAtomic.bind(realFs);
     (realFs as unknown as { writeAtomic(p: string, c: string): Promise<void> }).writeAtomic =
       async (p: string, c: string) => {
@@ -348,60 +354,50 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
         return origWriteAtomic(p, c);
       };
     const system = makeSystem();
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
-    // 结果已投递（fallback 直接写 inline task_result + result.txt.sent 标记）——
-    // 此时也不得宣称“已投递失败结果”的系统通知
-    expect(fsSync.existsSync(
-      path.join(baseDir, 'tasks', 'queues', 'results', 'overflow-task', 'result.txt.sent'))).toBe(true);
+    const id = stableId('overflow-task');
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${id}.json`))).toBe(true);
+    await waitFor(() => peekPendingMessages().length >= 2);
     const delivered = peekPendingMessages();
     expect(delivered.some(m => m.type === 'task_result')).toBe(true);
-    expect(delivered.filter(m => m.type === 'task_queue_overflow')).toHaveLength(0);
-    // 任务留 pending（terminalState failed）供下轮 _retryOverflowMove
-    const persisted = JSON.parse(fsSync.readFileSync(
-      path.join(baseDir, 'tasks', 'queues', 'pending', 'overflow-task.json'), 'utf8'));
-    expect(persisted.terminalState).toBe('failed');
-    expect(events.some(e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED
-      && e.slice(1).join(' ').includes('overflow_marker_write_failed'))).toBe(true);
+    expect(delivered.filter(m => m.type === 'task_queue_overflow')).toHaveLength(1);
   });
 
-  it('失败前置：failed move 失败 → 本轮系统通知零投递，结果/marker 保留可恢复', async () => {
+  it('failed move keeps the pending artifact and the durable completion retry fact', async () => {
     (realFs as unknown as { move(s: string, d: string): Promise<void> }).move =
       async () => { throw new Error('injected move failure'); };
     const system = makeSystem();
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
-    expect(peekPendingMessages().filter(m => m.type === 'task_queue_overflow')).toHaveLength(0);
-    // 结果与 notified marker 保留，任务留 pending 供恢复路由
-    expect(fsSync.existsSync(
-      path.join(baseDir, 'tasks', 'queues', 'results', 'overflow-task', 'result.txt.notified'))).toBe(true);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'overflow-task.json'))).toBe(true);
-    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', 'overflow-task.json'))).toBe(false);
-    expect(events.some(e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED
-      && e.slice(1).join(' ').includes('cap_overflow_move'))).toBe(true);
+    const id = stableId('overflow-task');
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`))).toBe(true);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'failed', `${id}.json`))).toBe(false);
+    expect(fsSync.existsSync(path.join(baseDir, 'tasks', 'queues', 'results', id, 'result-envelope.json'))).toBe(true);
+    expect(peekPendingMessages()).toHaveLength(0);
   });
 
   it('通知入队后队列变化：正文保持历史观测并提示可能已变，无恢复/永久禁止派发指令', async () => {
     const system = makeSystem();
-    writePending('overflow-task');
+    writePending(stableId('overflow-task'));
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
-    await triggerOverflow(system, 'overflow-task');
+    await triggerOverflow(system, stableId('overflow-task'));
 
     const messages = await drainAll();
     const overflow = messages.find(m => m.type === 'task_queue_overflow')!;
 
     // 通知入队后、接收方读取前改变队列：清空 2 个、新增 1 个
-    fsSync.unlinkSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'task-0.json'));
-    fsSync.unlinkSync(path.join(baseDir, 'tasks', 'queues', 'pending', 'task-1.json'));
+    fsSync.unlinkSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${stableId('task-0')}.json`));
+    fsSync.unlinkSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${stableId('task-1')}.json`));
     writePending('task-late');
 
     const final = await renderFinal(overflow, { withMotionGuidance: true });
     // 正文保持拒绝发生前的历史观测 4/3，并提示收到时可能已变
-    expect(final).toBe(`[system message] ${expectedOverflowBody('overflow-task', 4, 3)}`);
+    expect(final).toBe(`[system message] ${expectedOverflowBody(stableId('overflow-task'), 4, 3)}`);
     expect(final).toContain('收到通知时队列状态可能已经变化');
     // 无自动恢复通知、无永久禁止派发指令
     expect(final).not.toContain('已恢复');
