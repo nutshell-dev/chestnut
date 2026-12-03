@@ -627,7 +627,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
     // R1 activation order: a durable version-2 marker must exist before any v2
     // task/envelope/migration write. A newer marker was already refused above.
-    await activateQueueProtocol(this.fs, 2);
+    await activateQueueProtocol(this.fs, 3);
 
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);

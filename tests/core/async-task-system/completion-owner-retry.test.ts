@@ -3,6 +3,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from '../../../src/core/async-task-system/completion-owner.js';
 import { createDeliveryDriver, DELIVERY_ERROR_RECHECK_MS, type DeliveryDriver } from '../../../src/core/async-task-system/delivery-driver.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import { makeFullTaskId, makeShortTaskId, type ToolTask } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -26,6 +27,7 @@ describe('completion owner retains and schedules all unfinished work', () => {
       isIdempotent: true, maxRetries: 2, retryCount: 0, completionProtocol: 2, deliveryMode: 'inbox' };
     await fs.ensureDir('tasks/queues/running');
     await fs.writeAtomic(`tasks/queues/running/${ID}.json`, JSON.stringify(task));
+    await activateQueueProtocol(fs, 3);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
     send.mockClear();
     const audit = makeMockAudit();

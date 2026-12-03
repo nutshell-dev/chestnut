@@ -1125,7 +1125,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     expect(fs.readFileSync(path.join(badDir, 'result-envelope.json'), 'utf8')).toBe('{ broken');
   });
 
-  it('A24: root version 2 is persisted first; supported=1 rollback baseline refuses v2 with zero writes', async () => {
+  it('A24: root version 3 is persisted first; rollback baseline refuses v3 with zero writes', async () => {
     const id = nextId();
     writeTask(clawDir, toolTask(id));
     await expect(migrateLegacyTaskToV2({ fs: nodeFs }, { task: toolTask(id) }))
@@ -1135,11 +1135,11 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
 
     await activateQueueProtocol(nodeFs);
     const protocol = JSON.parse(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8'));
-    expect(protocol).toEqual({ version: 2 });
+    expect(protocol).toEqual({ version: 3 });
     await expect(requireActivatedQueueProtocol(nodeFs)).resolves.toBeUndefined();
     await expect(assertQueueProtocol(nodeFs, 1))
       .rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
-    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(2);
+    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(3);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR, `${id}.json`))).toBe(true);
   });
