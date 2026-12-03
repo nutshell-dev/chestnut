@@ -20,6 +20,7 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../helpers/audit.js';
 import { userCliEnv } from '../helpers/user-cli-env.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { wrapSkillVersions, withVersions } from '../helpers/skill-install-versions.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const INSTANCE_ROOT_RUNNER_TIMEOUT_MS = 120_000;
@@ -143,17 +144,11 @@ describe.skipIf(!gitAvailable)('skill install 事务入实例（Phase 1930 Step 
     const savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
     try {
-      const crashFactory: typeof createSkillVersions = async (opts) => {
-        const real = await createSkillVersions(opts);
-        return {
-          readPublished: real.readPublished.bind(real),
-          loadPublished: real.loadPublished.bind(real),
-          formatPublishedForContext: real.formatPublishedForContext.bind(real),
-          importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
-        };
-      };
+      wrapSkillVersions((real) => withVersions(real, {
+        importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
+      }));
       await expect(
-        skillInstallUserCommand(deps, src, { createSkillVersions: crashFactory }),
+        skillInstallUserCommand(deps, src),
       ).rejects.toThrow(/simulated crash/);
     } finally {
       if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;

@@ -19,7 +19,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { skillInstallUserCommand, skillInstallClawCommand } from '../../src/cli/commands/skill.js';
-import { SkillSystem, SKILL_PUBLISH_MARKER, SKILL_COMMIT_PROOF, createSkillVersions } from '../../src/foundation/skill-system/index.js';
+import { SkillSystem, SKILL_PUBLISH_MARKER, SKILL_COMMIT_PROOF, SkillInstallationError, createSkillVersions } from '../../src/foundation/skill-system/index.js';
+import { CliError } from '../../src/cli/errors.js';
 import { VersionStoreError } from '../../src/foundation/snapshot/index.js';
 import {
   decodeProcessRef,
@@ -28,6 +29,7 @@ import {
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { makeAudit } from '../helpers/audit.js';
+import { wrapSkillVersions, withVersions } from '../helpers/skill-install-versions.js';
 
 let testDir: string;
 let originalRoot: string | undefined;
@@ -103,17 +105,41 @@ async function readDispatchPublished(skill = 'myskill'): Promise<string> {
   return versions.loadPublished(skill);
 }
 
-/** dispatch 发布中途崩溃注入（DI 缝）：真实迁移/开启 + importSkill 抛错；恢复用真实工厂。 */
-function crashDispatchPublish(): typeof createSkillVersions {
-  return async (opts) => {
-    const real = await createSkillVersions(opts);
-    return {
-      readPublished: real.readPublished.bind(real),
-      loadPublished: real.loadPublished.bind(real),
-      formatPublishedForContext: real.formatPublishedForContext.bind(real),
-      importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
-    };
-  };
+/**
+ * dispatch 发布中途崩溃注入：真实版本服务照常迁移/开启，仅 importSkill 抛错；
+ * 恢复使用真实工厂（安装 owner 内部不再接受 caller 业务 callback）。
+ */
+function crashDispatchPublish(): ReturnType<typeof wrapSkillVersions> {
+  return wrapSkillVersions((real) => withVersions(real, {
+    importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
+  }));
+}
+
+/**
+ * owner 失败经 CLI 包装后，原始 cause 位于 SkillInstallationError.cause：
+ * 断言注入对象仍是可追踪的原始失败（不因 owner 包装丢失）。
+ */
+function expectOwnerCause(error: unknown, injected: unknown): void {
+  expect(error).toBeInstanceOf(CliError);
+  const ownerCause = (error as CliError).cause;
+  expect(ownerCause).toBeInstanceOf(SkillInstallationError);
+  expect((ownerCause as SkillInstallationError).cause).toBe(injected);
+}
+
+/**
+ * 安装并注入 dispatch 发布崩溃；spy 只覆盖本次命令，恢复调用仍走真实版本服务
+ * （与旧 extraDeps 仅对单次调用生效的语义一致）。
+ */
+async function installWithDispatchCrash(
+  deps: { fsFactory: (baseDir: string) => FileSystem },
+  src: string,
+): Promise<void> {
+  const spy = crashDispatchPublish();
+  try {
+    await skillInstallUserCommand(deps, src);
+  } finally {
+    spy.mockRestore();
+  }
 }
 
 describe('skill install target occupancy (phase 1912 Step D)', { timeout: WORKFLOW_TEST_TIMEOUT_MS }, () => {
@@ -232,7 +258,7 @@ describe('skill install multi-root consistent commit (phase 1911 Step G)', { tim
     // 模拟崩溃：dispatch 版本发布中途（owner import 未决）→ claim 残留
     // （user=published，dispatch=publishing）
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
 
     // claim 残留、user 已发布、dispatch 未完成（intent 状态为据）
@@ -265,7 +291,7 @@ describe('skill install multi-root consistent commit (phase 1911 Step G)', { tim
   it('崩溃窗口：holder 已死 + 异 payload → 显式冲突留证，不覆盖', async () => {
     const srcA = makeSkillSource('a', 'vA');
     await expect(
-      skillInstallUserCommand(deps, srcA, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, srcA),
     ).rejects.toThrow();
     const claim = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     claim.pid = 99999;
@@ -308,7 +334,7 @@ describe('skill install ProcessRef holder migration (Phase 2136)', { timeout: WO
   it('persists and observes a live v1 holder without rewriting the claim', async () => {
     const src = makeSkillSource('a', 'v1');
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
     const raw = fs.readFileSync(claimPath(), 'utf8');
     const claim = JSON.parse(raw);
@@ -327,7 +353,7 @@ describe('skill install ProcessRef holder migration (Phase 2136)', { timeout: WO
   it.each(['invalid', 'foreign', 'envelope'] as const)('keeps a %s new holder fail-closed without legacy PID fallback', async mode => {
     const src = makeSkillSource('a', 'v1');
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
     const claim = JSON.parse(fs.readFileSync(claimPath(), 'utf8'));
     claim.pid = 99999;
@@ -353,7 +379,7 @@ describe('skill install ProcessRef holder migration (Phase 2136)', { timeout: WO
   it('persists legacy v0 gone evidence and one replacement capture before takeover', async () => {
     const src = makeSkillSource('a', 'v1');
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
     const legacy = JSON.parse(fs.readFileSync(claimPath(), 'utf8'));
     legacy.pid = 99999;
@@ -363,7 +389,7 @@ describe('skill install ProcessRef holder migration (Phase 2136)', { timeout: WO
     fs.writeFileSync(claimPath(), JSON.stringify(legacy, null, 2));
 
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
 
     const taken = JSON.parse(fs.readFileSync(claimPath(), 'utf8'));
@@ -470,7 +496,7 @@ describe('skill target-local 独立提交与恢复（Phase 1915 Step B：RACE-SK
     // —— 对 claim 的首个「含 published 状态」写入抛错
     const crashFactory = (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(claimBaseDir())) {
+      if (path.resolve(baseDir) === path.resolve(claimParentDir())) {
         const origWrite = real.writeAtomicSync.bind(real);
         real.writeAtomicSync = (p: string, content: string) => {
           if (p.endsWith('.myskill.installing') && content.includes('"state": "published"')) {
@@ -518,7 +544,7 @@ describe('skill target-local 独立提交与恢复（Phase 1915 Step B：RACE-SK
     const src = makeSkillSource('a', 'v1');
     // 崩溃：dispatch 版本发布中途 → user 已提交、dispatch 未发布
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
 
     // target-local：dispatch 未发布不影响 self 副本的消费
@@ -791,7 +817,7 @@ describe('target recovery 占有证据（Phase 1916 Step C：RACE-SKILL-RECOVERY
     let crashed = false;
     return (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(claimBaseDir())) {
+      if (path.resolve(baseDir) === path.resolve(claimParentDir())) {
         const origWrite = real.writeAtomicSync.bind(real);
         real.writeAtomicSync = (p: string, content: string) => {
           if (!crashed && p.endsWith('.myskill.installing') && content.includes('"state": "publishing"')) {
@@ -1000,7 +1026,7 @@ describe('committing absent 目标身份（Phase 1916 Step C follow-up：RACE-SK
   function crashAfterCommitFactory(): (baseDir: string) => FileSystem {
     return (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(claimBaseDir())) {
+      if (path.resolve(baseDir) === path.resolve(claimParentDir())) {
         const origWrite = real.writeAtomicSync.bind(real);
         real.writeAtomicSync = (p: string, content: string) => {
           if (p.endsWith('.myskill.installing') && content.includes('"state": "published"')) {
@@ -1145,7 +1171,7 @@ describe('source snapshot 生命周期清理（Phase 1916 Step D：HYGIENE-SKILL
     let crashed = false;
     const crashingFactory = (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(claimBaseDir())) {
+      if (path.resolve(baseDir) === path.resolve(claimParentDir())) {
         const origDelete = real.deleteSync.bind(real);
         real.deleteSync = (p: string) => {
           if (!crashed && p.endsWith('.myskill.installing')) {
@@ -1207,7 +1233,7 @@ describe('source snapshot 生命周期清理（Phase 1916 Step D：HYGIENE-SKILL
     const src = makeSkillSource('a', 'v1');
     // 崩溃：dispatch 版本发布中途 → claim + 被引用快照残留
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
     expect(skillDirSnapshots()).toHaveLength(1); // 被 intent 引用的快照在场
 
@@ -1288,11 +1314,11 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     const injected = new Error('simulated proof delete EACCES');
     const audit = { write: vi.fn() };
 
-    await expect(skillInstallUserCommand(
+    expectOwnerCause(await skillInstallUserCommand(
       { fsFactory: failProofFactory('delete', injected) },
       src,
       { audit: audit as never },
-    )).rejects.toMatchObject({ cause: injected });
+    ).then(() => undefined, (error: unknown) => error), injected);
 
     const pending = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(pending.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);
@@ -1315,16 +1341,16 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     killHolder();
 
     let dispatchImports = 0;
-    const noRepublishFactory: typeof createSkillVersions = async (opts) => {
-      const real = await createSkillVersions(opts);
+    wrapSkillVersions((real) => {
       const original = real.importSkill.bind(real);
-      real.importSkill = async (input) => {
-        dispatchImports++;
-        return original(input);
-      };
-      return real;
-    };
-    await skillInstallUserCommand(deps, src, { createSkillVersions: noRepublishFactory });
+      return withVersions(real, {
+        importSkill: async (input) => {
+          dispatchImports++;
+          return original(input);
+        },
+      });
+    });
+    await skillInstallUserCommand(deps, src);
 
     expect(dispatchImports).toBe(0);
     expect(fs.readFileSync(path.join(userSkillDir(), 'SKILL.md'))).toEqual(userBefore);
@@ -1341,9 +1367,9 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     killHolder();
 
     const readFailure = new Error('simulated proof read EIO');
-    await expect(skillInstallUserCommand(
+    expectOwnerCause(await skillInstallUserCommand(
       { fsFactory: failProofFactory('read', readFailure) }, src,
-    )).rejects.toMatchObject({ cause: readFailure });
+    ).then(() => undefined, (error: unknown) => error), readFailure);
     expect(fs.existsSync(claimPath())).toBe(true);
     expect(fs.existsSync(proofAbs())).toBe(true);
     expect(readVersion(userSkillDir())).toBe('# myskill v1\n');
@@ -1358,16 +1384,16 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
   it('mixed 中断恢复：先补齐未发布目标，再统一清理；失败时不释放全 published claim', async () => {
     const src = makeSkillSource('a', 'v1');
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashDispatchPublish() }),
+      installWithDispatchCrash(deps, src),
     ).rejects.toThrow(/simulated crash/);
     expect(readVersion(userSkillDir())).toBe('# myskill v1\n');
     expect(fs.existsSync(proofAbs())).toBe(true);
     killHolder();
 
     const injected = new Error('mixed recovery proof delete failure');
-    await expect(skillInstallUserCommand(
+    expectOwnerCause(await skillInstallUserCommand(
       { fsFactory: failProofFactory('delete', injected) }, src,
-    )).rejects.toMatchObject({ cause: injected });
+    ).then(() => undefined, (error: unknown) => error), injected);
 
     const pending = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(pending.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);
@@ -1438,7 +1464,7 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
           return originalDelete(p);
         };
       }
-      if (path.resolve(baseDir) === path.resolve(claimBaseDir())) {
+      if (path.resolve(baseDir) === path.resolve(claimParentDir())) {
         const originalDelete = real.deleteSync.bind(real);
         real.deleteSync = (p: string) => {
           if (!claimReleaseFailed && p.endsWith('.myskill.installing')) {
@@ -1486,15 +1512,12 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     killHolder(clawClaim);
 
     let exportSpy: ReturnType<typeof vi.fn> | undefined;
-    const recoveryVersions: typeof createSkillVersions = async (opts) => {
-      const real = await createSkillVersions(opts);
+    wrapSkillVersions((real) => {
       exportSpy = vi.fn(real.exportSkillVersion.bind(real));
-      real.exportSkillVersion = exportSpy;
-      return real;
-    };
+      return withVersions(real, { exportSkillVersion: exportSpy });
+    });
     const audit = { write: vi.fn() };
     await skillInstallClawCommand(deps, 'bob', 'myskill', {
-      createSkillVersions: recoveryVersions,
       audit: audit as never,
     });
 

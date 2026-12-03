@@ -21,6 +21,7 @@ import { sha256Hex } from '../../src/foundation/node-utils/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { makeAudit } from '../helpers/audit.js';
+import { wrapSkillVersions, withVersions } from '../helpers/skill-install-versions.js';
 
 let testDir: string;
 let originalRoot: string | undefined;
@@ -144,38 +145,25 @@ describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）
     // 在导出固定 commit 的窗口内并发发布 v2（导出参数必须仍是 begin 选定的 v1）
     let publishedV2 = false;
     const exportedVersions: string[] = [];
-    const racingFactory: typeof createSkillVersions = async (opts) => {
-      const real = await createSkillVersions(opts);
-      return {
-        readPublished: real.readPublished.bind(real),
-        loadPublished: real.loadPublished.bind(real),
-        formatPublishedForContext: real.formatPublishedForContext.bind(real),
-        importSkill: real.importSkill.bind(real),
-        beginEdit: real.beginEdit.bind(real),
-        submitEdit: real.submitEdit.bind(real),
-        retryEdit: real.retryEdit.bind(real),
-        cancelEdit: real.cancelEdit.bind(real),
-        editStatus: real.editStatus.bind(real),
-        editHistory: real.editHistory.bind(real),
-        exportSkillVersion: async (input: { name: string; version: string; destination: string }) => {
-          exportedVersions.push(input.version);
-          if (!publishedV2) {
-            publishedV2 = true;
-            const srcV2 = makeSkillSource('b', 'v2');
-            const result = await real.importSkill({
-              name: 'myskill',
-              source: srcV2,
-              operationId: 'test-concurrent-v2',
-              basis: { actor: 'user-install', reason: 'concurrent v2 publish', sourceRefs: [srcV2] },
-            });
-            expect(result.kind).toBe('published');
-          }
-          return real.exportSkillVersion(input);
-        },
-      };
-    };
+    wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input: { name: string; version: string; destination: string }) => {
+        exportedVersions.push(input.version);
+        if (!publishedV2) {
+          publishedV2 = true;
+          const srcV2 = makeSkillSource('b', 'v2');
+          const result = await real.importSkill({
+            name: 'myskill',
+            source: srcV2,
+            operationId: 'test-concurrent-v2',
+            basis: { actor: 'user-install', reason: 'concurrent v2 publish', sourceRefs: [srcV2] },
+          });
+          expect(result.kind).toBe('published');
+        }
+        return real.exportSkillVersion(input);
+      },
+    }));
 
-    await skillInstallClawCommand(deps, 'bob', 'myskill', { createSkillVersions: racingFactory });
+    await skillInstallClawCommand(deps, 'bob', 'myskill');
 
     // 导出用的就是 begin 选定的 v1 commit；安装结果是 v1 完整字节
     expect(exportedVersions).toEqual([v1]);
@@ -192,30 +180,17 @@ describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）
 
     // 崩溃：claim（含 sourceVersion）已持久化、首次导出失败
     let crashed = false;
-    const crashExportFactory: typeof createSkillVersions = async (opts) => {
-      const real = await createSkillVersions(opts);
-      return {
-        readPublished: real.readPublished.bind(real),
-        loadPublished: real.loadPublished.bind(real),
-        formatPublishedForContext: real.formatPublishedForContext.bind(real),
-        importSkill: real.importSkill.bind(real),
-        beginEdit: real.beginEdit.bind(real),
-        submitEdit: real.submitEdit.bind(real),
-        retryEdit: real.retryEdit.bind(real),
-        cancelEdit: real.cancelEdit.bind(real),
-        editStatus: real.editStatus.bind(real),
-        editHistory: real.editHistory.bind(real),
-        exportSkillVersion: async (input: { name: string; version: string; destination: string }) => {
-          if (!crashed) {
-            crashed = true;
-            throw new Error('simulated crash at pinned source export');
-          }
-          return real.exportSkillVersion(input);
-        },
-      };
-    };
+    wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input: { name: string; version: string; destination: string }) => {
+        if (!crashed) {
+          crashed = true;
+          throw new Error('simulated crash at pinned source export');
+        }
+        return real.exportSkillVersion(input);
+      },
+    }));
     await expect(
-      skillInstallClawCommand(deps, 'bob', 'myskill', { createSkillVersions: crashExportFactory }),
+      skillInstallClawCommand(deps, 'bob', 'myskill'),
     ).rejects.toThrow(/pinned source version .* cannot be exported/);
 
     // durable intent：pinning 先于第一次复制持久化（schema 3 + sourceVersion，manifest 待补）
@@ -239,11 +214,11 @@ describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）
     makeClaw('bob');
 
     // 崩溃：快照已物化 + manifest 已登记，首个目标 publishing 登记时中断
-    const clawDir = path.join(testDir, '.chestnut', 'claws', 'bob');
+    // Phase 2304 Step C：池→副本 claim 由 target skills 根绑定（相对 claim = .name.installing）。
     let crashed = false;
     const crashFactory = (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(clawDir)) {
+      if (path.resolve(baseDir) === path.resolve(clawSkillsParent('bob'))) {
         const origWrite = real.writeAtomicSync.bind(real);
         real.writeAtomicSync = (p: string, content: string) => {
           if (!crashed && p.endsWith('.myskill.installing') && content.includes('"state": "publishing"')) {

@@ -32,6 +32,7 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../helpers/audit.js';
 import { userCliEnv } from '../helpers/user-cli-env.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { wrapSkillVersions, withVersions } from '../helpers/skill-install-versions.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
@@ -193,13 +194,10 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
 
     const src = makeSkillSource('a', 'origin', 'v1');
     let factoryCalls = 0;
-    const countingFactory: typeof createSkillVersions = async (opts) => {
-      factoryCalls++;
-      return createSkillVersions(opts);
-    };
+    wrapSkillVersions((real) => { factoryCalls++; return real; });
 
     // Phase 1929 Step E：版本服务构造前就拒绝——factory 零调用
-    await expect(skillInstallUserCommand(deps, src, { createSkillVersions: countingFactory }))
+    await expect(skillInstallUserCommand(deps, src))
       .rejects.toThrow(/legacy workspace skills target/);
     expect(factoryCalls).toBe(0);
 
@@ -210,7 +208,7 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     expect(fsSync.existsSync(motionSkillDir())).toBe(false);
 
     // 同进程第二次尝试：仍是布局错误而非 in-progress（从未接管，pid 不被改写）
-    await expect(skillInstallUserCommand(deps, src, { createSkillVersions: countingFactory }))
+    await expect(skillInstallUserCommand(deps, src))
       .rejects.toThrow(/legacy workspace skills target/);
     expect(factoryCalls).toBe(0);
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe(claimBytes);
@@ -222,11 +220,8 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
 
     const src = makeSkillSource('a', 'origin', 'v1');
     let factoryCalls = 0;
-    const countingFactory: typeof createSkillVersions = async (opts) => {
-      factoryCalls++;
-      return createSkillVersions(opts);
-    };
-    await expect(skillInstallUserCommand(deps, src, { createSkillVersions: countingFactory }))
+    wrapSkillVersions((real) => { factoryCalls++; return real; });
+    await expect(skillInstallUserCommand(deps, src))
       .rejects.toThrow(/malformed/);
     expect(factoryCalls).toBe(0);
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe('{corrupted');
@@ -250,11 +245,8 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
 
     const src = makeSkillSource('a', 'origin', 'v1');
     let factoryCalls = 0;
-    const countingFactory: typeof createSkillVersions = async (opts) => {
-      factoryCalls++;
-      return createSkillVersions(opts);
-    };
-    await expect(skillInstallUserCommand(deps, src, { createSkillVersions: countingFactory }))
+    wrapSkillVersions((real) => { factoryCalls++; return real; });
+    await expect(skillInstallUserCommand(deps, src))
       .rejects.toThrow(/unsupported schema version/);
     expect(factoryCalls).toBe(0);
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe(claimBytes);
@@ -281,10 +273,10 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     let probeReads = 0;
     const raceFactory = (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
-      if (path.resolve(baseDir) === path.resolve(tmpDir, '.chestnut')) {
+      if (path.resolve(baseDir) === path.resolve(claimParent())) {
         const origRead = real.readSync.bind(real);
         real.readSync = (p: string) => {
-          if (p === path.join('skill-install', 'local', '.myskill.installing') && probeReads === 0) {
+          if (p === '.myskill.installing' && probeReads === 0) {
             probeReads++;
             const err = new Error('simulated pre-check absent') as NodeJS.ErrnoException;
             err.code = 'ENOENT';
@@ -297,13 +289,10 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     };
 
     let factoryCalls = 0;
-    const countingFactory: typeof createSkillVersions = async (opts) => {
-      factoryCalls++;
-      return createSkillVersions(opts);
-    };
+    wrapSkillVersions((real) => { factoryCalls++; return real; });
     const src = makeSkillSource('a', 'origin', 'v1');
     await expect(
-      skillInstallUserCommand({ fsFactory: raceFactory }, src, { createSkillVersions: countingFactory }),
+      skillInstallUserCommand({ fsFactory: raceFactory }, src),
     ).rejects.toThrow(/legacy workspace skills target/);
     // 竞态路径不谎称 factory 零调用；但旧 claim 必须零改写、无接管
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe(claimBytes);
@@ -313,18 +302,14 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
   it('本 phase 的 Motion 布局中断 intent（schema 4）：正常恢复完成两目标', async () => {
     const src = makeSkillSource('a', 'origin', 'v1');
     // 崩溃：dispatch 发布中途（Motion 已 published、dispatch=publishing）
-    const crashFactory: typeof createSkillVersions = async (opts) => {
-      const real = await createSkillVersions(opts);
-      return {
-        readPublished: real.readPublished.bind(real),
-        loadPublished: real.loadPublished.bind(real),
-        formatPublishedForContext: real.formatPublishedForContext.bind(real),
-        importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
-      };
-    };
+    // spy 只覆盖本次命令，恢复调用回真实版本服务。
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
+    }));
     await expect(
-      skillInstallUserCommand(deps, src, { createSkillVersions: crashFactory }),
+      skillInstallUserCommand(deps, src),
     ).rejects.toThrow(/simulated crash/);
+    crashSpy.mockRestore();
 
     // 部分提交事实显式保留：Motion 副本已提交、池未发布、claim 留证；不伪造成功输出
     expect(fsSync.readFileSync(path.join(motionSkillDir(), 'SKILL.md'), 'utf-8')).toContain('# myskill v1');

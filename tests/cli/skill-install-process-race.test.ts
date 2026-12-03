@@ -275,7 +275,7 @@ describe('Step B：同名本地安装跨进程竞争（真实 handler 子进程 
       instanceParent: tmpDir, barrierDir,
       intercepts: [{
         stage: 'claim-acquired', op: 'writeExclusiveSync',
-        baseDirSuffix: '.chestnut', rel: path.join('skill-install', 'local', `.${SKILL_NAME}.installing`),
+        baseDirSuffix: path.join('.chestnut', 'skill-install', 'local'), rel: `.${SKILL_NAME}.installing`,
         when: 'post',
       }],
     });
@@ -357,7 +357,7 @@ function targetGate(stage: string, when: 'pre' | 'post'): InterceptSpec {
 /** 池→Motion 的 target-local claim 写（版本选择在 claim 前完成，此事件 = 版本已固定）。 */
 const POOL_CLAIM_GATE: InterceptSpec = {
   stage: 'claim-acquired', op: 'writeExclusiveSync',
-  baseDirSuffix: path.join('.chestnut', 'motion'), rel: path.join('skills', `.${SKILL_NAME}.installing`),
+  baseDirSuffix: path.join('.chestnut', 'motion', 'skills'), rel: `.${SKILL_NAME}.installing`,
   when: 'post',
 };
 
