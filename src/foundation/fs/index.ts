@@ -25,5 +25,9 @@ export { IGNORE_PATTERN, classifyDirFsyncError, stat as statAbsolute, statSync a
 // Byte-faithful recursive directory copy (absolute paths, Phase 1919 Step B)
 export { copyDirAbsolute } from './copy-dir.js';
 
+// Text directory copy with per-write durability confirmation (Phase 2304 Step B)
+export { copyDirectoryConfirmed, CopyDirDurabilityError } from './copy-directory-confirmed.js';
+export type { CopyStats } from './copy-directory-confirmed.js';
+
 // Host home directory resolution (Phase 2073 Step B)
 export { getHostHomeDirectory } from './host-home.js';
