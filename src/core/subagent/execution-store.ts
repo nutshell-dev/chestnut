@@ -291,6 +291,29 @@ export class SubagentExecutionStore {
 
   get inputPath(): string { return path.join(this.executionDir, 'input.json'); }
 
+  /** Phase 2302: owner record paths used by the stop-request protocol. */
+  attemptDirPath(ordinal: number): string { return this.attemptDir(ordinal); }
+
+  outcomeRecordPath(ordinal: number): string { return this.outcomePath(ordinal); }
+
+  stopRequestsDir(ordinal: number): string { return path.join(this.attemptDir(ordinal), 'stop-requests'); }
+
+  stopRequestPath(ordinal: number, requestId: string): string {
+    return path.join(this.stopRequestsDir(ordinal), `${requestId}.json`);
+  }
+
+  stopAcknowledgementsDir(ordinal: number): string {
+    return path.join(this.attemptDir(ordinal), 'stop-acknowledgements');
+  }
+
+  stopAcknowledgementPath(ordinal: number, requestId: string): string {
+    return path.join(this.stopAcknowledgementsDir(ordinal), `${requestId}.json`);
+  }
+
+  stopRequestConflictsDir(ordinal: number): string {
+    return path.join(this.attemptDir(ordinal), 'stop-request-conflicts');
+  }
+
   exists(recordPath: string): Promise<boolean> { return this.fs.exists(recordPath); }
   private get attemptsDir(): string { return path.join(this.executionDir, 'attempts'); }
   private attemptDir(ordinal: number): string { return path.join(this.attemptsDir, String(ordinal)); }

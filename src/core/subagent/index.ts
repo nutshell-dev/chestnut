@@ -67,6 +67,19 @@ export type {
 
 // Phase 2248 C/D: persistent admission, observation and self-owned execution.
 export { createSubagentRunner, SubagentExecutionReference, SubagentRunnerImpl } from './execution-reference.js';
+export {
+  querySubagentStopRequest,
+  readStopAcknowledgement,
+  readStopRequestDocument,
+  requestDigestOf,
+  stopAcknowledgementSchema,
+  stopRequestMatchesClaim,
+  stopRequestSchema,
+  submitSubagentStopRequest,
+  STOP_ACKNOWLEDGEMENT_DIR,
+  STOP_REQUEST_DIR,
+} from './stop-request.js';
+export type { StopAcknowledgementDocument, StopRequestDocument } from './stop-request.js';
 export { createSubagentExecutionRunner, SubagentExecutionRunner } from './execution-runner.js';
 export type {
   SubagentAttempt,
@@ -108,6 +121,14 @@ export type {
   SubagentSettlementInput,
   SubagentStartRequest,
   SubagentStopReceipt,
+  SubagentStopObservation,
+  SubagentStopObservationState,
+  SubagentStopQuery,
+  SubagentStopRequest,
+  SubagentStopRequestFact,
+  SubagentStopAcknowledgementFact,
+  SubagentStopDurability,
+  SubagentStopBlockedReason,
   SubagentTransition,
 } from './execution-types.js';
 

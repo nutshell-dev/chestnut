@@ -18,6 +18,10 @@ import {
   type SubagentClaimResult,
   type SubagentTransitionResult,
 } from './execution-store.js';
+import {
+  querySubagentStopRequest,
+  submitSubagentStopRequest,
+} from './stop-request.js';
 import type {
   SubagentExecutionIdentity,
   SubagentExecutionLocation,
@@ -35,6 +39,9 @@ import type {
   SubagentStartRequest,
   SubagentResumeRequest,
   SubagentStopReceipt,
+  SubagentStopObservation,
+  SubagentStopQuery,
+  SubagentStopRequest,
   SubagentTransition,
 } from './execution-types.js';
 
@@ -378,8 +385,31 @@ export class SubagentRunnerImpl implements SubagentRunner {
     return ref;
   }
 
-  async inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness> {
-    const normalized = normalizeQuery(query);
+  requestStop(request: SubagentStopRequest): Promise<SubagentStopObservation> {
+    const location = normalizeSubagentLocation(request.identity);
+    return this.serialize(location, () => submitSubagentStopRequest({
+      fs: this.options.fs,
+      store: this.store(location),
+      now: this.options.now ?? Date.now,
+      audit: (event, ...columns) => this.options.auditWriter?.write(event, ...columns),
+    }, this.options.boundAccess, request));
+  }
+
+  queryStop(query: SubagentStopQuery): Promise<SubagentStopObservation> {
+    const normalized = normalizeQuery({
+      runId: query.identity.runId,
+      resultDir: query.identity.resultDir,
+      attemptId: query.identity.attemptId,
+    });
+    return querySubagentStopRequest({
+      fs: this.options.fs,
+      store: this.store(normalized.location),
+      now: this.options.now ?? Date.now,
+      audit: (event, ...columns) => this.options.auditWriter?.write(event, ...columns),
+    }, { identity: { ...normalized.location, attemptId: query.identity.attemptId }, requestId: query.requestId });
+  }
+
+  async inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness> {    const normalized = normalizeQuery(query);
     const boundAccess = this.options.boundAccess;
     if (!boundAccess) {
       return { kind: 'unavailable', reason: 'fixed SubAgent access capability is unavailable' };

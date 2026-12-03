@@ -35,6 +35,9 @@ import type {
   SubagentSettlementInput,
   SubagentStartRequest,
   SubagentExecutionQuery,
+  SubagentStopObservation,
+  SubagentStopQuery,
+  SubagentStopRequest,
 } from './execution-types.js';
 
 const { ExternalAbortError, isAbortError } = llmProviderAbort;
@@ -136,6 +139,14 @@ export class SubagentExecutionRunner implements SubagentRunner {
 
   inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness> {
     return this.runner.inspectRecoveryReadiness(query);
+  }
+
+  requestStop(request: SubagentStopRequest): Promise<SubagentStopObservation> {
+    return this.runner.requestStop(request);
+  }
+
+  queryStop(query: SubagentStopQuery): Promise<SubagentStopObservation> {
+    return this.runner.queryStop(query);
   }
 
   private own(
