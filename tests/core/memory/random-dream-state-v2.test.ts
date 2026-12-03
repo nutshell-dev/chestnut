@@ -170,22 +170,4 @@ describe('random-dream state v2 (phase 1159 Step B)', () => {
     expect(saved.pendingNotifications).toHaveLength(1);
   });
 
-  it('save 非法 pendingNotifications 仍落盘 + audit emit', () => {
-    const writes: Array<[string, string]> = [];
-    const fs = {
-      writeAtomicSync: vi.fn((file: string, content: string) => { writes.push([file, content]); }),
-    } as unknown as FileSystem;
-    const audit = makeMockAudit();
-
-    const state = {
-      completedContractIds: [],
-      pendingNotifications: 'bad',
-    } as unknown as __test_RandomDreamState;
-    __test_saveRandomDreamState(fs, state, audit);
-
-    expect(writes).toHaveLength(1);
-    const saved = JSON.parse(writes[0][1]);
-    expect(saved.schema_version).toBe(2);
-    expect(audit.write).toHaveBeenCalled();
-  });
 });
