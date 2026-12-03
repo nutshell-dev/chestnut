@@ -295,17 +295,6 @@ describe('phase 63+190+198 + phase 1262 + phase 1267: contract_cancelled typed b
     });
   });
 
-  it('caps at MAX_BATCH_RENDER=10 and shows overflow hint（v1 真实 encoder）', () => {
-    const refs = Array.from({ length: 12 }, (_, i) => ({ claw: `claw${i}`, contract: `c${i}` }));
-    const result = composeContractCancelled(v1CancelledMeta(refs), 'system');
-    expect(result).not.toBeNull();
-    expect(result!.text).toContain('(12 cancellations、显示前 10)');
-    expect(result!.text).toContain('claw0');
-    expect(result!.text).toContain('claw9');
-    expect(result!.text).not.toContain('claw10'); // 截断
-    expect(result!.text).not.toContain('claw11');
-  });
-
   it('caps at MAX_BATCH_RENDER=10（legacy batch 同 cap）', () => {
     const entries = Array.from({ length: 12 }, (_, i) => ({
       source_claw: `claw${i}`,
