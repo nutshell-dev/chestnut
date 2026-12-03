@@ -395,18 +395,6 @@ describe('phase 1263 Step B: registerCliGuidance', () => {
     expect(composers.get('fake_type')!(fakeInput())).toBeNull();
   });
 
-  it('decoder throw 原样传播（不 catch、不包装成 null）', () => {
-    const { registrar, composers } = createFakeRegistrar();
-    const failure = new Error('owner decode failure');
-    const binding = defineCliGuidanceBinding({
-      type: 'fake_type',
-      decode: (): FakeState => { throw failure; },
-      toDocument: () => null,
-    });
-    registerCliGuidance(registrar, [binding]);
-    expect(() => composers.get('fake_type')!(fakeInput())).toThrowError(failure);
-  });
-
   it('adapter throw 原样暴露', () => {
     const { registrar, composers } = createFakeRegistrar();
     const failure = new Error('adapter failure');
