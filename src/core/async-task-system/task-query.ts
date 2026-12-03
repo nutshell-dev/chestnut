@@ -88,6 +88,9 @@ import {
   type DeliveryAttemptsRead,
 } from './delivery-attempt-store.js';
 import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
+import { readCancelIntent } from './cancel-intent.js';
+import { readCancelTarget } from './cancel-target.js';
+import { readLatestCancellationObservation } from './cancellation-recovery.js';
 
 export type TaskCompletionDeliveryState =
   | 'foreground'
@@ -164,6 +167,18 @@ export type TaskCompletionResultState =
   | 'unknown'
   | 'not_found';
 
+export type TaskCancellationState = 'requested' | 'applied' | 'unconfirmed' | 'settled';
+
+/** Phase 2302 Step E: read-only projection of ATS-owned cancellation facts. */
+export interface TaskCancellationView {
+  readonly state: TaskCancellationState;
+  readonly requestId?: string;
+  readonly attemptId?: string;
+  readonly reason?: string;
+  readonly nextAttemptAt?: string;
+  readonly evidence?: unknown;
+}
+
 export interface TaskCompletionView {
   readonly taskId: string;
   readonly found: boolean;
@@ -182,6 +197,7 @@ export interface TaskCompletionView {
   readonly latestErrors: readonly unknown[];
   readonly history: readonly TaskCompletionHistoryEntry[];
   readonly evidence?: unknown;
+  readonly cancellation?: TaskCancellationView;
 }
 
 export interface TaskCompletionListError {
@@ -257,6 +273,7 @@ interface DeliveryEvidence {
   readonly latestErrors: readonly unknown[];
   readonly history: readonly TaskCompletionHistoryEntry[];
   readonly evidence?: unknown;
+  readonly cancellation?: TaskCancellationView;
 }
 
 async function buildCompletionContent(
@@ -515,6 +532,92 @@ export async function resolveFullTaskIdForQuery(
   return taskId;
 }
 
+/**
+ * Project cancellation only from ATS-owned intent/target/observation/completion.
+ * No intent means the field is omitted; corrupt/unreadable records remain an
+ * explicit unconfirmed observation, never "no cancellation".
+ */
+async function projectCancellation(fs: FileSystem, taskId: string): Promise<TaskCancellationView | undefined> {
+  let intent;
+  try {
+    intent = await readCancelIntent(fs, taskId);
+  } catch (error) {
+    return {
+      state: 'unconfirmed',
+      reason: 'cancel_intent_unreadable',
+      evidence: { kind: 'cancel_intent_unreadable', error: formatErr(error) },
+    };
+  }
+  if (intent === undefined) return undefined;
+
+  let record;
+  try {
+    record = await readTaskCompletionRecord(fs, taskId);
+  } catch (error) {
+    return {
+      state: 'unconfirmed',
+      reason: 'completion_authority_unreadable',
+      evidence: { kind: 'completion_authority_unreadable', error: formatErr(error) },
+    };
+  }
+  const target = await readCancelTarget(fs, taskId);
+  const latest = await readLatestCancellationObservation(fs, taskId);
+  const base = {
+    ...(target.kind === 'ok' ? { requestId: target.target.requestId, attemptId: target.target.identity.attemptId } : {}),
+    reason: 'caller_requested',
+  };
+  if (record !== undefined) {
+    return {
+      state: 'settled',
+      ...base,
+      evidence: { kind: 'completion_authority', terminal: record.terminal, disposition: record.disposition },
+    };
+  }
+  if (latest.kind === 'unknown') {
+    return {
+      state: 'unconfirmed',
+      ...base,
+      reason: latest.reason,
+      evidence: { kind: 'cancellation_observation_unknown', path: latest.path, reason: latest.reason },
+    };
+  }
+  if (latest.kind === 'ok') {
+    const observation = latest.record;
+    const state: TaskCancellationState = observation.state === 'settled'
+      ? 'settled'
+      : observation.state === 'applied'
+        ? 'applied'
+        : observation.state === 'requested'
+          ? 'requested'
+          : 'unconfirmed';
+    return {
+      state,
+      ...(observation.requestId !== undefined ? { requestId: observation.requestId } : base.requestId !== undefined ? { requestId: base.requestId } : {}),
+      ...(observation.attemptId !== undefined ? { attemptId: observation.attemptId } : base.attemptId !== undefined ? { attemptId: base.attemptId } : {}),
+      reason: observation.reason ?? 'caller_requested',
+      ...(observation.nextAtMs !== undefined ? { nextAttemptAt: new Date(observation.nextAtMs).toISOString() } : {}),
+      evidence: {
+        kind: 'cancellation_observation',
+        path: latest.path,
+        state: observation.state,
+        ...(observation.evidence !== undefined ? { evidence: observation.evidence } : {}),
+      },
+    };
+  }
+  if (target.kind === 'corrupt') {
+    return {
+      state: 'unconfirmed',
+      reason: 'cancel_target_unreadable',
+      evidence: { kind: 'cancel_target_unreadable', path: target.path, reason: target.reason },
+    };
+  }
+  return {
+    state: 'requested',
+    ...base,
+    evidence: { kind: 'cancel_intent_only', sourceQueue: intent.sourceQueue, requestedAt: intent.requestedAt },
+  };
+}
+
 function viewFromRead(taskId: string, read: TaskCompletionRead): TaskCompletionView {
   if (read.kind === 'not_found') {
     return {
@@ -579,7 +682,9 @@ export async function queryTaskCompletion(
 ): Promise<TaskCompletionView> {
   const taskId = await resolveFullTaskIdForQuery(fs, requestedId);
   const read = await createTaskCompletionReader(fs).read(taskId);
-  return viewFromRead(taskId, read);
+  const view = viewFromRead(taskId, read);
+  const cancellation = await projectCancellation(fs, taskId);
+  return cancellation === undefined ? view : { ...view, cancellation };
 }
 
 /**

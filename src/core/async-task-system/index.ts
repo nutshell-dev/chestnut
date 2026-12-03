@@ -175,6 +175,8 @@ export type {
   TaskCompletionResultState,
   TaskCompletionAttemptView,
   TaskCompletionHistoryEntry,
+  TaskCancellationView,
+  TaskCancellationState,
 } from './task-query.js';
 // phase 1879 Step C: task result 目录存在性查询（results 命名空间布局归 owner）
 export { resolveTaskResultDir } from './task-query.js';
