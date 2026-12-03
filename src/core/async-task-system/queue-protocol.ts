@@ -28,14 +28,14 @@ import { confirmExistingRecordDurability, requireDurableRecordWrite } from './ex
 export const TASKS_QUEUES_PROTOCOL_FILE = 'tasks/queues/protocol.json' as const;
 
 /** Versions this build knows how to produce/consume across the phase. */
-export type QueueProtocolVersion = 1 | 2;
+export type QueueProtocolVersion = 1 | 2 | 3;
 
 /**
  * Current supported version. R1 raises this to 2 after the fixed production
  * writers/readers switch; a durable version-2 marker is written before the first
  * v2 task/envelope/migration record.
  */
-export const QUEUE_PROTOCOL_SUPPORTED_VERSION: QueueProtocolVersion = 2;
+export const QUEUE_PROTOCOL_SUPPORTED_VERSION: QueueProtocolVersion = 3;
 
 /** A queue marker exists but declares a version newer than this build. */
 export class QueueProtocolUnsupportedError extends Error {
@@ -148,7 +148,7 @@ export async function assertQueueProtocol(
  */
 export async function activateQueueProtocol(
   fs: Pick<FileSystem, 'read' | 'writeAtomic' | 'ensureDir' | 'syncSync'>,
-  version: QueueProtocolVersion = 2,
+  version: QueueProtocolVersion = 3,
   protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
 ): Promise<void> {
   const current = await readQueueProtocol(fs, protocolPath);
@@ -165,13 +165,13 @@ export async function activateQueueProtocol(
   confirmExistingRecordDurability(fs as FileSystem, { kind: 'result_envelope', path: protocolPath });
 }
 
-/** Activation must be exactly at/above v2 before migration writes new data. */
+/** Activation must be at/above v3 before R2A completion submissions are written. */
 export async function requireActivatedQueueProtocol(
   fs: Pick<FileSystem, 'read'>,
   protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
 ): Promise<void> {
   const current = await readQueueProtocol(fs, protocolPath);
-  if (current.version < 2) {
-    throw new QueueProtocolUnavailableError(protocolPath, 'corrupt', `queue protocol is ${current.version}; v2 data requires an activated version 2 marker`);
+  if (current.version < 3) {
+    throw new QueueProtocolUnavailableError(protocolPath, 'corrupt', `queue protocol is ${current.version}; completion submissions require an activated version 3 marker`);
   }
 }

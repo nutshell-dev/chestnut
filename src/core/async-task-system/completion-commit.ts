@@ -123,6 +123,11 @@ export interface TaskCompletionCommitter {
     finalResult: TaskCompletionResult,
     options: TaskCompletionCommitOptions,
   ): Promise<CompletionCommitReceipt>;
+  /** Step R2A: commit an already validated, fixed candidate under the caller's lock. */
+  commitPreparedLocked(
+    task: SubAgentTask | ToolTask,
+    record: TaskCompletionRecord,
+  ): Promise<CompletionCommitReceipt>;
 }
 
 interface LocatedTask {
@@ -252,12 +257,23 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
       return queue.run(String(task.id), () => commitLocked(task, finalResult, options));
     },
     commitTaskCompletionLocked: commitLocked,
+    commitPreparedLocked: (task, record) => commitLocked(task, {
+      content: record.result.content,
+      isError: record.result.is_error,
+      ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+      ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}),
+    }, {
+      terminal: record.terminal,
+      disposition: record.disposition,
+      delivery: record.delivery,
+    }, record),
   };
 
   async function commitLocked(
     task: SubAgentTask | ToolTask,
     finalResult: TaskCompletionResult,
     options: TaskCompletionCommitOptions,
+    preparedRecord?: TaskCompletionRecord,
   ): Promise<CompletionCommitReceipt> {
       const taskId = readFullTaskId(String(task.id));
       if (taskId === undefined) {
@@ -289,7 +305,9 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
       }
 
       {
-        const built = buildRecord(taskId, finalResult, options, now());
+        const built = preparedRecord !== undefined
+          ? { ok: true as const, record: preparedRecord }
+          : buildRecord(taskId, finalResult, options, now());
         if (!built.ok) {
           const located = await locateTask(fs, taskId);
           const candidatePath = await persistTaskCompletionCandidate(fs, taskId, 'invalid', {

@@ -100,14 +100,14 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${ID}.json`))).toBe(false);
   });
 
-  it('persists version 2 durably/idempotently and the rollback baseline then rejects it', async () => {
-    await activateQueueProtocol(nodeFs, 2);
-    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+  it('persists version 3 durably/idempotently and the rollback baseline then rejects it', async () => {
+    await activateQueueProtocol(nodeFs, 3);
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 3, source: 'file' });
     const bytes = fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8');
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     expect(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8')).toBe(bytes);
     await expect(assertQueueProtocol(nodeFs, 1)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
-    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(2);
+    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(3);
   });
 
   it('migrates an active v1 envelope after activation with backup hashes and no resend', async () => {
@@ -115,7 +115,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     seedV1({ content: 'legacy processed', is_error: false, metadata: { k: 'v' } });
     const taskBytes = fs.readFileSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR, `${ID}.json`), 'utf8');
     const envelopeBytes = fs.readFileSync(path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, ID, RESULT_ENVELOPE_FILE), 'utf8');
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
 
     const result = await migrateLegacyTaskToV2({ fs: nodeFs, now: () => '2026-12-02T03:00:00.000Z' }, { task: task({ terminalState: 'done' }) });
     expect(result.kind).toBe('migrated');
@@ -143,7 +143,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
   it('is idempotent across a restart and does not duplicate backups or v2 writes', async () => {
     seedActive();
     seedV1();
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const first = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: task({ terminalState: 'done' }) });
     if (first.kind !== 'migrated') throw new Error('unexpected first');
     const v2Path = path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, ID, RESULT_ENVELOPE_FILE);
@@ -171,7 +171,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     const exit = kind === 'malformed' ? '{broken' : JSON.stringify({ version: 1, taskId: ID,
       completedAt: '2026-12-02T00:00:00.000Z', classification: 'nonzero_exit', exitCode: 7 });
     if (kind !== 'missing') await nodeFs.writeAtomic(exitPath, exit);
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: original });
     if (kind === 'nonzero_exit') {
       expect(result.kind).toBe('migrated');
@@ -191,7 +191,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     const donePath = path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${ID}.json`);
     fs.writeFileSync(donePath, JSON.stringify(task({ terminalState: 'done' })));
     seedV1();
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: task({ terminalState: 'done' }) });
     expect(result).toEqual({ kind: 'historical_terminal', queue: 'done' });
     expect(JSON.parse(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, ID, RESULT_ENVELOPE_FILE), 'utf8')).schema_version).toBe(1);
@@ -200,7 +200,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
 
   it('backs up but does not fabricate a result when an active task has no v1 envelope', async () => {
     seedActive();
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: task() });
     expect(result.kind).toBe('not_migratable');
     if (result.kind !== 'not_migratable') throw new Error('unexpected');
@@ -216,7 +216,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     fs.mkdirSync(dir, { recursive: true });
     const corrupt = '{ not json';
     fs.writeFileSync(path.join(dir, RESULT_ENVELOPE_FILE), corrupt);
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: task() });
     expect(result.kind).toBe('not_migratable');
     expect(fs.readFileSync(path.join(dir, RESULT_ENVELOPE_FILE), 'utf8')).toBe(corrupt);
@@ -228,7 +228,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
   it('imports a failed v1 result as failed/execution_failed', async () => {
     seedActive('pending', { terminalState: 'failed' });
     seedV1({ content: 'legacy failure', is_error: true });
-    await activateQueueProtocol(nodeFs, 2);
+    await activateQueueProtocol(nodeFs, 3);
     const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: task({ terminalState: 'failed' }) });
     expect(result.kind).toBe('migrated');
     if (result.kind !== 'migrated') throw new Error('unexpected');
