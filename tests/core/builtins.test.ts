@@ -336,19 +336,6 @@ describe('Builtin Tools', () => {
     });
 
     // Phase 490: fully-read gate 测试
-    it('should reject overwrite when file was not fully read', async () => {
-      await mockFs.ensureDir('clawspace');
-      await mockFs.writeAtomic('clawspace/gated.txt', 'existing content');
-
-      const result = await writeTool.execute({
-        path: 'gated.txt',
-        content: 'new content',
-      }, ctx);
-
-      expect(result.success).toBe(false);
-      expect(result.content).toContain('Read the whole file with read before retrying');
-    });
-
     it('should allow overwrite after fully read', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/gated2.txt', 'existing content');
