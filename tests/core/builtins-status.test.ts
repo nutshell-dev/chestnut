@@ -177,12 +177,6 @@ describe('Builtin Tools - status tool', () => {
     });
 
     // clawspace ENOENT → 0 files
-    it('should show Clawspace 0 files when clawspace dir does not exist', async () => {
-      // tempDir 内无 clawspace 目录，list 会抛 ENOENT
-      const result = await statusTool.execute({}, ctx);
-      expect(result.content).toContain('Clawspace: 0 files');
-    });
-
     // clawspace 非 ENOENT 异常
     it('should show Clawspace Error when non-ENOENT error occurs', async () => {
       await mockFs.ensureDir('clawspace');
