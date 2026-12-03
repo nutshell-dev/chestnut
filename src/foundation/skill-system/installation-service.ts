@@ -13,6 +13,7 @@
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import { newShortUuid } from '../node-utils/index.js';
 import {
   createSkillVersions,
   type SkillVersionsOptions,
@@ -20,11 +21,14 @@ import {
 import { SkillVersionError, type SkillVersions } from './version-types.js';
 import {
   assertSupportedInstallIntent,
+  emitInstallEvent,
   probeInstallIntentReadonly,
+  projectInstallationDiagnostics,
   runSkillInstall,
   type InstallProtocolContext,
   type RunSkillInstallTarget,
 } from './installation-protocol.js';
+import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import {
   SkillInstallationError,
   type SkillInstallationDiagnostic,
@@ -107,6 +111,34 @@ class SkillInstallationService implements SkillInstallations {
   }
 
   async installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult> {
+    const name = path.basename(input.sourceDirectory);
+    const requestId = newShortUuid();
+    const diagnostics: SkillInstallationDiagnostic[] = [];
+    emitInstallEvent({
+      name,
+      requestId,
+      targets: [],
+      diagnostics,
+      audit: this.opts.audit,
+    }, SKILL_AUDIT_EVENTS.INSTALL_REQUESTED, {
+      scope: 'local',
+      source: input.sourceDirectory,
+      local_skills_directory: this.opts.localSkillsDirectory,
+      local_installation_directory: this.opts.localInstallationDirectory,
+    });
+    try {
+      const result = await this.installFromDirectoryInner(input, requestId, diagnostics);
+      return this.finish(name, requestId, result);
+    } catch (error) {
+      throw this.failure(name, requestId, diagnostics, error);
+    }
+  }
+
+  private async installFromDirectoryInner(
+    input: { sourceDirectory: string },
+    requestId: string,
+    diagnostics: SkillInstallationDiagnostic[],
+  ): Promise<SkillInstallationResult> {
     const sourceAbs = input.sourceDirectory;
     const name = path.basename(sourceAbs);
     if (!isSafeSkillName(name)) {
@@ -138,11 +170,12 @@ class SkillInstallationService implements SkillInstallations {
         kind: 'version_pool',
       },
     ];
-    const diagnostics: SkillInstallationDiagnostic[] = [];
     const preflightCtx: InstallProtocolContext = {
       name,
+      requestId,
       targets: targetDefs.map((t) => ({ kind: t.kind, directory: t.absPath, state: 'pending' })),
       diagnostics,
+      audit: this.opts.audit,
     };
 
     // 只读支持性预检必须先于版本 factory（factory 创建状态目录/迁移/投影）。
@@ -204,6 +237,8 @@ class SkillInstallationService implements SkillInstallations {
           pinned: false,
           localMotionLayout: true,
           diagnostics,
+          audit: this.opts.audit,
+          requestId,
         },
       );
       return { name, diagnostics, ...result };
@@ -219,6 +254,32 @@ class SkillInstallationService implements SkillInstallations {
   }
 
   async installPublished(input: { name: string; targetSkillsDirectory: string }): Promise<SkillInstallationResult> {
+    const name = input.name;
+    const requestId = newShortUuid();
+    const diagnostics: SkillInstallationDiagnostic[] = [];
+    emitInstallEvent({
+      name,
+      requestId,
+      targets: [],
+      diagnostics,
+      audit: this.opts.audit,
+    }, SKILL_AUDIT_EVENTS.INSTALL_REQUESTED, {
+      scope: 'published',
+      target_skills_directory: input.targetSkillsDirectory,
+    });
+    try {
+      const result = await this.installPublishedInner(input, requestId, diagnostics);
+      return this.finish(name, requestId, result);
+    } catch (error) {
+      throw this.failure(name, requestId, diagnostics, error);
+    }
+  }
+
+  private async installPublishedInner(
+    input: { name: string; targetSkillsDirectory: string },
+    requestId: string,
+    diagnostics: SkillInstallationDiagnostic[],
+  ): Promise<SkillInstallationResult> {
     const name = input.name;
     if (!isSafeSkillName(name)) {
       throw serviceError(name, 'invalid_input', `Invalid skill name: ${SKILL_NAME_PATTERN_MESSAGE(name)}`);
@@ -237,12 +298,13 @@ class SkillInstallationService implements SkillInstallations {
     const claimRel = `.${name}.installing`;
     const targetAbs = path.join(targetSkillsDirectory, name);
     const targetDef: RunSkillInstallTarget = { id: 'target', absPath: targetAbs, kind: 'directory' };
-    const diagnostics: SkillInstallationDiagnostic[] = [];
     const srcAbs = `dispatch://${name}`;
     const preflightCtx: InstallProtocolContext = {
       name,
+      requestId,
       targets: [{ kind: 'directory', directory: targetAbs, state: 'pending' }],
       diagnostics,
+      audit: this.opts.audit,
     };
 
     const probed = probeInstallIntentReadonly(claimFs, claimRel, name, preflightCtx);
@@ -311,6 +373,8 @@ class SkillInstallationService implements SkillInstallations {
           pinned: true,
           sourceVersion,
           diagnostics,
+          audit: this.opts.audit,
+          requestId,
         },
       );
       return { name, diagnostics, ...result };
@@ -323,6 +387,83 @@ class SkillInstallationService implements SkillInstallations {
         diagnostics,
       });
     }
+  }
+  /**
+   * 成功回执门槛：owner INSTALL_COMPLETED 与 CLI 成功只有全部必要清理完成、
+   * 审计写未失败这一个门槛。审计失败不回滚已 published 目标，但交付结构化失败。
+   */
+  private finish(
+    name: string,
+    requestId: string,
+    result: SkillInstallationResult,
+  ): SkillInstallationResult {
+    const completionDiagnostics: SkillInstallationDiagnostic[] = [...result.diagnostics];
+    const emitted = emitInstallEvent({
+      name,
+      requestId,
+      operationId: result.operationId,
+      sourceVersion: result.sourceVersion,
+      targets: result.targets,
+      diagnostics: completionDiagnostics,
+      audit: this.opts.audit,
+    }, SKILL_AUDIT_EVENTS.INSTALL_COMPLETED, {
+      operation_id: result.operationId,
+      source_version: result.sourceVersion ?? null,
+      targets: result.targets,
+      diagnostics: projectInstallationDiagnostics(result.diagnostics),
+    });
+    const auditFailures = completionDiagnostics.filter((d) => d.stage === 'audit_emit');
+    if (!emitted || auditFailures.length > 0) {
+      throw serviceError(
+        name,
+        'io_failed',
+        `Skill installation business record is complete but its audit record is unconfirmed`,
+        {
+          cause: auditFailures[0]?.error,
+          targets: result.targets,
+          diagnostics: result.diagnostics,
+        },
+      );
+    }
+    return result;
+  }
+
+  /**
+   * 失败交付：保留 primary（cause 与诊断），审计写失败另列 audit_emit 诊断；
+   * 不递归写同一失败 sink、不撤销任何已提交目标事实。
+   */
+  private failure(
+    name: string,
+    requestId: string,
+    diagnostics: SkillInstallationDiagnostic[],
+    error: unknown,
+  ): SkillInstallationError {
+    const typed = error instanceof SkillInstallationError
+      ? error
+      : serviceError(name, 'io_failed', `Skill "${name}" installation failed`, {
+        cause: error,
+        diagnostics,
+      });
+    const merged: SkillInstallationDiagnostic[] = [...typed.details.diagnostics];
+    emitInstallEvent({
+      name,
+      requestId,
+      operationId: typed.details.operationId,
+      sourceVersion: typed.details.sourceVersion,
+      targets: typed.details.targets,
+      diagnostics: merged,
+      audit: this.opts.audit,
+    }, SKILL_AUDIT_EVENTS.INSTALL_FAILED, {
+      kind: typed.kind,
+      targets: typed.details.targets,
+      evidence: typed.details.evidence,
+      diagnostics: projectInstallationDiagnostics(typed.details.diagnostics),
+    });
+    if (merged.length === typed.details.diagnostics.length) return typed;
+    return new SkillInstallationError(typed.kind, typed.message, {
+      ...typed.details,
+      diagnostics: merged,
+    }, typed.cause !== undefined ? { cause: typed.cause } : undefined);
   }
 }
 
