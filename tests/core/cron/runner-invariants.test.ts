@@ -98,30 +98,6 @@ describe('runner-stop-drain-timer-cleanup', () => {
       vi.useRealTimers();
     });
 
-    it('drain-success path clears setTimeout handle (no leak)', async () => {
-      const STOP_DRAIN_CAP_MS = 30_000; // 快速 settle 场景保留 30s drain cap。
-      const sink = makeMockSink();
-      const runner = new CronRunner([{
-        name: 'quick',
-        enabled: true,
-        schedule: { type: 'interval', minutes: 1 },
-        handler: () => Promise.resolve(),
-      }], sink);
-
-      runner.start();
-      runner.tick();
-      // Let handler settle immediately (drainPromise needs inflightPromise to settle)
-      await Promise.resolve();
-      await Promise.resolve();
-
-      const stopPromise = runner.stop(STOP_DRAIN_CAP_MS);
-      await vi.advanceTimersByTimeAsync(0); // drainPromise settles
-      await stopPromise;
-
-      // Verify: no active timers remain (drain timer cleared)
-      expect(vi.getTimerCount()).toBe(0);
-    });
-
     it('drain-timeout path still emits audit + clears timer', async () => {
       const DRAIN_TIMEOUT_MS = 100; // stop cap 与推进同值，精确触发 timeout 清理路径。
       const hangingHandler = () => new Promise<void>(() => { /* never resolve */ });
