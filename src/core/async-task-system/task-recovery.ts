@@ -55,7 +55,7 @@ import {
   PostProcessInputRecordError,
 } from './subagent-executor.js';
 import { ExecutionRecordDurabilityError } from './execution-durability.js';
-import { createProcessedResultStore, type ProcessedResultStore } from './processed-result-store.js';
+import { readTaskCompletionRecord, createProcessedResultStore, type ProcessedResultStore } from './processed-result-store.js';
 import { persistTaskExecutionLink } from './execution-consumer.js';
 import {
   loadExecutionResumeIntent,
@@ -66,8 +66,14 @@ import {
   queueRecoveryFallback,
   type RecoveryFallbackPass,
 } from './recovery-fallback.js';
+import { migrateLegacyTaskToV2 } from './completion-migration.js';
+import { hasCompletionArtifact, readCancelIntent } from './cancel-intent.js';
+import { processedToCompletion, subagentTerminalOptions, type UnifiedCompletionPort } from './unified-producer.js';
+import { cancelledBeforeExecutionResult } from './terminal-disposition.js';
+import type { TaskMutationQueue } from './task-mutation-queue.js';
 import type { TaskId } from './types.js';
 import {
+  toMigratedTaskCompletion,
   decodeMigratedExecResult,
   decodeMigratedExecTerminalIntent,
   encodeMigratedExecResult,
@@ -90,6 +96,10 @@ const MAX_RECOVERY_RETRIES = 3;
 
 /** M9: 闭包 ≥ 4 依赖 → deps interface */
 export interface RecoverTasksDeps {
+  /** Fixed in production; legacy decoder tests can still exercise historical v1. */
+  unifiedCompletion?: UnifiedCompletionPort;
+  mutationQueue?: TaskMutationQueue;
+  lockedCompletion?: UnifiedCompletionPort;
   fs: FileSystem;
   auditWriter: AuditLog;
   sendResult?: SendResult<SubAgentTask>;
@@ -132,11 +142,29 @@ async function _recoverRunningTasks(deps: RecoverTasksDeps): Promise<number> {
         continue;
       }
       const task = parsed;
+      const recoverOne = async (deps: RecoverTasksDeps): Promise<void> => {
+      if (deps.unifiedCompletion && await hasCompletionArtifact(fs, String(task.id))) {
+        const record = await readTaskCompletionRecord(fs, String(task.id));
+        if (record) {
+          await deps.unifiedCompletion.commit(task,
+            { content: record.result.content, isError: record.result.is_error,
+              ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+              ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}) }, record);
+        }
+        // Existing v1 belongs to migration; invalid v2 throws into the per-task
+        // audit boundary. Neither can authorize execution recovery.
+        return;
+      }
       if (task.kind === 'tool') {
         recoveredCount += await _recoverToolTask(deps, entry.path, task);
       } else {
         recoveredCount += await _recoverSubAgentTask(deps, entry.path, task);
       }
+      };
+      if (deps.mutationQueue) {
+        if (!deps.lockedCompletion) throw new Error('Shared recovery queue requires the locked completion capability');
+        await deps.mutationQueue.run(String(task.id), () => recoverOne({ ...deps, unifiedCompletion: deps.lockedCompletion }));
+      } else await recoverOne(deps);
     } catch (err) {
       const errMsg = formatErr(err);
       emitRecoveryFailed(auditWriter, {
@@ -154,6 +182,24 @@ async function _recoverToolTask(
 ): Promise<number> {
   const sendFallbackResult = deps.sendFallbackResult ?? defaultSendFallbackResult;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
+  if (deps.unifiedCompletion && task.terminalState !== undefined) {
+    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'terminal_result_missing',
+      error: 'terminal intent without complete result; execution and terminal move are blocked' });
+    return 0;
+  }
+  if (deps.unifiedCompletion && task.mode !== 'migrated') {
+    if (await readCancelIntent(deps.fs, String(task.id))) {
+      // No execution handle exists after restart: don't invent physical stop.
+      emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_execution_unknown', error: 'running tool has no confirmed execution outcome' });
+      return 0;
+    }
+    if (!task.isIdempotent) {
+      await deps.unifiedCompletion.commit(task,
+        { content: 'Non-idempotent task interrupted; manual intervention required', isError: true },
+        { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
+      return 0;
+    }
+  }
   // Phase 875: terminalState outranks mode; a migrated task may already be done/failed.
   const ts = (task as unknown as Record<string, unknown>).terminalState as string | undefined;
   if (ts === 'done') {
@@ -323,6 +369,10 @@ async function notifyManualIntervention(
   const { fs, auditWriter } = deps;
   const sendFallbackResult = deps.sendFallbackResult ?? defaultSendFallbackResult;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
+  if (deps.unifiedCompletion) {
+    emitRecoveryFailed(auditWriter, { taskId: task.id, context: 'migrated_execution_unknown', error: reason });
+    return false;
+  }
   const manualPath = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}/result.txt.manual-intervention`;
   let alreadyNotified = false;
   try {
@@ -427,6 +477,12 @@ async function recoverMigratedExecFailureIntent(
         context: 'migrated_terminal_intent_exit_write_failed',
         error: formatErr(err),
       });
+      return 0;
+    }
+    if (deps.unifiedCompletion) {
+      await deps.unifiedCompletion.commit(task,
+        { content: intent.error, isError: true, error: intent.error },
+        { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
       return 0;
     }
     await fs.move(filePath, `${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`).then(() => {
@@ -591,6 +647,11 @@ export async function recoverMigratedToolTask(
       context: 'migrated_sent_marker_read_failed',
       error: formatErr(err),
     });
+    return 0;
+  }
+  if (alreadySent && deps.unifiedCompletion) {
+    emitRecoveryFailed(auditWriter, { taskId: task.id, context: 'legacy_sent_without_completion',
+      error: 'submission does not establish execution terminal; migration requires complete result evidence' });
     return 0;
   }
   if (alreadySent) {
@@ -793,6 +854,22 @@ export async function recoverMigratedToolTask(
       );
     }
 
+    if (deps.unifiedCompletion) {
+      if (decodedExit?.kind !== 'v1') {
+        emitRecoveryFailed(auditWriter, { taskId: task.id, context: 'migrated_exit_missing', error: 'no complete execution outcome' });
+        return 0;
+      }
+      const converted = toMigratedTaskCompletion(decodedExit.record, resultContent,
+        decodedExit.record.classification === 'abort' ? 'cancelled' : 'completed');
+      if (converted.kind === 'non_terminal') {
+        emitRecoveryFailed(auditWriter, { taskId: task.id, context: 'migrated_execution_unknown', error: converted.reason });
+        return 0;
+      }
+      await deps.unifiedCompletion.commit(task, converted.completion.result,
+        { ...converted.completion, delivery: task.deliveryMode ?? 'inbox' });
+      return 0;
+    }
+
     const recoveredRecord = decodedExit?.kind === 'v1' ? decodedExit.record : undefined;
     const recoveredIsError = recoveredRecord !== undefined && recoveredRecord.classification !== 'success';
     if (recoveredIsError) {
@@ -849,6 +926,13 @@ export async function recoverMigratedToolTask(
       taskId: task.id,
       context: 'migrated_result_delivery_failed',
     });
+    return 0;
+  }
+
+  if (deps.unifiedCompletion) {
+    await deps.unifiedCompletion.commit(task,
+      { content: 'Migrated process exited without producing output', isError: true },
+      { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
     return 0;
   }
 
@@ -1002,6 +1086,7 @@ async function _recoverLLMWait(
     {
       fs: deps.fs,
       auditWriter: deps.auditWriter,
+      unifiedCompletion: deps.unifiedCompletion,
       sendFallbackResult: deps.sendFallbackResult,
       writeInboxAsync: deps.writeInboxAsync,
       recoveryFallbackPass: deps.recoveryFallbackPass,
@@ -1029,6 +1114,10 @@ async function _recoverSubAgentTask(
   const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
   const inputPath = `${resultDir}/${POST_PROCESS_INPUT_FILE}`;
 
+  if (deps.unifiedCompletion && await readCancelIntent(deps.fs, String(task.id))) {
+    return _recoverWithoutResult(deps, filePath, task);
+  }
+
   // Phase 1933 Step E：等待分支置于决策序最前——等待事实存在时任务从未完成
   // 执行（executor 判定共享 LLM 故障后持久化等待即 return），sent marker /
   // committed envelope / durable input 等后续分支的产物不可能存在。
@@ -1052,6 +1141,11 @@ async function _recoverSubAgentTask(
     return 0;
   }
 
+  if (alreadySent && deps.unifiedCompletion) {
+    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'legacy_sent_without_completion',
+      error: 'confirmed legacy submission has no completion envelope; task held for evidence' });
+    return 0;
+  }
   if (alreadySent) {
     await _recoverAlreadySent(deps, filePath, task, store);
     return 0;
@@ -1249,6 +1343,12 @@ async function _recoverWithInput(
           processorName: task.postProcessor ?? '',
           reason: 'not_registered',
         });
+        if (deps.unifiedCompletion) {
+          await deps.unifiedCompletion.commit(task,
+            { content: formatErr(err), isError: true, error: formatErr(err) },
+            { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
+          return 0;
+        }
         await _recoverToFailed(deps, filePath, task, 'post_processor_not_registered', 'post_processor_missing_move_failed');
         return 0;
       }
@@ -1260,6 +1360,12 @@ async function _recoverWithInput(
           processorName: task.postProcessor ?? '',
           reason: 'defer_bounded',
         });
+        if (deps.unifiedCompletion) {
+          await deps.unifiedCompletion.commit(task,
+            { content: formatErr(err), isError: true, error: formatErr(err) },
+            { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
+          return 0;
+        }
         await _recoverToFailed(deps, filePath, task, 'post_processor_defer_bounded', 'post_processor_defer_bounded_move_failed');
         return 0;
       }
@@ -1270,6 +1376,11 @@ async function _recoverWithInput(
       error: formatErr(err),
     });
     // Leave in running; next recovery will retry (bounded for handler defers).
+    return 0;
+  }
+
+  if (deps.unifiedCompletion) {
+    await deps.unifiedCompletion.commit(task, processedToCompletion(envelope), subagentTerminalOptions(envelope));
     return 0;
   }
 
@@ -1476,6 +1587,13 @@ async function _recoverWithEnvelope(
   deps: RecoverTasksDeps, filePath: string, task: SubAgentTask, envelope: ProcessedTaskResult,
 ): Promise<number> {
   const { fs, auditWriter } = deps;
+  if (deps.unifiedCompletion) {
+    const migrated = await migrateLegacyTaskToV2({ fs: deps.fs }, { task });
+    if (migrated.kind !== 'migrated' && migrated.kind !== 'already_migrated') {
+      emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'legacy_completion_migration_pending', error: JSON.stringify(migrated) });
+    }
+    return 0;
+  }
   const sendResult = deps.sendResult ?? defaultSendResult;
   const sendFallbackResult = deps.sendFallbackResult ?? defaultSendFallbackResult;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
@@ -1645,7 +1763,29 @@ async function _recoverWithoutResult(
 ): Promise<number> {
   // phase 1119 P1-15: terminalState 分流（mirror _recoverAlreadySent）——
   // 已宣告终态的任务不得移回 pending 重执行。
+  if (deps.unifiedCompletion && await readCancelIntent(deps.fs, String(task.id))) {
+    const wait = await loadLLMWait(deps.fs, `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`);
+    if (wait?.kind === 'ok') {
+      await deps.unifiedCompletion.commit(task, cancelledBeforeExecutionResult(),
+        { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
+      return 0;
+    }
+    const observed = await deps.execution?.open({ runId: task.id, resultDir: `${TASKS_QUEUES_RESULTS_DIR}/${task.id}` });
+    // User decision: open is read-only. Preserve cancellation and observations;
+    // acquiring stop authority after restart is separate boundary governance.
+    if (observed?.kind === 'found' && observed.view.outcome) {
+      emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_recovery_outcome_observed',
+        error: JSON.stringify(observed.view.outcome) });
+    }
+    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_recovery_pending', error: 'awaiting confirmed execution outcome' });
+    return 0;
+  }
   const terminalState = ((task as unknown) as Record<string, unknown>).terminalState as string | undefined;
+  if (deps.unifiedCompletion && terminalState !== undefined) {
+    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'terminal_result_missing',
+      error: `terminal=${terminalState}; complete result required before moving queue` });
+    return 0;
+  }
   if (terminalState === 'failed') {
     await _recoverToFailed(deps, filePath, task, 'terminal_state_failed', 'without_result_failed_move_failed');
     return 0;

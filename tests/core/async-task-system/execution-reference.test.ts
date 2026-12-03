@@ -119,6 +119,7 @@ describe('Phase 2248 F execution references', () => {
     await vi.waitFor(async () => expect(await fs.exists(`${identity.resultDir}/${EXECUTION_LINK_FILE}`)).toBe(true));
 
     const cancelling = system.cancelDetailed(item.id);
+    await vi.waitFor(() => expect(ref.requestStop).toHaveBeenCalledTimes(1));
     await vi.advanceTimersByTimeAsync(5_000);
     const cancelled = await cancelling;
     expect(cancelled).toMatchObject({ kind: 'running_cancelled', settle: { kind: 'timeout' }, terminal: 'not_observed' });
@@ -136,10 +137,12 @@ describe('Phase 2248 F execution references', () => {
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
     const record = await readTaskCompletionRecord(fs, item.id);
     expect(record).toMatchObject({ terminal: 'failed', disposition: 'execution_failed' });
-    const packets = await scanDeliveryPackets(fs);
-    expect(packets.unknown).toEqual([]);
-    expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
-      .toHaveLength(1);
+    await vi.waitFor(async () => {
+      const packets = await scanDeliveryPackets(fs);
+      expect(packets.unknown).toEqual([]);
+      expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
+        .toHaveLength(1);
+    });
     await system.shutdown(1);
   });
 

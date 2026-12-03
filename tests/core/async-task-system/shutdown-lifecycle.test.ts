@@ -114,7 +114,7 @@ interface SystemOptions {
   }) => unknown | Promise<unknown>;
   readonly fs?: FileSystem;
   readonly createFs?: (root: string) => FileSystem;
-  readonly deliveryDriver?: import('../../../src/core/async-task-system/types.js').TaskDeliveryDriverLifecycle;
+  readonly writeInboxAsync?: import('../../../src/core/async-task-system/result-delivery-types.js').WriteInboxAsync;
 }
 
 async function makeSystem(options: SystemOptions) {
@@ -131,7 +131,7 @@ async function makeSystem(options: SystemOptions) {
     deliverySink: options.deliverySink ?? { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
     createWatcher: options.createWatcher ?? createMockWatcherFactory(fs).factory,
     ...(options.prepareLegacyInput ? { prepareLegacyInput: options.prepareLegacyInput } : {}),
-    ...(options.deliveryDriver ? { deliveryDriver: options.deliveryDriver } : {}),
+    writeInboxAsync: options.writeInboxAsync,
   });
   systems.push(system);
   return { root, fs, system, events: audit.events };
@@ -319,13 +319,12 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
 
     releaseFinally.resolve();
     const observation = await handle.completion;
-    expect(observation.work).toBe('quiesced');
-    expect(observation.pending).toEqual([]);
-    // R1: a failed completion write is a pending-confirmation obligation owned
-    // by the completion owner, not an execution failure. Shutdown observes the
-    // execution as settled; the running artifact remains the retry reference and
-    // no terminal directory/record was fabricated.
-    expect(observation.failures).toEqual([]);
+    expect(observation.work).toBe('unknown');
+    expect(observation.pending).toContain(`completion:${task.id}`);
+    expect(observation.failures).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: 'completion_shutdown_flush' }),
+    ]));
+    // The original result exists only in owner memory while persistence fails.
     expect(await fs.exists(runningPath)).toBe(true);
     expect(await fs.exists(`${TASKS_QUEUES_DONE_DIR}/${task.id}.json`)).toBe(false);
     expect(await fs.exists(envelopePath)).toBe(false);
@@ -390,39 +389,28 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
 
 
 describe('Phase 2296 Step E: delivery driver shutdown wiring', () => {
-  it('closes delivery admission and reports active delivery instead of quiesced', async () => {
-    let stopCalls = 0;
-    let active = 1;
-    let resolveIdle!: () => void;
-    let idle = new Promise<void>(resolve => { resolveIdle = resolve; });
-    const driver = {
-      initialize: async () => undefined,
-      requestStop: () => { stopCalls++; },
-      observe: () => ({
-        active,
-        inFlight: active > 0 ? ['p1'] : [],
-        pendingAck: [],
-        nextAttemptAt: null,
-        stopped: false,
-      }),
-      whenIdle: () => idle,
-    };
-    const { system } = await makeSystem({
+  it('closes delivery admission and reports actual pending IO', async () => {
+    const { publishDeliveryPacket } = await import('../../../src/core/async-task-system/delivery-packet-store.js');
+    const { buildDeliveryInboxMessage } = await import('../../../src/core/async-task-system/delivery-message.js');
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.fn(() => blocked);
+    const { fs, system } = await makeSystem({
       execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() } as unknown as TaskExecutionPort,
-      deliveryDriver: driver,
+      writeInboxAsync: send,
     });
+    const packetId = '550e8401-e29b-41d4-a716-446655440999';
+    const at = new Date().toISOString();
+    await publishDeliveryPacket(fs, { version: 1, packetId, createdAt: at,
+      members: [{ taskId: packetId as never, resultSha256: 'fixture-hash' }],
+      message: buildDeliveryInboxMessage({ packetId, parentClawId: 'motion', priority: 'normal', createdAt: at, content: '{}' }) });
     await system.initialize();
-
-    const outcome = await system.shutdown(20);
-    expect(stopCalls).toBe(1);
-    expect(outcome.kind).toBe('timed_out');
-
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
     const handle = system.requestShutdown();
-    expect(handle.snapshot().pending).toContain('delivery:p1');
-    active = 0;
-    idle = Promise.resolve();
-    resolveIdle();
-    const final = await handle.completion;
-    expect(final.work).toBe('quiesced');
+    try {
+      expect((await system.shutdown(20)).kind).toBe('timed_out');
+      expect(handle.snapshot().pending).toContain(`delivery:${packetId}`);
+    } finally { release(); }
+    expect((await handle.completion).work).toBe('quiesced');
   });
 });

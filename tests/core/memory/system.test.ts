@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemorySystem, createMemorySystem } from '../../../src/core/memory/system.js';
 import type { ClawTopology } from '../../../src/core/claw-topology/types.js';
@@ -17,6 +18,7 @@ describe('MemorySystem', () => {
     motionDir: '/tmp/motion',
     fs: {} as any,
     motionFs: {} as any,
+    completionGate: fixtureCompletionGate({} as never),
     audit: {} as any,
     taskSystem: {} as any,
     prepareSubagentInput: prepareRandomDreamInputFixture,
@@ -88,6 +90,7 @@ describe('MemorySystem', () => {
         prepareSubagentInput: mockOpts.prepareSubagentInput,
         fs: mockOpts.fs,
         motionFs: mockOpts.motionFs,
+        completionGate: mockOpts.completionGate,
         audit: mockOpts.audit,
         notifyMotion: mockOpts.notifyMotion,
       }));

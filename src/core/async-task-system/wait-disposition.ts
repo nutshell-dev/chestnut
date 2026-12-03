@@ -43,6 +43,8 @@ import {
 } from './audit-emit.js';
 import { sendFallbackResult as defaultSendFallbackResult } from './result-delivery.js';
 import type { SendFallbackResult, WriteInboxAsync } from './result-delivery-types.js';
+import type { UnifiedCompletionPort } from './unified-producer.js';
+import { waitExpiredResult } from './terminal-disposition.js';
 import { queueRecoveryFallback, type RecoveryFallbackPass } from './recovery-fallback.js';
 
 /** 等待处置判定：deadline 优先于 ready（now >= expiresAt → expired）。 */
@@ -67,6 +69,7 @@ export type WaitDispositionOutcome =
   | { kind: 'raced' };
 
 export interface ApplyWaitDispositionDeps {
+  unifiedCompletion?: UnifiedCompletionPort;
   fs: FileSystem;
   auditWriter: AuditLog;
   /** expired 投递（缺省走标准实现；测试注入 mock）。 */
@@ -203,6 +206,13 @@ async function expireWait(
   const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
 
   emitLLMWaitExpired(auditWriter, { fullTaskId, shortTaskId, orchestratorInstance: fact.orchestratorInstance, expiresAt: fact.expiresAt });
+
+  if (deps.unifiedCompletion) {
+    const receipt = await deps.unifiedCompletion.commit(task,
+      waitExpiredResult(`orchestrator_instance=${fact.orchestratorInstance}, expiresAt=${fact.expiresAt}`),
+      { terminal: 'failed', disposition: 'wait_expired', delivery: task.deliveryMode ?? 'inbox' });
+    return { kind: receipt.kind === 'committed' ? 'expired' : 'deferred' };
+  }
 
   const markerPath = `${resultDir}/result.txt.notified`;
   let alreadyNotified = false;

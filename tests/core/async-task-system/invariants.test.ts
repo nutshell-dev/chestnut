@@ -1,3 +1,4 @@
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { describe, it, expect, vi } from 'vitest';
 import { assertTaskShapeOnSave } from '../../../src/core/async-task-system/invariants.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
@@ -199,12 +200,13 @@ describe('async-task save invariant (phase 239 Step A)', () => {
         exists: vi.fn().mockResolvedValue(false),
       } as unknown as FileSystem;
 
-      const system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      const system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
         ...makeTaskSystemDeps(),
       });
 
+      await system.initialize();
       const taskId = await system.schedule('subagent', {
         kind: 'subagent',
         intent: 'test intent',
@@ -242,12 +244,13 @@ describe('async-task save invariant (phase 239 Step A)', () => {
         exists: vi.fn().mockResolvedValue(false),
       } as unknown as FileSystem;
 
-      const system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      const system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
         ...makeTaskSystemDeps(),
       });
 
+      await system.initialize();
       // @ts-expect-error 故意传入非法 payload（缺 intent 与 mode）以测 invariant
       const taskId = await system.schedule('subagent', {
         kind: 'subagent',

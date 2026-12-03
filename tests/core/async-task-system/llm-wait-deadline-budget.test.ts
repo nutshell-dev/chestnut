@@ -299,11 +299,12 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
       sendFallbackResult,
     });
     expect(await expirySystem.resumeWaitingTasks()).toBe(0);  // 无唤醒
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-    expect((sendFallbackResult.mock.calls[0][3] as { isError: boolean }).isError).toBe(true);
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(JSON.parse(fileMap.get(`tasks/queues/results/${task.id}/result-envelope.json`)!))
+      .toMatchObject({ terminal: 'failed', disposition: 'wait_expired', result: { is_error: true } });
     expect(fileMap.has(`tasks/queues/failed/${task.id}.json`)).toBe(true);
     expect(fileMap.has(runningPathOf(task))).toBe(false);
-    expect(fileMap.has(waitPathOf(task))).toBe(false);
+    expect(fileMap.has(waitPathOf(task))).toBe(true); // evidence retained after terminal
     expect(events.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_LLM_WAIT_EXPIRED).length).toBe(1);
     await expirySystem.shutdown(1).catch(() => { /* silent: teardown */ });
   });

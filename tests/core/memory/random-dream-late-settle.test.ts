@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 /**
  * Phase 170 — random-dream late-settle pending + sweep 反向 case
  *
@@ -50,6 +51,7 @@ function makeOpts(chestnutRoot: string, motionDir: string): RandomDreamOptions {
     prepareSubagentInput: prepareRandomDreamInputFixture,
     fs,
     motionFs: new NodeFileSystem({ baseDir: motionDir }),
+    get completionGate() { return fixtureCompletionGate(this.motionFs); },
     audit: mockAudit as any,
     notifyMotion: (msg) =>
       createClawNotifier({ fs, audit: mockAudit as any, resolveTarget: makeClawNotifyTargetResolver(chestnutRoot) }).notifyAsync(MOTION_CLAW_ID, msg),

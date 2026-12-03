@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -18,7 +19,7 @@ describe('random-dream wait outcomes', () => {
     const audit = makeMockAudit();
 
     const outcome = await waitForTaskResult(
-      motionFs as never, 'task-1', 0, 10, audit, false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 0, 10, audit, false, controller.signal,
     );
 
     expect(outcome).toEqual({ kind: 'cancelled', reason });
@@ -36,7 +37,7 @@ describe('random-dream wait outcomes', () => {
     const motionFs = { existsSync: vi.fn(() => true), readSync: vi.fn(() => 'result') };
     const audit = makeMockAudit();
 
-    const outcome = await waitForTaskResult(motionFs as never, 'task-1', 0, 10, audit, false);
+    const outcome = await waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-1', 0, 10, audit, false);
 
     expect(outcome.kind).toBe('timed_out');
     if (outcome.kind === 'timed_out') expect(outcome.deadlineAt).toBeLessThanOrEqual(Date.now());
@@ -62,7 +63,7 @@ describe('random-dream wait outcomes', () => {
     const audit = makeMockAudit();
 
     const outcome = await waitForTaskResult(
-      motionFs as never, 'task-1', 100, 10, audit, false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 100, 10, audit, false, controller.signal,
     );
 
     expect(outcome).toEqual({ kind: 'completed', content: '' });
@@ -79,7 +80,7 @@ describe('random-dream wait outcomes', () => {
       readSync: vi.fn(() => { throw error; }),
     };
 
-    await expect(waitForTaskResult(motionFs as never, 'task-1', 100)).rejects.toBe(error);
+    await expect(waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-1', 100)).rejects.toBe(error);
   });
 });
 
@@ -111,6 +112,7 @@ describe('runRandomDream completed wait consumption', () => {
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
       motionFs: new NodeFileSystem({ baseDir: motionDir }),
+    get completionGate() { return fixtureCompletionGate(this.motionFs); },
       audit,
       notifyMotion,
       signal,

@@ -1,4 +1,3 @@
-import * as path from 'path';
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { MOTION_CLAW_ID, type ClawTopology } from '../claw-topology/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
@@ -66,25 +65,11 @@ export type PrepareRandomDreamInput = (
   declaration: Omit<SubagentInputDeclaration, 'tools' | 'inheritedAccess' | 'parentActorId'>,
 ) => PreparedSubagentInput;
 
-export interface RandomDreamCompletionRead {
-  readonly kind: 'not_found' | 'active' | 'terminal' | 'unknown';
-  readonly queue?: string;
-  readonly evidence?: unknown;
-  /** ATS-owned verified result + SubAgent log location; never a private path guess. */
-  readonly content?: import('../async-task-system/index.js').TaskCompletionContent;
-}
-
+export type RandomDreamCompletionRead = import('../async-task-system/index.js').TaskCompletionRead;
 export type RandomDreamCompletionReader = (fullId: string) => Promise<RandomDreamCompletionRead>;
-
-export interface RandomDreamLogLocation {
-  readonly runId: string;
-  readonly resultDir: string;
-}
-
+export type RandomDreamLogLocation = import('../subagent/index.js').SubagentExecutionQuery;
 export type RandomDreamLogReader = (location: RandomDreamLogLocation) => Promise<
-  | { readonly kind: 'found'; readonly text: string }
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'unknown'; readonly evidence: string }
+  import('../subagent/index.js').SubagentLogRead
 >;
 
 export interface RandomDreamCompletionGate {
@@ -117,7 +102,7 @@ export interface RandomDreamOptions {
   /** phase 849: shortId ↔ fullId index for dual-key task IDs */
   shortIdIndex?: TaskIdResolver;
   /** Phase 2296 Step J: ATS completion gate + SubAgent byte-log reader. */
-  completionGate?: RandomDreamCompletionGate;
+  completionGate: RandomDreamCompletionGate;
 }
 
 interface WeightedContract {
@@ -621,20 +606,34 @@ function sleepUntilPulse(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+/** Both ordinary wait and late settlement consume the same owner observations. */
+async function readDreamContent(gate: RandomDreamCompletionGate, taskId: string): Promise<
+  | { kind: 'completed'; content: string }
+  | { kind: 'pending' }
+  | { kind: 'unknown'; evidence: unknown }
+> {
+  const read = await gate.reader(taskId);
+  if (read.kind === 'unknown') return read;
+  if (read.kind !== 'terminal') return { kind: 'pending' };
+  const content = read.content;
+  if (!content) return { kind: 'unknown', evidence: { kind: 'completion_content_missing', taskId } };
+  if (content.kind === 'unavailable') return { kind: 'unknown', evidence: content.evidence };
+  if (content.log.kind === 'unknown') return { kind: 'unknown', evidence: content.log.evidence };
+  if (content.log.kind === 'absent') return { kind: 'completed', content: content.result.content };
+  const log = await gate.logReader(content.log.location);
+  if (log.kind === 'unknown') return log;
+  return { kind: 'completed', content: log.kind === 'found' ? log.text : content.result.content };
+}
+
 export async function waitForTaskResult(
-  motionFs: FileSystem,
+  completionGate: RandomDreamCompletionGate,
   taskId: TaskId,
   timeoutMs: number,
   pollIntervalMs = 30_000,
   audit?: AuditLog,
   auditEnabled = false,
   signal?: AbortSignal,
-  completionGate?: RandomDreamCompletionGate,
 ): Promise<DreamWaitOutcome> {
-  // .txt 由 AsyncTaskSystem.sendResult 在 subAgent.run() 完成后写入，是可靠的完成信号
-  const donePath = path.join('tasks', 'queues', 'results', taskId, 'result.txt');
-  // [DREAM_OUTPUT] 块由 appendToLog 写入 .log
-  const logPath  = path.join('tasks', 'queues', 'results', taskId, 'daemon.log');
   const deadlineAt = Date.now() + timeoutMs;
   let pulseCount = 0;
 
@@ -660,58 +659,11 @@ export async function waitForTaskResult(
       );
       return { kind: 'timed_out', deadlineAt };
     }
-    if (completionGate !== undefined) {
-      const read = await completionGate.reader(String(taskId));
-      if (read.kind === 'unknown') {
-        // Unknown is not absence: keep polling and never run the dream parser.
-        pulseCount++;
-        await sleepUntilPulse(Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())), signal);
-        continue;
-      }
-      if (read.kind === 'terminal') {
-        const content = read.content;
-        if (content === undefined || content.kind !== 'available') {
-          pulseCount++;
-          await sleepUntilPulse(Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())), signal);
-          continue;
-        }
-        const location = content.log.kind === 'available'
-          ? content.log.location
-          : { runId: String(taskId), resultDir: path.join('tasks', 'queues', 'results', String(taskId)) };
-        const log = await completionGate.logReader(location);
-        if (log.kind === 'found') return { kind: 'completed', content: log.text };
-        if (log.kind === 'unknown') {
-          pulseCount++;
-          await sleepUntilPulse(Math.min(pollIntervalMs, Math.max(0, deadlineAt - Date.now())), signal);
-          continue;
-        }
-        // Only an explicit log absence falls back to the verified envelope content.
-        return { kind: 'completed', content: content.result.content };
-      }
-    } else if (motionFs.existsSync(donePath)) {
-      // 完成信号出现，读取日志内容；成功读取后不再重新 gate，空正文也是完成。
-      if (motionFs.existsSync(logPath)) {
-        try {
-          return { kind: 'completed', content: motionFs.readSync(logPath) };
-        } catch (e) {
-          if (isFileNotFound(e)) {
-            // TOCTOU: log was deleted between existsSync and readSync
-            // fall through to .txt
-          } else {
-            throw e; // real I/O error — let caller decide
-          }
-        }
-      }
-      // .log 不存在（极端情况），降级读 .txt
-      try {
-        return { kind: 'completed', content: motionFs.readSync(donePath) };
-      } catch (e) {
-        if (isFileNotFound(e)) {
-          // TOCTOU: done file vanished — re-enter poll loop
-        } else {
-          throw e; // real I/O error
-        }
-      }
+    const read = await readDreamContent(completionGate, String(taskId));
+    if (read.kind === 'completed') return read;
+    if (read.kind === 'unknown') {
+      audit?.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WARNING,
+        `taskId=${taskId}`, 'reason=completion_unknown', `evidence=${formatErr(read.evidence)}`);
     }
     if (auditEnabled && audit) {
       audit.write(
@@ -917,47 +869,17 @@ async function sweepLateSettlePending(
       contractIds: entry.contractIds,
     };
     const settlementFailures: SettlementFailure[] = [];
-    const donePath = path.join('tasks', 'queues', 'results', lateTaskIdForPaths, 'result.txt');
-    const logPath  = path.join('tasks', 'queues', 'results', lateTaskIdForPaths, 'daemon.log');
-
-    let log: string | undefined;
-    if (opts.completionGate !== undefined) {
-      const read = await opts.completionGate.reader(String(lateTaskIdForPaths));
-      if (read.kind === 'unknown') {
-        attemptAudit(
-          () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING, `taskId=${entry.taskId}`, 'wait_outcome=completion_unknown'),
-          error => recordSettlementFailure(settlementFailures, context, 'completion_unknown_audit', error),
-        );
-        continue;
-      }
-      if (read.kind !== 'terminal') continue; // active/not_found keep waiting
-      const content = read.content;
-      if (content === undefined || content.kind !== 'available') {
-        attemptAudit(
-          () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING, `taskId=${entry.taskId}`, 'wait_outcome=content_unavailable'),
-          error => recordSettlementFailure(settlementFailures, context, 'content_unavailable_audit', error),
-        );
-        continue;
-      }
-      const location = content.log.kind === 'available'
-        ? content.log.location
-        : { runId: String(lateTaskIdForPaths), resultDir: path.join('tasks', 'queues', 'results', lateTaskIdForPaths) };
-      const logRead = await opts.completionGate.logReader(location);
-      if (logRead.kind === 'found') log = logRead.text;
-      else if (logRead.kind === 'absent') log = content.result.content;
-      else {
-        attemptAudit(
-          () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING, `taskId=${entry.taskId}`, 'wait_outcome=log_unknown'),
-          error => recordSettlementFailure(settlementFailures, context, 'log_unknown_audit', error),
-        );
-        continue;
-      }
-    } else if (opts.motionFs.existsSync(donePath)) {
-      // settled — consume
-      log = opts.motionFs.existsSync(logPath)
-        ? opts.motionFs.readSync(logPath)
-        : opts.motionFs.readSync(donePath);
+    const read = await readDreamContent(opts.completionGate, String(lateTaskIdForPaths));
+    if (read.kind === 'unknown') {
+      attemptAudit(
+        () => opts.audit.write(MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
+          `taskId=${entry.taskId}`, 'wait_outcome=completion_unknown', `evidence=${formatErr(read.evidence)}`),
+        error => recordSettlementFailure(settlementFailures, context, 'completion_unknown_audit', error),
+      );
+      if (settlementFailures.length) throw settlementError(settlementFailures);
+      continue;
     }
+    const log = read.kind === 'completed' ? read.content : undefined;
     if (log !== undefined) {
 
       const { outputs, contractIds } = extractDreamOutputs(log);
@@ -1174,14 +1096,13 @@ export async function runRandomDream(opts: RandomDreamOptions): Promise<void> {
 
   // 等待完成（最长 1h，每 30s 轮询）
   const outcome = await waitForTaskResult(
-    opts.motionFs,
+    opts.completionGate,
     taskIdForPaths,
     subagentTimeoutMs,
     opts.pulseIntervalMs ?? DEFAULT_PULSE_INTERVAL_MS,
     opts.audit,
     opts.pulseAuditEnabled ?? false,
     opts.signal,
-    opts.completionGate,
   );
   let log: string;
   switch (outcome.kind) {

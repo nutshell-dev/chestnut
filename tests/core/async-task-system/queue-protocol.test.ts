@@ -183,7 +183,7 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
   it('direct schedule is refused for version 3 before writing a task', async () => {
     writeProtocol(clawDir, { version: 3 });
     const system = makeSystem(clawDir, nodeFs);
-    await expect(system.schedule('subagent', SUBAGENT_PAYLOAD)).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
+    await expect(system.schedule('subagent', SUBAGENT_PAYLOAD)).rejects.toThrow('initialization is not complete');
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
   });
 
@@ -194,7 +194,7 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
       id: makeFullTaskId('550e8401-e29b-41d4-a716-446655440001'),
       createdAt: new Date().toISOString(),
       payload: SUBAGENT_PAYLOAD,
-    })).rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
+    })).rejects.toThrow('initialization is not complete');
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
     expect(fs.existsSync(path.join(clawDir, 'tasks/queues/claims'))).toBe(false);
   });
@@ -219,7 +219,7 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     const ctx = makeExecContext({ fs: nodeFs, clawDir, workspaceDir: clawDir });
 
     await expect(tool.execute({ command: 'echo should-not-run' }, ctx))
-      .rejects.toBeInstanceOf(QueueProtocolUnsupportedError);
+      .rejects.toThrow('initialization is not complete');
     expect(execWithHandle).not.toHaveBeenCalled();
     expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR))).toBe(false);
   });

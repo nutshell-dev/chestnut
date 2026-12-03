@@ -1,60 +1,40 @@
-/**
- * Phase 2296 Step R1: the ATS-internal completion owner.
- *
- * One object per AsyncTaskSystem owns the shared mutation queue, the single
- * completion committer, the pending-confirmation retry set, the packet preparer
- * and the delivery driver. Producers only call `complete`; they never create
- * packets, wake the driver, or move task directories by hand.
- *
- * The owner never calls Assembly/Memory back. Durable task/completion/packet
- * records remain the recovery authority; the in-memory retry set only keeps the
- * running handle while a confirmation is still pending.
- */
-
-import type { FileSystem } from '../../foundation/fs/index.js';
+/** ATS owns completion submission, recoverable pending work and packet publication. */
+import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
-import {
-  createTaskCompletionCommitter,
-  type CompletionCommitReceipt,
-  type TaskCompletionCommitOptions,
-} from './completion-commit.js';
-import {
-  readTaskCompletionRecord,
-  type TaskCompletionRecord,
-} from './processed-result-store.js';
-import {
-  createDeliveryPacketPreparer,
-  type DeliveryPacketPreparer,
-} from './delivery-packet-store.js';
+import { buildRecord, createTaskCompletionCommitter, type CompletionCommitReceipt, type TaskCompletionCommitOptions } from './completion-commit.js';
+import { readTaskCompletionRecord, sameTaskCompletionAuthority, persistTaskCompletionCandidate, type TaskCompletionRecord } from './processed-result-store.js';
+import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
-import {
-  TASKS_QUEUES_DONE_DIR,
-  TASKS_QUEUES_FAILED_DIR,
-  TASKS_QUEUES_PENDING_DIR,
-  TASKS_QUEUES_RUNNING_DIR,
-  TASKS_QUEUES_RESULTS_DIR,
-} from './dirs.js';
+import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR, TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import type { TaskCompletionResult } from './result-delivery-types.js';
-import type { SubAgentTask, ToolTask, TaskDeliveryDriverLifecycle } from './types.js';
+import { readFullTaskId, type SubAgentTask, type ToolTask, type TaskDeliveryDriverLifecycle } from './types.js';
+import { completeMigrationReceipt, readLegacySubmission } from './completion-migration.js';
+import { validateTaskShape } from './task-corrupt-helpers.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 
-export interface TaskCompletionOwner {
-  complete(
-    task: SubAgentTask | ToolTask,
-    result: TaskCompletionResult,
-    options: TaskCompletionCommitOptions,
-  ): Promise<CompletionCommitReceipt>;
+type AnyTask = SubAgentTask | ToolTask;
+export interface CompletionOwnerObservation {
+  readonly unsafe: readonly string[];
+  readonly recoverable: readonly string[];
+}
+export interface InternalTaskCompletionOwner {
+  complete(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
+  /** Caller already holds the shared mutation queue; never acquires it again. */
+  completeLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   initialize(): Promise<void>;
+  recoverCompletions(): Promise<void>;
+  retryPendingCompletions(): Promise<void>;
   requestStop(): void;
   whenIdle(): Promise<void>;
+  observe(): CompletionOwnerObservation;
 }
-
-/** Internal collaborator surface for the driver's completion-retry scan. */
-export interface InternalTaskCompletionOwner extends TaskCompletionOwner {
-  retryPendingCompletions(): Promise<void>;
+interface PendingCompletion {
+  readonly task: AnyTask;
+  readonly result: TaskCompletionResult;
+  readonly options: TaskCompletionCommitOptions;
+  receipt?: CompletionCommitReceipt;
 }
-
 export interface TaskCompletionOwnerDeps {
   readonly fs: FileSystem;
   readonly auditWriter: AuditLog;
@@ -63,191 +43,205 @@ export interface TaskCompletionOwnerDeps {
   readonly mutationQueue?: TaskMutationQueue;
 }
 
-interface PendingCompletion {
-  readonly task: SubAgentTask | ToolTask;
-  readonly result: TaskCompletionResult;
-  readonly options: TaskCompletionCommitOptions;
-}
-
-type AnyTask = SubAgentTask | ToolTask;
-
 export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): InternalTaskCompletionOwner {
   const { fs, auditWriter, deliveryDriver } = deps;
   const mutationQueue = deps.mutationQueue ?? new TaskMutationQueue();
-  const committer = createTaskCompletionCommitter({
-    fs,
-    auditWriter,
-    mutationQueue,
-    ...(deps.now !== undefined ? { now: deps.now } : {}),
-  });
-  const packetPreparer: DeliveryPacketPreparer = createDeliveryPacketPreparer({ fs });
+  const now = deps.now ?? (() => new Date().toISOString());
+  const committer = createTaskCompletionCommitter({ fs, auditWriter, mutationQueue, now });
+  const preparer = createDeliveryPacketPreparer({ fs });
   const pending = new Map<string, PendingCompletion>();
+  const packets = new Map<string, TaskCompletionRecord>();
+  // A failed candidate write must retain its payload, not merely a boolean.
+  const unsavedCandidates = new Map<string, unknown[]>();
+  let recoveryPending = false;
   let retryTail: Promise<void> = Promise.resolve();
 
-  async function readTaskAt(path: string): Promise<AnyTask | undefined> {
-    try {
-      return JSON.parse(await fs.read(path)) as AnyTask;
-    } catch {
-      // silent: the caller distinguishes absence from a typed read error.
-      return undefined;
+  function blocked(taskId: string, stage: string, error: unknown): void {
+    auditWriter.write(TASK_AUDIT_EVENTS.DELIVERY_BLOCKED, `taskId=${taskId}`, `stage=${stage}`, `error=${formatErr(error)}`);
+  }
+  function wake(): void { deliveryDriver.wake?.(); }
+
+  async function readTaskAt(file: string): Promise<AnyTask | undefined> {
+    let raw: string;
+    try { raw = await fs.read(file); }
+    catch (error) {
+      if (isFileNotFound(error)) return undefined;
+      throw error;
     }
-  }
-
-  async function readTerminalTask(taskId: string): Promise<AnyTask | undefined> {
-    return await readTaskAt(`${TASKS_QUEUES_DONE_DIR}/${taskId}.json`)
-      ?? await readTaskAt(`${TASKS_QUEUES_FAILED_DIR}/${taskId}.json`);
-  }
-
-  async function ensurePacket(record: TaskCompletionRecord): Promise<void> {
-    if (record.delivery !== 'inbox') return;
-    const task = await readTerminalTask(String(record.taskId));
-    if (task === undefined) {
-      auditWriter.write(
-        TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-        `taskId=${record.taskId}`,
-        'stage=packet_source_missing',
-        'error=completion is terminal but the task file is not in done/failed',
-      );
-      return;
+    const task = JSON.parse(raw) as AnyTask;
+    if (!validateTaskShape(task) || readFullTaskId(String(task.id)) === undefined) {
+      throw new Error(`Invalid completion task record: ${file}`);
     }
-    try {
-      await packetPreparer.preparePackets([{ task, completion: record }]);
-    } catch (error) {
-      // silent: the completion is durable; packet preparation is retried by the
-      // driver's completion-retry scan, which calls this owner again.
-      auditWriter.write(
-        TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-        `taskId=${record.taskId}`,
-        'stage=packet_prepare',
-        `error=${formatErr(error)}`,
-      );
+    return task;
+  }
+
+  async function retainCandidate(taskId: string, payload: unknown): Promise<string | undefined> {
+    const values = unsavedCandidates.get(taskId) ?? [];
+    values.push(payload);
+    unsavedCandidates.set(taskId, values);
+    const path = await persistTaskCompletionCandidate(fs, taskId, 'conflict', payload);
+    if (path !== undefined) {
+      // Candidate persistence's helper does not promise durability; verify it.
+      fs.syncSync(path);
+      fs.syncSync(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}`);
+      values.splice(values.indexOf(payload), 1);
+      if (values.length === 0) unsavedCandidates.delete(taskId);
     }
+    return path;
   }
 
-  function wakeDriver(): void {
-    const maybeWake = (deliveryDriver as { wake?: () => void }).wake;
-    if (typeof maybeWake === 'function') maybeWake.call(deliveryDriver);
-  }
-
-  async function finalizeReceipt(taskId: string, receipt: CompletionCommitReceipt): Promise<void> {
+  async function commitLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt> {
+    const taskId = String(task.id);
+    const existing = pending.get(taskId);
+    if (existing !== undefined) {
+      const fullId = readFullTaskId(taskId);
+      const old = fullId && buildRecord(fullId, existing.result, existing.options, now());
+      const next = fullId && buildRecord(fullId, result, options, now());
+      if (existing.result !== result && (!old?.ok || !next?.ok || !sameTaskCompletionAuthority(old.record, next.record))) {
+        const candidatePath = await retainCandidate(taskId, { result, options });
+        const error = new Error('Different completion already pending for this task');
+        if (!next?.ok) return { kind: 'invalid_result', observedQueue: 'unknown', observedTerminal: null,
+          diagnostics: next && !next.ok ? next.diagnostics : [], stage: 'task_identity',
+          ...(candidatePath ? { candidatePath } : {}), error };
+        return { kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
+          ...(old?.ok ? { existing: old.record } : {}), candidate: next.record,
+          ...(candidatePath ? { candidatePath } : {}), error };
+      }
+    }
+    const item = existing ?? { task, result, options };
+    pending.set(taskId, item); // Ownership transfers before the first submission await.
+    const receipt = await committer.commitTaskCompletionLocked(item.task, item.result, item.options);
+    item.receipt = receipt;
     if (receipt.kind === 'committed') {
       pending.delete(taskId);
-      await ensurePacket(receipt.record);
-      wakeDriver();
-      return;
+      if (receipt.record.delivery === 'inbox') packets.set(taskId, receipt.record);
+    } else if (receipt.kind === 'conflict' || receipt.kind === 'invalid_result') {
+      const candidatePath = await retainCandidate(taskId, { result, options, receipt });
+      if (candidatePath !== undefined) pending.delete(taskId);
+      blocked(taskId, `completion_${receipt.kind}`, receipt.error);
     }
-    if (receipt.kind === 'conflict' || receipt.kind === 'invalid_result') {
-      pending.delete(taskId);
-      auditWriter.write(
-        TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-        `taskId=${taskId}`,
-        `stage=completion_${receipt.kind}`,
-      );
-    }
+    return receipt;
   }
 
-  async function retryPendingCompletions(): Promise<void> {
-    retryTail = retryTail.then(async () => {
-      for (const [taskId, item] of [...pending]) {
-        const receipt = await committer.commitTaskCompletion(item.task, item.result, item.options);
-        if (receipt.kind === 'committed') {
-          pending.delete(taskId);
-          await ensurePacket(receipt.record);
-        } else if (receipt.kind === 'conflict' || receipt.kind === 'invalid_result') {
-          pending.delete(taskId);
-          auditWriter.write(
-            TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-            `taskId=${taskId}`,
-            `stage=completion_retry_${receipt.kind}`,
-          );
-        }
-      }
-    }, () => undefined);
-    await retryTail;
-  }
-
-  async function recoverTerminalRecords(): Promise<void> {
-    let entries;
-    try {
-      entries = await fs.list(TASKS_QUEUES_RESULTS_DIR, { includeDirs: true });
-    } catch (error) {
-      auditWriter.write(
-        TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-        'stage=completion_recovery_list',
-        `error=${formatErr(error)}`,
-      );
-      return;
-    }
-    for (const entry of entries) {
-      if (!entry.isDirectory) continue;
-      const taskId = entry.name;
-      let record: TaskCompletionRecord | undefined;
+  async function publishPendingPackets(errors: unknown[]): Promise<void> {
+    for (const [taskId, record] of [...packets]) {
       try {
-        record = await readTaskCompletionRecord(fs, taskId);
+        const task = await readTaskAt(`${TASKS_QUEUES_DONE_DIR}/${taskId}.json`)
+          ?? await readTaskAt(`${TASKS_QUEUES_FAILED_DIR}/${taskId}.json`);
+        if (task === undefined) throw new Error('Completed task file is absent');
+        await completeMigrationReceipt(fs, record);
+        if (!await readLegacySubmission(fs, record)) await preparer.preparePackets([{ task, completion: record }]);
+        packets.delete(taskId);
       } catch (error) {
-        auditWriter.write(
-          TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-          `taskId=${taskId}`,
-          'stage=completion_recovery_read',
-          `error=${formatErr(error)}`,
-        );
-        continue;
+        // silent: retained in the aggregate retry error and audited below.
+        errors.push(error);
+        blocked(taskId, 'packet_prepare', error);
       }
-      if (record === undefined) continue;
-
-      // A task still in pending/running with a durable v2 record only needs its
-      // directory advanced; never re-run its callback/processor.
-      const activeTask = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`)
-        ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`);
-      if (activeTask !== undefined) {
-        const receipt = await committer.commitTaskCompletion(activeTask, {
-          content: record.result.content,
-          isError: record.result.is_error,
-          ...(record.result.error !== undefined ? { error: record.result.error } : {}),
-          ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}),
-        }, {
-          terminal: record.terminal,
-          disposition: record.disposition,
-          delivery: record.delivery,
-        });
-        if (receipt.kind !== 'committed') {
-          auditWriter.write(
-            TASK_AUDIT_EVENTS.DELIVERY_BLOCKED,
-            `taskId=${taskId}`,
-            `stage=completion_recovery_advance`,
-            `kind=${receipt.kind}`,
-          );
-          continue;
-        }
-      }
-      await ensurePacket(record);
     }
   }
 
+  async function recover(errors: unknown[]): Promise<void> {
+    let entries;
+    try { entries = await fs.list(TASKS_QUEUES_RESULTS_DIR, { includeDirs: true }); }
+    catch (error) {
+      if (isFileNotFound(error)) { recoveryPending = false; return; }
+      errors.push(error); blocked('', 'completion_recovery_list', error); return;
+    }
+    let incomplete = false;
+    for (const entry of entries) {
+      if (!entry.isDirectory || readFullTaskId(entry.name) === undefined) continue;
+      try {
+        await mutationQueue.run(entry.name, async () => {
+          const record = await readTaskCompletionRecord(fs, entry.name);
+          if (!record) return; // Explicitly absent/v1; legacy migration is separate.
+          const task = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${entry.name}.json`)
+            ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${entry.name}.json`);
+          if (task) {
+            await commitLocked(task, { content: record.result.content, isError: record.result.is_error,
+              ...(record.result.error !== undefined ? { error: record.result.error } : {}),
+              ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}) },
+            { terminal: record.terminal, disposition: record.disposition, delivery: record.delivery });
+          } else if (record.delivery === 'inbox') packets.set(entry.name, record);
+        });
+      } catch (error) {
+        // silent: retained in the aggregate retry error and audited below.
+        incomplete = true; errors.push(error); blocked(entry.name, 'completion_recovery', error);
+      }
+    }
+    recoveryPending = incomplete;
+  }
+
+  async function retry(): Promise<void> {
+    const errors: unknown[] = [];
+    if (recoveryPending) await recover(errors);
+    for (const [id, item] of [...pending]) {
+      try {
+        const receipt = await mutationQueue.run(id, () => commitLocked(item.task, item.result, item.options));
+        if (receipt.kind !== 'committed') errors.push(receipt.error);
+      } catch (error) {
+        // silent: retained in the aggregate retry error and audited below.
+        errors.push(error); blocked(id, 'completion_retry', error);
+      }
+    }
+    for (const [id, candidates] of [...unsavedCandidates]) {
+      for (const payload of [...candidates]) {
+        try {
+          const path = await persistTaskCompletionCandidate(fs, id, 'conflict', payload);
+          if (path === undefined) throw new Error(`Candidate write not confirmed for ${id}`);
+          fs.syncSync(path); fs.syncSync(`${TASKS_QUEUES_RESULTS_DIR}/${id}`);
+          candidates.splice(candidates.indexOf(payload), 1);
+        } catch (error) {
+          // silent: candidate stays owned; the aggregate error drives the retry deadline.
+          errors.push(error); blocked(id, 'completion_candidate', error);
+        }
+      }
+      if (candidates.length === 0) unsavedCandidates.delete(id);
+    }
+    await publishPendingPackets(errors);
+    if (errors.length) throw new AggregateError(errors, 'Completion work remains pending');
+  }
+  function retryPendingCompletions(): Promise<void> {
+    // A previous scan failure is delivered to its caller; it never skips the next scan.
+    const current = retryTail.then(retry, retry);
+    retryTail = current;
+    return current;
+  }
+  function observe(): CompletionOwnerObservation {
+    const unsafe: string[] = [...unsavedCandidates.keys()].map(id => `candidate:${id}`);
+    const recoverable = [...packets.keys()];
+    for (const [id, item] of pending) {
+      const receipt = item.receipt;
+      if (receipt?.kind === 'pending_confirmation' && receipt.record
+        && receipt.stage !== 'write_envelope' && receipt.stage !== 'confirm_envelope' && receipt.stage !== 'confirm_existing') recoverable.push(id);
+      else unsafe.push(id);
+    }
+    if (recoveryPending) recoverable.push('completion_recovery');
+    return { unsafe, recoverable };
+  }
   return {
     async complete(task, result, options) {
-      const taskId = String(task.id);
-      // Register before the executor releases the result.
-      pending.set(taskId, { task, result, options });
-      const receipt = await committer.commitTaskCompletion(task, result, options);
-      if (receipt.kind === 'pending_confirmation') {
-        wakeDriver();
-      } else {
-        await finalizeReceipt(taskId, receipt);
-      }
-      return receipt;
+      try { return await mutationQueue.run(String(task.id), () => commitLocked(task, result, options)); }
+      finally { wake(); }
+    },
+    async completeLocked(task, result, options) {
+      try { return await commitLocked(task, result, options); }
+      finally { wake(); }
+    },
+    async recoverCompletions() {
+      recoveryPending = true;
+      await recover([]);
     },
     async initialize() {
-      await recoverTerminalRecords();
-      await retryPendingCompletions();
+      recoveryPending = true;
+      await recover([]);
       await deliveryDriver.initialize();
     },
-    requestStop() {
-      deliveryDriver.requestStop();
-    },
+    requestStop() { deliveryDriver.requestStop(); },
     async whenIdle() {
       await deliveryDriver.whenIdle();
+      if (observe().unsafe.length) throw new Error(`Unsaved completion work: ${observe().unsafe.join(',')}`);
     },
+    observe,
     retryPendingCompletions,
   };
 }

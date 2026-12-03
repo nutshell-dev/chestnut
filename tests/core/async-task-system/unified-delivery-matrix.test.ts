@@ -985,23 +985,25 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     const resultDir = path.join(clawDir, TASKS_QUEUES_RESULTS_DIR, id);
     fs.writeFileSync(path.join(resultDir, 'result.txt'), 'fallback result');
     const reader = createTaskCompletionReader(nodeFs);
-    const gateReader = (id: string) => reader.read(id);
+    const gateReader = async (id: string) => {
+      const read = await reader.read(id);
+      if (read.kind !== 'terminal' || read.content?.kind !== 'available') return read;
+      return { ...read, content: { ...read.content, log: { kind: 'available' as const,
+        location: { runId: id, resultDir: `tasks/queues/results/${id}` } } } };
+    };
     const logBytes = '[DREAM_OUTPUT contract_id="c1"]from daemon.log[/DREAM_OUTPUT]';
     const found = await waitForTaskResult(
-      nodeFs, id, 2_000, 1, undefined, false, undefined,
-      { reader: gateReader, logReader: async () => ({ kind: 'found', text: logBytes }) },
+      { reader: gateReader, logReader: async () => ({ kind: 'found', text: logBytes }) }, id, 2_000, 1,
     );
     expect(found).toEqual({ kind: 'completed', content: logBytes });
 
     const absent = await waitForTaskResult(
-      nodeFs, id, 2_000, 1, undefined, false, undefined,
-      { reader: gateReader, logReader: async () => ({ kind: 'absent' }) },
+      { reader: gateReader, logReader: async () => ({ kind: 'absent' }) }, id, 2_000, 1,
     );
     expect(absent).toEqual({ kind: 'completed', content: 'fallback result' });
 
     let calls = 0;
     const unknown = await waitForTaskResult(
-      nodeFs, id, 2_000, 1, undefined, false, undefined,
       {
         reader: async () => {
           calls++;
@@ -1016,9 +1018,9 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
           };
         },
         logReader: async () => ({ kind: 'found', text: logBytes }),
-      },
+      }, id, 2_000, 1,
     );
-    expect(unknown).toEqual({ kind: 'completed', content: logBytes });
+    expect(unknown).toEqual({ kind: 'completed', content: 'fallback result' });
     expect(calls).toBe(2);
   });
 

@@ -1,3 +1,4 @@
+import { createUnifiedCompletionPort } from '../../../src/core/async-task-system/unified-producer.js';
 /**
  * Phase 1934 Step D（F-13）：ATS 启动与运行等待处置统一 —— 同一磁盘事实在
  * 启动恢复（recoverTasks）/ ready 唤醒（resumeWaitingTasks）/ deadline 定时器
@@ -182,6 +183,7 @@ interface EntryHandle {
 async function runEntry(entry: Entry, ctx: EntryCtx): Promise<EntryHandle> {
   if (entry === 'startup') {
     const deps: RecoverTasksDeps = {
+      unifiedCompletion: createUnifiedCompletionPort({ fs: ctx.fs, auditWriter: ctx.audit }),
       fs: ctx.fs,
       auditWriter: ctx.audit,
       sendResult: vi.fn().mockResolvedValue({ kind: 'delivered' }),
@@ -202,7 +204,7 @@ async function runEntry(entry: Entry, ctx: EntryCtx): Promise<EntryHandle> {
   // 不调 initialize：本入口直接驱动 resumeWaitingTasks（mirror Step F 既有用例）。
   await system.resumeWaitingTasks();
   return {
-    rerun: async () => { await system.resumeWaitingTasks(); },
+    rerun: async () => { await system.initialize(); await system.resumeWaitingTasks(); },
     system,
   };
 }
@@ -315,13 +317,10 @@ describe('同事实矩阵：startup recovery / ready wakeup 两入口一致', ()
     expect(fileMap.has(runningPath(task.id))).toBe(false);
     expect(fileMap.has(pendingPath(task.id))).toBe(false);
     expect(fileMap.has(donePath(task.id))).toBe(false);
-    expect(fileMap.has(waitPath(task.id))).toBe(false);
-    // 既有失败协议：投递（isError envelope）+ notified marker + terminalState intent
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-    expect((sendFallbackResult.mock.calls[0][3] as { isError: boolean }).isError).toBe(true);
-    expect(fileMap.has(notifiedPath(task.id))).toBe(true);
-    const failedTask = JSON.parse(fileMap.get(failedPath(task.id))!) as Record<string, unknown>;
-    expect(failedTask.terminalState).toBe('failed');
+    expect(fileMap.has(waitPath(task.id))).toBe(true); // historical evidence retained
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    const completion = JSON.parse(fileMap.get(`tasks/queues/results/${task.id}/result-envelope.json`)!);
+    expect(completion).toMatchObject({ terminal: 'failed', disposition: 'wait_expired', result: { is_error: true } });
     expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_EXPIRED)).toBe(1);
     expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_RESUMED)).toBe(0);
     await cleanupHandle(handle);
@@ -432,7 +431,8 @@ describe('deadline 定时器入口：startup 重建等待订阅，到期由 ATS 
     expect(fileMap.has(failedPath(task.id))).toBe(true);
     expect(fileMap.has(runningPath(task.id))).toBe(false);
     expect(fileMap.has(pendingPath(task.id))).toBe(false);
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(JSON.parse(fileMap.get(`tasks/queues/results/${task.id}/result-envelope.json`)!)).toMatchObject({ disposition: 'wait_expired' });
     expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_EXPIRED)).toBe(1);
     expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_RESUMED)).toBe(0);
     await system.shutdown(1).catch(() => { /* silent: teardown */ });
@@ -575,95 +575,53 @@ describe('故障注入 → 留证可重放、重试收敛', () => {
     expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_RESUMED)).toBe(1);
   });
 
-  it.each(ENTRIES)('%s：expired 投递失败 → 留 running 待重试、不写 marker；重试收敛', async (entry) => {
-    const task = makeValidTask();
-    const fact = makeExpiredFact();
+  it.each(ENTRIES)('%s: expiration commits independently of notification and retains wait evidence', async entry => {
+    const task = makeValidTask(); const fact = makeExpiredFact();
     const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
-    const { audit, events } = makeAudit();
-    const sendFallbackResult = vi.fn()
-      .mockRejectedValueOnce(new Error('notify boom'))
-      .mockResolvedValue({ kind: 'delivered' });
-
+    const { audit } = makeAudit();
+    const sendFallbackResult = vi.fn().mockRejectedValue(new Error('legacy notification unavailable'));
     const handle = await runEntry(entry, { fs, audit, gate: { canResume: () => true }, sendFallbackResult });
-
-    // 投递失败 → 不终态、不写 marker（防重启漏投）、任务留 running、事实保留
-    expect(fileMap.has(runningPath(task.id))).toBe(true);
-    expect(fileMap.has(failedPath(task.id))).toBe(false);
-    expect(fileMap.has(notifiedPath(task.id))).toBe(false);
-    expect(fileMap.has(waitPath(task.id))).toBe(true);
-    expect(hasEvent(events, TASK_AUDIT_EVENTS.RECOVERY_FAILED, 'context=llm_wait_expired_notify_failed')).toBe(true);
-
-    // 重试 → 收敛 failed（投递重试一次）
-    await handle.rerun();
-    expect(fileMap.has(failedPath(task.id))).toBe(true);
-    expect(fileMap.has(waitPath(task.id))).toBe(false);
-    expect(sendFallbackResult).toHaveBeenCalledTimes(2);
-    await cleanupHandle(handle);
-  });
-
-  it.each(ENTRIES)('%s：expired terminal intent 写失败 → 留 running（marker 已在）；重试不重复投递', async (entry) => {
-    const task = makeValidTask();
-    const fact = makeExpiredFact();
-    const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
-    const { audit, events } = makeAudit();
-    const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
-    failWriteAtomicOnce(fs, runningPath(task.id));
-
-    const handle = await runEntry(entry, { fs, audit, gate: { canResume: () => true }, sendFallbackResult });
-
-    // 投递+marker 已完成，terminal intent 失败 → 不 move；留证
-    expect(fileMap.has(runningPath(task.id))).toBe(true);
-    expect(fileMap.has(notifiedPath(task.id))).toBe(true);
-    expect(hasEvent(events, TASK_AUDIT_EVENTS.RECOVERY_FAILED, 'context=llm_wait_expired_terminal_intent_failed')).toBe(true);
-
-    // 重试：marker 存在 → 跳过投递（幂等）；terminal intent + move 收敛
-    await handle.rerun();
-    expect(fileMap.has(failedPath(task.id))).toBe(true);
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-    await cleanupHandle(handle);
-  });
-
-  it.each(ENTRIES)('%s：expired move 失败 → terminal intent 路由 + marker 幂等；重试收敛不重复投递', async (entry) => {
-    const task = makeValidTask();
-    const fact = makeExpiredFact();
-    const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
-    const { audit, events } = makeAudit();
-    const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
-    failMoveOnce(fs, runningPath(task.id));
-
-    const handle = await runEntry(entry, { fs, audit, gate: { canResume: () => true }, sendFallbackResult });
-
-    // move 失败 → 任务留 running 且带 terminal intent（恢复路由不依赖事实是否在）
-    expect(fileMap.has(runningPath(task.id))).toBe(true);
-    const runningTask = JSON.parse(fileMap.get(runningPath(task.id))!) as Record<string, unknown>;
-    expect(runningTask.terminalState).toBe('failed');
-    expect(hasEvent(events, TASK_AUDIT_EVENTS.RECOVERY_FAILED, 'context=llm_wait_expired_move_failed')).toBe(true);
-
-    await handle.rerun();
-    expect(fileMap.has(failedPath(task.id))).toBe(true);
-    expect(fileMap.has(waitPath(task.id))).toBe(false);
-    // marker 保证投递恰好一次
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-    await cleanupHandle(handle);
-  });
-
-  it.each(ENTRIES)('%s：expired clear 失败 → 任务已 failed、事实保留作证据', async (entry) => {
-    const task = makeValidTask();
-    const fact = makeExpiredFact();
-    const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
-    const { audit, events } = makeAudit();
-    const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
-    failWaitDelete(fs);
-
-    await runEntry(entry, { fs, audit, gate: { canResume: () => true }, sendFallbackResult });
-
-    // 终态已达成（failed）；事实清理失败仅留证（任务已离开 running，恢复不再触碰）
     expect(fileMap.has(failedPath(task.id))).toBe(true);
     expect(fileMap.has(runningPath(task.id))).toBe(false);
     expect(fileMap.has(waitPath(task.id))).toBe(true);
-    expect(hasEvent(events, TASK_AUDIT_EVENTS.RECOVERY_FAILED, 'context=llm_wait_expired_clear_failed')).toBe(true);
-    expect(countEvent(events, TASK_AUDIT_EVENTS.TASK_LLM_WAIT_EXPIRED)).toBe(1);
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(JSON.parse(fileMap.get(`tasks/queues/results/${task.id}/result-envelope.json`)!))
+      .toMatchObject({ terminal: 'failed', disposition: 'wait_expired' });
+    await cleanupHandle(handle);
   });
+
+  it.each(ENTRIES)('%s: failed completion write retains waiting task; recovery commits without resuming', async entry => {
+    const task = makeValidTask(); const fact = makeExpiredFact();
+    const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
+    const { audit } = makeAudit();
+    const envelopePath = `tasks/queues/results/${task.id}/result-envelope.json`;
+    failWriteAtomicOnce(fs, envelopePath);
+    const handle = await runEntry(entry, { fs, audit, gate: { canResume: () => true } });
+    expect(fileMap.has(runningPath(task.id))).toBe(true);
+    expect(fileMap.has(envelopePath)).toBe(false);
+    await handle.rerun();
+    expect(fileMap.has(failedPath(task.id))).toBe(true);
+    expect(fileMap.has(pendingPath(task.id))).toBe(false);
+    expect(JSON.parse(fileMap.get(envelopePath)!)).toMatchObject({ disposition: 'wait_expired' });
+    await cleanupHandle(handle);
+  });
+
+  it.each(ENTRIES)('%s: rename failure retains identical completion bytes for recovery', async entry => {
+    const task = makeValidTask(); const fact = makeExpiredFact();
+    const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
+    const { audit } = makeAudit();
+    failMoveOnce(fs, runningPath(task.id));
+    const handle = await runEntry(entry, { fs, audit, gate: { canResume: () => true } });
+    const envelopePath = `tasks/queues/results/${task.id}/result-envelope.json`;
+    const bytes = fileMap.get(envelopePath);
+    expect(bytes).toBeDefined(); expect(fileMap.has(runningPath(task.id))).toBe(true);
+    await handle.rerun();
+    expect(fileMap.has(failedPath(task.id))).toBe(true);
+    expect(fileMap.get(envelopePath)).toBe(bytes);
+    expect(fileMap.has(waitPath(task.id))).toBe(true);
+    await cleanupHandle(handle);
+  });
+
 });
 
 // ─── 5. 损坏与兼容 ──────────────────────────────────────────────────────────

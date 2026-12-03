@@ -1,3 +1,4 @@
+import { atsLifecycleFixture } from '../../helpers/ats-lifecycle-fixture.js';
 /**
  * Merged test file (mechanical consolidation, no assertion changes).
  * Sources (all shared the same messaging vi.mock — kept once at top):
@@ -197,87 +198,18 @@ describe('phase881.test.ts', () => {
     return { audit, events };
   }
 
-  function makeMockFsForCancelMoveError(code: string): FileSystem {
-    return {
-      read: vi.fn().mockRejectedValue(Object.assign(new Error('ENOENT'), { code: 'ENOENT' })),
-      ensureDir: vi.fn().mockResolvedValue(undefined),
-      list: vi.fn().mockResolvedValue([]),
-      resolve: vi.fn((p: string) => `/abs/${p}`),
-      existsSync: vi.fn().mockReturnValue(false),
-      listSync: vi.fn().mockReturnValue([]),
-      exists: vi.fn().mockImplementation((path: string) => {
-        if (path.includes('tasks/queues/pending/task-X.json')) return Promise.resolve(true);
-        return Promise.resolve(false);
-      }),
-      move: vi.fn().mockImplementation((from: string) => {
-        if (from.includes('tasks/queues/pending/task-X.json')) {
-          const err = Object.assign(new Error(code), { code });
-          return Promise.reject(err);
-        }
-        return Promise.resolve();
-      }),
-      delete: vi.fn().mockResolvedValue(undefined),
-    } as unknown as FileSystem;
-  }
-
-  describe('phase 881: cancel error propagation', () => {
-    let system: AsyncTaskSystem;
-    let auditEvents: Array<[string, ...(string | number)[]]>;
-
-    afterEach(async () => {
-      await system.shutdown(1).catch(() => { /* silent: shutdown */ });
-    });
-
-    it('cancel rejects when pending→failed move fails with non-ENOENT', async () => {
-      const { audit, events } = makeMockAudit();
-      auditEvents = events;
-
-      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(makeMockFsForCancelMoveError('EACCES'), { stubMissingWriteAtomic: true }), {
-        shortIdIndex: new InMemoryShortIdIndex(),
-        auditWriter: audit,
-        ...makeTaskSystemDeps(),
-        writeInboxAsync: mockWriteInboxAsync,
-        createWatcher: mockWatcherFactory,
-      });
-      await system.initialize();
-
-      await expect(system.cancel('task-X')).rejects.toThrow('Cancel failed: cannot move task task-X to failed');
-
-      const moveFailedEvents = auditEvents.filter(
-        e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('context=cancel_pending_move')),
-      );
-      expect(moveFailedEvents.length).toBe(1);
-
-      const cancelledEvents = auditEvents.filter(
-        e => e[0] === TASK_AUDIT_EVENTS.CANCELLED && e.some(c => typeof c === 'string' && c.includes('fullTaskId=task-X')),
-      );
-      expect(cancelledEvents.length).toBe(0);
-    });
-
-    it('cancel rejects on dispatch race loss (ENOENT)', async () => {
-      const { audit, events } = makeMockAudit();
-      auditEvents = events;
-
-      system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(makeMockFsForCancelMoveError('ENOENT'), { stubMissingWriteAtomic: true }), {
-        shortIdIndex: new InMemoryShortIdIndex(),
-        auditWriter: audit,
-        ...makeTaskSystemDeps(),
-        writeInboxAsync: mockWriteInboxAsync,
-        createWatcher: mockWatcherFactory,
-      });
-      await system.initialize();
-
-      await expect(system.cancel('task-X')).rejects.toThrow('Cancel race lost: task task-X already dispatched to running');
-
-      const raceLostEvents = auditEvents.filter(
-        e => e[0] === TASK_AUDIT_EVENTS.TASK_CANCEL_RACE_LOST_TO_DISPATCH && e.some(c => typeof c === 'string' && c === 'fullTaskId=task-X'),
-      );
-      expect(raceLostEvents.length).toBe(1);
-
-      const cancelledEvents = auditEvents.filter(
-        e => e[0] === TASK_AUDIT_EVENTS.CANCELLED && e.some(c => typeof c === 'string' && c.includes('fullTaskId=task-X')),
-      );
-      expect(cancelledEvents.length).toBe(0);
+  describe('phase 881: cancel error propagation through v2 authority', () => {
+    it.each(['EACCES', 'ENOENT'])('preserves %s rename failure without reporting cancellation or inventing dispatch', async code => {
+      const fixture = await atsLifecycleFixture();
+      const id = await fixture.schedule();
+      const move = vi.spyOn(fixture.fs, 'move').mockRejectedValue(Object.assign(new Error(code), { code }));
+      try {
+        const outcome = await fixture.system.cancelDetailed(id);
+        expect(outcome).toMatchObject({ kind: 'completion_pending', reason: 'pending_confirmation',
+          evidence: { stage: 'move_task', error: { code } } });
+        expect(await fixture.fs.exists(`tasks/queues/pending/${id}.json`)).toBe(true);
+        expect(fixture.execution.start).not.toHaveBeenCalled();
+      } finally { move.mockRestore(); await fixture.dispose(); }
     });
   });
 

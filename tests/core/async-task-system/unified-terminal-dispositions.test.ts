@@ -19,7 +19,6 @@ import {
   TASKS_QUEUES_RUNNING_DIR,
 } from '../../../src/core/async-task-system/dirs.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
-import { createUnifiedCompletionPort } from '../../../src/core/async-task-system/unified-producer.js';
 import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
 import {
   CANCELLED_BEFORE_EXECUTION_TEXT,
@@ -46,6 +45,7 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
   let tmpDir: string;
   let clawDir: string;
   let nodeFs: NodeFileSystem;
+  const systems: AsyncTaskSystem[] = [];
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-terminal-');
@@ -57,29 +57,29 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
   });
 
   afterEach(async () => {
+    for (const system of systems.splice(0)) await system.requestShutdown().completion;
     await cleanupTempDir(tmpDir);
   });
 
   function makeSystem(opts: {
-    terminalCompletion?: ReturnType<typeof createUnifiedCompletionPort>;
     pendingQueueMax?: number;
     sendFallbackResult?: (fs: NodeFileSystem, audit: AuditLog, task: SubAgentTask, result: unknown, deps: unknown) => Promise<unknown>;
   } = {}) {
     const audit = makeAudit();
-    return new AsyncTaskSystem(clawDir, nodeFs, {
+    const system = new AsyncTaskSystem(clawDir, nodeFs, {
       auditWriter: audit.audit,
       shortIdIndex: new InMemoryShortIdIndex(),
       ...makeTaskSystemDeps(undefined, nodeFs, clawDir),
-      ...(opts.terminalCompletion ? { terminalCompletion: opts.terminalCompletion } : {}),
       ...(opts.pendingQueueMax !== undefined ? { pendingQueueMax: opts.pendingQueueMax } : {}),
       ...(opts.sendFallbackResult ? { sendFallbackResult: opts.sendFallbackResult as never } : {}),
     });
+    systems.push(system);
+    return system;
   }
 
   it('pending cancel commits failed/cancelled with the fixed M05 text and never needs notification', async () => {
-    const port = createUnifiedCompletionPort({ fs: nodeFs, now: () => '2026-12-02T02:00:00.000Z' });
     const sendFallback = vi.fn(async () => { throw new Error('notification must not be required'); });
-    const system = makeSystem({ terminalCompletion: port, sendFallbackResult: sendFallback });
+    const system = makeSystem({ sendFallbackResult: sendFallback });
     await system.initialize();
     const shortId = await system.schedule('subagent', payload('pending cancel'));
 
@@ -99,9 +99,8 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
   });
 
   it('waiting cancel commits failed/cancelled with the waiting text and keeps the wait fact', async () => {
-    const port = createUnifiedCompletionPort({ fs: nodeFs });
     const sendFallback = vi.fn(async () => { throw new Error('notification must not be required'); });
-    const system = makeSystem({ terminalCompletion: port, sendFallbackResult: sendFallback });
+    const system = makeSystem({ sendFallbackResult: sendFallback });
     await system.initialize();
     const shortId = await system.schedule('subagent', payload('waiting cancel'));
     const fullId = system.resolveFullTaskId(shortId);
@@ -134,9 +133,8 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
   });
 
   it('overflow commits failed/rejected with the exact pending-count reason, without a notification gate', async () => {
-    const port = createUnifiedCompletionPort({ fs: nodeFs });
     const sendFallback = vi.fn(async () => { throw new Error('notification must not be required'); });
-    const system = makeSystem({ terminalCompletion: port, pendingQueueMax: 1, sendFallbackResult: sendFallback });
+    const system = makeSystem({ pendingQueueMax: 1, sendFallbackResult: sendFallback });
     await system.initialize();
 
     const first = await system.schedule('subagent', payload('accepted'));

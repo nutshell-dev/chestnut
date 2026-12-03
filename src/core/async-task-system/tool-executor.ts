@@ -288,6 +288,8 @@ export async function executeToolTask(
   };
   let lastError: string | undefined;
   let success = false;
+  let completedResult: ToolResult | undefined;
+  let completedAttempt = 0;
   const maxAttempts = task.maxRetries + 1; // Initial + retries
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
@@ -298,56 +300,9 @@ export async function executeToolTask(
     }
 
     try {
-      const result = await executeCallback();
-      if (unified !== undefined) {
-        // Phase 2296 Step F: commit result+terminal only. Delivery is a later,
-        // independent attempt; a send failure can never re-enter this callback.
-        const receipt = await unified.commit(task, toolResultToCompletion(result), unifiedOptions);
-        if (receipt.kind !== 'committed') {
-          emitHandlerFailed(auditWriter, {
-            fullTaskId: task.id as FullTaskId,
-            shortTaskId: taskShortId(task),
-            context: 'unified_completion_not_committed',
-            error: receipt.kind,
-          });
-          return;
-        }
-      } else {
-        // Legacy path retained until activation.
-        try {
-          await sendToolResult(fs, auditWriter, task, result, false, resultDeliveryDeps);
-        } catch (sendErr) {
-          // sendToolResult 本身失败：降级写最小通知，不进入重试（执行已成功）
-          await sendFallbackResult(fs, auditWriter, task, { schema_version: 1, content: 'Failed to send result', isError: true }, resultDeliveryDeps).catch((e) => {
-            emitHandlerFailed(auditWriter, {
-              fullTaskId: task.id as FullTaskId,
-              shortTaskId: taskShortId(task),
-              context: 'sendFallbackResult_error_path',
-              error: formatErr(e),
-            });
-          });
-        }
-      }
-      success = true;
-      emitTaskCompleted(auditWriter, {
-        fullTaskId: task.id as FullTaskId,
-        shortTaskId: taskShortId(task),
-        status: 'ok',
-        kind: 'tool',
-        toolName: task.toolName,
-        elapsedMs: Date.now() - taskStartTime,
-        retries: attempt,
-      });
-      // tool_async_result：仅当 toolUseId 已记录时写入
-      if (task.toolUseId) {
-        emitToolAsyncResult(auditWriter, {
-          fullTaskId: task.id as FullTaskId,
-          shortTaskId: taskShortId(task),
-          toolName: task.toolName,
-          toolUseId: task.toolUseId,
-        });
-      }
-      break; // Exit retry loop on success
+      completedResult = await executeCallback();
+      completedAttempt = attempt;
+      break;
     } catch (error) {
       const errorMsg = formatErr(error);
       lastError = errorMsg;
@@ -393,6 +348,59 @@ export async function executeToolTask(
         // No more retries allowed: exit the loop
         break;
       }
+    }
+  }
+
+  // Execution retries end above. Completion, delivery and audit errors must
+  // never re-enter the callback or replace its result with a transport failure.
+  if (completedResult !== undefined) {
+    if (unified !== undefined) {
+      // Phase 2296 Step F: commit result+terminal only. Delivery is a later,
+      // independent attempt; a send failure can never re-enter this callback.
+      const receipt = await unified.commit(task, toolResultToCompletion(completedResult), unifiedOptions);
+      if (receipt.kind !== 'committed') {
+        emitHandlerFailed(auditWriter, {
+          fullTaskId: task.id as FullTaskId,
+          shortTaskId: taskShortId(task),
+          context: 'unified_completion_not_committed',
+          error: receipt.kind,
+        });
+        return;
+      }
+    } else {
+      // Legacy path retained until activation.
+      try {
+        await sendToolResult(fs, auditWriter, task, completedResult, false, resultDeliveryDeps);
+      } catch (sendErr) {
+        // sendToolResult 本身失败：降级写最小通知，不进入重试（执行已成功）
+        await sendFallbackResult(fs, auditWriter, task, { schema_version: 1, content: 'Failed to send result', isError: true }, resultDeliveryDeps).catch((e) => {
+          emitHandlerFailed(auditWriter, {
+            fullTaskId: task.id as FullTaskId,
+            shortTaskId: taskShortId(task),
+            context: 'sendFallbackResult_error_path',
+            error: formatErr(e),
+          });
+        });
+      }
+    }
+    success = true;
+    emitTaskCompleted(auditWriter, {
+      fullTaskId: task.id as FullTaskId,
+      shortTaskId: taskShortId(task),
+      status: 'ok',
+      kind: 'tool',
+      toolName: task.toolName,
+      elapsedMs: Date.now() - taskStartTime,
+      retries: completedAttempt,
+    });
+    // tool_async_result：仅当 toolUseId 已记录时写入
+    if (task.toolUseId) {
+      emitToolAsyncResult(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        toolName: task.toolName,
+        toolUseId: task.toolUseId,
+      });
     }
   }
 

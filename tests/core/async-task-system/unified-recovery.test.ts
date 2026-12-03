@@ -163,6 +163,30 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
       ].sort());
   });
 
+  it.each(['missing', 'malformed', 'nonzero_exit'] as const)('classifies migrated exec from exit facts, preserving original bytes: %s', async kind => {
+    const original = task({ mode: 'migrated', terminalState: 'failed' });
+    seedActive('running', original);
+    seedV1({ content: 'command output', is_error: true });
+    const exitPath = `${TASKS_QUEUES_RESULTS_DIR}/${ID}/exit.json`;
+    const exit = kind === 'malformed' ? '{broken' : JSON.stringify({ version: 1, taskId: ID,
+      completedAt: '2026-12-02T00:00:00.000Z', classification: 'nonzero_exit', exitCode: 7 });
+    if (kind !== 'missing') await nodeFs.writeAtomic(exitPath, exit);
+    await activateQueueProtocol(nodeFs, 2);
+    const result = await migrateLegacyTaskToV2({ fs: nodeFs }, { task: original });
+    if (kind === 'nonzero_exit') {
+      expect(result.kind).toBe('migrated');
+      expect(await readTaskCompletionRecord(nodeFs, ID)).toMatchObject({ terminal: 'done',
+        disposition: 'returned', result: { content: 'command output', is_error: true } });
+    } else {
+      expect(result.kind).toBe('not_migratable');
+      expect(JSON.parse(await nodeFs.read(`${TASKS_QUEUES_RESULTS_DIR}/${ID}/${RESULT_ENVELOPE_FILE}`)).schema_version).toBe(1);
+      expect(await nodeFs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${ID}.json`)).toBe(true);
+    }
+    if (kind !== 'missing') {
+      expect(await nodeFs.read(`${TASKS_QUEUES_RESULTS_DIR}/${ID}/${MIGRATION_DIR}/exit.json`)).toBe(exit);
+    }
+  });
+
   it('classifies old terminal history without writing v2 or resending', async () => {
     const donePath = path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${ID}.json`);
     fs.writeFileSync(donePath, JSON.stringify(task({ terminalState: 'done' })));

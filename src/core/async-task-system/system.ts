@@ -44,11 +44,15 @@ import { createAsyncExecWrapper, type AsyncExecWrapperParams, ASYNC_EXEC_MIGRATE
 import { activateQueueProtocol, assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from './completion-owner.js';
 import { createDeliveryDriver } from './delivery-driver.js';
+import { TaskMutationQueue } from './task-mutation-queue.js';
+import { readCancelIntent, persistCancelIntent, hasCompletionArtifact } from './cancel-intent.js';
+import { readTaskCompletionRecord } from './processed-result-store.js';
 import { migrateLegacyTaskToV2 } from './completion-migration.js';
 import {
   cancelledBeforeExecutionResult,
   cancelledWhileWaitingResult,
   overflowResult,
+  startFailureResult,
 } from './terminal-disposition.js';
 import { createPendingWatcher, type PendingWatcherHandle } from './pending-watcher.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
@@ -66,8 +70,6 @@ import {
   emitCancelPromiseRejected,
   emitCancelSettleTimeout,
   emitCancelled,
-  emitTaskCancelRaceLostToDispatch,
-  emitParseFailed,
   emitShutdownTimeout,
   emitPreparedTaskReplayConfirmed,
   emitPreparedTaskIdentityConflict,
@@ -179,7 +181,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private fsFactory: (baseDir: string) => FileSystem;
   private readonly shortIdIndex: ShortIdIndex;
   private readonly pendingQueueMax: number;
-  private readonly terminalCompletion: import('./types.js').TaskTerminalCompletionPort;
   private readonly completionOwner: InternalTaskCompletionOwner;
   private readonly deliveryDriver: import('./types.js').TaskDeliveryDriverLifecycle;
   private readonly sendResult: SendResult<SubAgentTask>;
@@ -201,6 +202,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * （M#4 依赖稳定——构造期注入、运行期不再变）。
    */
   private configFrozen = false;
+  private initialization: Promise<void> | undefined;
+  private initialized = false;
+
+  private assertInitialized(): void {
+    if (!this.initialized) throw new Error('AsyncTaskSystem initialization is not complete; task admission rejected');
+  }
 
   /** phase 1863 (AT-D4)：装配依赖面冻结 guard。 */
   private assertConfigOpen(op: string): void {
@@ -324,6 +331,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
   private _snapshotShutdown(operation: ShutdownOperation): TaskShutdownObservation {
     const pending = new Set<string>(operation.unknownPending);
+    const completion = this.completionOwner.observe();
+    for (const ref of completion.unsafe) pending.add(`completion:${ref}`);
     for (const slot of this.heldWork.values()) pending.add(slot.workRef);
     const deliveryObservation = this.deliveryDriver.observe();
     for (const packetId of deliveryObservation.inFlight) pending.add(`delivery:${packetId}`);
@@ -335,7 +344,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       work: operation.finalState ?? 'active',
       pending: [...pending],
       failures: operation.failures.map(failure => ({ ...failure })),
-      recoveryRefs: [...operation.recoveryRefs],
+      recoveryRefs: [...new Set([...operation.recoveryRefs, ...completion.recoverable.map(ref => `completion:${ref}`)])],
     };
   }
 
@@ -364,7 +373,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       if (deliveryBusy()) await driver.whenIdle();
       else await this._waitForWorkDrain();
     }
-    operation.finalState = operation.unknownPending.size > 0 ? 'unknown' : 'quiesced';
+    try {
+      await this.completionOwner.retryPendingCompletions();
+    } catch (error) {
+      // silent: shutdown observation retains the original flush error and unsafe work.
+      this._recordFailure('completion_shutdown_flush', error);
+    }
+    operation.finalState = operation.unknownPending.size > 0 || this.completionOwner.observe().unsafe.length > 0
+      ? 'unknown' : 'quiesced';
     try {
       const snapshot = this._snapshotShutdown(operation);
       this.auditWriter.write(
@@ -420,8 +436,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * but migrates commands that exceed the soft timeout to background execution.
    */
   createAsyncExecWrapper(params: AsyncExecWrapperParams): Tool {
-    return createAsyncExecWrapper(params, {
+    const tool = createAsyncExecWrapper(params, {
       fs: this.fs,
+      mutationQueue: this.mutationQueue,
+      assertAdmission: () => this.assertInitialized(),
+      holdBackground: (id, operation) => this._runHeldWork('exec_monitor', id, operation, { allowWhenStopping: true }),
       auditWriter: this.auditWriter,
       retryBaseDelayMs: this.retryBaseDelayMs,
       moveTaskToDone: (id: TaskId) => this.moveTaskToDone(id),
@@ -433,9 +452,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       writeInboxAsync: this.writeInboxAsync,
       unifiedCompletion: { commit: (t, r, o) => this.completionOwner.complete(t, r, o) },
     });
+    return {
+      ...tool,
+      execute: (args, ctx) => this._runHeldWork('exec_wrapper', 'exec', () => tool.execute(args, ctx)),
+    };
   }
 
   private readonly retryBaseDelayMs: number;
+  private readonly mutationQueue = new TaskMutationQueue();
   private readonly executors: Record<TaskKind, TaskDispatchFn>;
 
   constructor(
@@ -465,7 +489,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       },
     };
     let ownerRef: InternalTaskCompletionOwner | undefined;
-    const deliveryDriver = options.deliveryDriver ?? createDeliveryDriver({
+    const deliveryDriver = createDeliveryDriver({
       fs,
       auditWriter: options.auditWriter,
       ...(options.writeInboxAsync !== undefined ? { writeInboxAsync: options.writeInboxAsync } : {}),
@@ -477,6 +501,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       fs,
       auditWriter: options.auditWriter,
       deliveryDriver,
+      mutationQueue: this.mutationQueue,
     });
     ownerRef = completionOwner;
     this.deliveryDriver = deliveryDriver;
@@ -486,15 +511,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     this.fsFactory = options.fsFactory;
     this.shortIdIndex = options.shortIdIndex;
     this.pendingQueueMax = options.pendingQueueMax ?? PENDING_QUEUE_MAX;
-    this.terminalCompletion = options.terminalCompletion ?? {
-      commit: async (task, result, opts) => {
-        const receipt = await completionOwner.complete(task, result, opts);
-        return receipt as unknown as {
-          readonly kind: 'committed' | 'pending_confirmation' | 'conflict' | 'invalid_result';
-          readonly [key: string]: unknown;
-        };
-      },
-    };
     this.sendResult = options.sendResult ?? sendResult;
     this.sendFallbackResult = options.sendFallbackResult ?? sendFallbackResult;
     this.sendToolResult = options.sendToolResult ?? sendToolResult;
@@ -508,36 +524,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         if (task.kind !== 'tool') return;
         const tool = this.registry.getAll().find(t => t.name === task.toolName);
         if (!tool) {
-          const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
-          try {
-            await this._setTerminalState(runningPath, 'failed');
-            await this.fs.move(runningPath, `${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`)
-              .catch((moveErr) => {
-                emitMoveFailed(this.auditWriter, {
-                  fullTaskId: task.id as FullTaskId,
-                  shortTaskId: taskShortId(task),
-                  context: 'tool_not_found_move_to_failed',
-                  error: formatErr(moveErr),
-                });
-              });
-          } catch (e) {
-            // _setTerminalState failed — audit and keep running for recovery
-            emitMoveFailed(this.auditWriter, {
-              fullTaskId: task.id as FullTaskId,
-              shortTaskId: taskShortId(task),
-              context: 'tool_not_found_set_terminal_state_failed',
-              error: formatErr(e),
-            });
-          }
-          const violationMsg = `Tool "${task.toolName}" not found in registry (装配 bug)`;
-          this.auditWriter?.write(
-            TASK_AUDIT_EVENTS.INVARIANT_VIOLATION,
-            `site=async-task-system/system.ts:151`,
-            `kind=tool_not_found_registry`,
-            `toolName=${task.toolName}`,
-            `msg=${violationMsg}`,
-          );
-          throw new Error(`[INVARIANT VIOLATION] async-task-system: ${violationMsg}`);
+          await completionOwner.complete(task, startFailureResult(`Tool "${task.toolName}" not found in registry`),
+            { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
+          return;
         }
         const reconstructedCtx = this.buildToolTaskExecContext(task, signal);
         const callback = () => tool.execute(task.args, reconstructedCtx);
@@ -575,7 +564,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             if (state) state.execution = ref;
             // The reference may arrive after requestShutdown took its snapshot.
             // Register and stop that late reference without waiting for watcher.close.
-            if (this._shuttingDown) this._requestExecutionStop(fullId, ref);
+            if (this._shuttingDown || signal.aborted) this._requestExecutionStop(fullId, ref);
           },
           deliverySink: this.deliverySink,
           unifiedCompletion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
@@ -605,7 +594,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   async initialize(): Promise<void> {
-    return this._runHeldWork('initialize', 'initialize', () => this._initializeHeld());
+    this.initialization ??= this._runHeldWork('initialize', 'initialize', () => this._initializeHeld());
+    return this.initialization;
   }
 
   private async _initializeHeld(): Promise<void> {
@@ -650,11 +640,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // R1: recover durable v2 completions/packets before the legacy execution
     // recovery. A saved completion is advanced to done/failed here, so recovery
     // never re-runs its callback/processor.
-    await this.completionOwner.initialize();
+    await this.completionOwner.recoverCompletions();
 
     // Cold-start recovery: running tasks are moved back to pending by recoverTasks.
     // No in-memory pending queue is kept; pending state is derived from fs on demand.
     await recoverTasks({
+      unifiedCompletion: { commit: (t, r, o) => this.completionOwner.complete(t, r, o) },
+      mutationQueue: this.mutationQueue,
+      lockedCompletion: { commit: (t, r, o) => this.completionOwner.completeLocked(t, r, o) },
       fs: this.fs,
       auditWriter: this.auditWriter,
       sendResult: this.sendResult,
@@ -679,7 +672,13 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
     // Phase 1934 Step D：startup 重建等待订阅——扫 running/ 残留等待事实，按最早
     // expiresAt 安排到期检查（LLM 探针时间归 orchestrator owner，不在此排）。
+    await this.completionOwner.retryPendingCompletions().catch(error => {
+      // silent: the owner retains all failed work; initialization starts its retry driver below.
+      emitRecoveryFailed(this.auditWriter, { context: 'initial_completion_pending', error: formatErr(error) });
+    });
+    await this.deliveryDriver.initialize();
     await this._rescheduleWaitDeadlineFromDisk();
+    this.initialized = true;
 
   }
 
@@ -694,22 +693,28 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       let entries;
       try {
         entries = await this.fs.list(dir, { includeDirs: false });
-      } catch {
-        continue;
+      } catch (error) {
+        if (isFileNotFound(error)) continue;
+        throw error;
       }
       for (const entry of entries) {
         if (!entry.name.endsWith('.json')) continue;
         const taskPath = `${dir}/${entry.name}`;
         let task: SubAgentTask | ToolTask;
         try {
-          task = JSON.parse(await this.fs.read(taskPath)) as SubAgentTask | ToolTask;
-        } catch {
+          const parsed: unknown = JSON.parse(await this.fs.read(taskPath));
+          if (!validateTaskShape(parsed)) throw new Error('migration task shape mismatch');
+          task = parsed as SubAgentTask | ToolTask;
+          if (entry.name !== `${task.id}.json`) throw new Error('migration task path identity mismatch');
+        } catch (error) {
+          emitRecoveryFailed(this.auditWriter, { path: taskPath, context: 'migration_task_read', error: formatErr(error) });
           continue;
         }
         const taskId = String(task.id);
         const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
         if (!(await this.fs.exists(envelopePath))) continue;
-        const result = await migrateLegacyTaskToV2({ fs: this.fs }, { task });
+        try {
+        const result = await this.mutationQueue.run(taskId, () => migrateLegacyTaskToV2({ fs: this.fs }, { task }));
         this.auditWriter.write(
           TASK_AUDIT_EVENTS.DELIVERY_MIGRATED,
           `taskId=${taskId}`,
@@ -717,6 +722,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           ...(result.kind === 'migrated' ? [`backupDir=${result.backupDir}`] : []),
           ...(result.kind === 'not_migratable' ? [`reason=${result.reason}`] : []),
         );
+        } catch (error) {
+          emitRecoveryFailed(this.auditWriter, { taskId, context: 'completion_migration', error: formatErr(error) });
+        }
       }
     }
   }
@@ -882,6 +890,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * initialize() has completed.
    */
   async startDispatch(): Promise<void> {
+    this.assertInitialized();
     if (this._dispatchRunning) return;
     if (this._startPromise) return this._startPromise;
 
@@ -1030,8 +1039,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     }
     this._waitDispositionInFlight.add(fullId);
     try {
-      const outcome = await applyWaitDisposition(
+      const outcome = await this.mutationQueue.run(fullId, async () => {
+        if (await hasCompletionArtifact(this.fs, fullId) || await readCancelIntent(this.fs, fullId)) return { kind: 'deferred' as const };
+        return applyWaitDisposition(
         {
+          unifiedCompletion: { commit: (t, r, o) => this.completionOwner.completeLocked(t, r, o) },
           fs: this.fs,
           auditWriter: this.auditWriter,
           sendFallbackResult: this.sendFallbackResult,
@@ -1046,6 +1058,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           mayProceed: () => !this._shuttingDown && !this.cancellingIds.has(fullId),
         },
       );
+      });
       return outcome.kind === 'resumed' ? 1 : 0;
     } finally {
       this._waitDispositionInFlight.delete(fullId);
@@ -1147,6 +1160,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     taskKind: 'subagent',
     payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
   ): Promise<ShortTaskId> {
+    this.assertInitialized();
     return this._runHeldWork('schedule', 'schedule', slot => this._scheduleHeld(taskKind, payload, slot));
   }
 
@@ -1187,6 +1201,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     } as SubAgentTask;
 
     await this._persistSubagentTask(task, taskKind, 'schedule_subagent');
+    // This owner already knows the durable admission; native watch delivery is
+    // only needed for external writes, never as the sole trigger for our own.
+    if (!this._shuttingDown) await this._enqueueAndDispatch(task);
     return shortId;
   }
 
@@ -1221,6 +1238,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     taskKind: 'subagent',
     prepared: PreparedSubagentSchedule,
   ): Promise<PreparedScheduleResult> {
+    this.assertInitialized();
     const result = await this._runHeldWork(
       'schedule_prepared',
       prepared.id,
@@ -1868,6 +1886,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           continue;
         }
 
+        if (await hasCompletionArtifact(this.fs, String(task.id))) continue;
+        const cancellation = await readCancelIntent(this.fs, String(task.id));
+        if (cancellation) {
+          await this.completionOwner.complete(task, cancelledBeforeExecutionResult(),
+            { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
+          continue;
+        }
+
         // Phase 887: terminalState='failed' — don't dispatch, retry overflow move/notify.
         const ts = ((task as unknown) as Record<string, unknown>).terminalState as string | undefined;
         if (ts === 'failed') {
@@ -1936,68 +1962,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
    * was already marked as failed, and ensures the parent eventually receives the
    * overflow notification even if the first attempt failed.
    */
-  private async _retryOverflowMove(task: SubAgentTask | ToolTask, pendingPath: string): Promise<void> {
-    const fullId = task.id as FullTaskId;
-    const shortId = taskShortId(task);
-    const notifiedPath = `${TASKS_QUEUES_RESULTS_DIR}/${fullId}/result.txt.notified`;
-    let notified: boolean;
-    try {
-      notified = await this.fs.exists(notifiedPath);
-    } catch (e) {
-      emitMoveFailed(this.auditWriter, {
-        fullTaskId: fullId,
-        shortTaskId: shortId,
-        context: 'overflow_marker_read_failed',
-        error: formatErr(e),
-      });
-      return; // can't determine state — stop, retry next cycle
-    }
-
-    if (!notified) {
-      // Notification not yet sent (or marker missing) — retry
-      let notifyOk = false;
-      try {
-        await this.sendFallbackResult(this.fs, this.auditWriter, task,
-          { schema_version: 1, content: 'Task rejected: pending queue overflow.', isError: true }, { writeInboxAsync: this.writeInboxAsync });
-        try {
-          await this.fs.writeAtomic(notifiedPath, '');
-          notifyOk = true;
-        } catch (e) {
-          emitMoveFailed(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            context: 'overflow_marker_write_failed',
-            error: formatErr(e),
-          });
-          // notifyOk stays false — task stays in pending for retry
-        }
-      } catch (e) {
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'retry_overflow_notify_failed',
-          error: formatErr(e),
-        });
-      }
-
-      if (!notifyOk) {
-        // Stay in pending; next dispatch cycle will retry notification.
-        return;
-      }
-    }
-
-    // Notified (or retry succeeded) — move to failed
-    try {
-      await this.fs.move(pendingPath, `${TASKS_QUEUES_FAILED_DIR}/${fullId}.json`);
-    } catch (moveErr) {
-      emitMoveFailed(this.auditWriter, {
-        fullTaskId: fullId,
-        shortTaskId: shortId,
-        context: 'retry_overflow_move',
-        error: formatErr(moveErr),
-      });
-      // Stay in pending — next cycle retries the move.
-    }
+  private async _retryOverflowMove(task: SubAgentTask | ToolTask, _pendingPath: string): Promise<void> {
+    // A legacy terminal intent is an execution barrier, not delivery evidence.
+    // Preserve the rejection as a completion; notification never gates its move.
+    await this.completionOwner.complete(task,
+      { content: 'Task rejected: pending queue overflow.', isError: true, error: 'Task rejected: pending queue overflow.' },
+      { terminal: 'failed', disposition: 'rejected', delivery: task.deliveryMode ?? 'inbox' });
   }
 
   /**
@@ -2061,39 +2031,19 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         cap: this.pendingQueueMax,
       });
 
-      const pendingPath = `${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`;
-      const failedPath = `${TASKS_QUEUES_FAILED_DIR}/${fullId}.json`;
-
-      // Phase 887: mark terminal state FIRST so the dispatcher will not execute
-      // this task while we retry notification / move.
-      // Phase 902: terminalState write failure must propagate — otherwise the task
-      // remains indistinguishable from a normal pending task and may be dispatched.
-      try {
-        await this._setTerminalState(pendingPath, 'failed');
-      } catch (e) {
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cap_overflow_terminal_state_failed',
-          error: formatErr(e),
+      {
+        const receipt = await this.mutationQueue.run(fullId, async () => {
+          if (await hasCompletionArtifact(this.fs, fullId) || await readCancelIntent(this.fs, fullId)) return undefined;
+          return this.completionOwner.completeLocked(task, overflowResult(pendingCount, this.pendingQueueMax),
+            { terminal: 'failed', disposition: 'rejected', delivery: task.deliveryMode ?? 'inbox' });
         });
-        throw e;
-      }
-
-      if (this.terminalCompletion !== undefined) {
-        // Phase 2296 Step H: overflow is a rejected execution disposition with
-        // the original cap facts; no notification success gate.
-        const receipt = await this.terminalCompletion.commit(
-          task,
-          overflowResult(pendingCount, this.pendingQueueMax),
-          { terminal: 'failed', disposition: 'rejected', delivery: 'inbox' },
-        );
+        if (receipt === undefined) return;
         if (receipt.kind !== 'committed') {
           emitMoveFailed(this.auditWriter, {
             fullTaskId: fullId,
             shortTaskId: shortId,
             context: 'cap_overflow_completion_pending',
-            error: receipt.kind,
+            error: `${receipt.kind}: ${formatErr(receipt.error)}`,
           });
         } else {
           // The result delivery is now the owner's packet/driver obligation.
@@ -2104,93 +2054,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         return;
       }
 
-      // Phase 887: send notification. If it fails, don't move; leave the task in
-      // pending so _getPendingTasks can retry on the next dispatch cycle.
-      let notified = false;
-      try {
-        await this.sendFallbackResult(this.fs, this.auditWriter, task,
-          { schema_version: 1, content: `Task rejected: pending queue overflow (${pendingCount} > ${this.pendingQueueMax}).`, isError: true }, { writeInboxAsync: this.writeInboxAsync });
-        try {
-          await this.fs.writeAtomic(`${TASKS_QUEUES_RESULTS_DIR}/${fullId}/result.txt.notified`, '');
-          notified = true;
-        } catch (e) {
-          emitMoveFailed(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            context: 'overflow_marker_write_failed',
-            error: formatErr(e),
-          });
-          // notified stays false — task stays in pending for retry
-        }
-      } catch (e) {
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cap_overflow_notify_failed',
-          error: formatErr(e),
-        });
-      }
-
-      if (!notified) {
-        // Stay in pending (terminalState='failed', no notified marker). The dispatch
-        // loop will call _retryOverflowMove on the next cycle.
-        return;
-      }
-
-      // Notified — safe to move to failed/
-      try {
-        await this.fs.move(pendingPath, failedPath);
-      } catch (moveErr) {
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cap_overflow_move',
-          error: formatErr(moveErr),
-        });
-        // Phase 887: move failed — terminalState + notified marker ensure correct
-        // retry routing on the next cycle via _retryOverflowMove.
-        return;
-      }
-
-      // phase 7: Notify self daemon of system-level overload (best-effort) / dedup 同 overflow 窗口 1 通知
-      // phase 37 rename: motion daemon → 写 motion 自家、worker daemon → 写 worker 自家
-      // phase 1836: 正文为本次拒绝的最小事实（任务身份 + 拒绝处置前观测的数量/上限 +
-      // 已执行处置），观测含本次任务、不是收到通知时的实时状态，不推断长期故障。
-      if (this.selfInbox && !this.overflowNotified) {
-        try {
-          this.selfInbox.writeSync({
-            type: 'task_queue_overflow',
-            source: 'async-task-system',
-            priority: 'critical',
-            body: taskQueueOverflowBody({
-              taskId: fullId,
-              queueLength: pendingCount,
-              cap: this.pendingQueueMax,
-            }),
-            idPrefix: `${Date.now()}_overflow`,
-            extraFields: {
-              cap: String(this.pendingQueueMax),
-              queue_length: String(pendingCount),
-            },
-          });
-          emitPendingQueueOverflowNotified(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            queueLength: pendingCount,
-            cap: this.pendingQueueMax,
-          });
-          this.overflowNotified = true;   // dedup until queue drains below cap
-        } catch (notifyErr) {
-          emitMoveFailed(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            context: 'overflow_notify_failed',
-            error: formatErr(notifyErr),
-          });
-        }
-      }
-
-      return;
     }
 
     // phase 7: queue 已降回 cap 以下 / 重置 dedup 允许下次 overflow 再发通知
@@ -2285,6 +2148,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
       await recoverMigratedToolTask(
         {
+          unifiedCompletion: { commit: (t, r, o) => this.completionOwner.complete(t, r, o) },
           fs: this.fs,
           auditWriter: this.auditWriter,
           sendResult: this.sendResult,
@@ -2319,7 +2183,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           if (this._shuttingDown) break;
           const task = pendingTasks.find(t => !this.executingTasks.has(t.id as FullTaskId));
           if (!task) break;
-          this._launchTask(task);
+          if (!(await this._launchTask(task))) break;
         }
         if (this._shuttingDown) return;
         // 原子化睡眠：注册 waiter + 检查 pending flag 在 Promise constructor 内同步完成
@@ -2358,36 +2222,32 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   /**
    * Start a task: move from pending to running, then execute
    */
-  private _launchTask(task: SubAgentTask | ToolTask): void {
+  private async _launchTask(task: SubAgentTask | ToolTask): Promise<boolean> {
     const fullId = task.id as FullTaskId;
-    const abortController = new AbortController();
-    let resolvePromise!: () => void;
-    let rejectPromise!: (error: unknown) => void;
-    const promise = new Promise<void>((resolve, reject) => {
-      resolvePromise = resolve;
-      rejectPromise = reject;
-    });
-    // The deferred task-state promise is observed by cancellation/shutdown. The
-    // noop branch prevents a late rejection from becoming unhandled; it does not
-    // alter the original failure retained by the held execution slot.
-    void promise.catch(() => {
-      // silent: the held execution slot retains the rejection; this observer prevents an unhandled rejection.
-    });
-    this.executingTasks.set(fullId, { abortController, promise });
-    let execution: Promise<void>;
+    let releaseAdmission!: () => void;
+    const admitted = new Promise<void>(resolve => { releaseAdmission = resolve; });
     try {
-      execution = this._runHeldWork(
-        'execution',
-        fullId,
-        slot => this._startTask(task, abortController.signal, slot),
-      );
-    } catch (error) {
-      // Registration failed before _startTask: executor start count remains zero.
-      this.executingTasks.delete(fullId);
-      rejectPromise(error);
-      throw error;
-    }
-    execution.then(resolvePromise, rejectPromise);
+      return await this.mutationQueue.run(fullId, async () => {
+      if (this._shuttingDown || this.executingTasks.has(fullId)
+        || await hasCompletionArtifact(this.fs, fullId) || await readCancelIntent(this.fs, fullId)) return false;
+      await this.movePendingToRunning(fullId);
+      if (this._shuttingDown) { this._noteExecutionNotStarted(fullId); return false; }
+      const abortController = new AbortController();
+      let resolvePromise!: () => void;
+      let rejectPromise!: (error: unknown) => void;
+      const promise = new Promise<void>((resolve, reject) => { resolvePromise = resolve; rejectPromise = reject; });
+      void promise.catch(() => {
+        // silent: the held execution slot retains the original rejection.
+      });
+      this.executingTasks.set(fullId, { abortController, promise });
+      // Registration happens before releasing admission. _startTask queues the
+      // final check, but its execution promise is NEVER awaited under this lock.
+      const execution = this._runHeldWork('execution', fullId,
+        async slot => { await admitted; return this._startTask(task, abortController.signal, slot); });
+      execution.then(resolvePromise, rejectPromise);
+      return true;
+      });
+    } finally { releaseAdmission(); }
   }
 
   private async _startTask(
@@ -2397,7 +2257,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   ): Promise<void> {
     let executionAttempted = false;
     try {
-      await this.movePendingToRunning(task.id as FullTaskId);
       if (this._shuttingDown) {
         // The queue move is durable, but no executor has started. Keep the real
         // running artifact and expose its identity for restart recovery.
@@ -2426,8 +2285,21 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         });
       }
 
-      executionAttempted = true;
-      await this.executors[task.kind](task, signal);
+      let execution: Promise<void> | undefined;
+      await this.mutationQueue.run(String(task.id), async () => {
+        const completed = await hasCompletionArtifact(this.fs, String(task.id));
+        const cancelled = await readCancelIntent(this.fs, String(task.id));
+        if (completed || this._shuttingDown) return;
+        if (cancelled || signal.aborted) {
+          await this.completionOwner.completeLocked(task, cancelledBeforeExecutionResult(),
+            { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
+          return;
+        }
+        // No await between the final gate and invoking the executor.
+        executionAttempted = true;
+        execution = this.executors[task.kind](task, signal);
+      });
+      if (execution) await execution;
     } catch (error) {
       const errorMsg = formatErr(error);
       const fullId = task.id as FullTaskId;
@@ -2439,20 +2311,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         shortTaskId: shortId,
         error: formatErr(error),
       });
-      // A reference-mode admission/observation error is not proof of physical
-      // convergence. Keep running evidence and never emit a fictitious failed result.
-      if (task.kind === 'subagent' && executionAttempted) return;
-      // A queue move failure occurs before any execution attempt and retains the
-      // existing fallback notification; owner admission/observation failures do not.
-      await this.sendFallbackResult(this.fs, this.auditWriter, task, { schema_version: 1, content: `Task failed to start: ${errorMsg}`, isError: true }, { writeInboxAsync: this.writeInboxAsync }).catch((e) => {
-        emitStartFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'sendFallbackResult',
-          error: formatErr(e),
-        });
-      });
-      
+      // Once invoked, the executor/completion owner retains its actual result.
+      // A submission or audit failure cannot replace that result with a fallback.
+      if (executionAttempted) return;
+      await this.completionOwner.complete(task, startFailureResult(errorMsg),
+        { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
 
     } finally {
       // Remove from running and signal that a slot is free
@@ -2551,6 +2414,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     if (fromPath !== fromFull) {
       await this._migrateTaskJsonId(to, fullId);
     }
+    this.fs.syncSync(to);
+    this.fs.syncSync(TASKS_QUEUES_PENDING_DIR);
+    this.fs.syncSync(TASKS_QUEUES_RUNNING_DIR);
     emitTaskStarted(this.auditWriter, { fullTaskId: fullId, shortTaskId: auditShortId });
   }
 
@@ -2815,8 +2681,69 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     }
     const shortId = this.shortIdIndex.canonicalShortId(fullId) ?? this.shortIdIndex.deriveShortId(fullId);
 
-    // 1. 先检查 running (active execution handles)
-    const state = this.executingTasks.get(fullId);
+    const admission = await this.mutationQueue.run(fullId, async (): Promise<
+      { state: TaskState } | { outcome: CancelOutcome } | undefined
+    > => {
+      const authority = await readTaskCompletionRecord(this.fs, fullId);
+      if (authority) {
+        const terminalDir = authority.terminal === 'done' ? TASKS_QUEUES_DONE_DIR : TASKS_QUEUES_FAILED_DIR;
+        return { outcome: await this.fs.exists(`${terminalDir}/${fullId}.json`)
+          ? { kind: 'already_terminal', taskId: fullId, observedTerminal: authority.terminal }
+          : { kind: 'completion_pending', taskId: fullId, reason: 'existing_authority', evidence: authority } };
+      }
+      if (await hasCompletionArtifact(this.fs, fullId)) {
+        return { outcome: { kind: 'completion_pending', taskId: fullId, reason: 'existing_authority', evidence: { taskId: fullId } } };
+      }
+      const state = this.executingTasks.get(fullId);
+      const queue = state || await this.fs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`) ? 'running' : 'pending';
+      if (!state && !await this.fs.exists(`${queue === 'running' ? TASKS_QUEUES_RUNNING_DIR : TASKS_QUEUES_PENDING_DIR}/${fullId}.json`)) {
+        const entries = await this.fs.list(TASKS_QUEUES_PENDING_DIR, { includeDirs: false });
+        if (entries.some(entry => [fullId, shortId].some(id => entry.name.startsWith(`${id}.json.corrupt-`)))) {
+          emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
+          return { outcome: { kind: 'cancelled', from: 'pending_corrupt' } };
+        }
+        return undefined;
+      }
+      await persistCancelIntent(this.fs, fullId, queue);
+      if (state) { state.abortController.abort(); return { state }; }
+      const file = `${queue === 'running' ? TASKS_QUEUES_RUNNING_DIR : TASKS_QUEUES_PENDING_DIR}/${fullId}.json`;
+      const bytes = await this.fs.read(file);
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(bytes);
+        if (!validateTaskShape(parsed)) throw new Error('shape_mismatch');
+      } catch (error) {
+        const quarantined = await backupCorruptTask(this.fs, this.auditWriter, file, bytes, error);
+        if (quarantined) {
+          emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
+          return { outcome: { kind: 'cancelled', from: 'pending_corrupt' } };
+        }
+        return { outcome: { kind: 'completion_pending', taskId: fullId,
+          reason: 'cancel_task_invalid', evidence: { file, error } } };
+      }
+      if (!validateTaskShape(parsed)) throw new Error('unreachable invalid task');
+      const wait = queue === 'running'
+        ? await loadLLMWait(this.fs, `${TASKS_QUEUES_RESULTS_DIR}/${fullId}`) : undefined;
+      if (queue === 'running' && wait?.kind !== 'ok') {
+        // No process-local execution authority survived restart. The durable
+        // cancellation blocks dispatch; observing an owner cannot grant stop.
+        emitRecoveryFailed(this.auditWriter, { taskId: fullId,
+          context: 'cancel_recovery_pending', error: 'stop authority unavailable after restart' });
+        return { outcome: { kind: 'completion_pending', taskId: fullId,
+          reason: 'execution_stop_unconfirmed', evidence: { cancelIntent: await readCancelIntent(this.fs, fullId) } } };
+      }
+      const from = queue === 'running' ? 'running_waiting' as const : 'pending' as const;
+      const receipt = await this.completionOwner.completeLocked(parsed,
+        queue === 'running' ? cancelledWhileWaitingResult() : cancelledBeforeExecutionResult(),
+        { terminal: 'failed', disposition: 'cancelled', delivery: parsed.deliveryMode ?? 'inbox' });
+      if (receipt.kind !== 'committed') return { outcome: {
+        kind: 'completion_pending', taskId: fullId, reason: receipt.kind, evidence: receipt,
+      } };
+      emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from });
+      return { outcome: { kind: 'cancelled', from } };
+    });
+    if (admission && 'outcome' in admission) return admission.outcome;
+    const state = admission && 'state' in admission ? admission.state : undefined;
     if (state) {
       state.abortController.abort();
       if (state.execution) {
@@ -2879,283 +2806,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       };
     }
 
-    // Phase 1933 Step E：running/ 中无内存句柄 = 可能是持久等待任务（进程重启后
-    // 句柄丢失，任务留 running 等 orchestrator gate 就绪）。等待事实存在 → 按
-    // pending 分支同款语义取消；无句柄且无等待事实 → 维持现状落到 not_found。
-    const waitingOutcome = await this._cancelWaitingTask(fullId, shortId);
-    if (waitingOutcome) return waitingOutcome;
-
-    // 2. 再检查 pending（derive from fs）
-    this.cancellingIds.add(fullId);
-    try {
-      const fullPendingPath = `${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`;
-      const legacyPendingPath = `${TASKS_QUEUES_PENDING_DIR}/${shortId}.json`;
-      const pendingPath = await this.fs.exists(fullPendingPath).then((exists) => exists ? fullPendingPath : legacyPendingPath);
-
-      // Phase 886: if the task file was already quarantined as corrupt (atomic move to
-      // tasks/queues/pending/<id>.json.corrupt-<ts>), don't try to move it to failed/
-      // and don't report TASK_CANCEL_RACE_LOST_TO_DISPATCH on the resulting ENOENT.
-      // Check both full-id and short-id basenames because the backup preserves the
-      // exact filename of the original file that was quarantined.
-      const possibleBasenames = [path.basename(fullPendingPath), path.basename(legacyPendingPath)];
-      const backupExists = await this.fs.list(TASKS_QUEUES_PENDING_DIR, { includeDirs: false })
-        .then((entries) => entries.some((e) => possibleBasenames.some((b) => e.name.startsWith(`${b}.corrupt-`))))
-        .catch(() => false);
-      if (backupExists) {
-        emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
-        return { kind: 'cancelled', from: 'pending_corrupt' };
-      }
-
-      const fileExists = await this.fs.exists(pendingPath);
-
-      if (!fileExists) {
-        const violationMsg = `Task ${shortId} not found in running or pending (race / caller bug)`;
-        this.auditWriter?.write(
-          TASK_AUDIT_EVENTS.INVARIANT_VIOLATION,
-          `site=async-task-system/system.ts:cancel`,
-          `kind=task_not_found`,
-          `fullTaskId=${fullId}`,
-          `shortTaskId=${shortId}`,
-          `msg=${violationMsg}`,
-        );
-        return { kind: 'not_found', taskId };
-      }
-
-      // 从盘读出以决定是否 sendFallbackResult
-      let task: SubAgentTask | ToolTask | undefined;
-      const filePath = pendingPath;
-      let content: string | undefined;
-      let quarantined = false;
-      try {
-        content = await this.fs.read(filePath);
-        const parsed: unknown = JSON.parse(content);
-        if (validateTaskShape(parsed)) {
-          task = parsed as SubAgentTask | ToolTask;
-        } else {
-          quarantined = await backupCorruptTask(this.fs, this.auditWriter, filePath, content, new Error('shape_mismatch'));
-        }
-      } catch (e) {
-        if (content !== undefined) {
-          quarantined = await backupCorruptTask(this.fs, this.auditWriter, filePath, content, e).catch(() => { /* silent: fs.move path covered by backupCorruptTask */ }) ?? false;
-        }
-        // read 失败 → 跳过 / 后续 move 仍尝试
-        // phase 1013 E.4: parse fail 显式 audit 留痕
-        emitParseFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cancel_pending_load',
-          error: formatErr(e),
-        });
-      }
-
-      // Phase 887: if backupCorruptTask successfully quarantined the file, there is
-      // no pending file to move and no race-lost. Emit CANCELLED and return.
-      if (quarantined) {
-        emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
-        return { kind: 'cancelled', from: 'pending_corrupt' };
-      }
-
-      if (task !== undefined && this.terminalCompletion !== undefined) {
-        // Phase 2296 Step H: persist the cancellation result+terminal first;
-        // notification is no longer a precondition for the task being cancelled.
-        const receipt = await this.terminalCompletion.commit(
-          task,
-          cancelledBeforeExecutionResult(),
-          { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' },
-        );
-        if (receipt.kind === 'committed') {
-          emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending' });
-          return { kind: 'cancelled', from: 'pending' };
-        }
-        return {
-          kind: 'completion_pending',
-          taskId: fullId,
-          reason: receipt.kind,
-          evidence: receipt,
-        };
-      }
-
-      // Phase 906: notify BEFORE committing terminal state. If notification fails,
-      // stay in pending so the dispatcher/recovery can retry.
-      let notified = false;
-      let notifyError: string | undefined;
-      if (task) {
-        try {
-          await this.sendFallbackResult(this.fs, this.auditWriter, task, { schema_version: 1, content: 'Task cancelled before execution', isError: true }, { writeInboxAsync: this.writeInboxAsync });
-          notified = true;
-          await this.fs.writeAtomic(
-            `${TASKS_QUEUES_RESULTS_DIR}/${fullId}/result.txt.notified`, ''
-          ).catch(() => { /* silent: best-effort cleanup */ });
-        } catch (e) {
-          notifyError = formatErr(e);
-          emitMoveFailed(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            context: 'cancel_notify_failed',
-            error: notifyError,
-          });
-        }
-      }
-
-      if (!notified && task) {
-        // phase 1790: 通知失败不再静默 void —— pending 保留（不移动、可重试），
-        // typed outcome 携带 taskId/path/原始 error；cancel_notify_failed audit 保留。
-        return { kind: 'pending_notification_failure', taskId: fullId, path: filePath, error: notifyError ?? 'unknown' };
-      }
-
-      // 文件：pending → failed
-      let moveFailed = false;
-      let raceLost = false;
-      await this.fs.move(
-        pendingPath,
-        `${TASKS_QUEUES_FAILED_DIR}/${fullId}.json`
-      ).catch((e) => {
-        if (isFileNotFound(e)) {
-          // race-loss: dispatch 已 movePendingToRunning / cancel pending move 失败是预期 (phase 1011 D.3)
-          raceLost = true;
-          emitTaskCancelRaceLostToDispatch(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId });
-        } else {
-          moveFailed = true;
-          emitMoveFailed(this.auditWriter, {
-            fullTaskId: fullId,
-            shortTaskId: shortId,
-            context: 'cancel_pending_move',
-            error: formatErr(e),
-          });
-        }
-      });
-
-      if (moveFailed) {
-        // File is still in pending; task will execute. Propagate failure so caller knows.
-        throw new Error(`Cancel failed: cannot move task ${shortId} to failed`);
-      }
-
-      if (raceLost) {
-        // Dispatch already moved the task to running. Try to abort the running task.
-        const state = this.executingTasks.get(fullId);
-        if (state) {
-          state.abortController.abort();
-        }
-        // phase 1790: race loss typed 返回（cancel() 兼容包装投影为 legacy throw）
-        return { kind: 'race_lost_to_dispatch', taskId: fullId };
-      }
-
-      emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending' });
-      return { kind: 'cancelled', from: 'pending' };
-    } finally {
-      this.cancellingIds.delete(fullId);
-    }
-  }
-
-  /**
-   * Phase 1933 Step E：持久等待任务取消（running/ 中无内存句柄 + 磁盘 llm-wait
-   * 事实存在）。语义对齐 pending 分支：读出任务 → sendFallbackResult 通知（失败
-   * → 任务留 running、返回 pending_notification_failure 可重试）→ move
-   * running→failed；事实文件保留作证据（不清除）。
-   * 无等待事实（含损坏——损坏处置归恢复路径）→ undefined，caller 维持 not_found。
-   */
-  private async _cancelWaitingTask(fullId: FullTaskId, shortId: ShortTaskId): Promise<CancelOutcome | undefined> {
-    const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`;
-    if (!(await this.fs.exists(runningPath))) return undefined;
-    let waitLoad: Awaited<ReturnType<typeof loadLLMWait>>;
-    try {
-      waitLoad = await loadLLMWait(this.fs, `${TASKS_QUEUES_RESULTS_DIR}/${fullId}`);
-    } catch (e) {
-      // 读取失败不猜——留证并维持现状（不作 waiting 处置）
-      emitParseFailed(this.auditWriter, {
-        fullTaskId: fullId,
-        shortTaskId: shortId,
-        context: 'cancel_waiting_fact_load',
-        error: formatErr(e),
-      });
-      return undefined;
-    }
-    if (!waitLoad || waitLoad.kind !== 'ok') return undefined;
-
-    // 从盘读出以决定是否 sendFallbackResult（mirror pending 分支）
-    let task: SubAgentTask | ToolTask | undefined;
-    try {
-      const content = await this.fs.read(runningPath);
-      const parsed: unknown = JSON.parse(content);
-      if (validateTaskShape(parsed)) {
-        task = parsed as SubAgentTask | ToolTask;
-      }
-    } catch (e) {
-      // read/parse 失败 → 跳过通知，后续 move 仍尝试（mirror pending 分支）
-      emitParseFailed(this.auditWriter, {
-        fullTaskId: fullId,
-        shortTaskId: shortId,
-        context: 'cancel_waiting_load',
-        error: formatErr(e),
-      });
-    }
-
-    if (task !== undefined && this.terminalCompletion !== undefined) {
-      const receipt = await this.terminalCompletion.commit(
-        task,
-        cancelledWhileWaitingResult(),
-        { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' },
-      );
-      if (receipt.kind === 'committed') {
-        emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'running_waiting' });
-        return { kind: 'cancelled', from: 'running_waiting' };
-      }
-      return { kind: 'completion_pending', taskId: fullId, reason: receipt.kind, evidence: receipt };
-    }
-
-    // Phase 906 语义保持：通知先于终态提交；通知失败留 running 可重试。
-    let notified = false;
-    let notifyError: string | undefined;
-    if (task) {
-      try {
-        await this.sendFallbackResult(this.fs, this.auditWriter, task, { schema_version: 1, content: 'Task cancelled while waiting for LLM recovery', isError: true }, { writeInboxAsync: this.writeInboxAsync });
-        notified = true;
-      } catch (e) {
-        notifyError = formatErr(e);
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cancel_notify_failed',
-          error: notifyError,
-        });
-      }
-    }
-    if (!notified && task) {
-      return { kind: 'pending_notification_failure', taskId: fullId, path: runningPath, error: notifyError ?? 'unknown' };
-    }
-
-    // 文件：running → failed（等待任务不误转 done）
-    let moveFailed = false;
-    let raceLost = false;
-    await this.fs.move(
-      runningPath,
-      `${TASKS_QUEUES_FAILED_DIR}/${fullId}.json`
-    ).catch((e) => {
-      if (isFileNotFound(e)) {
-        // ENOENT = 并发移除（如恢复路径刚唤醒重派）——mirror pending 分支 race 语义
-        raceLost = true;
-        emitTaskCancelRaceLostToDispatch(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId });
-      } else {
-        moveFailed = true;
-        emitMoveFailed(this.auditWriter, {
-          fullTaskId: fullId,
-          shortTaskId: shortId,
-          context: 'cancel_waiting_move',
-          error: formatErr(e),
-        });
-      }
-    });
-
-    if (moveFailed) {
-      // 语义不改写（mirror pending 分支）：move 非 ENOENT 失败维持 throw
-      throw new Error(`Cancel failed: cannot move task ${shortId} to failed`);
-    }
-    if (raceLost) {
-      return { kind: 'race_lost_to_dispatch', taskId: fullId };
-    }
-
-    emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'running_waiting' });
-    return { kind: 'cancelled', from: 'running_waiting' };
+    return { kind: 'not_found', taskId };
   }
 
   /**

@@ -356,6 +356,9 @@ const RESOURCE_FILES = [
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  'tests/core/memory/task-completion-owner.test.ts',
+  'tests/assembly/memory-completion-wiring.test.ts',
+  'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
   // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
   'tests/utils/external-global-setup.integration.test.ts',
   // Phase 2284 Step G: real Assembly/SubAgent/CommandTool plus isolated dist/cli.js subprocesses.
@@ -427,6 +430,8 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  'tests/core/async-task-system/completion-owner-retry.test.ts',
+  'tests/core/async-task-system/production-completion-lifecycle.test.ts',
   // Phase 2296 Step L: A01-A25 matrix over real FS, Messaging and ATS owners.
   'tests/core/async-task-system/unified-delivery-matrix.test.ts',
   // Phase 2284 Step F1: real execution records, checkpoint resume and crash boundaries.

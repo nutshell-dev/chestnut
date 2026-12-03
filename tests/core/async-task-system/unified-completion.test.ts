@@ -475,7 +475,7 @@ describe('Phase 2296 Step C: unified completion commit', () => {
     expect((await readTaskCompletionRecord(nodeFs, ID))?.taskId).toBe(ID);
 
     fs.writeFileSync(envelopePath(clawDir), JSON.stringify({ ...readEnvelope(clawDir), schema_version: 1 }));
-    await expect(readTaskCompletionRecord(nodeFs, ID)).rejects.toThrow(/unsupported schema_version/);
+    await expect(readTaskCompletionRecord(nodeFs, ID)).rejects.toThrow(/corrupt/);
 
     const valid = readEnvelope(clawDir);
     fs.writeFileSync(envelopePath(clawDir), JSON.stringify({ ...valid, schema_version: 2, extra: true }));

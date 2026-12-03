@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import * as path from 'path';
@@ -87,6 +88,7 @@ describe('random-dream settlement failures', () => {
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
       motionFs: new NodeFileSystem({ baseDir: motionDir }),
+    get completionGate() { return fixtureCompletionGate(this.motionFs); },
       audit: makeMockAudit(),
       notifyMotion: vi.fn().mockResolvedValue(undefined),
       ...overrides,

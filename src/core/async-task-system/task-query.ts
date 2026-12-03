@@ -79,7 +79,8 @@ export function resolveTaskResultDir(
 
 // ─── Phase 2296 Step J/K: read-only completion query (ATS owner) ──────────────
 import { formatErr } from '../../foundation/node-utils/index.js';
-import { readTaskCompletionRecord, type TaskCompletionRecord } from './processed-result-store.js';
+import { parseEnvelope, readTaskCompletionRecord, type TaskCompletionRecord } from './processed-result-store.js';
+import { readLegacySubmission } from './completion-migration.js';
 import { scanDeliveryPackets } from './delivery-packet-store.js';
 import {
   readDeliveryAttempts,
@@ -294,6 +295,10 @@ async function readDeliveryEvidence(
   fs: FileSystem,
   record: TaskCompletionRecord,
 ): Promise<DeliveryEvidence> {
+  if (await readLegacySubmission(fs, record)) {
+    return { delivery: 'submitted', attempts: [], latestErrors: [], history: [],
+      evidence: { kind: 'legacy_submission', taskId: record.taskId } };
+  }
   const scan = await scanDeliveryPackets(fs);
   const matches = scan.packets.filter(packet =>
     packet.members.some(member => member.taskId === record.taskId));
@@ -409,11 +414,33 @@ export function createTaskCompletionReader(fs: FileSystem): TaskCompletionReader
         return { kind: 'unknown', observedQueue: current.queue, evidence: error };
       }
       if (record === undefined) {
-        // Old terminal history without a v2 record: readable but delivery intent
-        // is unknown; it is never auto-resent by the query.
+        // Only ATS decodes historical result files. A v2 task without its
+        // authority cannot be promoted by a legacy text projection.
+        let content: TaskCompletionContent;
+        try {
+          const task = JSON.parse(await fs.read(current.path));
+          if (task.completionProtocol === 2) {
+            content = { kind: 'unavailable', evidence: { kind: 'missing_v2_authority', taskId: fullId } };
+          } else {
+            const dir = `${TASKS_QUEUES_RESULTS_DIR}/${fullId}`;
+            let result: import('./result-delivery-types.js').TaskCompletionResult;
+            try {
+              const legacy = parseEnvelope(await fs.read(`${dir}/result-envelope.json`), fullId as TaskId);
+              result = { content: legacy.content, isError: legacy.isError,
+                ...(legacy.metadata !== undefined ? { metadata: legacy.metadata } : {}) };
+            } catch (error) {
+              if (!isFileNotFound(error)) throw error;
+              result = { content: await fs.read(`${dir}/result.txt`), isError: current.queue === 'failed' };
+            }
+            const link = await readTaskExecutionLinkForQuery(fs, fullId as import('./types.js').FullTaskId);
+            content = { kind: 'available', result, log: { kind: 'available', location: link ?? { runId: fullId, resultDir: dir } } };
+          }
+        } catch (error) {
+          // silent: returned as unavailable content with original evidence.
+          content = { kind: 'unavailable', evidence: error };
+        }
         return {
-          kind: 'terminal', queue: current.queue, delivery: 'historical_unknown',
-          content: { kind: 'unavailable', evidence: { kind: 'historical_unknown', taskId: fullId } },
+          kind: 'terminal', queue: current.queue, delivery: 'historical_unknown', content,
           attempts: [], latestErrors: [], history: [],
         };
       }

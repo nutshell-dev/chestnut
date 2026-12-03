@@ -23,6 +23,16 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { PreparedSubagentSchedule } from '../../../src/core/async-task-system/types.js';
 import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
+const owners: AsyncTaskSystem[] = [];
+async function ready(system: AsyncTaskSystem): Promise<AsyncTaskSystem> {
+  owners.push(system);
+  await system.initialize();
+  return system;
+}
+async function stopOwners(): Promise<void> {
+  for (const system of owners.splice(0)) await system.requestShutdown().completion;
+}
+
 function makeAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
   const events: Array<[string, ...(string | number)[]]> = [];
   const audit: AuditLog = {
@@ -85,10 +95,11 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
     mkdirSync(baseDir, { recursive: true });
     fs = new NodeFileSystem({ baseDir });
     audit = makeAudit();
-    system = createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+    system = await ready(createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   });
 
   afterEach(async () => {
+    await stopOwners();
     await cleanupTempDir(baseDir);
   });
 
@@ -110,11 +121,12 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
   it('returns existing for identical payload in each lifecycle directory', async () => {
     const dirs = [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR];
     for (const dir of dirs) {
+      await stopOwners();
       rmSync(baseDir, { recursive: true, force: true });
       mkdirSync(baseDir, { recursive: true });
       fs = new NodeFileSystem({ baseDir });
       audit = makeAudit();
-      system = createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+      system = await ready(createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
 
       const prepared = makePrepared();
       await placeTaskFile(fs, dir, prepared.id, prepared.payload, prepared.createdAt);
@@ -239,7 +251,6 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
   it('keeps file and emits audit when index save fails', async () => {
     const prepared = makePrepared();
     const shortIdIndex = new InMemoryShortIdIndex();
-    shortIdIndex.save = () => { throw new Error('disk full'); };
 
     const customSystem = new AsyncTaskSystem(baseDir, fs, {
       auditWriter: audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter,
@@ -247,6 +258,8 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
       ...makeTaskSystemDeps(),
     });
 
+    await ready(customSystem);
+    shortIdIndex.save = () => { throw new Error('disk full'); };
     const result = await customSystem.schedulePrepared('subagent', prepared);
     expect(result.disposition).toBe('created');
 
@@ -273,16 +286,17 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
   });
 
   afterEach(async () => {
+    await stopOwners();
     await cleanupTempDir(baseDir);
   });
 
-  function makeRaceSystem(raceFs?: FileSystem): AsyncTaskSystem {
-    return createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+  async function makeRaceSystem(raceFs?: FileSystem): Promise<AsyncTaskSystem> {
+    return ready(createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   }
 
   it('concurrent schedulePrepared with same payload yields exactly one created and one pending file', async () => {
     const prepared = makePrepared();
-    const systems = Array.from({ length: 5 }, () => makeRaceSystem());
+    const systems = await Promise.all(Array.from({ length: 5 }, () => makeRaceSystem()));
 
     const results = await Promise.all(systems.map(s => s.schedulePrepared('subagent', prepared)));
 
@@ -299,7 +313,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
 
   it('concurrent schedulePrepared with different payloads yields exactly one created and conflicts for the rest', async () => {
     const id = randomUUID() as import('../../../src/core/async-task-system/types.js').FullTaskId;
-    const systems = Array.from({ length: 3 }, () => makeRaceSystem());
+    const systems = await Promise.all(Array.from({ length: 3 }, () => makeRaceSystem()));
 
     const settled = await Promise.allSettled(systems.map((s, i) => s.schedulePrepared('subagent', makePrepared({
       id,
@@ -346,7 +360,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
       }
     }
 
-    const raceSystem = makeRaceSystem(new WinnerClaimedFs({ baseDir }));
+    const raceSystem = await makeRaceSystem(new WinnerClaimedFs({ baseDir }));
     const result = await raceSystem.schedulePrepared('subagent', prepared);
 
     expect(result.taskId).toBe(prepared.id);
@@ -377,7 +391,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
       }
     }
 
-    const raceSystem = makeRaceSystem(new PhantomConflictFs({ baseDir }));
+    const raceSystem = await makeRaceSystem(new PhantomConflictFs({ baseDir }));
     await expect(raceSystem.schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
 
     // 绝不静默重建：任何 lifecycle 目录都没有该 id 的文件
@@ -392,7 +406,6 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
   it('retry after index save failure replays existing without rewriting the winner file', async () => {
     const prepared = makePrepared();
     const shortIdIndex = new InMemoryShortIdIndex();
-    shortIdIndex.save = () => { throw new Error('disk full'); };
 
     const failingSystem = new AsyncTaskSystem(baseDir, fs, {
       auditWriter: audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter,
@@ -400,6 +413,8 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
       ...makeTaskSystemDeps(),
     });
 
+    await ready(failingSystem);
+    shortIdIndex.save = () => { throw new Error('disk full'); };
     const first = await failingSystem.schedulePrepared('subagent', prepared);
     expect(first.disposition).toBe('created');
 
@@ -409,7 +424,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
     await new Promise(r => setTimeout(r, MTIME_ADVANCE_WAIT_MS));
 
     // index save 失败后的重试：exclusive create 已裁决 winner，replay 不覆盖
-    const retrySystem = makeRaceSystem();
+    const retrySystem = await makeRaceSystem();
     const second = await retrySystem.schedulePrepared('subagent', prepared);
     expect(second.disposition).toBe('existing');
     expect(statSync(pendingPath).mtimeMs).toBe(beforeMtime);
@@ -432,11 +447,12 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
   });
 
   afterEach(async () => {
+    await stopOwners();
     await cleanupTempDir(baseDir);
   });
 
-  function makeSystem(raceFs?: FileSystem): AsyncTaskSystem {
-    return createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+  async function makeSystem(raceFs?: FileSystem): Promise<AsyncTaskSystem> {
+    return ready(createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   }
 
   /** winner 在 claim 落盘后、task 发布前崩潰（claim 已提交、task 从未发布）。 */
@@ -451,7 +467,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
   it('replays winner when the loser scanned empty before the winner claimed and was moved to running (barrier)', async () => {
     const prepared = makePrepared();
-    const winner = makeSystem();
+    const winner = await makeSystem();
     const won = await winner.schedulePrepared('subagent', prepared);
     expect(won.disposition).toBe('created');
     // dispatcher 把 winner move 到 running —— pending 路径腾空
@@ -474,7 +490,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
       }
     }
 
-    const loser = makeSystem(new ScanBlindFs({ baseDir }));
+    const loser = await makeSystem(new ScanBlindFs({ baseDir }));
     const result = await loser.schedulePrepared('subagent', prepared);
 
     expect(result.taskId).toBe(prepared.id);
@@ -491,7 +507,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
   it('completes the winner commit from a stable claim after a crash window (claim exists, no task)', async () => {
     const prepared = makePrepared();
-    const crashedWinner = makeSystem(new CrashAfterClaimFs({ baseDir }));
+    const crashedWinner = await makeSystem(new CrashAfterClaimFs({ baseDir }));
     await expect(crashedWinner.schedulePrepared('subagent', prepared)).rejects.toThrow(/simulated crash/);
 
     // claim 已提交、task 未发布、无 scheduled 事实
@@ -500,7 +516,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
     expect(audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_SCHEDULED)).toHaveLength(0);
 
     // 同 payload 重试以 claim 身份完成 winner 的提交，不生成第二身份
-    const retried = await makeSystem().schedulePrepared('subagent', prepared);
+    const retried = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(retried.taskId).toBe(prepared.id);
     expect(retried.disposition).toBe('created');
 
@@ -510,13 +526,13 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
     expect(scheduledEvents).toHaveLength(1);
 
     // 再次重试只 replay
-    const again = await makeSystem().schedulePrepared('subagent', prepared);
+    const again = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(again.disposition).toBe('existing');
   });
 
   it('tolerates a legacy/corrupt claim whose first read is incomplete but completes during the reread window', async () => {
     const prepared = makePrepared();
-    const crashedWinner = makeSystem(new CrashAfterClaimFs({ baseDir }));
+    const crashedWinner = await makeSystem(new CrashAfterClaimFs({ baseDir }));
     await expect(crashedWinner.schedulePrepared('subagent', prepared)).rejects.toThrow(/simulated crash/);
 
     // Phase 1947 Step B：新发布协议（staging + link）下 claim 路径可见即完整；
@@ -532,7 +548,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
       }
     }
 
-    const retried = await makeSystem(new PartialClaimFs({ baseDir })).schedulePrepared('subagent', prepared);
+    const retried = await (await makeSystem(new PartialClaimFs({ baseDir }))).schedulePrepared('subagent', prepared);
     expect(retried.taskId).toBe(prepared.id);
     expect(retried.disposition).toBe('created');
     expect(await fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`)).toBe(true);
@@ -543,7 +559,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
     await fs.ensureDir(TASKS_QUEUES_CLAIMS_DIR);
     await fs.writeAtomic(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`, 'not-json');
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
+    await expect((await makeSystem()).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
 
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
       expect(await fs.exists(`${dir}/${prepared.id}.json`)).toBe(false);
@@ -568,7 +584,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
       }
     }
 
-    await expect(makeSystem(new PhantomClaimFs({ baseDir })).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
+    await expect((await makeSystem(new PhantomClaimFs({ baseDir }))).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
 
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
       expect(await fs.exists(`${dir}/${prepared.id}.json`)).toBe(false);
@@ -581,7 +597,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
   it('fails closed when the stable claim and the lifecycle task disagree on payload hash', async () => {
     const prepared = makePrepared();
-    await makeSystem().schedulePrepared('subagent', prepared);
+    await (await makeSystem()).schedulePrepared('subagent', prepared);
 
     // 篡改 lifecycle task（claim 保持原 payload hash）
     const tamperedPayload = { ...prepared.payload, intent: 'tampered' };
@@ -589,19 +605,19 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
     // 以 tampered payload 调用：task hash 匹配、claim hash 不匹配 → fail-closed
     const tampered = makePrepared({ id: prepared.id, payload: tamperedPayload });
-    await expect(makeSystem().schedulePrepared('subagent', tampered)).rejects.toThrow(/claim\/task payload hash mismatch/);
+    await expect((await makeSystem()).schedulePrepared('subagent', tampered)).rejects.toThrow(/claim\/task payload hash mismatch/);
   });
 
   it('replays after terminal state with the stable claim in place', async () => {
     const prepared = makePrepared();
-    const winner = makeSystem();
+    const winner = await makeSystem();
     await winner.schedulePrepared('subagent', prepared);
     await fs.move(
       `${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`,
       `${TASKS_QUEUES_DONE_DIR}/${prepared.id}.json`,
     );
 
-    const result = await makeSystem().schedulePrepared('subagent', prepared);
+    const result = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(result.disposition).toBe('existing');
     expect(result.taskId).toBe(prepared.id);
 
@@ -617,7 +633,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
     // 旧数据：task file 存在、无 claim
     await placeTaskFile(fs, TASKS_QUEUES_DONE_DIR, prepared.id, prepared.payload, prepared.createdAt);
 
-    const first = await makeSystem().schedulePrepared('subagent', prepared);
+    const first = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(first.disposition).toBe('existing');
 
     const claim = JSON.parse(await fs.read(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`));
@@ -632,7 +648,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
     const backfilled = audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.PREPARED_TASK_CLAIM_BACKFILLED);
     expect(backfilled).toHaveLength(1);
 
-    const second = await makeSystem().schedulePrepared('subagent', prepared);
+    const second = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(second.disposition).toBe('existing');
     expect(audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.PREPARED_TASK_CLAIM_BACKFILLED)).toHaveLength(1);
   });
@@ -651,11 +667,12 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
   });
 
   afterEach(async () => {
+    await stopOwners();
     await cleanupTempDir(baseDir);
   });
 
-  function makeSystem(raceFs?: FileSystem): AsyncTaskSystem {
-    return createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+  async function makeSystem(raceFs?: FileSystem): Promise<AsyncTaskSystem> {
+    return ready(createTestTaskSystem(baseDir, raceFs ?? fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   }
 
   async function listStaging(): Promise<string[]> {
@@ -683,7 +700,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
       }
     }
 
-    const winner = makeSystem(new BarrierFs({ baseDir }));
+    const winner = await makeSystem(new BarrierFs({ baseDir }));
     const winnerPromise = winner.schedulePrepared('subagent', prepared);
     await stagingEntered;
 
@@ -691,7 +708,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
     expect(await fs.exists(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`)).toBe(false);
 
     // loser 用正常 FS 原子发布自己的 claim
-    const loserResult = await makeSystem().schedulePrepared('subagent', prepared);
+    const loserResult = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(loserResult.disposition).toBe('created');
     expect(await fs.exists(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`)).toBe(true);
 
@@ -713,7 +730,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
 
   it('staging 正常清理：成功发布后 claims 目录只有 claim JSON，无 staging 残留', async () => {
     const prepared = makePrepared();
-    const result = await makeSystem().schedulePrepared('subagent', prepared);
+    const result = await (await makeSystem()).schedulePrepared('subagent', prepared);
     expect(result.disposition).toBe('created');
 
     const claimFiles = await fs.list(TASKS_QUEUES_CLAIMS_DIR, { includeDirs: false });
@@ -737,7 +754,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
     };
     await fs.writeAtomic(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`, JSON.stringify(claim, null, 2));
 
-    await makeSystem().initialize();
+    await (await makeSystem()).initialize();
 
     expect(await fs.exists(`${TASKS_QUEUES_CLAIMS_DIR}/${PREPARED_CLAIM_STAGING_PREFIX}stale-crashed`)).toBe(false);
     expect(await fs.exists(`${TASKS_QUEUES_CLAIMS_DIR}/${prepared.id}.json`)).toBe(true);
@@ -754,7 +771,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
       }
     }
 
-    const result = await makeSystem(new StagingDeleteFailsFs({ baseDir })).schedulePrepared('subagent', prepared);
+    const result = await (await makeSystem(new StagingDeleteFailsFs({ baseDir }))).schedulePrepared('subagent', prepared);
     expect(result.disposition).toBe('created');
 
     const cleanupFailures = audit.events.filter(
@@ -781,11 +798,12 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
   });
 
   afterEach(async () => {
+    await stopOwners();
     await cleanupTempDir(baseDir);
   });
 
-  function makeSystem(): AsyncTaskSystem {
-    return createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter);
+  async function makeSystem(): Promise<AsyncTaskSystem> {
+    return ready(createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   }
 
   async function placeClaim(fullId: string, claim: Record<string, unknown>): Promise<void> {
@@ -804,7 +822,7 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
       createdAt: prepared.createdAt,
     });
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
+    await expect((await makeSystem()).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
 
     // 不创建 task artifact、不产生 scheduled 事实，claim 证据保留
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
@@ -826,13 +844,14 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
       createdAt: prepared.createdAt,
     });
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
+    await expect((await makeSystem()).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
     const conflicts = audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.PREPARED_TASK_IDENTITY_CONFLICT);
     expect(conflicts.some(e => e.some(c => typeof c === 'string' && c.includes('short_id_mismatch')))).toBe(true);
     expect(await fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`)).toBe(false);
   });
 
   it('fails closed when lifecycle task file content id differs from its path', async () => {
+    const system = await makeSystem();
     const prepared = makePrepared();
     const otherId = randomUUID();
     // 路径是 prepared.id，内容 id 是另一个 uuid（同 payload —— hash 不能替代 identity 校验）
@@ -845,7 +864,7 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
     await fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
     await fs.writeAtomic(`${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`, JSON.stringify(task, null, 2));
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/task file identity mismatch/);
+    await expect(system.schedulePrepared('subagent', prepared)).rejects.toThrow(/task file identity mismatch/);
     const conflicts = audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.PREPARED_TASK_IDENTITY_CONFLICT);
     expect(conflicts.some(e => e.some(c => typeof c === 'string' && c.includes('task file identity mismatch')))).toBe(true);
     // 不补建 claim、不产生 scheduled 事实
@@ -864,7 +883,7 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
     await fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
     await fs.writeAtomic(`${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`, JSON.stringify(task, null, 2));
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/task file identity mismatch/);
+    await expect((await makeSystem()).schedulePrepared('subagent', prepared)).rejects.toThrow(/task file identity mismatch/);
     expect(audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_SCHEDULED)).toHaveLength(0);
   });
 
@@ -880,7 +899,7 @@ describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 
       createdAt: prepared.createdAt,
     });
 
-    await expect(makeSystem().schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
+    await expect((await makeSystem()).schedulePrepared('subagent', prepared)).rejects.toThrow(/indeterminate/);
     expect(await fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`)).toBe(false);
     expect(audit.events.filter(e => e[0] === TASK_AUDIT_EVENTS.TASK_SCHEDULED)).toHaveLength(0);
   });

@@ -110,6 +110,22 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
     });
   }
 
+  it('stop during a pending scan releases the existing idle waiter when scan IO ends', async () => {
+    let entered!: () => void; let release!: () => void;
+    const scanning = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const driver = createDeliveryDriver({ fs: nodeFs, auditWriter: makeAudit(),
+      retryPendingCompletions: async () => { entered(); await gate; } });
+    const initializing = driver.initialize();
+    await scanning;
+    driver.requestStop();
+    let idle = false;
+    const waiting = driver.whenIdle().then(() => { idle = true; });
+    await Promise.resolve(); expect(idle).toBe(false);
+    release(); await initializing; await waiting;
+    expect(driver.observe()).toMatchObject({ stopped: true, scanning: false, active: 0 });
+  });
+
   it('closes admission, clears the timer and keeps an in-flight send active until it settles', async () => {
     const packet = makePacket(1);
     await publish(packet);
@@ -266,60 +282,38 @@ describe('Phase 2296 Step E: system delivery-driver lifecycle', () => {
     await cleanupTempDir(tmpDir);
   });
 
-  function makeSystem(driver: import('../../../src/core/async-task-system/types.js').TaskDeliveryDriverLifecycle): AsyncTaskSystem {
+  function makeSystem(writeInboxAsync?: import('../../../src/core/async-task-system/result-delivery-types.js').WriteInboxAsync): AsyncTaskSystem {
     return new AsyncTaskSystem(clawDir, nodeFs, {
-      auditWriter: makeAudit(),
-      shortIdIndex: new InMemoryShortIdIndex(),
-      ...makeTaskSystemDeps(undefined, nodeFs, clawDir),
-      deliveryDriver: driver,
+      auditWriter: makeAudit(), shortIdIndex: new InMemoryShortIdIndex(),
+      ...makeTaskSystemDeps(undefined, nodeFs, clawDir), writeInboxAsync,
     });
   }
 
-  it('initializes the driver and closes it on shutdown', async () => {
-    let initialized = 0;
-    let stopped = 0;
-    const driver = {
-      initialize: async () => { initialized++; },
-      requestStop: () => { stopped++; },
-      observe: () => ({ active: 0, inFlight: [], pendingAck: [], nextAttemptAt: null, stopped: false }),
-      whenIdle: async () => undefined,
-    };
-    const system = makeSystem(driver);
+  it('initializes the actual driver and closes it on shutdown', async () => {
+    const send = vi.fn(async () => undefined);
+    await publishDeliveryPacket(nodeFs, makePacket(90));
+    const system = makeSystem(send);
     await system.initialize();
-    expect(initialized).toBe(1);
-    const outcome = await system.shutdown(1_000);
-    expect(outcome.kind).toBe('converged');
-    expect(stopped).toBe(1);
+    await waitFor(() => send.mock.calls.length === 1);
+    expect((await system.shutdown(1_000)).kind).toBe('converged');
+    await publishDeliveryPacket(nodeFs, makePacket(91));
+    expect(send).toHaveBeenCalledTimes(1);
   });
 
-  it('observes an active delivery as pending work and a timeout is not "stopped"', async () => {
-    let active = 1;
-    let resolveIdle!: () => void;
-    let idle = new Promise<void>(resolve => { resolveIdle = resolve; });
-    const driver = {
-      initialize: async () => undefined,
-      requestStop: () => { /* admission closes, work stays active */ },
-      observe: () => ({
-        active,
-        inFlight: active > 0 ? ['packet-1'] : [],
-        pendingAck: [],
-        nextAttemptAt: null,
-        stopped: false,
-      }),
-      whenIdle: () => idle,
-    };
-    const system = makeSystem(driver);
+  it('observes an actual in-flight delivery until its lower IO settles', async () => {
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const send = vi.fn(() => blocked);
+    const packet = makePacket(92);
+    await publishDeliveryPacket(nodeFs, packet);
+    const system = makeSystem(send);
     await system.initialize();
-
-    const timedOut = await system.shutdown(20);
-    expect(timedOut.kind).toBe('timed_out');
+    await waitFor(() => send.mock.calls.length === 1);
     const handle = system.requestShutdown();
-    expect(handle.snapshot().pending).toContain('delivery:packet-1');
-
-    active = 0;
-    idle = Promise.resolve();
-    resolveIdle();
-    const final = await handle.completion;
-    expect(final.work).toBe('quiesced');
+    try {
+      expect((await system.shutdown(SHUTDOWN_ACTIVE_PROBE_MS)).kind).toBe('timed_out');
+      expect(handle.snapshot().pending).toContain(`delivery:${packet.packetId}`);
+    } finally { release(); }
+    expect((await handle.completion).work).toBe('quiesced');
   });
 });

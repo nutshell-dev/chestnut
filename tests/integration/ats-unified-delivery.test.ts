@@ -62,7 +62,7 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
     await Promise.all(dirs.splice(0).map(dir => cleanupTempDir(dir)));
   });
 
-  async function fixture(): Promise<{
+  async function fixture(seedComponentTask = true): Promise<{
     root: string;
     claw: string;
     taskId: string;
@@ -74,7 +74,7 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
     const claw = path.join(root, '.chestnut', 'claws', 'alice');
     fs.mkdirSync(path.join(claw, TASKS_QUEUES_RUNNING_DIR), { recursive: true });
     const taskId = idFor(1);
-    fs.writeFileSync(
+    if (seedComponentTask) fs.writeFileSync(
       path.join(claw, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`),
       JSON.stringify(toolTask(taskId), null, 2),
     );
@@ -189,6 +189,24 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
       .toBe(content);
     expect(fs.existsSync(path.join(claw, TASKS_QUEUES_RESULTS_DIR, taskId, 'delivery-result.json'))).toBe(true);
   });
+
+  for (const crash of ['before_move', 'after_move'] as const) {
+    it(`real ATS restart after ${crash} keeps actual execution and processor counts at one`, async () => {
+      const { root, claw, taskId, jobDir, probe } = await fixture(false);
+      const content = `real production ${crash}`;
+      const first = await runWorker(root, jobDir, { action: 'production', clawDir: claw, task: toolTask(taskId), content, crash }, 'production-first');
+      expect(first.payload.crash).toBe(crash);
+      expect(JSON.parse(fs.readFileSync(probe, 'utf8'))).toEqual({ executions: 1, processors: 1 });
+      const { id } = JSON.parse(fs.readFileSync(path.join(claw, 'production-task.json'), 'utf8'));
+      const envelope = path.join(claw, TASKS_QUEUES_RESULTS_DIR, id, 'result-envelope.json');
+      const originalHash = sha256File(envelope);
+      expect(fs.existsSync(path.join(claw, TASKS_QUEUES_RUNNING_DIR, `${id}.json`))).toBe(crash === 'before_move');
+      const restarted = await runWorker(root, jobDir, { action: 'production', clawDir: claw, task: toolTask(taskId), content }, 'production-restart');
+      expect(restarted.payload.counters).toEqual({ executions: 1, processors: 1 });
+      expect(restarted.payload.view).toMatchObject({ queueState: 'done', deliveryState: 'submitted' });
+      expect(sha256File(envelope)).toBe(originalHash);
+    }, WORKER_TIMEOUT_MS * 2);
+  }
 
   it('A22: a real Runtime formats the delivered task_result without losing bytes', async () => {
     const fixture = await InheritedAccessFixture.create();

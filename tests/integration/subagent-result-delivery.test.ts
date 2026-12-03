@@ -29,6 +29,9 @@ import type { AtomicWriteResult, FileSystem } from '../../src/foundation/fs/inde
 import { createInboxReader } from '../../src/foundation/messaging/index.js';
 import { createSummonCreationClaimStore } from '../../src/core/summon-system/creation-claim-store.js';
 import { createSummonContractExtractPostProcessor } from '../../src/core/summon-system/post-processors/contract-extract.js';
+import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
+import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
+import { makeTaskSystemDeps } from '../helpers/task-system.js';
 import { recoverTasks } from '../../src/core/async-task-system/task-recovery.js';
 import {
   writePostProcessInput,
@@ -50,8 +53,10 @@ import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 const D_RUNNER_TIMEOUT_MS = 60_000;
 const D_INBOX_TIMEOUT_MS = 20_000;
 const fixtures: InheritedAccessFixture[] = [];
+const recoveredSystems: AsyncTaskSystem[] = [];
 
 afterEach(async () => {
+  await Promise.all(recoveredSystems.splice(0).map(system => system.shutdown(5_000)));
   await Promise.all(fixtures.splice(0).map(fixture => fixture.dispose()));
   vi.restoreAllMocks();
 }, D_RUNNER_TIMEOUT_MS);
@@ -140,8 +145,8 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
     expect(postInput).toEqual({ schema_version: 1, content: report, source_is_error: false });
     const envelope = readJson(envelopePath);
     const expected = expectedFailure(report, 'Summon failed: no contract was created.');
-    expect(envelope).toMatchObject({
-      schema_version: 1,
+    expect(envelope.schema_version).toBe(2);
+    expect(envelope.result).toMatchObject({
       content: expected,
       is_error: true,
       metadata: {
@@ -155,8 +160,9 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
       fullTaskId,
       result: expected,
       is_error: true,
-      metadata: envelope.metadata,
-      resultRef: `tasks/queues/results/${fullTaskId}/result.txt`,
+      metadata: envelope.result.metadata,
+      schema_version: 2,
+      task_state: 'failed',
     });
     expect(delivered.message.content).toContain('Task report:');
   }, D_RUNNER_TIMEOUT_MS);
@@ -178,13 +184,14 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
     const envelope = readJson(path.join(summoned.resultPath, 'result-envelope.json'));
     const expected = expectedFailure(report, 'Summon failed: no contract was created.');
 
-    expect(envelope.content).toBe(expected);
-    expect(envelope.content.endsWith('END-2289')).toBe(true);
+    expect(envelope.result.content).toBe(expected);
+    expect(envelope.result.content.endsWith('END-2289')).toBe(true);
     expect(readFileSync(path.join(summoned.resultPath, 'result.txt'), 'utf8')).toBe(expected);
     expect(delivered.parsed.result).toBe(expected);
     expect(delivered.parsed.result.endsWith('END-2289')).toBe(true);
-    expect(delivered.parsed.summary.length).toBeLessThanOrEqual(500);
-    expect(delivered.parsed.summary.length).toBeLessThan(expected.length);
+    // This report fits the v2 inline byte budget: the complete result is delivered.
+    expect(delivered.parsed.schema_version).toBe(2);
+    expect(delivered.parsed).not.toHaveProperty('resultRef');
     expect(delivered.parsed.is_error).toBe(true);
   }, D_RUNNER_TIMEOUT_MS);
 
@@ -256,9 +263,11 @@ function makeRecoveryRoot(fixture: InheritedAccessFixture, label: string): strin
   return root;
 }
 
-function copyTaskToRunning(root: string, sourceTaskPath: string, fullTaskId: string): string {
+function copyTaskToRunning(root: string, sourceTaskPath: string, fullTaskId: string, protocol: 'legacy' | 'v2' = 'legacy'): string {
   const destination = path.join(root, 'tasks', 'queues', 'running', `${fullTaskId}.json`);
-  cpSync(sourceTaskPath, destination);
+  const task = readJson(sourceTaskPath);
+  if (protocol === 'legacy') { delete task.completionProtocol; delete task.deliveryMode; }
+  writeFileSync(destination, JSON.stringify(task));
   return destination;
 }
 
@@ -309,8 +318,8 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     expect(readJson(spawnPostInputPath)).toEqual({
       schema_version: 1, content: '', source_is_error: false,
     });
-    expect(readJson(spawnEnvelopePath)).toEqual({
-      schema_version: 1, content: '', is_error: false,
+    expect(readJson(spawnEnvelopePath)).toMatchObject({
+      schema_version: 2, terminal: 'done', result: { content: '', is_error: false },
     });
     expect(statSync(spawnResultTextPath).size).toBe(0);
     expect(readFileSync(spawnResultTextPath, 'utf8')).toBe('');
@@ -336,8 +345,8 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     });
     const header = 'Summon failed: no contract was created.';
     const envelope = readJson(path.join(summoned.resultPath, 'result-envelope.json'));
-    expect(envelope).toEqual({
-      schema_version: 1,
+    expect(envelope.schema_version).toBe(2);
+    expect(envelope.result).toEqual({
       content: header,
       is_error: true,
       metadata: { kind: 'creation_rejected', cause: 'no_contract_created', sourceError: 'false' },
@@ -402,7 +411,7 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const source = await runRefusalChain(fixture, motion, 'd06-real-child', report);
     const failedTaskPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${source.actorId}.json`);
     const root = makeRecoveryRoot(fixture, 'd06');
-    copyTaskToRunning(root, failedTaskPath, source.actorId);
+    copyTaskToRunning(root, failedTaskPath, source.actorId, 'v2');
     copyResultFile(root, source.actorId, 'post-process-input.json',
       path.join(source.resultPath, 'post-process-input.json'));
     const envelopePath = copyResultFile(root, source.actorId, 'result-envelope.json',
@@ -413,23 +422,31 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const fs = new NodeFileSystem({ baseDir: root });
     const audit = makeAudit();
     const { processor, postProcessors } = recoveryProcessor(fs);
-    await recoverTasks({ fs, auditWriter: audit.audit, postProcessors });
+    const system = new AsyncTaskSystem(root, fs, { ...makeTaskSystemDeps(undefined, fs, root),
+      auditWriter: audit.audit, shortIdIndex: new InMemoryShortIdIndex() });
+    for (const [name, handler] of postProcessors) system.addPostProcessor(name, handler);
+    recoveredSystems.push(system);
+    await system.initialize();
 
     expect(processor).not.toHaveBeenCalled();
     expect(sha256(envelopePath)).toBe(before);
     const envelope = readJson(envelopePath);
     const delivered = await waitForTaskResultAt(root, audit.audit, source.actorId);
-    expect(delivered.parsed.result).toBe(envelope.content);
-    expect(delivered.parsed.is_error).toBe(envelope.is_error);
+    expect(delivered.parsed.result).toBe(envelope.result.content);
+    expect(delivered.parsed.is_error).toBe(envelope.result.is_error);
     expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
 
-    // A second restart sees the marker and must not re-enter the processor or
-    // rewrite the committed envelope.
-    copyTaskToRunning(root, failedTaskPath, source.actorId);
+    // A fresh ATS consumes packet submission evidence without repeating execution.
+    await system.shutdown(5_000);
     const secondFs = new NodeFileSystem({ baseDir: root });
     const secondAudit = makeAudit();
     const second = recoveryProcessor(secondFs);
-    await recoverTasks({ fs: secondFs, auditWriter: secondAudit.audit, postProcessors: second.postProcessors });
+    const restarted = new AsyncTaskSystem(root, secondFs, { ...makeTaskSystemDeps(undefined, secondFs, root),
+      auditWriter: secondAudit.audit, shortIdIndex: new InMemoryShortIdIndex() });
+    for (const [name, handler] of second.postProcessors) restarted.addPostProcessor(name, handler);
+    recoveredSystems.push(restarted);
+    await restarted.initialize();
+    await restarted.shutdown(5_000);
     expect(second.processor).not.toHaveBeenCalled();
     expect(sha256(envelopePath)).toBe(before);
     expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
@@ -552,8 +569,13 @@ function injectStepESyncFailure(fs: NodeFileSystem, target: string, error: NodeJ
   });
 }
 
-function readSourceEnvelope(resultPath: string): ProcessedTaskResult {
-  const disk = readJson(path.join(resultPath, 'result-envelope.json'));
+function historicalEnvelopeFromSource(resultPath: string): ProcessedTaskResult {
+  const authority = readJson(path.join(resultPath, 'result-envelope.json'));
+  expect(authority.schema_version).toBe(2);
+  const disk = authority.result;
+  expect(disk.content).toEqual(expect.any(String));
+  expect(disk.is_error).toEqual(expect.any(Boolean));
+  // Explicit historical fixture: only the payload is encoded as the old v1 contract.
   return {
     schema_version: 1,
     content: disk.content as string,
@@ -646,7 +668,7 @@ for (const kind of STEP_E_RECEIPT_KINDS) {
     copyTaskToRunning(root, failedTaskPath, source.actorId);
     copyResultFile(root, source.actorId, 'post-process-input.json',
       path.join(source.resultPath, 'post-process-input.json'));
-    const envelope = readSourceEnvelope(source.resultPath);
+    const envelope = historicalEnvelopeFromSource(source.resultPath);
     const taskId = makeFullTaskId(source.actorId);
     const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${source.actorId}`;
     const envelopePath = `${resultDir}/result-envelope.json`;
@@ -709,9 +731,10 @@ for (const kind of STEP_E_RECEIPT_KINDS) {
     copyTaskToRunning(root, failedTaskPath, source.actorId);
     copyResultFile(root, source.actorId, 'post-process-input.json',
       path.join(source.resultPath, 'post-process-input.json'));
-    copyResultFile(root, source.actorId, 'result-envelope.json',
-      path.join(source.resultPath, 'result-envelope.json'));
-    const envelope = readSourceEnvelope(source.resultPath);
+    const envelope = historicalEnvelopeFromSource(source.resultPath);
+    const historicalPath = path.join(root, TASKS_QUEUES_RESULTS_DIR, source.actorId, 'result-envelope.json');
+    writeFileSync(historicalPath, JSON.stringify({ schema_version: 1, content: envelope.content,
+      is_error: envelope.isError, metadata: envelope.metadata }));
     const task = readRunningTask(root, source.actorId);
     const taskId = makeFullTaskId(source.actorId);
     const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${source.actorId}`;

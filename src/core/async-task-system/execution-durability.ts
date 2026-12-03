@@ -15,6 +15,7 @@ import { formatErr } from '../../foundation/node-utils/index.js';
 export type ExecutionRecordKind =
   | 'resume_intent'
   | 'execution_link'
+  | 'execution_exit'
   | 'post_process_input'
   | 'result_envelope'
   | 'sent_marker'

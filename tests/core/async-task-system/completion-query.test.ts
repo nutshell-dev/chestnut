@@ -89,7 +89,6 @@ describe('Phase 2296 Step J: Memory completion gate', () => {
     const path = await import('node:path');
     const tmpDir = await createTrackedTempDir('phase2296-memgate-');
     const clawDir = path.join(tmpDir, 'claw');
-    const nodeFs2 = new NodeFileSystem({ baseDir: clawDir });
     const id = '550e8401-e29b-41d4-a716-446655440702';
     fs.mkdirSync(path.join(clawDir, 'tasks/queues/results', id), { recursive: true });
     fs.writeFileSync(path.join(clawDir, 'tasks/queues/results', id, 'result.txt'), 'PRIVATE result.txt must not be read');
@@ -105,18 +104,18 @@ describe('Phase 2296 Step J: Memory completion gate', () => {
       if (calls === 2) return { kind: 'active' as const, queue: 'running' };
       return { kind: 'terminal' as const, queue: 'done', content: available };
     };
-    const outcome = await waitForTaskResult(nodeFs2, id as never, 2000, 1, undefined, false, undefined, {
+    const outcome = await waitForTaskResult({
       reader,
       logReader: async () => ({ kind: 'found', text: '[DREAM_OUTPUT contract_id="c1"]x[/DREAM_OUTPUT]' }),
-    });
+    }, id as never, 2000, 1);
     expect(outcome).toEqual({ kind: 'completed', content: '[DREAM_OUTPUT contract_id="c1"]x[/DREAM_OUTPUT]' });
     expect(calls).toBe(3);
 
     let calls2 = 0;
-    const absentOutcome = await waitForTaskResult(nodeFs2, id as never, 2000, 1, undefined, false, undefined, {
+    const absentOutcome = await waitForTaskResult({
       reader: async () => { calls2++; return { kind: 'terminal' as const, queue: 'done', content: available }; },
       logReader: async () => ({ kind: 'absent' }),
-    });
+    }, id as never, 2000, 1);
     expect(absentOutcome).toEqual({ kind: 'completed', content: 'envelope result' });
     expect(calls2).toBe(1);
     await cleanupTempDir(tmpDir);

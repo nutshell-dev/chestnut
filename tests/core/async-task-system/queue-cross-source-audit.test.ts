@@ -1,3 +1,4 @@
+import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   auditQueueCrossSource,
@@ -146,12 +147,13 @@ describe('async-task queue cross-source audit (phase 284)', () => {
         exists: vi.fn().mockResolvedValue(false),
       } as unknown as FileSystem;
 
-      const system = new AsyncTaskSystem('/tmp/claw', mockFs, {
+      const system = new AsyncTaskSystem('/tmp/claw', withQueueProtocol(mockFs), {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
         ...makeTaskSystemDeps(),
       });
 
+      await system.initialize();
       const taskId = await system.schedule('subagent', {
         kind: 'subagent',
         intent: 'test intent',
