@@ -10,12 +10,14 @@ const root = process.cwd();
 const read = (relative: string): string => fs.readFileSync(path.join(root, relative), 'utf8');
 
 describe('Phase 2248 I: AsyncTaskSystem minimal execution/delivery surface', () => {
-  it('types.ts requires the reference port and keeps the delivery sink', () => {
+  it('types.ts requires the reference port and keeps only the optional legacy delivery sink', () => {
     const types = read('src/core/async-task-system/types.ts');
     expect(types).toMatch(/export interface TaskExecutionPort \{[\s\S]*?start\(request: TaskExecutionStartRequest\): Promise<TaskExecutionRef>[\s\S]*?\n\}/);
     expect(types).toMatch(/export interface DeliverySink \{[\s\S]*?deliver\(task: SubAgentTask, envelope: ProcessedTaskResult, runtime: TaskDeliveryRuntime\): Promise<DeliveryEvidence>[\s\S]*?\n\}/);
     expect(types).toMatch(/execution: TaskExecutionPort;/);
-    expect(types).toMatch(/deliverySink: DeliverySink;/);
+    // R1: production delivery is owned by the internal completion owner; the
+    // business sink is retained only as an explicit optional legacy/test surface.
+    expect(types).toMatch(/deliverySink\?: DeliverySink;/);
     for (const retired of ['TaskExecutor', 'TaskExecutionRuntime', 'ExecutorPayloadAdapter', 'ExecutorPayloadInterpretation']) {
       expect(types).not.toContain(`export interface ${retired}`);
       expect(types).not.toContain(`export type ${retired}`);
