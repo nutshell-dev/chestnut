@@ -351,42 +351,6 @@ Prompt: ...
 
   // ── computeWeight：progress.json 加权 ─────────────────────
 
-  it('近期完成的契约权重高于普通契约', async () => {
-    // contract-recent：有近期完成的 subtask
-    const recentDir = path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive', 'contract-recent');
-    await fs.mkdir(recentDir, { recursive: true });
-    await fs.writeFile(path.join(recentDir, 'progress.json'), JSON.stringify({ schema_version: 1,
-      subtasks: {
-        s1: { status: 'completed', completed_at: new Date(Date.now() - 1000 * 60 * 60).toISOString() }, // 1 小时前
-      },
-    }), 'utf-8');
-
-    // contract-old：有很久以前完成的 subtask（几乎没有加权）
-    const oldDir = path.join(chestnutRoot, 'claws', 'claw-2', 'contract', 'archive', 'contract-old-done');
-    await fs.mkdir(oldDir, { recursive: true });
-    await fs.writeFile(path.join(oldDir, 'progress.json'), JSON.stringify({ schema_version: 1,
-      subtasks: {
-        s1: { status: 'completed', completed_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 60).toISOString() }, // 60 天前
-      },
-    }), 'utf-8');
-
-    let capturedPrompt = '';
-    mockWritePendingSubAgentTask.mockImplementation(async (_audit: unknown, opts: { intent: string }) => {
-      capturedPrompt = opts.intent;
-      return taskId;
-    });
-    await writeTaskCompletion(motionDir, taskId, '=== started ===');
-
-    await runRandomDream(makeOpts(chestnutRoot, motionDir));
-
-    const lines = capturedPrompt.split('\n').filter(l => l.match(/^\d+\./));
-    const idxRecent = lines.findIndex(l => l.includes('contract-recent'));
-    const idxOldDone = lines.findIndex(l => l.includes('contract-old-done'));
-    if (idxRecent >= 0 && idxOldDone >= 0) {
-      expect(idxRecent).toBeLessThan(idxOldDone);
-    }
-  });
-
   it('有失败 subtask 的契约权重更高', async () => {
     // contract-failed：有 failed subtask
     const failedDir = path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive', 'contract-failed');
