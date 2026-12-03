@@ -31,7 +31,7 @@ export type CancellationObservationState =
   | 'conflict';
 
 export interface CancellationObservationRecord {
-  readonly schema_version: 1;
+  readonly schema_version: 1 | 2;
   readonly kind: 'ats_cancellation_observation';
   readonly taskId: string;
   readonly requestId?: string;
@@ -41,6 +41,12 @@ export interface CancellationObservationRecord {
   readonly evidence?: unknown;
   readonly observedAtMs: number;
   readonly nextAtMs?: number;
+  /** R1 v2 ordering/backoff facts; v1 records remain readable and immutable. */
+  readonly sequence?: number;
+  readonly retryOrdinal?: number;
+  readonly retryDelayMs?: number;
+  readonly stage?: string;
+  readonly previousRef?: string;
 }
 
 export type CancellationRead =
@@ -174,9 +180,11 @@ export async function persistResolvedCancelTarget(
 const observationSchema = (value: unknown): value is CancellationObservationRecord => {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
-  return record.schema_version === 1 && record.kind === 'ats_cancellation_observation'
+  return (record.schema_version === 1 || record.schema_version === 2)
+    && record.kind === 'ats_cancellation_observation'
     && typeof record.taskId === 'string'
     && typeof record.observedAtMs === 'number'
+    && (record.sequence === undefined || typeof record.sequence === 'number')
     && ['requested', 'applied', 'settled', 'blocked', 'unknown', 'not_found', 'unconfirmed', 'conflict']
       .includes(String(record.state));
 };
@@ -189,7 +197,7 @@ export async function persistCancellationObservation(
   const directory = cancellationAttemptsDir(record.taskId);
   const path = `${directory}/${newUuid()}.json`;
   try {
-    await fs.ensureDir(directory);
+    // writeAtomic creates the parent; an explicit ensureDir is unnecessary.
     const receipt = await fs.writeAtomic(path, JSON.stringify(record, null, 2));
     try {
       fs.syncSync(path);
@@ -225,7 +233,10 @@ export async function readLatestCancellationObservation(
       if (!observationSchema(parsed) || parsed.taskId !== taskId) {
         return { kind: 'unknown', reason: 'cancellation observation schema or identity mismatch', path: entry.path };
       }
-      if (latest === undefined || parsed.observedAtMs >= latest.record.observedAtMs) {
+      if (latest === undefined
+          || (parsed.sequence ?? -1) > (latest.record.sequence ?? -1)
+          || ((parsed.sequence ?? -1) === (latest.record.sequence ?? -1)
+            && parsed.observedAtMs >= latest.record.observedAtMs)) {
         latest = { record: parsed, path: entry.path };
       }
     } catch (error) {
