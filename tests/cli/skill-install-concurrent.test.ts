@@ -119,10 +119,15 @@ function crashDispatchPublish(): ReturnType<typeof wrapSkillVersions> {
  * owner 失败经 CLI 包装后，原始 cause 位于 SkillInstallationError.cause：
  * 断言注入对象仍是可追踪的原始失败（不因 owner 包装丢失）。
  */
-function expectOwnerCause(error: unknown, injected: unknown): void {
+function expectOwnerCause(
+  error: unknown,
+  injected: unknown,
+  kind?: SkillInstallationError['kind'],
+): void {
   expect(error).toBeInstanceOf(CliError);
   const ownerCause = (error as CliError).cause;
   expect(ownerCause).toBeInstanceOf(SkillInstallationError);
+  if (kind !== undefined) expect((ownerCause as SkillInstallationError).kind).toBe(kind);
   expect((ownerCause as SkillInstallationError).cause).toBe(injected);
 }
 
@@ -1206,12 +1211,18 @@ describe('source snapshot 生命周期清理（Phase 1916 Step D：HYGIENE-SKILL
     const src = makeSkillSource('a', 'v1');
     const warnSpy = vi.mocked(console.warn);
     const snapParent = claimParentDir();
+    let snapshotRemovals = 0;
     const failingCleanupFactory = (baseDir: string): FileSystem => {
       const real = new NodeFileSystem({ baseDir });
       if (path.resolve(baseDir) === path.resolve(snapParent)) {
         const origRemoveDir = real.removeDir.bind(real);
         real.removeDir = async (p: string) => {
-          if (p.startsWith('.skill-srcsnap-')) throw new Error('simulated snapshot cleanup failure');
+          if (p.startsWith('.skill-srcsnap-')) {
+            snapshotRemovals++;
+            // 第一次是复制前对「新快照名」的幂等清理（缺席）；D 语义允许缺席。
+            // 第二次才是发布完成后的快照清理失败（可观察告警）。
+            if (snapshotRemovals >= 2) throw new Error('simulated snapshot cleanup failure');
+          }
           return origRemoveDir(p);
         };
       }
@@ -1318,7 +1329,7 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
       { fsFactory: failProofFactory('delete', injected) },
       src,
       { audit: audit as never },
-    ).then(() => undefined, (error: unknown) => error), injected);
+    ).then(() => undefined, (error: unknown) => error), injected, 'cleanup_incomplete');
 
     const pending = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(pending.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);
@@ -1369,7 +1380,7 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     const readFailure = new Error('simulated proof read EIO');
     expectOwnerCause(await skillInstallUserCommand(
       { fsFactory: failProofFactory('read', readFailure) }, src,
-    ).then(() => undefined, (error: unknown) => error), readFailure);
+    ).then(() => undefined, (error: unknown) => error), readFailure, 'cleanup_incomplete');
     expect(fs.existsSync(claimPath())).toBe(true);
     expect(fs.existsSync(proofAbs())).toBe(true);
     expect(readVersion(userSkillDir())).toBe('# myskill v1\n');
@@ -1393,7 +1404,7 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     const injected = new Error('mixed recovery proof delete failure');
     expectOwnerCause(await skillInstallUserCommand(
       { fsFactory: failProofFactory('delete', injected) }, src,
-    ).then(() => undefined, (error: unknown) => error), injected);
+    ).then(() => undefined, (error: unknown) => error), injected, 'cleanup_incomplete');
 
     const pending = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(pending.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);

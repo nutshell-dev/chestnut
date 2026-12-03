@@ -128,6 +128,13 @@ export function installationError(
   }, options?.cause !== undefined ? { cause: options.cause } : undefined);
 }
 
+/** 只有明确缺席（FileNotFoundError / ENOENT / ENOTDIR）才是 absent；其它 I/O 为 unknown。 */
+function isAbsentError(err: unknown): boolean {
+  if (isFileNotFound(err)) return true;
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  return code === 'ENOENT' || code === 'ENOTDIR';
+}
+
 /** 目标事实：published/pending 之外的崩溃中间态按 unknown（未确认）呈现。 */
 export function intentTargetViews(
   intent: SkillInstallIntent,
@@ -218,14 +225,36 @@ async function materializeSourceSnapshot(
   const parentFs = deps.fsFactory(path.dirname(snapshotAbs));
   const snapBase = path.basename(snapshotAbs);
   const sourceFs = deps.fsFactory(srcAbs);
-  await parentFs.ensureDir('.');
+  try {
+    await parentFs.ensureDir('.');
+  } catch (err) {
+    throw installationError(
+      ctx,
+      'io_failed',
+      `Skill source snapshot parent "${path.dirname(snapshotAbs)}" is not writable (${formatErr(err)})`,
+      { cause: err, evidence: [path.dirname(snapshotAbs)] },
+    );
+  }
   let lastFailure: 'mid_publish' | 'unstable' = 'unstable';
   for (let attempt = 1; attempt <= SOURCE_SNAPSHOT_MAX_ATTEMPTS; attempt++) {
-    await parentFs.removeDir(snapBase).catch((err: unknown) => {
-      if (isFileNotFound(err) || (err as NodeJS.ErrnoException)?.code === 'ENOENT'
-        || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return; // 缺席=幂等
-      ctx.diagnostics.push({ stage: 'snapshot_stale_cleanup', path: snapBase, error: err });
-    });
+    try {
+      await parentFs.removeDir(snapBase);
+    } catch (err) {
+      if (!isAbsentError(err)) {
+        // 残留未清干净：不得向同一目录继续复制（会混入旧内容）。
+        throw installationError(
+          ctx,
+          'io_failed',
+          `Skill source snapshot "${snapshotAbs}" could not be cleared before retry ` +
+          `(${formatErr(err)}); residual directory preserved, not reused`,
+          {
+            cause: err,
+            evidence: [snapBase],
+            diagnostics: [...ctx.diagnostics, { stage: 'snapshot_stale_cleanup', path: snapBase, error: err }],
+          },
+        );
+      }
+    }
     const preMarker = probeSourcePublishMarker(sourceFs);
     if (preMarker.kind === 'unknown') {
       throw installationError(
@@ -238,6 +267,7 @@ async function materializeSourceSnapshot(
     }
     if (preMarker.kind === 'present') {
       lastFailure = 'mid_publish';
+      ctx.diagnostics.push({ stage: 'source_snapshot_mid_publish', attempt, path: srcAbs, error: 'publish marker present' });
       continue;
     }
     try {
@@ -245,7 +275,7 @@ async function materializeSourceSnapshot(
       await stripCommitProof(deps, snapshotAbs, ctx);
     } catch (err) {
       if (err instanceof SkillInstallationError) throw err;
-      ctx.diagnostics.push({ stage: 'source_snapshot_copy', path: srcAbs, error: err });
+      ctx.diagnostics.push({ stage: 'source_snapshot_copy', attempt, path: srcAbs, error: err });
       lastFailure = 'unstable';
       continue;
     }
@@ -254,12 +284,13 @@ async function materializeSourceSnapshot(
     try {
       snapManifest = computeSkillSourceManifest(snapFs);
     } catch (err) {
-      ctx.diagnostics.push({ stage: 'source_snapshot_manifest', path: snapshotAbs, error: err });
+      ctx.diagnostics.push({ stage: 'source_snapshot_manifest', attempt, path: snapshotAbs, error: err });
       lastFailure = 'unstable';
       continue;
     }
     if (snapManifest.some((e) => e.path === SKILL_PUBLISH_MARKER)) {
       lastFailure = 'mid_publish';
+      ctx.diagnostics.push({ stage: 'source_snapshot_mid_publish', attempt, path: snapshotAbs, error: 'marker copied into snapshot' });
       continue;
     }
     const postMarker = probeSourcePublishMarker(sourceFs);
@@ -274,18 +305,20 @@ async function materializeSourceSnapshot(
     }
     if (postMarker.kind === 'present') {
       lastFailure = 'mid_publish';
+      ctx.diagnostics.push({ stage: 'source_snapshot_mid_publish', attempt, path: srcAbs, error: 'publish marker present after copy' });
       continue;
     }
     let liveAfter: SkillSourceManifestEntry[];
     try {
       liveAfter = computeSkillSourceManifest(sourceFs);
     } catch (err) {
-      ctx.diagnostics.push({ stage: 'source_snapshot_live_manifest', path: srcAbs, error: err });
+      ctx.diagnostics.push({ stage: 'source_snapshot_live_manifest', attempt, path: srcAbs, error: err });
       lastFailure = 'unstable';
       continue;
     }
     if (JSON.stringify(snapManifest) !== JSON.stringify(liveAfter)) {
       lastFailure = 'unstable';
+      ctx.diagnostics.push({ stage: 'source_snapshot_unstable', attempt, path: srcAbs, error: 'live manifest changed during snapshot' });
       continue;
     }
     if (expectedManifest !== null &&
@@ -354,6 +387,70 @@ function sweepStaleSourceSnapshots(
 }
 
 /**
+ * 目标是否已存在：只有明确 not-found/ENOTDIR 才是 absent；未知 I/O 不能当缺席
+ * （否则会向不可读的既有目标写入/覆盖）。失败保留 staging 证据并 typed 上抛。
+ */
+async function observeTargetPresence(
+  parentFs: FileSystem,
+  base: string,
+  destAbs: string,
+  ctx: InstallProtocolContext,
+): Promise<boolean> {
+  try {
+    await parentFs.stat(base);
+    return true;
+  } catch (err) {
+    if (isAbsentError(err)) return false;
+    throw installationError(
+      ctx,
+      'io_failed',
+      `Skill target "${destAbs}" state is unreadable (${formatErr(err)}); conflict — not overwritten`,
+      { cause: err, evidence: [destAbs] },
+    );
+  }
+}
+
+/**
+ * 旧版让位后再次探测：present=外部重建；明确 absent=可落位；未知 I/O=保留旧版
+ * 与暂存、绝不继续覆盖。
+ */
+async function observeTargetPresenceAfterYield(
+  parentFs: FileSystem,
+  base: string,
+  destAbs: string,
+  parent: string,
+  trashName: string,
+  stageName: string,
+  ctx: InstallProtocolContext,
+): Promise<boolean> {
+  try {
+    await parentFs.stat(base);
+    return true;
+  } catch (err) {
+    if (isAbsentError(err)) return false;
+    const diagnostics: SkillInstallationDiagnostic[] = [
+      ...ctx.diagnostics,
+      { stage: 'target_probe', path: destAbs, error: err },
+    ];
+    await parentFs.moveDir(trashName, base).catch((restoreErr: unknown) => {
+      // silent: recorded in installation diagnostics for the caller/owner audit.
+      diagnostics.push({ stage: 'restore', path: path.join(parent, trashName), error: restoreErr });
+    });
+    throw installationError(
+      ctx,
+      'io_failed',
+      `Skill target "${destAbs}" state is unreadable after the previous version moved aside ` +
+      `(${formatErr(err)}); old version restored where possible, staging/trash evidence preserved`,
+      {
+        cause: err,
+        evidence: [destAbs, path.join(parent, trashName), path.join(parent, stageName)],
+        diagnostics,
+      },
+    );
+  }
+}
+
+/**
  * 单目标目录发布：absent 目标占位+marker+逐文件 no-replace 落位，sweep 通过后
  * 删 marker=提交；existing 目标旧版让位+staging 落位+身份核验。任何中途失败
  * 保留 staging/trash 证据。
@@ -379,15 +476,15 @@ async function publishSkillDirSwap(
   await copyDirectoryConfirmed(deps, srcAbs, path.join(parent, stageName));
   await stripCommitProof(deps, path.join(parent, stageName), ctx);
 
-  if (!(await parentFs.stat(base).catch(() => null))) {
+  const targetAlreadyPresent = await observeTargetPresence(parentFs, base, destAbs, ctx);
+  if (!targetAlreadyPresent) {
     try {
       parentFs.mkdirExclusiveSync(base);
     } catch (err) {
       if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
         await parentFs.removeDir(stageName).catch((cleanupErr: unknown) => {
           // silent: recorded in installation diagnostics for the caller/owner audit.
-          // silent: recorded in installation diagnostics for the caller/owner audit.
-      ctx.diagnostics.push({ stage: 'staging_cleanup', path: stageName, error: cleanupErr });
+          ctx.diagnostics.push({ stage: 'staging_cleanup', path: stageName, error: cleanupErr });
         });
         throw installationError(
           ctx,
@@ -411,7 +508,21 @@ async function publishSkillDirSwap(
         parentFs.linkExclusiveSync(`${stageName}/${entry.path}`, destRel);
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') throw err;
-        const destContent = await parentFs.read(destRel).catch(() => null);
+        let destContent: string | null;
+        try {
+          destContent = await parentFs.read(destRel);
+        } catch (readErr) {
+          if (isAbsentError(readErr)) destContent = null;
+          else {
+            throw installationError(
+              ctx,
+              'io_failed',
+              `Skill target "${destAbs}" file "${entry.path}" is unreadable (${formatErr(readErr)}); ` +
+              `conflict — evidence preserved, not overwritten`,
+              { cause: readErr, evidence: [destRel] },
+            );
+          }
+        }
         if (destContent === null || sha256Hex(destContent) !== entry.sha256) {
           throw installationError(
             ctx,
@@ -456,30 +567,60 @@ async function publishSkillDirSwap(
 
   identity.beforeCommit?.('existing');
   await parentFs.moveDir(base, trashName);
-  if (await parentFs.stat(base).catch(() => null)) {
+  const recreated = await observeTargetPresenceAfterYield(parentFs, base, destAbs, parent, trashName, stageName, ctx);
+  if (recreated) {
+    const diagnostics = [...ctx.diagnostics];
     await parentFs.moveDir(trashName, base).catch((restoreErr: unknown) => {
       // silent: recorded in installation diagnostics for the caller/owner audit.
-      ctx.diagnostics.push({ stage: 'restore_previous_target', path: trashName, error: restoreErr });
+      diagnostics.push({ stage: 'restore_previous_target', path: trashName, error: restoreErr });
     });
     throw installationError(
       ctx,
       'conflict',
       `Skill target "${destAbs}" was recreated externally during update; ` +
       `conflict — previous version restored where possible, evidence preserved`,
-      { evidence: [destAbs, trashName] },
+      { evidence: [destAbs, path.join(parent, trashName), path.join(parent, stageName)], diagnostics },
     );
   }
   try {
     await parentFs.moveDir(stageName, base);
-  } catch (err) {
-    await parentFs.moveDir(trashName, base).catch((restoreErr: unknown) => {
+  } catch (primary) {
+    const diagnostics: SkillInstallationDiagnostic[] = [
+      ...ctx.diagnostics,
+      { stage: 'publish', path: destAbs, error: primary },
+    ];
+    await parentFs.moveDir(trashName, base).catch((rollback: unknown) => {
       // silent: recorded in installation diagnostics for the caller/owner audit.
-      ctx.diagnostics.push({ stage: 'restore_previous_target', path: trashName, error: restoreErr });
+      diagnostics.push({ stage: 'restore', path: path.join(parent, trashName), error: rollback });
     });
-    throw err;
+    throw installationError(
+      ctx,
+      'io_failed',
+      `Skill target "${destAbs}" publication did not complete (${formatErr(primary)}); ` +
+      `previous version restored where possible, evidence preserved`,
+      {
+        cause: primary,
+        evidence: [destAbs, path.join(parent, trashName), path.join(parent, stageName)],
+        diagnostics,
+      },
+    );
   }
   const probe = manifest.find((e) => e.path === 'SKILL.md') ?? manifest[0];
-  const probeContent = await parentFs.read(`${base}/${probe.path}`).catch(() => null);
+  let probeContent: string | null;
+  try {
+    probeContent = await parentFs.read(`${base}/${probe.path}`);
+  } catch (err) {
+    if (isAbsentError(err)) probeContent = null;
+    else {
+      throw installationError(
+        ctx,
+        'io_failed',
+        `Skill target "${destAbs}" post-publish identity could not be read (${formatErr(err)}); ` +
+        `evidence preserved (old version trash: ${path.join(parent, trashName)})`,
+        { cause: err, evidence: [destAbs, path.join(parent, trashName)] },
+      );
+    }
+  }
   if (probeContent === null || sha256Hex(probeContent) !== probe.sha256) {
     throw installationError(
       ctx,
@@ -1110,8 +1251,13 @@ export async function runSkillInstall(
     for (const t of opts.targets) {
       const present = await deps.fsFactory(path.dirname(t.absPath)).stat(path.basename(t.absPath))
         .catch((err: unknown) => {
-          if (isFileNotFound(err) || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return null;
-          throw err;
+          if (isAbsentError(err)) return null;
+          throw installationError(
+            ctx,
+            'io_failed',
+            `Skill target "${t.absPath}" state is unreadable before install (${formatErr(err)}); not overwritten`,
+            { cause: err, evidence: [t.absPath] },
+          );
         });
       targetsWithPreState.push({
         id: t.id,
@@ -1221,7 +1367,7 @@ export async function runSkillInstall(
         ? intent.sourceSnapshot
         : `${SKILL_SOURCE_SNAPSHOT_PREFIX}${opts.skillName}-${intent.token}`;
       const candidate = path.join(claimParentAbs, snapName);
-      const snapPresent = await deps.fsFactory(candidate).stat('.').catch(() => null) !== null;
+      const snapPresent = await observeTargetPresence(deps.fsFactory(candidate), '.', candidate, ctx);
       if (intent.manifest.length === 0) {
         if (snapPresent) {
           await deps.fsFactory(claimParentAbs).removeDir(snapName).catch((cleanupErr: unknown) => {
@@ -1265,7 +1411,7 @@ export async function runSkillInstall(
     } else if (needsPublish) {
       if (typeof intent.sourceSnapshot === 'string' && intent.sourceSnapshot !== '') {
         const candidate = path.join(claimParentAbs, intent.sourceSnapshot);
-        if (await deps.fsFactory(candidate).stat('.').catch(() => null) !== null) {
+        if (await observeTargetPresence(deps.fsFactory(candidate), '.', candidate, ctx)) {
           const snapManifest = computeSkillSourceManifest(deps.fsFactory(candidate));
           if (JSON.stringify(snapManifest) !== JSON.stringify(intent.manifest)) {
             throw installationError(
@@ -1374,7 +1520,19 @@ export async function runSkillInstall(
         continue;
       }
       if (resumed) {
-        const action = await classifyRecoveryTarget(deps, intent, target, ref.absPath, ctx);
+        let action: RecoveryAction;
+        try {
+          action = await classifyRecoveryTarget(deps, intent, target, ref.absPath, ctx);
+        } catch (err) {
+          if (err instanceof SkillInstallationError) throw err;
+          throw installationError(
+            ctx,
+            'io_failed',
+            `Skill target "${ref.absPath}" recovery classification failed (${formatErr(err)}); ` +
+            `target/claim/snapshot evidence preserved`,
+            { cause: err, evidence: [ref.absPath, opts.claimRel] },
+          );
+        }
         if (action === 'skip-published') {
           target.state = 'published';
           delete target.commitBranch;
@@ -1382,7 +1540,18 @@ export async function runSkillInstall(
           continue;
         }
         if (action === 'commit-finish') {
-          finishAbsentBranchCommit(deps, intent, ref.absPath, ctx);
+          try {
+            finishAbsentBranchCommit(deps, intent, ref.absPath, ctx);
+          } catch (err) {
+            if (err instanceof SkillInstallationError) throw err;
+            throw installationError(
+              ctx,
+              'io_failed',
+              `Skill target "${ref.absPath}" commit finish failed (${formatErr(err)}); ` +
+              `target/claim/snapshot evidence preserved`,
+              { cause: err, evidence: [ref.absPath, opts.claimRel] },
+            );
+          }
           target.state = 'published';
           delete target.commitBranch;
           persistIntent();

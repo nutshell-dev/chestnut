@@ -17,6 +17,8 @@ export interface SkillInstallationTarget {
 /** 安装过程中的可观察诊断（stage/path + 原始错误对象）。 */
 export interface SkillInstallationDiagnostic {
   stage: string;
+  /** 有界重试场景的尝试序号（1-based）。 */
+  attempt?: number;
   path?: string;
   error: unknown;
 }
