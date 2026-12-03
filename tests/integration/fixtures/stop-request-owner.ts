@@ -22,6 +22,8 @@ interface Job {
   readonly runId: string;
   readonly resultDir: string;
   readonly access: unknown;
+  /** Shared prepared v2 input; when omitted the worker builds its own. */
+  readonly input?: unknown;
 }
 
 const job = JSON.parse(fsSync.readFileSync(process.argv[2]!, 'utf8')) as Job;
@@ -51,6 +53,9 @@ const inspectInput: SubagentExecutionDriver['inspectInput'] = () => ({
 const driver: SubagentExecutionDriver = {
   inspectInput,
   createAttempt: request => {
+    const countPath = path.join(job.markerDir, 'execution-count');
+    const previous = fsSync.existsSync(countPath) ? Number(fsSync.readFileSync(countPath, 'utf8')) : 0;
+    fsSync.writeFileSync(countPath, String(previous + 1));
     marker('tool-entered', { attemptId: job.runId, pid: process.pid });
     const aborted = new Promise<void>(resolve => {
       if (request.signal.aborted) resolve();
@@ -76,7 +81,7 @@ const runner = createSubagentExecutionRunner({
   process: testProcessCapability(),
   driver,
 });
-const input = prepareSubagentInput({
+const input = job.input ?? prepareSubagentInput({
   inheritedAccess: access,
   parentActorId: 'test-parent',
   prompt: 'Step C real owner',
@@ -85,7 +90,7 @@ const input = prepareSubagentInput({
 });
 
 const ref = await runner.start({ runId: job.runId, resultDir: job.resultDir, input });
-marker('owner-ref', ref.identity);
+marker('owner-ref', { runId: ref.identity.runId, resultDir: ref.identity.resultDir, attemptId: ref.identity.attemptId });
 const outcome = await ref.completion;
 marker('owner-outcome', {
   kind: outcome.kind,
