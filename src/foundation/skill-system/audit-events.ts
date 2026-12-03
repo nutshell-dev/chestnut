@@ -25,4 +25,12 @@ export const SKILL_AUDIT_EVENTS = {
   VERSION_EDIT_VALIDATION_FAILED: 'skill_version_edit_validation_failed', // Phase 1919 Step C: 候选 SKILL.md 缺失/非法（候选保留）
   VERSION_EDIT_BASIS_REQUIRED: 'skill_version_edit_basis_required',     // Phase 1923 Step C: 依据不可归因 typed 拒发布（候选/saved 保留）
   VERSION_EDIT_BASIS_AMENDED: 'skill_version_edit_basis_amended',       // Phase 1923 Step C: 原地补依据（新 publishOperationId，候选不变）
+  // Phase 2304 Step F：安装业务 owner 审计事实（request_id 关联合成调用；operation_id 恢复不变）
+  INSTALL_REQUESTED: 'skill_install_requested',
+  INSTALL_SOURCE_FIXED: 'skill_install_source_fixed',
+  INSTALL_CLAIM: 'skill_install_claim',
+  INSTALL_TARGET: 'skill_install_target',
+  INSTALL_CLEANUP: 'skill_install_cleanup',
+  INSTALL_FAILED: 'skill_install_failed',
+  INSTALL_COMPLETED: 'skill_install_completed',
 } as const;

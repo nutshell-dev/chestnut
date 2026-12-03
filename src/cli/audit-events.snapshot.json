@@ -1329,6 +1329,13 @@
     "foundation_skill-system_audit-events": [
       "skill_dir_not_found",
       "skill_duplicate_rejected",
+      "skill_install_claim",
+      "skill_install_cleanup",
+      "skill_install_completed",
+      "skill_install_failed",
+      "skill_install_requested",
+      "skill_install_source_fixed",
+      "skill_install_target",
       "skill_load_failed",
       "skill_namespace_invalid",
       "skill_publish_in_progress_skipped",

@@ -22,7 +22,9 @@ import {
   type ProcessRefObservation,
 } from '../process-exec/index.js';
 import { copyDirectoryConfirmed, isFileNotFound, type AtomicWriteResult, type FileSystem } from '../fs/index.js';
+import type { AuditLog } from '../audit/index.js';
 import type { SkillVersions } from './version-types.js';
+import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX } from './skill-paths.js';
 import {
   SkillInstallationError,
@@ -101,10 +103,66 @@ interface SkillCommitProof {
 
 export interface InstallProtocolContext {
   readonly name: string;
+  readonly requestId?: string;
   readonly operationId?: string;
   readonly sourceVersion?: string;
   readonly targets: readonly SkillInstallationTarget[];
   readonly diagnostics: SkillInstallationDiagnostic[];
+  readonly audit?: AuditLog;
+}
+
+/**
+ * 安装业务审计事实（F）：payload 用 JSON 字符串保留完整结构；scope 的
+ * request_id/operation_id 作关联列。审计写失败只记录 audit_emit 诊断，不递归
+ * 重写同一 sink、不覆盖业务事实。
+ */
+export function emitInstallEvent(
+  ctx: InstallProtocolContext,
+  event: string,
+  payload: Record<string, unknown>,
+): boolean {
+  if (ctx.audit === undefined) return true;
+  try {
+    const cols = [`request_id=${ctx.requestId ?? 'unknown'}`];
+    if (ctx.operationId !== undefined) cols.push(`operation_id=${ctx.operationId}`);
+    cols.push(`payload=${JSON.stringify(payload)}`);
+    ctx.audit.write(event, ...cols);
+    return true;
+  } catch (error) {
+    ctx.diagnostics.push({ stage: 'audit_emit', path: event, error });
+    return false;
+  }
+}
+
+/** Error → 保留 name/message/stack/code + formatErr（含 cause 链限制）。 */
+function projectError(error: unknown): unknown {
+  if (error instanceof Error) {
+    const e = error as NodeJS.ErrnoException;
+    return {
+      name: e.name,
+      message: e.message,
+      code: e.code,
+      stack: e.stack,
+      formatted: formatErr(e),
+    };
+  }
+  if (typeof error === 'object' && error !== null && 'kind' in error) {
+    const record = error as { kind?: unknown; error?: unknown };
+    return { kind: record.kind, error: projectError(record.error) };
+  }
+  return { formatted: formatErr(error) };
+}
+
+/** 诊断列表的结构化审计投影；不截断 stage/path/attempt。 */
+export function projectInstallationDiagnostics(
+  diagnostics: readonly SkillInstallationDiagnostic[],
+): unknown[] {
+  return diagnostics.map((d) => ({
+    stage: d.stage,
+    ...(d.attempt !== undefined ? { attempt: d.attempt } : {}),
+    ...(d.path !== undefined ? { path: d.path } : {}),
+    error: projectError(d.error),
+  }));
 }
 
 /** owner 内部统一的类型化失败构造（message 保留原用户可见解释）。 */
@@ -892,7 +950,14 @@ function cleanupCommitProof(
   const proofRel = `${path.basename(abs)}/${SKILL_COMMIT_PROOF}`;
   try {
     const proof = readSkillCommitProof(parentFs, proofRel, ctx);
-    if (proof === null) return;
+    if (proof === null) {
+      emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+        resource: proofRel,
+        kind: 'necessary',
+        result: 'absent',
+      });
+      return;
+    }
     if (!commitProofMatches(proof, intent, sha256Hex(JSON.stringify(intent.manifest)))) {
       throw installationError(
         ctx,
@@ -904,10 +969,28 @@ function cleanupCommitProof(
     try {
       parentFs.deleteSync(proofRel);
     } catch (err) {
-      if (isFileNotFound(err) || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return;
+      if (isFileNotFound(err) || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') {
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+          resource: proofRel,
+          kind: 'necessary',
+          result: 'absent',
+        });
+        return;
+      }
       throw err;
     }
+    emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+      resource: proofRel,
+      kind: 'necessary',
+      result: 'done',
+    });
   } catch (cause) {
+    emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+      resource: proofRel,
+      kind: 'necessary',
+      result: 'failed',
+      error: formatErr(cause),
+    });
     if (cause instanceof SkillInstallationError && cause.kind === 'cleanup_incomplete') throw cause;
     throw installationError(
       ctx,
@@ -1153,6 +1236,11 @@ function readExistingInstallIntent(
       ?? holderObservation.decoded?.kind
       ?? holderObservation.capture?.kind
       ?? 'invalid_holder';
+    emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLAIM, {
+      result: 'rejected',
+      claim: claimRel,
+      holder: { pid: intent.pid, observation: outcome },
+    });
     throw installationError(
       ctx,
       'in_progress',
@@ -1183,6 +1271,11 @@ function readExistingInstallIntent(
   delete intent.process_start_time;
   intent.token = newShortUuid();
   persistInstallRecord(() => claimFs.writeAtomicSync(claimRel, JSON.stringify(intent, null, 2)), claimRel, ctx);
+  emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLAIM, {
+    result: 'takeover',
+    claim: claimRel,
+    holder_observation: holderObservation,
+  });
   return intent;
 }
 
@@ -1210,6 +1303,9 @@ export interface RunSkillInstallOptions {
   /** 本地安装 user 目标采用 Motion 自有 skills 布局（schema 4）。 */
   localMotionLayout?: true;
   diagnostics: SkillInstallationDiagnostic[];
+  /** F：安装业务审计 sink 与本次调用的请求关联 id。 */
+  audit: AuditLog;
+  requestId: string;
 }
 
 /**
@@ -1261,6 +1357,8 @@ export async function runSkillInstall(
       }));
     },
     diagnostics,
+    audit: opts.audit,
+    requestId: opts.requestId,
   };
 
   // claim 是否已在场（恢复/冲突判读路径）——未知 I/O 原样上抛，不当可写。
@@ -1347,6 +1445,10 @@ export async function runSkillInstall(
       try {
         opts.claimFs.writeExclusiveSync(opts.claimRel, JSON.stringify(fresh, null, 2));
         intent = fresh;
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLAIM, {
+          result: 'acquired',
+          claim: opts.claimRel,
+        });
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
           throw installationError(
@@ -1385,6 +1487,10 @@ export async function runSkillInstall(
       try {
         opts.claimFs.writeExclusiveSync(opts.claimRel, JSON.stringify(fresh, null, 2));
         intent = fresh;
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLAIM, {
+          result: 'acquired',
+          claim: opts.claimRel,
+        });
         snapshotAbs = snapAbs;
       } catch (err) {
         if ((err as NodeJS.ErrnoException)?.code !== 'EEXIST') {
@@ -1428,7 +1534,7 @@ export async function runSkillInstall(
         if (snapPresent) {
           await deps.fsFactory(claimParentAbs).removeDir(snapName).catch((cleanupErr: unknown) => {
             // silent: recorded in installation diagnostics for the caller/owner audit.
-          diagnostics.push({ stage: 'snapshot_cleanup', path: snapName, error: cleanupErr });
+            diagnostics.push({ stage: 'snapshot_cleanup', path: snapName, error: cleanupErr });
           });
         }
         await exportPinnedSnapshot(sourceVersion, candidate);
@@ -1545,6 +1651,14 @@ export async function runSkillInstall(
     }
   }
 
+  emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_SOURCE_FIXED, {
+    operation_id: intent.id,
+    ...(intent.sourceVersion !== undefined
+      ? { source_version: intent.sourceVersion }
+      : { manifest_hash: sha256Hex(JSON.stringify(intent.manifest)) }),
+    attempts: diagnostics.filter((d) => d.stage.startsWith('source_snapshot')).length,
+  });
+
   sweepStaleSourceSnapshots(
     opts.claimFs,
     claimDirRel,
@@ -1578,12 +1692,25 @@ export async function runSkillInstall(
         );
       }
       if (ref.kind === 'version_pool') {
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+          target: ref.absPath,
+          kind: ref.kind,
+          phase: 'prepare',
+          branch: 'import',
+        });
         target.state = 'publishing';
         persistIntent(target.id);
         await importVersionPoolTarget(opts.versions, { skillName: opts.skillName, snapshotAbs, intent }, ctx);
         target.state = 'published';
         delete target.commitBranch;
         persistIntent(target.id);
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+          target: ref.absPath,
+          kind: ref.kind,
+          phase: 'commit',
+          branch: 'import',
+          result: 'published',
+        });
         continue;
       }
       if (resumed) {
@@ -1604,6 +1731,12 @@ export async function runSkillInstall(
           target.state = 'published';
           delete target.commitBranch;
           persistIntent(target.id);
+          emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+            target: ref.absPath,
+            kind: ref.kind,
+            phase: 'recovery',
+            result: 'skip-published',
+          });
           continue;
         }
         if (action === 'commit-finish') {
@@ -1622,9 +1755,21 @@ export async function runSkillInstall(
           target.state = 'published';
           delete target.commitBranch;
           persistIntent(target.id);
+          emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+            target: ref.absPath,
+            kind: ref.kind,
+            phase: 'recovery',
+            branch: 'absent',
+            result: 'commit-finish',
+          });
           continue;
         }
       }
+      emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+        target: ref.absPath,
+        kind: ref.kind,
+        phase: 'prepare',
+      });
       target.state = 'publishing';
       persistIntent(target.id);
       try {
@@ -1635,9 +1780,22 @@ export async function runSkillInstall(
             target.commitBranch = branch;
             target.state = 'committing';
             persistIntent();
+            emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+              target: ref.absPath,
+              kind: ref.kind,
+              phase: 'commit-point',
+              branch,
+            });
           },
         }, ctx);
       } catch (err) {
+        emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+          target: ref.absPath,
+          kind: ref.kind,
+          phase: 'publish',
+          result: 'failed',
+          error: formatErr(err),
+        });
         if (err instanceof SkillInstallationError) throw err;
         throw installationError(
           ctx,
@@ -1649,6 +1807,12 @@ export async function runSkillInstall(
       target.state = 'published';
       delete target.commitBranch;
       persistIntent(target.id);
+      emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
+        target: ref.absPath,
+        kind: ref.kind,
+        phase: 'commit',
+        result: 'published',
+      });
     }
   }
 
@@ -1677,18 +1841,33 @@ export async function runSkillInstall(
   }
 
   if (snapshotAbs !== null) {
-    await deps.fsFactory(claimParentAbs).removeDir(path.basename(snapshotAbs)).catch((err: unknown) => {
+    const snapshotLocation = snapshotAbs;
+    let snapshotResult: 'done' | 'failed' = 'done';
+    await deps.fsFactory(claimParentAbs).removeDir(path.basename(snapshotLocation)).catch((err: unknown) => {
       // silent: recorded in installation diagnostics for the caller/owner audit.
-      diagnostics.push({ stage: 'snapshot_final_cleanup', path: snapshotAbs, error: err });
+      snapshotResult = 'failed';
+      diagnostics.push({ stage: 'snapshot_final_cleanup', path: snapshotLocation, error: err });
+    });
+    emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+      resource: snapshotLocation,
+      kind: 'final',
+      result: snapshotResult,
     });
   }
 
+  let claimResult: 'done' | 'failed' = 'done';
   try {
     opts.claimFs.deleteSync(opts.claimRel);
   } catch (err) {
     // silent: recorded in installation diagnostics for the caller/owner audit.
+    claimResult = 'failed';
     diagnostics.push({ stage: 'claim_release', path: opts.claimRel, error: err });
   }
+  emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_CLEANUP, {
+    resource: opts.claimRel,
+    kind: 'final',
+    result: claimResult,
+  });
   return {
     operationId: intent.id,
     resumed,
