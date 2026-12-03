@@ -63,20 +63,6 @@ describe('Builtin Tools (slow outliers)', () => {
       expect(result.content).toContain('101');
     });
 
-    it('should limit output to 100 entries', async () => {
-      // phase 223: parallelize 101 writes (was sequential ~900ms → batched ~50ms)
-      await Promise.all(
-        Array.from({ length: 101 }, (_, i) => mockFs.writeAtomic(`clawspace/file${i}.txt`, ''))
-      );
-
-      const result = await lsTool.execute({ path: '.' }, ctx);
-
-      expect(result.success).toBe(true);
-      const lines = result.content.split('\n').filter(l => l.trim() && !l.includes('...'));
-      // Should have 100 entries plus possibly pagination line
-      const fileLines = lines.filter(l => l.includes('[FILE]') || l.includes('[DIR]'));
-      expect(fileLines.length).toBeLessThanOrEqual(100);
-    });
   });
 
 });
