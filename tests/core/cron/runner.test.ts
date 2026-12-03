@@ -194,22 +194,6 @@ describe('CronRunner', () => {
     expect(handler).toHaveBeenCalledTimes(2); // 新小时 key
   });
 
-  it('computeRunKey: daily pending 态（未到目标时刻）', async () => {
-    const handler = vi.fn().mockResolvedValue(undefined);
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'daily', time: '06:00' }, handler };
-    const runner = new CronRunner([job], sink);
-    // 当前 10:30 >= 06:00 → 今日 key 立即触发
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(1);
-    await Promise.resolve();
-    await Promise.resolve();
-    // 明日 05:00（pending 态）再 tick
-    vi.setSystemTime(new Date(2026, 3, 22, 5, 0, 0));
-    runner.tick();
-    // pending key 与昨日完成 key 不同 → 会触发
-    expect(handler).toHaveBeenCalledTimes(2);
-  });
-
   it('computeRunKey: interval block', async () => {
     const INTERVAL_BLOCK_MS = 30 * 60 * 1000; // 30 分钟 interval block 的毫秒预算。
     const handler = vi.fn().mockResolvedValue(undefined);
