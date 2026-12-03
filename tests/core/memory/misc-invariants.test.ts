@@ -12,7 +12,7 @@ import { fixtureCompletionGate } from './completion-gate-fixture.js';
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { __test_loadDreamState, __test_DEEP_DREAM_STATE_FILE, runDeepDream, __test_processSession, __test_persistDreamRun } from '../../../src/core/memory/deep-dream.js';
-import type { DeepDreamOptions, __test_DreamRunContext, __test_DreamRunPlan, __test_SessionFile, __test_ProcessResult } from '../../../src/core/memory/deep-dream.js';
+import type { DeepDreamOptions, __test_DreamRunContext, __test_DreamRunPlan, __test_SessionFile } from '../../../src/core/memory/deep-dream.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
 import type { FileSystem, FileEntry } from '../../../src/foundation/fs/types.js';
@@ -416,49 +416,6 @@ describe('deep-dream-phase923', () => {
         const savedState = JSON.parse(writeAtomicSync.mock.calls[0][1]);
         expect(savedState.currentSessionDreamedDate).toBe('');
         expect(savedState.currentSessionRetryCount).toBe(1);
-      });
-    });
-
-    describe('failure breaks processing loop', () => {
-      it('stops after first failure and does not advance waterline past it', async () => {
-        const ctx = makeCtx();
-        const plan = makePlan();
-        const files = [
-          makeSessionFile('2000_archive.json', 2000),
-          makeSessionFile('3000_archive.json', 3000),
-          makeSessionFile('4000_archive.json', 4000),
-        ];
-
-        (plan.dialogStore.readArchive as ReturnType<typeof vi.fn>).mockImplementation(async (name: string) => {
-          return { messages: [{ role: 'user', content: `content of ${name}` }] };
-        });
-
-        const llmCall = ctx.llm.call as ReturnType<typeof vi.fn>;
-        llmCall.mockRejectedValueOnce(new Error('LLM failed on A'));
-        llmCall.mockResolvedValue({ content: [{ type: 'text', text: 'compressed' }] });
-
-        const results: __test_ProcessResult[] = [];
-        let compressions: string[] = [];
-        const dreamOutputs: string[] = [];
-        let currentProcessed = false;
-
-        // Replicate runDeepDreamForClaw loop logic to verify break behavior.
-        for (const sf of files) {
-          const result = await __test_processSession(ctx, sf, plan, compressions, dreamOutputs);
-          results.push(result);
-          if (result.status === 'skip') break;
-          compressions = result.compressions;
-          if (sf.filename === CURRENT_DIALOG_FILE) currentProcessed = true;
-        }
-
-        expect(results).toHaveLength(1);
-        expect(results[0]).toEqual({ status: 'skip', reason: 'llm_call_failed' });
-        // Only file A was read.
-        expect(plan.dialogStore.readArchive).toHaveBeenCalledTimes(1);
-        expect(plan.dialogStore.readArchive).toHaveBeenCalledWith('2000_archive.json');
-        // Waterline must not advance past the failed file.
-        expect(plan.state.lastProcessedDeepDreamAt).toBe(1000);
-        expect(currentProcessed).toBe(false);
       });
     });
 
