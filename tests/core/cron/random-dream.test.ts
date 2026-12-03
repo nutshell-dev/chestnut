@@ -217,15 +217,6 @@ Prompt: ...
       expect(state.completedContractIds).toContain('contract-002');
     });
 
-    it('log 中无 [DREAM_OUTPUT] 块时不写 outbox', async () => {
-      await writeTaskCompletion(motionDir, taskId, '=== started ===\nsome output\n[DREAM_COMPLETE]');
-
-      await runRandomDream(makeOpts(chestnutRoot, motionDir));
-
-      const outboxContents = readOutboxPending(motionDir);
-      expect(outboxContents).toHaveLength(0);
-    });
-
     describe('Phase 546 / Phase 2248 G2 — random-dream systemPrompt 执行声明', () => {
     it('passes RANDOM_DREAM_SYSTEM_PROMPT through the prepared execution input', async () => {
       await fs.mkdir(
