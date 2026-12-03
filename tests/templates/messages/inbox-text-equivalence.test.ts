@@ -646,6 +646,12 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
     expect(fixture.cases.M10[0].body.startsWith(SYSTEM_MESSAGE_PREFIX)).toBe(true);
   });
 
+  function m11StableId(label: string): string {
+    if (label.length === 36) return label;
+    const hex = require('node:crypto').createHash('sha256').update(label).digest('hex').slice(0, 32);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+  }
+
   it('M11 task queue overflow texts', async () => {
     // phase 1836: guidance 退役为 NO_GUIDANCE。历史完整性：先断言正式 composer 对
     // 合法/空 meta 均返回 null，再以 body: '' 记录“无附加文本”（不用 ?.text ?? '' 掩盖）。
@@ -675,7 +681,8 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
       pendingQueueMax: 3,
       execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     } as never);
-    const writePending = (id: string) => {
+    const writePending = (rawId: string) => {
+      const id = m11StableId(rawId);
       fsNative.writeFileSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`), JSON.stringify({
         id, kind: 'subagent', mode: 'standard', shortId: id.slice(0, 8), parentClawId: 'parent-claw',
         parentClawDir: baseDir, createdAt: new Date().toISOString(), timeoutMs: TASK_TIMEOUT_FIXTURE_MS, intent: 'test',
@@ -683,8 +690,10 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
     };
     writePending('overflow-task');
     for (let i = 0; i < 3; i++) writePending(`task-${i}`);
+    await system.initialize();
+    const overflowId = m11StableId('overflow-task');
     await (system as unknown as { _enqueueAndDispatch(t: unknown): Promise<void> })
-      ._enqueueAndDispatch({ id: 'overflow-task', kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir });
+      ._enqueueAndDispatch({ id: overflowId, kind: 'subagent', parentClawId: 'parent-claw', parentClawDir: baseDir });
     const overflowMsg = writes.find(w => w.type === 'task_queue_overflow');
     expect(overflowMsg).toBeTruthy();
     cases.push({
@@ -696,7 +705,7 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
     const takenOver = expectCasesExceptRedesigned('M11', cases);
     const expectedOverflowBody = [
       '一次异步任务提交因待处理队列超限被拒绝。',
-      '任务：overflow-task',
+      `任务：${m11StableId('overflow-task')}`,
       '检查时队列数量：4；上限：3',
       '',
       '系统已将该任务记为失败，并另行投递失败结果。',

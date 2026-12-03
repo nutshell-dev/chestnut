@@ -97,8 +97,9 @@ function makeInMemoryFs(seed: Record<string, string> = {}): FileSystem {
     writeAtomic: vi.fn().mockImplementation((p: string, content: string) => {
       fileMap.set(p, content);
       updateList(p.slice(0, p.lastIndexOf('/')));
-      return Promise.resolve(undefined);
+      return Promise.resolve({ kind: 'durable' });
     }),
+    syncSync: vi.fn(),
   } as unknown as FileSystem;
 }
 
@@ -155,41 +156,31 @@ describe('phase 1790: cancelDetailed typed CancelOutcome', () => {
     await system.initialize();
   }
 
-  it('pending_notification_failure: pending 保留不移动、携带 taskId/path/原始 error，audit 保留', async () => {
+  it('pending cancellation commits failed before delivery; legacy notify rejection does not block it', async () => {
     const boom = new Error('notify failed EIO');
     vi.mocked(sendFallbackResult).mockRejectedValue(boom);
     await seedPending();
 
     const outcome = await system.cancelDetailed(SHORT_ID);
 
-    expect(outcome).toEqual({
-      kind: 'pending_notification_failure',
-      taskId: FULL_ID,
-      path: pendingPath,
-      error: 'notify failed EIO',
-    } satisfies CancelOutcome);
-    // pending 文件保留（不移动）→ 可重试
-    expect(fs.move).not.toHaveBeenCalled();
-    expect(await fs.exists(pendingPath)).toBe(true);
-    expect(sendFallbackResult).toHaveBeenCalledTimes(1);
-    // 不压成 cancelled
-    expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(0);
-    // cancel_notify_failed audit 保留
-    expect(auditEvents.filter(
-      e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('cancel_notify_failed')),
-    )).toHaveLength(1);
+    expect(outcome).toEqual({ kind: 'cancelled', from: 'pending' } satisfies CancelOutcome);
+    expect(fs.move).toHaveBeenCalledWith(pendingPath, `${TASKS_QUEUES_FAILED_DIR}/${FULL_ID}.json`);
+    expect(await fs.exists(pendingPath)).toBe(false);
+    expect(await fs.exists(`${TASKS_QUEUES_FAILED_DIR}/${FULL_ID}.json`)).toBe(true);
+    const envelope = JSON.parse(await fs.read(`tasks/queues/results/${FULL_ID}/result-envelope.json`));
+    expect(envelope).toMatchObject({ schema_version: 2, terminal: 'failed', disposition: 'cancelled' });
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(1);
   });
 
-  it('重试可见性：通知恢复后再次 cancelDetailed → cancelled(from=pending) 且移入 failed/', async () => {
-    vi.mocked(sendFallbackResult).mockRejectedValueOnce(new Error('transient notify failure'));
+  it('a second cancelAfter terminal is typed not_found instead of replaying the legacy notify retry', async () => {
     await seedPending();
 
     const first = await system.cancelDetailed(SHORT_ID);
-    expect(first.kind).toBe('pending_notification_failure');
+    expect(first).toEqual({ kind: 'cancelled', from: 'pending' } satisfies CancelOutcome);
 
     const second = await system.cancelDetailed(SHORT_ID);
-    expect(second).toEqual({ kind: 'cancelled', from: 'pending' } satisfies CancelOutcome);
-    expect(await fs.exists(pendingPath)).toBe(false);
+    expect(second.kind).toBe('not_found');
     expect(await fs.exists(`${TASKS_QUEUES_FAILED_DIR}/${FULL_ID}.json`)).toBe(true);
     expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(1);
   });
@@ -205,13 +196,13 @@ describe('phase 1790: cancelDetailed typed CancelOutcome', () => {
     )).toHaveLength(1);
   });
 
-  it('cancel() 兼容投影：notification failure → void（legacy），不 throw', async () => {
+  it('cancel() projection resolves for v2 cancelled and never calls the legacy notify sender', async () => {
     vi.mocked(sendFallbackResult).mockRejectedValue(new Error('notify failed'));
     await seedPending();
 
     await expect(system.cancel(SHORT_ID)).resolves.toBeUndefined();
-    // pending 保留（投影不吞状态，仅投影返回值）
-    expect(await fs.exists(pendingPath)).toBe(true);
+    expect(sendFallbackResult).not.toHaveBeenCalled();
+    expect(await fs.exists(`${TASKS_QUEUES_FAILED_DIR}/${FULL_ID}.json`)).toBe(true);
   });
 
   it('cancel() 兼容投影：not_found → legacy INVARIANT VIOLATION throw', async () => {
