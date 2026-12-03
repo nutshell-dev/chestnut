@@ -19,6 +19,7 @@ import {
   SubagentExecutionReference,
   type SubagentRunnerExecutionHooks,
 } from './execution-reference.js';
+import type { SubagentStopRequestDriver } from './stop-request-driver.js';
 import type {
   SubagentArtifactReference,
   SubagentExecutionDegraded,
@@ -161,6 +162,7 @@ export class SubagentExecutionRunner implements SubagentRunner {
     const controller = new AbortController();
     const disposers = new Set<() => void>();
     let attempt: SubagentAttempt | undefined;
+    let receiver: SubagentStopRequestDriver | undefined;
     let closed = false;
 
     const close = () => {
@@ -190,9 +192,33 @@ export class SubagentExecutionRunner implements SubagentRunner {
     });
     ref.attachSignal(request.signal);
 
+    const startReceiver = (): void => {
+      if (closed || receiver !== undefined) return;
+      receiver = ref.createStopRequestReceiver({
+        fs: this.options.fs,
+        input: request.input,
+        ...(this.options.boundAccess !== undefined ? { boundAccess: this.options.boundAccess } : {}),
+        ...(this.options.createWatcher !== undefined ? { createWatcher: this.options.createWatcher } : {}),
+        ...(this.options.auditWriter !== undefined ? { auditWriter: this.options.auditWriter } : {}),
+        onError: error => { this.settlementError(error, ref); },
+      });
+      receiver.start();
+    };
+    const closeReceiver = async (): Promise<SubagentExecutionDegraded | undefined> => {
+      const current = receiver;
+      receiver = undefined;
+      if (current === undefined) return undefined;
+      const closedResult = await current.close();
+      return closedResult.ok ? undefined : {
+        stage: 'artifact',
+        artifact: 'stop-request-receiver',
+        error: closedResult.error ?? 'stop request receiver close failed',
+      };
+    };
+
     // Intentionally not awaited by start: claim/input/prepared are committed, while
     // this owner keeps running until the actual attempt and final settlement finish.
-    void this.drive(ref, controller, request, () => attempt, value => { attempt = value; })
+    void this.drive(ref, controller, request, () => attempt, value => { attempt = value; }, startReceiver, closeReceiver)
       .catch(error => { // silent: routed to structured observer evidence or stderr; never presented as success
         this.settlementError(error, ref);
       });
@@ -214,6 +240,8 @@ export class SubagentExecutionRunner implements SubagentRunner {
     },
     getAttempt: () => SubagentAttempt | undefined,
     setAttempt: (attempt: SubagentAttempt) => void,
+    startReceiver: () => void,
+    closeReceiver: () => Promise<SubagentExecutionDegraded | undefined>,
   ): Promise<SubagentFinalOutcome> {
     let result: SubagentAttemptResult | undefined;
     let failure: unknown;
@@ -239,6 +267,9 @@ export class SubagentExecutionRunner implements SubagentRunner {
       if (!running.event.persisted) {
         throw new Error(`running event commit failed: ${running.event.error ?? 'unknown'}`);
       }
+      // Step C: the live owner starts consuming stop requests before the actual
+      // attempt is created, and closes the receiver before settlement.
+      startReceiver();
       const attempt = this.options.driver.createAttempt({
         input: request.input,
         signal: controller.signal,
@@ -273,6 +304,9 @@ export class SubagentExecutionRunner implements SubagentRunner {
           ? 'execution_context'
           : this.options.driver.recoveryFor?.(failure) ?? 'none';
     }
+    // The receiver must not scan after the real attempt is about to settle. Its
+    // close error is degraded evidence, never the execution/stop cause.
+    const receiverDegraded = await closeReceiver();
     const attempt = getAttempt();
     const late = result === undefined && interrupted ? attempt?.lateResult?.() : undefined;
     const presented = result ?? late;
@@ -293,7 +327,7 @@ export class SubagentExecutionRunner implements SubagentRunner {
       ...(kind !== 'completed' ? { cause: settlementCause(cause, evidenceRef) } : {}),
       recovery,
       artifacts: presented?.artifacts ?? [],
-      degraded: attempt?.degraded?.() ?? [],
+      degraded: [...(attempt?.degraded?.() ?? []), ...(receiverDegraded !== undefined ? [receiverDegraded] : [])],
     };
     return ref.settle(outcome);
   }

@@ -35,7 +35,7 @@ export type {
 } from './run.js';
 export { createDoneTool, DONE_TOOL_NAME } from './tools/done.js';
 export { createPerTaskRegistry } from './registry-helper.js';
-export { SUBAGENT_TIMEOUT_MS, TASKS_SYNC_SUBAGENT_DIR, TASKS_SUBAGENTS_DIR, SUBAGENT_SNAPSHOT_IGNORE, SUBAGENT_EXECUTION_DIR } from './constants.js';
+export { SUBAGENT_TIMEOUT_MS, TASKS_SYNC_SUBAGENT_DIR, TASKS_SUBAGENTS_DIR, SUBAGENT_SNAPSHOT_IGNORE, SUBAGENT_EXECUTION_DIR, STOP_REQUEST_RECHECK_MS } from './constants.js';
 // Result-directory layout and read-only lifecycle queries stay with the SubAgent owner.
 export { resolveSubagentRunDir, querySubagentExecution } from './result-dir-query.js';
 export type { SubagentResultDirObservation } from './result-dir-query.js';
@@ -80,6 +80,15 @@ export {
   STOP_REQUEST_DIR,
 } from './stop-request.js';
 export type { StopAcknowledgementDocument, StopRequestDocument } from './stop-request.js';
+export {
+  createOriginalOwnerStopRequestDriver,
+  OriginalOwnerStopRequestDriver,
+} from './stop-request-driver.js';
+export type {
+  SubagentStopRequestDriver,
+  SubagentStopRequestDriverClose,
+  SubagentStopRequestDriverOptions,
+} from './stop-request-driver.js';
 export { createSubagentExecutionRunner, SubagentExecutionRunner } from './execution-runner.js';
 export type {
   SubagentAttempt,
