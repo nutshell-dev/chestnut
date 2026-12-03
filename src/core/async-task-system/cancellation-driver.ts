@@ -528,6 +528,20 @@ export class CancellationDriver {
     }
   }
 
+  private safeObservation(observation: TaskStopObservation): unknown {
+    return JSON.parse(JSON.stringify(observation, (_key, value) => {
+      if (value instanceof Error) {
+        const error = value as NodeJS.ErrnoException;
+        return {
+          name: error.name,
+          message: error.message,
+          ...(error.code !== undefined ? { code: error.code } : {}),
+        };
+      }
+      return value;
+    })) as unknown;
+  }
+
   private async consumeObservation(
     task: SubAgentTask,
     requestId: string,
@@ -536,35 +550,40 @@ export class CancellationDriver {
     schedule: TaskSchedule,
   ): Promise<'done' | 'retry'> {
     const taskId = String(task.id);
-    let effective = observation;
-    if (effective.kind === 'unknown') {
-      const queried = await this.queryToObservation(requestId, observation.identity);
-      if (queried.kind === 'settled' && queried.durability?.durable === true) {
-        effective = queried;
-      } else if (queried.kind === 'settled') {
-        // Visible outcome without confirmed durability: the owner-side requestStop
-        // path is the only confirmer. It preserves the original bytes.
-        try {
-          effective = await this.deps.execution.requestStop({ identity: queried.identity, requestId, reason: 'caller_requested' });
-        } catch (error) {
-          effective = {
-            kind: 'unknown', identity: queried.identity, requestId,
-            reason: `settled outcome confirm threw: ${formatErr(error)}`,
-          };
-        }
-      } else {
-        effective = queried;
-      }
+    if (observation.requestId !== requestId || observation.identity.attemptId !== attemptId) {
+      await this.persistObservation(schedule, this.record(taskId, 'conflict', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId, reason: 'stop_observation_identity_conflict',
+        evidence: { requestId, attemptId, observation: this.safeObservation(observation) },
+      }));
+      await this.scheduleNextError(schedule);
+      return 'retry';
+    }
+    const evidence: Record<string, unknown> = {
+      requestObservation: this.safeObservation(observation),
+    };
+    let queried: TaskStopObservation | undefined;
+    if (observation.kind !== 'settled' && observation.kind !== 'blocked') {
+      // One pure read after the one side-effecting request. A query success never
+      // erases a failed request confirmation, and a query failure never promotes it.
+      queried = await this.queryToObservation(requestId, observation.identity);
+      evidence.queryObservation = this.safeObservation(queried);
     }
 
-    if (effective.kind === 'settled') {
+    if (observation.kind === 'settled') {
+      if (observation.durability?.durable !== true) {
+        await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+          requestId, attemptId, reason: 'execution_settled_unconfirmed', evidence,
+        }));
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
       await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
-        requestId, attemptId, evidence: effective.durability,
+        requestId, attemptId, evidence,
       }));
-      const consumed = await this.consumeOutcome(task, effective.outcome, attemptId);
+      const consumed = await this.consumeOutcome(task, observation.outcome, attemptId);
       if (consumed === 'held') {
         await this.persistObservation(schedule, this.record(taskId, 'settled', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
-          requestId, attemptId, reason: 'outcome_consumption_held',
+          requestId, attemptId, reason: 'outcome_consumption_held', evidence,
         }));
         await this.scheduleNextError(schedule);
         return 'retry';
@@ -572,20 +591,63 @@ export class CancellationDriver {
       return 'done';
     }
 
-    if (effective.kind === 'blocked' || effective.kind === 'not_found') {
-      await this.persistObservation(schedule, this.record(taskId, effective.kind, this.now() + CANCELLATION_ERROR_RECHECK_MS, {
-        requestId, attemptId,
-        reason: effective.kind === 'blocked' ? effective.reason : 'stop_request_not_found',
-        evidence: effective.kind === 'blocked' ? effective.evidence : undefined,
+    if (observation.kind === 'blocked') {
+      await this.persistObservation(schedule, this.record(taskId, 'blocked', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId, reason: observation.reason, evidence,
       }));
-      schedule.nextAt = this.now() + CANCELLATION_ERROR_RECHECK_MS;
-      this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS);
+      await this.scheduleNextError(schedule);
+      return 'retry';
+    }
+
+    let effective: TaskStopObservation = observation;
+    if (queried?.kind === 'settled') {
+      if (queried.durability?.durable === true) {
+        effective = queried;
+      } else {
+        await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+          requestId, attemptId, reason: 'execution_settled_unconfirmed', evidence,
+        }));
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
+    } else if (queried?.kind === 'applied') {
+      effective = queried;
+    } else if (queried?.kind === 'unknown' && observation.kind === 'unknown') {
+      effective = queried;
+    } else if (queried?.kind === 'blocked') {
+      await this.persistObservation(schedule, this.record(taskId, 'blocked', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId, reason: queried.reason, evidence,
+      }));
+      await this.scheduleNextError(schedule);
+      return 'retry';
+    }
+
+    if (effective.kind === 'settled' && effective.durability?.durable === true) {
+      await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
+        requestId, attemptId, evidence,
+      }));
+      const consumed = await this.consumeOutcome(task, effective.outcome, attemptId);
+      if (consumed === 'held') {
+        await this.persistObservation(schedule, this.record(taskId, 'settled', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+          requestId, attemptId, reason: 'outcome_consumption_held', evidence,
+        }));
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
+      return 'done';
+    }
+
+    if (effective.kind === 'not_found') {
+      await this.persistObservation(schedule, this.record(taskId, 'not_found', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId, reason: 'stop_request_not_found', evidence,
+      }));
+      await this.scheduleNextError(schedule);
       return 'retry';
     }
 
     if (effective.kind === 'unknown') {
       await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
-        requestId, attemptId, reason: effective.reason, evidence: effective.evidence,
+        requestId, attemptId, reason: effective.reason, evidence,
       }));
       await this.scheduleNextError(schedule);
       return 'retry';
@@ -593,7 +655,7 @@ export class CancellationDriver {
 
     const state = effective.kind === 'applied' ? 'applied' : 'requested';
     await this.persistObservation(schedule, this.record(taskId, state, this.now() + nextBackoffMs(schedule.attempt), {
-      requestId, attemptId, evidence: effective.durability,
+      requestId, attemptId, evidence,
     }));
     return 'retry';
   }

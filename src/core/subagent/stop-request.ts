@@ -659,6 +659,16 @@ export async function querySubagentStopRequest(
         evidence: { path: acknowledgement.path, requestDigest: requestRead.document.requestDigest },
       };
     }
+    if (!acknowledgement.document.receipt.accepted) {
+      return {
+        kind: 'unknown', identity, requestId,
+        reason: 'acknowledgement_accepted_false',
+        evidence: {
+          path: acknowledgement.path,
+          receipt: acknowledgement.document.receipt,
+        },
+      };
+    }
     const ackFact: SubagentStopAcknowledgementFact = {
       requestId,
       path: acknowledgement.path,

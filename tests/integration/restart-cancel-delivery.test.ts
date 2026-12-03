@@ -19,11 +19,13 @@ import { makeTestAgentAccess } from '../helpers/agent-access.js';
 import { waitFor } from '../helpers/wait-for.js';
 import { waitForPathExists } from '../helpers/wait-for-file.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { runChildProcess } from '../utils/child-process.js';
 
 const OWNER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const REQUESTER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-requester.ts');
 const CONSUMER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-consumer.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
+const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 const WORKER_TIMEOUT_MS = 30_000; // Covers worker startup and in-process assertion flushes.
 const F_TASK_TIMEOUT_MS = 60_000; // Task budget must outlive the controlled non-cooperative tool.
 const F_TEST_TIMEOUT_MS = 60_000; // Two/three workers plus owner release and delivery.
@@ -148,6 +150,36 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
     const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
     await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(name => name.endsWith('.json')),
       F_WAIT_BUDGET_MS);
+    const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
+    await waitFor(() => {
+      if (!fsSync.existsSync(attemptsDir)) return false;
+      return fsSync.readdirSync(attemptsDir).some(name => {
+        if (!name.endsWith('.json')) return false;
+        const record = JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')) as { state?: string };
+        return record.state === 'applied';
+      });
+    }, F_WAIT_BUDGET_MS);
+    // R4-01: the real owner/ATS/CLI chain shows applied while the owner is still blocked.
+    const cliEnvelope = {
+      ...process.env,
+      CHESTNUT_ROOT: f.root,
+      CHESTNUT_CALLER_AGENT_ID: undefined,
+      CHESTNUT_AGENT_INVOCATION: undefined,
+      CHESTNUT_SUBAGENT_TASK_ID: undefined,
+      NODE_ENV: 'test',
+      GIT_CONFIG_NOSYSTEM: '1',
+    };
+    const cliJson = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice', '--json'], {
+      env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
+    });
+    expect(cliJson.status, cliJson.stderr).toBe(0);
+    expect(JSON.parse(cliJson.stdout)).toMatchObject({ cancellation: { state: 'applied' } });
+    const cliText = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice'], {
+      env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
+    });
+    expect(cliText.status, cliText.stderr).toBe(0);
+    expect(cliText.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
+
     // The owner process is still alive while its non-cooperative tool is unfinished.
     expect(() => process.kill(owner.child.pid!, 0)).not.toThrow();
     expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
