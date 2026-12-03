@@ -19,6 +19,7 @@ import {
   readPostProcessInput,
   writePostProcessInput,
   PostProcessInputRecordError,
+  PostProcessorDeferredError,
 } from '../../../src/core/async-task-system/subagent-executor.js';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import {
@@ -521,7 +522,7 @@ describe('Phase 1396 Step L: executor phases', () => {
   it('handler defer 界内重试、第 3 次（上限）terminal failed（phase 1863 AT-D14）', async () => {
     const task = makeSubAgentTask({ postProcessor: 'always-defers' });
     const postProcessors = new Map<string, PostProcessor>([
-      ['always-defers', async () => { throw new Error('not ready yet'); }],
+      ['always-defers', async () => { throw new PostProcessorDeferredError('not ready yet', 'handler_deferred'); }],
     ]);
     const moveTaskToFailed = vi.fn().mockResolvedValue(undefined);
     const deps = executorDeps(fs, audit.audit, { postProcessors, moveTaskToFailed });
@@ -549,7 +550,7 @@ describe('Phase 1396 Step L: executor phases', () => {
   it('defers and persists input when postProcessor throws', async () => {
     const task = makeSubAgentTask({ postProcessor: 'bad' });
     const postProcessors = new Map<string, PostProcessor>([
-      ['bad', async () => { throw new Error('processor exploded'); }],
+      ['bad', async () => { throw new PostProcessorDeferredError('processor exploded', 'handler_deferred'); }],
     ]);
     const deliver = vi.fn().mockResolvedValue({ kind: 'delivered', atLeastOnceWindow: true });
 
@@ -898,7 +899,7 @@ describe('Phase 1396 Step L: recovery classification from the committed envelope
     }));
     fs.files.set(`${resultDir}/post-process.defer-count`, '2');
     const postProcessors = new Map<string, PostProcessor>([
-      ['flaky', async () => { throw new Error('still not ready'); }],
+      ['flaky', async () => { throw new PostProcessorDeferredError('still not ready', 'handler_deferred'); }],
     ]);
 
     await recoverTasks(recoveryDeps({ postProcessors }));
@@ -1083,7 +1084,7 @@ describe('Phase 2289 Step D: final result write, delivery and recovery boundarie
     const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
     const failedPath = `${TASKS_QUEUES_FAILED_DIR}/${task.id}.json`;
     const donePath = `${TASKS_QUEUES_DONE_DIR}/${task.id}.json`;
-    const fault = new Error('claim transient fault');
+    const fault = new PostProcessorDeferredError('claim transient fault', 'handler_deferred');
     const firstQuery = vi.fn(async () => true);
     const firstClaimRead = vi.fn(async () => { throw fault; });
     const firstStore = createSummonCreationClaimStore({ fs });

@@ -1,7 +1,7 @@
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr } from '../../foundation/node-utils/index.js';
-import type { SubAgentTask, ToolTask, FullTaskId, TaskExecutionPort } from './types.js';
+import type { SubAgentTask, ToolTask, FullTaskId, TaskExecutionPort, TaskExecutionOutcome, DeliverySink } from './types.js';
 import { taskShortId } from './types.js';
 import {
   TASKS_QUEUES_PENDING_DIR,
@@ -69,9 +69,11 @@ import {
 } from './recovery-fallback.js';
 import { migrateLegacyTaskToV2 } from './completion-migration.js';
 import { hasCompletionArtifact, readCancelIntent } from './cancel-intent.js';
-import { processedToCompletion, subagentTerminalOptions, type UnifiedCompletionPort } from './unified-producer.js';
+import type { UnifiedCompletionPort } from './unified-producer.js';
 import { cancelledWhileWaitingResult } from './terminal-disposition.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
+import { consumeObservedTaskOutcome } from './subagent-executor.js';
+import type { CompletionProcessingPort } from './completion-owner.js';
 import type { TaskId } from './types.js';
 import {
   toMigratedTaskCompletion,
@@ -121,6 +123,9 @@ export interface RecoverTasksDeps {
   isExecutionInputPrepared?: (taskId: FullTaskId) => Promise<boolean>;
   /** Construction-fixed self inbox; F2 uses only its asynchronous write method. */
   selfInbox?: ExecutionContextNoticeInbox;
+  /** R2B: the single completion owner supplies processing admission. */
+  processing?: CompletionProcessingPort;
+  readonly deliverySink?: DeliverySink;
 }
 
 async function _recoverRunningTasks(deps: RecoverTasksDeps): Promise<number> {
@@ -162,10 +167,9 @@ async function _recoverRunningTasks(deps: RecoverTasksDeps): Promise<number> {
         recoveredCount += await _recoverSubAgentTask(deps, entry.path, task);
       }
       };
-      if (deps.mutationQueue) {
-        if (!deps.lockedCompletion) throw new Error('Shared recovery queue requires the locked completion capability');
-        await deps.mutationQueue.run(String(task.id), () => recoverOne({ ...deps, unifiedCompletion: deps.lockedCompletion }));
-      } else await recoverOne(deps);
+      // R2B: recovery must not hold the task mutation queue while the fixed
+      // completion owner acquires its short admission/submission locks.
+      await recoverOne(deps);
     } catch (err) {
       const errMsg = formatErr(err);
       emitRecoveryFailed(auditWriter, {
@@ -1325,6 +1329,31 @@ async function _recoverWithInput(
     return 0;
   }
 
+  if (deps.unifiedCompletion) {
+    const outcome: TaskExecutionOutcome = {
+      content: input.content,
+      sourceIsError: input.source_is_error,
+      sourceKind: 'completed',
+    };
+    const consumption = await consumeObservedTaskOutcome(task, outcome, {
+      fs: deps.fs,
+      auditWriter: deps.auditWriter,
+      postProcessors: deps.postProcessors ?? new Map(),
+      deliverySink: deps.deliverySink ?? { deliver: async () => ({ kind: 'delivered' }) },
+      unifiedCompletion: deps.unifiedCompletion,
+      ...(deps.processing !== undefined ? { processing: deps.processing } : {}),
+      ...(deps.selfInbox !== undefined ? { selfInbox: deps.selfInbox } : {}),
+    }, Date.parse(task.createdAt) || Date.now());
+    if (consumption.kind === 'held') {
+      emitRecoveryFailed(deps.auditWriter, {
+        taskId: task.id,
+        context: 'post_process_replay_held',
+        error: consumption.reason,
+      });
+    }
+    return 0;
+  }
+
   let envelope: ProcessedTaskResult;
   try {
     envelope = await applyPostProcessor(
@@ -1344,12 +1373,6 @@ async function _recoverWithInput(
           processorName: task.postProcessor ?? '',
           reason: 'not_registered',
         });
-        if (deps.unifiedCompletion) {
-          await deps.unifiedCompletion.commit(task,
-            { content: formatErr(err), isError: true, error: formatErr(err) },
-            { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
-          return 0;
-        }
         await _recoverToFailed(deps, filePath, task, 'post_processor_not_registered', 'post_processor_missing_move_failed');
         return 0;
       }
@@ -1361,12 +1384,6 @@ async function _recoverWithInput(
           processorName: task.postProcessor ?? '',
           reason: 'defer_bounded',
         });
-        if (deps.unifiedCompletion) {
-          await deps.unifiedCompletion.commit(task,
-            { content: formatErr(err), isError: true, error: formatErr(err) },
-            { terminal: 'failed', disposition: 'execution_failed', delivery: task.deliveryMode ?? 'inbox' });
-          return 0;
-        }
         await _recoverToFailed(deps, filePath, task, 'post_processor_defer_bounded', 'post_processor_defer_bounded_move_failed');
         return 0;
       }
@@ -1377,11 +1394,6 @@ async function _recoverWithInput(
       error: formatErr(err),
     });
     // Leave in running; next recovery will retry (bounded for handler defers).
-    return 0;
-  }
-
-  if (deps.unifiedCompletion) {
-    await deps.unifiedCompletion.commit(task, processedToCompletion(envelope), subagentTerminalOptions(envelope));
     return 0;
   }
 

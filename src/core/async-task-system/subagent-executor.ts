@@ -1,7 +1,7 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { type StreamLog, STREAM_FILE, createPerResourceStreamWriter } from '../../foundation/stream/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
 
 
 import { STREAM_TASK_EVENTS } from './stream-events.js';
@@ -33,6 +33,7 @@ import {
   type ExecutionContextNoticeInbox,
 } from './execution-context-notice.js';
 import type { OwnedExecutionInputStore } from './execution-input-store.js';
+import type { CompletionProcessingPort } from './completion-owner.js';
 
 import type { ProcessedTaskResult } from './result-delivery-types.js';
 
@@ -78,6 +79,8 @@ interface ExecuteSubAgentTaskDeps {
   onWaitScheduled?: (fact: LLMWaitFact) => void;
   /** Phase 2296 Step F: opt-in v2 completion; absent keeps the legacy path. */
   unifiedCompletion?: UnifiedCompletionPort;
+  /** Step R2B: fixed owner processing admission for every v2 producer entry. */
+  processing?: CompletionProcessingPort;
 }
 
 /**
@@ -285,6 +288,7 @@ export async function applyPostProcessor(
   postProcessors: Map<string, PostProcessor>,
   fs: FileSystem,
   auditWriter: AuditLog,
+  genericFailure: 'defer' | 'throw' = 'defer',
 ): Promise<ProcessedTaskResult> {
   if (!task.postProcessor) return makeIdentityResult(input.content, input.sourceIsError);
   const handler = postProcessors.get(task.postProcessor);
@@ -308,7 +312,13 @@ export async function applyPostProcessor(
       context: ctx,
       error: formatErr(handlerErr),
     });
-    throw new PostProcessorDeferredError(formatErr(handlerErr), 'handler_deferred');
+    // R2B: the unified processing path must treat a generic throw as a possible
+    // side effect, not a safe replay signal. Legacy callers keep the historical
+    // bounded-defer contract until they migrate to completion admission.
+    if (genericFailure === 'defer') {
+      throw new PostProcessorDeferredError(formatErr(handlerErr), 'handler_deferred');
+    }
+    throw handlerErr;
   }
 }
 
@@ -339,6 +349,7 @@ export interface ConsumeObservedOutcomeDeps {
   readonly postProcessors: Map<string, PostProcessor>;
   readonly deliverySink: DeliverySink;
   readonly unifiedCompletion?: UnifiedCompletionPort;
+  readonly processing?: CompletionProcessingPort;
   readonly selfInbox?: ExecutionContextNoticeInbox;
   readonly onWaitScheduled?: (fact: LLMWaitFact) => void;
 }
@@ -358,13 +369,18 @@ export async function consumeObservedTaskOutcome(
   const taskResultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
   let unifiedCommitted = false;
 
+  let processingToken: string | undefined;
   const commitProcessorFailure = async (reason: string): Promise<boolean> => {
-    if (deps.unifiedCompletion === undefined) return false;
-    const receipt = await deps.unifiedCompletion.commit(
-      task,
-      { content: reason, isError: true, error: reason },
-      { terminal: 'failed', disposition: 'execution_failed', delivery: 'inbox' },
-    );
+    const failureResult = { content: reason, isError: true, error: reason };
+    const failureOptions = { terminal: 'failed' as const, disposition: 'execution_failed' as const, delivery: 'inbox' as const };
+    let receipt;
+    if (deps.processing !== undefined && processingToken !== undefined) {
+      receipt = await deps.processing.completeProcessing(task, processingToken, failureResult, failureOptions);
+    } else if (deps.unifiedCompletion !== undefined) {
+      receipt = await deps.unifiedCompletion.commit(task, failureResult, failureOptions);
+    } else {
+      return false;
+    }
     if (receipt.kind === 'committed') {
       unifiedCommitted = true;
       return true;
@@ -376,6 +392,20 @@ export async function consumeObservedTaskOutcome(
       error: receipt.kind,
     });
     return false;
+  };
+  const processingHeld = async (reason: string, error?: unknown): Promise<ObservedOutcomeConsumption> => {
+    if (deps.processing !== undefined && processingToken !== undefined) {
+      try {
+        await deps.processing.finishProcessingFailure(String(task.id), processingToken, error ?? new Error(reason));
+      } catch (finishError) {
+        emitRecoveryFailed(auditWriter, {
+          taskId: task.id,
+          context: 'post_process_failure_record',
+          error: formatErr(finishError),
+        });
+      }
+    }
+    return { kind: 'held', reason };
   };
 
   if (execution.blocked) {
@@ -474,16 +504,33 @@ export async function consumeObservedTaskOutcome(
     return { kind: 'held', reason: 'uncertain_side_effect' };
   }
 
+  if (deps.processing !== undefined) {
+    const sourceDigest = sha256Hex(JSON.stringify({
+      content: source.content,
+      sourceIsError: source.sourceIsError,
+      postProcessor: task.postProcessor ?? null,
+    }));
+    const admission = await deps.processing.beginProcessing(task, sourceDigest);
+    if (admission.kind === 'owned') {
+      return { kind: 'held', reason: `post_process_owned_${admission.state}` };
+    }
+    if (admission.kind === 'held') {
+      return { kind: 'held', reason: admission.reason };
+    }
+    processingToken = admission.token;
+  }
+
   try {
     await writePostProcessInput(fs, taskResultDir, source.content, source.sourceIsError);
   } catch (inputErr) {
+    const held = await processingHeld('post_process_input_persist_failed', inputErr);
     emitResultWriteFailed(auditWriter, {
       fullTaskId: task.id as FullTaskId,
       shortTaskId: taskShortId(task),
       context: 'post_process_input_persist',
       error: formatErr(inputErr),
     });
-    return { kind: 'held', reason: 'post_process_input_persist_failed' };
+    return held;
   }
 
   const resultStore = createProcessedResultStore(fs);
@@ -497,7 +544,7 @@ export async function consumeObservedTaskOutcome(
       context: 'envelope_read_failed',
       error: formatErr(envelopeErr),
     });
-    return { kind: 'held', reason: 'envelope_read_failed' };
+    return processingHeld('envelope_read_failed', envelopeErr);
   }
 
   let envelope: ProcessedTaskResult;
@@ -505,7 +552,10 @@ export async function consumeObservedTaskOutcome(
     envelope = existingEnvelope;
   } else {
     try {
-      envelope = await applyPostProcessor(source, task, postProcessors, fs, auditWriter);
+      envelope = await applyPostProcessor(
+        source, task, postProcessors, fs, auditWriter,
+        deps.processing !== undefined ? 'throw' : 'defer',
+      );
     } catch (processorErr) {
       if (processorErr instanceof PostProcessorDeferredError) {
         if (processorErr.kind === 'not_registered') {
@@ -520,6 +570,18 @@ export async function consumeObservedTaskOutcome(
             kind: 'terminal', outcome: 'failed', unifiedCommitted: committed,
             source, ...(execErrorCategory !== undefined ? { errorCategory: execErrorCategory } : {}),
           };
+        }
+        if (deps.processing !== undefined && processingToken !== undefined) {
+          try {
+            await deps.processing.finishProcessingDefer(String(task.id), processingToken, processorErr.message);
+          } catch (deferWriteError) {
+            emitRecoveryFailed(auditWriter, {
+              taskId: task.id,
+              context: 'post_process_defer_record',
+              error: formatErr(deferWriteError),
+            });
+            return { kind: 'held', reason: 'post_process_defer_unconfirmed' };
+          }
         }
         const deferCount = await recordProcessorDefer(fs, auditWriter, task);
         if (deferCount >= MAX_POST_PROCESSOR_DEFERS) {
@@ -543,7 +605,7 @@ export async function consumeObservedTaskOutcome(
         );
         return { kind: 'held', reason: 'post_processor_deferred' };
       }
-      throw processorErr;
+      return processingHeld('post_process_failure', processorErr);
     }
 
     if (deps.unifiedCompletion === undefined) {
@@ -587,13 +649,12 @@ export async function consumeObservedTaskOutcome(
         return { kind: 'held', reason: 'cancel_intent_read_failed' };
       }
     }
-    const receipt = await deps.unifiedCompletion.commit(
-      task,
-      processedToCompletion(envelope),
-      cancellation
-        ? { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' }
-        : subagentTerminalOptions(envelope),
-    );
+    const commitOptions = cancellation
+      ? { terminal: 'failed' as const, disposition: 'cancelled' as const, delivery: 'inbox' as const }
+      : subagentTerminalOptions(envelope);
+    const receipt = deps.processing !== undefined && processingToken !== undefined
+      ? await deps.processing.completeProcessing(task, processingToken, processedToCompletion(envelope), commitOptions)
+      : await deps.unifiedCompletion.commit(task, processedToCompletion(envelope), commitOptions);
     if (receipt.kind === 'committed') {
       unifiedCommitted = true;
     } else {
@@ -704,6 +765,7 @@ export async function executeSubAgentTask(
       postProcessors,
       deliverySink: deps.deliverySink,
       unifiedCompletion: deps.unifiedCompletion,
+      processing: deps.processing,
       selfInbox: deps.selfInbox,
       onWaitScheduled: deps.onWaitScheduled,
     }, taskStartTime);

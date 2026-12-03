@@ -29,6 +29,7 @@ import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-eve
 import { LLM_WAIT_FILE, type LLMWaitFact, type LLMWaitGate } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { EXECUTION_LINK_FILE } from '../../../src/core/async-task-system/execution-consumer.js';
 import { decideWait } from '../../../src/core/async-task-system/wait-disposition.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import type { SubAgentTask } from '../../../src/core/async-task-system/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -122,6 +123,12 @@ function makeMapFs(seed: Record<string, string> = {}): { fs: FileSystem; fileMap
       fileMap.set(p, content);
       return Promise.resolve({ kind: 'durable' });
     }),
+    linkExclusiveSync: (from: string, to: string) => {
+      if (fileMap.has(to)) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      const content = fileMap.get(from);
+      if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      fileMap.set(to, content);
+    },
     exists: vi.fn().mockImplementation((p: string) => Promise.resolve(fileMap.has(p))),
     ensureDir: vi.fn().mockResolvedValue(undefined),
     ensureDirSync: vi.fn(),
@@ -194,6 +201,7 @@ async function runEntry(entry: Entry, ctx: EntryCtx): Promise<EntryHandle> {
     await recoverTasks(deps);
     return { rerun: async () => { await recoverTasks(deps); } };
   }
+  await activateQueueProtocol(ctx.fs, 3);
   const system = new AsyncTaskSystem('/tmp/claw', ctx.fs, {
     shortIdIndex: new InMemoryShortIdIndex(),
     auditWriter: ctx.audit,
@@ -753,6 +761,7 @@ describe('取消竞争不复活任务', () => {
     const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
     const { audit } = makeAudit();
     const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
+    await activateQueueProtocol(fs, 3);
     const system = new AsyncTaskSystem('/tmp/claw', fs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,

@@ -38,6 +38,7 @@ const submissionSchema = z.object({
     delivery: z.enum(['inbox', 'foreground']),
   }).strict(),
   completedAt: z.string().min(1),
+  processingToken: z.string().min(1).optional(),
   record: TaskCompletionRecordSchema,
 }).strict();
 
@@ -49,6 +50,7 @@ export interface CompletionSubmission {
   readonly result: TaskCompletionResult;
   readonly options: TaskCompletionCommitOptions;
   readonly completedAt: string;
+  readonly processingToken?: string;
   readonly record: TaskCompletionRecord;
 }
 
@@ -125,6 +127,7 @@ function sameSubmission(left: CompletionSubmission, right: CompletionSubmission)
     && left.completedAt === right.completedAt
     && left.record.completedAt === right.record.completedAt
     && sameTaskCompletionAuthority(left.record, right.record)
+    && left.processingToken === right.processingToken
     && JSON.stringify(left.options) === JSON.stringify(right.options);
 }
 
@@ -187,6 +190,7 @@ export function buildCompletionSubmission(input: {
   readonly result: TaskCompletionResult;
   readonly options: { readonly terminal: 'done' | 'failed'; readonly disposition: 'returned' | 'execution_failed' | 'cancelled' | 'rejected' | 'wait_expired'; readonly delivery: 'inbox' | 'foreground' };
   readonly completedAt: string;
+  readonly processingToken?: string;
   readonly record: TaskCompletionRecord;
 }): CompletionSubmission {
   return {
@@ -197,6 +201,7 @@ export function buildCompletionSubmission(input: {
     result: input.result,
     options: input.options,
     completedAt: input.completedAt,
+    ...(input.processingToken !== undefined ? { processingToken: input.processingToken } : {}),
     record: input.record,
   };
 }
