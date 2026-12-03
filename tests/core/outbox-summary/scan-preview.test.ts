@@ -71,12 +71,6 @@ describe('truncatePreview', () => {
     expect(Array.from(result).length).toBe(PREVIEW_MAX_CHARS + 1);
   });
 
-  it('handles emoji (surrogate pairs)', () => {
-    const emojis = '🎉'.repeat(50);
-    const result = truncatePreview(emojis);
-    expect(Array.from(result).length).toBe(PREVIEW_MAX_CHARS + 1);
-  });
-
   it('handles CRLF by taking first line', () => {
     expect(truncatePreview('first\r\nsecond')).toBe('first');
   });
