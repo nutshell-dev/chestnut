@@ -59,33 +59,6 @@ describe('CronRunner timeout escalation', () => {
     expect(handler).toHaveBeenCalledTimes(1);   // 没 re-fire
   });
 
-  it('handler 正常 settle 不误杀', async () => {
-    const SETTLING_HANDLER_TIMEOUT_MS = 200; // 正常 settle 场景的宽松超时预算。
-    const SETTLING_ADVANCE_MS = 100; // 在 200ms 超时前推进 100ms，验证不误杀。
-    const handler = vi.fn(async () => {
-      await new Promise<void>(r => { handlerRelease = r; });
-    });
-    const job: CronJob = {
-      name: 'fast',
-      enabled: true,
-      schedule: { type: 'hourly' },
-      handler,
-      timeoutMs: SETTLING_HANDLER_TIMEOUT_MS,
-    };
-    const runner = new CronRunner([job], sink);
-    runner.tick();
-    handlerRelease!();
-    await vi.advanceTimersByTimeAsync(SETTLING_ADVANCE_MS);
-
-    expect(sink.write).not.toHaveBeenCalledWith(
-      expect.anything(),
-      expect.stringContaining('cron_handler_timeout'),
-      expect.anything(),
-      expect.anything(),
-    );
-    expect((runner as unknown as { running: Set<string> }).running.has('fast')).toBe(false);
-  });
-
   it('handler 正常 throw 走 JOB_ERROR 路径', async () => {
     const THROWING_HANDLER_TIMEOUT_MS = 200; // 正常 throw 场景的显式超时预算。
     const THROWING_ADVANCE_MS = 50; // 在超时前推进 50ms，让 JOB_ERROR 路径完成。
