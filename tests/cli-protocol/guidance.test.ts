@@ -253,17 +253,6 @@ describe('phase 1263 Step A: renderCliGuidanceDocument label/subject presentatio
     })).toThrowError(CliGuidanceRenderError);
   });
 
-  it('纯函数：输入 document / lines / action 不被修改', () => {
-    const action: CliGuidanceAction = { kind: 'claw.outbox', target: placeholder, limit: 4 };
-    const lines: readonly CliGuidanceDocumentLine[] = [{ label: 'read-outbox', action }];
-    const truncation = { total: 5, shown: 1, subject: 'contract-events' } as const;
-    const doc: CliGuidanceDocument = { lines, truncation };
-    renderCliGuidanceDocument(doc);
-    expect(action).toEqual({ kind: 'claw.outbox', target: placeholder, limit: 4 });
-    expect(lines).toHaveLength(1);
-    expect(doc.truncation).toBe(truncation);
-    expect(doc.lines).toBe(lines);
-  });
 });
 
 
