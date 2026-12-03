@@ -142,13 +142,16 @@ function makeExecDeps(
   waiting: LLMWaitFact,
   onWaitScheduled?: (fact: LLMWaitFact) => void,
 ) {
+  // The second call models a restarted ATS: the execution link persisted by the
+  // first round proves the deterministic attempt exists on disk, so the new stub
+  // instance must reopen it instead of inventing not_found.
   const execution = makeTaskExecutionStub(identity => ({
     identity,
     kind: 'failed',
     content: waiting.reason,
     recovery: 'shared_dependency',
     cause: new Error(waiting.reason),
-  }));
+  }), { reopenOnOpen: true });
   return {
     fs,
     fsFactory: () => fs,

@@ -8,6 +8,7 @@ import {
   makeTestAgentAccess,
   makeTestPreparedSubagentInput,
 } from '../../helpers/agent-access.js';
+import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import {
   createSubagentExecutionRunner,
   inspectSubagentInputAccess,
@@ -120,7 +121,7 @@ async function harness(input: unknown = makeTestPreparedSubagentInput('accepted 
         };
       },
     };
-    return createSubagentExecutionRunner({ fs, newAttemptId, boundAccess, driver });
+    return createSubagentExecutionRunner({ fs, newAttemptId, boundAccess, driver, process: testProcessCapability() });
   };
   return {
     fs, task, resultDir, runningPath, pendingPath,

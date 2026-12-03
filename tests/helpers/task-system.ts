@@ -85,6 +85,7 @@ export function makeTaskExecutionStub(
     content: 'ok',
     recovery: 'none',
   }),
+  options: { readonly reopenOnOpen?: boolean } = {},
 ): TaskExecutionPort {
   const refs = new Map<string, TaskExecutionRef>();
   const keyOf = (request: Pick<TaskExecutionStartRequest, 'runId' | 'resultDir'>) => `${request.runId}\0${request.resultDir}`;
@@ -156,7 +157,13 @@ export function makeTaskExecutionStub(
     requestStop,
     queryStop,
     open: vi.fn(async (query: TaskExecutionQuery) => {
-      const ref = refs.get(keyOf(query));
+      const ref = refs.get(keyOf(query))
+        // A new stub instance models a restarted ATS whose execution attempt
+        // already exists on disk. Only tests that declare that precondition may
+        // reopen the deterministic attempt; otherwise absence stays not_found.
+        ?? (options.reopenOnOpen === true
+          ? await create({ ...query, input: undefined })
+          : undefined);
       if (!ref) {
         return {
           kind: 'not_found' as const,

@@ -33,6 +33,7 @@ const { LLMContextExceededError } = llmProviderCall;
 import { llmProviderAbort } from '../../../src/foundation/llm-provider/index.js';
 const { makeExternalAbortError } = llmProviderAbort;
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
+import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { testProviderConnection, testProviderFactory } from '../../helpers/llm-provider.js';
 
@@ -180,6 +181,7 @@ describe('Step E-1: executor waiting outcome → 事实落盘、任务留 runnin
     const deliver = vi.fn();
     const execution = createSubagentExecutionRunner({
       fs,
+      process: testProcessCapability(),
       driver: {
         inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({
@@ -417,6 +419,7 @@ describe('Step E-6: owner outcome 分类——共享故障携带 waiting，abort
     const { fs } = makeMapFs();
     const execution = createSubagentExecutionRunner({
       fs,
+      process: testProcessCapability(),
       driver: {
         inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({ completion: Promise.reject(error), close: () => {} }),
