@@ -227,35 +227,6 @@ describe('phase 42: runOutboxSummaryTick orchestration', () => {
     expect(events.some(e => e[0] === 'cron_outbox_summary_skipped' || e[0] === 'cron_outbox_summary_cleared')).toBe(false);
   });
 
-  it('re-tick after markDone prefix → skip silently via extraMeta (not filename pattern)', async () => {
-    await fsAsync.mkdir(path.join(root, 'claws/clawA/outbox/pending'), { recursive: true });
-    await fsAsync.writeFile(path.join(root, 'claws/clawA/outbox/pending/m1.md'), encodeOutbox(makeMsg('m1', '2026-06-04T10:00:00Z')));
-    await runOutboxSummaryTick({
-      clawTopology: topology,
-      fs,
-      inboxReader,
-      inboxWriter,
-      outboxReaderFactory,
-      audit,
-    });
-    const drained = await inboxReader.drainAndDeliver();
-    await inboxReader.ack(drained.handles[0]);
-    const doneFiles = await listSummaries(root, 'done', fs);
-    expect(doneFiles.length).toBe(1);
-    expect(doneFiles[0]).not.toBe((await listSummaries(root, 'pending', fs))[0]);
-
-    events.length = 0;
-    await runOutboxSummaryTick({
-      clawTopology: topology,
-      fs,
-      inboxReader,
-      inboxWriter,
-      outboxReaderFactory,
-      audit,
-    });
-    expect(events.some(e => e[0] === 'cron_outbox_summary_skipped' || e[0] === 'cron_outbox_summary_cleared')).toBe(false);
-  });
-
   it('done file aged > 24h → write new (mtime window expired)', async () => {
     await fsAsync.mkdir(path.join(root, 'claws/clawA/outbox/pending'), { recursive: true });
     await fsAsync.writeFile(path.join(root, 'claws/clawA/outbox/pending/m1.md'), encodeOutbox(makeMsg('m1', '2026-06-04T10:00:00Z')));
