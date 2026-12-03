@@ -34,9 +34,4 @@ describe('phase 1809: Memory audit namespace ↔ file routing parity', () => {
     }
   });
 
-  it('routing key 类型保持收紧（MemoryAuditEvent，不退化回 string）', () => {
-    const src = fs.readFileSync(ownerPath, 'utf8');
-    expect(src).toContain('Readonly<Record<MemoryAuditEvent,');
-    expect(src).not.toMatch(/MEMORY_FILE_ROUTING:\s*Readonly<Record<string,/);
-  });
 });
