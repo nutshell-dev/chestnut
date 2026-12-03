@@ -53,6 +53,8 @@ function workerCapPlugin(defaultCap: number): Plugin {
  *   (phase 316 V53 a 真治、撤回 phase 306 ratify「推 §10」、详 `coding plan/phase316/`)
  */
 const VI_MOCK_FILES = [
+  // Phase 2300 R1: fault injection only for the armed input's native inspect call.
+  'tests/foundation/node-utils/format-inspection-failure.test.ts',
   // phase 1026: 4 heavy assembly graph tests merged into invariants.test.ts;
   // detect-unclean-exit remains isolated because it mocks global 'fs'.
   'tests/assembly/invariants.test.ts',

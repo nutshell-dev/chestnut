@@ -7,8 +7,8 @@ import { formatErr } from '../../../src/foundation/node-utils/index.js';
  *
  * 行为契约：formatErr 遇到属性读取、转换、代理、inspect hook 或非法返回类型
  * 等异常输入时不得再次抛错；失败本身与原输入都要投影为可观察、单行的字符串。
- * 17 项异常输入场景走公开 barrel，原生 inspect 仍可能执行特殊 getter 的边界
- * （Symbol.toStringTag）以真实抛错覆盖，不 mock 核心 formatter / util.inspect。
+ * 15 项真实异常输入走公开 barrel；inspect 自身失败的跨版本可移植覆盖
+ * 归 format-inspection-failure.test.ts，仅对原生依赖边界注入故障。
  */
 
 function throwingField(field: string, failure: unknown): Error {
@@ -69,23 +69,6 @@ describe('formatErr exceptional input projection', () => {
     const output = formatErr(throwingField('code', failure));
     expect(output).toContain(`[formatErr failed: ${String(failure)}; input:`);
     expect(output).toContain('primary evidence');
-  });
-  it('explicitly marks inspection failure instead of losing it or throwing', () => {
-    const input = throwingField('code', new Error('primary formatting failure'));
-    Object.defineProperty(input, Symbol.toStringTag, { get() { throw new Error('tag inspection failure'); } });
-    const output = formatErr(input);
-    expect(output).toContain('primary formatting failure');
-    expect(output).toContain('tag inspection failure');
-    expect(output).toContain('uninspectable type=object');
-    expect(output).toContain('inspection-failure=');
-  });
-  it('terminates when inspection repeatedly throws the same uninspectable value', () => {
-    const failure = new Error('secondary'); void failure.stack;
-    Object.defineProperty(failure, Symbol.toStringTag, { get() { throw failure; } });
-    const output = formatErr(throwingField('code', failure));
-    expect(output).toContain('[depth-limit]');
-    expect(output).toContain('primary evidence');
-    expect(output).not.toContain('\n');
   });
   it.each(['message', 'name'])('non-string %s cannot escape the string boundary', field => {
     const error = new Error(field === 'name' ? '' : 'primary'); void error.stack;
