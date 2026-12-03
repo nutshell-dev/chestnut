@@ -1,3 +1,4 @@
+import { barrier } from '../helpers/ats-lifecycle-fixture.js';
 /**
  * Task system + SubAgent tests
  */
@@ -17,7 +18,7 @@ import {
 import { SubAgent } from '../../src/core/subagent/agent.js';
 import { NoopStreamWriter, NoopAuditWriter } from '../../src/core/subagent/noop-writers.js';
 import { createDialogStore } from '../../src/foundation/dialog-store/index.js';
-import { IGNORE_PATTERN, NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { IGNORE_PATTERN, NodeFileSystem, isFileNotFound } from '../../src/foundation/fs/index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { decodeInbox, writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -313,31 +314,26 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should cancel task', async ({ ctx }) => {
-      // Use a slow but cancellable mock LLM
-      // It yields text slowly so we can cancel mid-execution
-      const streamGapReleases: Array<() => void> = [];
-      let signalStreamStarted: (() => void) | undefined;
-      const streamStartedP = new Promise<void>(r => { signalStreamStarted = r; });
-      async function* slowStream(): AsyncIterableIterator<LLMStreamChunk> {
-        yield { type: 'text_delta', delta: 'Starting' };
-        // barrier: mock slow chunk gap, release externally after cancel
-        await new Promise<void>(r => { streamGapReleases.push(r); signalStreamStarted?.(); });
-        yield { type: 'text_delta', delta: '...' };
-        await new Promise<void>(r => { streamGapReleases.push(r); });
-        yield { type: 'text_delta', delta: '...' };
-        await new Promise<void>(r => { streamGapReleases.push(r); });
+      const entered = barrier();
+      const aborted = barrier();
+      const release = barrier();
+      async function* slowStream(signal?: AbortSignal): AsyncIterableIterator<LLMStreamChunk> {
+        if (signal?.aborted) aborted.resolve();
+        else signal?.addEventListener('abort', () => aborted.resolve(), { once: true });
+        entered.resolve();
+        await release.promise;
         yield { type: 'done' };
       }
-      
+
       await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
       // phase 381: capture emitter、用 TASK_STARTED audit event 替原 listRunning polling
-      const { audit: testAudit, emitter: testEmitter } = makeAudit();
+      const { audit: testAudit } = makeAudit();
       ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, testAudit, {
         call: vi.fn().mockResolvedValue({
           content: [{ type: 'text', text: 'Completed' }],
           stop_reason: 'end_turn',
         }),
-        stream: vi.fn().mockReturnValue(slowStream()),
+        stream: vi.fn((opts: { signal?: AbortSignal }) => slowStream(opts.signal)),
         close: vi.fn(),
         healthCheck: vi.fn().mockResolvedValue(true),
         getProviderInfo: vi.fn().mockReturnValue({ name: 'mock', model: 'test', isFallback: false }),
@@ -355,24 +351,20 @@ describe('Task System + SubAgent', () => {
         parentClawId: 'parent-claw',
       });
 
-      // Wait for task to be dispatched to running (TASK_STARTED emit 严格晚于 listRunning 更新)
-      await waitForNextAuditEvent(testEmitter, TASK_AUDIT_EVENTS.TASK_STARTED);
-
-      // Verify task is in running state（phase 1863 AT-D13：磁盘派生视图）
+      await entered.promise;
+      const fullTaskId = ctx.taskSystem.resolveFullTaskId(taskId);
       expect((await ctx.taskSystem.listRunning()).map(v => v.id)).toContain(taskId);
-
-      // Wait for the stream to yield its first chunk and reach the first gap barrier.
-      await streamStartedP;
-
-      // Start cancel, then release barriers so the held stream can finish and settle.
-      const cancelP = ctx.taskSystem.cancel(taskId);
-      streamGapReleases.forEach(r => r());
-      await cancelP;
-
-      // Task should be removed from running（phase 1863 AT-D13：磁盘派生视图）
-      expect((await ctx.taskSystem.listRunning()).map(v => v.id)).not.toContain(taskId);
-      const runningExists = await ctx.mockFs.exists(`tasks/queues/running/${taskId}.json`);
-      expect(runningExists).toBe(false);
+      try {
+        const cancelP = ctx.taskSystem.cancel(taskId);
+        // Cancellation persists asynchronously; release only after the real abort arrives.
+        await aborted.promise;
+        release.resolve();
+        await cancelP;
+        expect((await ctx.taskSystem.listRunning()).map(v => v.id)).not.toContain(taskId);
+        expect(await ctx.mockFs.exists(`tasks/queues/running/${fullTaskId}.json`)).toBe(false);
+      } finally {
+        release.resolve();
+      }
     });
 
     test('should write task_completed event to audit on subagent success', async ({ ctx }) => {
@@ -509,24 +501,28 @@ describe('Task System + SubAgent', () => {
       expect(record.result.content).toBe(largeText);
     });
 
-    test('should write fallback inbox message when movePendingToRunning fails', async ({ ctx }) => {
+    test('move failure preserves pending work and original error; retry executes once without a fabricated result', async ({ ctx }) => {
       const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
       const originalMove = patchedFs.move.bind(patchedFs);
       const moveError = new Error('Simulated move failure');
+      let failMove = true;
+      const moveObserved = barrier();
       patchedFs.move = async (from: string, to: string) => {
-        if (from.startsWith('tasks/queues/pending/') && to.startsWith('tasks/queues/running/')) {
+        if (failMove && from.startsWith('tasks/queues/pending/') && to.startsWith('tasks/queues/running/')) {
+          moveObserved.resolve();
           throw moveError;
         }
         return originalMove(from, to);
       };
 
-      const { audit } = makeAudit();
+      const { audit, events } = makeAudit();
       await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
-      const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, audit, createMockLLM([{
+      const llm = createMockLLM([{
         content: [{ type: 'text', text: 'done' }],
         stop_reason: 'end_turn',
-      }]), { createWatcher: patchedWatcher });
+      }]);
+      const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, audit, llm, { createWatcher: patchedWatcher });
       ctx.replaceTaskSystem(failSystem);
       await failSystem.initialize();
       await failSystem.startDispatch();
@@ -541,29 +537,46 @@ describe('Task System + SubAgent', () => {
         parentClawId: 'test-claw',
       });
 
+      await moveObserved.promise;
+      const fullId = failSystem.resolveFullTaskId(taskId)!;
+      await vi.waitFor(() => expect(events.some(row => row.some(col => String(col).includes(moveError.message)))).toBe(true));
+      expect(await patchedFs.exists(`tasks/queues/pending/${fullId}.json`)).toBe(true);
+      expect(llm.stream).not.toHaveBeenCalled();
+      expect(await patchedFs.exists(`tasks/queues/results/${fullId}/result-envelope.json`)).toBe(false);
       const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
-      const inboxName = await waitForAnyFile(
-        inboxDir,
-        file => file.endsWith('.md'),
-        INBOX_DELIVERY_BUDGET_MS,
-      );
+      const pendingMessages = await fs.readdir(inboxDir).catch(error => {
+        if (isFileNotFound(error)) return [];
+        throw error;
+      });
+      expect(pendingMessages.filter(name => name.endsWith('.md'))).toEqual([]);
+      failMove = false;
+      // Simulate restart after the failed dispatch: the same task is recovered, not rescheduled.
+      await failSystem.requestShutdown().completion;
+      const recovered = createTestTaskSystem(ctx.tempDir, patchedFs, audit, llm, { createWatcher: patchedWatcher });
+      ctx.replaceTaskSystem(recovered);
+      await recovered.initialize();
+      await recovered.startDispatch();
+      const inboxName = await waitForAnyFile(inboxDir, file => file.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
       const message = decodeInbox(await fs.readFile(path.join(inboxDir, inboxName), 'utf8'));
       const body = JSON.parse(message.content) as Record<string, unknown>;
       expect(message.type).toBe('task_result');
-      expect(message.priority).toBe('high');
-      expect(body).toMatchObject({
-        taskId,
-        fullTaskId: failSystem.resolveFullTaskId(taskId),
-        is_error: true,
-      });
-      expect(body.result).toContain('Task failed to start:');
-      expect(body.result).toContain(moveError.message);
+      expect(body).toMatchObject({ fullTaskId: fullId, is_error: false });
+      expect(body.result).toBe('done');
+      expect(llm.stream).toHaveBeenCalledTimes(1);
     });
 
     test('should write TASK_SHUTDOWN_TIMEOUT audit event when shutdown times out', async ({ ctx }) => {
       await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
       const { audit, events, emitter } = makeAudit();
-      ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createHangingMockLLM(), { createWatcher: ctx.createWatcher }));
+      const entered = barrier();
+      const release = barrier();
+      const llm = createHangingMockLLM();
+      vi.mocked(llm.stream).mockImplementation(async function* () {
+        entered.resolve();
+        await release.promise; // Deliberately ignores abort until the test releases the real owner.
+        yield { type: 'done' };
+      });
+      ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, llm, { createWatcher: ctx.createWatcher }));
       await ctx.taskSystem.initialize();
       await ctx.taskSystem.startDispatch();
 
@@ -577,20 +590,18 @@ describe('Task System + SubAgent', () => {
         parentClawId: 'test-claw',
       });
 
-      // phase 381: TASK_STARTED audit event 替原 listRunning polling
-      await waitForNextAuditEvent(emitter, TASK_AUDIT_EVENTS.TASK_STARTED);
-
-      // Shutdown with 1ms timeout to force timeout path
-      await shutdownWithVirtualGrace(ctx.taskSystem);
-
-      // Wait for cleanups to drain before asserting audit events (phase 779 Step B/C)
-      await waitForAuditEvent(emitter, events, TASK_AUDIT_EVENTS.SHUTDOWN_TIMEOUT);
-
-      expect(events).toEqual(
-        expect.arrayContaining([
+      await entered.promise;
+      try {
+        const outcome = await shutdownWithVirtualGrace(ctx.taskSystem);
+        expect(outcome.kind).toBe('timed_out');
+        await waitForAuditEvent(emitter, events, TASK_AUDIT_EVENTS.SHUTDOWN_TIMEOUT);
+        expect(events).toEqual(expect.arrayContaining([
           expect.arrayContaining([TASK_AUDIT_EVENTS.SHUTDOWN_TIMEOUT]),
-        ])
-      );
+        ]));
+      } finally {
+        release.resolve();
+        await ctx.taskSystem.requestShutdown().completion;
+      }
     });
 
     test('should not throw when shutdown times out with null auditWriter', async ({ ctx }) => {

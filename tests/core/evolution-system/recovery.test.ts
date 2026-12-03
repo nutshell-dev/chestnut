@@ -33,6 +33,7 @@ const { mockSkillVersions } = vi.hoisted(() => {
 });
 
 interface TestFixtures {
+  taskSystem: ReturnType<typeof createTestTaskSystem>;
   tmpBase: string;
   motionDir: string;
   motionFs: NodeFileSystem;
@@ -82,6 +83,8 @@ async function setupFixtures(): Promise<TestFixtures> {
   const auditWriter = mockAudit as any;
   const taskSystem = createTestTaskSystem(motionDir, motionFs, auditWriter);
 
+  await taskSystem.initialize();
+
   const evolutionSystem = new EvolutionSystem({
     fs: motionFs,
     audit: auditWriter,
@@ -105,7 +108,7 @@ async function setupFixtures(): Promise<TestFixtures> {
     }),
   };
 
-  return { tmpBase, motionDir, motionFs, clawsBaseDir, targetClawDir, contractId, ctx, evolutionSystem, mockAudit, store };
+  return { taskSystem, tmpBase, motionDir, motionFs, clawsBaseDir, targetClawDir, contractId, ctx, evolutionSystem, mockAudit, store };
 }
 
 async function cleanupFixtures(tmpBase: string) {
@@ -157,6 +160,7 @@ describe('EvolutionSystem recovery crash matrix (Phase 1206 Step E)', () => {
 
   afterEach(async () => {
     if (fixtures?.tmpBase) {
+      await fixtures.taskSystem.requestShutdown().completion;
       await cleanupFixtures(fixtures.tmpBase);
     }
   });

@@ -1,3 +1,5 @@
+// Fixture execution guard only; explicit barriers and terminal observations control ordering.
+const FIXTURE_EXECUTION_BUDGET_MS = 10_000;
 /**
  * Phase 2296 Step R2: Assembly binds Memory's completion/log capabilities to
  * the motion system root, not the chestnut instance root.
@@ -88,9 +90,9 @@ describe('actual Assembly -> Memory normal wait and late settlement', () => {
       const report = '[DREAM_OUTPUT contract_id="fixture-contract"]motion-owned output[/DREAM_OUTPUT]';
       const tag = 'memory-factory-result';
       fixture.network.script(tag, [fixedText(report), fixedTool('done', { result: report })]);
-      const input = fixture.prepareRootInput(motion, { prompt: `E2E:${tag}`, budget: { timeoutMs: 10_000, maxSteps: 2 } });
+      const input = fixture.prepareRootInput(motion, { prompt: `E2E:${tag}`, budget: { timeoutMs: FIXTURE_EXECUTION_BUDGET_MS, maxSteps: 2 } });
       const short = await motion.taskSystem.schedule('subagent', { kind: 'subagent',
-        intent: `E2E:${tag}`, timeoutMs: 10_000, parentClawId: 'motion',
+        intent: `E2E:${tag}`, timeoutMs: FIXTURE_EXECUTION_BUDGET_MS, parentClawId: 'motion',
         executionInput: { schema_version: 1, input } });
       const id = motion.taskSystem.resolveFullTaskId(short)!;
       const dir = `tasks/queues/results/${id}`;

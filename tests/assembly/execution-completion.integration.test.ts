@@ -367,10 +367,12 @@ describe('Phase 2248 K execution delivery composition', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
     expect(await readTaskCompletionRecord(fs, item.id)).toMatchObject({ terminal: 'failed' });
-    const packets = await scanDeliveryPackets(fs);
-    expect(packets.unknown).toEqual([]);
-    expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
-      .toHaveLength(1);
+    await vi.waitFor(async () => {
+      const packets = await scanDeliveryPackets(fs);
+      expect(packets.unknown).toEqual([]);
+      expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
+        .toHaveLength(1);
+    });
     expect(await fs.exists(`tasks/queues/results/${item.id}/execution/attempts/1/outcome.json`)).toBe(true);
     expect(gate.execute).toHaveBeenCalledTimes(1);
     await system.shutdown(1);
@@ -421,7 +423,7 @@ describe('Phase 2248 K execution delivery composition', () => {
     await system.shutdown(1);
   });
 
-  it('V09: ordinary legacy input is migrated without rewriting its task/claim and then executed by the real owner', async () => {
+  it('V09: legacy migration preserves task/claim bytes; the real owner rejects missing execution context', async () => {
     const { root, fs } = await fixture('legacy-input');
     const registry = new ToolRegistryImpl();
     const controlled = fakeLlm([textChunks('legacy executed through prepared input')]);
@@ -430,6 +432,11 @@ describe('Phase 2248 K execution delivery composition', () => {
       permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
+    const legacyWriter = new AsyncTaskSystem(root, fs, {
+      auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry,
+      fsFactory: () => fs, execution, createWatcher: createMockWatcherFactory(fs).factory,
+    });
+    await legacyWriter.initialize();
     const item = task();
     item.intent = 'legacy original prompt';
     item.systemPrompt = 'legacy original system';
@@ -442,7 +449,8 @@ describe('Phase 2248 K execution delivery composition', () => {
       }),
       createWatcher: createMockWatcherFactory(fs).factory,
     });
-    await schedule(system, item);
+    await schedule(legacyWriter, item);
+    await legacyWriter.requestShutdown().completion;
     const taskPath = `tasks/queues/pending/${item.id}.json`;
     const claimPath = `tasks/queues/claims/${item.id}.json`;
     const taskBefore = await fs.read(taskPath);

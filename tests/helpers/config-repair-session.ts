@@ -258,7 +258,11 @@ export interface SessionOptions {
   /** Test-only finite L1 boundaries for receiver-side union/throw coverage. */
   readonly captureTarget?: typeof captureExecutionTarget;
   readonly observeTarget?: typeof observeExecutionTarget;
-  readonly observeWrapper?: typeof observeExecutionTarget;
+  /** Identify the final read explicitly; OS exit timing cannot stand in for this boundary. */
+  readonly observeWrapper?: (
+    target: Parameters<typeof observeExecutionTarget>[0],
+    operation: 'observe' | 'final_observe',
+  ) => ReturnType<typeof observeExecutionTarget>;
   readonly terminateTarget?: typeof terminateExecutionTarget;
   /** Test-only wrapper boundary; worker termination remains independently injectable. */
   readonly terminateWrapper?: typeof terminateExecutionTarget;
@@ -831,7 +835,7 @@ export async function runConfigRepairSession(
     observeWorker();
   };
 
-  const observeWrapper = (operation = 'observe'): void => {
+  const observeWrapper = (operation: 'observe' | 'final_observe' = 'observe'): void => {
     if (wrapperCapture === undefined || !('target' in wrapperCapture)) {
       if (operation === 'final_observe') {
         recordAttempt('wrapper', operation, { kind: 'unavailable', reason: 'no_owned_target' });
@@ -839,7 +843,7 @@ export async function runConfigRepairSession(
       return;
     }
     try {
-      wrapperObservation = observeWrapperTarget(wrapperCapture.target);
+      wrapperObservation = observeWrapperTarget(wrapperCapture.target, operation);
       recordAttempt('wrapper', operation, wrapperObservation);
     } catch (error) {
       recordAttempt('wrapper', operation, { kind: 'error', error });

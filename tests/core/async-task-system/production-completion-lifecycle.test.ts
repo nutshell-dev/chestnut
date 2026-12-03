@@ -1,3 +1,5 @@
+// Fixture execution guard only; explicit barriers and terminal observations control ordering.
+const FIXTURE_EXECUTION_BUDGET_MS = 1000;
 /**
  * Phase 2296 Step R1: real production lifecycle.
  *
@@ -100,7 +102,7 @@ function makeSystem(): AsyncTaskSystem {
     const checkRejected = async () => {
       await expect(schedule(system)).rejects.toThrow('initialization is not complete');
       await expect(system.schedulePrepared('subagent', { id: '550e8401-e29b-41d4-a716-446655440999' as never,
-        createdAt: new Date().toISOString(), payload: { kind: 'subagent', intent: 'blocked', parentClawId: 'motion', timeoutMs: 1000 } }))
+        createdAt: new Date().toISOString(), payload: { kind: 'subagent', intent: 'blocked', parentClawId: 'motion', timeoutMs: FIXTURE_EXECUTION_BUDGET_MS } }))
         .rejects.toThrow('initialization is not complete');
       await expect(system.startDispatch()).rejects.toThrow('initialization is not complete');
       await expect(wrapper.execute({ command: 'must not run' }, makeExecContext({ fs: nodeFs, clawDir })))

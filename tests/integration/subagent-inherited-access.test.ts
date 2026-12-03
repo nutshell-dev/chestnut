@@ -1,3 +1,4 @@
+import { createMemoryCompletionGate } from '../../src/assembly/motion-addons.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
@@ -670,6 +671,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       prepareSubagentInput: declaration => fixture.prepareRootInput(motion, declaration),
       fs: chestnutFs,
       motionFs,
+      completionGate: createMemoryCompletionGate(motionFs),
       audit: motion.instances.auditWriter,
       pulseIntervalMs: 10,
       subagentTimeoutMs: 10_000,
