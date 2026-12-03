@@ -63,6 +63,9 @@ export interface SubagentExecutionInfrastructure {
   onIdleTimeout?: () => void;
   readonly boundAccess: AgentAccessBinding;
   permissionChecker: PermissionChecker;
+  /** Fixed test/embedding seams; production defaults are the real OS watcher/capture. */
+  readonly process?: import('./execution-types.js').SubagentProcessCapability;
+  readonly createWatcher?: import('../../foundation/file-watcher/index.js').WatcherFactory;
 }
 
 interface SubagentRunDriverOptions extends SubagentExecutionInfrastructure {
@@ -471,7 +474,13 @@ export function projectSubagentResult(outcome: SubagentFinalOutcome): RunSubagen
 export function createDefaultSubagentExecutionRunner(
   opts: SubagentExecutionInfrastructure,
 ): SubagentExecutionRunner {
-  return createSubagentExecutionRunner({ fs: opts.fs, boundAccess: opts.boundAccess, driver: createRunDriver(opts) });
+  return createSubagentExecutionRunner({
+    fs: opts.fs,
+    boundAccess: opts.boundAccess,
+    driver: createRunDriver(opts),
+    ...(opts.process !== undefined ? { process: opts.process } : {}),
+    ...(opts.createWatcher !== undefined ? { createWatcher: opts.createWatcher } : {}),
+  });
 }
 
 /** Start a fixed-capability execution without waiting for its real completion. */
@@ -492,7 +501,13 @@ export async function startSubagent(opts: RunSubagentOptions): Promise<SubagentE
   const timeoutMs = prepared?.budget.timeoutMs ?? opts.timeoutMs ?? SUBAGENT_TIMEOUT_MS;
   // Direct starts retain their optional correlation fields; the public shared
   // infrastructure factory above deliberately has no per-task identity fields.
-  const runner = createSubagentExecutionRunner({ fs: opts.fs, boundAccess: opts.boundAccess, driver: createRunDriver(opts) });
+  const runner = createSubagentExecutionRunner({
+    fs: opts.fs,
+    boundAccess: opts.boundAccess,
+    driver: createRunDriver(opts),
+    ...(opts.process !== undefined ? { process: opts.process } : {}),
+    ...(opts.createWatcher !== undefined ? { createWatcher: opts.createWatcher } : {}),
+  });
   return runner.start({
     runId: opts.agentId,
     resultDir: executionResultDir(opts),

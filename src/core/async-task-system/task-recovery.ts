@@ -56,7 +56,8 @@ import {
 } from './subagent-executor.js';
 import { ExecutionRecordDurabilityError } from './execution-durability.js';
 import { readTaskCompletionRecord, createProcessedResultStore, type ProcessedResultStore } from './processed-result-store.js';
-import { persistTaskExecutionLink } from './execution-consumer.js';
+import { persistTaskExecutionLink, readTaskExecutionLinkForQuery } from './execution-consumer.js';
+import { readCancelTarget } from './cancel-target.js';
 import {
   loadExecutionResumeIntent,
   persistExecutionResumeIntent,
@@ -69,7 +70,7 @@ import {
 import { migrateLegacyTaskToV2 } from './completion-migration.js';
 import { hasCompletionArtifact, readCancelIntent } from './cancel-intent.js';
 import { processedToCompletion, subagentTerminalOptions, type UnifiedCompletionPort } from './unified-producer.js';
-import { cancelledBeforeExecutionResult } from './terminal-disposition.js';
+import { cancelledWhileWaitingResult } from './terminal-disposition.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
 import type { TaskId } from './types.js';
 import {
@@ -1764,20 +1765,41 @@ async function _recoverWithoutResult(
   // phase 1119 P1-15: terminalState 分流（mirror _recoverAlreadySent）——
   // 已宣告终态的任务不得移回 pending 重执行。
   if (deps.unifiedCompletion && await readCancelIntent(deps.fs, String(task.id))) {
-    const wait = await loadLLMWait(deps.fs, `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`);
-    if (wait?.kind === 'ok') {
-      await deps.unifiedCompletion.commit(task, cancelledBeforeExecutionResult(),
-        { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
-      return 0;
+    const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
+    const wait = await loadLLMWait(deps.fs, resultDir);
+    let hasBinding = false;
+    try {
+      hasBinding = await readTaskExecutionLinkForQuery(deps.fs, task.id as FullTaskId) !== undefined;
+    } catch {
+      // silent: an unreadable link is unknown (treated as a binding), never absence.
+      hasBinding = true;
     }
-    const observed = await deps.execution?.open({ runId: task.id, resultDir: `${TASKS_QUEUES_RESULTS_DIR}/${task.id}` });
-    // User decision: open is read-only. Preserve cancellation and observations;
-    // acquiring stop authority after restart is separate boundary governance.
-    if (observed?.kind === 'found' && observed.view.outcome) {
-      emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_recovery_outcome_observed',
-        error: JSON.stringify(observed.view.outcome) });
+    const target = await readCancelTarget(deps.fs, String(task.id));
+    hasBinding ||= target.kind !== 'absent';
+    if (wait?.kind === 'ok' && !hasBinding) {
+      // A genuinely unstarted waiting task may be cancelled while waiting, but
+      // only after excluding every execution binding. Absence of the owner is
+      // not inferred from the wait file alone.
+      let observed: Awaited<ReturnType<TaskExecutionPort['open']>> | undefined;
+      if (deps.execution) {
+        try {
+          observed = await deps.execution.open({ runId: task.id, resultDir });
+        } catch (error) {
+          emitRecoveryFailed(deps.auditWriter, { taskId: task.id,
+            context: 'cancel_recovery_open_failed', error: formatErr(error) });
+          return 0;
+        }
+      }
+      if (!deps.execution || observed?.kind === 'not_found' || observed?.kind === 'legacy') {
+        await deps.unifiedCompletion.commit(task, cancelledWhileWaitingResult(),
+          { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
+        return 0;
+      }
     }
-    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_recovery_pending', error: 'awaiting confirmed execution outcome' });
+    // Step D: hand the exact binding/outcome to the cancellation driver. Never
+    // move the task back to pending or fabricate a not-executed cancellation.
+    emitRecoveryFailed(deps.auditWriter, { taskId: task.id, context: 'cancel_recovery_delegated',
+      error: 'cancellation driver owns target binding and real outcome consumption' });
     return 0;
   }
   const terminalState = ((task as unknown) as Record<string, unknown>).terminalState as string | undefined;

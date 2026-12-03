@@ -182,6 +182,10 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   });
   // Compile-time structural handoff: SubAgent does not import the ATS port.
   const execution: TaskExecutionPort = subagentRunner;
+  // Phase 2302: the same assembly also proves the stop-request port is structurally
+  // present; no runtime reverse dependency or callback is installed.
+  const executionStopPort: Pick<TaskExecutionPort, 'requestStop' | 'queryStop'> = subagentRunner;
+  void executionStopPort;
   // Phase 849: dual-key shortId ↔ fullId index
   const shortIdIndex = new PersistentShortIdIndex(systemFs);
   let taskSystem: AsyncTaskSystem;

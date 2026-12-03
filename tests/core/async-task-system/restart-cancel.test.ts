@@ -1,0 +1,363 @@
+/**
+ * Phase 2302 Step D: ATS restart cancellation binding and automatic recovery.
+ * The execution port is a controlled external owner; ATS owns the intent,
+ * target, rechecks and terminal consumption. start/resume must stay at zero.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import * as path from 'node:path';
+import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
+import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
+import { createMockWatcherFactory } from '../../helpers/task-system.js';
+import { makeMockAudit } from '../../helpers/audit.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import { readCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
+import { readLatestCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
+import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
+import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
+import { makeFullTaskId, type FullTaskId, type SubAgentTask, type TaskExecutionIdentity, type TaskExecutionPort, type TaskExecutionRef, type TaskSourceOutcome, type TaskStopObservation } from '../../../src/core/async-task-system/types.js';
+
+function identityFor(taskId: string, attemptId = 'attempt-original'): TaskExecutionIdentity {
+  return { runId: taskId, resultDir: `tasks/queues/results/${taskId}`, attemptId };
+}
+
+function deferred<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+interface PortState {
+  readonly identity: TaskExecutionIdentity;
+  outcome?: TaskSourceOutcome;
+  readonly stopCalls: Array<{ requestId: string; identity: TaskExecutionIdentity; reason: unknown }>;
+  readonly queryCalls: Array<{ requestId: string; identity: TaskExecutionIdentity }>;
+  holdFirstStop?: Promise<void>;
+}
+
+function portFor(state: PortState) {
+  const start = vi.fn();
+  const resume = vi.fn();
+  const open = vi.fn(async (query: { runId: string; resultDir: string }) => ({
+    kind: 'found' as const,
+    runId: query.runId,
+    resultDir: query.resultDir,
+    identity: state.identity,
+    view: { identity: state.identity, sequence: 1, state: state.outcome ? 'settled' as const : 'running' as const,
+      ...(state.outcome ? { outcome: state.outcome } : {}) },
+    ref: {
+      identity: state.identity,
+      read: async () => ({ identity: state.identity, sequence: 1, state: state.outcome ? 'settled' as const : 'running' as const,
+        ...(state.outcome ? { outcome: state.outcome } : {}) }),
+      observe: () => () => {},
+    },
+    owner: state.outcome ? 'settled' as const : 'gone' as const,
+  }));
+  const requestStop = vi.fn(async (request: { requestId: string; identity: TaskExecutionIdentity; reason: unknown }): Promise<TaskStopObservation> => {
+    state.stopCalls.push(request);
+    if (state.holdFirstStop && state.stopCalls.length === 1) await state.holdFirstStop;
+    if (state.outcome) {
+      return {
+        kind: 'settled', identity: request.identity, requestId: request.requestId,
+        outcome: state.outcome, durability: { path: 'test', persisted: true, durable: true },
+      };
+    }
+    return {
+      kind: 'requested', identity: request.identity, requestId: request.requestId,
+      durability: { path: 'test', persisted: true, durable: true },
+    };
+  });
+  const queryStop = vi.fn(async (query: { requestId: string; identity: TaskExecutionIdentity }): Promise<TaskStopObservation> => {
+    state.queryCalls.push(query);
+    if (state.outcome) {
+      return {
+        kind: 'settled', identity: query.identity, requestId: query.requestId,
+        outcome: state.outcome, durability: { path: 'test', persisted: true, durable: true },
+      };
+    }
+    return { kind: 'requested', identity: query.identity, requestId: query.requestId };
+  });
+  const execution: TaskExecutionPort = {
+    start, resume, open, requestStop, queryStop,
+    inspectRecoveryReadiness: vi.fn(async () => ({ kind: 'unavailable' as const, reason: 'controlled owner' })),
+  };
+  return { execution, start, resume, open, requestStop, queryStop };
+}
+
+const roots: string[] = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+  while (roots.length > 0) await cleanupTempDir(roots.pop()!);
+});
+
+async function setup(tag: string) {
+  const root = await createTrackedTempDir(`phase2302-restart-cancel-${tag}-`);
+  roots.push(root);
+  const fs = new NodeFileSystem({ baseDir: root });
+  const audit = makeMockAudit();
+  const index = new InMemoryShortIdIndex();
+  const makeOwner = (port: TaskExecutionPort) => new AsyncTaskSystem(root, fs, {
+    auditWriter: audit,
+    shortIdIndex: index,
+    registry: new ToolRegistryImpl(),
+    fsFactory: () => fs,
+    execution: port,
+    createWatcher: createMockWatcherFactory(fs).factory,
+    writeInboxAsync: vi.fn(async () => undefined),
+  });
+  return { root, fs, audit, index, makeOwner };
+}
+
+function payload(overrides: Partial<SubAgentTask> = {}): Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'> {
+  return {
+    kind: 'subagent',
+    intent: 'restart cancel fixture',
+    parentClawId: 'motion',
+    timeoutMs: 30_000,
+    executionInput: { schema_version: 1, input: { kind: 'fixture' } },
+    ...overrides,
+  } as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
+}
+
+async function seed(owner: AsyncTaskSystem, fs: NodeFileSystem, options: {
+  taskOverrides?: Partial<SubAgentTask>;
+  identity?: TaskExecutionIdentity;
+  link?: 'valid' | 'corrupt' | 'absent';
+  target?: boolean;
+  wait?: boolean;
+  cancel?: boolean;
+} = {}) {
+  const short = await owner.schedule('subagent', payload(options.taskOverrides));
+  const id = owner.resolveFullTaskId(short) as FullTaskId;
+  await fs.move(`tasks/queues/pending/${id}.json`, `tasks/queues/running/${id}.json`);
+  const identity = options.identity ?? identityFor(id);
+  if ((options.link ?? 'valid') === 'valid') {
+    await fs.writeAtomic(
+      `tasks/queues/results/${id}/execution-link.json`,
+      JSON.stringify({ schema_version: 1, ...identity }),
+    );
+  } else if (options.link === 'corrupt') {
+    await fs.writeAtomic(`tasks/queues/results/${id}/execution-link.json`, '{not-json');
+  }
+  if (options.wait === true) {
+    await persistLLMWait(fs, `tasks/queues/results/${id}`, {
+      orchestratorInstance: 'fixture', recordedAt: Date.now(), nextProbeAt: Date.now(),
+      expiresAt: Date.now() + 60_000, reason: 'waiting',
+    });
+  }
+  if (options.cancel !== false) await persistCancelIntent(fs, id, 'running');
+  if (options.target === true) {
+    const { persistCancelTarget } = await import('../../../src/core/async-task-system/cancel-target.js');
+    await persistCancelTarget(fs, {
+      version: 1, kind: 'ats_cancel_target', taskId: id, requestId: randomUUID(),
+      identity, reason: 'caller_requested', boundAt: new Date().toISOString(),
+    });
+  }
+  return { id, identity };
+}
+
+describe('Phase 2302 Step D restart cancellation', () => {
+  it('P12: restart binds the linked attempt once, requests the same UUID, and only settles on the real outcome', async () => {
+    const f = await setup('p12');
+    const seedOwner = f.makeOwner(portFor({ identity: identityFor('pending'), stopCalls: [], queryCalls: [] }).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs);
+    await seedOwner.requestShutdown().completion;
+
+    const state: PortState = { identity, stopCalls: [], queryCalls: [] };
+    const port = portFor(state);
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    await vi.waitFor(() => expect(port.requestStop).toHaveBeenCalledTimes(1));
+    const target = await readCancelTarget(f.fs, id);
+    expect(target.kind).toBe('ok');
+    if (target.kind !== 'ok') throw new Error('target not bound');
+    expect(target.target.identity).toEqual(identity);
+    expect(state.stopCalls[0]).toMatchObject({ identity, requestId: target.target.requestId });
+    expect(port.start).not.toHaveBeenCalled();
+    expect(port.resume).not.toHaveBeenCalled();
+    expect(await f.fs.exists(`tasks/queues/running/${id}.json`)).toBe(true);
+    expect(await readTaskCompletionRecord(f.fs, id)).toBeUndefined();
+
+    state.outcome = {
+      identity, kind: 'interrupted', content: 'original-owner-result',
+      cause: { name: 'ExternalAbortError' }, recovery: 'none',
+    };
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    const record = await readTaskCompletionRecord(f.fs, id);
+    expect(record).toMatchObject({
+      terminal: 'failed', disposition: 'cancelled', result: { content: 'original-owner-result', is_error: true },
+    });
+    expect(state.stopCalls.every(call => call.requestId === target.target.requestId)).toBe(true);
+    expect(port.start).not.toHaveBeenCalled();
+    expect(port.resume).not.toHaveBeenCalled();
+    expect(await f.fs.exists(`tasks/queues/results/${id}/execution/attempts/2/claim.json`)).toBe(false);
+    const observation = await readLatestCancellationObservation(f.fs, id);
+    expect(observation.kind).toBe('ok');
+    if (observation.kind === 'ok') expect(observation.record.state).toBe('settled');
+  }, 20_000);
+
+  it('P12: a persisted target survives restart and keeps its request UUID and attempt', async () => {
+    const f = await setup('p12-target');
+    const seedOwner = f.makeOwner(portFor({ identity: identityFor('x'), stopCalls: [], queryCalls: [] }).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs, { target: true });
+    await seedOwner.requestShutdown().completion;
+    const before = await readCancelTarget(f.fs, id);
+    if (before.kind !== 'ok') throw new Error('target missing');
+    const state: PortState = {
+      identity, stopCalls: [], queryCalls: [],
+      outcome: { identity, kind: 'completed', content: 'natural after target', recovery: 'none' },
+    };
+    const port = portFor(state);
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    await vi.waitFor(() => expect(port.requestStop).toHaveBeenCalled());
+    expect(state.stopCalls[0]?.requestId).toBe(before.target.requestId);
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined());
+    const record = await readTaskCompletionRecord(f.fs, id);
+    expect(record).toMatchObject({ terminal: 'done', disposition: 'returned', result: { content: 'natural after target' } });
+    expect(port.start).not.toHaveBeenCalled();
+  }, 15_000);
+
+  it('P13/P14: an existing terminal authority wins and no stop is requested', async () => {
+    const f = await setup('p14');
+    const state: PortState = { identity: identityFor('x'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs, { cancel: false });
+    state.identity = identity;
+    const seededPort = portFor(state);
+    // Commit a natural terminal result through the production completion owner.
+    const committed = f.makeOwner(seededPort.execution);
+    await committed.initialize();
+    const task = JSON.parse(await f.fs.read(`tasks/queues/running/${id}.json`)) as SubAgentTask;
+    const receipt = await (committed as unknown as {
+      completionOwner: { completeLocked: (t: SubAgentTask, r: { content: string; isError: boolean }, o: unknown) => Promise<{ kind: string }> };
+    }).completionOwner.completeLocked(task, { content: 'terminal-before-cancel', isError: false },
+      { terminal: 'done', disposition: 'returned', delivery: 'inbox' });
+    expect(receipt.kind).toBe('committed');
+    await persistCancelIntent(f.fs, id, 'running');
+    await seedOwner.requestShutdown().completion;
+    await committed.requestShutdown().completion;
+
+    const after: PortState = { identity, stopCalls: [], queryCalls: [] };
+    const port = portFor(after);
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    await restarted.startDispatch();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    expect(port.requestStop).not.toHaveBeenCalled();
+    expect(await readTaskCompletionRecord(f.fs, id)).toMatchObject({
+      terminal: 'done', disposition: 'returned', result: { content: 'terminal-before-cancel' },
+    });
+  }, 15_000);
+
+  it('P15: an interrupted outcome is cancelled with the original body and post-processed exactly once', async () => {
+    const f = await setup('p15');
+    let processorCalls = 0;
+    const state: PortState = { identity: identityFor('x'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    seedOwner.addPostProcessor('cancel-fixture', async input => {
+      processorCalls += 1;
+      return { content: `${input.content}|processed`, isError: input.sourceIsError, metadata: { processed: 1 } };
+    });
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs, { taskOverrides: { postProcessor: 'cancel-fixture' } });
+    state.identity = identity;
+    await seedOwner.requestShutdown().completion;
+
+    const after: PortState = {
+      identity, stopCalls: [], queryCalls: [],
+      outcome: {
+        identity, kind: 'interrupted', content: 'original body',
+        cause: { name: 'ExternalAbortError', code: 'caller_requested' }, recovery: 'none',
+      },
+    };
+    const port = portFor(after);
+    const restarted = f.makeOwner(port.execution);
+    restarted.addPostProcessor('cancel-fixture', async input => {
+      processorCalls += 1;
+      return { content: `${input.content}|processed`, isError: input.sourceIsError, metadata: { processed: 1 } };
+    });
+    await restarted.initialize();
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    const record = await readTaskCompletionRecord(f.fs, id);
+    expect(record).toMatchObject({
+      terminal: 'failed', disposition: 'cancelled',
+      result: { content: 'original body|processed', is_error: true, metadata: { processed: 1 } },
+    });
+    expect(processorCalls).toBe(1);
+    await restarted.cancelDetailed(id).catch(() => undefined);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    expect(processorCalls).toBe(1);
+    expect(await readTaskCompletionRecord(f.fs, id)).toEqual(record);
+  }, 20_000);
+
+  it('P16/P17: missing or corrupt link stays unconfirmed without a fabricated cancellation', async () => {
+    const f = await setup('p17');
+    const state: PortState = { identity: identityFor('missing'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    await seedOwner.initialize();
+    const missing = await seed(seedOwner, f.fs, { link: 'absent' });
+    await seedOwner.requestShutdown().completion;
+    const f2 = await setup('p17-corrupt');
+    const corruptOwner = f2.makeOwner(portFor({ identity: identityFor('corrupt'), stopCalls: [], queryCalls: [] }).execution);
+    await corruptOwner.initialize();
+    const corrupt = await seed(corruptOwner, f2.fs, { link: 'corrupt' });
+    await corruptOwner.requestShutdown().completion;
+
+    const port = portFor({ identity: missing.identity, stopCalls: [], queryCalls: [] });
+    (port.open as unknown as { mockImplementation: (fn: () => Promise<unknown>) => void }).mockImplementation(async () => ({
+      kind: 'not_found', runId: missing.id, resultDir: `tasks/queues/results/${missing.id}`,
+    }));
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    await vi.waitFor(async () => {
+      const observation = await readLatestCancellationObservation(f.fs, missing.id);
+      expect(observation.kind).toBe('ok');
+    }, { timeout: 8_000 });
+    const observation = await readLatestCancellationObservation(f.fs, missing.id);
+    expect(observation.kind === 'ok' ? observation.record.state : '').toBe('unconfirmed');
+    expect(await readTaskCompletionRecord(f.fs, missing.id)).toBeUndefined();
+    expect(await f.fs.exists(`tasks/queues/running/${missing.id}.json`)).toBe(true);
+    expect(port.start).not.toHaveBeenCalled();
+    expect(port.resume).not.toHaveBeenCalled();
+
+    const corruptRestarted = f2.makeOwner(portFor({ identity: corrupt.identity, stopCalls: [], queryCalls: [] }).execution);
+    await corruptRestarted.initialize();
+    await vi.waitFor(async () => {
+      const observed = await readLatestCancellationObservation(f2.fs, corrupt.id);
+      expect(observed.kind).toBe('ok');
+    }, { timeout: 8_000 });
+    const corruptObservation = await readLatestCancellationObservation(f2.fs, corrupt.id);
+    expect(corruptObservation.kind === 'ok' ? corruptObservation.record.state : '').toBe('unconfirmed');
+    expect(await readTaskCompletionRecord(f2.fs, corrupt.id)).toBeUndefined();
+  }, 20_000);
+
+  it('P17: a waiting task with an existing attempt uses the real outcome, never cancelledWhileWaiting', async () => {
+    const f = await setup('p17-wait');
+    const state: PortState = { identity: identityFor('x'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs, { wait: true });
+    state.identity = identity;
+    await seedOwner.requestShutdown().completion;
+
+    const after: PortState = {
+      identity, stopCalls: [], queryCalls: [],
+      outcome: { identity, kind: 'failed', content: 'real failed outcome', recovery: 'shared_dependency' },
+    };
+    const port = portFor(after);
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    const record = await readTaskCompletionRecord(f.fs, id);
+    expect(record?.result.content).toBe('real failed outcome');
+    expect(record?.result.content).not.toContain('Task cancelled while waiting');
+  }, 20_000);
+});
