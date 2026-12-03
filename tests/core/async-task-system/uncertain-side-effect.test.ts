@@ -19,6 +19,7 @@ import type { SubAgentTask } from '../../../src/core/async-task-system/types.js'
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createSubagentExecutionRunner, RecoveryUncertainSideEffectError } from '../../../src/core/subagent/index.js';
+import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { consumeTaskExecution } from '../../../src/core/async-task-system/execution-consumer.js';
 import { makePreparedInputStore } from '../../helpers/task-system.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
@@ -125,6 +126,7 @@ describe('1951B-1: executor uncertain outcome → 留 running（不投递不终�
     const deliver = vi.fn();
     const execution = createSubagentExecutionRunner({
       fs,
+      process: testProcessCapability(),
       driver: {
         inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({
@@ -166,6 +168,7 @@ describe('1951B-2: SubAgent owner 分类——uncertain typed outcome', () => {
     const { fs } = makeMapFs();
     const execution = createSubagentExecutionRunner({
       fs,
+      process: testProcessCapability(),
       driver: {
         inspectInput: () => ({ kind: 'allowed', fact: { code: 'allowed' } }),
         createAttempt: () => ({ completion: Promise.reject(error), close: () => {} }),
