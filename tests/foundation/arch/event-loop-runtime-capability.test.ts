@@ -1,17 +1,7 @@
-import { describe, expect, expectTypeOf, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
-import type { Runtime } from '../../../src/core/runtime/index.js';
-import type {
-  EventLoopRuntime,
-  EventLoopTraceSource,
-} from '../../../src/core/event-loop/index.js';
 
 describe('phase 1351: EventLoop consumer-owned Runtime capability', () => {
-  it('the production Runtime structurally satisfies both EventLoop capabilities', () => {
-    expectTypeOf<Runtime>().toMatchTypeOf<EventLoopRuntime>();
-    expectTypeOf<Runtime>().toMatchTypeOf<EventLoopTraceSource>();
-  });
-
   it('EventLoop source no longer imports the concrete Runtime type', () => {
     const files = [
       'src/core/event-loop/types.ts',

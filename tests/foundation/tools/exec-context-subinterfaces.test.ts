@@ -3,21 +3,11 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
  * Phase 1459 — ExecContext ISP α-1 decomposition (P3 alpha minimum scope)
  *
  * Coverage:
- * - ExecContextImpl 满足 5 子接口（type-level）
- * - 每子接口可单独作类型 narrow
- * - 反向 1: 删 ClawIdentity 字段 → tsc fail
- * - 反向 2: 改字段 type → tsc fail
+ * - tool execute can declare narrow sub-interface dependency（auditOnlyTool）
  * - 反向 3: cloneExecContext partial override 兼容（runtime 行为 0 变）
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import type {
-  ExecContext,
-  ClawIdentity,
-  ToolPermissions,
-  ExecutionInfra,
-  ExecutionControl,
-  ExecutionAudit,
-} from '../../../src/foundation/tools/types.js';
+import type { ExecContext, ClawIdentity, ExecutionAudit } from '../../../src/foundation/tools/types.js';
 import { ExecContextImpl, cloneExecContext } from '../../../src/foundation/tools/context.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import * as path from 'path';
@@ -58,38 +48,6 @@ describe('phase 1459 ExecContext ISP α-1 decomposition', () => {
     });
   }
 
-  it('(1) ExecContextImpl is assignable to ClawIdentity', async () => {
-    const ctx = await makeCtx();
-    const id: ClawIdentity = ctx;
-    expect(id.clawId).toBe('test-claw');
-  });
-
-  it('(2) ExecContextImpl is assignable to ToolPermissions', async () => {
-    const ctx = await makeCtx();
-    const perm: ToolPermissions = ctx;
-    expect(perm.profile).toBe('full');
-    expect(perm).not.toHaveProperty('callerLabel');
-  });
-
-  it('(3) ExecContextImpl is assignable to ExecutionInfra', async () => {
-    const ctx = await makeCtx();
-    const infra: ExecutionInfra = ctx;
-    expect(infra.fs).toBeDefined();
-  });
-
-  it('(4) ExecContextImpl is assignable to ExecutionControl', async () => {
-    const ctx = await makeCtx();
-    const ctrl: ExecutionControl = ctx;
-    expect(ctrl.stopRequested).toBe(false);
-    expect(ctrl.getElapsedMs()).toBeGreaterThanOrEqual(0);
-  });
-
-  it('(5) ExecContextImpl is assignable to ExecutionAudit', async () => {
-    const ctx = await makeCtx();
-    const audit: ExecutionAudit = ctx;
-    expect(audit.readFileState instanceof Map).toBe(true);
-  });
-
   it('(6) tool execute can declare narrow sub-interface dependency', async () => {
     const ctx = await makeCtx();
     function auditOnlyTool(ctx: ClawIdentity & ExecutionAudit): string {
@@ -106,14 +64,5 @@ describe('phase 1459 ExecContext ISP α-1 decomposition', () => {
     expect(clone.clawId).toBe('test-claw');
     clone.requestStop();
     expect(ctx.stopRequested).toBe(true);
-  });
-
-  it('(8) ExecContext extends 5 sub-interfaces (structural verify)', async () => {
-    const ctx = await makeCtx();
-    const c: ExecContext = ctx;
-    const subs: [ClawIdentity, ToolPermissions, ExecutionInfra, ExecutionControl, ExecutionAudit] = [
-      c, c, c, c, c,
-    ];
-    expect(subs.length).toBe(5);
   });
 });

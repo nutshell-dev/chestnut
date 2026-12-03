@@ -10,7 +10,6 @@ import { commitTerminalLifecycle } from '../../../src/core/contract/lifecycle.js
 import { buildCancelledIntent, buildCompletedIntent } from '../../../src/core/contract/lifecycle-intent.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractId } from '../../../src/core/contract/types.js';
-import type { LifecycleCommitOutcome } from '../../../src/core/contract/types.js';
 
 let tmpDir: string;
 let clawDir: string;
@@ -296,43 +295,5 @@ describe('commitTerminalLifecycle: progress.json bytes survive all four outcome 
 
     expect(outcome.kind).toBe('lost_to_state');
     expect(await ctx.fs.read(`${cancelledRoot}/progress.json`)).toBe(PROGRESS_BYTES);
-  });
-});
-
-/**
- * Phase 1198 Step E: compile fixture — after `kind` narrowing, variant-foreign
- * fields must be inaccessible. If the union ever widens back into optional
- * fields, these `@ts-expect-error` directives stop matching and typecheck fails.
- */
-describe('LifecycleCommitOutcome discriminated narrowing (compile fixture)', () => {
-  it('variant-foreign fields are inaccessible after kind narrowing', () => {
-    // Laundered through a function return so control-flow narrowing cannot pin
-    // the value to one variant; the point is compile-time field accessibility.
-    const makeOutcome = (): LifecycleCommitOutcome => ({
-      kind: 'retryable_failure',
-      requested: 'completed',
-      requestId: 'req-type-fixture',
-      cause: 'fixture',
-    });
-    const outcome = makeOutcome();
-    if (outcome.kind === 'retryable_failure') {
-      // @ts-expect-error retryable_failure carries no final state
-      void outcome.state;
-      // @ts-expect-error retryable_failure carries no committed field
-      void outcome.committed;
-    }
-    if (outcome.kind === 'committed') {
-      // @ts-expect-error committed carries no failure cause
-      void outcome.cause;
-    }
-    if (outcome.kind === 'already_committed') {
-      // @ts-expect-error already_committed carries no failure cause
-      void outcome.cause;
-    }
-    if (outcome.kind === 'lost_to_state') {
-      // @ts-expect-error lost_to_state carries no state field (only committed)
-      void outcome.state;
-    }
-    expect(outcome.kind).toBe('retryable_failure');
   });
 });

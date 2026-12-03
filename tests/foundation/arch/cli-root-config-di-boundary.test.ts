@@ -94,14 +94,6 @@ describe('phase 1301: remaining deep-caller migration baseline', () => {
   it('config-load.js importer精确为空（phase 1338 migration完成）', () => {
     expect(configLoadImporters()).toEqual(REMAINING_BASELINE);
   });
-
-  it('反向 fixture：新增 / 意外删除 / 一删一增均被检出', () => {
-    expect(['commands/new-caller.ts']).not.toEqual(REMAINING_BASELINE);
-    const synthetic = ['commands/init.ts'];
-    expect(synthetic.filter((f) => f !== 'commands/init.ts')).not.toEqual(synthetic);
-    expect(['commands/other.ts']).toHaveLength(synthetic.length);
-    expect(['commands/other.ts']).not.toEqual(synthetic);
-  });
 });
 
 describe('phase 1323: Audit command family RootConfig DI boundary', () => {

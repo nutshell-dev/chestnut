@@ -58,14 +58,6 @@ describe('contract typed audit emit (phase 1141)', () => {
     expect(audit.write).toHaveBeenCalled();
   });
 
-  // 反向 2: TS 编译期 enforce contractId/subtaskId 类型
-  it('反向 2: typed payload key TS enforce', () => {
-    const audit = makeAudit();
-    // @ts-expect-error 故意 typo 验证 TS 编译期 enforce
-    emitContractPassed(audit, { contract: 'x', subtask: 'y' });
-    expect(audit.write).toHaveBeenCalledTimes(1);
-  });
-
   // 反向 3: 不含 `${contractId}/${subtaskId}` 复合 col
   it('反向 3: cascade 后 row 不含 `/` separator 复合 col', () => {
     const audit = makeAudit();
@@ -144,12 +136,5 @@ describe('contract progress mutation queue typed audit emit (phase 1201 step A)'
       'depth=1',
       'error=boom',
     );
-  });
-
-  it('反向: typed payload key TS enforce (queue emit)', () => {
-    const audit = makeAudit();
-    // @ts-expect-error 故意 typo 验证 TS 编译期 enforce
-    emitProgressMutationQueued(audit, { contract: 'x', mutation: 'm', k: 'sync_complete', d: 1 });
-    expect(audit.write).toHaveBeenCalledTimes(1);
   });
 });

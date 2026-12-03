@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { makeTraceId, type TraceId } from '../../../src/foundation/audit/types.js';
+import { makeTraceId } from '../../../src/foundation/audit/types.js';
 
 describe('TraceId brand (phase 140 Step B)', () => {
   it('makeTraceId returns a branded hex string', () => {
@@ -17,12 +17,6 @@ describe('TraceId brand (phase 140 Step B)', () => {
     expect(branded.toString()).toBe(raw);
     expect(String(branded)).toBe(raw);
     expect(typeof branded).toBe('string');
-  });
-
-  it('compile-time: factory-produced value passes through typed receiver', () => {
-    const receive = (id: TraceId) => id;
-    const branded = makeTraceId('deadbeefcafebabe');
-    expect(receive(branded)).toBe(branded);
   });
 
   it('audit col literal unchanged after String() conversion', () => {

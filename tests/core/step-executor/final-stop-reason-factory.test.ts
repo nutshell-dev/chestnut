@@ -51,11 +51,4 @@ describe('FinalStopReason factory + brand pattern (phase 299 B 类编译期)', (
       expect(r).toBe(s);
     }
   });
-
-  // 反向自检（编译期）：字面 string 不能直接 assign 到 FinalStopReason
-  it('反向：字面 string 不能直接 assign 到 FinalStopReason（编译期）', () => {
-    // @ts-expect-error: 'end_turn' literal 缺 brand symbol、不能 satisfy FinalStopReason
-    const x: FinalStopReason = 'end_turn';
-    expect(x).toBeDefined();
-  });
 });

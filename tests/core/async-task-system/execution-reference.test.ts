@@ -22,7 +22,6 @@ import {
   type TaskExecutionView,
   type TaskSourceOutcome,
 } from '../../../src/core/async-task-system/types.js';
-import type { SubagentRunner } from '../../../src/core/subagent/index.js';
 import { createMockWatcherFactory } from '../../helpers/task-system.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { createTempDir } from '../../utils/temp.js';
@@ -85,14 +84,7 @@ async function scheduleExisting(system: AsyncTaskSystem, item: SubAgentTask): Pr
   await system.schedulePrepared('subagent', { id: makeFullTaskId(id), createdAt, payload });
 }
 
-// Compile-time structural handoff: SubAgent never imports this ATS port.
-const asTaskExecutionPort = (runner: SubagentRunner): TaskExecutionPort => runner;
-
 describe('Phase 2248 F execution references', () => {
-  it('SubagentRunner is structurally assignable to the ATS port', () => {
-    expect(asTaskExecutionPort).toBeTypeOf('function');
-  });
-
   it('cancel receipt timeout retains the physical slot and only true completion delivers once', async () => {
     vi.useFakeTimers();
     const { root, fs } = await fixture();

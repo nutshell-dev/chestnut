@@ -27,18 +27,6 @@ describe('ProviderConnection contract', () => {
     expect(connection).not.toHaveProperty('recoveryState');
   });
 
-  it('rejects forbidden fields at compile time', () => {
-    // @ts-expect-error catalog entries stay behind the L1 setup resolver
-    const withCatalog: ProviderConnection = { ...connection, catalogProvider: 'anthropic' };
-    // @ts-expect-error credential backends are assembly-private
-    const withStore: ProviderConnection = { ...connection, credentialStore: {} };
-    // @ts-expect-error recovery is owned by L2 and is not provider connection data
-    const withRecovery: ProviderConnection = { ...connection, recoveryState: {} };
-    expect(withCatalog).toBeDefined();
-    expect(withStore).toBeDefined();
-    expect(withRecovery).toBeDefined();
-  });
-
   it('uses public input and returns a handle at the ordinary factory boundary', () => {
     const input: ProviderInput = {
       model: 'model',

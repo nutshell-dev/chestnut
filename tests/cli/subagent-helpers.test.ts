@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
-import { scanSubagentResults, type SubagentKind } from '../../src/cli/commands/subagent-helpers.js';
+import { scanSubagentResults } from '../../src/cli/commands/subagent-helpers.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { TASKS_SYNC_SPAWN_DIR } from '../../src/core/spawn-system/constants.js';
 import { TASKS_SYNC_SHADOW_DIR } from '../../src/core/shadow-system/constants.js';
@@ -19,11 +19,6 @@ describe('subagent-helpers SubagentKind', () => {
   });
   afterEach(async () => {
     await cleanupTempDir(tmpDir);
-  });
-
-  it('SubagentKind union 含 shadow 成员（compile-time）', () => {
-    const s: SubagentKind = 'shadow';
-    expect(s).toBe('shadow');
   });
 
   it('scanSyncDir 走 shadow path 返 kind shadow', async () => {

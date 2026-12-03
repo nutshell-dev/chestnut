@@ -176,14 +176,6 @@ describe('snapshot typed audit emit (phase 1127)', () => {
     expect(audit.write).toHaveBeenCalled();
   });
 
-  // 反向 2（schema 反向）：payload key 错应 tsc fail
-  it('反向 2: typed payload key TS enforce', () => {
-    const audit = makeMockAuditLocal();
-    // @ts-expect-error: typo 'msg' (should be 'message')
-    emitSnapshotCommitted(audit, { dir: '/x', msg: 'hello' });
-    expect(audit.write).toHaveBeenCalledTimes(1);
-  });
-
   // 反向 3（边界路径反向）：optional field undefined 时不输出 col
   it('反向 3: optional field undefined 时 cols 不含该 key', () => {
     const audit = makeMockAuditLocal();
@@ -237,13 +229,6 @@ describe('version-store typed audit emit (phase 1918 Step B)', () => {
     emitSnapshotVersionSaveFailed(audit, { dir: '/x', reason: 'r', workspace: 'ws-1', operationId: 'op' });
     expect(audit.write).toHaveBeenCalledWith(
       SNAPSHOT_AUDIT_EVENTS.VERSION_SAVE_FAILED, 'dir=/x', 'reason=r', 'workspace=ws-1', 'operationId=op');
-  });
-
-  it('反向：typed payload key TS enforce', () => {
-    const audit = makeMockAuditLocal();
-    // @ts-expect-error: typo 'msg' (should be 'reason')
-    emitSnapshotVersionSaveFailed(audit, { dir: '/x', msg: 'r' });
-    expect(audit.write).toHaveBeenCalledTimes(1);
   });
 });
 

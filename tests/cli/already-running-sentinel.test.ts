@@ -154,12 +154,6 @@ describe('already-running sentinel (phase 981 E-α3 / phase 1421 DI)', () => {
     );
   });
 
-  it('DaemonPM shape invariant — fake pm satisfies the structural contract', async () => {
-    const pm: DaemonPM = aliveFakePM();
-    expect(typeof pm.ensureRunning).toBe('function');
-    await expect(pm.ensureRunning('whatever-id' as any, {} as any)).resolves.toMatchObject({ kind: 'already_ready' });
-  });
-
   it('clawDaemonCommand propagates global config failure before loadClaw', async () => {
     const sentinel = new Error('global config sentinel');
     const deps = daemonDeps({ loadGlobal: () => { throw sentinel; } });

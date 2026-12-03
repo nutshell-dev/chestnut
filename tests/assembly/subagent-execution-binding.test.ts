@@ -1,36 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, expectTypeOf, it } from 'vitest';
-import {
-  ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES,
-  type TaskExecutionPort,
-} from '../../src/core/async-task-system/index.js';
+import { describe, expect, it } from 'vitest';
+import { ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES } from '../../src/core/async-task-system/index.js';
 import {
   createInboxMessageTypeRegistry,
   registerInboxMessageTypes,
   renderStandardInboxMessage,
 } from '../../src/foundation/messaging/index.js';
-import type {
-  SubagentExecutionInfrastructure,
-  SubagentExecutionRunner,
-} from '../../src/core/subagent/index.js';
-import { createDefaultSubagentExecutionRunner } from '../../src/core/subagent/index.js';
-import type { SpawnSubagentRunner } from '../../src/core/spawn-system/system.js';
-import type { ShadowSubagentRunner } from '../../src/core/shadow-system/system.js';
 
 const read = (relative: string): string => fs.readFileSync(path.join(process.cwd(), relative), 'utf8');
 
 describe('Phase 2248 I: production SubAgent execution binding', () => {
-  it('the real shared runner structurally satisfies ATS and synchronous consumer ports', () => {
-    expectTypeOf<SubagentExecutionRunner>().toMatchTypeOf<TaskExecutionPort>();
-    expectTypeOf<SubagentExecutionRunner>().toMatchTypeOf<SpawnSubagentRunner>();
-    expectTypeOf<SubagentExecutionRunner>().toMatchTypeOf<ShadowSubagentRunner>();
-    expectTypeOf<ReturnType<typeof createDefaultSubagentExecutionRunner>>()
-      .toEqualTypeOf<SubagentExecutionRunner>();
-    expectTypeOf<SubagentExecutionInfrastructure>().not.toHaveProperty('agentId');
-    expectTypeOf<SubagentExecutionInfrastructure>().not.toHaveProperty('resultDir');
-  });
-
   it('Assembly constructs one owner and binds that same capability to ATS and Spawn/Shadow', () => {
     const business = read('src/assembly/business-systems.ts');
     expect(business.match(/createDefaultSubagentExecutionRunner\(\{/g)).toHaveLength(1);

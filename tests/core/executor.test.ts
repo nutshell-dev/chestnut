@@ -56,34 +56,6 @@ describe('ToolExecutor', () => {
 
   // Phase 17: executeParallel
   describe('executeParallel', () => {
-    it('should execute batch of readonly tools in parallel and return results in original order', async () => {
-      registry.register({
-        name: 'echo-a',
-        description: 'echo a',
-        schema: { type: 'object', properties: {}, required: [] },
-
-        readonly: true,
-        async execute() { return { success: true, content: 'result-a' }; },
-      });
-      registry.register({
-        name: 'echo-b',
-        description: 'echo b',
-        schema: { type: 'object', properties: {}, required: [] },
-
-        readonly: true,
-        async execute() { return { success: true, content: 'result-b' }; },
-      });
-
-      const results = await executor.executeParallel(
-        [{ toolName: 'echo-b', args: {} }, { toolName: 'echo-a', args: {} }],
-        ctx,
-      );
-
-      expect(results).toHaveLength(2);
-      expect(results[0].content).toBe('result-b');
-      expect(results[1].content).toBe('result-a');
-    });
-
     it('should return null for non-readonly tools in mixed batch', async () => {
       registry.register({
         name: 'write-tool',

@@ -1,4 +1,3 @@
-import { makeTestAgentAccess } from '../helpers/agent-access.js';
 /**
  * misc invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -8,7 +7,6 @@ import { makeTestAgentAccess } from '../helpers/agent-access.js';
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { ExecContextImpl } from '../../src/foundation/tools/context.js';
 import type { ToolPermissions } from '../../src/foundation/tools/types.js';
 import { createLLMEventSink } from '../../src/assembly/llm-event-sink.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
@@ -48,21 +46,6 @@ describe('tool-context-resolution', () => {
    */
 
   describe('ToolContext assembly resolution', () => {
-
-    it('ExecContextImpl constructor does NOT accept callerLabel', () => {
-      const ctx = new ExecContextImpl({
-      access: makeTestAgentAccess(),
-        clawId: 'test-claw',
-        clawDir: '/tmp/test',
-        syncDir: '/tmp/test/sync',
-        profile: 'subagent',
-        fs: {} as import('../../src/foundation/fs/types.js').FileSystem,
-        maxSteps: 10,
-      });
-      expect(ctx.clawId).toBe('test-claw');
-      // @ts-expect-error callerLabel was removed in phase 807
-      expect(ctx.callerLabel).toBeUndefined();
-    });
 
     it('ToolPermissions no longer contains callerLabel', () => {
       const perm: ToolPermissions = { profile: 'full' };

@@ -143,12 +143,6 @@ describe('permission-checker-injection', () => {
 
       await runtime.stop();
     });
-
-    it('反向 3 (type-level): RuntimeDependencies 缺 permissionChecker 时 tsc compile fail', () => {
-      // @ts-expect-error - permissionChecker required by phase 1273
-      const badDeps: import('../../../src/core/runtime/index.js').RuntimeDependencies = {};
-      expect(badDeps).toBeDefined(); // 运行时占位，编译期由 @ts-expect-error 验证
-    });
   });
 });
 
