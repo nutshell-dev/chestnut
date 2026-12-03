@@ -372,6 +372,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         } };
       }
     } catch (error) {
+      // silent: the typed pending_confirmation receipt carries the original error.
       return { kind: 'receipt', receipt: {
         kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
         record: candidate, stage: 'write_envelope', error, confirmationPending: true,
