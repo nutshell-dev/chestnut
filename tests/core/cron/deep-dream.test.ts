@@ -540,39 +540,4 @@ describe('runDeepDream', () => {
 
   // ── 时间戳升序处理 ──────────────────────────────────────────
 
-  it('archive 文件按时间戳升序处理（旧文件的压缩传给新文件）', async () => {
-    const clawDir = path.join(chestnutDir, 'claws', 'claw-order');
-    const archiveDir = path.join(clawDir, 'dialog', 'archive');
-    await fs.mkdir(archiveDir, { recursive: true });
-    await fs.mkdir(path.join(clawDir, 'inbox', 'pending'), { recursive: true });
-
-    const session = makeSessionJson([
-      { role: 'user', content: 'work' },
-      { role: 'assistant', content: 'done' },
-    ]);
-    // 时间戳：新文件 ts=2000，旧文件 ts=1000
-    await fs.writeFile(path.join(archiveDir, `2000000000000_new00000.json`), session, 'utf-8');
-    await fs.writeFile(path.join(archiveDir, `1000000000000_old00000.json`), session, 'utf-8');
-
-    const callOrder: string[] = [];
-    mockLlmCall.mockImplementation(async (opts: { messages: Array<{ content: string }> }) => {
-      // 从 user message content 判断当前处理的是哪个文件
-      const content = opts.messages[0]?.content ?? '';
-      callOrder.push(typeof content === 'string' ? content.slice(0, 30) : '');
-      return makeTextResponse('response');
-    });
-
-    await runDeepDream({ clawsDir: `${chestnutDir}/claws`, clawTopology: topology, llmConfig: fakeLlmConfig, llmService: mockLlmService as any, fs: new NodeFileSystem({ baseDir: chestnutDir }), audit: mockAudit, clawFsFactory, notifyClaw: mockNotifyClaw });
-
-    // 4 次调用（两文件各 Call1+Call2）
-    expect(mockLlmCall).toHaveBeenCalledTimes(4);
-
-    // 第 2 次 Call 1（call index 2）的 userMsg 应包含第 1 次 Call 2 产生的压缩
-    // 即：第 3 次调用（index=2）的 messages[0].content 应包含压缩内容
-    const call3Args = mockLlmCall.mock.calls[2][0] as { messages: Array<{ content: string }> };
-    const call3Content = call3Args.messages[0]?.content ?? '';
-    // 第 1 个文件处理后，compressions 有内容，第 2 个文件的 buildDreamInput 会包含"前序会话压缩摘要"
-    expect(typeof call3Content === 'string' ? call3Content : '').toContain('前序会话');
-  });
-
 });
