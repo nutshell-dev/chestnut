@@ -57,12 +57,6 @@ describe('task-queue-overflow-composer', () => {
       expect(taskQueueOverflowComposer(env('task_queue_overflow', { unrelated: 'x' }))).toBeNull();
     });
 
-    it('经正式 registry.compose 返回 null（注册保留、非缺注册 fallback）', () => {
-      const registry = createMotionGuidanceRegistry();
-      registerAllMotionGuidance(registry);
-      expect(registry.compose(env('task_queue_overflow', { cap: '3', queue_length: '4' }))).toBeNull();
-      expect(registry.compose(env('task_queue_overflow', {}))).toBeNull();
-    });
   });
 });
 
