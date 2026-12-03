@@ -7,6 +7,7 @@ import {
   createStandardDeliverySink,
   PersistentShortIdIndex,
   TASKS_QUEUES_DONE_DIR,
+  readTaskCompletionRecord,
   TASKS_QUEUES_FAILED_DIR,
   TASKS_QUEUES_PENDING_DIR,
   TASKS_QUEUES_RESULTS_DIR,
@@ -253,7 +254,13 @@ describe('Phase 2262 I Memory cancellation admission composition', () => {
     });
     expect(fixture.execution.start).toHaveBeenCalledTimes(1);
     expect(await fixture.motionFs.read(`${resultDir}/result.txt`)).toBe(DREAM_RESULT);
-    expect(await fixture.motionFs.exists(`${resultDir}/result.txt.sent`)).toBe(true);
+    // R1: the authoritative completion is the v2 record, not the legacy sent marker.
+    expect(await readTaskCompletionRecord(fixture.motionFs, admitted.fullTaskId)).toMatchObject({
+      schema_version: 2,
+      terminal: 'done',
+      disposition: 'returned',
+      result: { content: DREAM_RESULT },
+    });
     expect(readDreamNotices(fixture.motionDir)).toHaveLength(0);
     await fixture.taskSystem.shutdown(1000);
 

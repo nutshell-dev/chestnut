@@ -294,7 +294,10 @@ describe('Task System + SubAgent', () => {
       expect(content).toContain('to: "motion"');
       expect(content).toContain(`"taskId":"${taskId}"`);
       expect(content).toContain(`"fullTaskId":"${fullTaskId}"`);
-      expect(content).toContain(`"resultRef":"tasks/queues/results/${fullTaskId}/result.txt"`);
+      // R1 packet inline item carries the completed result; it no longer points
+      // at exec's private result.txt path.
+      expect(content).toContain('"result":"Subagent output"');
+      expect(content).not.toContain('result.txt');
     });
 
     test('should cancel task', async ({ ctx }) => {
@@ -444,25 +447,22 @@ describe('Task System + SubAgent', () => {
       // phase 805: runSubagent 不再创建 tasks/subagents/<id>/ orphan empty dir (sub-3 fix)
     });
 
-    test('retries reference delivery inline while preserving successful task result', async ({ ctx }) => {
-      const referenceWriteError = new Error('reference delivery rejected by fixture');
-      const attempted: Array<Record<string, unknown>> = [];
-      const deliverySink = createStandardDeliverySink({
-        writeInboxAsync: async (...args) => {
-          const body = JSON.parse(args[2].content) as Record<string, unknown>;
-          attempted.push(body);
-          if (body.resultRef !== undefined) throw referenceWriteError;
-          await writeInboxAsync(...args);
-        },
-      });
-      const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
-
+    test('retries the same reference packet without re-executing or changing the result', async ({ ctx }) => {
       await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
+      const { audit } = makeAudit();
+      const attempts: Array<Record<string, unknown>> = [];
+      const sender = async (...args: Parameters<typeof writeInboxAsync>) => {
+        const body = JSON.parse(args[2].content) as Record<string, unknown>;
+        attempts.push(body);
+        if (attempts.length === 1) throw new Error('reference delivery rejected by fixture');
+        await writeInboxAsync(...args);
+      };
+      const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
-      const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, makeAudit().audit, createMockLLM([{
-        content: [{ type: 'text', text: 'done' }],
+      const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, audit, createMockLLM([{
+        content: [{ type: 'text', text: 'large result '.repeat(4_000) }],
         stop_reason: 'end_turn',
-      }]), { createWatcher: patchedWatcher, deliverySink });
+      }]), { createWatcher: patchedWatcher, writeInboxAsync: sender as never });
       ctx.replaceTaskSystem(failSystem);
       await failSystem.initialize();
       await failSystem.startDispatch();
@@ -470,7 +470,7 @@ describe('Task System + SubAgent', () => {
       const taskId = await failSystem.scheduleSubAgent({
         kind: 'subagent',
         mode: 'standard',
-        intent: 'test inline retry',
+        intent: 'test reference retry',
         timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
         executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_LONG_TIMEOUT_MS) },
         maxSteps: 5,
@@ -478,32 +478,19 @@ describe('Task System + SubAgent', () => {
       });
       const fullTaskId = failSystem.resolveFullTaskId(taskId);
       await waitFor(() => patchedFs.exists(`tasks/queues/done/${fullTaskId}.json`));
+      await waitFor(() => attempts.length >= 2);
 
-      expect(attempted).toHaveLength(2);
-      expect(attempted[0].resultRef).toEqual(expect.any(String));
-      expect(attempted[0].resultRef).not.toBe('');
-      expect(attempted[1].resultRef).toBeUndefined();
-      for (const body of attempted) {
-        expect(body).toMatchObject({ taskId, fullTaskId, is_error: false });
-      }
-
-      const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
-      const files = await fs.readdir(inboxDir);
-      const messages = await Promise.all(
-        files.filter(file => file.endsWith('.md')).map(async file =>
-          decodeInbox(await fs.readFile(path.join(inboxDir, file), 'utf8'))),
-      );
-      const delivered = messages
-        .filter(message => message.type === 'task_result')
-        .map(message => JSON.parse(message.content) as Record<string, unknown>);
-      expect(delivered).toHaveLength(1);
-      expect(delivered[0]).toMatchObject({
-        taskId,
-        fullTaskId,
-        result: 'done',
-        is_error: false,
-      });
-      expect(delivered[0].resultRef).toBeUndefined();
+      // R1/D04: every retry reuses the same frozen packet bytes. A failed
+      // reference send does not switch to inline and never re-runs the result.
+      expect(attempts).toHaveLength(2);
+      expect(attempts[0].resultRef).toEqual(expect.any(String));
+      expect(attempts[1].resultRef).toBe(attempts[0].resultRef);
+      expect(attempts[1]).toEqual(attempts[0]);
+      const record = JSON.parse(await patchedFs.read(
+        `tasks/queues/results/${fullTaskId}/result-envelope.json`,
+      ));
+      expect(record).toMatchObject({ schema_version: 2, terminal: 'done', disposition: 'returned' });
+      expect(record.result.content).toBe('large result '.repeat(4_000));
     });
 
     test('should write fallback inbox message when movePendingToRunning fails', async ({ ctx }) => {
@@ -660,11 +647,16 @@ describe('Task System + SubAgent', () => {
         expect(callArgs[2]).toBe(ctx.mockFs); // fs
         expect(callArgs[3]).toBe(audit); // audit
 
-        // Inbox should contain transformed result
+        // The v2 packet may be sent just after TASK_COMPLETED; wait for the
+        // owner/driver delivery instead of racing the inbox directory.
+        await waitFor(async () => {
+          const files = await fs.readdir(inboxDir).catch(() => [] as string[]);
+          return files.some(f => f.endsWith('.md'));
+        });
         const inboxFiles = await fs.readdir(inboxDir).catch(() => [] as string[]);
         const mdFiles = (inboxFiles as string[]).filter(f => f.endsWith('.md'));
         const content = await fs.readFile(path.join(inboxDir, mdFiles[0]), 'utf-8');
-        expect(content).toContain('transformed-result');
+        expect(content).toContain('"result":"transformed-result"');
       });
 
       test('should call postProcessor on error path with isError=true', async ({ ctx }) => {
