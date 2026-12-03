@@ -20,3 +20,6 @@ export const SUBAGENT_EXECUTION_DIR = 'execution';
  * 由 canonical TASKS_SUBAGENTS_DIR 派生，Assembly 装配期聚合。
  */
 export const SUBAGENT_SNAPSHOT_IGNORE: readonly string[] = [`${TASKS_SUBAGENTS_DIR}/`];
+
+/** Phase 2302 Step C: error retry cadence for the live owner's stop receiver. */
+export const STOP_REQUEST_RECHECK_MS = 1000;

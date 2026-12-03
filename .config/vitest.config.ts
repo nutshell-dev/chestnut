@@ -369,6 +369,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/integration/subagent-result-delivery.test.ts',
   // Phase 2296 Step L: production ATS completion/delivery in fresh Node processes.
   'tests/integration/ats-unified-delivery.test.ts',
+  // Phase 2302 Step C: real owner process consumes a cross-process stop request.
+  'tests/integration/subagent-stop-request.test.ts',
   'tests/utils/resource-retention.integration.test.ts',
   'tests/foundation/command-tool/agent-invocation.test.ts',
   'tests/cli/agent-invocation.test.ts',

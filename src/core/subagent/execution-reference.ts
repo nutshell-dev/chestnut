@@ -22,6 +22,11 @@ import {
   querySubagentStopRequest,
   submitSubagentStopRequest,
 } from './stop-request.js';
+import {
+  createOriginalOwnerStopRequestDriver,
+  type SubagentStopRequestDriver,
+} from './stop-request-driver.js';
+import type { WatcherFactory } from '../../foundation/file-watcher/index.js';
 import type {
   SubagentExecutionIdentity,
   SubagentExecutionLocation,
@@ -142,6 +147,29 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
     // when stop-intent persistence failed; only actual convergence may settle it.
     if (receipt.accepted) this.runtime?.stop(reason);
     return receipt;
+  }
+
+  /** @internal Owner-only Step C receiver; read-only references cannot construct one. */
+  createStopRequestReceiver(options: {
+    readonly fs: SubagentExecutionOptions['fs'];
+    readonly input: SubagentJsonValue;
+    readonly boundAccess?: SubagentExecutionOptions['boundAccess'];
+    readonly createWatcher?: WatcherFactory;
+    readonly auditWriter?: SubagentExecutionOptions['auditWriter'];
+    readonly onError?: (error: unknown) => void;
+  }): SubagentStopRequestDriver {
+    if (!this.writer) throw new SubagentExecutionStoreError('conflict', 'read-only reference cannot receive stop requests');
+    return createOriginalOwnerStopRequestDriver({
+      fs: options.fs,
+      store: this.store,
+      claim: this.writer.claim,
+      input: options.input,
+      boundAccess: options.boundAccess,
+      ...(options.createWatcher !== undefined ? { createWatcher: options.createWatcher } : {}),
+      ...(options.auditWriter !== undefined ? { auditWriter: options.auditWriter } : {}),
+      ...(options.onError !== undefined ? { onError: options.onError } : {}),
+      requestLocalStop: reason => this.requestStop(reason),
+    });
   }
 
   /** @internal The digest already owned by this claim; no private store access escapes. */
