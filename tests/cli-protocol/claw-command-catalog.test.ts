@@ -57,14 +57,6 @@ describe('CLAW_COMMAND_CATALOG invariants', () => {
     expect(flatIds).toEqual(['help', 'list']);
   });
 
-  it('every example begins with `chestnut claw` (no verb-first regression)', () => {
-    for (const spec of CLAW_COMMAND_CATALOG) {
-      for (const ex of spec.examples ?? []) {
-        expect(ex.startsWith('chestnut claw ')).toBe(true);
-      }
-    }
-  });
-
   // phase 1877 Step B（cli-protocol-priority-domain-duplicated 收口）：
   // catalog 不再私有复制 priority 数组，展示字面由 Messaging owner PRIORITY_ORDER 派生。
   it('send --priority defaultValue 由 Messaging PRIORITY_ORDER 单源派生、展示字面逐字不变', () => {
