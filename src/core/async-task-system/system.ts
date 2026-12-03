@@ -1251,7 +1251,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
     assertTaskShapeOnSave(task, this.auditWriter, 'schedule_prepared');
 
-    const expectedHash = hashTaskPayload(prepared.payload);
+    const expectedHash = hashTaskPayload(stripProtocolMetadataFields(prepared.payload));
     const lifecycleDirs = [
       TASKS_QUEUES_PENDING_DIR,
       TASKS_QUEUES_RUNNING_DIR,
@@ -3426,6 +3426,14 @@ function canonicalJsonStringify(value: unknown): string {
   const keys = Object.keys(value).sort();
   const pairs = keys.map(k => `${JSON.stringify(k)}:${canonicalJsonStringify((value as Record<string, unknown>)[k])}`);
   return '{' + pairs.join(',') + '}';
+}
+
+/** R1 protocol metadata is assigned by ATS, never part of prepared identity. */
+function stripProtocolMetadataFields(
+  payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>,
+): Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'> {
+  const { completionProtocol: _completionProtocol, deliveryMode: _deliveryMode, ...rest } = payload;
+  return rest as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
 }
 
 function hashTaskPayload(payload: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>): string {
