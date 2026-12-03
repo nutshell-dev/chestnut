@@ -48,7 +48,9 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
     await cleanupTempDir(tmpDir);
   });
 
-  function makeSystem(): AsyncTaskSystem {
+  const LIFECYCLE_TASK_TIMEOUT_MS = 2_000; // fixture budget: task must complete in-process, not a delivery wait.
+
+function makeSystem(): AsyncTaskSystem {
     const system = new AsyncTaskSystem(clawDir, nodeFs, {
       auditWriter: makeAudit(),
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -70,7 +72,7 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
   async function schedule(system: AsyncTaskSystem): Promise<string> {
     const shortId = await system.schedule('subagent', {
       kind: 'subagent',
-      timeoutMs: 2_000,
+      timeoutMs: LIFECYCLE_TASK_TIMEOUT_MS,
       parentClawId: 'parent-claw',
       intent: 'test intent',
       postProcessor: 'test-processor',
@@ -125,7 +127,7 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
     const second = makeSystem();
     await second.initialize();
     await second.startDispatch();
-    await new Promise(resolve => setTimeout(resolve, 250));
+    await waitFor(async () => (await queryTaskCompletion(nodeFs, fullId)).deliveryState === 'submitted');
     expect(processorRuns).toBe(1);
     expect((await queryTaskCompletion(nodeFs, fullId)).queueState).toBe('done');
     await second.shutdown(5_000).catch(() => undefined);
