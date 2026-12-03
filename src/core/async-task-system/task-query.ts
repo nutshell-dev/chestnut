@@ -167,7 +167,7 @@ export type TaskCompletionResultState =
   | 'unknown'
   | 'not_found';
 
-export type TaskCancellationState = 'requested' | 'applied' | 'unconfirmed' | 'settled';
+export type TaskCancellationState = 'requested' | 'applied' | 'unconfirmed' | 'completion_pending' | 'settled';
 
 /** Phase 2302 Step E: read-only projection of ATS-owned cancellation facts. */
 export interface TaskCancellationView {
@@ -537,7 +537,7 @@ export async function resolveFullTaskIdForQuery(
  * No intent means the field is omitted; corrupt/unreadable records remain an
  * explicit unconfirmed observation, never "no cancellation".
  */
-async function projectCancellation(fs: FileSystem, taskId: string): Promise<TaskCancellationView | undefined> {
+async function projectCancellation(fs: FileSystem, taskId: string, read: TaskCompletionRead): Promise<TaskCancellationView | undefined> {
   let intent;
   try {
     intent = await readCancelIntent(fs, taskId);
@@ -550,16 +550,7 @@ async function projectCancellation(fs: FileSystem, taskId: string): Promise<Task
   }
   if (intent === undefined) return undefined;
 
-  let record;
-  try {
-    record = await readTaskCompletionRecord(fs, taskId);
-  } catch (error) {
-    return {
-      state: 'unconfirmed',
-      reason: 'completion_authority_unreadable',
-      evidence: { kind: 'completion_authority_unreadable', error: formatErr(error) },
-    };
-  }
+  const record = read.kind === 'terminal' ? read.record : undefined;
   const target = await readCancelTarget(fs, taskId);
   const latest = await readLatestCancellationObservation(fs, taskId);
   const base = {
@@ -567,10 +558,32 @@ async function projectCancellation(fs: FileSystem, taskId: string): Promise<Task
     reason: 'caller_requested',
   };
   if (record !== undefined) {
+    const expectedQueue = record.terminal === 'done' ? 'done' : 'failed';
+    const queueMatches = read.kind === 'terminal' && read.queue === expectedQueue;
     return {
-      state: 'settled',
+      state: queueMatches ? 'settled' : 'completion_pending',
       ...base,
-      evidence: { kind: 'completion_authority', terminal: record.terminal, disposition: record.disposition },
+      evidence: {
+        kind: 'completion_authority', terminal: record.terminal, disposition: record.disposition,
+        queue: read.kind === 'terminal' || read.kind === 'active' ? read.queue : 'unknown',
+        completion: queueMatches ? 'committed' : 'pending', owner: 'ended',
+      },
+    };
+  }
+  if (read.kind === 'unknown') {
+    return {
+      state: 'unconfirmed',
+      ...base,
+      reason: 'task_query_unknown',
+      evidence: { kind: 'task_query_unknown', evidence: read.evidence, owner: 'unknown', completion: 'unknown' },
+    };
+  }
+  if (read.kind === 'terminal' && read.record === undefined) {
+    return {
+      state: 'unconfirmed',
+      ...base,
+      reason: 'terminal_without_completion_authority',
+      evidence: { kind: 'terminal_without_completion_authority', queue: read.queue, owner: 'ended', completion: 'unknown' },
     };
   }
   if (latest.kind === 'unknown') {
@@ -584,7 +597,7 @@ async function projectCancellation(fs: FileSystem, taskId: string): Promise<Task
   if (latest.kind === 'ok') {
     const observation = latest.record;
     const state: TaskCancellationState = observation.state === 'settled'
-      ? 'settled'
+      ? 'completion_pending'
       : observation.state === 'applied'
         ? 'applied'
         : observation.state === 'requested'
@@ -600,6 +613,8 @@ async function projectCancellation(fs: FileSystem, taskId: string): Promise<Task
         kind: 'cancellation_observation',
         path: latest.path,
         state: observation.state,
+        owner: observation.state === 'settled' ? 'ended' : 'running',
+        completion: observation.state === 'settled' ? 'pending' : 'unknown',
         ...(observation.evidence !== undefined ? { evidence: observation.evidence } : {}),
       },
     };
@@ -683,7 +698,7 @@ export async function queryTaskCompletion(
   const taskId = await resolveFullTaskIdForQuery(fs, requestedId);
   const read = await createTaskCompletionReader(fs).read(taskId);
   const view = viewFromRead(taskId, read);
-  const cancellation = await projectCancellation(fs, taskId);
+  const cancellation = await projectCancellation(fs, taskId, read);
   return cancellation === undefined ? view : { ...view, cancellation };
 }
 

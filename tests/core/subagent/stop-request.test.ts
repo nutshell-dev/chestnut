@@ -279,4 +279,29 @@ describe('Phase 2302 Step B persistent stop request', () => {
     expect(observation.kind === 'blocked' ? observation.reason : undefined).toBe('missing_binding');
     expect(await fs.exists(path.join(resultDir, 'execution/attempts/1/stop-requests'))).toBe(false);
   });
+
+  it('R4-05: accepted=false acknowledgement is unknown, never applied or completed', async () => {
+    const { fs, resultDir, runId } = await setup('r4-05');
+    const access = makeTestAgentAccess();
+    const { runner, ref } = await claim(fs, resultDir, runId, access);
+    const requestId = randomUUID();
+    const requested = await runner.requestStop(requestFor(ref, { type: 'caller_requested' }, requestId));
+    expect(requested.kind).toBe('requested');
+    const requestPath = path.join(resultDir, 'execution/attempts/1/stop-requests', `${requestId}.json`);
+    const request = JSON.parse(await fs.read(requestPath)) as { requestDigest: string };
+    const ackPath = path.join(resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
+    await fs.ensureDir(path.dirname(ackPath));
+    await fs.writeAtomic(ackPath, JSON.stringify({
+      schema_version: 1, kind: 'subagent_stop_acknowledgement',
+      runId: ref.identity.runId, resultDir: ref.identity.resultDir,
+      attemptId: ref.identity.attemptId, ordinal: 1, requestId,
+      requestDigest: request.requestDigest,
+      receipt: { accepted: false, state: 'settled', persisted: true, durable: true },
+      acknowledgedAtMs: Date.now(),
+    }));
+    const observed = await runner.queryStop({ identity: ref.identity, requestId });
+    expect(observed.kind).toBe('unknown');
+    expect(observed.kind === 'unknown' ? observed.reason : '').toBe('acknowledgement_accepted_false');
+    expect((await ref.read()).outcome).toBeUndefined();
+  });
 });

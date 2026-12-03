@@ -508,7 +508,7 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
 
     const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
-    expect(text.stdout).toContain('取消：尚未确认执行结束；请求和诊断记录已保留。');
+    expect(text.stdout).toContain('取消：状态尚未确认；请求和诊断记录已保留。');
     expect(hashTree(claw)).toBe(before);
   });
 
@@ -530,6 +530,39 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       queueState: 'failed', resultState: 'failed', disposition: 'cancelled',
       cancellation: { state: 'settled' },
     });
+  });
+
+  it('R4-03: owner ended but ATS completion is not committed shows completion_pending and exits non-success', async () => {
+    const { root, claw } = await fixture();
+    const id = idFor(34);
+    writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
+    writeCancellation(claw, id, { state: 'settled' });
+    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    expect(jsonResult.status).toBe(1);
+    expect(json(jsonResult).cancellation).toMatchObject({
+      state: 'completion_pending',
+      evidence: { owner: 'ended', completion: 'pending' },
+    });
+    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toContain('取消：执行已有结束记录，任务结果尚未完成提交。');
+    expect(text.stdout).not.toContain('取消：执行已结算');
+  });
+
+  it('R4-04: settled execution and pending delivery remain two independent facts', async () => {
+    const { root, claw } = await fixture();
+    const id = idFor(35);
+    writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
+    writeRecord(claw, makeRecord(id));
+    writeCancellation(claw, id, { state: 'settled' }, { target: false, intent: true });
+    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    expect(jsonResult.status).toBe(0);
+    expect(json(jsonResult)).toMatchObject({
+      resultState: 'completed', deliveryState: 'pending', cancellation: { state: 'settled' },
+    });
+    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    expect(text.stdout).toContain('取消：执行已结算，结果见任务结果。');
+    expect(text.stdout).toContain('投递：待投递/待重试');
   });
 
   it('is read-only: status and deliveries leave every file byte unchanged', async () => {

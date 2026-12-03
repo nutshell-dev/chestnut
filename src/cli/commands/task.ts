@@ -41,7 +41,8 @@ const RESULT_LABELS: Readonly<Record<TaskCompletionView['resultState'], string>>
 const CANCELLATION_LABELS: Readonly<Record<NonNullable<TaskCompletionView['cancellation']>['state'], string>> = {
   requested: '取消：请求已保存，等待执行者接收。',
   applied: '取消：执行者已接收，尚未确认执行结束。',
-  unconfirmed: '取消：尚未确认执行结束；请求和诊断记录已保留。',
+  unconfirmed: '取消：状态尚未确认；请求和诊断记录已保留。',
+  completion_pending: '取消：执行已有结束记录，任务结果尚未完成提交。',
   settled: '取消：执行已结算，结果见任务结果。',
 };
 
@@ -145,7 +146,8 @@ function statusText(view: TaskCompletionView): string {
 
 function isPartialUnknown(view: TaskCompletionView): boolean {
   return view.resultState === 'unknown' || view.deliveryState === 'unknown'
-    || view.cancellation?.state === 'unconfirmed';
+    || view.cancellation?.state === 'unconfirmed'
+    || view.cancellation?.state === 'completion_pending';
 }
 
 function deliveriesJson(claw: string, list: TaskCompletionList): Record<string, unknown> {

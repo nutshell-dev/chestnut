@@ -128,6 +128,27 @@ describe('Phase 2302 Step E cancellation projection', () => {
     expect(view.cancellation?.evidence).toBeDefined();
   });
 
+  it('R4-03: an owner-settled observation without completion authority is completion_pending', async () => {
+    const f = await fixture('completion');
+    await persistCancelIntent(f.fs, f.id, 'running');
+    await targetAndObservation(f, { state: 'settled' });
+    const view = await queryTaskCompletion(f.fs, f.id);
+    expect(view.cancellation).toMatchObject({
+      state: 'completion_pending',
+      evidence: { kind: 'cancellation_observation', owner: 'ended', completion: 'pending' },
+    });
+  });
+
+  it('R4-03: a terminal queue without a completion record is unconfirmed, never absent', async () => {
+    const f = await fixture('terminal-no-record');
+    await persistCancelIntent(f.fs, f.id, 'running');
+    await f.fs.ensureDir('tasks/queues/failed');
+    await f.fs.move(`tasks/queues/running/${f.id}.json`, `tasks/queues/failed/${f.id}.json`);
+    const view = await queryTaskCompletion(f.fs, f.id);
+    expect(view.cancellation).toMatchObject({ state: 'unconfirmed', reason: 'terminal_without_completion_authority' });
+    expect(view.resultState).toBe('historical_unknown');
+  });
+
   it('P19: a real completion authority projects settled without rewriting the result', async () => {
     const f = await fixture('settled');
     await persistCancelIntent(f.fs, f.id, 'running');
