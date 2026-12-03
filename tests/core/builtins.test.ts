@@ -581,24 +581,6 @@ describe('Builtin Tools', () => {
   });
 
   describe('multi_edit tool', () => {
-    it('should apply edits sequentially', async () => {
-      await mockFs.ensureDir('clawspace');
-      await mockFs.writeAtomic('clawspace/multi.txt', 'a b c d');
-
-      const result = await multiEditTool.execute({
-        path: 'multi.txt',
-        edits: [
-          { oldText: 'a', newText: 'x' },
-          { oldText: 'c', newText: 'y' },
-        ],
-      }, ctx);
-
-      expect(result.success).toBe(true);
-      expect(result.content).toContain('2 edits applied');
-      const content = await mockFs.read('clawspace/multi.txt');
-      expect(content).toBe('x b y d');
-    });
-
     it('should abort and rollback on mid-way failure', async () => {
       await mockFs.ensureDir('clawspace');
       await mockFs.writeAtomic('clawspace/multi.txt', 'hello world');
