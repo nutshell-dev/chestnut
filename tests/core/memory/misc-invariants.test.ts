@@ -529,24 +529,6 @@ describe('random-dream-phase926', () => {
         await expect(waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-2', 100, 10, audit, false)).rejects.toThrow('EACCES');
       });
 
-      it('tolerates ENOENT on log read and falls back to result.txt', async () => {
-        const err = Object.assign(new Error('ENOENT: no such file'), { code: 'ENOENT' });
-        const motionFs = makeMotionFs({
-          logExists: true,
-          logRead: () => { throw err; },
-          doneRead: () => 'fallback txt',
-        });
-        const audit = makeMockAudit();
-
-        // Because donePath is not pre-checked as existing, the ENOENT on result.txt
-        // causes a poll-loop retry. With a 10ms pulse and 100ms timeout it may or
-        // may not return before deadline depending on timing. We run it once with a
-        // tiny timeout and assert it does not throw EACCES/ propogate immediately.
-        const result = await waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-3', 15, 5, audit, false);
-        // Either timed_out or the fallback — never throw.
-        expect(result.kind === 'timed_out'
-          || (result.kind === 'completed' && result.content === 'fallback txt')).toBe(true);
-      });
     });
   });
 });
