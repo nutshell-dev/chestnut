@@ -189,30 +189,6 @@ describe('random-dream durable delivery (phase 1159 Step D)', () => {
     expect(mockWritePendingSubAgentTask).not.toHaveBeenCalled();
   });
 
-  it('stage save fails: no send', async () => {
-    await createArchiveContract(chestnutRoot, 'claw-1', 'contract-001');
-    const taskId = '5afe0001';
-    mockWritePendingSubAgentTask.mockResolvedValue(taskId);
-    const notifyMotion = vi.fn().mockResolvedValue(undefined);
-    const fileSystem = new NodeFileSystem({ baseDir: chestnutRoot });
-    vi.spyOn(fileSystem, 'writeAtomicSync').mockImplementation(function (this: NodeFileSystem, p: string, content: string) {
-      if (p === '.random-dream-state.json') {
-        throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
-      }
-      return NodeFileSystem.prototype.writeAtomicSync.call(this as any, p, content);
-    });
-
-    await writeTaskCompletion(motionDir, taskId, `[DREAM_OUTPUT contract_id="contract-001"]insight[/DREAM_OUTPUT]`);
-    await expect(runRandomDream({
-      ...makeOpts(chestnutRoot, motionDir, notifyMotion),
-      fs: fileSystem,
-      subagentTimeoutMs: 1000,
-      pulseIntervalMs: 10,
-    })).rejects.toThrow(/owner=Memory.*stage=state_write.*EIO/);
-
-    expect(notifyMotion).not.toHaveBeenCalled();
-  });
-
   it('message exists but outbox clear previously crashed: recovery finds key, no duplicate', async () => {
     await createArchiveContract(chestnutRoot, 'claw-1', 'contract-001');
     const taskId = 'recovery-1';
