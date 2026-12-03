@@ -18,6 +18,11 @@ import { readCancelTarget } from '../../../src/core/async-task-system/cancel-tar
 import { readLatestCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
+const RESTART_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; cancellation timing is driven by barriers/rechecks, not this value.
+const CANCEL_WAIT_BUDGET_MS = 8_000; // Covers the driver's 1s+2s recheck cadence plus observer flush.
+const CANCEL_TEST_TIMEOUT_MS = 20_000; // Covers two/three cancellation attempts plus completion/delivery.
+const CANCEL_TEST_SHORT_TIMEOUT_MS = 15_000; // Covers a single cancellation attempt plus completion/delivery.
+
 import { makeFullTaskId, type FullTaskId, type SubAgentTask, type TaskExecutionIdentity, type TaskExecutionPort, type TaskExecutionRef, type TaskSourceOutcome, type TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 function identityFor(taskId: string, attemptId = 'attempt-original'): TaskExecutionIdentity {
@@ -117,7 +122,7 @@ function payload(overrides: Partial<SubAgentTask> = {}): Omit<SubAgentTask, 'id'
     kind: 'subagent',
     intent: 'restart cancel fixture',
     parentClawId: 'motion',
-    timeoutMs: 30_000,
+    timeoutMs: RESTART_TASK_TIMEOUT_MS,
     executionInput: { schema_version: 1, input: { kind: 'fixture' } },
     ...overrides,
   } as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
@@ -187,7 +192,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
       identity, kind: 'interrupted', content: 'original-owner-result',
       cause: { name: 'ExternalAbortError' }, recovery: 'none',
     };
-    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: CANCEL_WAIT_BUDGET_MS });
     const record = await readTaskCompletionRecord(f.fs, id);
     expect(record).toMatchObject({
       terminal: 'failed', disposition: 'cancelled', result: { content: 'original-owner-result', is_error: true },
@@ -199,7 +204,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
     const observation = await readLatestCancellationObservation(f.fs, id);
     expect(observation.kind).toBe('ok');
     if (observation.kind === 'ok') expect(observation.record.state).toBe('settled');
-  }, 20_000);
+  }, CANCEL_TEST_TIMEOUT_MS);
 
   it('P12: a persisted target survives restart and keeps its request UUID and attempt', async () => {
     const f = await setup('p12-target');
@@ -222,7 +227,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
     const record = await readTaskCompletionRecord(f.fs, id);
     expect(record).toMatchObject({ terminal: 'done', disposition: 'returned', result: { content: 'natural after target' } });
     expect(port.start).not.toHaveBeenCalled();
-  }, 15_000);
+  }, CANCEL_TEST_SHORT_TIMEOUT_MS);
 
   it('P13/P14: an existing terminal authority wins and no stop is requested', async () => {
     const f = await setup('p14');
@@ -250,12 +255,13 @@ describe('Phase 2302 Step D restart cancellation', () => {
     const restarted = f.makeOwner(port.execution);
     await restarted.initialize();
     await restarted.startDispatch();
-    await new Promise(resolve => setTimeout(resolve, 150));
+    // Draining held work proves any scheduled cancellation scan actually ran.
+    await restarted.requestShutdown().completion;
     expect(port.requestStop).not.toHaveBeenCalled();
     expect(await readTaskCompletionRecord(f.fs, id)).toMatchObject({
       terminal: 'done', disposition: 'returned', result: { content: 'terminal-before-cancel' },
     });
-  }, 15_000);
+  }, CANCEL_TEST_SHORT_TIMEOUT_MS);
 
   it('P15: an interrupted outcome is cancelled with the original body and post-processed exactly once', async () => {
     const f = await setup('p15');
@@ -285,7 +291,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
       return { content: `${input.content}|processed`, isError: input.sourceIsError, metadata: { processed: 1 } };
     });
     await restarted.initialize();
-    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: CANCEL_WAIT_BUDGET_MS });
     const record = await readTaskCompletionRecord(f.fs, id);
     expect(record).toMatchObject({
       terminal: 'failed', disposition: 'cancelled',
@@ -293,10 +299,9 @@ describe('Phase 2302 Step D restart cancellation', () => {
     });
     expect(processorCalls).toBe(1);
     await restarted.cancelDetailed(id).catch(() => undefined);
-    await new Promise(resolve => setTimeout(resolve, 100));
     expect(processorCalls).toBe(1);
     expect(await readTaskCompletionRecord(f.fs, id)).toEqual(record);
-  }, 20_000);
+  }, CANCEL_TEST_TIMEOUT_MS);
 
   it('P16/P17: missing or corrupt link stays unconfirmed without a fabricated cancellation', async () => {
     const f = await setup('p17');
@@ -320,7 +325,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
     await vi.waitFor(async () => {
       const observation = await readLatestCancellationObservation(f.fs, missing.id);
       expect(observation.kind).toBe('ok');
-    }, { timeout: 8_000 });
+    }, { timeout: CANCEL_WAIT_BUDGET_MS });
     const observation = await readLatestCancellationObservation(f.fs, missing.id);
     expect(observation.kind === 'ok' ? observation.record.state : '').toBe('unconfirmed');
     expect(await readTaskCompletionRecord(f.fs, missing.id)).toBeUndefined();
@@ -333,11 +338,11 @@ describe('Phase 2302 Step D restart cancellation', () => {
     await vi.waitFor(async () => {
       const observed = await readLatestCancellationObservation(f2.fs, corrupt.id);
       expect(observed.kind).toBe('ok');
-    }, { timeout: 8_000 });
+    }, { timeout: CANCEL_WAIT_BUDGET_MS });
     const corruptObservation = await readLatestCancellationObservation(f2.fs, corrupt.id);
     expect(corruptObservation.kind === 'ok' ? corruptObservation.record.state : '').toBe('unconfirmed');
     expect(await readTaskCompletionRecord(f2.fs, corrupt.id)).toBeUndefined();
-  }, 20_000);
+  }, CANCEL_TEST_TIMEOUT_MS);
 
   it('P16: rechecks advance on the timer, repeated wake is coalesced, and a bad task does not block a good one', async () => {
     const f = await setup('p16');
@@ -377,7 +382,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
     await restarted.initialize();
     // Repeated external wakes must not bypass the persisted 1s recheck cadence.
     await Promise.all([restarted.cancelDetailed(id), restarted.cancelDetailed(id), restarted.cancelDetailed(id)]);
-    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: CANCEL_WAIT_BUDGET_MS });
     expect(await readTaskCompletionRecord(f.fs, id)).toMatchObject({ result: { content: 'timer advanced once' } });
     expect(times.length).toBeGreaterThanOrEqual(2);
     expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(700);
@@ -385,7 +390,7 @@ describe('Phase 2302 Step D restart cancellation', () => {
     expect(await readTaskCompletionRecord(f.fs, badId)).toBeUndefined();
     expect(port.start).not.toHaveBeenCalled();
     expect(port.resume).not.toHaveBeenCalled();
-  }, 20_000);
+  }, CANCEL_TEST_TIMEOUT_MS);
 
   it('P17: a waiting task with an existing attempt uses the real outcome, never cancelledWhileWaiting', async () => {
     const f = await setup('p17-wait');
@@ -403,9 +408,9 @@ describe('Phase 2302 Step D restart cancellation', () => {
     const port = portFor(after);
     const restarted = f.makeOwner(port.execution);
     await restarted.initialize();
-    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: CANCEL_WAIT_BUDGET_MS });
     const record = await readTaskCompletionRecord(f.fs, id);
     expect(record?.result.content).toBe('real failed outcome');
     expect(record?.result.content).not.toContain('Task cancelled while waiting');
-  }, 20_000);
+  }, CANCEL_TEST_TIMEOUT_MS);
 });

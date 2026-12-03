@@ -13,19 +13,12 @@ import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { createSubagentRunner } from '../../src/core/subagent/execution-reference.js';
 import { makeTestAgentAccess } from '../helpers/agent-access.js';
 import { testProcessCapability } from '../helpers/test-process-capability.js';
+import { waitForPathExists } from '../helpers/wait-for-file.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const WORKER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
 const WORKER_TIMEOUT_MS = 30_000;
-
-async function waitForFile(filename: string, timeoutMs = WORKER_TIMEOUT_MS): Promise<void> {
-  const started = Date.now();
-  while (!fsSync.existsSync(filename)) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${filename}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
 
 function exited(child: ChildProcess): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
   return new Promise(resolve => {
@@ -82,7 +75,7 @@ describe('Phase 2302 Step C real owner stop request', () => {
     const childExit = exited(child);
 
     try {
-      await waitForFile(path.join(markerDir, 'tool-entered'));
+      await waitForPathExists(path.join(markerDir, 'tool-entered'));
       const identity = JSON.parse(fsSync.readFileSync(path.join(markerDir, 'owner-ref'), 'utf8')) as {
         runId: string;
         resultDir: string;
@@ -105,8 +98,8 @@ describe('Phase 2302 Step C real owner stop request', () => {
       expect(requested.kind).toBe('requested');
 
       const ackPath = path.join(root, resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
-      await waitForFile(ackPath);
-      await waitForFile(path.join(markerDir, 'tool-aborted'));
+      await waitForPathExists(ackPath);
+      await waitForPathExists(path.join(markerDir, 'tool-aborted'));
       expect(fsSync.existsSync(path.join(root, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
 
       const observed = await requester.open({ runId, resultDir, attemptId: identity.attemptId });

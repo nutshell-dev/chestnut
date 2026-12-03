@@ -16,13 +16,18 @@ import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { prepareSubagentInput } from '../../src/core/subagent/index.js';
 import { createCanonicalToolManifestFromDefinitions } from '../../src/foundation/tools/index.js';
 import { makeTestAgentAccess } from '../helpers/agent-access.js';
+import { waitFor } from '../helpers/wait-for.js';
+import { waitForPathExists } from '../helpers/wait-for-file.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const OWNER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const REQUESTER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-requester.ts');
 const CONSUMER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-consumer.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
-const WORKER_TIMEOUT_MS = 30_000;
+const WORKER_TIMEOUT_MS = 30_000; // Covers worker startup and in-process assertion flushes.
+const F_TASK_TIMEOUT_MS = 60_000; // Task budget must outlive the controlled non-cooperative tool.
+const F_TEST_TIMEOUT_MS = 60_000; // Two/three workers plus owner release and delivery.
+const F_WAIT_BUDGET_MS = 10_000; // Covers receiver start + request write + ack flush.
 
 interface ChildHandle {
   readonly child: ChildProcess;
@@ -38,22 +43,6 @@ afterEach(async () => {
   for (const dispose of cleanup.splice(0)) await dispose();
   while (dirs.length > 0) await cleanupTempDir(dirs.pop()!);
 });
-
-async function waitForFile(filename: string, timeoutMs = WORKER_TIMEOUT_MS): Promise<void> {
-  const started = Date.now();
-  while (!fsSync.existsSync(filename)) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${filename}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
-
-async function waitFor(condition: () => boolean, label: string, timeoutMs = WORKER_TIMEOUT_MS): Promise<void> {
-  const started = Date.now();
-  while (!condition()) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${label}`);
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-}
 
 function spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle {
   const jobPath = path.join(root, `${name}-job.json`);
@@ -106,7 +95,7 @@ function prepared(access: ReturnType<typeof makeTestAgentAccess>) {
     parentActorId: 'test-parent',
     prompt: 'Phase 2302 F real composition',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: 60_000 },
+    budget: { timeoutMs: F_TASK_TIMEOUT_MS },
   });
 }
 
@@ -132,7 +121,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       root: f.claw, markerDir: f.markerDir, runId: taskId, resultDir,
       access: JSON.parse(JSON.stringify(access)), input,
     }, 'owner');
-    await waitForFile(path.join(f.markerDir, 'tool-entered'));
+    await waitForPathExists(path.join(f.markerDir, 'tool-entered'));
     const identity = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'owner-ref'), 'utf8')) as {
       runId: string; resultDir: string; attemptId: string;
     };
@@ -158,7 +147,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
     }, 'consumer');
     const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
     await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(name => name.endsWith('.json')),
-      'owner acknowledgement');
+      F_WAIT_BUDGET_MS);
     // The owner process is still alive while its non-cooperative tool is unfinished.
     expect(() => process.kill(owner.child.pid!, 0)).not.toThrow();
     expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
@@ -192,7 +181,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
     const requestId = b.target.target.requestId as string;
     const requests = fsSync.readdirSync(path.join(f.claw, resultDir, 'execution/attempts/1/stop-requests'));
     expect(requests.filter(name => name.endsWith('.json'))).toEqual([`${requestId}.json`]);
-  }, 60_000);
+  }, F_TEST_TIMEOUT_MS);
 
   it('P11: an owner that exits without an outcome leaves B unconfirmed with no re-execution or fake completion', async () => {
     const f = await fixture('dead');
@@ -204,7 +193,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       root: f.claw, markerDir: f.markerDir, runId: taskId, resultDir,
       access: JSON.parse(JSON.stringify(access)), input,
     }, 'dead-owner');
-    await waitForFile(path.join(f.markerDir, 'tool-entered'));
+    await waitForPathExists(path.join(f.markerDir, 'tool-entered'));
     const identity = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'owner-ref'), 'utf8')) as {
       runId: string; resultDir: string; attemptId: string;
     };
@@ -224,8 +213,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
     }, 'dead-consumer');
     const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
     await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(name => name.endsWith('.json')),
-      'cancellation observation');
-    await new Promise(resolve => setTimeout(resolve, 1_500));
+      F_WAIT_BUDGET_MS);
     const observations = fsSync.readdirSync(attemptsDir)
       .filter(name => name.endsWith('.json'))
       .map(name => JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')));
@@ -240,5 +228,5 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
 
     consumer.child.kill('SIGKILL');
     await consumer.exit;
-  }, 60_000);
+  }, F_TEST_TIMEOUT_MS);
 });

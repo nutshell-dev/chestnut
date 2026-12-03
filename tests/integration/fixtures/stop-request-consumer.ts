@@ -12,6 +12,7 @@ import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
+import { waitFor } from '../../helpers/wait-for.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { readLatestCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
@@ -37,6 +38,8 @@ const increment = (name: string): void => {
   fsSync.writeFileSync(counter, String(previous + 1));
 };
 
+const CONSUMER_DELIVERY_BUDGET_MS = 20_000; // Covers owner release + completion + packet + inbox.
+const CONSUMER_SHUTDOWN_BUDGET_MS = 5_000; // Bounded teardown after delivery is observed.
 const execution = createSubagentRunner({
   fs,
   boundAccess: access,
@@ -62,15 +65,11 @@ system.addPostProcessor(job.postProcessor, async input => {
 await system.initialize();
 await system.startDispatch();
 
-const deadline = Date.now() + 20_000;
 let view = await queryTaskCompletion(fs, job.taskId);
-while (view.deliveryState !== 'submitted') {
-  if (Date.now() >= deadline) {
-    throw new Error(`process B did not reach submitted: ${JSON.stringify(view)}`);
-  }
-  await new Promise(resolve => setTimeout(resolve, 25));
+await waitFor(async () => {
   view = await queryTaskCompletion(fs, job.taskId);
-}
+  return view.deliveryState === 'submitted';
+}, CONSUMER_DELIVERY_BUDGET_MS);
 const record = await readTaskCompletionRecord(fs, job.taskId);
 const target = await readCancelTarget(fs, job.taskId);
 const observation = await readLatestCancellationObservation(fs, job.taskId);
@@ -90,5 +89,5 @@ marker('b-done', {
   executionCount: Number(fsSync.readFileSync(path.join(job.markerDir, 'execution-count'), 'utf8')),
   processorCount: Number(fsSync.readFileSync(path.join(job.markerDir, 'processor-count'), 'utf8')),
 });
-await system.shutdown(5_000);
+await system.shutdown(CONSUMER_SHUTDOWN_BUDGET_MS);
 process.exit(0);
