@@ -278,13 +278,6 @@ describe('audit lookup', () => {
     )).rejects.toThrow('--content-hash must be 8-character hex');
   });
 
-  it('IO error (unreadable dialog) → exit 2 via withCliErrorHandling', async () => {
-    // This is hard to reproduce deterministically in unit test without mocking fsFactory
-    // to throw on read. We verify the error path is handled by CliError for other cases.
-    // The withCliErrorHandling wrapper catches unexpected errors and sets exit 2.
-    expect(true).toBe(true);
-  });
-
   // ─── phase 1185: --block-id lookup ───
 
   it('--block-id archive hit → exit 0 + stdout with Block ID/content', async () => {
