@@ -15,6 +15,7 @@ import {
   type SubagentExecutionDriver,
 } from '../../../src/core/subagent/index.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
+import { waitForPathExists } from '../../helpers/wait-for-file.js';
 
 interface Job {
   readonly root: string;
@@ -36,14 +37,8 @@ const marker = (name: string, value?: unknown): void => {
   );
 };
 
-async function waitForFile(filename: string, timeoutMs: number): Promise<void> {
-  const started = Date.now();
-  while (!fsSync.existsSync(filename)) {
-    if (Date.now() - started > timeoutMs) throw new Error(`timed out waiting for ${filename}`);
-    await new Promise(resolve => setTimeout(resolve, 20));
-  }
-}
-
+const OWNER_RELEASE_WAIT_MS = 60_000; // The parent may hold the tool open for the full composition window.
+const OWNER_TASK_TIMEOUT_MS = 60_000; // Task budget must outlive the controlled non-cooperative tool.
 const releaseFile = path.join(job.markerDir, 'release-tool');
 const inspectInput: SubagentExecutionDriver['inspectInput'] = () => ({
   kind: 'allowed',
@@ -66,7 +61,7 @@ const driver: SubagentExecutionDriver = {
     });
     void aborted;
     return {
-      completion: waitForFile(releaseFile, 60_000).then(() => ({
+      completion: waitForPathExists(releaseFile, OWNER_RELEASE_WAIT_MS).then(() => ({
         content: 'original-owner-result',
         rawResult: { source: 'step-c-worker', executed: 1 },
       })),
@@ -86,7 +81,7 @@ const input = job.input ?? prepareSubagentInput({
   parentActorId: 'test-parent',
   prompt: 'Step C real owner',
   tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-  budget: { timeoutMs: 60_000 },
+  budget: { timeoutMs: OWNER_TASK_TIMEOUT_MS },
 });
 
 const ref = await runner.start({ runId: job.runId, resultDir: job.resultDir, input });

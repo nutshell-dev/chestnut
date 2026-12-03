@@ -15,6 +15,9 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+const RECEIVER_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; request handling is barrier-driven.
+const RECEIVER_WAIT_BUDGET_MS = 5_000; // Covers the 1s recheck cadence plus observer/ack flush.
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -33,7 +36,7 @@ function prepared(access = makeTestAgentAccess()) {
     parentActorId: 'test-parent',
     prompt: 'receiver fixture',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: 30_000 },
+    budget: { timeoutMs: RECEIVER_TASK_TIMEOUT_MS },
   });
 }
 
@@ -131,12 +134,15 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
   it('P09: a request landed before the receiver starts is found by the initial scan', async () => {
     const root = await createTrackedTempDir('chestnut-stop-receiver-p09-');
     roots.push(root);
+    const listEntered = deferred<void>();
+    const releaseList = deferred<void>();
     class BlockingListFs extends NodeFileSystem {
       private blocked = false;
       override async list(recordPath: string, options?: { includeDirs?: boolean }) {
         if (!this.blocked && recordPath.includes('/stop-requests')) {
           this.blocked = true;
-          await new Promise<void>(resolve => setTimeout(resolve, 100));
+          listEntered.resolve();
+          await releaseList.promise;
         }
         return super.list(recordPath, options);
       }
@@ -157,9 +163,12 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     });
     const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
     const ref = await runner.start({ runId: 'run-p09', resultDir: 'results/p09', input: prepared(access) });
+    // Hold the initial scan before it lists the request directory.
+    await listEntered.promise;
     const requestId = randomUUID();
     expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
-    await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: 5_000 });
+    releaseList.resolve();
+    await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
     await vi.waitFor(async () => {
       expect(await fs.exists(path.join('results/p09', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`))).toBe(true);
     });
@@ -211,7 +220,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     const requestId = randomUUID();
     expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
     const ackPath = path.join('results/p10', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
-    await vi.waitFor(async () => expect(await fs.exists(ackPath)).toBe(true), { timeout: 5_000 });
+    await vi.waitFor(async () => expect(await fs.exists(ackPath)).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
     const stops = await fs.list(path.join('results/p10', 'execution/attempts/1/stops'));
     expect(stops.filter(entry => entry.isFile)).toHaveLength(1);
     const request = JSON.parse(await fs.read(path.join('results/p10', 'execution/attempts/1/stop-requests', `${requestId}.json`)));
@@ -264,11 +273,12 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     const access = makeTestAgentAccess();
     const completion = deferred<{ content: string }>();
     const signals: AbortSignal[] = [];
-    let watcherCallback: ((event: { type: 'add'; path: string }) => void) | undefined;
-    const factory: WatcherFactory = (_absolute, callback, options) => {
-      watcherCallback = callback as typeof watcherCallback;
+    let triggerWatcherError: (() => void) | undefined;
+    const factory: WatcherFactory = (_absolute, _callback, options) => {
       queueMicrotask(() => { options?.onReady?.(); });
-      setTimeout(() => { options?.onError?.(new Error('injected watcher failure'), 'watch'); }, 50);
+      triggerWatcherError = () => {
+        options?.onError?.(new Error('injected watcher failure'), 'watch');
+      };
       return { close: async () => {}, isActive: () => true, getPath: () => _absolute };
     };
     const runner = createSubagentExecutionRunner({
@@ -283,11 +293,12 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     });
     const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
     const ref = await runner.start({ runId: 'run-p09-watch', resultDir: 'results/p09-watch', input: prepared(access) });
+    triggerWatcherError?.();
     const requestId = randomUUID();
     await requester.requestStop(requestFor(ref, requestId));
-    // Deliberately drop the add event: the named 1s retry cadence must still scan.
-    void watcherCallback;
-    await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: 5_000 });
+    // The watcher add event is deliberately absent: the named 1s recheck cadence
+    // must still scan and consume the request.
+    await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
     completion.resolve({ content: 'retry scan consumed the request' });
     expect((await ref.completion).kind).toBe('interrupted');
   });

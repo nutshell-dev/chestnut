@@ -62,13 +62,15 @@ async function setup(tag: string, mode: ReceiptMode = 'durable') {
   return { root, fs, resultDir: 'results/run', runId: `run-${tag}` };
 }
 
+const STOP_REQUEST_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; assertions do not depend on elapsed wait time.
+
 function prepared(access: AgentAccessBinding) {
   return prepareSubagentInput({
     inheritedAccess: access,
     parentActorId: 'test-parent',
     prompt: 'stop request fixture',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: 30_000 },
+    budget: { timeoutMs: STOP_REQUEST_TASK_TIMEOUT_MS },
   });
 }
 
@@ -268,7 +270,7 @@ describe('Phase 2302 Step B persistent stop request', () => {
     const legacy = prepareLegacySubagentInput({
       prompt: 'legacy',
       tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-      budget: { timeoutMs: 30_000 },
+      budget: { timeoutMs: STOP_REQUEST_TASK_TIMEOUT_MS },
     });
     const runner = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
     const ref = await runner.start({ runId, resultDir, input: legacy });
