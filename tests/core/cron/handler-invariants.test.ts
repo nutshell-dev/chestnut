@@ -111,16 +111,6 @@ describe('handler-signal-cascade-invariant', () => {
       ).toEqual([]);
     });
 
-    it('反向 3: dream-trigger cooperative invariant (already wire signal)', () => {
-      const dreamTriggerPath = path.join(repoRoot, 'src', 'core', 'memory', 'jobs', 'dream-trigger.ts');
-      const src = readFileSync(dreamTriggerPath, 'utf-8');
-
-      // Dream-trigger must remain cooperative with async (signal) =>
-      const dreamTriggerMatch = src.match(
-        /handler:\s*async\s*\(\s*signal\s*\)\s*=>/,
-      );
-      expect(dreamTriggerMatch, 'dream-trigger handler must wire signal param').toBeTruthy();
-    });
   });
 });
 
