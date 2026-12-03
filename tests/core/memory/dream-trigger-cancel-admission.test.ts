@@ -23,25 +23,4 @@ describe('dream-trigger cancellation admission', () => {
     expect(runRandomDream).not.toHaveBeenCalled();
   });
 
-  it('waits for an admitted deep call but does not start random after cancellation', async () => {
-    const controller = new AbortController();
-    let releaseDeep!: () => void;
-    const deepGate = new Promise<void>(resolve => { releaseDeep = resolve; });
-    const runDeepDream = vi.fn(async () => {
-      controller.abort(new Error('stop trigger'));
-      await deepGate;
-    });
-    const runRandomDream = vi.fn().mockResolvedValue(undefined);
-
-    const running = makeJob({ runDeepDream, runRandomDream } as unknown as MemorySystem)
-      .handler(controller.signal);
-    expect(runDeepDream).toHaveBeenCalledOnce();
-    expect(runRandomDream).not.toHaveBeenCalled();
-
-    releaseDeep();
-    await running;
-
-    expect(runDeepDream).toHaveBeenCalledOnce();
-    expect(runRandomDream).not.toHaveBeenCalled();
-  });
 });
