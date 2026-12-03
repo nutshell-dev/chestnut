@@ -7,7 +7,7 @@
  * unchanged. Queue state stays independent of command exitCode / is_error.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
   mkdirSync,
@@ -171,6 +171,41 @@ async function runCli(root: string, args: string[]): Promise<ChildProcessResult>
 
 function json(result: ChildProcessResult): any {
   return JSON.parse(result.stdout);
+}
+
+
+function writeCancellation(
+  root: string,
+  id: string,
+  observation: { state: string; reason?: string; nextAtMs?: number; evidence?: unknown },
+  options: { target?: boolean; intent?: boolean } = {},
+): { requestId: string } {
+  const resultDir = path.join(root, TASKS_QUEUES_RESULTS_DIR, id);
+  mkdirSync(resultDir, { recursive: true });
+  const requestId = idFor(900);
+  if (options.intent !== false) {
+    writeFileSync(path.join(resultDir, 'cancel-intent.json'), JSON.stringify({
+      version: 1, taskId: id, requestedAt: '2026-12-02T00:30:00.000Z', sourceQueue: 'running',
+    }));
+  }
+  if (options.target !== false) {
+    writeFileSync(path.join(resultDir, 'cancel-target.json'), JSON.stringify({
+      version: 1, kind: 'ats_cancel_target', taskId: id, requestId,
+      identity: { runId: id, resultDir: `${TASKS_QUEUES_RESULTS_DIR}/${id}`, attemptId: 'attempt-cli' },
+      reason: 'caller_requested', boundAt: '2026-12-02T00:31:00.000Z',
+    }));
+  }
+  const attemptsDir = path.join(resultDir, 'cancellation-attempts');
+  mkdirSync(attemptsDir, { recursive: true });
+  writeFileSync(path.join(attemptsDir, `${randomUUID()}.json`), JSON.stringify({
+    schema_version: 1, kind: 'ats_cancellation_observation', taskId: id,
+    requestId, attemptId: 'attempt-cli', state: observation.state,
+    ...(observation.reason !== undefined ? { reason: observation.reason } : {}),
+    ...(observation.evidence !== undefined ? { evidence: observation.evidence } : {}),
+    observedAtMs: Date.parse('2026-12-02T00:32:00.000Z'),
+    ...(observation.nextAtMs !== undefined ? { nextAtMs: observation.nextAtMs } : {}),
+  }));
+  return { requestId };
 }
 
 describe('Phase 2296 Step K: task status/deliveries CLI', () => {
@@ -428,6 +463,73 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     const result = await runCli(root, ['task', 'status', id, '--claw', 'motion', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({ taskId: id, queueState: 'done', resultState: 'completed' });
+  });
+
+  it('cancellation applied is visible in JSON/text but never presented as finished', async () => {
+    const { root, claw } = await fixture();
+    const id = idFor(31);
+    writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
+    const nextAtMs = Date.parse('2026-12-02T00:33:00.000Z');
+    const { requestId } = writeCancellation(claw, id, { state: 'applied', nextAtMs });
+    const before = hashTree(claw);
+
+    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    expect(jsonResult.status).toBe(0);
+    expect(json(jsonResult)).toMatchObject({
+      queueState: 'running',
+      cancellation: {
+        state: 'applied', requestId, attemptId: 'attempt-cli',
+        nextAttemptAt: '2026-12-02T00:33:00.000Z',
+      },
+    });
+    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
+    expect(text.stdout).not.toContain('取消：执行已结算');
+    expect(hashTree(claw)).toBe(before);
+  });
+
+  it('an unconfirmed cancellation keeps the diagnostic and exits non-success', async () => {
+    const { root, claw } = await fixture();
+    const id = idFor(32);
+    writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
+    writeCancellation(claw, id, {
+      state: 'unknown', reason: 'stop_request_access_policy_mismatch',
+      evidence: { path: 'x', reason: 'policy_mismatch' }, nextAtMs: Date.parse('2026-12-02T00:34:00.000Z'),
+    });
+    const before = hashTree(claw);
+    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    expect(jsonResult.status).toBe(1);
+    expect(json(jsonResult).cancellation).toMatchObject({
+      state: 'unconfirmed', reason: 'stop_request_access_policy_mismatch',
+      nextAttemptAt: '2026-12-02T00:34:00.000Z',
+    });
+    expect(JSON.stringify(json(jsonResult).cancellation)).toContain('policy_mismatch');
+
+    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    expect(text.status).toBe(1);
+    expect(text.stdout).toContain('取消：尚未确认执行结束；请求和诊断记录已保留。');
+    expect(hashTree(claw)).toBe(before);
+  });
+
+  it('a settled cancellation shows the real result without calling it a cancel success', async () => {
+    const { root, claw } = await fixture();
+    const id = idFor(33);
+    writeTask(claw, TASKS_QUEUES_FAILED_DIR, id);
+    writeRecord(claw, makeRecord(id, {
+      terminal: 'failed', disposition: 'cancelled', isError: true, content: 'original-owner-body',
+    }));
+    writeCancellation(claw, id, { state: 'settled' }, { target: false, intent: true });
+    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    expect(text.status).toBe(0);
+    expect(text.stdout).toContain('取消：执行已结算，结果见任务结果。');
+    expect(text.stdout).not.toContain('取消：执行者已接收');
+    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    expect(jsonResult.status).toBe(0);
+    expect(json(jsonResult)).toMatchObject({
+      queueState: 'failed', resultState: 'failed', disposition: 'cancelled',
+      cancellation: { state: 'settled' },
+    });
   });
 
   it('is read-only: status and deliveries leave every file byte unchanged', async () => {

@@ -38,6 +38,13 @@ const RESULT_LABELS: Readonly<Record<TaskCompletionView['resultState'], string>>
   not_found: '未找到',
 };
 
+const CANCELLATION_LABELS: Readonly<Record<NonNullable<TaskCompletionView['cancellation']>['state'], string>> = {
+  requested: '取消：请求已保存，等待执行者接收。',
+  applied: '取消：执行者已接收，尚未确认执行结束。',
+  unconfirmed: '取消：尚未确认执行结束；请求和诊断记录已保留。',
+  settled: '取消：执行已结算，结果见任务结果。',
+};
+
 const DELIVERY_LABELS: Readonly<Record<TaskCompletionView['deliveryState'], string>> = {
   pending: '待投递/待重试',
   submitted: '已提交至收件箱',
@@ -109,6 +116,12 @@ function statusJson(view: TaskCompletionView): Record<string, unknown> {
     latestErrors: view.latestErrors.map(error => jsonSafe(error)),
     history: view.history,
     ...(view.evidence !== undefined ? { evidence: jsonSafe(view.evidence) } : {}),
+    ...(view.cancellation !== undefined ? {
+      cancellation: {
+        ...view.cancellation,
+        ...(view.cancellation.evidence !== undefined ? { evidence: jsonSafe(view.cancellation.evidence) } : {}),
+      },
+    } : {}),
   };
 }
 
@@ -122,6 +135,7 @@ function statusText(view: TaskCompletionView): string {
   if (view.deliveryState === 'pending' && view.nextAttemptAt !== undefined) {
     lines.push(`下次尝试：${view.nextAttemptAt}`);
   }
+  if (view.cancellation !== undefined) lines.push(CANCELLATION_LABELS[view.cancellation.state]);
   for (const error of view.latestErrors) lines.push(`最近错误：${errorLabel(error)}`);
   if (view.resultState === 'unknown' && view.evidence !== undefined) {
     lines.push(`证据：${JSON.stringify(jsonSafe(view.evidence))}`);
@@ -130,7 +144,8 @@ function statusText(view: TaskCompletionView): string {
 }
 
 function isPartialUnknown(view: TaskCompletionView): boolean {
-  return view.resultState === 'unknown' || view.deliveryState === 'unknown';
+  return view.resultState === 'unknown' || view.deliveryState === 'unknown'
+    || view.cancellation?.state === 'unconfirmed';
 }
 
 function deliveriesJson(claw: string, list: TaskCompletionList): Record<string, unknown> {
