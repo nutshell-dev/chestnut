@@ -153,7 +153,8 @@ describe('phase 886', () => {
     expect(envelope.result.error).toContain('pending queue overflow');
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${id}.json`))).toBe(true);
     const packetsDir = path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, 'delivery-packets');
-    expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1);
+    await system.initialize();
+    await vi.waitFor(() => expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1));
 
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
@@ -430,7 +431,7 @@ describe('phase 887', () => {
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  it('retries overflow notification when terminalState=failed and no notified marker', async () => {
+  it('imports an overflow failure into unified completion without a legacy notification gate', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
     const realFs = new NodeFileSystem({ baseDir });
@@ -452,14 +453,11 @@ describe('phase 887', () => {
     const pendingTasks = await (system as any)._getPendingTasks();
     expect(pendingTasks.some((t: { id: string }) => t.id === taskId)).toBe(false);
 
-    // Notification retried
-    expect(mockSendFallbackResult).toHaveBeenCalledTimes(1);
-    const callArgs = (mockSendFallbackResult as ReturnType<typeof vi.fn>).mock.calls[0];
-    expect(callArgs[2]).toMatchObject({ id: taskId });
-    expect((callArgs[3] as { content: string }).content).toContain('pending queue overflow');
-
-    // Notified marker written
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, taskId, 'result.txt.notified'))).toBe(true);
+    // Completion is durable independently of the removed legacy notification gate.
+    expect(mockSendFallbackResult).not.toHaveBeenCalled();
+    const record = JSON.parse(await realFs.read(`tasks/queues/results/${taskId}/result-envelope.json`));
+    expect(record).toMatchObject({ schema_version: 2, terminal: 'failed', disposition: 'rejected' });
+    expect(record.result.content).toContain('pending queue overflow');
 
     // Task moved to failed
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(true);
@@ -942,14 +940,14 @@ describe('phase 902', () => {
     }
   });
 
-  it('propagates terminalState write failure during overflow and keeps task in pending', async () => {
+  it('retains overflow result when authority write fails and retries it without another dispatch', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440000';
     writeSubagentPendingFile(baseDir, taskId);
     for (let i = 0; i < 3; i++) {
-      writeToolPendingFile(baseDir, `550e8400-e29b-41d4-a716-${String(i).padStart(12, '0')}`);
+      writeToolPendingFile(baseDir, `${String(i + 1).padStart(8, '0')}-e29b-41d4-a716-446655440000`);
     }
 
     const { NodeFileSystem } = await import('../../../src/foundation/fs/node-fs.js');
@@ -966,7 +964,13 @@ describe('phase 902', () => {
       createWatcher: mockWatcherFactory,
     });
 
-    vi.spyOn(system as any, '_setTerminalState').mockRejectedValue(new Error('terminal-state-disk-full'));
+    await system.initialize();
+    const write = realFs.writeAtomic.bind(realFs);
+    const failure = new Error('completion-disk-full');
+    const writeSpy = vi.spyOn(realFs, 'writeAtomic').mockImplementation(async (file, bytes) => {
+      if (file.endsWith('result-envelope.json')) throw failure;
+      return write(file, bytes);
+    });
 
     await expect(
       (system as any)._enqueueAndDispatch({
@@ -977,7 +981,7 @@ describe('phase 902', () => {
         parentClawDir: baseDir,
         intent: 'test',
       } as any),
-    ).rejects.toThrow('terminal-state-disk-full');
+    ).resolves.toBeUndefined();
 
     // Task must remain in pending — cannot move to failed without terminalState.
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`))).toBe(true);
@@ -986,15 +990,16 @@ describe('phase 902', () => {
     // Notification must not be attempted once terminalState fails.
     expect(mockSendFallbackResult).not.toHaveBeenCalled();
 
-    const terminalStateFailedEvents = events.filter(
-      e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('context=cap_overflow_terminal_state_failed')),
-    );
-    expect(terminalStateFailedEvents.length).toBe(1);
+    expect(events.some(e => e.some(c => String(c).includes('completion-disk-full')))).toBe(true);
+    writeSpy.mockRestore();
+    await system.requestShutdown().completion;
+    const record = JSON.parse(await realFs.read(`tasks/queues/results/${taskId}/result-envelope.json`));
+    expect(record).toMatchObject({ terminal: 'failed', disposition: 'rejected' });
 
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  it('does not re-send notification when overflow marker read fails with IO error', async () => {
+  it('does not consult the removed overflow notification marker to commit terminal state', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
 
@@ -1028,14 +1033,15 @@ describe('phase 902', () => {
     // Must NOT retry notification when marker state is unknown.
     expect(mockSendFallbackResult).not.toHaveBeenCalled();
 
-    // Task must stay in pending for next cycle retry.
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`))).toBe(true);
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(false);
+    // Legacy marker does not gate completion; its bytes are left untouched.
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_FAILED_DIR, `${taskId}.json`))).toBe(true);
 
     const markerReadFailedEvents = events.filter(
       e => e[0] === TASK_AUDIT_EVENTS.MOVE_FAILED && e.some(c => typeof c === 'string' && c.includes('context=overflow_marker_read_failed')),
     );
-    expect(markerReadFailedEvents.length).toBe(1);
+    expect(markerReadFailedEvents.length).toBe(0);
+    expect(fsExists.mock.calls.some(([file]) => file.endsWith('result.txt.notified'))).toBe(false);
 
     fsExists.mockRestore();
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
@@ -1398,19 +1404,12 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
     const { audit } = makeAudit();
     await recoverWithFreshInstance(audit, sendToolResult);
 
-    expect(sendToolResult).toHaveBeenCalledTimes(1);
-    expect(sendToolResult.mock.calls[0][3]).toContain('durable output');
-    expect(sendToolResult.mock.calls[0][3]).not.toContain('may be truncated');
-    expect(sendToolResult.mock.calls[0][4]).toBe(fixture.isError);
-    if (fixture.isError) {
-      expect(sendToolResult.mock.calls[0][3]).toContain(`"classification":"${fixture.classification}"`);
-      expect(sendToolResult.mock.calls[0][3]).toContain(`"exitCode":${fixture.exitCode}`);
-    }
-    if (fixture.classification === 'timeout') {
-      expect(sendToolResult.mock.calls[0][3]).toContain('"trigger":"timeout"');
-      expect(sendToolResult.mock.calls[0][3]).toContain('persisted-test-evidence');
-    }
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, taskId, 'result.txt.sent'))).toBe(true);
+    expect(sendToolResult).not.toHaveBeenCalled();
+    const completion = JSON.parse(fs.readFileSync(path.join(baseDir, TASKS_QUEUES_RESULTS_DIR, taskId, 'result-envelope.json'), 'utf8'));
+    expect(completion.result.content).toContain('durable output');
+    expect(completion.result.is_error).toBe(fixture.isError);
+    expect(completion.terminal).toBe('done'); // command nonzero/timeout remains a returned tool result
+    expect(JSON.stringify(completion.result.metadata)).toContain(fixture.classification);
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_DONE_DIR, `${taskId}.json`))).toBe(true);
     expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`))).toBe(false);
   });
@@ -1474,7 +1473,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
     expect(events.some(event => event[0] === TASK_AUDIT_EVENTS.MIGRATED_TRUNCATED_RESULT_DELIVERED)).toBe(false);
   });
 
-  it('sent marker remains authoritative even when a later exit record is malformed', async () => {
+  it('sent marker alone cannot fabricate execution completion when exit evidence is malformed', async () => {
     const { taskId } = await seedCrashArtifacts('not-json');
     const firstFs = new NodeFileSystem({ baseDir });
     await firstFs.writeAtomic(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/result.txt.sent`, '1');
@@ -1483,8 +1482,8 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
     await recoverWithFreshInstance(audit, sendToolResult);
 
     expect(sendToolResult).not.toHaveBeenCalled();
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_DONE_DIR, `${taskId}.json`))).toBe(true);
-    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_DONE_DIR, `${taskId}.json`))).toBe(false);
+    expect(fs.existsSync(path.join(baseDir, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`))).toBe(true);
   });
 });
 

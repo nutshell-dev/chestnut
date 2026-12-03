@@ -138,6 +138,7 @@ export class DeliveryDriver {
   private readonly maxConcurrentPackets: number;
 
   private stopped = false;
+  private initialized = false;
   private scanning = false;
   private rescanRequested = false;
   private timer: unknown | undefined;
@@ -148,6 +149,8 @@ export class DeliveryDriver {
   private readonly retryGates = new Map<string, RetryGate>();
   private readonly restoredPersistedDue = new Set<string>();
   private completionRetryGate: RetryGate | undefined;
+  private scanRetryGate: RetryGate | undefined;
+  private knownPackets: readonly DeliveryPacket[] = [];
   private idleResolvers: Array<() => void> = [];
 
   constructor(private readonly deps: DeliveryDriverDeps) {
@@ -164,12 +167,13 @@ export class DeliveryDriver {
 
   /** Trigger a scan on the next timer turn; safe to call repeatedly. */
   wake(): void {
-    if (this.stopped) return;
+    if (this.stopped || !this.initialized) return;
     this.armTimer(0, true);
   }
 
   async initialize(): Promise<void> {
     if (this.stopped) return;
+    this.initialized = true;
     await this.scanNow();
   }
 
@@ -308,15 +312,32 @@ export class DeliveryDriver {
         }
       }
 
-      const scan = await scanDeliveryPackets(this.fs);
-      if (scan.unknown.length > 0) {
-        // A corrupt packet is isolated to itself: record the evidence and keep
-        // the 60s recheck, but do not turn the whole scan into an empty set.
-        for (const unknown of scan.unknown) this.emitBlocked('packet_scan', new Error(`${unknown.path}: ${unknown.reason}`), unknown.packetId);
-        nextDueMs = this.now() + DELIVERY_ERROR_RECHECK_MS;
+      const scanRemaining = Math.max(0, (this.scanRetryGate?.dueMonoMs ?? 0) - this.monotonicNow());
+      if (scanRemaining > 0) {
+        nextDueMs = this.earliest(nextDueMs, this.now() + scanRemaining);
+      } else {
+        try {
+          const scan = await scanDeliveryPackets(this.fs);
+          this.knownPackets = scan.packets;
+          this.scanRetryGate = undefined;
+          if (scan.unknown.length > 0) {
+            for (const unknown of scan.unknown) this.emitBlocked('packet_scan', new Error(`${unknown.path}: ${unknown.reason}`), unknown.packetId);
+            nextDueMs = this.earliest(nextDueMs, this.now() + DELIVERY_ERROR_RECHECK_MS);
+          }
+        } catch (error) {
+          // silent: original scan error is audited and the deadline remains armed.
+          this.scanRetryGate = {
+            dueMonoMs: this.monotonicNow() + DELIVERY_ERROR_RECHECK_MS,
+            dueWallMs: this.now() + DELIVERY_ERROR_RECHECK_MS,
+          };
+          this.emitBlocked('delivery_scan', error, null);
+          nextDueMs = this.earliest(nextDueMs, this.scanRetryGate.dueWallMs);
+        }
       }
 
-      for (const packet of scan.packets) {
+      // A directory failure postpones discovery; already validated immutable
+      // packets and pending acknowledgements can still make progress.
+      for (const packet of this.knownPackets) {
         if (this.stopped) break;
         const state = await this.packetState(packet);
         if (state.kind === 'submitted') {
@@ -371,10 +392,10 @@ export class DeliveryDriver {
       nextDueMs = this.now() + DELIVERY_ERROR_RECHECK_MS;
     } finally {
       this.scanning = false;
-      if (!this.stopped) {
-        if (nextDueMs !== null) this.armTimerForRemaining(nextDueMs - this.now());
-        this.notifyIdle();
-      }
+      if (!this.stopped && nextDueMs !== null) this.armTimerForRemaining(nextDueMs - this.now());
+      // requestStop may have arrived while scan IO was pending. Releasing that
+      // scan must wake shutdown waiters even though timer admission is closed.
+      this.notifyIdle();
       if (this.rescanRequested) {
         this.rescanRequested = false;
         this.wake();

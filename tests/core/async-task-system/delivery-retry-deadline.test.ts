@@ -59,6 +59,16 @@ class DualClock {
     return this.timers.size;
   }
 
+  async drainCurrent(idle: () => Promise<void>): Promise<void> {
+    // Real IO may register a zero-delay continuation after advanceMono returns.
+    // Observe the driver, then consume every actually registered due callback.
+    for (;;) {
+      await idle();
+      if (![...this.timers.values()].some(timer => timer.atMono <= this.monoMs)) return;
+      await this.advanceMono(0);
+    }
+  }
+
   jumpWall(ms: number): void {
     this.wallMs += ms;
   }
@@ -526,9 +536,13 @@ describe('Phase 2296 Step R4: delivery retry deadlines', () => {
     const good = makePacket(71);
     await publish(good);
     let failList = true;
+    let listAttempts = 0;
     const scanFaulty = proxyFs(nodeFs, {
       list: async (p: string) => {
-        if (p.endsWith('delivery-packets') && failList) throw errorWith('EIO', 'packet scan failed');
+        if (p.endsWith('delivery-packets') && failList) {
+          listAttempts += 1;
+          throw errorWith('EIO', 'packet scan failed');
+        }
         return nodeFs.list(p, { includeDirs: true });
       },
     });
@@ -539,6 +553,10 @@ describe('Phase 2296 Step R4: delivery retry deadlines', () => {
     await settle();
     expect(send).not.toHaveBeenCalled();
     expect(scanDriver.observe().nextAttemptAt).not.toBeNull();
+    scanDriver.wake();
+    await clock.advanceMono(0);
+    await clock.drainCurrent(() => scanDriver.whenIdle());
+    expect(listAttempts).toBe(1);
     await clock.advanceMono(59_999);
     expect(send).not.toHaveBeenCalled();
     failList = false;
@@ -567,7 +585,7 @@ describe('Phase 2296 Step R4: delivery retry deadlines', () => {
     expect(completionRetries).toBe(1);
     await clock.advanceMono(1);
     await retryDriver.whenIdle();
-    await settle();
+    await clock.drainCurrent(() => retryDriver.whenIdle());
     expect(completionRetries).toBe(2);
     retryDriver.requestStop();
 

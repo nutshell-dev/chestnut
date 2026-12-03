@@ -133,8 +133,11 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
     const { system: sys, mockFs } = await setup(createNeverSettleMockLLM());
     // 永不 settle 的 executor（ignores abort）——覆盖 subagent 自身的 abort 监听，
     // 保证 drain grace 后句柄仍残留（Step B §7 deferred/竞态覆盖）。
-    (sys as any).executors.subagent = async () => { await new Promise(() => {}); };
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    (sys as any).executors.subagent = async () => { entered(); await new Promise(() => {}); };
     const fullTaskId = await scheduleRunning(sys, mockFs);
+    await started;
 
     // 1ms timeout + 1s drain grace（真实 timer，与 task.test.ts phase 1310 决策一致）
     const outcome = await sys.shutdown(1);
@@ -149,8 +152,11 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
 
   it('重入 shutdown 共享同一有界观察（不重复 abort/drain），首个 shutdown 正常返回', async () => {
     const { system: sys, mockFs } = await setup(createNeverSettleMockLLM());
-    (sys as any).executors.subagent = async () => { await new Promise(() => {}); };
+    let entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    (sys as any).executors.subagent = async () => { entered(); await new Promise(() => {}); };
     await scheduleRunning(sys, mockFs);
+    await started;
     const abort = vi.spyOn(sys, 'abort');
 
     const first = sys.shutdown(1);

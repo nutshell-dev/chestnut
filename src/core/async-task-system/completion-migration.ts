@@ -7,8 +7,7 @@
  * a transition record stores input and output hashes so a restart continues
  * idempotently. Old terminal history is classified but never auto-resent.
  *
- * This module is a capability. It is not called by the running system until the
- * activation switch is flipped, and `QUEUE_PROTOCOL_SUPPORTED_VERSION` stays 1.
+ * Production initialization imports active historical results before execution recovery.
  */
 
 import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
@@ -34,6 +33,8 @@ import {
 import { createTaskCompletionCommitter } from './completion-commit.js';
 import { requireDurableRecordWrite, confirmExistingRecordDurability } from './execution-durability.js';
 import { requireActivatedQueueProtocol } from './queue-protocol.js';
+import { hasConfirmedSentMarker, SENT_MARKER } from './result-delivery.js';
+import { decodeMigratedExecResult, toMigratedTaskCompletion } from './migrated-exec-result.js';
 import { readFullTaskId, type SubAgentTask, type ToolTask } from './types.js';
 
 export const MIGRATION_DIR = 'migration-v2' as const;
@@ -84,8 +85,13 @@ async function backupLegacyBytes(fs: FileSystem, taskId: string, taskPath: strin
   const taskBytes = await fs.read(taskPath);
   const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
   const envelopeBytes = await readOptional(fs, envelopePath);
+  const exitBytes = await readOptional(fs, `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/exit.json`);
+  const sentBytes = await readOptional(fs, SENT_MARKER(taskId as import('./types.js').TaskId));
+  if (sentBytes !== undefined) await hasConfirmedSentMarker(fs, taskId as import('./types.js').TaskId);
   const inputHashes: Record<string, string> = {
     [MIGRATION_TASK_FILE]: sha256Hex(taskBytes),
+    ...(exitBytes !== undefined ? { 'exit.json': sha256Hex(exitBytes) } : {}),
+    ...(sentBytes !== undefined ? { "result.txt.sent": sha256Hex(sentBytes) } : {}),
     ...(envelopeBytes !== undefined ? { [MIGRATION_ENVELOPE_FILE]: sha256Hex(envelopeBytes) } : {}),
   };
 
@@ -107,6 +113,8 @@ async function backupLegacyBytes(fs: FileSystem, taskId: string, taskPath: strin
   };
 
   await writeBackup(MIGRATION_TASK_FILE, taskBytes);
+  if (exitBytes !== undefined) await writeBackup('exit.json', exitBytes);
+  if (sentBytes !== undefined) await writeBackup("result.txt.sent", sentBytes);
   if (envelopeBytes !== undefined) await writeBackup(MIGRATION_ENVELOPE_FILE, envelopeBytes);
   const manifestPath = `${dir}/${MIGRATION_MANIFEST_FILE}`;
   const manifest = JSON.stringify({ schema_version: 1, taskId, inputHashes }, null, 2);
@@ -160,10 +168,26 @@ export async function migrateLegacyTaskToV2(
 
   await requireActivatedQueueProtocol(fs);
 
-  const existingV2 = await readTaskCompletionRecord(fs, taskId).catch(() => undefined);
+  let existingV2: TaskCompletionRecord | undefined;
+  try { existingV2 = await readTaskCompletionRecord(fs, taskId); }
+  catch (error) {
+    const queue = await findTaskQueue(taskId, fs);
+    if (queue === 'pending' || queue === 'running') {
+      const source = `${queue === 'pending' ? TASKS_QUEUES_PENDING_DIR : TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`;
+      const backup = await backupLegacyBytes(fs, taskId, source);
+      return { kind: 'not_migratable', reason: `completion unreadable: ${formatErr(error)}`, evidence: error, backupDir: backup.dir };
+    }
+    throw error;
+  }
   if (existingV2 !== undefined) {
     confirmTaskCompletionDurability(fs, taskId);
-    return { kind: 'already_migrated', record: existingV2 };
+    const receipt = await createTaskCompletionCommitter({ fs }).commitTaskCompletion(task,
+      { content: existingV2.result.content, isError: existingV2.result.is_error,
+        ...(existingV2.result.error !== undefined ? { error: existingV2.result.error } : {}),
+        ...(existingV2.result.metadata !== undefined ? { metadata: existingV2.result.metadata } : {}) }, existingV2);
+    if (receipt.kind !== 'committed') return { kind: 'pending_confirmation', receipt, backupDir: migrationDir(taskId) };
+    await completeMigrationReceipt(fs, receipt.record);
+    return { kind: 'already_migrated', record: receipt.record };
   }
 
   const queue = await findTaskQueue(taskId, fs);
@@ -191,7 +215,22 @@ export async function migrateLegacyTaskToV2(
     return { kind: 'not_migratable', reason: 'no complete v1 envelope for active legacy task', backupDir: backup.dir };
   }
 
-  const terminal = task.terminalState ?? (envelope.isError ? 'failed' : 'done');
+  let terminal = task.terminalState ?? (task.kind === 'tool' ? 'done' : envelope.isError ? 'failed' : 'done');
+  if (task.kind === 'tool' && task.mode === 'migrated') {
+    // A processed envelope describes command output, not proof of process exit.
+    // Classify the backed-up owner fact; never turn missing/unknown exit into done.
+    try {
+      const exitBytes = await readOptional(fs, `${backup.dir}/exit.json`);
+      if (exitBytes === undefined) return { kind: 'not_migratable', reason: 'migrated exec exit fact is absent', backupDir: backup.dir };
+      const exit = decodeMigratedExecResult(exitBytes, taskId);
+      if (exit.kind === 'legacy') return { kind: 'not_migratable', reason: 'migrated exec exit fact lacks termination details', backupDir: backup.dir };
+      const completion = toMigratedTaskCompletion(exit.record, envelope.content, 'completed');
+      if (completion.kind !== 'terminal') return { kind: 'not_migratable', reason: completion.reason, backupDir: backup.dir };
+      terminal = completion.completion.terminal;
+    } catch (error) {
+      return { kind: 'not_migratable', reason: `migrated exec exit unreadable: ${formatErr(error)}`, evidence: error, backupDir: backup.dir };
+    }
+  }
   const disposition = terminal === 'done' ? 'returned' : 'execution_failed';
   const envelopePath = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/${RESULT_ENVELOPE_FILE}`;
   const sourceEnvelopeHash = sha256Hex(await fs.read(envelopePath));
@@ -206,7 +245,8 @@ export async function migrateLegacyTaskToV2(
     sourceEnvelopeHash,
     terminal,
     disposition,
-    delivery: 'inbox',
+    delivery: task.deliveryMode ?? 'inbox',
+    legacySubmitted: backup.inputHashes['result.txt.sent'] !== undefined,
     completedAt: deps.now?.() ?? new Date().toISOString(),
   }, null, 2);
   const existingIntent = await readOptional(fs, intentPath);
@@ -215,6 +255,8 @@ export async function migrateLegacyTaskToV2(
     terminal: 'done' | 'failed';
     disposition: 'returned' | 'execution_failed';
     sourceEnvelopeHash: string;
+    delivery: 'inbox' | 'foreground';
+    legacySubmitted: boolean;
   };
   if (existingIntent !== undefined) {
     const parsed = JSON.parse(existingIntent) as typeof intent;
@@ -245,7 +287,7 @@ export async function migrateLegacyTaskToV2(
     terminal: intent.terminal,
     disposition: intent.disposition,
     completedAt: intent.completedAt,
-    delivery: 'inbox',
+    delivery: intent.delivery,
     result: {
       content: validated.value.content,
       is_error: validated.value.isError,
@@ -276,24 +318,46 @@ export async function migrateLegacyTaskToV2(
   }
 
   const outputHash = sha256Hex(serializeTaskCompletionRecord(receipt.record));
-  const transitionPath = `${backup.dir}/${MIGRATION_TRANSITION_FILE}`;
-  const transition = JSON.stringify({
-    schema_version: 1,
-    taskId,
-    inputHashes: backup.inputHashes,
-    outputHash,
-    completedAt: receipt.record.completedAt,
-  }, null, 2);
-  const existingTransition = await readOptional(fs, transitionPath);
-  if (existingTransition !== undefined && existingTransition !== transition) {
-    return { kind: 'not_migratable', reason: 'migration transition conflict', backupDir: backup.dir };
-  }
-  if (existingTransition === undefined) {
-    requireDurableRecordWrite(
-      { kind: 'result_envelope', path: transitionPath },
-      await fs.writeAtomic(transitionPath, transition),
-    );
-    confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: transitionPath });
-  }
+  await completeMigrationReceipt(fs, receipt.record);
   return { kind: 'migrated', record: receipt.record, backupDir: backup.dir, outputHash };
+}
+
+/** Finish only an explicitly started conversion, including after a terminal move. */
+export async function completeMigrationReceipt(fs: FileSystem, record: TaskCompletionRecord): Promise<void> {
+  const dir = migrationDir(record.taskId);
+  const intentRaw = await readOptional(fs, `${dir}/conversion-intent.json`);
+  if (intentRaw === undefined) return;
+  const intent = JSON.parse(intentRaw);
+  const manifest = JSON.parse(await fs.read(`${dir}/${MIGRATION_MANIFEST_FILE}`));
+  if (intent.taskId !== record.taskId || intent.terminal !== record.terminal || intent.disposition !== record.disposition
+    || intent.completedAt !== record.completedAt || manifest.taskId !== record.taskId) {
+    throw new Error(`Migration authority mismatch for ${record.taskId}`);
+  }
+  // Verify original bytes as well as the manifest before consuming old delivery evidence.
+  for (const [name, hash] of Object.entries(manifest.inputHashes)) {
+    if (![MIGRATION_TASK_FILE, MIGRATION_ENVELOPE_FILE, 'result.txt.sent', 'exit.json'].includes(name)
+      || sha256Hex(await fs.read(`${dir}/${name}`)) !== hash) throw new Error(`Migration backup mismatch: ${name}`);
+  }
+  const transitionPath = `${dir}/${MIGRATION_TRANSITION_FILE}`;
+  const transition = JSON.stringify({ schema_version: 1, taskId: record.taskId,
+    inputHashes: manifest.inputHashes, outputHash: sha256Hex(serializeTaskCompletionRecord(record)),
+    completedAt: record.completedAt,
+    legacySubmitted: manifest.inputHashes['result.txt.sent'] !== undefined }, null, 2);
+  const existing = await readOptional(fs, transitionPath);
+  if (existing !== undefined && existing !== transition) throw new Error(`Migration transition conflict for ${record.taskId}`);
+  if (existing === undefined) requireDurableRecordWrite({ kind: 'result_envelope', path: transitionPath }, await fs.writeAtomic(transitionPath, transition));
+  confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: transitionPath });
+}
+
+/** Read-only legacy submission evidence; it never fabricates a Messaging attempt. */
+export async function readLegacySubmission(fs: FileSystem, record: TaskCompletionRecord): Promise<boolean> {
+  const raw = await readOptional(fs, `${migrationDir(record.taskId)}/${MIGRATION_TRANSITION_FILE}`);
+  if (raw === undefined) return false;
+  const receipt = JSON.parse(raw);
+  if (receipt.schema_version !== 1 || receipt.taskId !== record.taskId
+    || receipt.outputHash !== sha256Hex(serializeTaskCompletionRecord(record))) throw new Error('Invalid migration receipt');
+  if (receipt.legacySubmitted !== true) return false;
+  const sent = await fs.read(`${migrationDir(record.taskId)}/result.txt.sent`);
+  if (sha256Hex(sent) !== receipt.inputHashes?.['result.txt.sent']) throw new Error('Invalid legacy submission backup');
+  return true;
 }

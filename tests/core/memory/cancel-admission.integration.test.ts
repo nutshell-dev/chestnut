@@ -1,3 +1,5 @@
+import { createSubagentExecutionStore } from '../../../src/core/subagent/index.js';
+import { createMemoryCompletionGate } from '../../../src/assembly/motion-addons.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import * as fsSync from 'node:fs';
@@ -100,12 +102,16 @@ async function createFixture() {
   const motionFs = new NodeFileSystem({ baseDir: motionDir });
   const audit = makeMockAudit();
   const shortIdIndex = new PersistentShortIdIndex(motionFs);
-  const execution = makeTaskExecutionStub(identity => ({
-    identity,
-    kind: 'completed',
-    content: DREAM_RESULT,
-    recovery: 'none',
-  }));
+  const execution = makeTaskExecutionStub(async identity => {
+    const location = { runId: identity.runId, resultDir: identity.resultDir };
+    const store = createSubagentExecutionStore({ fs: motionFs, resultDir: identity.resultDir });
+    const input = await store.prepareInput(location, { kind: 'fixture' });
+    const claimed = await store.claimAttempt({ location, inputDigest: input.document.inputDigest,
+      ordinal: 1, parentAttemptId: null, startBasis: 'start' });
+    if (claimed.kind !== 'claimed') throw new Error('execution fixture claim failed');
+    Object.assign(identity, { attemptId: claimed.claim.attemptId });
+    return { identity, kind: 'completed', content: DREAM_RESULT, recovery: 'none' };
+  });
   const taskSystem = new AsyncTaskSystem(motionDir, motionFs, {
     auditWriter: audit,
     shortIdIndex,
@@ -148,6 +154,7 @@ function makeMemoryOwner(
     prepareSubagentInput: prepareRandomDreamInputFixture,
     fs: rootFs,
     motionFs,
+    completionGate: createMemoryCompletionGate(motionFs),
     audit: fixture.audit,
     notifyMotion,
     shortIdIndex,

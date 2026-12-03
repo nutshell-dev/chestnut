@@ -2,7 +2,7 @@
  * Phase 2296 Step R2: Assembly binds Memory's completion/log capabilities to
  * the motion system root, not the chestnut instance root.
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
@@ -66,5 +66,59 @@ describe('Phase 2296 Step R2: Assembly memory wiring', () => {
     // No SubAgent execution record exists: it is explicit legacy, and only the
     // motion root log is read.
     expect(log).toEqual({ kind: 'found', text: 'MOTION LOG' });
+  });
+});
+
+// Capture only the factory return/arguments; its real implementation and both
+// real consumers run. This catches a wrong root at the actual Assembly call site.
+import * as memoryModule from '../../src/core/memory/index.js';
+import { InheritedAccessFixture, fixedText, fixedTool } from '../helpers/inherited-access-fixture.js';
+import { waitForTaskResult } from '../../src/core/memory/random-dream.js';
+
+describe('actual Assembly -> Memory normal wait and late settlement', () => {
+  it('uses the motion authority in both consumers and preserves unknown evidence', async () => {
+    const factory = vi.spyOn(memoryModule, 'createMemorySystem');
+    const fixture = await InheritedAccessFixture.create({ ordinary: false, memory: true });
+    try {
+      const motion = await fixture.root('motion');
+      expect(factory).toHaveBeenCalledTimes(1);
+      const opts = factory.mock.calls[0][0];
+      const memory = factory.mock.results[0].value;
+      expect(opts.taskSystem).toBe(motion.taskSystem);
+      const report = '[DREAM_OUTPUT contract_id="fixture-contract"]motion-owned output[/DREAM_OUTPUT]';
+      const tag = 'memory-factory-result';
+      fixture.network.script(tag, [fixedText(report), fixedTool('done', { result: report })]);
+      const input = fixture.prepareRootInput(motion, { prompt: `E2E:${tag}`, budget: { timeoutMs: 10_000, maxSteps: 2 } });
+      const short = await motion.taskSystem.schedule('subagent', { kind: 'subagent',
+        intent: `E2E:${tag}`, timeoutMs: 10_000, parentClawId: 'motion',
+        executionInput: { schema_version: 1, input } });
+      const id = motion.taskSystem.resolveFullTaskId(short)!;
+      const dir = `tasks/queues/results/${id}`;
+      await opts.fs.ensureDir(dir);
+      await opts.fs.writeAtomic(`${dir}/result.txt`, 'DECOY: chestnut root');
+      const result = await waitForTaskResult(opts.completionGate, id, 5_000, 10);
+      expect(result.kind).toBe('completed');
+      if (result.kind !== 'completed') throw new Error('normal Memory wait failed');
+      expect(result.content).toContain(report);
+      const pending = { taskId: short, fullTaskId: id, contractIds: ['fixture-contract'],
+        scheduledAt: Date.now(), expectedTimeoutAt: Date.now() + 60_000 };
+      const state = { schema_version: 2, completedContractIds: [], pendingLateSettle: [pending], pendingNotifications: [] };
+      // A corrupt owner link must hold the late-settle obligation, even though
+      // both result.txt and the wrong-root decoy exist.
+      const link = await opts.motionFs.read(`${dir}/execution-link.json`);
+      await opts.motionFs.writeAtomic(`${dir}/execution-link.json`, '{broken-link');
+      opts.fs.writeAtomicSync('.random-dream-state.json', JSON.stringify(state));
+      await memory.runRandomDream();
+      expect(JSON.parse(opts.fs.readSync('.random-dream-state.json')).pendingLateSettle).toHaveLength(1);
+      expect(await opts.motionFs.exists(`memory/dream-outputs/${id}.txt`)).toBe(false);
+      // Restore the real SubAgent identity; never guess its log location.
+      await opts.motionFs.writeAtomic(`${dir}/execution-link.json`, link);
+      await memory.runRandomDream();
+      expect(await opts.motionFs.read(`memory/dream-outputs/${id}.txt`)).toBe('motion-owned output');
+      const settled = JSON.parse(opts.fs.readSync('.random-dream-state.json'));
+      expect(settled.pendingLateSettle).toEqual([]);
+      expect(settled.completedContractIds).toContain('fixture-contract');
+      expect(await opts.fs.read(`${dir}/result.txt`)).toBe('DECOY: chestnut root');
+    } finally { await fixture.dispose(); factory.mockRestore(); }
   });
 });

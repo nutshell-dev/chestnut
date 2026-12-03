@@ -196,7 +196,7 @@ describe('phase883.test.ts', () => {
   });
 
   describe('phase 883: non-idempotent tool recovery notified marker', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
       vi.clearAllMocks();
     });
 
@@ -309,7 +309,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
   let mockFs: FileSystem;
   let auditEvents: Array<[string, ...(string | number)[]]>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     mockFs = makeBaseMockFs();
     const { audit, events } = makeMockAudit();
     auditEvents = events;
@@ -321,6 +321,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
       ...makeTaskSystemDeps(),
       sendFallbackResult: mockSendFallbackResult,
     });
+    await system.initialize();
   });
 
   afterEach(async () => {
@@ -434,7 +435,7 @@ describe('phase885.test.ts', () => {
   }
 
   describe('phase 885: marker write/read failure handling', () => {
-    beforeEach(() => {
+    beforeEach(async () => {
       vi.clearAllMocks();
     });
 
@@ -643,7 +644,7 @@ describe('phase885.test.ts', () => {
     let mockFs: FileSystem;
     let auditEvents: Array<[string, ...(string | number)[]]>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       mockFs = makeBaseMockFs();
       const { audit, events } = makeMockAudit();
       auditEvents = events;
@@ -655,6 +656,7 @@ describe('phase885.test.ts', () => {
         ...makeTaskSystemDeps(),
         sendFallbackResult: mockSendFallbackResult,
       });
+      await system.initialize();
     });
 
     afterEach(async () => {
@@ -746,7 +748,7 @@ describe('phase905.test.ts', () => {
     let mockFs: FileSystem;
     let auditEvents: Array<[string, ...(string | number)[]]>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       mockFs = makeBaseMockFs();
       const { audit, events } = makeMockAudit();
       auditEvents = events;
@@ -758,6 +760,7 @@ describe('phase905.test.ts', () => {
         ...makeTaskSystemDeps(),
         sendFallbackResult: mockSendFallbackResult,
       });
+      await system.initialize();
     });
 
     afterEach(async () => {
@@ -796,7 +799,7 @@ describe('phase905.test.ts', () => {
     let mockFs: FileSystem;
     let auditEvents: Array<[string, ...(string | number)[]]>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       mockFs = makeBaseMockFs();
       const { audit, events } = makeMockAudit();
       auditEvents = events;
@@ -808,6 +811,7 @@ describe('phase905.test.ts', () => {
         ...makeTaskSystemDeps(),
         sendFallbackResult: mockSendFallbackResult,
       });
+      await system.initialize();
     });
 
     afterEach(async () => {
@@ -840,7 +844,7 @@ describe('phase905.test.ts', () => {
     let mockFs: FileSystem;
     let auditEvents: Array<[string, ...(string | number)[]]>;
 
-    beforeEach(() => {
+    beforeEach(async () => {
       vi.clearAllMocks();
       mockFs = makeBaseMockFs();
       const { audit, events } = makeMockAudit();
@@ -853,6 +857,7 @@ describe('phase905.test.ts', () => {
         ...makeTaskSystemDeps(),
         sendFallbackResult: mockSendFallbackResult,
       });
+      await system.initialize();
     });
 
     afterEach(async () => {

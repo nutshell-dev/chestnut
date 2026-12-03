@@ -390,7 +390,7 @@ describe('Step E-5: waiting 任务 cancelDetailed → 通知 + failed，不 not_
     await system.shutdown(1).catch(() => { /* silent: teardown */ });
   });
 
-  it('无内存句柄 + 无等待事实 → 维持 not_found（现状回归）', async () => {
+  it('无内存句柄 + 无等待事实 → 停止未确认，保留取消意图', async () => {
     const task = makeValidTask();
     const { fs } = makeMapFs(runningTaskSeed(task));
     const { audit } = makeMockAudit();
@@ -403,7 +403,7 @@ describe('Step E-5: waiting 任务 cancelDetailed → 通知 + failed，不 not_
     });
 
     const outcome = await system.cancelDetailed(task.id);
-    expect(outcome.kind).toBe('not_found');
+    expect(outcome).toMatchObject({ kind: 'completion_pending', reason: 'execution_stop_unconfirmed' });
     await system.shutdown(1).catch(() => { /* silent: teardown */ });
   });
 });

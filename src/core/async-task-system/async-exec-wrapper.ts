@@ -27,9 +27,14 @@ import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { STREAM_TASK_EVENTS } from './stream-events.js';
 import { emitHandlerFailed, emitMigratedExecTermination } from './audit-emit.js';
 import type { ToolTask, TaskId, FullTaskId, ShortTaskId, ShortIdIndex } from './types.js';
+import { TaskMutationQueue } from './task-mutation-queue.js';
+import { requireDurableRecordWrite, confirmExistingRecordDurability } from './execution-durability.js';
+import { readCancelIntent, hasCompletionArtifact } from './cancel-intent.js';
 import { makeFullTaskId, taskShortId } from './types.js';
 import {
   encodeMigratedExecResult,
+  decodeMigratedExecResult,
+  toMigratedTaskCompletion,
   type MigratedExecResultClassification,
   type MigratedExecResultRecord,
   type MigratedExecTerminationRecord,
@@ -60,6 +65,9 @@ interface AsyncExecWrapperDeps {
   sendToolResult?: SendToolResult<ToolTask>;
   sendFallbackResult?: SendFallbackResult<ToolTask>;
   writeInboxAsync?: WriteInboxAsync;
+  mutationQueue?: TaskMutationQueue;
+  assertAdmission?: () => void;
+  holdBackground?: (taskId: string, operation: () => Promise<void>) => Promise<void>;
   unifiedCompletion?: import('./unified-producer.js').UnifiedCompletionPort;
 }
 
@@ -171,6 +179,7 @@ export function createAsyncExecWrapper(
   deps: AsyncExecWrapperDeps,
 ): Tool {
   const { execWithHandle, softTimeoutMs } = params;
+  const mutationQueue = deps.mutationQueue ?? new TaskMutationQueue();
   const timeout = softTimeoutMs ?? ASYNC_EXEC_SOFT_TIMEOUT_MS;
   const migratedHardTimeoutMs = params.migratedHardTimeoutMs ?? ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS;
   const { fs, auditWriter, retryBaseDelayMs, moveTaskToDone, moveTaskToFailed, parentStreamLog, shortIdIndex } = deps;
@@ -279,6 +288,7 @@ export function createAsyncExecWrapper(
       // Phase 2296 Step B: this branch publishes an exec checkpoint/running task.
       // Admit the root queue protocol before spawning so an unsupported queue
       // causes zero external execution and zero queue writes.
+      deps.assertAdmission?.();
       await assertQueueProtocol(fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
       // Create a proxy AbortController linked to the original signal. Before
       // migration we forward abort events so the spawned process is killed as
@@ -349,7 +359,8 @@ export function createAsyncExecWrapper(
       };
       const writeExitRecord = (record: MigratedExecResultRecord): boolean => {
         try {
-          fs.writeAtomicSync(exitPath, encodeMigratedExecResult(record));
+          requireDurableRecordWrite({ kind: 'execution_exit', path: exitPath }, fs.writeAtomicSync(exitPath, encodeMigratedExecResult(record)));
+          confirmExistingRecordDurability(fs, { kind: 'execution_exit', path: exitPath });
           return true;
         } catch (err) {
           auditOutputPersistenceFailure('async_exec_wrapper_exit_record_write', err);
@@ -379,16 +390,35 @@ export function createAsyncExecWrapper(
           evidence: evidence ?? previous?.evidence,
         };
         try {
-          fs.writeAtomicSync(
-            `${TASKS_QUEUES_RUNNING_DIR}/${owner.id}.json`,
-            JSON.stringify({ ...owner, migratedExecTerminalIntent: intent }, null, 2),
-          );
+          const intentPath = `${TASKS_QUEUES_RUNNING_DIR}/${owner.id}.json`;
+          requireDurableRecordWrite({ kind: 'task_file', path: intentPath }, fs.writeAtomicSync(
+            intentPath, JSON.stringify({ ...owner, migratedExecTerminalIntent: intent }, null, 2),
+          ));
+          confirmExistingRecordDurability(fs, { kind: 'task_file', path: intentPath });
           owner.migratedExecTerminalIntent = intent;
           return true;
         } catch (intentErr) {
           auditOutputPersistenceFailure('async_exec_wrapper_terminal_intent_write', intentErr);
           return false;
         }
+      };
+      const commitExecutionCompletion = async (owner: ToolTask, failure?: string): Promise<void> => {
+        if (!deps.unifiedCompletion) {
+          if (failure !== undefined) await moveTaskToFailed(owner.id);
+          else await moveTaskToDone(owner.id);
+          return;
+        }
+        if (failure !== undefined) {
+          await deps.unifiedCompletion.commit(owner, { content: failure, isError: true, error: failure },
+            { terminal: 'failed', disposition: 'execution_failed', delivery: owner.deliveryMode ?? 'foreground' });
+          return;
+        }
+        const exit = decodeMigratedExecResult(await fs.read(exitPath), String(owner.id));
+        if (exit.kind !== 'v1') throw new Error('new exec completion requires a complete exit record');
+        const completion = toMigratedTaskCompletion(exit.record, await fs.read(resultPath), 'completed');
+        if (completion.kind !== 'terminal') throw new Error(completion.reason);
+        await deps.unifiedCompletion.commit(owner, completion.completion.result,
+          { terminal: completion.completion.terminal, disposition: completion.completion.disposition, delivery: owner.deliveryMode ?? 'foreground' });
       };
       const finalizeExecutionFailure = async (
         failedHandle: ExecHandle,
@@ -455,7 +485,7 @@ export function createAsyncExecWrapper(
               termination: toTerminationRecord(outcome),
               evidence: outcome.evidence,
             })) {
-              await moveTaskToFailed(task.id).catch((moveErr: unknown) => {
+              await commitExecutionCompletion(task, task.migratedExecTerminalIntent!.error).catch((moveErr: unknown) => {
                 auditOutputPersistenceFailure(`${context}_move`, moveErr);
               });
             }
@@ -596,7 +626,7 @@ export function createAsyncExecWrapper(
           })) {
             return { success: false, content: 'Failed to persist migrated exec exit record; task remains running' };
           }
-          await moveTaskToDone(task.id);
+          await commitExecutionCompletion(task);
           return processExecErrorToToolResult(err, command, ctx);
         }
         throw err;
@@ -631,7 +661,7 @@ export function createAsyncExecWrapper(
         })) {
           return { success: false, content: 'Failed to persist migrated exec exit record; task remains running' };
         }
-        await moveTaskToDone(task.id);
+        await commitExecutionCompletion(task);
         auditWriter.write(
           TASK_AUDIT_EVENTS.EXEC_CHECKPOINT_COMPLETED_SYNC,
           `taskId=${task.id}`,
@@ -677,7 +707,7 @@ export function createAsyncExecWrapper(
           })) {
             return { success: false, content: 'Command aborted by caller, but its exit record could not be persisted; task remains running' };
           }
-          await moveTaskToFailed(task.id);
+          await commitExecutionCompletion(task);
         }
         const cleanupSuffix = outcome.status === 'gone' ? ''
           : ` [execution cleanup: ${outcome.status}${outcome.status === 'indeterminate' ? ` (${outcome.reason})` : ''}]`;
@@ -691,16 +721,22 @@ export function createAsyncExecWrapper(
       //    Persist the inbox delivery intent BEFORE detaching/returning
       //    background acceptance. A failed intent keeps the current handle and
       //    does not claim the command became background.
-      originalSignal?.removeEventListener('abort', onOriginalAbort);
       try {
-        task.deliveryMode = 'inbox';
-        const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
-        const receipt = fs.writeAtomicSync(runningPath, JSON.stringify(task, null, 2));
-        if (receipt.kind !== 'durable') {
-          throw new Error(`inbox intent write receipt is ${receipt.kind}`);
-        }
-        fs.syncSync(runningPath);
-        fs.syncSync(TASKS_QUEUES_RUNNING_DIR);
+        await mutationQueue.run(String(task.id), async () => {
+          if (originalSignal?.aborted || await readCancelIntent(fs, String(task!.id))
+            || await hasCompletionArtifact(fs, String(task!.id))) {
+            throw new Error('background transition blocked by cancellation or completion');
+          }
+          const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task!.id}.json`;
+          const backgroundTask = { ...task!, deliveryMode: 'inbox' as const };
+          const receipt = fs.writeAtomicSync(runningPath, JSON.stringify(backgroundTask, null, 2));
+          if (receipt.kind !== 'durable') throw new Error(`inbox intent write receipt is ${receipt.kind}`);
+          fs.syncSync(runningPath);
+          fs.syncSync(TASKS_QUEUES_RUNNING_DIR);
+          task!.deliveryMode = 'inbox';
+          originalSignal?.removeEventListener('abort', onOriginalAbort);
+          resolvedHandle.detach();
+        });
       } catch (intentErr) {
         auditOutputPersistenceFailure('async_exec_wrapper_inbox_intent_failed', intentErr);
         return finalizeExecutionFailure(
@@ -711,7 +747,7 @@ export function createAsyncExecWrapper(
           'Failed to persist background delivery intent',
         );
       }
-      resolvedHandle.detach();
+
 
       try {
         // Re-save at the presentation transition. The task itself was already
@@ -755,14 +791,15 @@ export function createAsyncExecWrapper(
       // system to deliver the result. result.txt is kept up-to-date in real
       // time by the append listeners above, so no additional persistence is
       // needed.
-      const backgroundMonitor = (async (): Promise<void> => {
+      const monitoredTask = task;
+      const monitor = async (): Promise<void> => {
         // Phase 1272 Step C: the runtime hard timer is armed from the SAME
         // persisted absolute deadline (never a fresh relative duration).
         const hardTimeoutMessage = `Migrated process timed out after ${migratedHardTimeoutMs}ms`;
         let hardTimerWon = false;
         let exitRecord: MigratedExecResultRecord;
         try {
-          const remainingMs = Math.max(0, task.migratedDeadlineMs! - Date.now());
+          const remainingMs = Math.max(0, monitoredTask.migratedDeadlineMs! - Date.now());
           const hardTimeout = new Promise<never>((_, reject) => {
             const timer = setTimeout(() => {
               hardTimerWon = true;
@@ -774,7 +811,7 @@ export function createAsyncExecWrapper(
           const result = await Promise.race([resolvedHandle.promise, hardTimeout]);
           exitRecord = {
             version: 1,
-            taskId: task.id,
+            taskId: monitoredTask.id,
             completedAt: new Date().toISOString(),
             classification: 'success',
             exitCode: result.exitCode,
@@ -784,7 +821,7 @@ export function createAsyncExecWrapper(
           // Deadline race classification must not trust a single closure
           // boolean: L1's own deadline timer can win the race and reject
           // resolvedHandle.promise first, leaving hardTimerWon false.
-          const deadlineExceeded = hardTimerWon || Date.now() >= task.migratedDeadlineMs!;
+          const deadlineExceeded = hardTimerWon || Date.now() >= monitoredTask.migratedDeadlineMs!;
           const processError = monitorErr instanceof ProcessExecError ? monitorErr : undefined;
           let cleanupSuffix = '';
           let termination: MigratedExecTerminationRecord | undefined;
@@ -793,7 +830,7 @@ export function createAsyncExecWrapper(
           if (deadlineExceeded) {
             const outcome = await resolvedHandle.terminate('timeout');
             emitMigratedExecTermination(auditWriter, {
-              taskId: task.id,
+              taskId: monitoredTask.id,
               context: 'hard_timeout',
               identityCols: [
                 `leader_pid=${identity.leaderPid}`,
@@ -816,7 +853,7 @@ export function createAsyncExecWrapper(
                 : ` [execution cleanup: indeterminate (${outcome.reason})]`;
             auditWriter.write(
               TASK_AUDIT_EVENTS.TASK_MIGRATED_TIMED_OUT,
-              `taskId=${task.id}`,
+              `taskId=${monitoredTask.id}`,
               `pid=${identity.leaderPid}`,
             );
           } else if (processError?.termination !== undefined) {
@@ -825,7 +862,7 @@ export function createAsyncExecWrapper(
             termination = toTerminationRecord(fact);
             evidence = fact.evidence ?? processError?.evidence;
             emitMigratedExecTermination(auditWriter, {
-              taskId: task.id,
+              taskId: monitoredTask.id,
               context: 'pre_deadline_termination',
               identityCols: [
                 `leader_pid=${identity.leaderPid}`,
@@ -855,7 +892,7 @@ export function createAsyncExecWrapper(
                     ? 'nonzero_exit' : 'error';
           exitRecord = {
             version: 1,
-            taskId: task.id,
+            taskId: monitoredTask.id,
             completedAt: new Date().toISOString(),
             classification,
             exitCode: processError?.exitCode ?? null,
@@ -873,7 +910,7 @@ export function createAsyncExecWrapper(
         if (!writeExitRecord(exitRecord)) return;
         try {
           await executeToolTask(
-            task,
+            monitoredTask,
             () => Promise.resolve({ success: true, content: '' }),
             new AbortController().signal,
             {
@@ -884,8 +921,8 @@ export function createAsyncExecWrapper(
           );
         } catch (execErr) {
           emitHandlerFailed(auditWriter, {
-            fullTaskId: task.id as FullTaskId,
-            shortTaskId: taskShortId(task),
+            fullTaskId: monitoredTask.id as FullTaskId,
+            shortTaskId: taskShortId(monitoredTask),
             context: 'async_exec_wrapper_monitor',
             error: formatErr(execErr),
           });
@@ -898,9 +935,11 @@ export function createAsyncExecWrapper(
           fullTaskId: fullId,
           taskKind: 'exec_migrated',
         });
-      })();
+      };
+      const backgroundMonitor = deps.holdBackground
+        ? deps.holdBackground(String(task.id), monitor) : monitor();
 
-      // Fire-and-forget: do not await the background chain in the caller path.
+      // The ATS owner tracks this background obligation through shutdown.
       backgroundMonitor.catch((err) => {
         emitHandlerFailed(auditWriter, {
           fullTaskId: task!.id as FullTaskId,

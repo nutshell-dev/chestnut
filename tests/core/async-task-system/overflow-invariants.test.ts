@@ -236,7 +236,8 @@ describe('pending queue overflow motion notify', () => {
     expect(envelope).toMatchObject({ terminal: 'failed', disposition: 'rejected' });
     expect(envelope.result.error).toContain('pending queue overflow');
     const packetsDir = path.join(baseDir, 'tasks', 'queues', 'results', 'delivery-packets');
-    expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1);
+    await system.initialize();
+    await vi.waitFor(() => expect(fs.readdirSync(packetsDir).filter(name => !name.startsWith('candidates'))).toHaveLength(1));
   });
 });
 

@@ -40,7 +40,7 @@ interface MemorySystemOptions {
   /** phase 1031: random-dream factory DI seam — tests inject mock, production defaults to real runRandomDream */
   runRandomDream?: (opts: RandomDreamOptions) => Promise<void>;
   /** Phase 2296 Step J: ATS completion + SubAgent log owner capabilities. */
-  completionGate?: RandomDreamCompletionGate;
+  completionGate: RandomDreamCompletionGate;
 }
 
 export class MemorySystem {

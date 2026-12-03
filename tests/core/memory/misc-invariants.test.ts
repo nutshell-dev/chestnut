@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 /**
  * misc invariants — mechanical merge of the following source files
  * (no assertion logic changed):
@@ -156,7 +157,7 @@ describe('random-dream-pulse-audit', () => {
     it('default behavior: pulseAuditEnabled=false → 0 RANDOM_DREAM_PULSE audit', async () => {
       const motionFs = makeMotionFs();
       const audit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
-      const promise = waitForTaskResult(motionFs as any, 't1', 100, 10, audit, false);
+      const promise = waitForTaskResult(fixtureCompletionGate(motionFs as never), 't1', 100, 10, audit, false);
       await vi.advanceTimersByTimeAsync(200);
       // promise resolves to timed_out on deadline; no need to await
       const pulseCalls = audit.write.mock.calls.filter((c: any[]) =>
@@ -169,7 +170,7 @@ describe('random-dream-pulse-audit', () => {
     it('pulseAuditEnabled=true → emits RANDOM_DREAM_PULSE per poll', async () => {
       const motionFs = makeMotionFs(2); // 2 false → 2 pulses, then true on 3rd check
       const audit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
-      const promise = waitForTaskResult(motionFs as any, 't2', 100, 10, audit, true);
+      const promise = waitForTaskResult(fixtureCompletionGate(motionFs as never), 't2', 100, 10, audit, true);
       await vi.advanceTimersByTimeAsync(100);
       const result = await promise;
       expect(result).toEqual({ kind: 'completed', content: 'log-content' });
@@ -187,8 +188,9 @@ describe('random-dream-pulse-audit', () => {
     it('pulseIntervalMs default 30_000 when opts undefined', async () => {
       const motionFs = makeMotionFs();
       const audit = { write: vi.fn() , preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s)};
-      const promise = waitForTaskResult(motionFs as any, 't3', 200_000, undefined, audit, true);
-      // Synchronous part of waitForTaskResult runs first while-loop iteration
+      const promise = waitForTaskResult(fixtureCompletionGate(motionFs as never), 't3', 200_000, undefined, audit, true);
+      await vi.advanceTimersByTimeAsync(0);
+      // Owner query completes before the first pulse.
       // (existsSync=false → audit pulse=0 → setTimeout 30_000).
       expect(audit.write).toHaveBeenCalledTimes(1);
 
@@ -556,7 +558,7 @@ describe('random-dream-phase926', () => {
         });
         const audit = makeMockAudit();
 
-        await expect(waitForTaskResult(motionFs, 'task-1', 100, 10, audit, false)).rejects.toThrow('EACCES');
+        await expect(waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-1', 100, 10, audit, false)).rejects.toThrow('EACCES');
       });
 
       it('propagates EACCES when reading result.txt after log TOCTOU miss', async () => {
@@ -567,7 +569,7 @@ describe('random-dream-phase926', () => {
         });
         const audit = makeMockAudit();
 
-        await expect(waitForTaskResult(motionFs, 'task-2', 100, 10, audit, false)).rejects.toThrow('EACCES');
+        await expect(waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-2', 100, 10, audit, false)).rejects.toThrow('EACCES');
       });
 
       it('tolerates ENOENT on log read and falls back to result.txt', async () => {
@@ -583,7 +585,7 @@ describe('random-dream-phase926', () => {
         // causes a poll-loop retry. With a 10ms pulse and 100ms timeout it may or
         // may not return before deadline depending on timing. We run it once with a
         // tiny timeout and assert it does not throw EACCES/ propogate immediately.
-        const result = await waitForTaskResult(motionFs, 'task-3', 15, 5, audit, false);
+        const result = await waitForTaskResult(fixtureCompletionGate(motionFs as never), 'task-3', 15, 5, audit, false);
         // Either timed_out or the fallback — never throw.
         expect(result.kind === 'timed_out'
           || (result.kind === 'completed' && result.content === 'fallback txt')).toBe(true);

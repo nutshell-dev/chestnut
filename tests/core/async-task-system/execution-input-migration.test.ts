@@ -32,8 +32,9 @@ import {
 } from '../../helpers/task-system.js';
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 
+const systems: AsyncTaskSystem[] = [];
 const roots: string[] = [];
-afterEach(() => { while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true }); });
+afterEach(async () => { for (const system of systems.splice(0)) await system.requestShutdown().completion; while (roots.length > 0) rmSync(roots.pop()!, { recursive: true, force: true }); });
 
 function audit(): AuditLog {
   return { write: vi.fn(), preview: String, message: String, summary: String };
@@ -58,13 +59,22 @@ function prepared(executorPayload?: unknown): PreparedSubagentSchedule {
   };
 }
 
-function legacySystem(root: string, fs: NodeFileSystem): AsyncTaskSystem {
-  return new AsyncTaskSystem(root, fs, {
+async function legacySystem(root: string, fs: NodeFileSystem): Promise<AsyncTaskSystem> {
+  const system = new AsyncTaskSystem(root, fs, {
     auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
     fsFactory: () => fs,
     execution: { start: vi.fn(), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },
     deliverySink: { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
   });
+  await system.initialize();
+  systems.push(system);
+  return system;
+}
+
+async function seedPrepared(root: string, fs: NodeFileSystem, item: PreparedSubagentSchedule) {
+  const writer = await legacySystem(root, fs);
+  try { return await writer.schedulePrepared('subagent', item); }
+  finally { await writer.requestShutdown().completion; }
 }
 
 function taskFrom(preparation: PreparedSubagentSchedule): SubAgentTask {
@@ -107,9 +117,11 @@ describe('Phase 2248 F execution input migration', () => {
     });
     const item = prepared();
 
+    systems.push(system);
+    await system.initialize();
     await expect(system.schedule('subagent', item.payload)).rejects.toThrow(/prepared executionInput/);
     expect(prepareLegacyInput).not.toHaveBeenCalled();
-    expect(await fs.exists('tasks/queues/pending')).toBe(false);
+    expect(await fs.list('tasks/queues/pending')).toEqual([]);
     await system.shutdown(1);
   });
 
@@ -127,9 +139,9 @@ describe('Phase 2248 F execution input migration', () => {
 
   it('sidecar commit preserves original task bytes, claim bytes and prepared replay', async () => {
     const { root, fs } = await fixture();
-    const system = legacySystem(root, fs);
+    const system = await legacySystem(root, fs);
     const preparation = prepared();
-    expect(await system.schedulePrepared('subagent', preparation)).toEqual({ taskId: preparation.id, disposition: 'created' });
+    expect(await seedPrepared(root, fs, preparation)).toEqual({ taskId: preparation.id, disposition: 'created' });
     const taskPath = `tasks/queues/pending/${preparation.id}.json`;
     const claimPath = `tasks/queues/claims/${preparation.id}.json`;
     const taskBefore = await fs.read(taskPath);
@@ -166,8 +178,8 @@ describe('Phase 2248 F execution input migration', () => {
       prepareLegacyInput,
       deliverySink: { deliver: vi.fn() },
     });
-    await system.schedulePrepared('subagent', ordinary);
-    await system.schedulePrepared('subagent', specialized);
+    await seedPrepared(root, fs, ordinary);
+    await seedPrepared(root, fs, specialized);
     await system.initialize();
 
     expect(prepareLegacyInput).toHaveBeenCalledTimes(1);
@@ -198,9 +210,9 @@ describe('Phase 2248 F execution input migration', () => {
       deliverySink: { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
       createWatcher: createMockWatcherFactory(fs).factory,
     });
-    await system.schedulePrepared('subagent', invalid);
-    await system.schedulePrepared('subagent', ordinary);
-    await system.schedulePrepared('subagent', specialized);
+    await seedPrepared(root, fs, invalid);
+    await seedPrepared(root, fs, ordinary);
+    await seedPrepared(root, fs, specialized);
 
     await expect(system.initialize()).resolves.toBeUndefined();
 
@@ -237,7 +249,7 @@ describe('Phase 2248 F execution input migration', () => {
       createWatcher: createMockWatcherFactory(fs).factory,
     });
     const preparation = prepared(legacyShadowPayload());
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     const pendingPath = `tasks/queues/pending/${preparation.id}.json`;
     const runningPath = `tasks/queues/running/${preparation.id}.json`;
     const claimPath = `tasks/queues/claims/${preparation.id}.json`;
@@ -304,7 +316,7 @@ describe('Phase 2248 F execution input migration', () => {
       deliverySink: { deliver: vi.fn(async () => ({ kind: 'delivered' as const })) },
     });
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     const pendingPath = `tasks/queues/pending/${preparation.id}.json`;
     const runningPath = `tasks/queues/running/${preparation.id}.json`;
     const claimPath = `tasks/queues/claims/${preparation.id}.json`;
@@ -351,7 +363,7 @@ describe('Phase 2248 F execution input migration', () => {
       deliverySink: { deliver }, createWatcher: createMockWatcherFactory(fs).factory,
     });
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     await system.initialize();
     await system.startDispatch();
     await vi.waitFor(() => expect(execution.start).toHaveBeenCalledTimes(1));
@@ -379,9 +391,9 @@ describe('Phase 2248 F execution input migration', () => {
 
   it('source hash changes fail explicitly before no-replace publication', async () => {
     const { root, fs } = await fixture();
-    const system = legacySystem(root, fs);
+    const system = await legacySystem(root, fs);
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     const store = createExecutionInputStore(fs);
     const [input] = await store.listUnpreparedInputs();
     const taskPath = `tasks/queues/pending/${preparation.id}.json`;
@@ -396,9 +408,9 @@ describe('Phase 2248 F execution input migration', () => {
 
   it('conflicting commit retains both pieces of evidence and never replaces the winner', async () => {
     const { root, fs } = await fixture();
-    const system = legacySystem(root, fs);
+    const system = await legacySystem(root, fs);
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     const store = createExecutionInputStore(fs);
     const [input] = await store.listUnpreparedInputs();
     const request = { taskId: preparation.id, sourceHash: input.sourceHash, migrationSource: 'test' };
@@ -425,9 +437,9 @@ describe('Phase 2248 F execution input migration', () => {
 
   it('active execution rejects migration even with a matching source hash', async () => {
     const { root, fs } = await fixture();
-    const system = legacySystem(root, fs);
+    const system = await legacySystem(root, fs);
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     const store = createExecutionInputStore(fs);
     const [input] = await store.listUnpreparedInputs();
     await fs.move(`tasks/queues/pending/${preparation.id}.json`, `tasks/queues/running/${preparation.id}.json`);
@@ -456,7 +468,7 @@ describe('Phase 2248 F execution input migration', () => {
       createWatcher: createMockWatcherFactory(fs).factory,
     });
     const preparation = prepared();
-    await system.schedulePrepared('subagent', preparation);
+    await seedPrepared(root, fs, preparation);
     await system.initialize();
     const sidecarPath = `tasks/queues/results/${preparation.id}/${EXECUTION_INPUT_FILE}`;
     const winnerBefore = await fs.read(sidecarPath);

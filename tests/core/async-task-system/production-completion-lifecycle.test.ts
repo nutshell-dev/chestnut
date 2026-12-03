@@ -19,6 +19,8 @@ import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_RESULTS_DIR } from '../../../src/core/async-task-system/dirs.js';
+import { barrier } from '../../helpers/ats-lifecycle-fixture.js';
+import { makeExecContext } from '../../helpers/exec-context.js';
 import { readQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 
 function makeAudit(): AuditLog {
@@ -35,6 +37,7 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
   let clawDir: string;
   let nodeFs: NodeFileSystem;
   let processorRuns: number;
+  const systems: AsyncTaskSystem[] = [];
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-production-lifecycle-');
@@ -45,6 +48,8 @@ describe('Phase 2296 Step R1: production completion lifecycle', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const system of systems.splice(0)) await system.requestShutdown().completion;
     await cleanupTempDir(tmpDir);
   });
 
@@ -66,6 +71,7 @@ function makeSystem(): AsyncTaskSystem {
       processorRuns += 1;
       return { content: 'processed final result', isError: false, metadata: { k: 'v' } };
     });
+    systems.push(system);
     return system;
   }
 
@@ -80,6 +86,36 @@ function makeSystem(): AsyncTaskSystem {
     } as never);
     return String(shortId);
   }
+
+  it('rejects schedule, prepared schedule and exec until initialization has actually settled', async () => {
+    const system = makeSystem();
+    const entered = barrier(); const release = barrier();
+    const ensure = nodeFs.ensureDir.bind(nodeFs);
+    vi.spyOn(nodeFs, 'ensureDir').mockImplementation(async dir => {
+      if (dir === 'tasks/queues/running') { entered.resolve(); await release.promise; }
+      return ensure(dir);
+    });
+    const execute = vi.fn();
+    const wrapper = system.createAsyncExecWrapper({ execWithHandle: execute });
+    const checkRejected = async () => {
+      await expect(schedule(system)).rejects.toThrow('initialization is not complete');
+      await expect(system.schedulePrepared('subagent', { id: '550e8401-e29b-41d4-a716-446655440999' as never,
+        createdAt: new Date().toISOString(), payload: { kind: 'subagent', intent: 'blocked', parentClawId: 'motion', timeoutMs: 1000 } }))
+        .rejects.toThrow('initialization is not complete');
+      await expect(system.startDispatch()).rejects.toThrow('initialization is not complete');
+      await expect(wrapper.execute({ command: 'must not run' }, makeExecContext({ fs: nodeFs, clawDir })))
+        .rejects.toThrow('initialization is not complete');
+      expect(execute).not.toHaveBeenCalled();
+      expect(processorRuns).toBe(0);
+    };
+    await checkRejected();
+    const initialization = system.initialize();
+    await entered.promise;
+    try { await checkRejected(); } finally { release.resolve(); }
+    await initialization;
+    expect(await nodeFs.list('tasks/queues/pending')).toEqual([]);
+    expect(await schedule(system)).toBeTruthy();
+  });
 
   it('schedules, dispatches, commits v2, prepares a packet and does not re-run after restart', async () => {
     const first = makeSystem();
@@ -122,7 +158,7 @@ function makeSystem(): AsyncTaskSystem {
     expect(view.deliveryState).toBe('submitted');
     expect(view.resultState).toBe('completed');
 
-    await first.shutdown(5_000).catch(() => undefined);
+    await first.requestShutdown().completion;
 
     const second = makeSystem();
     await second.initialize();
@@ -130,8 +166,7 @@ function makeSystem(): AsyncTaskSystem {
     await waitFor(async () => (await queryTaskCompletion(nodeFs, fullId)).deliveryState === 'submitted');
     expect(processorRuns).toBe(1);
     expect((await queryTaskCompletion(nodeFs, fullId)).queueState).toBe('done');
-    await second.shutdown(5_000).catch(() => undefined);
-    void vi;
+    await second.requestShutdown().completion;
   });
 
   it('advances a saved v2 completion whose task file is still running without re-running the processor', async () => {
@@ -144,7 +179,7 @@ function makeSystem(): AsyncTaskSystem {
     const fullId = fs.readdirSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR))
       .find(name => name.endsWith('.json'))!.replace(/\.json$/, '');
     expect(processorRuns).toBe(1);
-    await first.shutdown(5_000).catch(() => undefined);
+    await first.requestShutdown().completion;
 
     // Simulate the crash window after the v2 envelope is durable but before the
     // lifecycle move: the task file is back in running, the record stays.
@@ -160,6 +195,6 @@ function makeSystem(): AsyncTaskSystem {
     await waitFor(() => fs.existsSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)));
     expect(processorRuns).toBe(1);
     expect((await queryTaskCompletion(nodeFs, fullId)).queueState).toBe('done');
-    await second.shutdown(5_000).catch(() => undefined);
+    await second.requestShutdown().completion;
   });
 });

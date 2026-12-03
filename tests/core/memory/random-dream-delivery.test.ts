@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 /**
  * Phase 1159 Step D — Random Dream durable completion delivery state machine
  *
@@ -64,6 +65,7 @@ function makeOpts(chestnutRoot: string, motionDir: string, notifyMotion?: Random
     prepareSubagentInput: prepareRandomDreamInputFixture,
     fs: fileSystem,
     motionFs: new NodeFileSystem({ baseDir: motionDir }),
+    get completionGate() { return fixtureCompletionGate(this.motionFs); },
     audit: mockAudit as any,
     notifyMotion: notifyMotion ?? vi.fn().mockResolvedValue(undefined),
   };

@@ -57,7 +57,7 @@ describe('derive from fs (phase 284 Step A)', () => {
       }),
       read: vi.fn().mockImplementation((path: string) => {
         const content = files.get(path);
-        if (content === undefined) return Promise.reject(new Error('ENOENT'));
+        if (content === undefined) return Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }));
         return Promise.resolve(content);
       }),
       writeAtomic: vi.fn().mockImplementation((path: string, content: string) => {

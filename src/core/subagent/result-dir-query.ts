@@ -147,12 +147,15 @@ export type SubagentLogRead =
  */
 export async function readSubagentLog(
   fs: FileSystem,
-  location: SubagentExecutionLocation,
+  location: SubagentExecutionQuery,
 ): Promise<SubagentLogRead> {
   // Validate the owner's execution identity/location before reading its log.
   const observed = await querySubagentExecution(fs, location);
-  if (observed.kind === 'not_found') return { kind: 'absent' };
-  const queryAttemptId = (location as SubagentExecutionQuery).attemptId;
+  const queryAttemptId = location.attemptId;
+  if (observed.kind === 'not_found') {
+    return queryAttemptId === undefined ? { kind: 'absent' }
+      : { kind: 'unknown', evidence: JSON.stringify({ kind: 'attempt_execution_missing', location }) };
+  }
   if (observed.kind === 'corrupt') {
     return { kind: 'unknown', evidence: JSON.stringify({ kind: 'execution_corrupt', path: observed.path, reason: observed.reason }) };
   }

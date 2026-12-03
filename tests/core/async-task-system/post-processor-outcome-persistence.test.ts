@@ -2343,7 +2343,7 @@ describe('Phase 2296 Step C: v2 authority is a separate codec from v1', () => {
       isError: false,
       metadata: { k: 'v' },
     });
-    await expect(readTaskCompletionRecord(mem, taskId)).rejects.toBeInstanceOf(ProcessedResultUnsupportedVersionError);
+    expect(await readTaskCompletionRecord(mem, taskId)).toBeUndefined();
     expect(mem.files.get(path)).toBe(legacyBytes);
   });
 });

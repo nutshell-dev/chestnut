@@ -155,6 +155,7 @@ export type ExecutionContextNoticeInbox = Pick<InboxWriter, 'write'>;
  */
 export interface TaskDeliveryDriverLifecycle {
   initialize(): Promise<void>;
+  wake?(): void;
   requestStop(): void;
   observe(): {
     readonly active: number;
@@ -240,10 +241,7 @@ export interface AsyncTaskSystemOptions {
    * hook 是通知语义——异常经 audit 留证，不影响任务状态）。
    */
   onWaitScheduled?: (fact: LLMWaitFact) => void;
-  /** Phase 2296 Step E: optional delivery driver lifecycle (wired at activation). */
-  deliveryDriver?: TaskDeliveryDriverLifecycle;
-  /** Phase 2296 Step H: opt-in v2 commit for ATS-generated terminal dispositions. */
-  terminalCompletion?: TaskTerminalCompletionPort;
+
 }
 
 

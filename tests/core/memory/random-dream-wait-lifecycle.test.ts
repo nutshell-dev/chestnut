@@ -1,3 +1,4 @@
+import { fixtureCompletionGate } from './completion-gate-fixture.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { waitForTaskResult } from '../../../src/core/memory/random-dream.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
@@ -29,8 +30,9 @@ describe('waitForTaskResult resource lifecycle', () => {
     const timerBaseline = vi.getTimerCount();
 
     const waiting = waitForTaskResult(
-      motionFs as never, 'task-1', 10_000, 30_000, makeMockAudit(), false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 10_000, 30_000, makeMockAudit(), false, controller.signal,
     );
+    await vi.advanceTimersByTimeAsync(0);
     expect(activeListeners()).toBe(1);
     expect(vi.getTimerCount()).toBe(timerBaseline + 1);
 
@@ -53,7 +55,7 @@ describe('waitForTaskResult resource lifecycle', () => {
     const timerBaseline = vi.getTimerCount();
 
     const waiting = waitForTaskResult(
-      motionFs as never, 'task-1', 1000, 10, makeMockAudit(), false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 1000, 10, makeMockAudit(), false, controller.signal,
     );
     await vi.advanceTimersByTimeAsync(10);
     expect(activeListeners()).toBe(1);
@@ -73,7 +75,7 @@ describe('waitForTaskResult resource lifecycle', () => {
     let settled = false;
 
     const waiting = waitForTaskResult(
-      motionFs as never, 'task-1', 25, 100, makeMockAudit(), false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 25, 100, makeMockAudit(), false, controller.signal,
     );
     void waiting.then(() => { settled = true; });
     await vi.advanceTimersByTimeAsync(24);
@@ -97,7 +99,7 @@ describe('waitForTaskResult resource lifecycle', () => {
     const timerBaseline = vi.getTimerCount();
 
     const waiting = waitForTaskResult(
-      motionFs as never, 'task-1', 1000, 10, makeMockAudit(), false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 1000, 10, makeMockAudit(), false, controller.signal,
     );
     const rejection = expect(waiting).rejects.toBe(error);
     await vi.advanceTimersByTimeAsync(10);
@@ -119,7 +121,7 @@ describe('waitForTaskResult resource lifecycle', () => {
     const timerBaseline = vi.getTimerCount();
 
     const waiting = waitForTaskResult(
-      motionFs as never, 'task-1', 1000, 100, audit, false, controller.signal,
+      fixtureCompletionGate(motionFs as never), 'task-1', 1000, 100, audit, false, controller.signal,
     );
     controller.abort(new Error('stop'));
 
@@ -135,7 +137,7 @@ describe('waitForTaskResult resource lifecycle', () => {
     const timerBaseline = vi.getTimerCount();
 
     const outcome = await waitForTaskResult(
-      { existsSync: vi.fn(() => false) } as never,
+      fixtureCompletionGate({ existsSync: vi.fn(() => false) } as never),
       'task-1', 1000, 100, makeMockAudit(), false, controller.signal,
     );
 

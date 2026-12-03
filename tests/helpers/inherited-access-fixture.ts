@@ -302,7 +302,7 @@ export class InheritedAccessFixture {
     });
   }
 
-  static async create(options: { motion?: boolean; ordinary?: boolean } = {}): Promise<InheritedAccessFixture> {
+  static async create(options: { motion?: boolean; ordinary?: boolean; memory?: boolean } = {}): Promise<InheritedAccessFixture> {
     const workspace = await createTrackedTempDir('phase2284-inherited-access-');
     const fixture = new InheritedAccessFixture(workspace);
     try {
@@ -319,7 +319,7 @@ export class InheritedAccessFixture {
     }
   }
 
-  private async initialize(options: { motion?: boolean; ordinary?: boolean }): Promise<void> {
+  private async initialize(options: { motion?: boolean; ordinary?: boolean; memory?: boolean }): Promise<void> {
     vi.stubEnv('CHESTNUT_ROOT', this.workspace);
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('CHESTNUT_PHASE2284_FIXED_API_KEY', 'offline-fixed-key');
@@ -362,6 +362,11 @@ export class InheritedAccessFixture {
     globalConfig.default_max_steps = 12;
     globalConfig.tool_timeout_ms = 5_000;
     globalConfig.motion.max_concurrent_tasks = 1;
+    if (options.memory) {
+      globalConfig.cron.enabled = true;
+      // Construct the real Memory owner, but do not run unrelated periodic jobs.
+      for (const job of Object.values(globalConfig.cron.jobs)) job.enabled = false;
+    }
 
     if (options.motion !== false) {
       const instances = await assemble({

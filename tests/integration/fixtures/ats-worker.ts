@@ -2,9 +2,9 @@
  * Phase 2296 Step L worker: production ATS completion/delivery code in a fresh
  * Node process, driven by one JSON job file argument.
  *
- * The worker never executes a tool, subagent callback or post-processor. Its
- * only writes are the production completion commit, packet publication, driver
- * attempts/submission and the recovery reads under test.
+ * The production action uses the real ATS with a controllable external execution
+ * port and real post-processor; counters survive abrupt worker exits. Other
+ * actions remain focused persistence/delivery component probes.
  */
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
@@ -25,10 +25,15 @@ import {
   readDeliverySubmission,
 } from '../../../src/core/async-task-system/delivery-attempt-store.js';
 import { readDeliveryResultReference } from '../../../src/core/async-task-system/delivery-message.js';
+import { createAsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
+import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
+import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 
 interface Job {
-  readonly action: 'commit' | 'deliver' | 'verify';
+  readonly action: 'commit' | 'deliver' | 'verify' | 'production';
+  readonly crash?: 'before_move' | 'after_move';
   readonly clawDir: string;
   readonly task: ToolTask | SubAgentTask;
   readonly content: string;
@@ -141,9 +146,68 @@ async function verify(fs: FileSystem): Promise<Record<string, unknown>> {
   };
 }
 
+async function production(inner: NodeFileSystem): Promise<Record<string, unknown>> {
+  const counterPath = path.join(job.clawDir, 'execution-probe.json');
+  const increment = (key: 'executions' | 'processors') => {
+    const counters = JSON.parse(fsSync.readFileSync(counterPath, 'utf8'));
+    counters[key]++;
+    fsSync.writeFileSync(counterPath, JSON.stringify(counters));
+  };
+  const selectedId = path.join(job.clawDir, 'production-task.json');
+  const fs = proxyFs(inner, { move: async (from, to) => {
+    if (to.includes('/done/') && job.crash === 'before_move') {
+      console.log(JSON.stringify({ crash: job.crash }));
+      process.exit(0); // deliberate exit of this test-owned worker at the actual IO boundary
+    }
+    await inner.move(from, to);
+    if (to.includes('/done/') && job.crash === 'after_move') {
+      console.log(JSON.stringify({ crash: job.crash }));
+      process.exit(0);
+    }
+  } });
+  const index = new InMemoryShortIdIndex();
+  const system = createAsyncTaskSystem(job.clawDir, fs, {
+    auditWriter: audit, access: makeTestAgentAccess(), registry: new ToolRegistryImpl(),
+    fsFactory: baseDir => new NodeFileSystem({ baseDir }), shortIdIndex: index,
+    execution: {
+      async start(request) {
+        increment('executions');
+        const identity = { runId: request.runId, resultDir: request.resultDir, attemptId: 'worker-external-attempt' };
+        const outcome = { identity, kind: 'completed' as const, content: job.content, recovery: 'none' as const };
+        return { identity, completion: Promise.resolve(outcome),
+          read: async () => ({ identity, sequence: 1, state: 'settled' as const, outcome }),
+          observe: () => () => undefined,
+          requestStop: async () => ({ accepted: false, persisted: true, durable: true, state: 'settled' as const }) };
+      },
+      async open(query) { return { ...query, kind: 'not_found' as const }; },
+      async resume() { throw new Error('unexpected execution resume'); },
+      async inspectRecoveryReadiness() { return { kind: 'unavailable' as const, reason: 'fixture has no recovery dependency' }; },
+    },
+  });
+  system.addPostProcessor('persistent-count', async input => {
+    increment('processors');
+    return { schema_version: 1, content: input.content, isError: false };
+  });
+  await system.initialize();
+  if (!fsSync.existsSync(selectedId)) {
+    const shortId = await system.schedule('subagent', { kind: 'subagent', parentClawId: 'alice', intent: 'worker',
+      timeoutMs: 10_000, postProcessor: 'persistent-count', executionInput: { schema_version: 1, input: { kind: 'external-fixture' } } });
+    fsSync.writeFileSync(selectedId, JSON.stringify({ id: index.resolve(shortId) }));
+  }
+  const { id } = JSON.parse(fsSync.readFileSync(selectedId, 'utf8'));
+  await system.startDispatch();
+  const deadline = Date.now() + 10_000;
+  while ((await queryTaskCompletion(fs, id)).deliveryState !== 'submitted') {
+    if (Date.now() >= deadline) throw new Error('production task did not reach submitted');
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  await system.shutdown(5_000);
+  return { id, view: await queryTaskCompletion(fs, id), counters: JSON.parse(fsSync.readFileSync(counterPath, 'utf8')) };
+}
+
 try {
   const fs = new NodeFileSystem({ baseDir: job.clawDir });
-  const output = job.action === 'commit'
+  const output = job.action === 'production' ? await production(fs) : job.action === 'commit'
     ? await commit(
       proxyFs(fs, {
         move: async (from, to) => {

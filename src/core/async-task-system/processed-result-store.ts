@@ -99,7 +99,7 @@ function envelopeToDiskJson(result: ProcessedTaskResult): string {
   });
 }
 
-function parseEnvelope(raw: string, taskId: TaskId): ProcessedTaskResult {
+export function parseEnvelope(raw: string, taskId: TaskId): ProcessedTaskResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -403,6 +403,10 @@ export async function readTaskCompletionRecord(
   }
   if (typeof parsed === 'object' && parsed !== null) {
     const version = (parsed as { schema_version?: unknown }).schema_version;
+    if (version === 1) {
+      parseEnvelope(raw, taskId as TaskId); // validate historical bytes; malformed v1 is still unknown
+      return undefined;
+    }
     if (typeof version === 'number' && version !== TASK_COMPLETION_SCHEMA_VERSION) {
       throw new ProcessedResultUnsupportedVersionError(String(taskId), version);
     }

@@ -171,6 +171,23 @@ describe('Phase 2296 Step F: unified producers', () => {
     expect(record?.terminal).toBe('done');
   });
 
+  it('does not retry a successful callback when completion submission throws', async () => {
+    const task = toolTask({ isIdempotent: true, maxRetries: 2 });
+    seed(task);
+    const callback = vi.fn(async () => ({ success: true, content: 'business result' }));
+    const failure = new Error('completion infrastructure failed');
+    const commit = vi.fn(async () => { throw failure; });
+    await expect(executeToolTask(task, callback, new AbortController().signal, {
+      fs: nodeFs, auditWriter: audit, retryBaseDelayMs: 1,
+      moveTaskToDone: vi.fn(), moveTaskToFailed: vi.fn(),
+      unifiedCompletion: { commit },
+    })).rejects.toBe(failure);
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(commit).toHaveBeenCalledTimes(1);
+    expect(commit.mock.calls[0]?.[1]).toEqual({ content: 'business result', isError: false });
+    expect(task.retryCount).toBe(0);
+  });
+
   it('commits an execution-owner failure as failed after execution retries, with the original error', async () => {
     const task = toolTask({ isIdempotent: true, maxRetries: 2, retryCount: 0 });
     seed(task);

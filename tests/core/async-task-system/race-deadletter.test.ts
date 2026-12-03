@@ -292,6 +292,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
 
       mockFs = {
         ensureDir: vi.fn().mockResolvedValue(undefined),
+        read: vi.fn(async () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); }),
+        syncSync: vi.fn(),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
       } as unknown as FileSystem;
@@ -336,7 +338,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
       };
 
       const defers: Array<{ resolve: (v: typeof taskObj) => void }> = [];
-      mockFs.exists = vi.fn().mockResolvedValue(false);
+      mockFs.exists = vi.fn(async file => file === filePath);
       mockFs.move = vi.fn().mockResolvedValue(undefined);
 
       const startSpy = vi.spyOn(system as any, '_startTask').mockResolvedValue(undefined);
@@ -367,6 +369,7 @@ describe('phase 556: race + dead-letter cluster fix', () => {
       await p2;
 
       // 断言：_startTask 只被调用一次（dispatch loop guard 防重）
+      await waitFor(() => startSpy.mock.calls.length === 1);
       expect(startSpy).toHaveBeenCalledTimes(1);
     });
 

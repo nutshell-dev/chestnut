@@ -112,6 +112,12 @@ export interface TaskCompletionCommitterDeps {
 }
 
 export interface TaskCompletionCommitter {
+  /** ATS-internal: caller already owns the shared task mutation queue. */
+  commitTaskCompletionLocked(
+    task: SubAgentTask | ToolTask,
+    finalResult: TaskCompletionResult,
+    options: TaskCompletionCommitOptions,
+  ): Promise<CompletionCommitReceipt>;
   commitTaskCompletion(
     task: SubAgentTask | ToolTask,
     finalResult: TaskCompletionResult,
@@ -170,7 +176,7 @@ function isTerminalDispositionValid(terminal: TaskCompletionTerminal, dispositio
   return disposition === 'returned' ? terminal === 'done' : terminal === 'failed';
 }
 
-function buildRecord(
+export function buildRecord(
   taskId: FullTaskId,
   finalResult: TaskCompletionResult,
   options: TaskCompletionCommitOptions,
@@ -242,7 +248,17 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
   const now = deps.now ?? (() => new Date().toISOString());
 
   return {
-    async commitTaskCompletion(task, finalResult, options) {
+    commitTaskCompletion(task, finalResult, options) {
+      return queue.run(String(task.id), () => commitLocked(task, finalResult, options));
+    },
+    commitTaskCompletionLocked: commitLocked,
+  };
+
+  async function commitLocked(
+    task: SubAgentTask | ToolTask,
+    finalResult: TaskCompletionResult,
+    options: TaskCompletionCommitOptions,
+  ): Promise<CompletionCommitReceipt> {
       const taskId = readFullTaskId(String(task.id));
       if (taskId === undefined) {
         return {
@@ -272,7 +288,7 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
         };
       }
 
-      return queue.run(taskId, async (): Promise<CompletionCommitReceipt> => {
+      {
         const built = buildRecord(taskId, finalResult, options, now());
         if (!built.ok) {
           const located = await locateTask(fs, taskId);
@@ -414,14 +430,14 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
             confirmationPending: true,
           };
         }
-        if (receipt.kind !== 'durable') {
+        if (receipt?.kind !== 'durable') {
           const located = await locateTask(fs, taskId);
           return {
             ...observationOf(located),
             kind: 'pending_confirmation',
             record: candidate,
             stage: 'write_envelope',
-            error: receipt.error ?? new Error(`completion envelope write receipt is ${receipt.kind}`),
+            error: receipt?.error ?? new Error(`completion envelope write receipt is ${receipt?.kind ?? "missing"}`),
             confirmationPending: true,
           };
         }
@@ -442,9 +458,8 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
 
         // 4. Only now advance the lifecycle directory.
         return advance(candidate);
-      });
-    },
-  };
+      }
+  }
 
   async function advance(record: TaskCompletionRecord): Promise<CompletionCommitReceipt> {
     const taskId = record.taskId;

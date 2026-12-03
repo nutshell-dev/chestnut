@@ -3427,6 +3427,66 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
+  it('R1: failed inbox intent keeps abort attached and never detaches or reports background acceptance', async () => {
+    const controlled = makeControlledHandle();
+    const detach = vi.spyOn(controlled.handle, 'detach');
+    const terminate = vi.spyOn(controlled.handle, 'terminate');
+    const parent = new AbortController();
+    let proxySignal: AbortSignal | undefined;
+    let failedIntent = false;
+    const write = nodeFs.writeAtomicSync.bind(nodeFs);
+    vi.spyOn(nodeFs, 'writeAtomicSync').mockImplementation((file, bytes) => {
+      if (file.startsWith(TASKS_QUEUES_RUNNING_DIR) && JSON.parse(bytes).deliveryMode === 'inbox') {
+        failedIntent = true;
+        parent.abort(new Error('abort during unsuccessful migration'));
+        expect(proxySignal?.aborted).toBe(true);
+        throw new Error('inbox intent disk failure');
+      }
+      return write(file, bytes);
+    });
+    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
+      execWithHandle: async (args, ctx) => {
+        proxySignal = ctx.signal;
+        args.onExecutionIdentity?.(controlled.identity);
+        return controlled.handle;
+      } });
+    const result = await tool.execute({ command: 'controlled' }, makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: parent.signal }));
+    expect(failedIntent).toBe(true);
+    expect(result.success).toBe(false);
+    expect(result.content).toContain('Failed to persist background delivery intent');
+    expect(detach).not.toHaveBeenCalled();
+    expect(terminate).toHaveBeenCalledTimes(1);
+    const ids = (await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR))).filter(id => id.length === 36);
+    const record = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, ids[0], 'result-envelope.json'), 'utf8'));
+    expect(record.delivery).toBe('foreground');
+  });
+
+  it('R1: background acceptance detaches only after durable inbox intent and shutdown observes the monitor', async () => {
+    const controlled = makeControlledHandle();
+    const originalDetach = controlled.handle.detach;
+    let fullId: string | undefined;
+    vi.spyOn(controlled.handle, 'detach').mockImplementation(() => {
+      const rows = nodeFs.listSync(TASKS_QUEUES_RUNNING_DIR);
+      expect(rows).toHaveLength(1);
+      const task = JSON.parse(nodeFs.readSync(rows[0].path));
+      expect(task.deliveryMode).toBe('inbox');
+      fullId = task.id;
+      originalDetach();
+    });
+    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
+      execWithHandle: async args => { args.onExecutionIdentity?.(controlled.identity); return controlled.handle; } });
+    const accepted = await tool.execute({ command: 'controlled' }, makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }));
+    expect(accepted.success).toBe(true);
+    expect(fullId).toBeDefined();
+    const shutdown = system.requestShutdown();
+    expect(shutdown.snapshot().pending).toContain(fullId);
+    expect(shutdown.snapshot().work).toBe('active');
+    controlled.resolve({ output: 'exact body', stdout: 'exact body', stderr: '', exitCode: 0 });
+    expect((await shutdown.completion).work).toBe('quiesced');
+    const record = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId!, 'result-envelope.json'), 'utf8'));
+    expect(record).toMatchObject({ terminal: 'done', disposition: 'returned', delivery: 'inbox' });
+  });
+
   it('creates result.txt at identity checkpoint and persists replayed early output exactly once', async () => {
     const controlled = makeControlledHandle('early-before-subscription\n');
     let checkpointObserved = false;
@@ -3683,7 +3743,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
   });
 
-  it('persists abort classification and termination evidence before moving to failed', async () => {
+  it('persists command abort as a returned tool call, with abort evidence retained', async () => {
     const controlled = makeControlledHandle();
     const controller = new AbortController();
     const tool = system.createAsyncExecWrapper({
@@ -3717,7 +3777,10 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
       evidence: { version: 1, atMs: expect.any(Number), facts: [{ source: 'controlled-handle' }] },
     });
     expect(typeof exitRecord.termination.completedAt).toBe('string');
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(true);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
+    const completion = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result-envelope.json'), 'utf8'));
+    expect(completion).toMatchObject({ terminal: 'done', disposition: 'returned', delivery: 'foreground',
+      result: { is_error: true, metadata: { classification: 'abort', termination: { status: 'gone' } } } });
+    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
+    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(true);
   });
 });
