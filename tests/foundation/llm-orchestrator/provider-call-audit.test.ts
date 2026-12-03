@@ -37,7 +37,6 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { StreamEvent, StreamLog } from '../../../src/foundation/stream/index.js';
 import { providerStatesOf, replaceProviderStates } from './test-internals.js';
 import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
-import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -237,10 +236,6 @@ function selectionRows(rows: AuditRecord[], invocationId: string) {
     .map(r => colMap(r));
 }
 
-function replaySelectionFromDisk(rows: AuditRecord[]) {
-  return InvocationSelectionLedger.replay(rows.map(row => ({ type: row.type, ...colMap(row) })));
-}
-
 /** 最近一次 invocation 的关联键（started 事件顺序即调用顺序）。 */
 function lastInvocationId(rows: AuditRecord[]): string {
   const started = rows.filter(r => r.type === 'llm_call_invocation_started');
@@ -349,7 +344,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     expect(observations.every(fact => fact.invocationId === inv && fact.attemptId === providerAttemptId)).toBe(true);
   });
 
-  it('keeps retry request facts distinct within one invocation and reloads both terminals', async () => {
+  it('keeps retry request facts distinct within one invocation and links the unique selection to success', async () => {
     const dir = await makeDir();
     const h = makeHarness(dir, {
       providers: { observed: retryingObservingProvider('observed') },
@@ -386,14 +381,17 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     expect(observations.every(fact => fact.invocationId === inv)).toBe(true);
     expect(new Set(observations.map(fact => fact.attemptId)).size).toBe(2);
 
-    const replay = replaySelectionFromDisk(rows);
-    const invocation = replay.invocations.get(inv);
-    expect(invocation?.status).toBe('selected');
-    expect(invocation?.attempts.get(invocation.selectedAttemptId!)).toMatchObject({
-      provider: 'observed', status: 'selected', requestIds: ['req-retry-1', 'req-retry-2'],
+    const selectedRows = selectionRows(rows, inv);
+    expect(selectedRows).toHaveLength(1);
+    expect(selectedRows[0]).toMatchObject({ outcome: 'selected', provider: 'observed' });
+    expect(selectedRows[0]!.provider_attempt).toMatch(/^.+$/);
+    const matching = attemptRows(rows, inv).filter(row =>
+      row.provider_attempt === selectedRows[0]!.provider_attempt);
+    expect(matching).toHaveLength(1);
+    expect(matching[0]).toMatchObject({
+      provider: 'observed', outcome: 'success',
+      request_ids: JSON.stringify(['req-retry-1', 'req-retry-2']),
     });
-    expect(replay.diagnostics).toEqual([]);
-    expect(replaySelectionFromDisk(rows)).toEqual(replay);
   });
 
   it('keeps fallback request artifact ids distinct within one invocation', async () => {
@@ -430,16 +428,24 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     ]);
 
     const inv = lastInvocationId(rows);
-    const replay = replaySelectionFromDisk(rows);
-    const invocation = replay.invocations.get(inv);
-    expect(invocation?.status).toBe('selected');
-    expect(invocation?.attempts.get(invocation.selectedAttemptId!)).toMatchObject({
-      provider: 'fallback', status: 'selected', requestIds: ['req-fallback'],
+    const selectedRows = selectionRows(rows, inv);
+    expect(selectedRows).toHaveLength(1);
+    expect(selectedRows[0]).toMatchObject({ outcome: 'selected', provider: 'fallback' });
+    expect(selectedRows[0]!.provider_attempt).toMatch(/^.+$/);
+    const selectedAttempts = attemptRows(rows, inv).filter(row =>
+      row.provider_attempt === selectedRows[0]!.provider_attempt);
+    expect(selectedAttempts).toHaveLength(1);
+    expect(selectedAttempts[0]).toMatchObject({
+      provider: 'fallback', outcome: 'success',
+      request_ids: JSON.stringify(['req-fallback']),
     });
-    expect([...invocation!.attempts.values()].find(item => item.provider === 'primary')).toMatchObject({
-      status: 'failed', requestIds: ['req-primary'],
+    const primaryRows = attemptRows(rows, inv).filter(row => row.provider === 'primary');
+    expect(primaryRows).toHaveLength(1);
+    expect(primaryRows[0]).toMatchObject({
+      outcome: 'failure', request_ids: JSON.stringify(['req-primary']),
     });
-    expect(replay.diagnostics).toEqual([]);
+    expect(primaryRows[0]!.provider_attempt).toMatch(/^.+$/);
+    expect(primaryRows[0]!.provider_attempt).not.toBe(selectedRows[0]!.provider_attempt);
   });
 
   it('isolates observer failure while preserving the result, audit facts and CRITICAL signal', async () => {
@@ -632,11 +638,12 @@ describe('provider 调用路径审计（磁盘重建）', () => {
       expect(attempts[i].provider_id).toBe(failures[i].providerId);
     }
 
-    const replay = replaySelectionFromDisk(rows);
-    const invocation = replay.invocations.get(inv);
-    expect(invocation?.status).toBe('exhausted');
-    expect(invocation?.selectedAttemptId).toBeUndefined();
-    expect([...invocation!.attempts.values()].map(item => item.status)).toEqual(['failed', 'failed', 'failed']);
+    const selectionFacts = selectionRows(rows, inv);
+    expect(selectionFacts).toHaveLength(1);
+    expect(selectionFacts[0]).toMatchObject({ outcome: 'exhausted' });
+    expect(selectionFacts.filter(row => row.outcome === 'selected')).toEqual([]);
+    expect(attempts).toHaveLength(3);
+    expect(attempts.map(row => row.outcome)).toEqual(['failure', 'failure', 'failure']);
   });
 
   it('同 endpoint 不同 label：technical identity、label、config revision 关系可重建', async () => {

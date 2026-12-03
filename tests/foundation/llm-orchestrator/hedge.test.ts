@@ -24,7 +24,6 @@ type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementO
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { LLMStreamChunk } from '../../../src/foundation/llm-orchestrator/index.js';
-import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 import { computeDynamicCallTimeoutMs, estimatePromptTokens } from '../../../src/foundation/llm-orchestrator/utils.js';
 import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
@@ -293,16 +292,25 @@ describe('LLMOrchestratorImpl hedge mode (Phase 737)', () => {
     expect(observations.every(fact => fact.measurement === undefined)).toBe(true);
     expect(chunks.at(-1)).toMatchObject({ usage: { inputTokens: 10, outputTokens: 5 } });
 
-    const replay = InvocationSelectionLedger.replay(events);
-    const invocation = replay.invocations.get(started.invocationId);
-    const winner = invocation?.attempts.get(invocation.selectedAttemptId!);
-    expect(winner).toMatchObject({
-      provider: 'fb1', status: 'selected', requestIds: ['hedge-fallback-request'],
-    });
-    expect([...invocation!.attempts.values()].find(item => item.provider === 'primary')).toMatchObject({
-      status: 'failed', requestIds: ['hedge-primary-request'],
-    });
-    expect(replay.diagnostics).toEqual([]);
+    const selections = events.filter(
+      (event): event is Extract<LLMEvent, { type: 'call_selection' }> =>
+        event.type === 'call_selection' && event.invocationId === started.invocationId,
+    );
+    expect(selections).toHaveLength(1);
+    expect(selections[0]).toMatchObject({ outcome: 'selected', provider: 'fb1' });
+    const results = events.filter(
+      (event): event is Extract<LLMEvent, { type: 'call_attempt_result' }> =>
+        event.type === 'call_attempt_result' && event.invocationId === started.invocationId,
+    );
+    expect(results.filter(event => event.provider === 'fb1')).toEqual([
+      expect.objectContaining({ outcome: 'success', requestIds: ['hedge-fallback-request'] }),
+    ]);
+    expect(results.filter(event => event.provider === 'primary')).toEqual([
+      expect.objectContaining({ outcome: 'failure', requestIds: ['hedge-primary-request'] }),
+    ]);
+    expect(selections[0]!.providerAttemptId as string).toMatch(/^.+$/);
+    expect(results.find(event => event.provider === 'fb1')?.providerAttemptId)
+      .toBe(selections[0]!.providerAttemptId);
   });
 
   it('hedge double fail: primary error + all fallbacks fail → throw LLMAllProvidersFailedError', async () => {

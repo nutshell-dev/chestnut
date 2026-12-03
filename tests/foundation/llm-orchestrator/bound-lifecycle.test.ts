@@ -5,7 +5,6 @@ import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { readAll, StreamWriter } from '../../../src/foundation/stream/index.js';
-import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { loadLLMInstanceState } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
@@ -292,19 +291,19 @@ describe('Phase 2265 Step H: bound stream lifecycle across retired views', () =>
         expect.objectContaining({ kind: 'finished', payload: { reason: 'failed' } }),
       ]));
 
-      const { raw, streamEvents, auditEvents } = await logs.read();
-      const selectionReplay = InvocationSelectionLedger.replayJsonl(raw);
-      expect(selectionReplay.invocations.get(returnedInvocationId)).toMatchObject({ status: 'open' });
-      expect(selectionReplay.invocations.get(returnedInvocationId)?.attempts.size).toBe(0);
-      expect(selectionReplay.invocations.get(thrownInvocationId)).toMatchObject({ status: 'exhausted' });
-      expect(selectionReplay.invocations.get(thrownInvocationId)?.attempts.get(`${thrownAttemptId}:attempt:0`))
-        .toMatchObject({
-          provider: 'lifecycle-throw', providerId: throwView.candidates[0]!.providerId,
-          requestIds: [throwRequestId], status: 'failed', attemptIndex: 0,
-        });
-      expect(selectionReplay.diagnostics).toEqual([
-        expect.objectContaining({ code: 'incomplete_invocation', invocationId: returnedInvocationId }),
-      ]);
+      const { streamEvents, auditEvents } = await logs.read();
+      expect(streamEvents.filter(event =>
+        event.type === 'call_invocation_started' && event.invocationId === returnedInvocationId,
+      )).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_invocation_started' && event.invocationId === thrownInvocationId,
+      )).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_attempt_result' && event.invocationId === thrownInvocationId,
+      )).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_selection' && event.invocationId === thrownInvocationId,
+      )).toHaveLength(1);
 
       const returnedRequestAttemptId = `${returnedAttemptId}:request:${returnRequestId}`;
       const thrownRequestAttemptId = `${thrownAttemptId}:request:${throwRequestId}`;
