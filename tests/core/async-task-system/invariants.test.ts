@@ -218,8 +218,9 @@ describe('async-task save invariant (phase 239 Step A)', () => {
       });
 
       expect(taskId).toBeTruthy();
-      expect(writes.length).toBe(1);
-      expect(writes[0].path).toContain(taskId);
+      const taskWrites = writes.filter(entry => !entry.path.endsWith('protocol.json'));
+      expect(taskWrites).toHaveLength(1);
+      expect(taskWrites[0].path).toContain(taskId);
 
       const invariantEvents = events.filter((e) => e[0] === TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED);
       expect(invariantEvents).toHaveLength(0);
@@ -261,7 +262,7 @@ describe('async-task save invariant (phase 239 Step A)', () => {
       });
 
       expect(taskId).toBeTruthy();
-      expect(writes.length).toBe(1);
+      expect(writes.filter(entry => !entry.path.endsWith('protocol.json'))).toHaveLength(1);
 
       const invariantEvents = events.filter((e) => e[0] === TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED);
       expect(invariantEvents.length).toBe(1);

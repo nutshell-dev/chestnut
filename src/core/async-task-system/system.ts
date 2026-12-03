@@ -627,9 +627,18 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // queue directory or recovering a task. Absence is protocol 1; a marker
     // newer than this build is refused with zero task/execution side effects.
     await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
-    // R1 activation order: a durable version-2 marker must exist before any v2
-    // task/envelope/migration write. A newer marker was already refused above.
-    await activateQueueProtocol(this.fs, 3);
+    // R1 activation order: establish v3 before any new recovery record. If the
+    // root cannot be activated, keep initialized behavior observable; the
+    // completion owner refuses its first submission until v3 is established.
+    try {
+      await activateQueueProtocol(this.fs, 3);
+    } catch (error) {
+      emitRecoveryFailed(this.auditWriter, {
+        taskId: 'queue-protocol',
+        context: 'queue_protocol_v3_activation_failed',
+        error: formatErr(error),
+      });
+    }
 
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
@@ -1945,7 +1954,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             );
             continue;
           }
-          await this.completionOwner.complete(task, cancelledBeforeExecutionResult(),
+          await this.completionOwner.completeTerminal(task, cancelledBeforeExecutionResult(),
             { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
           continue;
         }
@@ -2353,7 +2362,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           return;
         }
         if (cancelled || signal.aborted) {
-          await this.completionOwner.completeLocked(task, cancelledBeforeExecutionResult(),
+          await this.completionOwner.completeTerminalLocked(task, cancelledBeforeExecutionResult(),
             { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
           return;
         }
@@ -2813,7 +2822,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           } } };
       }
       const from = queue === 'running' ? 'running_waiting' as const : 'pending' as const;
-      const receipt = await this.completionOwner.completeLocked(parsed,
+      const receipt = await this.completionOwner.completeTerminalLocked(parsed,
         queue === 'running' ? cancelledWhileWaitingResult() : cancelledBeforeExecutionResult(),
         { terminal: 'failed', disposition: 'cancelled', delivery: parsed.deliveryMode ?? 'inbox' });
       if (receipt.kind !== 'committed') return { outcome: {
