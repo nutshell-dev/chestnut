@@ -793,16 +793,6 @@ describe('Builtin Tools', () => {
       expect(result.content).toContain(nodeBinDir);
     });
 
-    it('should not duplicate node bin dir when already in PATH', async () => {
-      // exec.ts 只在 PATH 不含 nodeBinDir 时才添加，已含则原样传递
-      const nodeBinDir = path.dirname(process.execPath);
-      // 统计 PATH 中出现次数：正常情况下不超过出现两次（原始 PATH 可能已含，添加后仍只一份）
-      const result = await execTool.execute({ command: 'echo "$PATH"' }, ctx);
-      expect(result.success).toBe(true);
-      const count = (result.content.split(nodeBinDir).length - 1);
-      expect(count).toBeGreaterThanOrEqual(1); // 至少存在一次
-    });
-
     // phase 1417: exit ≠ 0 是 agent 语义信号、不是工具失败 → success:true + content 头带 [exit N]
     it('exit non-zero with stderr: success:true + content 头带 [exit N] + stderr 原文', async () => {
       const result = await execTool.execute(
