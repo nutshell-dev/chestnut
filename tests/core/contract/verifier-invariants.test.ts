@@ -325,7 +325,7 @@ describe('verifier-job no-workspace-dir invariant (phase 1371 sub-6 count baseli
     return results;
   }
 
-  it('subagent source baseline: ensureDir is only used for resultDir (count = 1)', () => {
+  it('subagent source baseline: explicit ensureDir is limited to resultDir and the watched request dir (count = 2)', () => {
     const files = readSrcFiles('src/core/subagent');
     let ensureDirCount = 0;
 
@@ -335,11 +335,14 @@ describe('verifier-job no-workspace-dir invariant (phase 1371 sub-6 count baseli
       if (matches) ensureDirCount += matches.length;
     }
 
-    // Phase 2248 D: execution records create their parent directories atomically;
-    // agent.ts retains the sole explicit resultDir ensureDir call. Any increase still
-    // requires human review against workspace-dir creation.
-    // (NEW workspace dir ensureDir 已由 ESLint `no-subagent-ensuredir-workspace` 守 phase 402)
-    expect(ensureDirCount).toBe(1);
+    // Phase 2248 D: execution records create their parent directories atomically.
+    // Phase 2302: agent.ts keeps the resultDir ensureDir; the live stop receiver
+    // additionally ensures its watched `execution/attempts/<n>/stop-requests/`
+    // directory exists before registering the watcher. Request, acknowledgement
+    // and conflict writes rely on writeAtomic's parent creation, so no other
+    // explicit ensureDir is needed. Any further increase still requires review
+    // against workspace-dir creation (ESLint `no-subagent-ensuredir-workspace`).
+    expect(ensureDirCount).toBe(2);
   });
 });
 
