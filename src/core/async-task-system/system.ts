@@ -517,6 +517,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       auditWriter: options.auditWriter,
       mutationQueue: this.mutationQueue,
       completion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
+      processing: completionOwner,
       postProcessors: this.postProcessors,
       deliverySink: this.deliverySink,
       ...(options.selfInbox !== undefined ? { selfInbox: options.selfInbox } : {}),
@@ -590,6 +591,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
           },
           deliverySink: this.deliverySink,
           unifiedCompletion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
+          processing: completionOwner,
           // Phase 1933 Step F：等待事实落盘后的进程内通知钩子（装配注入探针调度）
           // Phase 1934 Step D：ATS 同时安排本任务 expiresAt 到期检查（探针时间归 owner）
           onWaitScheduled: (fact) => {
@@ -682,6 +684,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       execution: this.execution,
       isExecutionInputPrepared: taskId => this.executionInputStore.hasPreparedInput(taskId),
       selfInbox: this.options.selfInbox,
+      processing: this.completionOwner,
+      deliverySink: this.deliverySink,
     });
 
     // Recovery requeues unprepared running legacy tasks without executing them.

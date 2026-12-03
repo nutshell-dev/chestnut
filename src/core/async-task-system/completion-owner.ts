@@ -1,7 +1,7 @@
 /** ATS owns completion submission, recoverable pending work and packet publication. */
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import { buildRecord, createTaskCompletionCommitter, type CompletionCommitReceipt, type TaskCompletionCommitOptions } from './completion-commit.js';
 import {
   buildCompletionSubmission,
@@ -31,7 +31,24 @@ export type CompletionOwnership =
   | { readonly kind: 'committed'; readonly record: TaskCompletionRecord }
   | { readonly kind: 'held'; readonly reason: string; readonly evidencePath?: string };
 
-export interface InternalTaskCompletionOwner {
+export type ProcessingAdmission =
+  | { readonly kind: 'run'; readonly token: string }
+  | { readonly kind: 'owned'; readonly state: 'running' | 'pending' | 'committed' }
+  | { readonly kind: 'held'; readonly reason: string };
+
+export interface CompletionProcessingPort {
+  beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission>;
+  finishProcessingDefer(taskId: string, token: string, reason: string): Promise<void>;
+  finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void>;
+  completeProcessing(
+    task: AnyTask,
+    token: string,
+    result: TaskCompletionResult,
+    options: TaskCompletionCommitOptions,
+  ): Promise<CompletionCommitReceipt>;
+}
+
+export interface InternalTaskCompletionOwner extends CompletionProcessingPort {
   complete(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   /** Caller already holds the shared mutation queue; never acquires it again. */
   completeLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
@@ -70,6 +87,10 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   const packets = new Map<string, TaskCompletionRecord>();
   // A failed candidate write must retain its payload, not merely a boolean.
   const unsavedCandidates = new Map<string, unknown[]>();
+  const runningProcessing = new Map<string, string>();
+  const processingTokenByTask = new Map<string, string>();
+  const failedProcessing = new Map<string, string>();
+  let processingStopped = false;
   let recoveryPending = false;
   let retryTail: Promise<void> = Promise.resolve();
 
@@ -226,6 +247,102 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     recoveryPending = incomplete;
   }
 
+  async function listProcessing(taskId: string): Promise<{
+    readonly started: ReadonlyArray<{ token: string; sequence: number; sourceDigest: string; processorName?: string; path: string }>;
+    readonly deferred: ReadonlySet<string>;
+    readonly failed: ReadonlySet<string>;
+  }> {
+    const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-processing`;
+    let entries;
+    try {
+      entries = await fs.list(directory, { includeDirs: false });
+    } catch (error) {
+      if (isFileNotFound(error)) return { started: [], deferred: new Set(), failed: new Set() };
+      throw error;
+    }
+    const started: Array<{ token: string; sequence: number; sourceDigest: string; processorName?: string; path: string }> = [];
+    const deferred = new Set<string>();
+    const failed = new Set<string>();
+    for (const entry of entries) {
+      if (!entry.isFile || entry.name.startsWith('.') || !entry.name.endsWith('.json')) continue;
+      const value = JSON.parse(await fs.read(entry.path)) as Record<string, unknown>;
+      if (value.taskId !== taskId || typeof value.token !== 'string') {
+        throw new Error(`invalid post-processing record ${entry.path}`);
+      }
+      if (entry.name.endsWith('-started.json')) {
+        if (typeof value.sequence !== 'number' || typeof value.sourceDigest !== 'string') {
+          throw new Error(`invalid started record ${entry.path}`);
+        }
+        started.push({
+          token: value.token,
+          sequence: value.sequence,
+          sourceDigest: value.sourceDigest,
+          ...(typeof value.processorName === 'string' ? { processorName: value.processorName } : {}),
+          path: entry.path,
+        });
+      } else if (entry.name.endsWith('.defer.json')) {
+        deferred.add(value.token);
+      } else if (entry.name.endsWith('.failure.json')) {
+        failed.add(value.token);
+      }
+    }
+    started.sort((left, right) => left.sequence - right.sequence);
+    return { started, deferred, failed };
+  }
+
+  async function writeProcessingRecord(
+    taskId: string,
+    name: string,
+    document: Record<string, unknown>,
+  ): Promise<void> {
+    const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-processing`;
+    const recordPath = `${directory}/${name}`;
+    await fs.ensureDir(directory);
+    const receipt = await fs.writeAtomic(recordPath, JSON.stringify(document, null, 2));
+    if (receipt.kind !== 'durable') {
+      throw new Error(`post-processing record was not durable (${receipt.kind})`);
+    }
+    fs.syncSync(recordPath);
+    fs.syncSync(directory);
+  }
+
+  async function beginProcessingLocked(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
+    if (processingStopped) return { kind: 'held', reason: 'completion_owner_stopping' };
+    const taskId = String(task.id);
+    const ownership = await inspect(taskId);
+    if (ownership.kind === 'committed') return { kind: 'owned', state: 'committed' };
+    if (ownership.kind === 'pending') return { kind: 'owned', state: 'pending' };
+    if (ownership.kind === 'held') return { kind: 'held', reason: ownership.reason };
+    if (failedProcessing.has(taskId)) {
+      return { kind: 'held', reason: failedProcessing.get(taskId) ?? 'post_process_failed' };
+    }
+    const records = await listProcessing(taskId);
+    if (records.failed.size > 0) return { kind: 'held', reason: 'post_process_failed' };
+    const last = records.started.at(-1);
+    if (last !== undefined) {
+      if (runningProcessing.get(taskId) === last.token) return { kind: 'owned', state: 'running' };
+      if (!records.deferred.has(last.token)) {
+        return { kind: 'held', reason: 'post_process_outcome_unconfirmed' };
+      }
+      if (last.sourceDigest !== sourceDigest) return { kind: 'held', reason: 'post_process_input_changed' };
+    }
+    const token = newUuid();
+    const sequence = (last?.sequence ?? 0) + 1;
+    await writeProcessingRecord(taskId, `${String(sequence).padStart(8, '0')}-${token}-started.json`, {
+      schema_version: 1,
+      kind: 'ats_post_processing_started',
+      taskId,
+      token,
+      sequence,
+      sourceDigest,
+      processorName: (task as { postProcessor?: string }).postProcessor ?? 'identity',
+      startedAt: now(),
+    });
+    runningProcessing.set(taskId, token);
+    processingTokenByTask.set(taskId, token);
+    return { kind: 'run', token };
+  }
+
   async function ensureSubmission(
     task: AnyTask,
     result: TaskCompletionResult,
@@ -285,8 +402,11 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       return { kind: 'record', record: existing.submission.record, path: existing.path };
     }
 
+    const processingToken = processingTokenByTask.get(taskId);
     const candidateSubmission: CompletionSubmission = buildCompletionSubmission({
-      task, result, options, completedAt: candidate.completedAt, record: candidate,
+      task, result, options, completedAt: candidate.completedAt,
+      ...(processingToken !== undefined ? { processingToken } : {}),
+      record: candidate,
     });
     const published = await publishCompletionSubmission(fs, candidateSubmission);
     if (published.kind === 'unknown') {
@@ -394,6 +514,69 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     if (recoveryPending) recoverable.push('completion_recovery');
     return { unsafe, recoverable };
   }
+  async function beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
+    try {
+      return await mutationQueue.run(String(task.id), () => beginProcessingLocked(task, sourceDigest));
+    } catch (error) {
+      return { kind: 'held', reason: `post_process_admission_unconfirmed: ${formatErr(error)}` };
+    }
+  }
+
+  async function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<void> {
+    await mutationQueue.run(taskId, async () => {
+      await writeProcessingRecord(taskId, `${token}.defer.json`, {
+        schema_version: 1, kind: 'ats_post_processing_defer',
+        taskId, token, reason, deferredAt: now(),
+      });
+      if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+    });
+  }
+
+  async function finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void> {
+    await mutationQueue.run(taskId, async () => {
+      failedProcessing.set(taskId, `post_process_failure: ${formatErr(error)}`);
+      try {
+        await writeProcessingRecord(taskId, `${token}.failure.json`, {
+          schema_version: 1, kind: 'ats_post_processing_failure',
+          taskId, token, error: formatErr(error), failedAt: now(),
+        });
+      } finally {
+        if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+      }
+    });
+  }
+
+  async function completeProcessing(
+    task: AnyTask,
+    token: string,
+    result: TaskCompletionResult,
+    options: TaskCompletionCommitOptions,
+  ): Promise<CompletionCommitReceipt> {
+    try {
+      return await mutationQueue.run(String(task.id), async () => {
+        const taskId = String(task.id);
+        const records = await listProcessing(taskId);
+        const started = records.started.find(record => record.token === token);
+        if (started === undefined) {
+          return {
+            kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
+            stage: 'write_envelope',
+            error: new Error(`post-processing token ${token} has no started record for ${taskId}`),
+            confirmationPending: true,
+          };
+        }
+        processingTokenByTask.set(taskId, token);
+        const receipt = await commitWithSubmission(task, result, options);
+        if (receipt.kind === 'committed' && runningProcessing.get(taskId) === token) {
+          runningProcessing.delete(taskId);
+        }
+        return receipt;
+      });
+    } finally {
+      wake();
+    }
+  }
+
   return {
     async complete(task, result, options) {
       try { return await mutationQueue.run(String(task.id), () => commitWithSubmission(task, result, options)); }
@@ -412,13 +595,20 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       await recover([]);
       await deliveryDriver.initialize();
     },
-    requestStop() { deliveryDriver.requestStop(); },
+    requestStop() {
+      processingStopped = true;
+      deliveryDriver.requestStop();
+    },
     async whenIdle() {
       await deliveryDriver.whenIdle();
       if (observe().unsafe.length) throw new Error(`Unsaved completion work: ${observe().unsafe.join(',')}`);
     },
     observe,
     inspect,
+    beginProcessing,
+    finishProcessingDefer,
+    finishProcessingFailure,
+    completeProcessing,
     retryPendingCompletions,
   };
 }

@@ -35,6 +35,7 @@ import {
   type ObservedOutcomeConsumption,
 } from './subagent-executor.js';
 import type { UnifiedCompletionPort } from './unified-producer.js';
+import type { CompletionProcessingPort } from './completion-owner.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
 import { readCancelTarget } from './cancel-target.js';
 
@@ -46,6 +47,7 @@ export interface CancellationDriverDeps {
   readonly auditWriter: AuditLog;
   readonly mutationQueue: TaskMutationQueue;
   readonly completion: UnifiedCompletionPort;
+  readonly processing: CompletionProcessingPort;
   readonly postProcessors: Map<string, PostProcessor>;
   readonly deliverySink: DeliverySink;
   readonly selfInbox?: ExecutionContextNoticeInbox;
@@ -537,6 +539,7 @@ export class CancellationDriver {
         postProcessors: this.deps.postProcessors,
         deliverySink: this.deps.deliverySink,
         unifiedCompletion: this.deps.completion,
+        processing: this.deps.processing,
         ...(this.deps.selfInbox !== undefined ? { selfInbox: this.deps.selfInbox } : {}),
         ...(this.deps.onWaitScheduled !== undefined ? { onWaitScheduled: this.deps.onWaitScheduled } : {}),
       },
