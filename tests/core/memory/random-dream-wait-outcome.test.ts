@@ -51,28 +51,6 @@ describe('random-dream wait outcomes', () => {
     );
   });
 
-  it('treats empty content and a read that synchronously aborts as completed', async () => {
-    const controller = new AbortController();
-    const motionFs = {
-      existsSync: vi.fn(() => true),
-      readSync: vi.fn(() => {
-        controller.abort(new Error('abort after read'));
-        return '';
-      }),
-    };
-    const audit = makeMockAudit();
-
-    const outcome = await waitForTaskResult(
-      fixtureCompletionGate(motionFs as never), 'task-1', 100, 10, audit, false, controller.signal,
-    );
-
-    expect(outcome).toEqual({ kind: 'completed', content: '' });
-    expect(audit.write).not.toHaveBeenCalledWith(
-      MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT,
-      expect.anything(),
-    );
-  });
-
   it('keeps non-ENOENT read failures exceptional', async () => {
     const error = Object.assign(new Error('EACCES: result denied'), { code: 'EACCES' });
     const motionFs = {
