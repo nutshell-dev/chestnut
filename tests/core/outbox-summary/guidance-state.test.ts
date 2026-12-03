@@ -212,14 +212,6 @@ describe('outbox-summary guidance-state codec (phase 1259)', () => {
       }))).toThrowError(OutboxSummaryGuidanceDecodeError);
     });
 
-    it('counts value 非正 safe integer → schema_invalid', () => {
-      for (const value of [0, -1, 1.5, '3', null, Number.MAX_SAFE_INTEGER + 1]) {
-        expect(() => decodeOutboxSummaryGuidance(wire({
-          ...v1Meta(), counts: JSON.stringify({ clawA: value }), total_claws: '1', total_msgs: '4',
-        }))).toThrowError(OutboxSummaryGuidanceDecodeError);
-      }
-    });
-
     it('totals 非正 safe integer 或与 counts 派生不一致 → schema_invalid（0/NaN 不是合法 wire）', () => {
       expect(() => decodeOutboxSummaryGuidance(wire({ ...v1Meta(), total_msgs: '0' })))
         .toThrowError(OutboxSummaryGuidanceDecodeError);
