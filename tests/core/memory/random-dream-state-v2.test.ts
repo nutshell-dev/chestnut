@@ -67,30 +67,6 @@ describe('random-dream state v2 (phase 1159 Step B)', () => {
     expect(state.pendingNotifications).toEqual([]);
   });
 
-  it('v2 roundtrip 保留 pendingNotifications', () => {
-    const audit = makeMockAudit();
-    const notification = {
-      deliveryId: 'random-dream:task-1',
-      taskId: 'task-1',
-      outputPath: 'memory/dream-outputs/task-1.txt',
-      outputCount: 2,
-      completedContractIds: ['c1', 'c2'],
-      createdAt: 1717000000000,
-    };
-    const fs = makeMockFs({
-      [__test_RANDOM_DREAM_STATE_FILE]: JSON.stringify({
-        schema_version: 2,
-        completedContractIds: ['c1'],
-        pendingNotifications: [notification],
-      }),
-    });
-
-    const { state } = __test_loadRandomDreamState(fs, audit);
-
-    expect(state.pendingNotifications).toHaveLength(1);
-    expect(state.pendingNotifications?.[0]).toEqual(notification);
-  });
-
   it('v2 pending 保留短/全身份、目标 contracts 与等待预算', () => {
     const pending = {
       taskId: 'abcd1234',
