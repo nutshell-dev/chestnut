@@ -15,12 +15,12 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import {
   createSkillVersions,
-  skillEditId,
   type SkillBasis,
   type SkillEditHandle,
   type SkillVersions,
   type SkillVersionsOptions,
 } from '../../../src/foundation/skill-system/index.js';
+import { skillEditId } from '../../../src/foundation/skill-system/edit-store.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { makeAudit } from '../../helpers/audit.js';
