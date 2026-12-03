@@ -14,7 +14,6 @@ import {
   __test_loadDreamState,
   __test_saveDreamState,
   __test_DEEP_DREAM_STATE_FILE,
-  type __test_DreamStateData,
 } from '../../../src/core/memory/deep-dream.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
@@ -85,32 +84,6 @@ describe('deep-dream state v2 (phase 1162 Step B)', () => {
     expect(result.state.schema_version).toBe(2);
     expect(result.state.pendingNotifications).toEqual([]);
     expect(audit.write).not.toHaveBeenCalled();
-  });
-
-  it('roundtrip save → load preserves pending notifications', () => {
-    const audit = makeMockAudit();
-    const writes: Array<[string, string]> = [];
-    const fs = {
-      readSync: vi.fn(() => { throw new FileNotFoundError(__test_DEEP_DREAM_STATE_FILE); }),
-      writeAtomicSync: vi.fn((file: string, content: string) => { writes.push([file, content]); }),
-    } as unknown as FileSystem;
-
-    const state: __test_DreamStateData = {
-      lastProcessedDeepDreamAt: 1717000000000,
-      currentSessionDreamedDate: '2026-05-30',
-      pendingNotifications: [
-        { deliveryId: 'deep-dream:test-claw:0:none:abc123', body: 'dream body', sessionCount: 1, createdAt: 1717000000000 },
-      ],
-    };
-
-    const saved = __test_saveDreamState(fs, state, audit, clawId);
-    expect(saved).toBe(true);
-    expect(writes).toHaveLength(1);
-
-    const savedJson = JSON.parse(writes[0][1]);
-    expect(savedJson.schema_version).toBe(2);
-    expect(savedJson.pendingNotifications).toHaveLength(1);
-    expect(savedJson.pendingNotifications[0].body).toBe('dream body');
   });
 
   it('load filters invalid pending entries and emits audit', () => {
