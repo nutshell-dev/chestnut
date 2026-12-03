@@ -34,6 +34,29 @@ function formatErrWithDepth(err: unknown, depth: number): string {
   return inspectOneLine(err);
 }
 
+// Formatting failure is an observable bounded projection, never a silent fallback.
+function inspectFormattingEvidence(value: unknown, depth = 0): string {
+  try {
+    return inspect(value, { ...INSPECT_OPTS, customInspect: false, getters: false })
+      .replace(/\n/g, '\\n');
+  } catch (inspectionFailure) {
+    // silent: not a silent fallback — the inspection failure is recursively projected into the returned evidence.
+    const failure = depth >= CAUSE_DEPTH_LIMIT
+      ? '[depth-limit]'
+      : inspectFormattingEvidence(inspectionFailure, depth + 1);
+    return `[uninspectable type=${typeof value}; inspection-failure=${failure}]`;
+  }
+}
+
 export function formatErr(err: unknown): string {
-  return formatErrWithDepth(err, 0);
+  try {
+    const result: unknown = formatErrWithDepth(err, 0);
+    if (typeof result !== 'string') {
+      throw new TypeError('formatErr produced a non-string projection', { cause: result });
+    }
+    return result;
+  } catch (formatFailure) {
+    // silent: not a silent fallback — the formatting failure is projected into the returned diagnostic string.
+    return `[formatErr failed: ${inspectFormattingEvidence(formatFailure)}; input: ${inspectFormattingEvidence(err)}]`;
+  }
 }
