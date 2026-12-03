@@ -370,7 +370,8 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     const parsed = stopAcknowledgementSchema.safeParse(document);
     if (!parsed.success) throw new Error(`invalid stop acknowledgement: ${formatErr(parsed.error)}`);
     const directory = this.store.stopAcknowledgementsDir(this.claim.ordinal);
-    await this.fs.ensureDir(directory);
+    // writeAtomic creates the parent; only the watched request directory needs
+    // an explicit ensureDir before watch registration.
     const recordPath = this.store.stopAcknowledgementPath(this.claim.ordinal, document.requestId);
     const stagingPath = path.join(directory, `.${document.requestId}.staging-${newUuid()}`);
     const receipt = await this.fs.writeAtomic(stagingPath, JSON.stringify(document));

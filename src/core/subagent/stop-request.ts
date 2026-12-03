@@ -212,7 +212,7 @@ async function writeConflictCandidate(
   const directory = deps.store.stopRequestConflictsDir(claim.ordinal);
   const pathname = path.join(directory, `${requestId}-${newUuid()}.json`);
   try {
-    await deps.fs.ensureDir(directory);
+    // writeAtomic creates the parent atomically; no separate ensureDir needed.
     const receipt = await deps.fs.writeAtomic(pathname, canonicalJson(candidate));
     try {
       deps.fs.syncSync(pathname);
@@ -321,18 +321,6 @@ async function publishRequest(
     authorization,
     requestedAtMs: deps.now(),
   };
-  try {
-    await deps.fs.ensureDir(directory);
-  } catch (error) {
-    audit(deps, SUBAGENT_AUDIT_EVENTS.EXECUTION_RECORD_COMMITTED,
-      `runId=${identity.runId}`, `path=${recordPath}`, 'kind=failed', 'durable=false');
-    return {
-      kind: 'unknown', identity, requestId,
-      reason: `stop request directory could not be created: ${formatErr(error)}`,
-      evidence: unknown('directory_unavailable', directory, formatErr(error)),
-    };
-  }
-
   const existing = await readStopRequestDocument(deps.fs, deps.store, claim, requestId);
   if (existing.kind === 'unknown') {
     return {
