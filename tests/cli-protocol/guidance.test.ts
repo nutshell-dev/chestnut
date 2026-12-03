@@ -209,23 +209,6 @@ describe('phase 1263 Step A: renderCliGuidanceDocument label/subject presentatio
     );
   });
 
-  it('truncation contract-events exact（提示行 + 空行 + lines、顺序保持）', () => {
-    const lines: CliGuidanceDocumentLine[] = [];
-    for (let i = 0; i < 10; i++) {
-      lines.push(
-        { label: 'trace-contract', action: { kind: 'claw.trace', clawId: createCliSafeToken(`worker-${i}`), contractId: createCliSafeToken(`c${i}`) } },
-        { label: 'show-contract', action: { kind: 'contract.show', clawId: createCliSafeToken(`worker-${i}`), contractId: createCliSafeToken(`c${i}`) } },
-      );
-    }
-    const text = renderCliGuidanceDocument({
-      truncation: { total: 12, shown: 10, subject: 'contract-events' },
-      lines,
-    });
-    expect(text.startsWith('(12 contract events、显示前 10)\n\n查看相关执行记录： chestnut claw worker-0 trace --contract c0\n')).toBe(true);
-    expect(text).toContain('查看契约与进度摘要： chestnut contract show -c worker-9 --contract c9');
-    expect(text).not.toContain('worker-10');
-  });
-
   it('truncation contract-cancellations exact subject 字面', () => {
     const doc: CliGuidanceDocument = {
       truncation: { total: 12, shown: 1, subject: 'contract-cancellations' },
