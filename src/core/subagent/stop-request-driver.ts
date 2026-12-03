@@ -53,13 +53,15 @@ export interface SubagentStopRequestDriverOptions {
 export interface SubagentStopRequestDriverClose {
   readonly ok: boolean;
   readonly error?: string;
+  /** Local stop calls that actually entered before close; part of close evidence. */
+  readonly applied: number;
 }
 
 export interface SubagentStopRequestDriver {
   start(): void;
   /** Idempotent: disables new scans and waits for an already-started scan. */
   close(): Promise<SubagentStopRequestDriverClose>;
-  observe(): { readonly applied: number; readonly scanned: number; readonly failed: number; readonly closed: boolean };
+  observe(): { readonly applied: number; readonly scanned: number; readonly failed: number; readonly closed: boolean; readonly degraded: boolean };
 }
 
 function isEexist(error: unknown): boolean {
@@ -116,8 +118,14 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     this.loop = this.runLoop();
   }
 
-  observe(): { readonly applied: number; readonly scanned: number; readonly failed: number; readonly closed: boolean } {
-    return { applied: this.appliedCount, scanned: this.scanCount, failed: this.failureCount, closed: this.closed };
+  observe(): { readonly applied: number; readonly scanned: number; readonly failed: number; readonly closed: boolean; readonly degraded: boolean } {
+    return {
+      applied: this.appliedCount,
+      scanned: this.scanCount,
+      failed: this.failureCount,
+      closed: this.closed,
+      degraded: this.scanFailed || this.watcherFailed,
+    };
   }
 
   async close(): Promise<SubagentStopRequestDriverClose> {
@@ -134,15 +142,8 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     }
     this.wake();
     const errors: unknown[] = [];
-    if (this.watcher) {
-      try {
-        await this.watcher.close();
-      } catch (error) {
-        // silent: retained in the close error aggregate below; never replaces the outcome.
-        errors.push(error);
-      }
-      this.watcher = undefined;
-    }
+    // Wait for an already-started request round before touching its watcher:
+    // the round may still be publishing its acknowledgement.
     if (this.currentScan) {
       try {
         await this.currentScan;
@@ -159,12 +160,21 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
         errors.push(error);
       }
     }
+    if (this.watcher) {
+      try {
+        await this.watcher.close();
+      } catch (error) {
+        // silent: retained in the close error aggregate below; never replaces the outcome.
+        errors.push(error);
+      }
+      this.watcher = undefined;
+    }
     if (errors.length > 0) {
       const message = errors.map(formatErr).join('; ');
       this.report(new Error(`stop request receiver close failed: ${message}`));
-      return { ok: false, error: message };
+      return { ok: false, error: message, applied: this.appliedCount };
     }
-    return { ok: true };
+    return { ok: true, applied: this.appliedCount };
   }
 
   private report(error: unknown): void {
@@ -205,10 +215,12 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     const directory = this.store.stopRequestsDir(this.claim.ordinal);
     try {
       await this.fs.ensureDir(directory);
+      if (this.closed) return;
       const absolute = this.fs.resolve(directory);
-      this.watcher = this.createWatcherFactory(absolute, () => { this.wake(); }, {
+      const watcher = this.createWatcherFactory(absolute, () => { this.wake(); }, {
         recursive: false,
         persistent: true,
+        stability: 'immediate',
         onReady: () => { this.wake(); },
         onError: error => {
           // A watcher error is retained; the named recheck cadence continues
@@ -219,6 +231,15 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
           this.wake();
         },
       });
+      this.watcher = watcher;
+      if (this.closed) {
+        // close() raced watcher creation: close the late handle here and never scan.
+        await watcher.close().catch(error => { // silent: retained by report below
+          this.report(error);
+        });
+        this.watcher = undefined;
+        return;
+      }
     } catch (error) {
       // silent: report() records audit/error evidence; polling continues on the named cadence.
       this.report(error);
@@ -234,7 +255,9 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
         this.pendingWake = false;
         continue;
       }
-      await this.waitForWork(this.scanFailed || this.watcherFailed ? this.recheckMs : undefined);
+      // Normal operation also keeps the named fallback scan: watcher events only
+      // wake early, they are never the correctness barrier for a lost event.
+      await this.waitForWork(this.recheckMs);
     }
   }
 
@@ -307,6 +330,20 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
       return;
     }
 
+    // Step R3: a visible request file is not yet a receivable request. Confirm
+    // the exact immutable bytes and their parent before any local stop.
+    this.confirmRequest(requestRead.path);
+    if (this.closed) return;
+    const confirmed = await readStopRequestDocument(this.fs, this.store, this.claim, requestId);
+    if (confirmed.kind !== 'found' || confirmed.document.requestDigest !== document.requestDigest) {
+      this.scanFailed = true;
+      this.audit(SUBAGENT_AUDIT_EVENTS.EXECUTION_IDENTITY_CONFLICT,
+        `runId=${this.claim.runId}`, `attemptId=${this.claim.attemptId}`,
+        `requestId=${requestId}`, 'reason=stop_request_changed_during_confirm');
+      return;
+    }
+    if (this.closed) return;
+
     const existingAck = await readStopAcknowledgement(this.fs, this.store, this.claim, requestId);
     if (existingAck.kind === 'unknown') {
       // A visible but unreadable acknowledgement must never be overwritten.
@@ -314,6 +351,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
         `runId=${this.claim.runId}`, `attemptId=${this.claim.attemptId}`,
         `requestId=${requestId}`, `reason=stop_acknowledgement_unreadable`,
         `error=${formatErr(existingAck.reason)}`);
+      this.scanFailed = true;
       return;
     }
     if (existingAck.kind === 'found') {
@@ -328,6 +366,7 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     }
 
     const applied = this.applied.get(requestId);
+    if (!applied && this.closed) return;
     const receipt = applied ?? {
       receipt: await this.requestLocalStop(document.reason),
       requestDigest: document.requestDigest,
@@ -355,6 +394,16 @@ export class OriginalOwnerStopRequestDriver implements SubagentStopRequestDriver
     };
     const pathname = await this.publishAcknowledgement(acknowledgement);
     if (pathname !== undefined) this.confirmAcknowledgement(pathname);
+  }
+
+  /** Receiver-side durability barrier: final request file then its parent. */
+  private confirmRequest(requestPath: string): void {
+    try {
+      this.fs.syncSync(requestPath);
+      this.fs.syncSync(path.dirname(requestPath));
+    } catch (error) {
+      throw new Error(`stop request could not be confirmed by the receiver: ${formatErr(error)}`);
+    }
   }
 
   private confirmAcknowledgement(pathname: string): void {

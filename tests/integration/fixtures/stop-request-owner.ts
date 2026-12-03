@@ -25,10 +25,30 @@ interface Job {
   readonly access: unknown;
   /** Shared prepared v2 input; when omitted the worker builds its own. */
   readonly input?: unknown;
+  /** R3 fault injection: while this marker exists, request confirmation throws. */
+  readonly confirmFaultMarker?: string;
+  readonly confirmFaultTarget?: 'file' | 'parent';
+  readonly confirmFaultHitMarker?: string;
 }
 
 const job = JSON.parse(fsSync.readFileSync(process.argv[2]!, 'utf8')) as Job;
-const fs = new NodeFileSystem({ baseDir: job.root });
+class ConfirmFaultFs extends NodeFileSystem {
+  override syncSync(recordPath: string): void {
+    if (job.confirmFaultMarker !== undefined && fsSync.existsSync(job.confirmFaultMarker)) {
+      const target = job.confirmFaultTarget ?? 'file';
+      const isFile = recordPath.includes('/stop-requests/') && recordPath.endsWith('.json');
+      const isParent = recordPath.endsWith('/stop-requests');
+      if ((target === 'file' && isFile) || (target === 'parent' && isParent)) {
+        if (job.confirmFaultHitMarker !== undefined) fsSync.writeFileSync(job.confirmFaultHitMarker, '1');
+        throw new Error(`injected request ${target} confirmation failure`);
+      }
+    }
+    super.syncSync(recordPath);
+  }
+}
+const fs = job.confirmFaultMarker === undefined
+  ? new NodeFileSystem({ baseDir: job.root })
+  : new ConfirmFaultFs({ baseDir: job.root });
 const access = decodeAgentAccessBinding(job.access);
 const marker = (name: string, value?: unknown): void => {
   fsSync.writeFileSync(
