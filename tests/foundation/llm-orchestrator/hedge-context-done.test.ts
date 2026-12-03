@@ -10,7 +10,6 @@ type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { internalsOf, providerStatesOf, replaceProviderStates, lastSuccessProviderOf } from './test-internals.js';
-import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 type LLMCallOptions = llmProviderCall.LLMCallOptions;
 type LLMResponse = llmProviderCall.LLMResponse;
 
@@ -229,16 +228,30 @@ describe('hedge primary context-done', () => {
 
     const started = events.find(event => event.type === 'call_invocation_started');
     if (started?.type !== 'call_invocation_started') throw new Error('expected invocation start');
-    const replay = InvocationSelectionLedger.replay(events);
-    const invocation = replay.invocations.get(started.invocationId);
-    expect(invocation?.status).toBe('exhausted');
-    expect([...invocation!.attempts.values()].find(item => item.provider === 'primary')).toMatchObject({
-      status: 'failed', requestIds: ['context-primary-request'],
+    const selections = events.filter(
+      (event): event is Extract<LLMEvent, { type: 'call_selection' }> =>
+        event.type === 'call_selection' && event.invocationId === started.invocationId,
+    );
+    expect(selections).toHaveLength(1);
+    expect(selections[0]).toMatchObject({ outcome: 'exhausted' });
+    const results = events.filter(
+      (event): event is Extract<LLMEvent, { type: 'call_attempt_result' }> =>
+        event.type === 'call_attempt_result' && event.invocationId === started.invocationId,
+    );
+    expect(results).toHaveLength(2);
+    const primaryResults = results.filter(event => event.provider === 'primary');
+    const fallbackResults = results.filter(event => event.provider === 'fallback');
+    expect(primaryResults).toHaveLength(1);
+    expect(fallbackResults).toHaveLength(1);
+    expect(primaryResults[0]).toMatchObject({
+      outcome: 'failure', requestIds: ['context-primary-request'],
     });
-    expect([...invocation!.attempts.values()].find(item => item.provider === 'fallback')).toMatchObject({
-      status: 'failed', requestIds: ['context-fallback-request'],
+    expect(fallbackResults[0]).toMatchObject({
+      outcome: 'failure', requestIds: ['context-fallback-request'],
     });
-    expect(replay.diagnostics).toEqual([]);
+    expect(primaryResults[0]!.providerAttemptId as string).toMatch(/^.+$/);
+    expect(fallbackResults[0]!.providerAttemptId as string).toMatch(/^.+$/);
+    expect(primaryResults[0]!.providerAttemptId).not.toBe(fallbackResults[0]!.providerAttemptId);
   });
 
   it('A context-done plus B context failure aggregates all context evidence', async () => {

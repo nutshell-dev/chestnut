@@ -5,7 +5,6 @@ import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { readAll, StreamWriter } from '../../../src/foundation/stream/index.js';
-import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 import {
   loadLLMInstanceState,
   type InvocationBindingRecord,
@@ -299,15 +298,13 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
       });
       expect(actualOptions?.timeoutMs).toBe(preparedFact?.payload?.timeoutMs);
 
-      const { raw, streamEvents, auditEvents } = await logs.read();
-      const selectionReplay = InvocationSelectionLedger.replayJsonl(raw);
-      expect(selectionReplay.diagnostics).toEqual([]);
-      const invocation = selectionReplay.invocations.get(invocationId);
-      expect(invocation).toMatchObject({ status: 'selected', selectedAttemptId: `${attemptId}:attempt:0` });
-      expect(invocation?.attempts.get(`${attemptId}:attempt:0`)).toMatchObject({
-        provider: 'delivery-old', providerId: oldView.candidates[0]!.providerId,
-        requestIds: [requestId], status: 'selected', attemptIndex: 0,
-      });
+      const { streamEvents, auditEvents } = await logs.read();
+      expect(streamEvents.filter(event =>
+        event.type === 'call_invocation_started' && event.invocationId === invocationId)).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_attempt_result' && event.invocationId === invocationId)).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_selection' && event.invocationId === invocationId)).toHaveLength(1);
 
       const started = streamEvents.find(event =>
         event.type === 'call_invocation_started' && event.invocationId === invocationId);
@@ -324,6 +321,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
         attemptId, providerAttemptId: `${attemptId}:attempt:0`, outcome: 'selected',
         provider: 'delivery-old', providerId: oldView.candidates[0]!.providerId,
       });
+      expect(selected?.providerAttemptId).toBe(attempt?.providerAttemptId);
 
       const requestAttemptId = `${attemptId}:request:${requestId}`;
       const measurementEvents = streamEvents.filter(event =>
@@ -420,7 +418,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
         fact.invocationId === invocationId && fact.kind === 'request_prepared');
       expect(preparedFact?.payload?.baseTimeoutMs).toBe(defaults.timeoutMs);
       expect(actualOptions?.timeoutMs).toBe(preparedFact?.payload?.timeoutMs);
-      const { raw, streamEvents, auditEvents } = await logs.read();
+      const { streamEvents, auditEvents } = await logs.read();
       expect(streamEvents).toEqual(expect.arrayContaining([
         expect.objectContaining({
           type: 'call_audit_write_failed', eventType: 'call_attempt_result', invocationId,
@@ -441,11 +439,17 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
         expect.objectContaining({ type: 'llm_call_attempt_result' }),
         expect.objectContaining({ type: 'llm_call_audit_write_failed' }),
       ]));
-      const replay = InvocationSelectionLedger.replayJsonl(raw);
-      expect(replay.diagnostics).toEqual([]);
-      expect(replay.invocations.get(invocationId)).toMatchObject({
-        status: 'selected', selectedAttemptId: `${attemptId}:attempt:0`,
+      const degradedSelections = streamEvents.filter(event =>
+        event.type === 'call_selection' && event.invocationId === invocationId);
+      expect(degradedSelections).toHaveLength(1);
+      const degradedSuccesses = streamEvents.filter(event =>
+        event.type === 'call_attempt_result' && event.invocationId === invocationId
+        && event.outcome === 'success');
+      expect(degradedSuccesses).toHaveLength(1);
+      expect(degradedSelections[0]).toMatchObject({
+        outcome: 'selected', providerAttemptId: degradedSuccesses[0]!.providerAttemptId,
       });
+      expect(degradedSuccesses[0]!.providerAttemptId).toBe(`${attemptId}:attempt:0`);
       const diskText = allDiskText(logs.dir);
       for (const sentinel of [SECRET, SECRET_IDENTITY, HEADER, REQUEST_BODY]) {
         expect(diskText).not.toContain(sentinel);
@@ -544,20 +548,27 @@ describe('Phase 2265 Step L real recovered Stream delivery', () => {
         admission: { allowBreakerProbe: true },
         terminal: { outcome: 'completed' },
       });
-      const { raw, streamEvents } = await logs.read();
+      const { streamEvents } = await logs.read();
+      expect(streamEvents.filter(event =>
+        event.type === 'call_selection' && event.invocationId === first.invocationId)).toHaveLength(1);
+      expect(streamEvents.filter(event =>
+        event.type === 'call_attempt_result' && event.invocationId === first.invocationId
+        && event.outcome === 'success')).toHaveLength(1);
       const selected = streamEvents.find(event =>
         event.type === 'call_selection' && event.invocationId === first.invocationId);
       expect(selected).toMatchObject({
-        attemptId: first.attemptId, outcome: 'selected', provider: 'delivery-old',
+        attemptId: first.attemptId, providerAttemptId: `${first.attemptId}:attempt:0`,
+        outcome: 'selected', provider: 'delivery-old',
         providerId: first.view.candidates[0]!.providerId,
       });
-      const replay = InvocationSelectionLedger.replayJsonl(raw);
-      expect(replay.diagnostics).toEqual([]);
-      expect(replay.invocations.get(first.invocationId)).toMatchObject({
-        status: 'selected', selectedAttemptId: `${first.attemptId}:attempt:0`,
+      const success = streamEvents.find(event =>
+        event.type === 'call_attempt_result' && event.invocationId === first.invocationId
+        && event.outcome === 'success');
+      expect(success).toMatchObject({
+        attemptId: first.attemptId, providerAttemptId: `${first.attemptId}:attempt:0`,
+        provider: 'delivery-old', providerId: first.view.candidates[0]!.providerId, outcome: 'success',
       });
-      expect(replay.invocations.get(first.invocationId)?.attempts.get(`${first.attemptId}:attempt:0`))
-        .toMatchObject({ provider: 'delivery-old', providerId: first.view.candidates[0]!.providerId });
+      expect(selected?.providerAttemptId).toBe(success?.providerAttemptId);
     } finally {
       await owner.close();
     }
