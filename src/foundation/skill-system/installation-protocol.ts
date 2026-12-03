@@ -21,7 +21,7 @@ import {
   type ProcessRefDecode,
   type ProcessRefObservation,
 } from '../process-exec/index.js';
-import { copyDirectoryConfirmed, isFileNotFound, type FileSystem } from '../fs/index.js';
+import { copyDirectoryConfirmed, isFileNotFound, type AtomicWriteResult, type FileSystem } from '../fs/index.js';
 import type { SkillVersions } from './version-types.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX } from './skill-paths.js';
 import {
@@ -116,13 +116,14 @@ export function installationError(
     cause?: unknown;
     evidence?: readonly string[];
     diagnostics?: readonly SkillInstallationDiagnostic[];
+    targets?: readonly SkillInstallationTarget[];
   },
 ): SkillInstallationError {
   return new SkillInstallationError(kind, message, {
     name: ctx.name,
     operationId: ctx.operationId,
     sourceVersion: ctx.sourceVersion,
-    targets: ctx.targets,
+    targets: options?.targets ?? ctx.targets,
     evidence: options?.evidence ?? [],
     diagnostics: options?.diagnostics ?? ctx.diagnostics,
   }, options?.cause !== undefined ? { cause: options.cause } : undefined);
@@ -135,17 +136,68 @@ function isAbsentError(err: unknown): boolean {
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
+/**
+ * 安装协议写确认（E）：只有 durable 才允许推进。non-durable 表示字节已可见但
+ * 耐久未确认——不得当作「尚未写入」重试覆盖，也不删除已可见记录。
+ */
+function requireDurableInstallWrite(
+  result: AtomicWriteResult,
+  location: string,
+  ctx: InstallProtocolContext,
+  targets?: readonly SkillInstallationTarget[],
+): void {
+  if (result.kind === 'durable') return;
+  throw installationError(
+    ctx,
+    'persistence_unconfirmed',
+    `Skill install record durability is unconfirmed: ${location}`,
+    {
+      cause: result.error,
+      evidence: [location],
+      targets,
+      diagnostics: [...ctx.diagnostics, { stage: 'record_write', path: location, error: result }],
+    },
+  );
+}
+
+/**
+ * 执行一次安装协议写并确认耐久；同步 throw 归 io_failed，non-durable 归
+ * persistence_unconfirmed（两种失败分别保留原始原因）。
+ */
+function persistInstallRecord(
+  write: () => AtomicWriteResult,
+  location: string,
+  ctx: InstallProtocolContext,
+  targets?: readonly SkillInstallationTarget[],
+): void {
+  let result: AtomicWriteResult;
+  try {
+    result = write();
+  } catch (err) {
+    throw installationError(
+      ctx,
+      'io_failed',
+      `Skill install record could not be written: ${location} (${formatErr(err)})`,
+      { cause: err, evidence: [location], targets },
+    );
+  }
+  requireDurableInstallWrite(result, location, ctx, targets);
+}
+
 /** 目标事实：published/pending 之外的崩溃中间态按 unknown（未确认）呈现。 */
 export function intentTargetViews(
   intent: SkillInstallIntent,
   targets: readonly RunSkillInstallTarget[],
+  unknownTargetId?: string,
 ): SkillInstallationTarget[] {
   return targets.map((t) => {
     const recorded = intent.targets.find((x) => x.id === t.id);
     const raw = recorded?.state;
-    const state: SkillInstallationTarget['state'] = raw === 'published'
-      ? 'published'
-      : raw === undefined || raw === 'pending' ? 'pending' : 'unknown';
+    const state: SkillInstallationTarget['state'] = t.id === unknownTargetId
+      ? 'unknown'
+      : raw === 'published'
+        ? 'published'
+        : raw === undefined || raw === 'pending' ? 'pending' : 'unknown';
     const existedBefore = t.existedBefore
       ?? (recorded?.preState === undefined ? undefined : recorded.preState !== 'absent');
     return {
@@ -496,12 +548,12 @@ async function publishSkillDirSwap(
       throw err;
     }
     const markerRel = `${base}/${SKILL_PUBLISH_MARKER}`;
-    parentFs.writeAtomicSync(markerRel, JSON.stringify({
+    persistInstallRecord(() => parentFs.writeAtomicSync(markerRel, JSON.stringify({
       source: identity.originSourceAbs ?? srcAbs,
       manifestHash: sha256Hex(JSON.stringify(manifest)),
       installId: identity.installId,
       startedAt: new Date().toISOString(),
-    }, null, 2));
+    }, null, 2)), markerRel, ctx);
     for (const entry of manifest) {
       const destRel = `${base}/${entry.path}`;
       try {
@@ -550,12 +602,12 @@ async function publishSkillDirSwap(
       );
     }
     const proofRel = `${base}/${SKILL_COMMIT_PROOF}`;
-    parentFs.writeAtomicSync(proofRel, JSON.stringify({
+    persistInstallRecord(() => parentFs.writeAtomicSync(proofRel, JSON.stringify({
       installId: identity.installId,
       manifestHash: sha256Hex(JSON.stringify(manifest)),
       branch: 'absent',
       committedAt: new Date().toISOString(),
-    }, null, 2));
+    }, null, 2)), proofRel, ctx);
     identity.beforeCommit?.('absent');
     parentFs.deleteSync(markerRel);
     await parentFs.removeDir(stageName).catch((cleanupErr: unknown) => {
@@ -1130,7 +1182,7 @@ function readExistingInstallIntent(
   intent.pid = process.pid;
   delete intent.process_start_time;
   intent.token = newShortUuid();
-  claimFs.writeAtomicSync(claimRel, JSON.stringify(intent, null, 2));
+  persistInstallRecord(() => claimFs.writeAtomicSync(claimRel, JSON.stringify(intent, null, 2)), claimRel, ctx);
   return intent;
 }
 
@@ -1308,7 +1360,11 @@ export async function runSkillInstall(
       if (intent !== undefined) {
         await exportPinnedSnapshot(pinnedVersion, snapAbs);
         fresh.manifest = computeSkillSourceManifest(deps.fsFactory(snapAbs));
-        opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(fresh, null, 2));
+        persistInstallRecord(
+          () => opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(fresh, null, 2)),
+          opts.claimRel,
+          ctx,
+        );
         snapshotAbs = snapAbs;
       }
     } else {
@@ -1378,7 +1434,11 @@ export async function runSkillInstall(
         await exportPinnedSnapshot(sourceVersion, candidate);
         intent.manifest = computeSkillSourceManifest(deps.fsFactory(candidate));
         intent.sourceSnapshot = snapName;
-        opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2));
+        persistInstallRecord(
+          () => opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2)),
+          opts.claimRel,
+          ctx,
+        );
         snapshotAbs = candidate;
       } else if (snapPresent) {
         const snapManifest = computeSkillSourceManifest(deps.fsFactory(candidate));
@@ -1405,7 +1465,11 @@ export async function runSkillInstall(
           );
         }
         intent.sourceSnapshot = snapName;
-        opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2));
+        persistInstallRecord(
+          () => opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2)),
+          opts.claimRel,
+          ctx,
+        );
         snapshotAbs = candidate;
       }
     } else if (needsPublish) {
@@ -1472,7 +1536,11 @@ export async function runSkillInstall(
           await materializeSourceSnapshot(deps, opts.srcAbs, snapshotAbs, intent.manifest, ctx);
         }
         intent.sourceSnapshot = snapName;
-        opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2));
+        persistInstallRecord(
+          () => opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2)),
+          opts.claimRel,
+          ctx,
+        );
       }
     }
   }
@@ -1486,17 +1554,16 @@ export async function runSkillInstall(
   );
 
   if (snapshotAbs !== null) {
-    const persistIntent = (): void => {
-      try {
-        opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2));
-      } catch (err) {
-        throw installationError(
-          ctx,
-          'io_failed',
-          `Skill install progress record could not be persisted: ${opts.claimRel} (${formatErr(err)})`,
-          { cause: err, evidence: [opts.claimRel] },
-        );
-      }
+    const persistIntent = (unknownTargetId?: string): void => {
+      const targets = unknownTargetId === undefined
+        ? undefined
+        : intentTargetViews(intent, opts.targets, unknownTargetId);
+      persistInstallRecord(
+        () => opts.claimFs.writeAtomicSync(opts.claimRel, JSON.stringify(intent, null, 2)),
+        opts.claimRel,
+        ctx,
+        targets,
+      );
     };
     for (const target of intent.targets) {
       if (target.state === 'published') continue;
@@ -1512,11 +1579,11 @@ export async function runSkillInstall(
       }
       if (ref.kind === 'version_pool') {
         target.state = 'publishing';
-        persistIntent();
+        persistIntent(target.id);
         await importVersionPoolTarget(opts.versions, { skillName: opts.skillName, snapshotAbs, intent }, ctx);
         target.state = 'published';
         delete target.commitBranch;
-        persistIntent();
+        persistIntent(target.id);
         continue;
       }
       if (resumed) {
@@ -1536,7 +1603,7 @@ export async function runSkillInstall(
         if (action === 'skip-published') {
           target.state = 'published';
           delete target.commitBranch;
-          persistIntent();
+          persistIntent(target.id);
           continue;
         }
         if (action === 'commit-finish') {
@@ -1554,12 +1621,12 @@ export async function runSkillInstall(
           }
           target.state = 'published';
           delete target.commitBranch;
-          persistIntent();
+          persistIntent(target.id);
           continue;
         }
       }
       target.state = 'publishing';
-      persistIntent();
+      persistIntent(target.id);
       try {
         await publishSkillDirSwap(deps, snapshotAbs, ref.absPath, intent.manifest, {
           originSourceAbs: intent.source,
@@ -1581,7 +1648,7 @@ export async function runSkillInstall(
       }
       target.state = 'published';
       delete target.commitBranch;
-      persistIntent();
+      persistIntent(target.id);
     }
   }
 

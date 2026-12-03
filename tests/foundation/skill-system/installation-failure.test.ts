@@ -9,7 +9,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillInstallations,
   createSkillVersions,
@@ -295,6 +295,175 @@ describe('phase 2304 Step D: installation failure facts', () => {
     expect(typed.cause).toBe(injected);
     expect(hits).toBe(1);
     expect(fs.existsSync(p.claimPath)).toBe(true);
+  });
+
+  it('marker visible but non-durable stops before any target bytes are linked', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-failure-');
+    const src = makeSource();
+    const p = paths();
+    const injected = eio('marker durability');
+    let hits = 0;
+    let recordedResult: AtomicWriteResult | undefined;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.targetParent)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          const result = originalWrite(rel, content);
+          if (rel === `myskill/${SKILL_PUBLISH_MARKER}`) {
+            hits++;
+            recordedResult = { kind: 'committed_platform_limited', error: injected };
+            return recordedResult;
+          }
+          return result;
+        };
+      }
+      return real;
+    };
+
+    const failure = await capture(makeInstallations(factory).installFromDirectory({ sourceDirectory: src }));
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(hits).toBe(1);
+    const record = typed.details.diagnostics.find((d) => d.stage === 'record_write');
+    expect(record?.error).toBe(recordedResult);
+    // marker 已可见（non-durable = 已提交可见、耐久未确认），但 payload 未落位。
+    expect(fs.existsSync(path.join(p.targetAbs, SKILL_PUBLISH_MARKER))).toBe(true);
+    expect(fs.readdirSync(p.targetAbs)).toEqual([SKILL_PUBLISH_MARKER]);
+    expect(typed.details.targets.find((t) => t.directory === p.targetAbs)?.state).toBe('unknown');
+    expect(fs.existsSync(p.claimPath)).toBe(true);
+  });
+
+  it('proof visible but non-durable never deletes the marker or claims success', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-failure-');
+    const src = makeSource();
+    const p = paths();
+    const injected = eio('proof durability');
+    let hits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.targetParent)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          const result = originalWrite(rel, content);
+          if (rel === `myskill/${SKILL_COMMIT_PROOF}`) {
+            hits++;
+            return { kind: 'committed_durability_unknown', error: injected };
+          }
+          return result;
+        };
+      }
+      return real;
+    };
+
+    const failure = await capture(makeInstallations(factory).installFromDirectory({ sourceDirectory: src }));
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(hits).toBe(1);
+    // 落位字节与 marker/proof 都已可见，但提交点（删 marker）未执行。
+    expect(fs.existsSync(path.join(p.targetAbs, 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(p.targetAbs, SKILL_PUBLISH_MARKER))).toBe(true);
+    expect(fs.existsSync(path.join(p.targetAbs, SKILL_COMMIT_PROOF))).toBe(true);
+    expect(fs.existsSync(p.claimPath)).toBe(true);
+  });
+
+  it('non-durable progress record after target commit recovers without rewriting user edits', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-failure-');
+    const src = makeSource();
+    const p = paths();
+    const injected = eio('published record durability');
+    let hits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.claimRoot)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          const result = originalWrite(rel, content);
+          if (rel === '.myskill.installing' && content.includes('"state": "published"')) {
+            hits++;
+            return { kind: 'committed_durability_unknown', error: injected };
+          }
+          return result;
+        };
+      }
+      return real;
+    };
+
+    const failure = await capture(makeInstallations(factory).installFromDirectory({ sourceDirectory: src }));
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(hits).toBe(1);
+    // 目标内容与提交事实已落盘（marker 缺席、proof 在场），记录已可见但耐久未确认。
+    expect(fs.existsSync(path.join(p.targetAbs, SKILL_PUBLISH_MARKER))).toBe(false);
+    expect(fs.existsSync(path.join(p.targetAbs, SKILL_COMMIT_PROOF))).toBe(true);
+    expect(typed.details.targets.find((t) => t.directory === p.targetAbs)?.state).toBe('unknown');
+    expect(JSON.parse(fs.readFileSync(p.claimPath, 'utf-8')).targets)
+      .toContainEqual({ id: 'user', state: 'published', preState: 'absent' });
+
+    // 用户编辑后恢复：不重写已提交副本，不改变来源版本。
+    fs.writeFileSync(path.join(p.targetAbs, 'SKILL.md'), '# user edited\n');
+    killHolder();
+    const result = await makeInstallations().installFromDirectory({ sourceDirectory: src });
+    expect(result.resumed).toBe(true);
+    expect(result.sourceVersion).toBeUndefined();
+    expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toBe('# user edited\n');
+    expect(fs.existsSync(p.claimPath)).toBe(false);
+  });
+
+  it('non-durable holder takeover record is surfaced without creating targets', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-failure-');
+    const src = makeSource();
+    const p = paths();
+    fs.mkdirSync(p.claimRoot, { recursive: true });
+    const intent = {
+      schema_version: 4,
+      token: 'tok-holder',
+      id: 'install-holder',
+      skillName: 'myskill',
+      source: src,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      sourceSnapshot: '.skill-srcsnap-myskill-tok-holder',
+      targets: [
+        { id: 'user', state: 'pending', preState: 'absent' },
+        { id: 'dispatch', state: 'pending', preState: 'absent' },
+      ],
+    };
+    fs.writeFileSync(p.claimPath, JSON.stringify(intent, null, 2));
+    const injected = eio('holder record durability');
+    let hits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.claimRoot)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          const result = originalWrite(rel, content);
+          if (rel === '.myskill.installing' && content.includes('holder_observation')) {
+            hits++;
+            return { kind: 'committed_durability_unknown', error: injected };
+          }
+          return result;
+        };
+      }
+      return real;
+    };
+
+    const failure = await capture(makeInstallations(factory).installFromDirectory({ sourceDirectory: src }));
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(hits).toBe(1);
+    const observed = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
+    expect(observed.holder_observation).toMatchObject({ decision: 'takeover' });
+    expect(fs.existsSync(p.targetAbs)).toBe(false);
   });
 
   it('terminal snapshot/claim cleanup warnings are returned without losing published facts', async () => {
