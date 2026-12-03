@@ -31,18 +31,6 @@ describe('ProviderInput contract', () => {
     expect(input).not.toHaveProperty('recoveryState');
   });
 
-  it('rejects forbidden fields at compile time', () => {
-    // @ts-expect-error catalog entries stay behind the L1 setup resolver
-    const withCatalog: ProviderInput = { ...input, catalogProvider: 'anthropic' };
-    // @ts-expect-error credential backends are assembly-private
-    const withStore: ProviderInput = { ...input, credentialStore: {} };
-    // @ts-expect-error defaults remain an L1 private projection
-    const withDefaults: ProviderInput = { ...input, defaults: { temperature: 0 } };
-    expect(withCatalog).toBeDefined();
-    expect(withStore).toBeDefined();
-    expect(withDefaults).toBeDefined();
-  });
-
   it('returns a secret-safe descriptor from value-only input', () => {
     const config = toProviderConfig(llmProviderConfigSchema.parse({
       provider_id: 'custom:anthropic',

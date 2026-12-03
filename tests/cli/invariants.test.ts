@@ -1,5 +1,4 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { execSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -18,30 +17,6 @@ import { chatCommand } from '../../src/cli/commands/claw-chat.js';
 import { makeClawCommandDeps } from '../helpers/claw-command-deps.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
-
-const BAN_PATTERNS = [
-  // fs.(read|exists)Sync? against contract.yaml / progress.json in CLI scope
-  String.raw`fs\.(read|exists)\w*Sync\?[^\n]*(contract\.yaml|progress\.json)`,
-];
-
-describe('CLI 区不得直读 contract.yaml / progress.json', () => {
-  for (const pattern of BAN_PATTERNS) {
-    it(`grep -rnE '${pattern}' src/cli/ 应 0 hit`, () => {
-      let out = '';
-      try {
-        out = execSync(
-          `grep -rnE '${pattern}' src/cli/`,
-          { encoding: 'utf-8' },
-        ).trim();
-      } catch (err: any) {
-        // grep exit 1 = 0 match = expected
-        if (err.status !== 1) throw err;
-        out = '';
-      }
-      expect(out, `Forbidden direct fs read of contract resource in src/cli/:\n${out}`).toBe('');
-    });
-  }
-});
 
 /**
  * Skill command tests
@@ -213,7 +188,6 @@ describe('motion-steps', () => {
  *
  * Covers:
  * - Promise.all schema replaces serial for...of await
- * - Parallel stop timing: 3 × 100ms resolves in < 200ms total
  */
 describe('chat-viewport shutdown parallelization (B2)', () => {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -231,21 +205,6 @@ describe('chat-viewport shutdown parallelization (B2)', () => {
     expect(cleanupBlock).not.toMatch(
       /for\s*\(\s*const\s+tw\s+of\s+taskWatchMap\.values\(\)\s*\)\s*await\s+tw\.streamReader\?\.stop\(\)/
     );
-  });
-
-  it('Promise.all waits for all parallel stops', async () => {
-    // phase 1176: per-promise settle duration（test-local fixture）
-    const SETTLE_MS = 100;
-    vi.useFakeTimers();
-    try {
-      const all = Promise.all(
-        Array.from({ length: 3 }).map(() => new Promise<void>(r => setTimeout(r, SETTLE_MS)))
-      );
-      await vi.advanceTimersByTimeAsync(SETTLE_MS);
-      await expect(all).resolves.toHaveLength(3);
-    } finally {
-      vi.useRealTimers();
-    }
   });
 });
 

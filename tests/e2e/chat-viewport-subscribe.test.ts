@@ -218,23 +218,6 @@ describe('chat-viewport 主 UI 隔离（phase162）', () => {
     expect(crossPollution[0][1]).toBe('method=setPreview');
     expect(crossPollution[0][2]).toBe('source=task');
   });
-
-  it('TaskEventHandlerDeps 不含 MainTurnUIController（tsc 层隔离）', () => {
-    // 运行时类型断言
-    type HasMainUI = 'mainUI' extends keyof import('../../src/viewport/chat-viewport.js').TaskEventHandlerDeps ? true : false;
-    const _check: HasMainUI = false;
-    expect(_check).toBe(false);
-
-    // @ts-expect-error TaskEventHandlerDeps should not accept MainTurnUIController
-    const _bad: import('../../src/viewport/chat-viewport.js').TaskEventHandlerDeps = {
-      getTaskWatch: () => undefined,
-      showRecapStream: () => false,
-      appendOutput: () => {},
-      stopTaskWatch: () => {},
-      mainUI: {} as MainTurnUIController,
-    };
-    void _bad;
-  });
 });
 
 

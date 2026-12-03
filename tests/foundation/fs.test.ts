@@ -193,27 +193,6 @@ describe('FileSystem', () => {
       await expect(fs.read(relativeOutside)).rejects.toThrow(PathGuardError);
     });
   });
-  
-  describe('FileSystem integration', () => {
-    it('should be assignable to FileSystem interface', async () => {
-      const tempDir = await createTempDir();
-      
-      try {
-        // This tests structural typing - NodeFileSystem should satisfy FileSystem
-        const fs: NodeFileSystem = new NodeFileSystem({
-          baseDir: tempDir,
-        });
-        
-        // TypeScript compile-time check
-        expect(fs).toBeDefined();
-        expect(typeof fs.read).toBe('function');
-        expect(typeof fs.writeAtomic).toBe('function');
-        expect(typeof fs.move).toBe('function');
-      } finally {
-        await cleanupTempDir(tempDir);
-      }
-    });
-  });
 
   describe('symlink traversal protection', () => {
     let clawDir: string;

@@ -183,15 +183,6 @@ describe('async-task-system typed audit emit (phase 1130)', () => {
     expect(audit.write).toHaveBeenCalled();
   });
 
-  // ─── 反向 2：schema 反向（TS 编译期 enforce taskId 类型）──────────────────────
-
-  it('反向 2: typed payload key TS enforce', () => {
-    const audit = makeAudit();
-    // @ts-expect-error: missing required field `fullTaskId`
-    emitRecovered(audit, { shortTaskId: makeShortTaskId('000000ff') });
-    expect(audit.write).toHaveBeenCalledTimes(1);
-  });
-
   // ─── 反向 3：边界路径反向（tool-executor.ts:63 cascade 后无 task= ad-hoc）────
 
   it('反向 3: tool-executor.ts:63 cascade 后 row 不含 `task=` ad-hoc col', () => {

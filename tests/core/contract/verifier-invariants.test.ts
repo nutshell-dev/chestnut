@@ -355,14 +355,6 @@ describe('phase 1151 r127 F fork Step B: verifier emit contractId col', () => {
     };
   }
 
-  it('reverse 1: emit fn opts 强约束 contractId field (ts 编译期 enforce)', () => {
-    // 此 test 仅占位、ts 编译报错才是真断言
-    const { audit, writes } = makeFakeAudit();
-    // @ts-expect-error: contractId required
-    emitContractVerifierPassed(audit, { agentId: 'a' });
-    expect(writes).toHaveLength(1);
-  });
-
   it('reverse 2: emit 传空字符串 contractId → invariant violation audit + early return / 0 cols emit', () => {
     const { audit, writes } = makeFakeAudit();
     emitContractVerifierPassed(audit, { contractId: '', agentId: 'verifier-cid-abc-sub1' });

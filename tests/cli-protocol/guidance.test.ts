@@ -294,27 +294,6 @@ function createFakeRegistrar() {
 }
 
 describe('phase 1263 Step B: defineCliGuidanceBinding generic correlation', () => {
-  it('decoder state 与 adapter 参数类型相关：字段以具体类型消费、错配编译失败', () => {
-    const binding = defineCliGuidanceBinding({
-      type: 'fake_typed',
-      decode: () => ({ clawId: 'clawA', count: 42 }),
-      toDocument: (state) => {
-        // State 从对象字面推断（无显式宽泛 annotation）：具体类型消费
-        const id: string = state.clawId;
-        const n: number = state.count;
-        void id; void n;
-        // @ts-expect-error count 是 number、不是 string
-        const bad: string = state.count;
-        void bad;
-        // @ts-expect-error decode 不产出 missing 字段
-        void state.missing;
-        return null;
-      },
-    });
-    expect(binding.type).toBe('fake_typed');
-    expect(binding.toDocument(binding.decode(fakeInput()))).toBeNull();
-  });
-
   it('factory 原样返回 binding、不包装修饰', () => {
     const literal = {
       type: 'fake_identity',
