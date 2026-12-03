@@ -339,6 +339,54 @@ describe('Phase 2302 Step D restart cancellation', () => {
     expect(await readTaskCompletionRecord(f2.fs, corrupt.id)).toBeUndefined();
   }, 20_000);
 
+  it('P16: rechecks advance on the timer, repeated wake is coalesced, and a bad task does not block a good one', async () => {
+    const f = await setup('p16');
+    const state: PortState = { identity: identityFor('x'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs);
+    state.identity = identity;
+    const badId = 'ffffffff-ffff-4fff-8fff-ffffffffffff';
+    await f.fs.writeAtomic(`tasks/queues/running/${badId}.json`, JSON.stringify({
+      kind: 'tool', id: badId, shortId: badId.slice(0, 8), toolName: 'exec', args: {},
+      parentClawDir: '/tmp/claw', parentClawId: 'motion', createdAt: '2026-12-02T00:00:00.000Z',
+      isIdempotent: false, maxRetries: 0, retryCount: 0, completionProtocol: 2, deliveryMode: 'inbox',
+    }));
+    await persistCancelIntent(f.fs, badId, 'running');
+    await seedOwner.requestShutdown().completion;
+
+    const times: number[] = [];
+    const after: PortState = { identity, stopCalls: [], queryCalls: [] };
+    const port = portFor(after);
+    (port.requestStop as unknown as { mockImplementation: (fn: (request: { requestId: string; identity: TaskExecutionIdentity; reason: unknown }) => Promise<TaskStopObservation>) => void })
+      .mockImplementation(async request => {
+        times.push(Date.now());
+        after.stopCalls.push(request);
+        if (times.length >= 2) {
+          after.outcome = { identity, kind: 'completed', content: 'timer advanced once', recovery: 'none' };
+        }
+        if (after.outcome) {
+          return {
+            kind: 'settled', identity, requestId: request.requestId,
+            outcome: after.outcome, durability: { path: 'test', persisted: true, durable: true },
+          };
+        }
+        return { kind: 'requested', identity, requestId: request.requestId };
+      });
+    const restarted = f.makeOwner(port.execution);
+    await restarted.initialize();
+    // Repeated external wakes must not bypass the persisted 1s recheck cadence.
+    await Promise.all([restarted.cancelDetailed(id), restarted.cancelDetailed(id), restarted.cancelDetailed(id)]);
+    await vi.waitFor(async () => expect(await readTaskCompletionRecord(f.fs, id)).toBeDefined(), { timeout: 8_000 });
+    expect(await readTaskCompletionRecord(f.fs, id)).toMatchObject({ result: { content: 'timer advanced once' } });
+    expect(times.length).toBeGreaterThanOrEqual(2);
+    expect(times[1]! - times[0]!).toBeGreaterThanOrEqual(700);
+    expect(await f.fs.exists(`tasks/queues/running/${badId}.json`)).toBe(true);
+    expect(await readTaskCompletionRecord(f.fs, badId)).toBeUndefined();
+    expect(port.start).not.toHaveBeenCalled();
+    expect(port.resume).not.toHaveBeenCalled();
+  }, 20_000);
+
   it('P17: a waiting task with an existing attempt uses the real outcome, never cancelledWhileWaiting', async () => {
     const f = await setup('p17-wait');
     const state: PortState = { identity: identityFor('x'), stopCalls: [], queryCalls: [] };

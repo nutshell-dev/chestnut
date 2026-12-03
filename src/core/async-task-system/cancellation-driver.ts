@@ -66,7 +66,6 @@ interface TaskSchedule {
   attempt: number;
   timer?: ReturnType<typeof setTimeout>;
   running: boolean;
-  pendingImmediate: boolean;
   nextAt?: number;
 }
 
@@ -150,10 +149,7 @@ export class CancellationDriver {
   wake(taskId: string): void {
     if (this.stopped) return;
     const schedule = this.scheduleFor(taskId);
-    if (schedule.running) {
-      schedule.pendingImmediate = true;
-      return;
-    }
+    if (schedule.running) return; // repeated wake is coalesced into the in-flight check
     this.arm(schedule, 0);
   }
 
@@ -181,7 +177,7 @@ export class CancellationDriver {
   private scheduleFor(taskId: string): TaskSchedule {
     const existing = this.schedules.get(taskId);
     if (existing !== undefined) return existing;
-    const created: TaskSchedule = { taskId, attempt: 0, running: false, pendingImmediate: false };
+    const created: TaskSchedule = { taskId, attempt: 0, running: false };
     this.schedules.set(taskId, created);
     return created;
   }
@@ -217,10 +213,7 @@ export class CancellationDriver {
     } finally {
       if (this.active.get(schedule.taskId) === tracked) this.active.delete(schedule.taskId);
       if (this.stopped) return;
-      if (schedule.pendingImmediate) {
-        schedule.pendingImmediate = false;
-        this.arm(schedule, 0);
-      } else if (this.schedules.get(schedule.taskId) === schedule && schedule.nextAt === undefined) {
+      if (this.schedules.get(schedule.taskId) === schedule && schedule.nextAt === undefined) {
         this.schedules.delete(schedule.taskId);
       }
     }
