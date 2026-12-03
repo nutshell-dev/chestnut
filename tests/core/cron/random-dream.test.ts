@@ -283,43 +283,6 @@ Prompt: ...
 
   // ── Fix 3 回归：同 claw 后续契约 hint 不含"新claw" ───────────
 
-  it('Fix 3 回归：同一 claw 的第二个契约 hint 不含"新claw"', async () => {
-    // 同一 claw 两个契约
-    await fs.mkdir(
-      path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive', 'contract-A'),
-      { recursive: true }
-    );
-    await fs.mkdir(
-      path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive', 'contract-B'),
-      { recursive: true }
-    );
-
-    // 捕获传给 sub-agent 的 prompt
-    let capturedPrompt = '';
-    mockWritePendingSubAgentTask.mockImplementation(async (_audit: unknown, opts: { intent: string }) => {
-      capturedPrompt = opts.intent;
-      return taskId;
-    });
-
-    await writeTaskCompletion(motionDir, taskId, '=== started ===');
-
-    await runRandomDream(makeOpts(chestnutRoot, motionDir));
-
-    expect(capturedPrompt).not.toBe('');
-    const lines = capturedPrompt.split('\n').filter(l => l.includes('claw-1'));
-
-    // 第一个契约可以有"新claw"，第二个不应有
-    // 找到所有包含 contract-A 和 contract-B 的行
-    const lineA = lines.find(l => l.includes('contract-A'));
-    const lineB = lines.find(l => l.includes('contract-B'));
-
-    if (lineA && lineB) {
-      // 两行中，至多一行含"新claw"（首次出现保留，后续移除）
-      const newClawCount = lines.filter(l => l.includes('新claw')).length;
-      expect(newClawCount).toBeLessThanOrEqual(1);
-    }
-  });
-
   it('同 claw 多契约：仅首契约获「新claw」bonus（α / phase 585）', async () => {
     // claw-A 多契约 / claw-B 单契约 / 期望 claw-A 首契约 + claw-B 单契约获 hint「新claw」
     // claw-A 后续契约不获「新claw」hint（fixture 控）
