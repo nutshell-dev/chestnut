@@ -283,7 +283,13 @@ describe('Task System + SubAgent', () => {
 
       const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
 
-      // Result must be in inbox/pending/ (relative to clawDir=ctx.tempDir), NOT in claws/motion/inbox
+      // R1: TASK_COMPLETED means the execution result is durably committed; the
+      // owner packet/driver sends it asynchronously. done != delivered, so wait
+      // for the real inbox write instead of racing the driver.
+      await waitFor(async () => {
+        const files = await fs.readdir(inboxDir).catch(() => [] as string[]);
+        return files.length > 0;
+      });
       const inboxFiles = await fs.readdir(inboxDir).catch(() => [] as string[]);
       expect(inboxFiles.length).toBeGreaterThan(0);
       expect(inboxFiles.every((f: string) => f.endsWith('.md'))).toBe(true);
