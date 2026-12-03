@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem, type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
 import { createWatcher, type Watcher, type WatcherFactory } from '../../../src/foundation/file-watcher/index.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import {
@@ -71,15 +71,85 @@ afterEach(async () => {
   while (roots.length > 0) await cleanupTempDir(roots.pop()!);
 });
 
+class ReceiverFaultFs extends NodeFileSystem {
+  requestFileSyncFailures = 0;
+  requestParentSyncFailures = 0;
+  ackFileSyncFailures = 0;
+  ackParentSyncFailures = 0;
+  ackWriteFailures = 0;
+  requestFileSyncs = 0;
+  requestParentSyncs = 0;
+  ackFileSyncs = 0;
+  ackParentSyncs = 0;
+  ackReads = 0;
+
+  override syncSync(recordPath: string): void {
+    if (recordPath.includes('/stop-requests/') && recordPath.endsWith('.json')) {
+      this.requestFileSyncs += 1;
+      if (this.requestFileSyncFailures > 0) {
+        this.requestFileSyncFailures -= 1;
+        throw new Error('injected request file sync failure');
+      }
+    } else if (recordPath.endsWith('/stop-requests')) {
+      this.requestParentSyncs += 1;
+      if (this.requestParentSyncFailures > 0) {
+        this.requestParentSyncFailures -= 1;
+        throw new Error('injected request parent sync failure');
+      }
+    } else if (recordPath.includes('/stop-acknowledgements/') && recordPath.endsWith('.json')) {
+      this.ackFileSyncs += 1;
+      if (this.ackFileSyncFailures > 0) {
+        this.ackFileSyncFailures -= 1;
+        throw new Error('injected ack file sync failure');
+      }
+    } else if (recordPath.endsWith('/stop-acknowledgements')) {
+      this.ackParentSyncs += 1;
+      if (this.ackParentSyncFailures > 0) {
+        this.ackParentSyncFailures -= 1;
+        throw new Error('injected ack parent sync failure');
+      }
+    }
+    super.syncSync(recordPath);
+  }
+
+  override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (recordPath.includes('/stop-acknowledgements/.') && this.ackWriteFailures > 0) {
+      this.ackWriteFailures -= 1;
+      throw new Error('injected ack staging write failure');
+    }
+    return super.writeAtomic(recordPath, content);
+  }
+
+  override async read(recordPath: string): Promise<string> {
+    if (recordPath.includes('/stop-acknowledgements/')) this.ackReads += 1;
+    return super.read(recordPath);
+  }
+}
+
+function silentWatcher(): WatcherFactory {
+  return (absolutePath, _callback) => ({
+    close: async () => {},
+    isActive: () => true,
+    getPath: () => absolutePath,
+  });
+}
+
 async function fixture(tag: string, options: {
   createWatcher?: WatcherFactory;
   driver?: SubagentExecutionDriver;
   fs?: FileSystem;
+  fsFactory?: (root: string) => FileSystem;
+  requesterFs?: FileSystem;
+  requesterFsFactory?: (root: string) => FileSystem;
+  boundAccess?: ReturnType<typeof makeTestAgentAccess>;
+  inputAccess?: ReturnType<typeof makeTestAgentAccess>;
 } = {}) {
   const root = await createTrackedTempDir(`chestnut-stop-receiver-${tag}-`);
   roots.push(root);
-  const fs = options.fs ?? new NodeFileSystem({ baseDir: root });
-  const access = makeTestAgentAccess();
+  const fs = options.fs ?? options.fsFactory?.(root) ?? new NodeFileSystem({ baseDir: root });
+  const requesterFs = options.requesterFs ?? options.requesterFsFactory?.(root) ?? new NodeFileSystem({ baseDir: root });
+  const access = options.boundAccess ?? makeTestAgentAccess();
+  const inputAccess = options.inputAccess ?? access;
   const completion = deferred<{ content: string }>();
   const signals: AbortSignal[] = [];
   const startAttempt = vi.fn();
@@ -98,10 +168,10 @@ async function fixture(tag: string, options: {
     driver,
     ...(options.createWatcher !== undefined ? { createWatcher: options.createWatcher } : {}),
   });
-  const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
+  const requester = createSubagentRunner({ fs: requesterFs, boundAccess: inputAccess, process: testProcessCapability() });
   const runId = `run-${tag}`;
   const resultDir = `results/${tag}`;
-  const ref = await runner.start({ runId, resultDir, input: prepared(access) });
+  const ref = await runner.start({ runId, resultDir, input: prepared(inputAccess) });
   return { fs, access, runner, requester, runId, resultDir, ref, completion, signals, startAttempt };
 }
 
@@ -301,5 +371,121 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
     completion.resolve({ content: 'retry scan consumed the request' });
     expect((await ref.completion).kind).toBe('interrupted');
+  });
+
+  it('R3-01/R3-02: request file or parent confirm failure keeps the signal clear until retry', async () => {
+    for (const target of ['file', 'parent'] as const) {
+      const f = await fixture(`r3-${target}`, {
+        fsFactory: root => {
+          const fs = new ReceiverFaultFs({ baseDir: root });
+          if (target === 'file') fs.requestFileSyncFailures = 1;
+          else fs.requestParentSyncFailures = 1;
+          return fs;
+        },
+      });
+      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      const ownerFs = f.fs as ReceiverFaultFs;
+      const requestId = randomUUID();
+      const requested = await f.requester.requestStop(requestFor(f.ref, requestId));
+      expect(requested.kind, target).toBe('requested');
+      await vi.waitFor(() => expect(target === 'file' ? ownerFs.requestFileSyncs : ownerFs.requestParentSyncs)
+        .toBeGreaterThan(0));
+      expect(f.signals[0]?.aborted, target).toBe(false);
+      // The receiver retries on the named cadence; the fault is now cleared.
+      await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+      f.completion.resolve({ content: `${target} confirmed once` });
+      await f.ref.completion;
+    }
+  });
+
+  it('R3-03: a publisher-only confirm failure still allows the receiver to confirm and abort once', async () => {
+    const f = await fixture('r3-03', {
+      requesterFsFactory: root => {
+        const fs = new ReceiverFaultFs({ baseDir: root });
+        fs.requestFileSyncFailures = 1;
+        return fs;
+      },
+    });
+    await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+    const requestId = randomUUID();
+    const requested = await f.requester.requestStop(requestFor(f.ref, requestId));
+    expect(requested.kind).toBe('unknown');
+    await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+    expect(f.signals[0]?.aborted).toBe(true);
+    f.completion.resolve({ content: 'receiver confirmed' });
+    await f.ref.completion;
+  });
+
+  it('R3-04: ack write/confirm failure only replays the original receipt and never the local stop', async () => {
+    for (const fault of ['write', 'parent'] as const) {
+      const f = await fixture(`r3-04-${fault}`, {
+        fsFactory: root => {
+          const fs = new ReceiverFaultFs({ baseDir: root });
+          if (fault === 'write') fs.ackWriteFailures = 1;
+          else fs.ackParentSyncFailures = 1;
+          return fs;
+        },
+      });
+      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      const stopSpy = vi.spyOn(f.ref, 'requestStop');
+      const requestId = randomUUID();
+      await f.requester.requestStop(requestFor(f.ref, requestId));
+      const ackPath = path.join(f.resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
+      await vi.waitFor(async () => expect(await f.fs.exists(ackPath)).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+      const original = await f.fs.read(ackPath);
+      const ownerFs = f.fs as ReceiverFaultFs;
+      await vi.waitFor(() => expect(fault === 'parent' ? ownerFs.ackParentSyncs : ownerFs.ackFileSyncs)
+        .toBeGreaterThanOrEqual(1), { timeout: RECEIVER_WAIT_BUDGET_MS });
+      f.completion.resolve({ content: 'ack replay done' });
+      await f.ref.completion;
+      expect(stopSpy, fault).toHaveBeenCalledTimes(1);
+      expect(await f.fs.read(ackPath), fault).toBe(original);
+    }
+  });
+
+  it('R3-05/R3-06: bad request is retained, and a silent watcher still falls back to scanning', async () => {
+    const f = await fixture('r3-05', { createWatcher: silentWatcher() });
+    await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+    const badPath = path.join(f.resultDir, 'execution/attempts/1/stop-requests/bad-name.json');
+    await f.fs.ensureDir(path.dirname(badPath));
+    await f.fs.writeAtomic(badPath, '{not-json');
+    const requestId = randomUUID();
+    await f.requester.requestStop(requestFor(f.ref, requestId));
+    await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+    expect(await f.fs.read(badPath)).toBe('{not-json');
+    f.completion.resolve({ content: 'fallback scan consumed valid request' });
+    await f.ref.completion;
+  });
+
+  it('R3-07: close during ensureDir barrier prevents a late watcher and late abort', async () => {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    class BlockingEnsureDirFs extends NodeFileSystem {
+      private blocked = false;
+      override async ensureDir(recordPath: string): Promise<void> {
+        if (!this.blocked && recordPath.endsWith('/stop-requests')) {
+          this.blocked = true;
+          entered.resolve();
+          await release.promise;
+        }
+        return super.ensureDir(recordPath);
+      }
+    }
+    let watcherCreated = 0;
+    const f = await fixture('r3-07', {
+      fsFactory: root => new BlockingEnsureDirFs({ baseDir: root }),
+      createWatcher: absolutePath => {
+        watcherCreated += 1;
+        return { close: async () => {}, isActive: () => true, getPath: () => absolutePath };
+      },
+    });
+    await entered.promise;
+    f.completion.resolve({ content: 'closed at ensureDir barrier' });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    release.resolve();
+    const outcome = await f.ref.completion;
+    expect(outcome.content).toBe('closed at ensureDir barrier');
+    expect(watcherCreated).toBe(0);
+    expect(f.signals[0]?.aborted).toBe(false);
   });
 });
