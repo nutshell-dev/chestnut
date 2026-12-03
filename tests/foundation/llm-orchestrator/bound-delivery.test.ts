@@ -5,7 +5,6 @@ import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { readAll, StreamWriter } from '../../../src/foundation/stream/index.js';
-import { InputMeasurementLedger } from '../../../src/foundation/llm-orchestrator/input-measurement-ledger.js';
 import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 import {
   loadLLMInstanceState,
@@ -197,7 +196,7 @@ function allDiskText(dir: string): string {
 }
 
 describe('Phase 2265 Step H: bound delivery through real persistence consumers', () => {
-  it('joins the pre-request V5 binding to actual defaults, request facts, Stream, Audit and both replay ledgers', async () => {
+  it('joins the pre-request V5 binding to actual defaults, request facts, Stream and Audit evidence', async () => {
     const logs = await realLogs('bound-delivery-join-');
     const meterStarted = deferred();
     const releaseMeter = deferred();
@@ -302,9 +301,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
 
       const { raw, streamEvents, auditEvents } = await logs.read();
       const selectionReplay = InvocationSelectionLedger.replayJsonl(raw);
-      const measurementReplay = InputMeasurementLedger.replayJsonl(raw);
       expect(selectionReplay.diagnostics).toEqual([]);
-      expect(measurementReplay.diagnostics).toEqual([]);
       const invocation = selectionReplay.invocations.get(invocationId);
       expect(invocation).toMatchObject({ status: 'selected', selectedAttemptId: `${attemptId}:attempt:0` });
       expect(invocation?.attempts.get(`${attemptId}:attempt:0`)).toMatchObject({
@@ -329,23 +326,19 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
       });
 
       const requestAttemptId = `${attemptId}:request:${requestId}`;
-      const requestKey = JSON.stringify([invocationId, requestAttemptId, requestId]);
-      expect(measurementReplay.requests.get(requestKey)).toMatchObject({
-        status: 'completed',
-        prepared: {
-          invocationId, attemptId: requestAttemptId, requestId,
-          descriptor: { revision: 'descriptor-delivery-old-v1' },
-        },
-        terminal: {
-          invocationId, attemptId: requestAttemptId, requestId,
-          reconciliation: 'matched', measuredInputTokens: 17,
-        },
-      });
       const measurementEvents = streamEvents.filter(event =>
         event.type === 'input_measurement' && event.invocationId === invocationId);
-      expect(measurementEvents.map(event => event.attemptId)).toEqual([requestAttemptId, requestAttemptId]);
-      expect(measurementEvents.map(event => (event.observation as { requestId?: string }).requestId))
-        .toEqual([requestId, requestId]);
+      expect(measurementEvents).toHaveLength(2);
+      expect(measurementEvents).toMatchObject([
+        { attemptId: requestAttemptId, observation: {
+          kind: 'prepared', invocationId, attemptId: requestAttemptId, requestId,
+          descriptor: { revision: 'descriptor-delivery-old-v1' },
+        } },
+        { attemptId: requestAttemptId, observation: {
+          kind: 'completed', invocationId, attemptId: requestAttemptId, requestId,
+          reconciliation: 'matched', measuredInputTokens: 17,
+        } },
+      ]);
 
       const auditStarted = auditEvents.find(record =>
         record.type === 'llm_call_invocation_started' && auditColumn(record, 'invocation') === invocationId);

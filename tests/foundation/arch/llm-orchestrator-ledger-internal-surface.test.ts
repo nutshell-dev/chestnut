@@ -33,8 +33,7 @@ describe('Phase 2203 Step B: llm-orchestrator ledger internal surface', () => {
     expect(barrelSource).not.toMatch(/export\s+(?:type\s+)?\*/);
   });
 
-  it('owner module 保留两个 ledger class', () => {
-    expect(read('input-measurement-ledger.ts')).toMatch(/export class InputMeasurementLedger\b/);
+  it('owner module 保留选择 ledger class', () => {
     expect(read('invocation-selection-ledger.ts')).toMatch(/export class InvocationSelectionLedger\b/);
   });
 });

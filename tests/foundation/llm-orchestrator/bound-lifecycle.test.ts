@@ -5,7 +5,6 @@ import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { readAll, StreamWriter } from '../../../src/foundation/stream/index.js';
-import { InputMeasurementLedger } from '../../../src/foundation/llm-orchestrator/input-measurement-ledger.js';
 import { InvocationSelectionLedger } from '../../../src/foundation/llm-orchestrator/invocation-selection-ledger.js';
 import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { loadLLMInstanceState } from '../../../src/foundation/llm-orchestrator/instance-state.js';
@@ -295,7 +294,6 @@ describe('Phase 2265 Step H: bound stream lifecycle across retired views', () =>
 
       const { raw, streamEvents, auditEvents } = await logs.read();
       const selectionReplay = InvocationSelectionLedger.replayJsonl(raw);
-      const measurementReplay = InputMeasurementLedger.replayJsonl(raw);
       expect(selectionReplay.invocations.get(returnedInvocationId)).toMatchObject({ status: 'open' });
       expect(selectionReplay.invocations.get(returnedInvocationId)?.attempts.size).toBe(0);
       expect(selectionReplay.invocations.get(thrownInvocationId)).toMatchObject({ status: 'exhausted' });
@@ -310,23 +308,6 @@ describe('Phase 2265 Step H: bound stream lifecycle across retired views', () =>
 
       const returnedRequestAttemptId = `${returnedAttemptId}:request:${returnRequestId}`;
       const thrownRequestAttemptId = `${thrownAttemptId}:request:${throwRequestId}`;
-      const returnedRequestKey = JSON.stringify([
-        returnedInvocationId, returnedRequestAttemptId, returnRequestId,
-      ]);
-      const thrownRequestKey = JSON.stringify([
-        thrownInvocationId, thrownRequestAttemptId, throwRequestId,
-      ]);
-      expect(measurementReplay.diagnostics).toEqual([]);
-      for (const [key, invocationId, attemptId, requestId] of [
-        [returnedRequestKey, returnedInvocationId, returnedRequestAttemptId, returnRequestId],
-        [thrownRequestKey, thrownInvocationId, thrownRequestAttemptId, throwRequestId],
-      ]) {
-        expect(measurementReplay.requests.get(key)).toMatchObject({
-          status: 'failed',
-          prepared: { invocationId, attemptId, requestId, descriptor: { revision: expect.any(String) } },
-          terminal: { invocationId, attemptId, requestId, kind: 'failed', reason: 'provider_failed' },
-        });
-      }
 
       for (const [invocationId, attemptId, view] of [
         [returnedInvocationId, returnedAttemptId, returnView],
@@ -355,13 +336,15 @@ describe('Phase 2265 Step H: bound stream lifecycle across retired views', () =>
         [returnedInvocationId, returnedRequestAttemptId, returnRequestId],
         [thrownInvocationId, thrownRequestAttemptId, throwRequestId],
       ]) {
-        const events = streamEvents.filter(event =>
+        const facts = streamEvents.filter(event =>
           event.type === 'input_measurement' && event.invocationId === invocationId);
-        expect(events.map(event => event.attemptId)).toEqual([attemptId, attemptId]);
-        expect(events.map(event => (event.observation as { requestId?: string }).requestId))
-          .toEqual([requestId, requestId]);
-        expect(events.map(event => (event.observation as { kind?: string }).kind))
-          .toEqual(['prepared', 'failed']);
+        expect(facts).toHaveLength(2);
+        expect(facts).toMatchObject([
+          { attemptId, observation: { kind: 'prepared', invocationId, attemptId,
+            requestId, descriptor: { revision: expect.any(String) } } },
+          { attemptId, observation: { kind: 'failed', invocationId, attemptId,
+            requestId, reason: 'provider_failed' } },
+        ]);
       }
 
       const auditStarted = auditEvents.find(record =>
