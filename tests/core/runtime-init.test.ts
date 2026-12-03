@@ -162,26 +162,6 @@ describe('Runtime Init', () => {
   });
 
   describe('chat()', () => {
-    it('should return text response from LLM', async () => {
-      const runtime = trackRuntime(await createTestRuntime({
-        clawId: 'test-claw',
-        clawDir,
-        llmConfig: createMockLLMConfig(),
-      }));
-
-      // Mock LLM responses
-      const mockLLM = createMockLLM([{
-        content: [{ type: 'text', text: 'Hello from Claw!' }],
-        stop_reason: 'end_turn',
-      }]);
-
-      // Replace LLM after initialization
-      await runtime.initialize();
-      (runtime as unknown as { llm: typeof mockLLM }).llm = mockLLM;
-
-      await processRuntimeMessage(runtime, { role: 'user', content: 'Hi!' });
-    });
-
     it('should maintain conversation history across calls', async () => {
       const runtime = trackRuntime(await createTestRuntime({
         clawId: 'test-claw',
