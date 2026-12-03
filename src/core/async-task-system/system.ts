@@ -1221,12 +1221,17 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     taskKind: 'subagent',
     prepared: PreparedSubagentSchedule,
   ): Promise<PreparedScheduleResult> {
-    return this._runHeldWork(
+    const result = await this._runHeldWork(
       'schedule_prepared',
       prepared.id,
       () => this._schedulePreparedHeld(taskKind, prepared),
       { commit: true },
     );
+    // A prepared task may be written with O_EXCL, which the watcher bridge does
+    // not see as an ordinary atomic-write event. Nudge the dispatch loop so a
+    // newly persisted task cannot wait for an unrelated filesystem event.
+    if (!this._shuttingDown) this._signalWork();
+    return result;
   }
 
   private async _schedulePreparedHeld(
