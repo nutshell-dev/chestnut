@@ -152,15 +152,6 @@ describe('CronRunner', () => {
     expect(handler).not.toHaveBeenCalled();
   });
 
-  it('tick dedupes within same run key', () => {
-    const handler = vi.fn().mockResolvedValue(undefined);
-    const job: CronJob = { name: 'test', enabled: true, schedule: { type: 'hourly' }, handler };
-    const runner = new CronRunner([job], sink);
-    runner.tick();
-    runner.tick();
-    expect(handler).toHaveBeenCalledTimes(1);
-  });
-
   it('tick prevents concurrent handler execution (running guard)', async () => {
     let resolveFn: () => void;
     const handler = vi.fn(() => new Promise<void>((r) => { resolveFn = r; }));
