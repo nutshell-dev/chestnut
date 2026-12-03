@@ -14,7 +14,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { skillListCommand } from '../../src/cli/commands/skill-list.js';
-import { SKILL_PUBLISH_MARKER } from '../../src/foundation/skill-system/index.js';
+import { SKILL_PUBLISH_MARKER } from '../../src/foundation/skill-system/skill-paths.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 

@@ -19,7 +19,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { skillInstallUserCommand, skillInstallClawCommand } from '../../src/cli/commands/skill.js';
-import { SkillSystem, SKILL_PUBLISH_MARKER, SKILL_COMMIT_PROOF, SkillInstallationError, createSkillVersions } from '../../src/foundation/skill-system/index.js';
+import { SkillSystem, SkillInstallationError, createSkillVersions } from '../../src/foundation/skill-system/index.js';
+import { SKILL_PUBLISH_MARKER, SKILL_COMMIT_PROOF } from '../../src/foundation/skill-system/skill-paths.js';
 import { CliError } from '../../src/cli/errors.js';
 import { VersionStoreError } from '../../src/foundation/snapshot/index.js';
 import {

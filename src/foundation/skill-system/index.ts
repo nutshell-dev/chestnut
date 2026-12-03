@@ -6,7 +6,7 @@
 export { SkillSystem } from './registry.js';
 export type { SkillContextSource } from './registry.js';
 // phase 1435 F9: + BUNDLED_SKILLS_DIR_NAME barrel re-export
-export { SKILLS_DIR_DEFAULT, BUNDLED_SKILLS_DIR_NAME, SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX, SKILL_COMMIT_PROOF } from './skill-paths.js';
+export { SKILLS_DIR_DEFAULT, BUNDLED_SKILLS_DIR_NAME } from './skill-paths.js';
 
 export { createSkillSystem } from './registry.js';
 // phase 1872 Step G: 首载失败 owner 类型化错误（caller 按 owner 分类）
@@ -43,7 +43,4 @@ export type {
   SkillVersionErrorKind,
 } from './version-types.js';
 export { SkillVersionError } from './version-types.js';
-// Phase 1919 Step C: 分支编辑事务记录存储（editId 派生 + 持久化）
-export { createSkillEditStore, skillEditId } from './edit-store.js';
-export type { SkillEditRecord, SkillEditStore } from './edit-store.js';
 export { DISPATCH_WORKSPACES_DIR_NAME, DISPATCH_VERSION_STATE_DIR_NAME } from './skill-paths.js';
