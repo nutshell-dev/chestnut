@@ -14,7 +14,6 @@ import { requestRunMode } from '../../../src/foundation/process-manager/run-inte
 import { getRunIntentPath } from '../../../src/foundation/process-manager/paths.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
-const EVENT_TIMEOUT_MS = 2000;
 const POLL_INTERVAL_MS = 5;
 
 let tempDir: string | undefined;
@@ -45,25 +44,22 @@ async function nextFor(
   iterator: AsyncIterator<LifecycleObservation>,
   label: string,
 ): Promise<LifecycleObservation> {
-  let timer: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      iterator.next().then(result => {
-        if (result.done === true || result.value === undefined) {
-          throw new Error(`subscription ended before ${label}`);
-        }
-        return result.value;
-      }),
-      new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), EVENT_TIMEOUT_MS);
-      }),
-    ]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+  let result: IteratorResult<LifecycleObservation> | undefined;
+  let failed = false;
+  let failure: unknown;
+  void iterator.next().then(
+    value => { result = value; },
+    error => { failed = true; failure = error; },
+  );
+  await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS);
+  if (failed) throw failure;
+  if (result === undefined) throw new Error(`no lifecycle observation after scheduled poll: ${label}`);
+  if (result.done === true || result.value === undefined) throw new Error(`subscription ended before ${label}`);
+  return result.value;
 }
 
 beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   tempDir = await createTrackedTempDir('lifecycle-observation-');
   nodeFs = new NodeFileSystem({ baseDir: tempDir });
   const { audit } = makeAudit();
@@ -81,6 +77,7 @@ afterEach(async () => {
   } finally {
     subscriptions.clear();
     vi.restoreAllMocks();
+    vi.useRealTimers();
     if (tempDir !== undefined) await cleanupTempDir(tempDir);
     tempDir = undefined;
   }
@@ -135,6 +132,7 @@ describe('phase 2280 C01: lifecycle observation', () => {
 
       const intentBeforeClose = nodeFs.readSync(getRunIntentPath(daemonDir()));
       await subscription.close();
+      expect(vi.getTimerCount()).toBe(0);
       expect(nodeFs.readSync(getRunIntentPath(daemonDir()))).toBe(intentBeforeClose);
 
       // A missed notification is harmless: consumers can always re-read the disk fact.
@@ -142,6 +140,21 @@ describe('phase 2280 C01: lifecycle observation', () => {
       expect(reread.intent).toMatchObject({ kind: 'known', value: { mode: 'stopped', revision: 2 } });
       expect(reread.revision).toBe(2);
       expect(await iterator.next()).toEqual({ done: true, value: undefined });
+    });
+  });
+
+  it('phase2298 unchanged polls do not emit and close resolves pending next', async () => {
+    await withSubscription(async ({ subscription, iterator }) => {
+      await nextFor(iterator, 'initial observation');
+      let result: IteratorResult<LifecycleObservation> | undefined;
+      const pending = iterator.next().then(value => { result = value; return value; });
+      await vi.advanceTimersByTimeAsync(POLL_INTERVAL_MS * 3);
+      expect(result).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(1);
+      await subscription.close();
+      expect(await pending).toEqual({ done: true, value: undefined });
+      expect(vi.getTimerCount()).toBe(0);
+      expect(inspectLifecycle(ctx, daemonDir()).intent.kind).toBe('never_requested');
     });
   });
 
@@ -159,6 +172,7 @@ describe('phase 2280 C01: lifecycle observation', () => {
       throw cause;
     })).rejects.toBe(cause);
     expect(closeCallCount()).toBe(1);
+    expect(vi.getTimerCount()).toBe(0);
     expect(pending).toBeDefined();
     expect(await pending).toEqual({ done: true, value: undefined });
     expect(nodeFs.readSync(getRunIntentPath(daemonDir()))).toBe(before);
