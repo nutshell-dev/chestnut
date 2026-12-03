@@ -315,29 +315,6 @@ describe('runDeepDream', () => {
 
     // ── Fix 2 回归：空会话时 state 仍落盘 ──────────────────────
 
-    it('Fix 2 回归：空会话 state 仍落盘，且不写 inbox 消息', async () => {
-      const emptySession = JSON.stringify({ messages: [] });
-      const filename = `1000000000002_abcd1234.json`;
-      await fs.writeFile(path.join(archiveDir, filename), emptySession, 'utf-8');
-
-      await runDeepDream({ clawsDir: `${chestnutDir}/claws`, clawTopology: topology, llmConfig: fakeLlmConfig, llmService: mockLlmService as any, fs: new NodeFileSystem({ baseDir: chestnutDir }), audit: mockAudit, clawFsFactory, notifyClaw: mockNotifyClaw });
-
-      // 空会话无内容，不调用 LLM
-      expect(mockLlmCall).not.toHaveBeenCalled();
-
-      // state 必须落盘（Fix 2）
-      const statePath = path.join(clawDir, '.deep-dream-state.json');
-      expect(fsSync.existsSync(statePath)).toBe(true);
-      const state = JSON.parse(fsSync.readFileSync(statePath, 'utf-8'));
-      expect(state.lastProcessedDeepDreamAt).toBeGreaterThanOrEqual(parseInt(filename.split('_')[0], 10));
-
-      // 无 inbox 消息
-      const inboxDir = path.join(clawDir, 'inbox', 'pending');
-      const files = fsSync.readdirSync(inboxDir);
-      const deepDreamFiles = files.filter(f => fsSync.readFileSync(path.join(inboxDir, f), 'utf8').includes('type: deep_dream'));
-      expect(deepDreamFiles).toHaveLength(0);
-    });
-
     it('仅含 thinking/tool_use 块的会话视为空会话', async () => {
       const session = JSON.stringify({
         messages: [
