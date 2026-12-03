@@ -22,6 +22,7 @@ import type { PostProcessor } from './post-processors/types.js';
 import type { DeliverySink, ExecutionContextNoticeInbox, FullTaskId, SubAgentTask, TaskExecutionPort, TaskExecutionOutcome, TaskSourceOutcome, TaskStopObservation } from './types.js';
 import {
   CANCELLATION_ERROR_RECHECK_MS,
+  CANCELLATION_RECHECK_CAP_MS,
   nextBackoffMs,
   persistCancellationObservation,
   persistResolvedCancelTarget,
@@ -55,6 +56,7 @@ export interface CancellationDriverDeps {
   /** Registers the run in ATS held-work so shutdown observes it. */
   readonly hold?: (taskId: string, operation: () => Promise<void>) => Promise<void>;
   readonly now?: () => number;
+  readonly monotonicNow?: () => number;
 }
 
 export interface CancellationDriverObservation {
@@ -69,6 +71,8 @@ interface TaskSchedule {
   timer?: ReturnType<typeof setTimeout>;
   running: boolean;
   nextAt?: number;
+  dueMonoMs?: number;
+  initializing?: boolean;
 }
 
 function errorCategory(outcome: TaskSourceOutcome): string {
@@ -119,9 +123,12 @@ export class CancellationDriver {
   private initialized = false;
   private scanTimer?: ReturnType<typeof setInterval>;
   private readonly now: () => number;
+  private readonly monotonicNow: () => number;
+  private readonly observationSequence = new Map<string, number>();
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
+    this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
   }
 
   observe(): CancellationDriverObservation {
@@ -147,12 +154,43 @@ export class CancellationDriver {
     this.scanTimer.unref?.();
   }
 
-  /** Immediate wake after cancel-intent persistence; never waits for completion. */
+  /** Wake only requests a schedule; a persisted future deadline is never cleared by a wake. */
   wake(taskId: string): void {
+    void this.ensureScheduled(taskId);
+  }
+
+  private async ensureScheduled(taskId: string): Promise<void> {
     if (this.stopped) return;
     const schedule = this.scheduleFor(taskId);
-    if (schedule.running) return; // repeated wake is coalesced into the in-flight check
-    this.arm(schedule, 0);
+    if (schedule.running || schedule.initializing) return;
+    if (schedule.timer !== undefined && schedule.nextAt !== undefined && schedule.nextAt > this.now()) return;
+    schedule.initializing = true;
+    try {
+      let latest;
+      try {
+        latest = await readLatestCancellationObservation(this.deps.fs, taskId);
+      } catch (error) {
+        this.auditFailure('cancellation_deadline_restore', error, taskId);
+        this.arm(schedule, 0);
+        return;
+      }
+      if (latest.kind === 'ok') {
+        this.observationSequence.set(taskId, latest.record.sequence ?? 0);
+        schedule.attempt = latest.record.retryOrdinal ?? schedule.attempt;
+        const nextAt = latest.record.nextAtMs;
+        if (nextAt !== undefined) {
+          schedule.nextAt = nextAt;
+          const savedDelay = latest.record.retryDelayMs
+            ?? Math.min(Math.max(0, nextAt - this.now()), CANCELLATION_RECHECK_CAP_MS);
+          const delay = Math.min(savedDelay, Math.max(0, nextAt - this.now()));
+          this.arm(schedule, delay);
+          return;
+        }
+      }
+      this.arm(schedule, 0);
+    } finally {
+      schedule.initializing = false;
+    }
   }
 
   /** Stop admission and timers; already-started held work keeps running. */
@@ -187,8 +225,15 @@ export class CancellationDriver {
   private arm(schedule: TaskSchedule, delayMs: number): void {
     if (this.stopped) return;
     if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+    schedule.nextAt = schedule.nextAt ?? this.now() + delayMs;
+    schedule.dueMonoMs = this.monotonicNow() + delayMs;
     const timer = setTimeout(() => {
       schedule.timer = undefined;
+      const remaining = (schedule.dueMonoMs ?? 0) - this.monotonicNow();
+      if (remaining > 0) {
+        this.arm(schedule, remaining);
+        return;
+      }
       void this.run(schedule);
     }, Math.max(0, delayMs));
     timer.unref?.();
@@ -244,7 +289,7 @@ export class CancellationDriver {
           if (directory === TASKS_QUEUES_PENDING_DIR && intent.sourceQueue === 'pending'
               && !(await this.hasExecutionBinding(taskId))) continue;
           if (this.schedules.has(taskId)) continue;
-          this.wake(taskId);
+          await this.ensureScheduled(taskId);
         } catch (error) {
           this.auditFailure('cancellation_scan_task', error, taskId);
         }
@@ -297,7 +342,7 @@ export class CancellationDriver {
     taskId: string,
     state: CancellationObservationRecord['state'],
     nextAtMs: number | undefined,
-    extra: { requestId?: string; attemptId?: string; reason?: string; evidence?: unknown } = {},
+    extra: { requestId?: string; attemptId?: string; reason?: string; evidence?: unknown; stage?: string } = {},
   ): CancellationObservationRecord {
     const observedAtMs = this.now();
     return {
@@ -309,6 +354,7 @@ export class CancellationDriver {
       state,
       ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
       ...(extra.evidence !== undefined ? { evidence: extra.evidence } : {}),
+      ...(extra.stage !== undefined ? { stage: extra.stage } : {}),
       observedAtMs,
       ...(nextAtMs !== undefined ? { nextAtMs } : {}),
     };
@@ -317,19 +363,29 @@ export class CancellationDriver {
   private async persistObservation(
     schedule: TaskSchedule,
     record: CancellationObservationRecord,
-  ): Promise<void> {
-    const persisted = await persistCancellationObservation(this.deps.fs, record);
+  ): Promise<boolean> {
+    const sequence = (this.observationSequence.get(schedule.taskId) ?? 0) + 1;
+    const enriched: CancellationObservationRecord = {
+      ...record,
+      schema_version: 2,
+      sequence,
+      retryOrdinal: schedule.attempt,
+      ...(record.nextAtMs !== undefined
+        ? { retryDelayMs: Math.max(0, record.nextAtMs - this.now()) }
+        : {}),
+      stage: record.stage ?? record.state,
+    };
+    const persisted = await persistCancellationObservation(this.deps.fs, enriched);
     if (!persisted.ok) {
       // The in-memory schedule remains authoritative for this process; the
       // failure is visible and never presented as a durable retry promise.
       this.auditFailure('cancellation_observation', persisted.error ?? 'unknown', schedule.taskId);
-      const latest = await readLatestCancellationObservation(this.deps.fs, schedule.taskId);
-      if (latest.kind === 'ok' && latest.record.nextAtMs !== undefined) {
-        schedule.nextAt = latest.record.nextAtMs;
-      }
-      return;
+      if (enriched.nextAtMs !== undefined) schedule.nextAt = enriched.nextAtMs;
+      return false;
     }
+    this.observationSequence.set(schedule.taskId, sequence);
     if (record.nextAtMs !== undefined) schedule.nextAt = record.nextAtMs;
+    return true;
   }
 
   private async runOnce(taskId: string): Promise<void> {
@@ -414,6 +470,19 @@ export class CancellationDriver {
       return;
     }
     const target = persisted.target;
+
+    // Persist the conservative requesting deadline before the side-effecting
+    // owner call. A crash after this point must wait the saved 60s window.
+    const requestingPersisted = await this.persistObservation(schedule, this.record(
+      taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId: target.requestId, attemptId: target.identity.attemptId,
+        reason: 'stop_request_inflight', stage: 'requesting',
+      },
+    ));
+    if (!requestingPersisted) {
+      await this.scheduleNextError(schedule);
+      return;
+    }
 
     let observation: TaskStopObservation;
     try {
