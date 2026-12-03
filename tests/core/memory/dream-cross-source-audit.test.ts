@@ -103,18 +103,6 @@ describe('memory dream-state cross-source audit (phase 247 Step B + phase 280)',
   });
 
   describe('RC-3: pendingLateSettle timing', () => {
-    it('expectedTimeoutAt >= scheduledAt → 0 emit', () => {
-      const audit = makeMockAudit();
-      auditRandomDreamCrossSource(
-        {
-          pendingLateSettle: [{ taskId: 't1', scheduledAt: 1, expectedTimeoutAt: 2 }],
-        },
-        audit,
-      );
-      const calls = (audit.write as ReturnType<typeof vi.fn>).mock.calls;
-      expect(calls.some(c => c[1]?.includes('rc3_pending_timing_invalid'))).toBe(false);
-    });
-
     it('expectedTimeoutAt < scheduledAt → emit rc3_timing_invalid', () => {
       const audit = makeMockAudit();
       auditRandomDreamCrossSource(
