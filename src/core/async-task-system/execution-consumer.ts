@@ -319,6 +319,7 @@ export async function consumeTaskExecution(
   const base = {
     content: outcome.content,
     sourceIsError: outcome.kind !== 'completed',
+    sourceKind: outcome.kind,
     ...(outcome.kind !== 'completed' ? { errorCategory: errorCategory(outcome) } : {}),
   };
   if (outcome.recovery === 'execution_context') {

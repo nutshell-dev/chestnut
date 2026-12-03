@@ -46,6 +46,10 @@ import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from './c
 import { createDeliveryDriver } from './delivery-driver.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
 import { readCancelIntent, persistCancelIntent, hasCompletionArtifact } from './cancel-intent.js';
+import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
+import { readCancelTarget } from './cancel-target.js';
+import { createCancellationDriver } from './cancellation-driver.js';
+import { readLatestCancellationObservation } from './cancellation-recovery.js';
 import { readTaskCompletionRecord } from './processed-result-store.js';
 import { migrateLegacyTaskToV2 } from './completion-migration.js';
 import {
@@ -183,6 +187,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private readonly pendingQueueMax: number;
   private readonly completionOwner: InternalTaskCompletionOwner;
   private readonly deliveryDriver: import('./types.js').TaskDeliveryDriverLifecycle;
+  private readonly cancellationDriver: import('./cancellation-driver.js').CancellationDriver;
   private readonly sendResult: SendResult<SubAgentTask>;
   private readonly sendFallbackResult: SendFallbackResult<SubAgentTask | ToolTask>;
   private readonly sendToolResult: SendToolResult<ToolTask>;
@@ -506,6 +511,23 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     ownerRef = completionOwner;
     this.deliveryDriver = deliveryDriver;
     this.completionOwner = completionOwner;
+    this.cancellationDriver = createCancellationDriver({
+      fs,
+      execution: this.execution,
+      auditWriter: options.auditWriter,
+      mutationQueue: this.mutationQueue,
+      completion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
+      postProcessors: this.postProcessors,
+      deliverySink: this.deliverySink,
+      ...(options.selfInbox !== undefined ? { selfInbox: options.selfInbox } : {}),
+      onWaitScheduled: (fact) => {
+        this._scheduleWaitDeadlineCheck(fact.expiresAt);
+        this.options.onWaitScheduled?.(fact);
+      },
+      hold: (taskId, operation) => this._runHeldWork(
+        'cancellation', taskId, () => operation(), { allowWhenStopping: true },
+      ),
+    });
     this.selfInbox = options.selfInbox;
     this.registry = options.registry;
     this.fsFactory = options.fsFactory;
@@ -678,6 +700,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     });
     await this.deliveryDriver.initialize();
     await this._rescheduleWaitDeadlineFromDisk();
+    // Step D: start automatic cancellation recovery after the startup scan.
+    await this.cancellationDriver.initialize();
     this.initialized = true;
 
   }
@@ -1832,6 +1856,21 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   /**
+   * Phase 2302: a cancellation may claim "not executed" only when neither an
+   * execution link nor a cancel target exists. Corrupt/unreadable evidence is
+   * unknown, never absence.
+   */
+  private async _hasExecutionBinding(fullId: FullTaskId): Promise<boolean> {
+    try {
+      if (await readTaskExecutionLinkForQuery(this.fs, fullId) !== undefined) return true;
+    } catch {
+      return true;
+    }
+    const target = await readCancelTarget(this.fs, fullId);
+    return target.kind !== 'absent';
+  }
+
+  /**
    * Derive pending task ids from the pending directory, excluding tasks that are
    * currently being cancelled. Returns canonical FullTaskIds.
    */
@@ -1889,6 +1928,19 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         if (await hasCompletionArtifact(this.fs, String(task.id))) continue;
         const cancellation = await readCancelIntent(this.fs, String(task.id));
         if (cancellation) {
+          if (cancellation.sourceQueue === 'running' || await this._hasExecutionBinding(id)) {
+            // A cancellation that might target a started attempt is not a
+            // "never executed" fact. Leave the file; the cancellation driver owns it.
+            this.cancellationDriver.wake(String(task.id));
+            this.auditWriter?.write(
+              TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED,
+              `fullTaskId=${id}`,
+              `shortTaskId=${deriveShortIdFromTaskId(id)}`,
+              'context=pending_cancel_has_execution_binding',
+              'reason=delegated_to_cancellation_driver',
+            );
+            continue;
+          }
           await this.completionOwner.complete(task, cancelledBeforeExecutionResult(),
             { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
           continue;
@@ -2290,6 +2342,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         const completed = await hasCompletionArtifact(this.fs, String(task.id));
         const cancelled = await readCancelIntent(this.fs, String(task.id));
         if (completed || this._shuttingDown) return;
+        if (cancelled && await this._hasExecutionBinding(task.id as FullTaskId)) {
+          // The task may already have a real attempt; only the cancellation
+          // driver may consume its outcome. Never fabricate "not executed".
+          this.cancellationDriver.wake(String(task.id));
+          return;
+        }
         if (cancelled || signal.aborted) {
           await this.completionOwner.completeLocked(task, cancelledBeforeExecutionResult(),
             { terminal: 'failed', disposition: 'cancelled', delivery: task.deliveryMode ?? 'inbox' });
@@ -2725,12 +2783,30 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       const wait = queue === 'running'
         ? await loadLLMWait(this.fs, `${TASKS_QUEUES_RESULTS_DIR}/${fullId}`) : undefined;
       if (queue === 'running' && wait?.kind !== 'ok') {
-        // No process-local execution authority survived restart. The durable
-        // cancellation blocks dispatch; observing an owner cannot grant stop.
+        // A durable cancellation blocks dispatch. Step D hands the exact target
+        // binding and request to the automatic cancellation driver; the caller
+        // never waits for the remote stop.
+        this.cancellationDriver.wake(fullId);
         emitRecoveryFailed(this.auditWriter, { taskId: fullId,
-          context: 'cancel_recovery_pending', error: 'stop authority unavailable after restart' });
+          context: 'cancel_recovery_pending', error: 'delegated to cancellation driver' });
         return { outcome: { kind: 'completion_pending', taskId: fullId,
-          reason: 'execution_stop_unconfirmed', evidence: { cancelIntent: await readCancelIntent(this.fs, fullId) } } };
+          reason: 'execution_stop_unconfirmed',
+          evidence: {
+            cancelIntent: await readCancelIntent(this.fs, fullId),
+            target: await readCancelTarget(this.fs, fullId),
+            observation: await readLatestCancellationObservation(this.fs, fullId),
+          } } };
+      }
+      if (queue === 'pending' && await this._hasExecutionBinding(fullId)) {
+        // A pending queue file with a recorded execution attempt is not a
+        // "never executed" task; the driver must consume the real outcome.
+        this.cancellationDriver.wake(fullId);
+        return { outcome: { kind: 'completion_pending', taskId: fullId,
+          reason: 'execution_stop_unconfirmed',
+          evidence: {
+            cancelIntent: await readCancelIntent(this.fs, fullId),
+            target: await readCancelTarget(this.fs, fullId),
+          } } };
       }
       const from = queue === 'running' ? 'running_waiting' as const : 'pending' as const;
       const receipt = await this.completionOwner.completeLocked(parsed,
@@ -2897,6 +2973,12 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     } catch (error) {
       // silent: stop failure is retained in the shutdown observation.
       this._recordFailure('delivery_driver_stop', error);
+    }
+    try {
+      this.cancellationDriver.requestStop();
+    } catch (error) {
+      // silent: stop failure is retained in the shutdown observation.
+      this._recordFailure('cancellation_driver_stop', error);
     }
     const initialIds = Array.from(this.executingTasks.keys());
     let completeObservation!: (observation: TaskShutdownObservation) => void;

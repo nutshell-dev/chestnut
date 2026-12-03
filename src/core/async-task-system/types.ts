@@ -291,6 +291,8 @@ export type SubAgentTask = CommonSubAgentTaskFields & { intent: string; mode?: s
 export interface TaskExecutionOutcome {
   readonly content: string;
   readonly sourceIsError: boolean;
+  /** Phase 2302: original owner outcome kind; cancellation uses interrupted. */
+  readonly sourceKind?: TaskSourceOutcomeKind;
   /** 失败分类（classifyTaskError 产物；成功时缺省）。 */
   readonly errorCategory?: string;
   /**
@@ -376,6 +378,88 @@ export interface TaskStopReceipt {
   readonly durable: boolean;
 }
 
+// ─── Phase 2302 Step D: ATS-owned stop request/observation port ──────────────
+
+export interface TaskStopRequest {
+  readonly identity: TaskExecutionIdentity;
+  /** UUID chosen by ATS before persisting cancel-target.json; retries reuse it. */
+  readonly requestId: string;
+  readonly reason: unknown;
+}
+
+export interface TaskStopQuery {
+  readonly identity: TaskExecutionIdentity;
+  readonly requestId: string;
+}
+
+export interface TaskStopDurability {
+  readonly path: string;
+  readonly persisted: boolean;
+  readonly durable: boolean;
+  readonly error?: string;
+}
+
+export interface TaskStopRequestFact {
+  readonly requestId: string;
+  readonly path: string;
+  readonly requestedAtMs: number;
+}
+
+export interface TaskStopAcknowledgementFact {
+  readonly requestId: string;
+  readonly path: string;
+  readonly acknowledgedAtMs: number;
+}
+
+/**
+ * Structurally compatible with the SubAgent owner's named observation union.
+ * `requested`/`applied` prove only persistence/receipt; `settled` is the real
+ * owner outcome consumed by ATS. blocked/unknown keep concrete evidence.
+ */
+export type TaskStopObservation =
+  | {
+      readonly kind: 'requested';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+      readonly request?: TaskStopRequestFact;
+      readonly durability?: TaskStopDurability;
+    }
+  | {
+      readonly kind: 'applied';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+      readonly request?: TaskStopRequestFact;
+      readonly acknowledgement?: TaskStopAcknowledgementFact;
+      readonly durability?: TaskStopDurability;
+    }
+  | {
+      readonly kind: 'settled';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+      readonly request?: TaskStopRequestFact;
+      readonly outcome: TaskSourceOutcome;
+      readonly durability?: TaskStopDurability;
+    }
+  | {
+      readonly kind: 'blocked';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+      readonly reason: string;
+      readonly evidence?: unknown;
+    }
+  | {
+      readonly kind: 'unknown';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+      readonly reason: string;
+      readonly evidence?: unknown;
+    }
+  | {
+      readonly kind: 'not_found';
+      readonly identity: TaskExecutionIdentity;
+      readonly requestId: string;
+    };
+
 export interface TaskExecutionRef extends TaskExecutionObserver {
   readonly completion: Promise<TaskSourceOutcome>;
   requestStop(reason: unknown): Promise<TaskStopReceipt>;
@@ -426,6 +510,10 @@ export interface TaskExecutionPort {
   open(identity: TaskExecutionQuery): Promise<TaskExecutionObservation>;
   resume(request: TaskExecutionResumeRequest): Promise<TaskExecutionRef>;
   inspectRecoveryReadiness(query: TaskExecutionQuery): Promise<TaskExecutionRecoveryReadiness>;
+  /** Phase 2302: persist/confirm one exact attempt's stop request (owner protocol). */
+  requestStop(request: TaskStopRequest): Promise<TaskStopObservation>;
+  /** Phase 2302: pure read of request/ack/outcome facts; never writes or confirms. */
+  queryStop(query: TaskStopQuery): Promise<TaskStopObservation>;
 }
 
 export interface TaskExecutionLink extends TaskExecutionIdentity {

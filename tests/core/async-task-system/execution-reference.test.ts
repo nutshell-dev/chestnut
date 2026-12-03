@@ -136,7 +136,7 @@ describe('Phase 2248 F execution references', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
     const record = await readTaskCompletionRecord(fs, item.id);
-    expect(record).toMatchObject({ terminal: 'failed', disposition: 'execution_failed' });
+    expect(record).toMatchObject({ terminal: 'failed', disposition: 'cancelled' });
     await vi.waitFor(async () => {
       const packets = await scanDeliveryPackets(fs);
       expect(packets.unknown).toEqual([]);

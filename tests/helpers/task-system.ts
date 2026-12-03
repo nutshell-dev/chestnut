@@ -1,4 +1,5 @@
 import { makeTestAgentAccess, makeTestPermissionChecker } from './agent-access.js';
+import { testProcessCapability } from './test-process-capability.js';
 import { vi } from 'vitest';
 import { randomUUID } from 'crypto';
 import type { LLMOrchestrator } from '../../src/foundation/llm-orchestrator/index.js';
@@ -25,6 +26,9 @@ import type {
   TaskExecutionStartRequest,
   TaskExecutionResumeRequest,
   TaskSourceOutcome,
+  TaskStopObservation,
+  TaskStopQuery,
+  TaskStopRequest,
 } from '../../src/core/async-task-system/types.js';
 import type { OwnedExecutionInputStore } from '../../src/core/async-task-system/execution-input-store.js';
 import type { Watcher, WatcherFactory, WatchEvent } from '../../src/foundation/file-watcher/index.js';
@@ -48,6 +52,7 @@ export function makeTaskSystemDeps(
     access: makeTestAgentAccess(),
     execution: createDefaultSubagentExecutionRunner({
       boundAccess: makeTestAgentAccess(),
+      process: testProcessCapability(),
       permissionChecker: makeTestPermissionChecker(),
       clawDir,
       syncDir: `${clawDir}/tasks/sync`,
@@ -109,10 +114,56 @@ export function makeTaskExecutionStub(
     return ref;
   };
   const start = vi.fn(create);
+  const stopRequests = new Map<string, { readonly requestId: string; readonly identity: TaskExecutionIdentity; readonly reason: unknown }>();
+  const findByRun = (runId: string, identity?: TaskExecutionIdentity): TaskExecutionRef | undefined => {
+    if (identity) return refs.get(`${identity.runId}\0${identity.resultDir}`);
+    for (const [key, candidate] of refs) if (key.startsWith(`${runId}\0`)) return candidate;
+    return undefined;
+  };
+  const requestStop = vi.fn(async (request: TaskStopRequest): Promise<TaskStopObservation> => {
+    const ref = findByRun(request.identity.runId, request.identity);
+    if (!ref) return { kind: 'not_found', identity: request.identity, requestId: request.requestId };
+    const view = await ref.read();
+    stopRequests.set(`${request.identity.runId}\0${request.requestId}`, {
+      requestId: request.requestId, identity: request.identity, reason: request.reason,
+    });
+    if (view.outcome) {
+      return {
+        kind: 'settled', identity: request.identity, requestId: request.requestId, outcome: view.outcome,
+        durability: { path: 'test', persisted: true, durable: true },
+      };
+    }
+    return {
+      kind: 'requested', identity: request.identity, requestId: request.requestId,
+      durability: { path: 'test', persisted: true, durable: true },
+    };
+  });
+  const queryStop = vi.fn(async (query: TaskStopQuery): Promise<TaskStopObservation> => {
+    const request = stopRequests.get(`${query.identity.runId}\0${query.requestId}`);
+    if (!request) return { kind: 'not_found', identity: query.identity, requestId: query.requestId };
+    const ref = findByRun(query.identity.runId, query.identity);
+    const view = ref ? await ref.read() : undefined;
+    if (view?.outcome) {
+      return {
+        kind: 'settled', identity: query.identity, requestId: query.requestId, outcome: view.outcome,
+        durability: { path: 'test', persisted: true, durable: false },
+      };
+    }
+    return { kind: 'requested', identity: query.identity, requestId: query.requestId };
+  });
   return {
     start,
+    requestStop,
+    queryStop,
     open: vi.fn(async (query: TaskExecutionQuery) => {
-      const ref = refs.get(keyOf(query)) ?? await create({ ...query, input: undefined });
+      const ref = refs.get(keyOf(query));
+      if (!ref) {
+        return {
+          kind: 'not_found' as const,
+          runId: query.runId,
+          resultDir: query.resultDir,
+        };
+      }
       const view = await ref.read();
       return {
         kind: 'found' as const,

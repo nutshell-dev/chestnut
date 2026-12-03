@@ -1,0 +1,578 @@
+/**
+ * @module L4.AsyncTaskSystem.CancellationDriver
+ * Phase 2302 Step D: automatic restart-cancellation recovery.
+ *
+ * ATS owns the cancel intent, the exact target binding, the recheck cadence and
+ * task completion. It calls the SubAgent port only through requestStop/queryStop
+ * and consumes a real owner outcome; it never starts, resumes, or takes over a
+ * dead owner.
+ */
+
+import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
+import type { AuditLog } from '../../foundation/audit/index.js';
+import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { emitRecoveryFailed } from './audit-emit.js';
+import { TASK_AUDIT_EVENTS } from './audit-events.js';
+import { readCancelIntent } from './cancel-intent.js';
+import { TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR } from './dirs.js';
+import { SubAgentTaskSchema } from './task-schemas.js';
+import { readTaskCompletionRecord } from './processed-result-store.js';
+import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
+import type { PostProcessor } from './post-processors/types.js';
+import type { DeliverySink, ExecutionContextNoticeInbox, FullTaskId, SubAgentTask, TaskExecutionPort, TaskExecutionOutcome, TaskSourceOutcome, TaskStopObservation } from './types.js';
+import {
+  CANCELLATION_ERROR_RECHECK_MS,
+  nextBackoffMs,
+  persistCancellationObservation,
+  persistResolvedCancelTarget,
+  readLatestCancellationObservation,
+  resolveCancellationTarget,
+  type CancellationObservationRecord,
+} from './cancellation-recovery.js';
+import {
+  consumeObservedTaskOutcome,
+  type ConsumeObservedOutcomeDeps,
+  type ObservedOutcomeConsumption,
+} from './subagent-executor.js';
+import type { UnifiedCompletionPort } from './unified-producer.js';
+import type { TaskMutationQueue } from './task-mutation-queue.js';
+import { readCancelTarget } from './cancel-target.js';
+
+const PERIODIC_SCAN_MS = 60_000;
+
+export interface CancellationDriverDeps {
+  readonly fs: FileSystem;
+  readonly execution: TaskExecutionPort;
+  readonly auditWriter: AuditLog;
+  readonly mutationQueue: TaskMutationQueue;
+  readonly completion: UnifiedCompletionPort;
+  readonly postProcessors: Map<string, PostProcessor>;
+  readonly deliverySink: DeliverySink;
+  readonly selfInbox?: ExecutionContextNoticeInbox;
+  readonly onWaitScheduled?: ConsumeObservedOutcomeDeps['onWaitScheduled'];
+  /** Registers the run in ATS held-work so shutdown observes it. */
+  readonly hold?: (taskId: string, operation: () => Promise<void>) => Promise<void>;
+  readonly now?: () => number;
+}
+
+export interface CancellationDriverObservation {
+  readonly active: readonly string[];
+  readonly scheduled: readonly string[];
+  readonly stopped: boolean;
+}
+
+interface TaskSchedule {
+  readonly taskId: string;
+  attempt: number;
+  timer?: ReturnType<typeof setTimeout>;
+  running: boolean;
+  pendingImmediate: boolean;
+  nextAt?: number;
+}
+
+function errorCategory(outcome: TaskSourceOutcome): string {
+  if (typeof outcome.cause === 'object' && outcome.cause !== null
+    && 'name' in outcome.cause && typeof outcome.cause.name === 'string') {
+    return outcome.cause.name;
+  }
+  return outcome.kind === 'interrupted' ? 'TaskExecutionInterrupted' : 'TaskExecutionFailed';
+}
+
+function executionContextCode(outcome: TaskSourceOutcome): string {
+  const cause = outcome.cause;
+  if (typeof cause === 'object' && cause !== null && 'code' in cause
+      && typeof cause.code === 'string' && cause.code.length > 0) return cause.code;
+  return 'execution_context';
+}
+
+/** Map the owner's settled outcome into the shared consumer shape. */
+function toExecutionOutcome(outcome: TaskSourceOutcome): TaskExecutionOutcome {
+  const base = {
+    content: outcome.content,
+    sourceIsError: outcome.kind !== 'completed',
+    sourceKind: outcome.kind,
+    ...(outcome.kind !== 'completed' ? { errorCategory: errorCategory(outcome) } : {}),
+  };
+  if (outcome.recovery === 'execution_context') {
+    return {
+      ...base,
+      blocked: {
+        kind: 'execution_context',
+        code: executionContextCode(outcome),
+        content: outcome.content,
+        ...(outcome.evidenceRef !== undefined ? { evidenceRef: outcome.evidenceRef } : {}),
+        execution: outcome.identity,
+      },
+    };
+  }
+  if (outcome.kind === 'failed' && outcome.recovery === 'uncertain_side_effect') {
+    return { ...base, uncertain: { reason: outcome.content } };
+  }
+  return base;
+}
+
+export class CancellationDriver {
+  private readonly schedules = new Map<string, TaskSchedule>();
+  private readonly active = new Map<string, Promise<void>>();
+  private stopped = false;
+  private initialized = false;
+  private scanTimer?: ReturnType<typeof setInterval>;
+  private readonly now: () => number;
+
+  constructor(private readonly deps: CancellationDriverDeps) {
+    this.now = deps.now ?? Date.now;
+  }
+
+  observe(): CancellationDriverObservation {
+    const scheduled = [...this.schedules.values()]
+      .filter(value => value.timer !== undefined || value.running)
+      .map(value => value.taskId);
+    return {
+      active: [...this.active.keys()],
+      scheduled,
+      stopped: this.stopped,
+    };
+  }
+
+  async initialize(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+    await this.scanRunning();
+    this.scanTimer = setInterval(() => {
+      void this.scanRunning().catch(error => {
+        this.auditFailure('cancellation_scan', error);
+      });
+    }, PERIODIC_SCAN_MS);
+    this.scanTimer.unref?.();
+  }
+
+  /** Immediate wake after cancel-intent persistence; never waits for completion. */
+  wake(taskId: string): void {
+    if (this.stopped) return;
+    const schedule = this.scheduleFor(taskId);
+    if (schedule.running) {
+      schedule.pendingImmediate = true;
+      return;
+    }
+    this.arm(schedule, 0);
+  }
+
+  /** Stop admission and timers; already-started held work keeps running. */
+  requestStop(): void {
+    this.stopped = true;
+    if (this.scanTimer !== undefined) {
+      clearInterval(this.scanTimer);
+      this.scanTimer = undefined;
+    }
+    for (const schedule of this.schedules.values()) {
+      if (schedule.timer !== undefined) {
+        clearTimeout(schedule.timer);
+        schedule.timer = undefined;
+      }
+    }
+  }
+
+  async whenIdle(): Promise<void> {
+    while (this.active.size > 0) {
+      await Promise.allSettled([...this.active.values()]);
+    }
+  }
+
+  private scheduleFor(taskId: string): TaskSchedule {
+    const existing = this.schedules.get(taskId);
+    if (existing !== undefined) return existing;
+    const created: TaskSchedule = { taskId, attempt: 0, running: false, pendingImmediate: false };
+    this.schedules.set(taskId, created);
+    return created;
+  }
+
+  private arm(schedule: TaskSchedule, delayMs: number): void {
+    if (this.stopped) return;
+    if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+    const timer = setTimeout(() => {
+      schedule.timer = undefined;
+      void this.run(schedule);
+    }, Math.max(0, delayMs));
+    timer.unref?.();
+    schedule.timer = timer;
+  }
+
+  private async run(schedule: TaskSchedule): Promise<void> {
+    if (this.stopped || schedule.running) return;
+    schedule.running = true;
+    const operation = (): Promise<void> => this.runOnce(schedule.taskId).catch(error => {
+      this.auditFailure('cancellation_run', error);
+    }).finally(() => {
+      schedule.running = false;
+    });
+    const held = this.deps.hold !== undefined
+      ? this.deps.hold(schedule.taskId, operation)
+      : operation();
+    const tracked = held.catch(error => {
+      this.auditFailure('cancellation_held', error);
+    });
+    this.active.set(schedule.taskId, tracked);
+    try {
+      await tracked;
+    } finally {
+      if (this.active.get(schedule.taskId) === tracked) this.active.delete(schedule.taskId);
+      if (this.stopped) return;
+      if (schedule.pendingImmediate) {
+        schedule.pendingImmediate = false;
+        this.arm(schedule, 0);
+      } else if (this.schedules.get(schedule.taskId) === schedule && schedule.nextAt === undefined) {
+        this.schedules.delete(schedule.taskId);
+      }
+    }
+  }
+
+  private async scanRunning(): Promise<void> {
+    if (this.stopped) return;
+    for (const directory of [TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_PENDING_DIR]) {
+      let entries;
+      try {
+        entries = await this.deps.fs.list(directory, { includeDirs: false });
+      } catch (error) {
+        if (isFileNotFound(error)) continue;
+        throw error;
+      }
+      for (const entry of entries) {
+        if (!entry.isFile || !entry.name.endsWith('.json')) continue;
+        const taskId = entry.name.slice(0, -'.json'.length);
+        try {
+          const raw = await this.deps.fs.read(entry.path);
+          const parsed = JSON.parse(raw) as unknown;
+          const task = SubAgentTaskSchema.safeParse(parsed);
+          if (!task.success || String(task.data.id) !== taskId) continue;
+          const intent = await readCancelIntent(this.deps.fs, taskId);
+          if (intent === undefined) continue;
+          if (directory === TASKS_QUEUES_PENDING_DIR && intent.sourceQueue === 'pending'
+              && !(await this.hasExecutionBinding(taskId))) continue;
+          if (this.schedules.has(taskId)) continue;
+          this.wake(taskId);
+        } catch (error) {
+          this.auditFailure('cancellation_scan_task', error, taskId);
+        }
+      }
+    }
+  }
+
+  private async hasExecutionBinding(taskId: string): Promise<boolean> {
+    try {
+      if (await readTaskExecutionLinkForQuery(this.deps.fs, taskId as FullTaskId) !== undefined) return true;
+    } catch {
+      return true;
+    }
+    const target = await readCancelTarget(this.deps.fs, taskId);
+    return target.kind !== 'absent';
+  }
+
+  private auditFailure(context: string, error: unknown, taskId?: string): void {
+    try {
+      this.deps.auditWriter.write(
+        TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED,
+        `site=async-task-system/cancellation-driver`,
+        `context=${context}`,
+        ...(taskId !== undefined ? [`taskId=${taskId}`] : []),
+        `error=${formatErr(error)}`,
+      );
+    } catch {
+      // silent: the driver must keep scanning even when its audit sink fails.
+    }
+  }
+
+  private async readRunningTask(taskId: string): Promise<SubAgentTask | undefined> {
+    for (const directory of [TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_PENDING_DIR]) {
+      let raw: string;
+      try {
+        raw = await this.deps.fs.read(`${directory}/${taskId}.json`);
+      } catch (error) {
+        if (isFileNotFound(error)) continue;
+        throw error;
+      }
+      const parsed = JSON.parse(raw) as unknown;
+      const task = SubAgentTaskSchema.safeParse(parsed);
+      if (!task.success || String(task.data.id) !== taskId) return undefined;
+      return task.data as SubAgentTask;
+    }
+    return undefined;
+  }
+
+  private record(
+    taskId: string,
+    state: CancellationObservationRecord['state'],
+    nextAtMs: number | undefined,
+    extra: { requestId?: string; attemptId?: string; reason?: string; evidence?: unknown } = {},
+  ): CancellationObservationRecord {
+    const observedAtMs = this.now();
+    return {
+      schema_version: 1,
+      kind: 'ats_cancellation_observation',
+      taskId,
+      ...(extra.requestId !== undefined ? { requestId: extra.requestId } : {}),
+      ...(extra.attemptId !== undefined ? { attemptId: extra.attemptId } : {}),
+      state,
+      ...(extra.reason !== undefined ? { reason: extra.reason } : {}),
+      ...(extra.evidence !== undefined ? { evidence: extra.evidence } : {}),
+      observedAtMs,
+      ...(nextAtMs !== undefined ? { nextAtMs } : {}),
+    };
+  }
+
+  private async persistObservation(
+    schedule: TaskSchedule,
+    record: CancellationObservationRecord,
+  ): Promise<void> {
+    const persisted = await persistCancellationObservation(this.deps.fs, record);
+    if (!persisted.ok) {
+      // The in-memory schedule remains authoritative for this process; the
+      // failure is visible and never presented as a durable retry promise.
+      this.auditFailure('cancellation_observation', persisted.error ?? 'unknown', schedule.taskId);
+      const latest = await readLatestCancellationObservation(this.deps.fs, schedule.taskId);
+      if (latest.kind === 'ok' && latest.record.nextAtMs !== undefined) {
+        schedule.nextAt = latest.record.nextAtMs;
+      }
+      return;
+    }
+    if (record.nextAtMs !== undefined) schedule.nextAt = record.nextAtMs;
+  }
+
+  private async runOnce(taskId: string): Promise<void> {
+    try {
+      await this.runOnceInner(taskId);
+    } catch (error) {
+      // A bad task or unreadable record must not block other tasks. The error is
+      // observable and the same task is retried on the error cadence.
+      this.auditFailure('cancellation_run_task', error, taskId);
+      const schedule = this.scheduleFor(taskId);
+      await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        reason: 'cancellation_driver_error', evidence: { error: formatErr(error) },
+      }));
+      await this.scheduleNextError(schedule);
+    }
+  }
+
+  private async runOnceInner(taskId: string): Promise<void> {
+    const schedule = this.scheduleFor(taskId);
+    const task = await this.readRunningTask(taskId);
+    if (task === undefined) {
+      this.schedules.delete(taskId);
+      return;
+    }
+    const intent = await readCancelIntent(this.deps.fs, taskId);
+    if (intent === undefined) {
+      this.schedules.delete(taskId);
+      return;
+    }
+    const authority = await readTaskCompletionRecord(this.deps.fs, taskId);
+    if (authority !== undefined) {
+      // Completion already owns the terminal move; cancellation must not race it.
+      this.schedules.delete(taskId);
+      return;
+    }
+
+    const existingTarget = await readCancelTarget(this.deps.fs, taskId);
+    const requestId = existingTarget.kind === 'ok' ? existingTarget.target.requestId : newUuid();
+    const resolved = await resolveCancellationTarget({
+      fs: this.deps.fs,
+      execution: this.deps.execution,
+      taskId,
+      requestId,
+      resultDir: `${TASKS_QUEUES_RESULTS_DIR}/${taskId}`,
+      now: this.now,
+    });
+    if (resolved.kind === 'unconfirmed') {
+      await this.persistObservation(schedule, this.record(taskId, 'unconfirmed', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        reason: resolved.reason, evidence: resolved.evidence,
+      }));
+      this.scheduleNextError(schedule);
+      return;
+    }
+    if (resolved.kind === 'conflict') {
+      await this.persistObservation(schedule, this.record(taskId, 'conflict', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId: resolved.existing.requestId,
+        attemptId: resolved.existing.identity.attemptId,
+        reason: 'cancel_target_conflict',
+        evidence: resolved.evidence,
+      }));
+      await this.scheduleNextError(schedule);
+      return;
+    }
+
+    const persisted = await this.deps.mutationQueue.run(taskId, async () => {
+      const completed = await readTaskCompletionRecord(this.deps.fs, taskId);
+      if (completed !== undefined) return { kind: 'terminal' as const };
+      return persistResolvedCancelTarget(this.deps.fs, resolved.target);
+    });
+    if (persisted.kind === 'terminal') {
+      this.schedules.delete(taskId);
+      return;
+    }
+    if (persisted.kind === 'conflict') {
+      await this.persistObservation(schedule, this.record(taskId, 'conflict', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId: persisted.existing.requestId,
+        attemptId: persisted.existing.identity.attemptId,
+        reason: 'cancel_target_conflict',
+        evidence: { existing: persisted.existing, candidate: persisted.candidate },
+      }));
+      await this.scheduleNextError(schedule);
+      return;
+    }
+    const target = persisted.target;
+
+    let observation: TaskStopObservation;
+    try {
+      observation = await this.deps.execution.requestStop({
+        identity: target.identity,
+        requestId: target.requestId,
+        reason: 'caller_requested',
+      });
+    } catch (error) {
+      await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId: target.requestId, attemptId: target.identity.attemptId,
+        reason: 'request_stop_threw', evidence: { error: formatErr(error) },
+      }));
+      await this.scheduleNextError(schedule);
+      return;
+    }
+
+    const consumption = await this.consumeObservation(task, target.requestId, target.identity.attemptId, observation, schedule);
+    if (consumption === 'done') {
+      this.schedules.delete(taskId);
+      return;
+    }
+    if (consumption === 'retry') {
+      schedule.attempt += 1;
+      const delay = schedule.nextAt !== undefined ? Math.max(0, schedule.nextAt - this.now()) : 0;
+      this.arm(schedule, delay);
+    }
+  }
+
+  private async scheduleNextError(schedule: TaskSchedule): Promise<void> {
+    schedule.nextAt = this.now() + CANCELLATION_ERROR_RECHECK_MS;
+    this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS);
+  }
+
+  private async queryToObservation(requestId: string, identity: TaskStopObservation['identity']): Promise<TaskStopObservation> {
+    try {
+      return await this.deps.execution.queryStop({ identity, requestId });
+    } catch (error) {
+      return {
+        kind: 'unknown', identity, requestId,
+        reason: `queryStop threw: ${formatErr(error)}`,
+      };
+    }
+  }
+
+  private async consumeObservation(
+    task: SubAgentTask,
+    requestId: string,
+    attemptId: string,
+    observation: TaskStopObservation,
+    schedule: TaskSchedule,
+  ): Promise<'done' | 'retry'> {
+    const taskId = String(task.id);
+    let effective = observation;
+    if (effective.kind === 'unknown') {
+      const queried = await this.queryToObservation(requestId, observation.identity);
+      if (queried.kind === 'settled' && queried.durability?.durable === true) {
+        effective = queried;
+      } else if (queried.kind === 'settled') {
+        // Visible outcome without confirmed durability: the owner-side requestStop
+        // path is the only confirmer. It preserves the original bytes.
+        try {
+          effective = await this.deps.execution.requestStop({ identity: queried.identity, requestId, reason: 'caller_requested' });
+        } catch (error) {
+          effective = {
+            kind: 'unknown', identity: queried.identity, requestId,
+            reason: `settled outcome confirm threw: ${formatErr(error)}`,
+          };
+        }
+      } else {
+        effective = queried;
+      }
+    }
+
+    if (effective.kind === 'settled') {
+      await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
+        requestId, attemptId, evidence: effective.durability,
+      }));
+      const consumed = await this.consumeOutcome(task, effective.outcome, attemptId);
+      if (consumed === 'held') {
+        await this.persistObservation(schedule, this.record(taskId, 'settled', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+          requestId, attemptId, reason: 'outcome_consumption_held',
+        }));
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
+      return 'done';
+    }
+
+    if (effective.kind === 'blocked' || effective.kind === 'not_found') {
+      await this.persistObservation(schedule, this.record(taskId, effective.kind, this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId,
+        reason: effective.kind === 'blocked' ? effective.reason : 'stop_request_not_found',
+        evidence: effective.kind === 'blocked' ? effective.evidence : undefined,
+      }));
+      schedule.nextAt = this.now() + CANCELLATION_ERROR_RECHECK_MS;
+      this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS);
+      return 'retry';
+    }
+
+    if (effective.kind === 'unknown') {
+      await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        requestId, attemptId, reason: effective.reason, evidence: effective.evidence,
+      }));
+      await this.scheduleNextError(schedule);
+      return 'retry';
+    }
+
+    const state = effective.kind === 'applied' ? 'applied' : 'requested';
+    await this.persistObservation(schedule, this.record(taskId, state, this.now() + nextBackoffMs(schedule.attempt), {
+      requestId, attemptId, evidence: effective.durability,
+    }));
+    return 'retry';
+  }
+
+  private async consumeOutcome(task: SubAgentTask, outcome: TaskSourceOutcome, attemptId: string): Promise<'done' | 'held'> {
+    const consumption: ObservedOutcomeConsumption = await consumeObservedTaskOutcome(
+      task,
+      toExecutionOutcome(outcome),
+      {
+        fs: this.deps.fs,
+        auditWriter: this.deps.auditWriter,
+        postProcessors: this.deps.postProcessors,
+        deliverySink: this.deps.deliverySink,
+        unifiedCompletion: this.deps.completion,
+        ...(this.deps.selfInbox !== undefined ? { selfInbox: this.deps.selfInbox } : {}),
+        ...(this.deps.onWaitScheduled !== undefined ? { onWaitScheduled: this.deps.onWaitScheduled } : {}),
+      },
+      Date.parse(task.createdAt) || Date.now(),
+    );
+    if (consumption.kind === 'held') {
+      emitRecoveryFailed(this.deps.auditWriter, {
+        taskId: task.id,
+        context: 'cancel_outcome_consumption_held',
+        error: `${consumption.reason}; attempt=${attemptId}`,
+      });
+      return 'held';
+    }
+    if (consumption.kind === 'committed' && !consumption.unifiedCommitted) {
+      emitRecoveryFailed(this.deps.auditWriter, {
+        taskId: task.id,
+        context: 'cancel_outcome_completion_not_committed',
+        error: `completion receipt was not committed; attempt=${attemptId}`,
+      });
+      return 'held';
+    }
+    return 'done';
+  }
+}
+
+export function createCancellationDriver(deps: CancellationDriverDeps): CancellationDriver {
+  return new CancellationDriver(deps);
+}
+
+export function cancellationTaskIdOf(task: SubAgentTask): FullTaskId {
+  return task.id as FullTaskId;
+}

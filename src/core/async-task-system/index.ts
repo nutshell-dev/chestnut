@@ -49,6 +49,12 @@ export type {
   TaskSourceOutcomeKind,
   TaskRecoveryFact,
   TaskStopReceipt,
+  TaskStopRequest,
+  TaskStopQuery,
+  TaskStopObservation,
+  TaskStopDurability,
+  TaskStopRequestFact,
+  TaskStopAcknowledgementFact,
   TaskSharedRecovery,
   TaskSharedRecoveryDecision,
   TaskExecutionInputEnvelope,
@@ -327,6 +333,40 @@ export { STREAM_TASK_EVENTS } from './stream-events.js';
 // Phase 1933 Step E：ATS 持久等待事实面（共享 LLM 故障等待的持久化/恢复契约）
 export { LLM_WAIT_FILE, persistLLMWait, loadLLMWait, clearLLMWait } from './llm-wait-state.js';
 export type { LLMWaitFact, LLMWaitGate, LLMWaitLoadResult, LLMWaitExecutionIdentity } from './llm-wait-state.js';
+
+// Phase 2302 Step D: ATS-owned cancel target and automatic cancellation recovery.
+export {
+  CANCEL_TARGET_FILE,
+  cancelTargetPath,
+  readCancelTarget,
+  persistCancelTarget,
+} from './cancel-target.js';
+export type {
+  CancelTarget,
+  CancelTargetRead,
+  CancelTargetPersist,
+} from './cancel-target.js';
+export {
+  CANCELLATION_ATTEMPTS_DIR,
+  CANCELLATION_RECHECK_CAP_MS,
+  CANCELLATION_ERROR_RECHECK_MS,
+  cancellationAttemptsDir,
+  nextBackoffMs,
+  persistCancellationObservation,
+  readLatestCancellationObservation,
+  resolveCancellationTarget,
+  persistResolvedCancelTarget,
+} from './cancellation-recovery.js';
+export type {
+  CancellationObservationRecord,
+  CancellationObservationState,
+  CancellationRead,
+  BindCancellationTargetResult,
+} from './cancellation-recovery.js';
+export { CancellationDriver, createCancellationDriver } from './cancellation-driver.js';
+export type { CancellationDriverDeps, CancellationDriverObservation } from './cancellation-driver.js';
+export { consumeObservedTaskOutcome } from './subagent-executor.js';
+export type { ConsumeObservedOutcomeDeps, ObservedOutcomeConsumption, ObservedOutcomeSource } from './subagent-executor.js';
 
 // Phase 2248 F: owner-bound immutable input migration and deterministic link path.
 export {
