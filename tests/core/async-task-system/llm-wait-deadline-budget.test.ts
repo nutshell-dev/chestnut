@@ -26,6 +26,7 @@ import { executeSubAgentTask } from '../../../src/core/async-task-system/subagen
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import {
   LLM_WAIT_FILE,
   LLM_WAIT_DEADLINE_FILE,
@@ -126,6 +127,12 @@ function makeMapFs(seed: Record<string, string> = {}): { fs: FileSystem; fileMap
       fileMap.set(p, content);
       return Promise.resolve({ kind: 'durable' });
     }),
+    linkExclusiveSync: (from: string, to: string) => {
+      if (fileMap.has(to)) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      const content = fileMap.get(from);
+      if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      fileMap.set(to, content);
+    },
     exists: vi.fn().mockImplementation((p: string) => Promise.resolve(fileMap.has(p))),
     ensureDir: vi.fn().mockResolvedValue(undefined),
     ensureDirSync: vi.fn(),
@@ -294,6 +301,7 @@ describe('Phase 1934 Z-D1：等待预算帽（首次持久 deadline 不重置）
 
     // 处置入口（deadline 优先于 ready）：gate 就绪也不得唤醒，按 expired 终态
     const sendFallbackResult = vi.fn().mockResolvedValue({ kind: 'delivered' });
+    await activateQueueProtocol(fs, 3);
     const expirySystem = new AsyncTaskSystem('/tmp/claw', fs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,

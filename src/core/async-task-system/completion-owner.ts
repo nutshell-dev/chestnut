@@ -9,7 +9,7 @@ import {
   readCompletionSubmission,
   type CompletionSubmission,
 } from './completion-submission.js';
-import { readQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import { activateQueueProtocol, readQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
 import { readTaskCompletionRecord, sameTaskCompletionAuthority, persistTaskCompletionCandidate, type TaskCompletionRecord } from './processed-result-store.js';
 import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
@@ -52,6 +52,9 @@ export interface InternalTaskCompletionOwner extends CompletionProcessingPort {
   complete(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   /** Caller already holds the shared mutation queue; never acquires it again. */
   completeLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
+  /** ATS-generated terminal disposition with no processor output; no submission input is needed. */
+  completeTerminal(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
+  completeTerminalLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   initialize(): Promise<void>;
   recoverCompletions(): Promise<void>;
   retryPendingCompletions(): Promise<void>;
@@ -362,7 +365,14 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
     const candidate = built.record;
     try {
-      const protocol = await readQueueProtocol(fs);
+      let protocol = await readQueueProtocol(fs);
+      if (protocol.version === 1) {
+        // Direct owner/unit-level use may predate AsyncTaskSystem.initialize.
+        // Forward-activate before the first new submission so an old v2 writer
+        // cannot later ignore the new records; explicit v2/v4 markers still block.
+        await activateQueueProtocol(fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+        protocol = await readQueueProtocol(fs);
+      }
       if (protocol.version !== QUEUE_PROTOCOL_SUPPORTED_VERSION) {
         return { kind: 'receipt', receipt: {
           kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
@@ -585,6 +595,14 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     },
     async completeLocked(task, result, options) {
       try { return await commitWithSubmission(task, result, options); }
+      finally { wake(); }
+    },
+    async completeTerminal(task, result, options) {
+      try { return await mutationQueue.run(String(task.id), () => committer.commitTaskCompletionLocked(task, result, options)); }
+      finally { wake(); }
+    },
+    async completeTerminalLocked(task, result, options) {
+      try { return await committer.commitTaskCompletionLocked(task, result, options); }
       finally { wake(); }
     },
     async recoverCompletions() {

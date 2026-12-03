@@ -122,7 +122,7 @@ function makeSystem(): AsyncTaskSystem {
   it('schedules, dispatches, commits v2, prepares a packet and does not re-run after restart', async () => {
     const first = makeSystem();
     await first.initialize();
-    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 3, source: 'file' });
 
     const shortId = await schedule(first);
     await first.startDispatch();
