@@ -13,6 +13,7 @@ import type {
   ProcessRefCapture,
   ProcessRefObservation,
 } from '../../foundation/process-exec/index.js';
+import type { WatcherFactory } from '../../foundation/file-watcher/index.js';
 
 export type SubagentJsonValue =
   | null
@@ -150,6 +151,96 @@ export interface SubagentExecutionObserver {
   observe(listener: (view: SubagentExecutionView) => void): () => void;
 }
 
+// ─── Phase 2302 Step B: persistent stop request for one exact attempt ────────
+
+export interface SubagentStopRequest {
+  readonly identity: SubagentExecutionIdentity;
+  /** UUID chosen by the caller; retries must reuse the same value. */
+  readonly requestId: string;
+  readonly reason: SubagentJsonValue;
+}
+
+export interface SubagentStopQuery {
+  readonly identity: SubagentExecutionIdentity;
+  readonly requestId: string;
+}
+
+/** Observable durability of the request/ack/outcome record involved in an observation. */
+export interface SubagentStopDurability {
+  readonly path: string;
+  readonly persisted: boolean;
+  readonly durable: boolean;
+  readonly error?: string;
+}
+
+export interface SubagentStopRequestFact {
+  readonly requestId: string;
+  readonly path: string;
+  readonly requestedAtMs: number;
+}
+
+export interface SubagentStopAcknowledgementFact {
+  readonly requestId: string;
+  readonly path: string;
+  readonly acknowledgedAtMs: number;
+}
+
+interface SubagentStopObservationBase {
+  readonly identity: SubagentExecutionIdentity;
+  readonly requestId: string;
+}
+
+export type SubagentStopObservationState =
+  | 'requested'
+  | 'applied'
+  | 'settled'
+  | 'blocked'
+  | 'unknown'
+  | 'not_found';
+
+export type SubagentStopBlockedReason =
+  | SubagentAccessBindingReason
+  | 'fixed_capability_unavailable'
+  | 'attempt_superseded'
+  | 'identity_mismatch'
+  | 'request_conflict';
+
+/**
+ * Named union for the persistent stop protocol. `requested` means the request
+ * file and its parent were durably confirmed; `applied` means the original owner
+ * has recorded its local stop attempt, which is still not completion. `settled`
+ * carries only the original owner's real outcome.
+ */
+export type SubagentStopObservation =
+  | (SubagentStopObservationBase & {
+      readonly kind: 'requested';
+      readonly request: SubagentStopRequestFact;
+      readonly durability: SubagentStopDurability;
+    })
+  | (SubagentStopObservationBase & {
+      readonly kind: 'applied';
+      readonly request: SubagentStopRequestFact;
+      readonly acknowledgement: SubagentStopAcknowledgementFact;
+      readonly durability: SubagentStopDurability;
+    })
+  | (SubagentStopObservationBase & {
+      readonly kind: 'settled';
+      readonly request?: SubagentStopRequestFact;
+      readonly outcome: SubagentFinalOutcome;
+      readonly durability: SubagentStopDurability;
+    })
+  | (SubagentStopObservationBase & {
+      readonly kind: 'blocked';
+      readonly reason: SubagentStopBlockedReason;
+      readonly evidence: SubagentJsonValue;
+    })
+  | (SubagentStopObservationBase & {
+      readonly kind: 'unknown';
+      readonly reason: string;
+      readonly evidence: SubagentJsonValue;
+    })
+  | (SubagentStopObservationBase & { readonly kind: 'not_found' });
+
 interface SubagentObservationBase {
   readonly runId: string;
   readonly resultDir: string;
@@ -204,6 +295,14 @@ export interface SubagentRunner {
   resume(request: SubagentResumeRequest): Promise<SubagentExecutionRef>;
   /** Compare the original input with fixed infrastructure; never executes or changes access. */
   inspectRecoveryReadiness(query: SubagentExecutionQuery): Promise<SubagentRecoveryReadiness>;
+  /**
+   * Phase 2302 Step B: persist a stop request for one exact attempt under the
+   * fixed capability. The owner receiver is Step C; this method never executes,
+   * starts, resumes, or acquires another attempt.
+   */
+  requestStop(request: SubagentStopRequest): Promise<SubagentStopObservation>;
+  /** Pure read of the request/ack/outcome facts; never writes or confirms durability. */
+  queryStop(query: SubagentStopQuery): Promise<SubagentStopObservation>;
 }
 
 export interface SubagentProcessCapability {
@@ -222,6 +321,8 @@ export interface SubagentExecutionOptions {
   readonly onObserverError?: (error: unknown, identity: SubagentExecutionIdentity) => void;
   /** Fixed capability used by owner-side recovery readiness checks; never supplied per query. */
   readonly boundAccess?: AgentAccessBinding;
+  /** Step C: fixed watcher capability for the per-attempt stop receiver. */
+  readonly createWatcher?: WatcherFactory;
   /** Test/embedding seams; production defaults are UUID and wall-clock time. */
   readonly newAttemptId?: () => string;
   readonly now?: () => number;

@@ -1,13 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
-import {
-  captureCurrentProcessRef,
-  type ProcessRefObservation,
-} from '../../../src/foundation/process-exec/index.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import type { SubagentExecutionView } from '../../../src/core/subagent/execution-types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { testProcessCapability } from '../../helpers/test-process-capability.js';
 
 class InjectingFileSystem extends NodeFileSystem {
   constructor(baseDir: string, private readonly failStop: boolean) {
@@ -18,23 +15,6 @@ class InjectingFileSystem extends NodeFileSystem {
     if (this.failStop && recordPath.includes('/stops/.')) throw new Error('injected stop intent write failure');
     return super.writeAtomic(recordPath, content);
   }
-}
-
-function evidence() {
-  const captured = captureCurrentProcessRef();
-  if (captured.kind !== 'captured') throw new Error('test host ProcessRef capture unavailable');
-  return captured.evidence;
-}
-
-function inspecting(kind: ProcessRefObservation['kind']) {
-  return {
-    captureCurrentProcessRef,
-    inspectProcessRef: (): ProcessRefObservation => {
-      if (kind === 'alive') return { kind, evidence: evidence() };
-      if (kind === 'gone') return { kind, reason: 'absent', evidence: evidence() };
-      return { kind, reason: 'query_failed', evidence: evidence() };
-    },
-  };
 }
 
 describe('Phase 2248 Step C execution references', () => {
@@ -53,7 +33,7 @@ describe('Phase 2248 Step C execution references', () => {
 
   it('normalizes identity, joins duplicate start and keeps open read-only', async () => {
     const { fs, resultDir } = await setup('open');
-    const runner = createSubagentRunner({ fs });
+    const runner = createSubagentRunner({ fs, process: testProcessCapability() });
     const ref = await runner.start({ runId: ' run-a ', resultDir: './results/run/', input: { prompt: 'same' } });
     expect(ref.identity).toMatchObject({ runId: 'run-a', resultDir: 'results/run' });
     expect(ref.identity.attemptId).not.toBe('run-a');
@@ -75,7 +55,7 @@ describe('Phase 2248 Step C execution references', () => {
   it('registers observers before reading, de-duplicates sequences and replays terminal outcomes', async () => {
     const { fs, resultDir, runId } = await setup('observe');
     const observerErrors: unknown[] = [];
-    const runner = createSubagentRunner({ fs, onObserverError: error => { observerErrors.push(error); } });
+    const runner = createSubagentRunner({ fs, process: testProcessCapability(), onObserverError: error => { observerErrors.push(error); } });
     const ref = await runner.start({ runId, resultDir, input: { prompt: 'observe' } });
     const sequences: number[] = [];
     ref.observe(view => { sequences.push(view.sequence); });
@@ -104,7 +84,7 @@ describe('Phase 2248 Step C execution references', () => {
 
   it('returns durable stop evidence before completion and exposes stop write failure', async () => {
     const { fs, resultDir, runId } = await setup('stop');
-    const runner = createSubagentRunner({ fs });
+    const runner = createSubagentRunner({ fs, process: testProcessCapability() });
     const ref = await runner.start({ runId, resultDir, input: { prompt: 'stop' } });
     let completed = false;
     void ref.completion.then(() => { completed = true; });
@@ -120,7 +100,7 @@ describe('Phase 2248 Step C execution references', () => {
     await cleanupTempDir(tempDir!);
     tempDir = await createTrackedTempDir('chestnut-exec-ref-stop-failure-');
     const failingFs = new InjectingFileSystem(tempDir, true);
-    const failing = await createSubagentRunner({ fs: failingFs }).start({
+    const failing = await createSubagentRunner({ fs: failingFs, process: testProcessCapability() }).start({
       runId: 'stop-failure', resultDir: 'results/other', input: { prompt: 'stop' },
     });
     const failed = await failing.requestStop({ type: 'user_abort' });
@@ -131,19 +111,19 @@ describe('Phase 2248 Step C execution references', () => {
 
   it('forbids alive/unknown takeover and lets concurrent resume losers attach the winner', async () => {
     const { fs, resultDir, runId } = await setup('owner');
-    const alive = createSubagentRunner({ fs, process: inspecting('alive') });
+    const alive = createSubagentRunner({ fs, process: testProcessCapability('alive') });
     const first = await alive.start({ runId, resultDir, input: { prompt: 'resume' } });
     await expect(alive.resume({ runId, resultDir, input: { prompt: 'resume' }, previousAttemptId: first.identity.attemptId }))
       .rejects.toMatchObject({ kind: 'owner_unavailable' });
     expect(await fs.exists(path.join(resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
 
-    const unknownRunner = createSubagentRunner({ fs, process: inspecting('unknown') });
+    const unknownRunner = createSubagentRunner({ fs, process: testProcessCapability('unknown') });
     const unknown = await unknownRunner.open({ runId, resultDir });
     expect(unknown.kind).toBe('owner_unavailable');
     await expect(unknownRunner.resume({ runId, resultDir, input: { prompt: 'resume' }, previousAttemptId: first.identity.attemptId }))
       .rejects.toMatchObject({ kind: 'owner_unavailable' });
 
-    const gone = createSubagentRunner({ fs, process: inspecting('gone'), newAttemptId: () => 'opaque-successor' });
+    const gone = createSubagentRunner({ fs, process: testProcessCapability('gone'), newAttemptId: () => 'opaque-successor' });
     const successors = await Promise.all([
       gone.resume({ runId, resultDir, input: { prompt: 'resume' }, previousAttemptId: first.identity.attemptId }),
       gone.resume({ runId, resultDir, input: { prompt: 'resume' }, previousAttemptId: first.identity.attemptId }),
@@ -161,7 +141,7 @@ describe('Phase 2248 Step C execution references', () => {
 
   it('distinguishes not_found, legacy and corrupt observations', async () => {
     const { fs, resultDir, runId } = await setup('missing');
-    const runner = createSubagentRunner({ fs });
+    const runner = createSubagentRunner({ fs, process: testProcessCapability() });
     expect(await runner.open({ runId, resultDir })).toMatchObject({ kind: 'not_found' });
 
     await fs.writeAtomic(path.join(resultDir, 'recovery/cursor.json'), JSON.stringify({ schema_version: 1, kind: 'legacy' }));
@@ -189,9 +169,9 @@ describe('Phase 2248 Step C execution references', () => {
         fs,
         process: {
           captureCurrentProcessRef: () => captureKind === 'gone'
-            ? { kind: 'gone', evidence: evidence() }
-            : { kind: 'unknown', reason: 'query_failed', evidence: evidence() },
-          inspectProcessRef: () => ({ kind: 'unknown', reason: 'query_failed', evidence: evidence() }),
+            ? { kind: 'gone', evidence: [] }
+            : { kind: 'unknown', reason: 'query_failed', evidence: [] },
+          inspectProcessRef: () => ({ kind: 'unknown', reason: 'query_failed', evidence: [] }),
         },
       });
       await expect(runner.start({
@@ -203,7 +183,7 @@ describe('Phase 2248 Step C execution references', () => {
 
   it('does not complete merely because stop was requested', async () => {
     const { fs, resultDir, runId } = await setup('completion');
-    const ref = await createSubagentRunner({ fs }).start({ runId, resultDir, input: null });
+    const ref = await createSubagentRunner({ fs, process: testProcessCapability() }).start({ runId, resultDir, input: null });
     const settled = vi.fn();
     void ref.completion.then(settled);
     await ref.requestStop('stop now');
