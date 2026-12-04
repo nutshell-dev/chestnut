@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { captureFailureEvidence } from '../../../src/core/async-task-system/failure-evidence.js';
+import { captureFailureEvidence, readFailureEvidence } from '../../../src/core/async-task-system/failure-evidence.js';
 
 describe('Phase 2307 R2 ATS failure evidence', () => {
   it('preserves Error cause, code and AggregateError members', () => {
@@ -96,6 +96,66 @@ describe('Phase 2307 R2 ATS failure evidence', () => {
     const holeRef = node?.fields?.withHole as { id?: number } | undefined;
     const holeNode = capture.evidence.nodes.find(entry => entry.id === holeRef?.id);
     expect(holeNode?.holes).toEqual([0]);
+  });
+
+  it('T1-01: canonical array keys, null-prototype fields and frozen evidence', () => {
+    const array = ['value'];
+    Object.defineProperty(array, '01', { value: 'leading-zero', enumerable: true, configurable: true });
+    Object.defineProperty(array, '4294967295', { value: 'non-index', enumerable: true, configurable: true });
+    const capture = captureFailureEvidence({ array, ['__proto__']: 'own-data' });
+    const objectNode = capture.evidence.nodes.find(node => node.kind === 'object')!;
+    const arrayNode = capture.evidence.nodes.find(node => node.id === (objectNode.fields?.array as { id?: number }).id)!;
+    expect(arrayNode.items).toHaveLength(1);
+    expect(arrayNode.fields).toMatchObject({
+      '01': { kind: 'primitive', value: 'leading-zero' },
+      '4294967295': { kind: 'primitive', value: 'non-index' },
+    });
+    expect(Object.getPrototypeOf(objectNode.fields)).toBeNull();
+    expect(Object.isFrozen(capture.evidence)).toBe(true);
+    expect(Object.isFrozen(capture.evidence.nodes)).toBe(true);
+    expect(Object.isFrozen(array)).toBe(false);
+  });
+
+  it('T1-02: probe failures keep raw causes and a getter constructor is never read', () => {
+    const proxy = new Proxy({}, { ownKeys() { throw new Error('trap explosion'); } });
+    const proxyCapture = captureFailureEvidence(proxy);
+    expect(proxyCapture.unsafe).toBe(true);
+    expect(proxyCapture.probeFailures).toHaveLength(1);
+    expect(proxyCapture.probeFailures[0].cause).toBeInstanceOf(Error);
+    expect(proxyCapture.original).toBe(proxy);
+
+    let constructorCalls = 0;
+    const holder: Record<string, unknown> = {};
+    Object.defineProperty(holder, 'constructor', {
+      get() { constructorCalls += 1; throw new Error('constructor getter'); },
+      enumerable: true,
+    });
+    const holderCapture = captureFailureEvidence(holder);
+    expect(constructorCalls).toBe(0);
+    expect(holderCapture.unsafe).toBe(true);
+  });
+
+  it('T1-03: historical v1 evidence is readable while unknown versions/refs stay unknown', () => {
+    const v1 = {
+      schema_version: 1,
+      root: { kind: 'ref', id: 0 },
+      nodes: [{
+        id: 0, kind: 'error', path: '$', type: 'Error',
+        fields: { message: { kind: 'primitive', value: 'legacy failure' } },
+      }],
+    };
+    const read = readFailureEvidence(v1);
+    expect(read.kind).toBe('ok');
+    if (read.kind === 'ok') {
+      expect(read.evidence.schema_version).toBe(1);
+      expect(read.evidence.nodes[0].fields?.message).toMatchObject({ kind: 'primitive', value: 'legacy failure' });
+    }
+    expect(readFailureEvidence({ ...v1, schema_version: 3 })).toMatchObject({ kind: 'unknown' });
+    expect(readFailureEvidence({ ...v1, root: { kind: 'ref', id: 9 } })).toMatchObject({ kind: 'unknown' });
+    expect(readFailureEvidence({
+      ...v1,
+      nodes: [v1.nodes[0], v1.nodes[0]],
+    })).toMatchObject({ kind: 'unknown' });
   });
 
   it('marks unsupported values unsafe without losing the original reference', () => {

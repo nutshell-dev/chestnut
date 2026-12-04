@@ -31,7 +31,7 @@ import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
 import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import { readPostProcessInput, writePostProcessInput } from './post-process-input-store.js';
-import { captureFailureEvidence } from './failure-evidence.js';
+import { captureFailureEvidence, projectFailureEvidence, type CapturedFailureEvidence } from './failure-evidence.js';
 import { postProcessFailureResult } from './post-process-failure-result.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -227,6 +227,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   const pendingDeferCounts = new Map<string, number>();
   const pendingExits = new Map<string, PendingProcessingExit>();
   const pendingDeferSeeds = new Map<string, { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string; readonly task?: AnyTask }>();
+  const unsafeFailureSlots = new Set<string>();
   const active = new Set<Promise<unknown>>();
   let processingStopped = false;
   let recoveryPending = false;
@@ -1048,6 +1049,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     for (const id of projections.keys()) recoverable.push(`projection:${id}`);
     for (const exit of pendingExits.values()) unsafe.push(`exit:${exit.taskId}:${exit.token}:${exit.kind}`);
     for (const seed of pendingDeferSeeds.values()) unsafe.push(`exit:${seed.taskId}:${seed.token}:defer`);
+    for (const slot of unsafeFailureSlots) unsafe.push(`unsafe-failure:${slot}`);
     if (recoveryPending) recoverable.push('completion_recovery');
     return { unsafe: [...new Set(unsafe)], recoverable: [...new Set(recoverable)] };
   }
@@ -1245,7 +1247,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       if (fixed !== pending) pendingExits.set(key, fixed);
       await publishProcessingRecordExclusive(taskId, fixed.name, fixed.document);
       pendingExits.delete(key);
-      failedProcessing.set(taskId, `post_process_failure: ${formatErr(pending.original)}`);
+      if (fixed.document.errorUnsafe === true) unsafeFailureSlots.add(`${taskId}:${pending.token}`);
+      const evidence = fixed.document.error as CapturedFailureEvidence;
+      failedProcessing.set(taskId, `post_process_failure: ${projectFailureEvidence(evidence, pending.token)}`);
     });
   }
 

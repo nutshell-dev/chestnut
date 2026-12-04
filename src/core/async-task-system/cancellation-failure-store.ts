@@ -6,7 +6,7 @@ import { newUuid, formatErr } from '../../foundation/node-utils/index.js';
 import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { TASKS_QUEUES_CANCELLATION_FAILURES_DIR } from './dirs.js';
-import { captureFailureEvidence, type CapturedFailureEvidence } from './failure-evidence.js';
+import { captureFailureEvidence, projectFailureEvidence, readFailureEvidence, type CapturedFailureEvidence } from './failure-evidence.js';
 
 export interface CancellationFailureObservation {
   readonly unsafe: readonly string[];
@@ -44,6 +44,7 @@ export function createCancellationFailureStore(deps: {
 }): CancellationFailureStore {
   const captures = new Map<string, CapturedCancellationFailure>();
   const recovered: string[] = [];
+  const unsafeRecovered = new Set<string>();
   let flushing = false;
 
   const capture = (context: string, error: unknown, taskId?: string): string => {
@@ -110,7 +111,7 @@ export function createCancellationFailureStore(deps: {
         `context=${item.context}`,
         ...(item.taskId !== undefined ? [`taskId=${item.taskId}`] : []),
         `artifact=${factPath(item.id)}`,
-        `error=${formatErr(item.original)}`,
+        `error=${projectFailureEvidence(item.evidence, item.id)}`,
       );
     } catch (error) {
       auditError = error;
@@ -153,10 +154,12 @@ export function createCancellationFailureStore(deps: {
     for (const entry of entries) {
       if (!entry.isDirectory) continue;
       try {
-        const raw = JSON.parse(await deps.fs.read(`${entry.path}/fact.json`)) as { id?: unknown };
+        const raw = JSON.parse(await deps.fs.read(`${entry.path}/fact.json`)) as { id?: unknown; evidence?: unknown; unsafe?: unknown };
         if (typeof raw.id !== 'string') continue;
         deps.fs.syncSync(`${entry.path}/fact.json`);
         deps.fs.syncSync(entry.path);
+        const evidence = readFailureEvidence(raw.evidence);
+        if (evidence.kind !== 'ok' || raw.unsafe === true) unsafeRecovered.add(raw.id);
         if (!recovered.includes(raw.id)) recovered.push(raw.id);
       } catch {
         // silent: unreadable historical facts stay unknown, never absence.
@@ -170,9 +173,12 @@ export function createCancellationFailureStore(deps: {
     flush,
     recover,
     observe: () => ({
-      unsafe: [...captures.values()]
-        .filter(item => !item.persisted || item.unsafe || item.auditError !== undefined)
-        .map(item => item.id),
+      unsafe: [...new Set([
+        ...[...captures.values()]
+          .filter(item => !item.persisted || item.unsafe || item.auditError !== undefined)
+          .map(item => item.id),
+        ...unsafeRecovered,
+      ])],
       recoverable: [...recovered, ...[...captures.values()].filter(item => item.persisted).map(item => item.id)],
       active: flushing,
     }),
