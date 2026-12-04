@@ -6,6 +6,7 @@ import { createDeliveryDriver, type DeliveryDriver } from '../../../src/core/asy
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import { consumeObservedTaskOutcome, PostProcessorDeferredError } from '../../../src/core/async-task-system/subagent-executor.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import type { RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import { makeFullTaskId, makeShortTaskId, type SubAgentTask, type TaskExecutionOutcome } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -19,8 +20,13 @@ class ProcessingFaultFs extends NodeFileSystem {
   failEnvelopeWrites = 0;
   failStartedSyncs = 0;
   failDeferWrites = 0;
+  failProjectionWrites = 0;
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (this.failProjectionWrites > 0 && recordPath.endsWith('/result.txt')) {
+      this.failProjectionWrites -= 1;
+      throw new Error('injected result.txt projection failure');
+    }
     if (this.failEnvelopeWrites > 0 && recordPath.endsWith('/result-envelope.json')) {
       this.failEnvelopeWrites -= 1;
       throw new Error('injected envelope write failure');
@@ -168,6 +174,64 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     const changed = await f.owner.beginProcessing(taskFor(), 'digest-b');
     expect(changed).toMatchObject({ kind: 'held', reason: 'post_process_input_changed' });
     expect(f.processor).not.toHaveBeenCalled();
+  });
+
+  it('D01: the processor result is owned before result.txt projection I/O', async () => {
+    const f = await fixture('d01', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failProjectionWrites = 1;
+      return fs;
+    } });
+
+    const consumption = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+
+    expect(consumption).toMatchObject({ kind: 'committed', unifiedCommitted: true });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      result: { content: 'processed' },
+      terminal: 'done',
+      disposition: 'returned',
+    });
+    expect(f.owner.observe().recoverable).toContain(`projection:${TASK_ID}`);
+
+    await f.owner.retryPendingCompletions();
+    expect(await f.fs.read(`tasks/queues/results/${TASK_ID}/result.txt`)).toBe('processed');
+    expect(f.processor).toHaveBeenCalledTimes(1);
+  });
+
+  it('D04: a terminal processor failure without a committed receipt stays running and recovers', async () => {
+    const f = await fixture('d04', {
+      fs: root => {
+        const fs = new ProcessingFaultFs({ baseDir: root });
+        fs.failEnvelopeWrites = 1;
+        return fs;
+      },
+      processor: async () => { throw new PostProcessorDeferredError('processor missing', 'not_registered'); },
+    });
+
+    const consumption = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+
+    expect(consumption).toMatchObject({ kind: 'terminal', outcome: 'failed', unifiedCommitted: false });
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
+    expect(f.processor).toHaveBeenCalledTimes(1);
+
+    await f.owner.retryPendingCompletions();
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      terminal: 'failed',
+      disposition: 'execution_failed',
+      result: { content: 'processor missing', is_error: true },
+    });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+  });
+
+  it('D05: unified recovery dependencies require processing at compile time', async () => {
+    const f = await fixture('d05');
+    const legacy: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit };
+    expect(legacy.unifiedCompletion).toBeUndefined();
+
+    // @ts-expect-error unified completion without the fixed processing owner must not compile
+    const invalid: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit, unifiedCompletion: f.deps.unifiedCompletion };
+    expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
   });
 
   it('R2B-08: a blocked processor does not serialize cancellation or another task', async () => {
