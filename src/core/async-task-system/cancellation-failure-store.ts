@@ -174,7 +174,11 @@ export function createCancellationFailureStore(deps: {
         if (evidence.kind !== 'ok' || raw.unsafe === true) unsafeRecovered.add(raw.id);
         let attempts: Array<{ name: string; path: string }> = [];
         try { attempts = await deps.fs.list(`${entry.path}/audit-attempts`, { includeDirs: false }); }
-        catch (error) { if (!isFileNotFound(error)) unsafeRecovered.add(raw.id); attempts = []; }
+        catch (error) {
+          // silent: unreadable attempts remain unsafe evidence, never absence.
+          if (!isFileNotFound(error)) unsafeRecovered.add(raw.id);
+          attempts = [];
+        }
         const finalized = new Set(attempts.filter(file => file.name.endsWith('.json') && !file.name.endsWith('.prepared.json'))
           .map(file => file.name.slice(0, -'.json'.length)));
         const preparedOnly = attempts.filter(file => file.name.endsWith('.prepared.json'))
