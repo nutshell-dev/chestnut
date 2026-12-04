@@ -11,6 +11,8 @@ import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
+import { skillInstallUserCommand, skillInstallClawCommand } from '../../../src/cli/commands/skill.js';
+import { CliError } from '../../../src/cli/errors.js';
 import {
   createSkillInstallations,
   createSkillVersions,
@@ -271,6 +273,7 @@ describe('phase 2304 Step F: installation owner audit', () => {
     expect(result.targets.every((t) => t.state === 'published')).toBe(true);
     expect(result.diagnostics.find((d) => d.stage === 'snapshot_final_cleanup')?.error).toBe(snapshotError);
     expect(result.diagnostics.find((d) => d.stage === 'claim_release')?.error).toBe(claimError);
+    expect(result.diagnostics.every((d) => d.stage !== 'audit_emit')).toBe(true);
     const rows = readAuditRows(p.auditFile);
     const completed = rows.find((r) => r.type === 'skill_install_completed');
     expect(completed).toBeDefined();
@@ -326,5 +329,227 @@ describe('phase 2304 Step F: installation owner audit', () => {
       audit: makeAudit().audit,
     });
     expect(await versions.loadPublished('myskill')).toContain('# myskill v1');
+  });
+});
+
+/* ============================ Phase 2304 Step I ============================ */
+
+describe('phase 2304 Step I: completion audit failure preserves operation facts', () => {
+  let tmpDir: string;
+  let savedRoot: string | undefined;
+  let logSpy: ReturnType<typeof vi.spyOn>;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = savedRoot;
+    await cleanupTempDir(tmpDir);
+  });
+
+  const defaultFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
+
+  function paths() {
+    const motionDir = path.join(tmpDir, '.chestnut', 'motion');
+    const clawspace = path.join(motionDir, 'clawspace');
+    return {
+      motionDir,
+      targetParent: path.join(motionDir, 'skills'),
+      poolDir: path.join(clawspace, 'dispatch-skills'),
+      clawspace,
+      auditFile: path.join(tmpDir, 'audit.tsv'),
+      bobDir: path.join(tmpDir, '.chestnut', 'claws', 'bob'),
+      bobTarget: path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills', 'myskill'),
+    };
+  }
+
+  function makeAuditSink(): AuditLog {
+    return createAuditWriter(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
+  }
+
+  function makeInstallations(audit: AuditLog = makeAuditSink()) {
+    const p = paths();
+    return createSkillInstallations({
+      fsFactory: defaultFactory,
+      audit,
+      localSkillsDirectory: p.targetParent,
+      localInstallationDirectory: path.join(tmpDir, '.chestnut', 'skill-install', 'local'),
+      versions: {
+        repositoryDir: p.poolDir,
+        workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+        stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      },
+    });
+  }
+
+  function makeSource(version = 'v1'): string {
+    const src = path.join(tmpDir, 'src', 'myskill');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'SKILL.md'), SKILL_MD('myskill', `desc ${version}`, `# myskill ${version}\n`));
+    fs.writeFileSync(path.join(src, 'run.sh'), `echo ${version}\n`);
+    return src;
+  }
+
+  async function readPool(): Promise<string> {
+    const p = paths();
+    const versions = await createSkillVersions({
+      repositoryDir: p.poolDir,
+      workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+      stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      fsFactory: defaultFactory,
+      audit: makeAudit().audit,
+    });
+    return versions.loadPublished('myskill');
+  }
+
+  function selectiveAudit(
+    real: AuditLog,
+    failFor: (type: string, hit: number) => unknown | undefined,
+  ) {
+    const counts = new Map<string, number>();
+    const audit = Object.assign(Object.create(real) as AuditLog, {
+      write: (type: string, ...cols: (string | number)[]) => {
+        const hit = (counts.get(type) ?? 0) + 1;
+        counts.set(type, hit);
+        const failure = failFor(type, hit);
+        if (failure !== undefined) throw failure;
+        return real.write(type, ...cols);
+      },
+    });
+    return { audit, counts };
+  }
+
+  function setupCli(): void {
+    savedRoot = process.env.CHESTNUT_ROOT;
+    process.env.CHESTNUT_ROOT = tmpDir;
+    logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+  }
+
+  function ownerErrorOf(failure: unknown): SkillInstallationError {
+    expect(failure).toBeInstanceOf(CliError);
+    const owner = (failure as CliError).cause;
+    expect(owner).toBeInstanceOf(SkillInstallationError);
+    return owner as SkillInstallationError;
+  }
+
+  it('I01 local: only completed fails; identity/diagnostics/targets survive and no CLI success', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-i01-local-');
+    setupCli();
+    const p = paths();
+    const errorA = new Error('simulated completed audit failure');
+    const { audit, counts } = selectiveAudit(makeAuditSink(), (type) =>
+      type === 'skill_install_completed' ? errorA : undefined);
+    const src = makeSource();
+
+    const failure = await skillInstallUserCommand({ fsFactory: defaultFactory }, src, { audit })
+      .then(() => undefined, (error: unknown) => error);
+    const typed = ownerErrorOf(failure);
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(errorA);
+    const rows = readAuditRows(p.auditFile);
+    const claimRow = rows.find((r) => r.type === 'skill_install_claim' && r.payload.includes('"result":"acquired"'));
+    expect(claimRow?.operationId).toBeDefined();
+    expect(typed.details.operationId).toBe(claimRow?.operationId);
+    expect(typed.details.sourceVersion).toBeUndefined();
+    expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
+    expect(typed.details.evidence).toEqual(expect.arrayContaining(typed.details.targets.map((t) => t.directory)));
+    const recordFailure = typed.details.diagnostics.find((d) => d.stage === 'audit_emit');
+    expect(recordFailure?.path).toBe('skill_install_completed');
+    expect(recordFailure?.error).toBe(errorA);
+    expect(counts.get('skill_install_completed')).toBe(1);
+    const failedRow = rows.find((r) => r.type === 'skill_install_failed');
+    expect(failedRow?.operationId).toBe(claimRow?.operationId);
+    expect(rows.some((r) => r.type === 'cli_skill_install')).toBe(false);
+    expect(logSpy).not.toHaveBeenCalled();
+
+    const registry = new SkillSystem(new NodeFileSystem({ baseDir: p.motionDir }), 'skills', makeAudit().audit);
+    await registry.ensureLoaded();
+    expect(registry.formatForContext()).toContain('myskill');
+    expect(await readPool()).toContain('# myskill v1');
+  });
+
+  it('I01 pool: fixed sourceVersion is preserved with the operation id and no CLI success', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-i01-pool-');
+    setupCli();
+    const p = paths();
+    await skillInstallUserCommand({ fsFactory: defaultFactory }, makeSource());
+    const versions = await createSkillVersions({
+      repositoryDir: p.poolDir,
+      workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+      stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      fsFactory: defaultFactory,
+      audit: makeAudit().audit,
+    });
+    const v1 = (await versions.readPublished('myskill')).sourceVersion;
+    fs.mkdirSync(p.bobDir, { recursive: true });
+    logSpy.mockClear();
+
+    const errorA = new Error('simulated pool completed audit failure');
+    const { audit } = selectiveAudit(makeAuditSink(), (type) =>
+      type === 'skill_install_completed' ? errorA : undefined);
+    const failure = await skillInstallClawCommand({ fsFactory: defaultFactory }, 'bob', 'myskill', { audit })
+      .then(() => undefined, (error: unknown) => error);
+    const typed = ownerErrorOf(failure);
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(errorA);
+    const rows = readAuditRows(p.auditFile);
+    const claimRow = rows.find((r) => r.type === 'skill_install_claim' && r.payload.includes('"result":"acquired"'));
+    expect(typed.details.operationId).toBe(claimRow?.operationId);
+    expect(typed.details.sourceVersion).toBe(v1);
+    expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
+    expect(typed.details.diagnostics.find((d) => d.stage === 'audit_emit')?.error).toBe(errorA);
+    expect(rows.find((r) => r.type === 'skill_install_failed')?.operationId).toBe(claimRow?.operationId);
+    expect(rows.some((r) => r.type === 'cli_skill_install')).toBe(false);
+    expect(logSpy).not.toHaveBeenCalled();
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(await readPool()).toContain('# myskill v1');
+  });
+
+  it('I02 completed and failed both throw: diagnostics keep A then B, cause stays A', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-i02-');
+    const errorA = new Error('completed audit failure A');
+    const errorB = new Error('failed audit failure B');
+    const { audit, counts } = selectiveAudit(makeAuditSink(), (type) => {
+      if (type === 'skill_install_completed') return errorA;
+      if (type === 'skill_install_failed') return errorB;
+      return undefined;
+    });
+    const failure = await makeInstallations(audit).installFromDirectory({ sourceDirectory: makeSource() })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(errorA);
+    expect(counts.get('skill_install_completed')).toBe(1);
+    expect(counts.get('skill_install_failed')).toBe(1);
+    const auditRecords = typed.details.diagnostics.filter((d) => d.stage === 'audit_emit');
+    expect(auditRecords.map((d) => [d.path, d.error])).toEqual([
+      ['skill_install_completed', errorA],
+      ['skill_install_failed', errorB],
+    ]);
+    expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
+    const rows = readAuditRows(paths().auditFile);
+    expect(rows.find((r) => r.type === 'skill_install_claim')?.operationId).toBe(typed.details.operationId);
+  });
+
+  it('I03 a prior install event failure skips COMPLETED and is delivered with the original identity', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-i03-');
+    const errorA = new Error('claim audit failure');
+    const { audit, counts } = selectiveAudit(makeAuditSink(), (type, hit) =>
+      type === 'skill_install_claim' && hit === 1 ? errorA : undefined);
+    const failure = await makeInstallations(audit).installFromDirectory({ sourceDirectory: makeSource() })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.cause).toBe(errorA);
+    expect(counts.get('skill_install_completed') ?? 0).toBe(0);
+    expect(counts.get('skill_install_failed')).toBe(1);
+    expect(typed.details.diagnostics.some((d) => d.stage === 'audit_emit' && d.path === 'skill_install_claim' && d.error === errorA)).toBe(true);
+    const rows = readAuditRows(paths().auditFile);
+    const fixedRow = rows.find((r) => r.type === 'skill_install_source_fixed');
+    expect(fixedRow?.operationId).toBe(typed.details.operationId);
+    expect(rows.find((r) => r.type === 'skill_install_failed')?.operationId).toBe(typed.details.operationId);
+    expect(rows.some((r) => r.type === 'skill_install_completed')).toBe(false);
+    expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
   });
 });

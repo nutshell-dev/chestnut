@@ -373,32 +373,37 @@ class SkillInstallationService implements SkillInstallations {
     requestId: string,
     result: SkillInstallationResult,
   ): SkillInstallationResult {
-    const completionDiagnostics: SkillInstallationDiagnostic[] = [...result.diagnostics];
-    const emitted = emitInstallEvent({
-      name,
-      requestId,
-      operationId: result.operationId,
-      sourceVersion: result.sourceVersion,
-      targets: result.targets,
-      diagnostics: completionDiagnostics,
-      audit: this.opts.audit,
-    }, SKILL_AUDIT_EVENTS.INSTALL_COMPLETED, {
-      operation_id: result.operationId,
-      source_version: result.sourceVersion ?? null,
-      targets: result.targets,
-      diagnostics: projectInstallationDiagnostics(result.diagnostics),
-    });
-    const auditFailures = completionDiagnostics.filter((d) => d.stage === 'audit_emit');
-    if (!emitted || auditFailures.length > 0) {
-      throw serviceError(
+    const diagnostics: SkillInstallationDiagnostic[] = [...result.diagnostics];
+    if (!diagnostics.some((d) => d.stage === 'audit_emit')) {
+      emitInstallEvent({
         name,
+        requestId,
+        operationId: result.operationId,
+        sourceVersion: result.sourceVersion,
+        targets: result.targets,
+        diagnostics,
+        audit: this.opts.audit,
+      }, SKILL_AUDIT_EVENTS.INSTALL_COMPLETED, {
+        operation_id: result.operationId,
+        source_version: result.sourceVersion ?? null,
+        targets: result.targets,
+        diagnostics: projectInstallationDiagnostics(result.diagnostics),
+      });
+    }
+    const auditFailures = diagnostics.filter((d) => d.stage === 'audit_emit');
+    if (auditFailures.length > 0) {
+      throw new SkillInstallationError(
         'io_failed',
         `Skill installation business record is complete but its audit record is unconfirmed`,
         {
-          cause: auditFailures[0]?.error,
+          name,
+          operationId: result.operationId,
+          sourceVersion: result.sourceVersion,
           targets: result.targets,
-          diagnostics: result.diagnostics,
+          evidence: result.targets.map((target) => target.directory),
+          diagnostics,
         },
+        { cause: auditFailures[0].error },
       );
     }
     return result;
