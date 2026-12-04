@@ -480,9 +480,10 @@ export async function consumeObservedTaskOutcome(
         }
         let deferCount: number;
         let exhausted = false;
+        let exhaustedCompletion: import('./completion-commit.js').CompletionCommitReceipt | undefined;
         if (deps.processing !== undefined && processingToken !== undefined) {
           const disposition = await deps.processing.finishProcessingDefer(
-            String(task.id), processingToken, processorErr.message);
+            String(task.id), processingToken, processorErr.message, task);
           if (disposition.kind === 'held') {
             emitRecoveryFailed(auditWriter, {
               taskId: task.id,
@@ -493,11 +494,19 @@ export async function consumeObservedTaskOutcome(
           }
           deferCount = disposition.count;
           exhausted = disposition.kind === 'exhausted';
+          exhaustedCompletion = disposition.kind === 'exhausted' ? disposition.completion : undefined;
         } else {
           deferCount = await recordProcessorDefer(fs, auditWriter, task);
           exhausted = deferCount >= MAX_POST_PROCESSOR_DEFERS;
         }
         if (exhausted) {
+          if (exhaustedCompletion !== undefined) {
+            if (exhaustedCompletion.kind === 'committed') unifiedCommitted = true;
+            return {
+              kind: 'terminal', outcome: 'failed', unifiedCommitted,
+              source, ...(execErrorCategory !== undefined ? { errorCategory: execErrorCategory } : {}),
+            };
+          }
           const committed = await commitProcessorFailure(processorErr.message);
           try {
             emitTaskPostProcessorMissing(auditWriter, {
