@@ -242,9 +242,9 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       observedAtMs: Date.now(), stage: 'result',
     };
     for (const entry of [
-      { sequence: 1, retryOrdinal: 1, retryDelayMs: 1_000 },
-      { sequence: 2, retryOrdinal: 2, retryDelayMs: 2_000 },
-      { sequence: 3, retryOrdinal: 3, retryDelayMs: 4_000 },
+      { sequence: 1, retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS },
+      { sequence: 2, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_2_MS },
+      { sequence: 3, retryOrdinal: 3, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS },
     ]) {
       await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-r.json`, JSON.stringify({
         ...base, nextAtMs: Date.now() + entry.retryDelayMs, ...entry,
@@ -253,7 +253,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     const read = await readLatestCancellationObservation(f.fs, TASK_ID);
     expect(read).toMatchObject({ kind: 'ok' });
     if (read.kind !== 'ok') throw new Error('expected ok');
-    expect(read.record).toMatchObject({ sequence: 3, retryOrdinal: 3, retryDelayMs: 4_000 });
+    expect(read.record).toMatchObject({ sequence: 3, retryOrdinal: 3, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS });
   });
 
   it('R3-04: bad stage and unpaired request/attempt are unknown, never silently repaired', async () => {
@@ -261,7 +261,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     const directory = cancellationAttemptsDir(TASK_ID);
     const base = {
       schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
-      observedAtMs: Date.now(), sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000,
+      observedAtMs: Date.now(), sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS,
       nextAtMs: Date.now() + 60_000, state: 'requested' as const, requestId: 'req-r3', attemptId: 'attempt-r3',
     };
     await f.fs.writeAtomic(`${directory}/00000001-bad-stage.json`, JSON.stringify({ ...base, stage: 'bogus' }));

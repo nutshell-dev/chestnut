@@ -449,6 +449,9 @@ describe('Phase 2302 Step R2A completion submission ownership', () => {
     const result = { content: `${entry}-original`, isError: false, metadata: { entry } };
     let receipt;
     if (entry === 'completeProcessing') {
+      await f.fs.writeAtomic(`tasks/queues/results/${TASK_ID}/post-process-input.json`, JSON.stringify({
+        schema_version: 1, content: 'raw', source_is_error: false,
+      }));
       const admission = await f.owner.beginProcessing(taskFor(), 'c06-digest');
       if (admission.kind !== 'run') throw new Error('processing admission failed');
       receipt = await f.owner.completeProcessing(taskFor(), admission.token, result, options);
