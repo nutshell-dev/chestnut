@@ -52,11 +52,21 @@ import {
 
 
 /**
+ * Unified completion is a package deal: a producer that can commit through the
+ * fixed completion owner must also hold the owner's processing admission. The
+ * legacy branch exists only when unified completion is absent; it is not an
+ * optional fallback that can bypass a missing owner admission.
+ */
+export type UnifiedCompletionAdmission =
+  | { readonly unifiedCompletion: UnifiedCompletionPort; readonly processing: CompletionProcessingPort }
+  | { readonly unifiedCompletion?: undefined; readonly processing?: CompletionProcessingPort };
+
+/**
  * phase 1863 (AT-D5)：deps 收窄为最小执行/交付面 + ATS 自有生命周期面。
  * 执行引用归注入的 TaskExecutionPort；交付归 DeliverySink；
  * 本接口只留 ATS 自有的持久化/处理器/生命周期能力。
  */
-interface ExecuteSubAgentTaskDeps {
+interface ExecuteSubAgentTaskDepsBase {
   fs: FileSystem;
   auditWriter: AuditLog;
   parentStreamLog?: StreamLog;
@@ -77,11 +87,9 @@ interface ExecuteSubAgentTaskDeps {
    * 通知语义——异常经 audit 留证，不影响任务状态）。
    */
   onWaitScheduled?: (fact: LLMWaitFact) => void;
-  /** Phase 2296 Step F: opt-in v2 completion; absent keeps the legacy path. */
-  unifiedCompletion?: UnifiedCompletionPort;
-  /** Step R2B: fixed owner processing admission for every v2 producer entry. */
-  processing?: CompletionProcessingPort;
 }
+
+type ExecuteSubAgentTaskDeps = ExecuteSubAgentTaskDepsBase & UnifiedCompletionAdmission;
 
 /**
  * phase 1863 (AT-D14)：defer 来源可分辨——
@@ -343,16 +351,16 @@ export type ObservedOutcomeConsumption =
       readonly errorCategory?: string;
     };
 
-export interface ConsumeObservedOutcomeDeps {
+interface ConsumeObservedOutcomeBase {
   readonly fs: FileSystem;
   readonly auditWriter: AuditLog;
   readonly postProcessors: Map<string, PostProcessor>;
   readonly deliverySink: DeliverySink;
-  readonly unifiedCompletion?: UnifiedCompletionPort;
-  readonly processing?: CompletionProcessingPort;
   readonly selfInbox?: ExecutionContextNoticeInbox;
   readonly onWaitScheduled?: (fact: LLMWaitFact) => void;
 }
+
+export type ConsumeObservedOutcomeDeps = ConsumeObservedOutcomeBase & UnifiedCompletionAdmission;
 
 /**
  * Phase 2302 Step D: shared outcome consumption. The live executor and the
@@ -622,19 +630,12 @@ export async function consumeObservedTaskOutcome(
       }
     }
   }
-  try {
-    await resultStore.projectText(task.id, envelope);
-  } catch (projectErr) {
-    emitResultWriteFailed(auditWriter, {
-      fullTaskId: task.id as FullTaskId,
-      shortTaskId: taskShortId(task),
-      context: 'result_text_projection_failed',
-      error: formatErr(projectErr),
-    });
-  }
-
   let outcome: 'done' | 'failed' | undefined;
   if (deps.unifiedCompletion !== undefined) {
+    // The owner capture is synchronous and happens on the next call: no
+    // projection, no audit and no post-return disk work may run before it.
+    // Interrupted classification is the one input that still needs an owner
+    // fact; a failure to read it holds instead of guessing completion.
     let cancellation = false;
     if (execution.sourceKind === 'interrupted') {
       try {
@@ -652,7 +653,7 @@ export async function consumeObservedTaskOutcome(
     const commitOptions = cancellation
       ? { terminal: 'failed' as const, disposition: 'cancelled' as const, delivery: 'inbox' as const }
       : subagentTerminalOptions(envelope);
-    const receipt = deps.processing !== undefined && processingToken !== undefined
+    const receipt = processingToken !== undefined
       ? await deps.processing.completeProcessing(task, processingToken, processedToCompletion(envelope), commitOptions)
       : await deps.unifiedCompletion.commit(task, processedToCompletion(envelope), commitOptions);
     if (receipt.kind === 'committed') {
@@ -666,6 +667,16 @@ export async function consumeObservedTaskOutcome(
       });
     }
   } else {
+    try {
+      await resultStore.projectText(task.id, envelope);
+    } catch (projectErr) {
+      emitResultWriteFailed(auditWriter, {
+        fullTaskId: task.id as FullTaskId,
+        shortTaskId: taskShortId(task),
+        context: 'result_text_projection_failed',
+        error: formatErr(projectErr),
+      });
+    }
     let deliveryEvidence: import('./result-delivery-types.js').DeliveryEvidence;
     try {
       deliveryEvidence = await deliverySink.deliver(task, envelope, { fs, auditWriter });
@@ -759,18 +770,26 @@ export async function executeSubAgentTask(
       sharedRecovery: deps.sharedRecovery,
       onReference: deps.onExecutionReference,
     });
-    const consumption = await consumeObservedTaskOutcome(task, execution, {
+    const commonConsumptionDeps = {
       fs,
       auditWriter,
       postProcessors,
       deliverySink: deps.deliverySink,
-      unifiedCompletion: deps.unifiedCompletion,
-      processing: deps.processing,
-      selfInbox: deps.selfInbox,
-      onWaitScheduled: deps.onWaitScheduled,
-    }, taskStartTime);
+      ...(deps.selfInbox !== undefined ? { selfInbox: deps.selfInbox } : {}),
+      ...(deps.onWaitScheduled !== undefined ? { onWaitScheduled: deps.onWaitScheduled } : {}),
+    };
+    const consumption = await consumeObservedTaskOutcome(task, execution,
+      deps.unifiedCompletion !== undefined
+        ? { ...commonConsumptionDeps, unifiedCompletion: deps.unifiedCompletion, processing: deps.processing }
+        : commonConsumptionDeps,
+      taskStartTime);
     if (consumption.kind === 'held') return;
-    unifiedCommitted = consumption.kind === 'committed' ? consumption.unifiedCommitted : consumption.unifiedCommitted;
+    if (deps.unifiedCompletion !== undefined && !consumption.unifiedCommitted) {
+      // A terminal classification whose completion was not committed is not a
+      // terminal fact. Leave the task in running for the owner/recovery path.
+      return;
+    }
+    unifiedCommitted = consumption.unifiedCommitted;
     outcome = consumption.kind === 'terminal' ? consumption.outcome : undefined;
   } finally {
     try {

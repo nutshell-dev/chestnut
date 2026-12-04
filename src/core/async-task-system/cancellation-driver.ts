@@ -699,7 +699,7 @@ export class CancellationDriver {
       });
       return 'held';
     }
-    if (consumption.kind === 'committed' && !consumption.unifiedCommitted) {
+    if (!consumption.unifiedCommitted) {
       emitRecoveryFailed(this.deps.auditWriter, {
         taskId: task.id,
         context: 'cancel_outcome_completion_not_committed',

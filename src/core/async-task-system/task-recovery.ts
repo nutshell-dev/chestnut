@@ -72,8 +72,7 @@ import { hasCompletionArtifact, readCancelIntent } from './cancel-intent.js';
 import type { UnifiedCompletionPort } from './unified-producer.js';
 import { cancelledWhileWaitingResult } from './terminal-disposition.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
-import { consumeObservedTaskOutcome } from './subagent-executor.js';
-import type { CompletionProcessingPort } from './completion-owner.js';
+import { consumeObservedTaskOutcome, type UnifiedCompletionAdmission } from './subagent-executor.js';
 import type { TaskId } from './types.js';
 import {
   toMigratedTaskCompletion,
@@ -98,9 +97,7 @@ const MAX_RECOVERY_RETRIES = 3;
 // SENT_MARKER 迁 result-delivery.ts（写者归属 / phase 789）
 
 /** M9: 闭包 ≥ 4 依赖 → deps interface */
-export interface RecoverTasksDeps {
-  /** Fixed in production; legacy decoder tests can still exercise historical v1. */
-  unifiedCompletion?: UnifiedCompletionPort;
+interface RecoverTasksDepsBase {
   mutationQueue?: TaskMutationQueue;
   lockedCompletion?: UnifiedCompletionPort;
   fs: FileSystem;
@@ -123,10 +120,10 @@ export interface RecoverTasksDeps {
   isExecutionInputPrepared?: (taskId: FullTaskId) => Promise<boolean>;
   /** Construction-fixed self inbox; F2 uses only its asynchronous write method. */
   selfInbox?: ExecutionContextNoticeInbox;
-  /** R2B: the single completion owner supplies processing admission. */
-  processing?: CompletionProcessingPort;
   readonly deliverySink?: DeliverySink;
 }
+
+export type RecoverTasksDeps = RecoverTasksDepsBase & UnifiedCompletionAdmission;
 
 async function _recoverRunningTasks(deps: RecoverTasksDeps): Promise<number> {
   const { fs, auditWriter } = deps;
@@ -1333,10 +1330,12 @@ async function _recoverWithInput(
   }
 
   if (deps.unifiedCompletion) {
+    // A durable post-process input records content, not why execution ended.
+    // Never fabricate sourceKind=completed: the legacy classifier keeps its
+    // existing business classification and cancellation needs an owner fact.
     const outcome: TaskExecutionOutcome = {
       content: input.content,
       sourceIsError: input.source_is_error,
-      sourceKind: 'completed',
     };
     const consumption = await consumeObservedTaskOutcome(task, outcome, {
       fs: deps.fs,
@@ -1344,7 +1343,7 @@ async function _recoverWithInput(
       postProcessors: deps.postProcessors ?? new Map(),
       deliverySink: deps.deliverySink ?? { deliver: async () => ({ kind: 'delivered' }) },
       unifiedCompletion: deps.unifiedCompletion,
-      ...(deps.processing !== undefined ? { processing: deps.processing } : {}),
+      processing: deps.processing,
       ...(deps.selfInbox !== undefined ? { selfInbox: deps.selfInbox } : {}),
     }, Date.parse(task.createdAt) || Date.now());
     if (consumption.kind === 'held') {

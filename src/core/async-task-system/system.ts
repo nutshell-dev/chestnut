@@ -2297,6 +2297,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       await recoverMigratedToolTask(
         {
           unifiedCompletion: { commit: (t, r, o) => this.completionOwner.complete(t, r, o) },
+          processing: this.completionOwner,
           fs: this.fs,
           auditWriter: this.auditWriter,
           sendResult: this.sendResult,
