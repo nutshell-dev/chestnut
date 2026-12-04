@@ -157,30 +157,37 @@ export class CancellationDriver {
   }
 
   private async initializeOnce(): Promise<void> {
+    let failure: unknown;
     try {
-      this.scanInFlight = this.scanRunning().catch(error => {
-        this.auditFailure('cancellation_initial_scan', error);
-      });
+      this.scanInFlight = this.scanRunning('initial');
       await this.scanInFlight;
+    } catch (error) {
+      // silent: retained and rethrown after the shared promise is cleared.
+      failure = error;
     } finally {
       if (this.scanInFlight !== undefined) this.scanInFlight = undefined;
-      if (!this.stopped) {
-        this.initialized = true;
-        if (this.scanTimer === undefined) {
-          this.scanTimer = setInterval(() => {
-            void this.scanNow().catch(error => {
-              this.auditFailure('cancellation_scan', error);
-            });
-          }, PERIODIC_SCAN_MS);
-          this.scanTimer.unref?.();
-        }
-      }
+    }
+    if (failure !== undefined) {
+      // The caller's initialization owns the retry/cleanup contract for a
+      // failed initial scan. Do not report a half-initialized driver as ready.
+      this.initialized = false;
+      throw failure;
+    }
+    if (this.stopped) return;
+    this.initialized = true;
+    if (this.scanTimer === undefined) {
+      this.scanTimer = setInterval(() => {
+        void this.scanNow().catch(error => {
+          this.auditFailure('cancellation_scan', error);
+        });
+      }, PERIODIC_SCAN_MS);
+      this.scanTimer.unref?.();
     }
   }
 
   private scanNow(): Promise<void> {
     if (this.scanInFlight !== undefined) return this.scanInFlight;
-    const scan = this.scanRunning().catch(error => {
+    const scan = this.scanRunning('periodic').catch(error => {
       this.auditFailure('cancellation_scan', error);
     }).finally(() => {
       if (this.scanInFlight === scan) this.scanInFlight = undefined;
@@ -345,7 +352,7 @@ export class CancellationDriver {
     }
   }
 
-  private async scanRunning(): Promise<void> {
+  private async scanRunning(mode: 'initial' | 'periodic'): Promise<void> {
     if (this.stopped) return;
     for (const directory of [TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_PENDING_DIR]) {
       let entries;
@@ -353,6 +360,7 @@ export class CancellationDriver {
         entries = await this.deps.fs.list(directory, { includeDirs: false });
       } catch (error) {
         if (isFileNotFound(error)) continue;
+        if (mode === 'initial') throw error;
         this.auditFailure('cancellation_scan_directory', error);
         continue;
       }
