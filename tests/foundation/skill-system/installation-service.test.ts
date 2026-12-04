@@ -999,6 +999,13 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(failure).toBeInstanceOf(SkillInstallationError);
     const typed = failure as SkillInstallationError;
     expect(typed.kind).toBe(expectedKind);
+    if (mode === 'read-eio') {
+      expect(typed.cause).toBe(injected);
+      expect(typed.details.evidence).toContain('.myskill.installing');
+    } else if (mode === 'bad-json') {
+      expect(typed.cause).toBeInstanceOf(SyntaxError);
+      expect(typed.details.evidence).toContain('.myskill.installing');
+    }
     expect(typed.details.operationId).toBeUndefined();
     expect(readHits).toBe(3);
     expect(writeHits).toBe(0);
