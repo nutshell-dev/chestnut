@@ -19,7 +19,7 @@ import { SubAgentTaskSchema } from './task-schemas.js';
 import { readTaskCompletionRecord } from './processed-result-store.js';
 import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
 import type { PostProcessor } from './post-processors/types.js';
-import type { DeliverySink, ExecutionContextNoticeInbox, FullTaskId, SubAgentTask, TaskExecutionPort, TaskExecutionOutcome, TaskSourceOutcome, TaskStopObservation } from './types.js';
+import type { DeliverySink, ExecutionContextNoticeInbox, FullTaskId, SubAgentTask, TaskExecutionPort, TaskExecutionOutcome, TaskExecutionIdentity, TaskSourceOutcome, TaskStopObservation } from './types.js';
 import {
   CANCELLATION_ERROR_RECHECK_MS,
   CANCELLATION_RECHECK_CAP_MS,
@@ -39,6 +39,7 @@ import type { UnifiedCompletionPort } from './unified-producer.js';
 import type { CompletionProcessingPort } from './completion-owner.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
 import { readCancelTarget } from './cancel-target.js';
+import { captureFailureEvidence } from './failure-evidence.js';
 
 const PERIODIC_SCAN_MS = 60_000;
 
@@ -476,11 +477,14 @@ export class CancellationDriver {
     }
 
     const sequence = (this.observationSequence.get(schedule.taskId) ?? 0) + 1;
+    const requesting = (record.stage ?? record.state) === 'requesting';
     const enriched: CancellationObservationRecord = {
       ...record,
       schema_version: 2,
       sequence,
-      retryOrdinal: schedule.attempt,
+      // A result observation names the next round; the requesting record owns
+      // the current round. Restoring a result must not replay this round.
+      retryOrdinal: requesting ? schedule.attempt : schedule.attempt + 1,
       ...(record.nextAtMs !== undefined
         ? { retryDelayMs: Math.max(0, record.nextAtMs - this.now()) }
         : {}),
@@ -608,15 +612,17 @@ export class CancellationDriver {
         reason: 'caller_requested',
       });
     } catch (error) {
+      const failure = captureFailureEvidence(error);
       await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
         requestId: target.requestId, attemptId: target.identity.attemptId,
-        reason: 'request_stop_threw', evidence: { error: formatErr(error) },
+        reason: 'request_stop_threw',
+        evidence: { error: failure.evidence, errorUnsafe: failure.unsafe },
       }));
       await this.scheduleNextError(schedule);
       return;
     }
 
-    const consumption = await this.consumeObservation(task, target.requestId, target.identity.attemptId, observation, schedule);
+    const consumption = await this.consumeObservation(task, target.requestId, target.identity, observation, schedule);
     if (consumption === 'done') {
       this.schedules.delete(taskId);
       return;
@@ -645,28 +651,33 @@ export class CancellationDriver {
   }
 
   private safeObservation(observation: TaskStopObservation): unknown {
-    return JSON.parse(JSON.stringify(observation, (_key, value) => {
-      if (value instanceof Error) {
-        const error = value as NodeJS.ErrnoException;
-        return {
-          name: error.name,
-          message: error.message,
-          ...(error.code !== undefined ? { code: error.code } : {}),
-        };
-      }
-      return value;
-    })) as unknown;
+    try {
+      return JSON.parse(JSON.stringify(observation)) as unknown;
+    } catch (error) {
+      // silent: unsupported/cyclic graph is retained as typed evidence.
+      const failure = captureFailureEvidence(observation);
+      return { evidence: failure.evidence, unsafe: true, encodingError: formatErr(error) };
+    }
   }
 
   private async consumeObservation(
     task: SubAgentTask,
     requestId: string,
-    attemptId: string,
+    expected: TaskExecutionIdentity,
     observation: TaskStopObservation,
     schedule: TaskSchedule,
   ): Promise<'done' | 'retry'> {
     const taskId = String(task.id);
-    if (observation.requestId !== requestId || observation.identity.attemptId !== attemptId) {
+    const attemptId = expected.attemptId;
+    const identityMatches = observation.requestId === requestId
+      && observation.identity.runId === expected.runId
+      && observation.identity.resultDir === expected.resultDir
+      && observation.identity.attemptId === expected.attemptId
+      && (observation.kind !== 'settled'
+        || (observation.outcome.identity.runId === expected.runId
+          && observation.outcome.identity.resultDir === expected.resultDir
+          && observation.outcome.identity.attemptId === expected.attemptId));
+    if (!identityMatches) {
       await this.persistObservation(schedule, this.record(taskId, 'conflict', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
         requestId, attemptId, reason: 'stop_observation_identity_conflict',
         evidence: { requestId, attemptId, observation: this.safeObservation(observation) },
@@ -693,9 +704,12 @@ export class CancellationDriver {
         await this.scheduleNextError(schedule);
         return 'retry';
       }
-      await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
+      if (!await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
         requestId, attemptId, evidence,
-      }));
+      }))) {
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
       const consumed = await this.consumeOutcome(task, observation.outcome, attemptId);
       if (consumed === 'held') {
         await this.persistObservation(schedule, this.record(taskId, 'settled', this.now() + CANCELLATION_ERROR_RECHECK_MS, {

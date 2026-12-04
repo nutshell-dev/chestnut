@@ -233,6 +233,45 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     expect(await Promise.all(paths.map(file => f.fs.read(file)))).toEqual(before);
   });
 
+  it('R3-03: result observations persist the next round ordinal without jumping rounds', async () => {
+    const f = await fixture('r3-03');
+    const directory = cancellationAttemptsDir(TASK_ID);
+    const base = {
+      schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      requestId: 'req-r3', attemptId: 'attempt-r3', state: 'requested' as const,
+      observedAtMs: Date.now(), stage: 'result',
+    };
+    for (const entry of [
+      { sequence: 1, retryOrdinal: 1, retryDelayMs: 1_000 },
+      { sequence: 2, retryOrdinal: 2, retryDelayMs: 2_000 },
+      { sequence: 3, retryOrdinal: 3, retryDelayMs: 4_000 },
+    ]) {
+      await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-r.json`, JSON.stringify({
+        ...base, nextAtMs: Date.now() + entry.retryDelayMs, ...entry,
+      }));
+    }
+    const read = await readLatestCancellationObservation(f.fs, TASK_ID);
+    expect(read).toMatchObject({ kind: 'ok' });
+    if (read.kind !== 'ok') throw new Error('expected ok');
+    expect(read.record).toMatchObject({ sequence: 3, retryOrdinal: 3, retryDelayMs: 4_000 });
+  });
+
+  it('R3-04: bad stage and unpaired request/attempt are unknown, never silently repaired', async () => {
+    const f = await fixture('r3-04');
+    const directory = cancellationAttemptsDir(TASK_ID);
+    const base = {
+      schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      observedAtMs: Date.now(), sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000,
+      nextAtMs: Date.now() + 60_000, state: 'requested' as const, requestId: 'req-r3', attemptId: 'attempt-r3',
+    };
+    await f.fs.writeAtomic(`${directory}/00000001-bad-stage.json`, JSON.stringify({ ...base, stage: 'bogus' }));
+    expect(await readLatestCancellationObservation(f.fs, TASK_ID)).toMatchObject({ kind: 'unknown' });
+
+    await f.fs.delete(`${directory}/00000001-bad-stage.json`);
+    await f.fs.writeAtomic(`${directory}/00000001-unpaired.json`, JSON.stringify({ ...base, stage: 'requested', attemptId: undefined }));
+    expect(await readLatestCancellationObservation(f.fs, TASK_ID)).toMatchObject({ kind: 'unknown' });
+  });
+
   it('F06: retry ordinal and delay restore from the highest sequence without regression', async () => {
     const f = await fixture('f06');
     const directory = cancellationAttemptsDir(TASK_ID);

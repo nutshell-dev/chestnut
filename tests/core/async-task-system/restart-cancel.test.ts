@@ -303,6 +303,31 @@ describe('Phase 2302 Step D restart cancellation', () => {
     expect(await readTaskCompletionRecord(f.fs, id)).toEqual(record);
   }, CANCEL_TEST_TIMEOUT_MS);
 
+  it('R3-02: a settled outcome with a mismatched attempt identity is never consumed', async () => {
+    const f = await setup('r3-02');
+    const state: PortState = { identity: identityFor('r3-02'), stopCalls: [], queryCalls: [] };
+    const seedOwner = f.makeOwner(portFor(state).execution);
+    await seedOwner.initialize();
+    const { id, identity } = await seed(seedOwner, f.fs, {});
+    state.identity = identity;
+    await seedOwner.requestShutdown().completion;
+
+    const wrong = { ...identity, attemptId: `${identity.attemptId}-wrong` };
+    const after: PortState = {
+      identity, stopCalls: [], queryCalls: [],
+      outcome: { identity: wrong, kind: 'interrupted', content: 'must not be consumed', recovery: 'none' },
+    };
+    const restarted = f.makeOwner(portFor(after).execution);
+    await restarted.initialize();
+    await vi.waitFor(async () => {
+      const observation = await readLatestCancellationObservation(f.fs, id);
+      expect(observation).toMatchObject({ kind: 'ok', record: { state: 'conflict' } });
+    }, { timeout: CANCEL_WAIT_BUDGET_MS });
+    expect(await readTaskCompletionRecord(f.fs, id)).toBeUndefined();
+    expect(after.stopCalls).toHaveLength(1);
+    await restarted.requestShutdown().completion;
+  }, CANCEL_TEST_TIMEOUT_MS);
+
   it('P16/P17: missing or corrupt link stays unconfirmed without a fabricated cancellation', async () => {
     const f = await setup('p17');
     const state: PortState = { identity: identityFor('missing'), stopCalls: [], queryCalls: [] };
