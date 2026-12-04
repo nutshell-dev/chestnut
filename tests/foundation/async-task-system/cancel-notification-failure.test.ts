@@ -99,6 +99,13 @@ function makeInMemoryFs(seed: Record<string, string> = {}): FileSystem {
       updateList(p.slice(0, p.lastIndexOf('/')));
       return Promise.resolve({ kind: 'durable' });
     }),
+    linkExclusiveSync: vi.fn().mockImplementation((from: string, to: string) => {
+      const content = fileMap.get(from);
+      if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      if (fileMap.has(to)) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      fileMap.set(to, content);
+      updateList(to.slice(0, to.lastIndexOf('/')));
+    }),
     syncSync: vi.fn(),
   } as unknown as FileSystem;
 }
