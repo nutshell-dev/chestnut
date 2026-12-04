@@ -14,6 +14,7 @@ import {
   readCancelTarget,
   type CancelTarget,
 } from './cancel-target.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 
 
 export const CANCELLATION_ATTEMPTS_DIR = 'cancellation-attempts' as const;
@@ -194,6 +195,7 @@ export async function persistCancellationObservation(
   fs: FileSystem,
   record: CancellationObservationRecord,
 ): Promise<{ readonly ok: boolean; readonly path?: string; readonly error?: string }> {
+  await requireConfirmedQueueProtocol(fs);
   const directory = cancellationAttemptsDir(record.taskId);
   const path = `${directory}/${newUuid()}.json`;
   try {

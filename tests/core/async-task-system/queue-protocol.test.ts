@@ -12,10 +12,10 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
-import { makeTaskSystemDeps } from '../../helpers/task-system.js';
+import { makeTaskExecutionStub, makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import {
   TASKS_QUEUES_PENDING_DIR,
@@ -28,10 +28,16 @@ import {
   QueueProtocolUnavailableError,
   readQueueProtocol,
   assertQueueProtocol,
+  requireConfirmedQueueProtocol,
 } from '../../../src/core/async-task-system/queue-protocol.js';
-import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
-import type { SubAgentTask } from '../../../src/core/async-task-system/types.js';
+import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
+import type { SubAgentTask, TaskExecutionPort } from '../../../src/core/async-task-system/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import type { WatcherFactory } from '../../../src/foundation/file-watcher/index.js';
+import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
+import { persistCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
+import { persistCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
+import { migrateLegacyTaskToV2 } from '../../../src/core/async-task-system/completion-migration.js';
 
 function makeAudit(): AuditLog {
   return {
@@ -42,12 +48,53 @@ function makeAudit(): AuditLog {
   };
 }
 
-function makeSystem(clawDir: string, fsImpl: FileSystem) {
+function makeSystem(
+  clawDir: string,
+  fsImpl: FileSystem,
+  overrides: { execution?: TaskExecutionPort; createWatcher?: WatcherFactory } = {},
+) {
   return new AsyncTaskSystem(clawDir, fsImpl, {
     auditWriter: makeAudit(),
     shortIdIndex: new InMemoryShortIdIndex(),
     ...makeTaskSystemDeps(undefined, fsImpl, clawDir),
+    ...overrides,
   });
+}
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(res => { resolve = res; });
+  return { promise, resolve };
+}
+
+class ProtocolActivationFaultFs extends NodeFileSystem {
+  fault: 'write' | 'file-sync' | 'parent-sync' | undefined;
+  activationBarrier?: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> };
+
+  override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (recordPath === TASKS_QUEUES_PROTOCOL_FILE) {
+      if (this.activationBarrier) {
+        this.activationBarrier.entered.resolve();
+        await this.activationBarrier.release.promise;
+      }
+      if (this.fault === 'write') {
+        const error = new Error('injected protocol activation write EIO') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+    }
+    return super.writeAtomic(recordPath, content);
+  }
+
+  override syncSync(recordPath: string): void {
+    if ((this.fault === 'file-sync' && recordPath === TASKS_QUEUES_PROTOCOL_FILE)
+        || (this.fault === 'parent-sync' && recordPath === 'tasks/queues')) {
+      const error = new Error(`injected protocol ${this.fault} EIO`) as NodeJS.ErrnoException;
+      error.code = 'EIO';
+      throw error;
+    }
+    super.syncSync(recordPath);
+  }
 }
 
 function writeProtocol(clawDir: string, value: unknown): void {
@@ -97,6 +144,7 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
@@ -247,5 +295,148 @@ describe('Phase 2296 Step B: queue protocol admission', () => {
     const system = makeSystem(clawDir, nodeFs);
     await system.initialize();
     expect(fs.readFileSync(taskPath, 'utf8')).toBe(JSON.stringify(task));
+    await system.requestShutdown().completion;
+  });
+
+  it.each([1, 2])('B01: production initialize activates v%s before the first new task record', async version => {
+    writeProtocol(clawDir, { version });
+    const execution = makeTaskExecutionStub();
+    const system = makeSystem(clawDir, nodeFs, { execution });
+    const writes = vi.spyOn(nodeFs, 'writeAtomic');
+    await system.initialize();
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 3, source: 'file' });
+    expect(execution.start).not.toHaveBeenCalled();
+    expect(execution.resume).not.toHaveBeenCalled();
+
+    await system.schedule('subagent', SUBAGENT_PAYLOAD);
+    const paths = writes.mock.calls.map(call => call[0]);
+    const protocolWrite = paths.indexOf(TASKS_QUEUES_PROTOCOL_FILE);
+    const taskWrite = paths.findIndex(file => file.startsWith(`${TASKS_QUEUES_PENDING_DIR}/`));
+    expect(protocolWrite).toBeGreaterThanOrEqual(0);
+    expect(taskWrite).toBeGreaterThan(protocolWrite);
+    expect(paths.slice(0, taskWrite)).toEqual([TASKS_QUEUES_PROTOCOL_FILE]);
+    expect(JSON.parse(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8'))).toEqual({ version: 3 });
+    await system.requestShutdown().completion;
+  });
+
+  it('B01: an existing v3 marker is confirmed without changing its bytes', async () => {
+    const marker = '{  "version" : 3, "preserved" : true }';
+    writeProtocol(clawDir, marker);
+    const system = makeSystem(clawDir, nodeFs);
+    const writes = vi.spyOn(nodeFs, 'writeAtomic');
+    const syncs = vi.spyOn(nodeFs, 'syncSync');
+    await system.initialize();
+    expect(fs.readFileSync(path.join(clawDir, TASKS_QUEUES_PROTOCOL_FILE), 'utf8')).toBe(marker);
+    expect(writes.mock.calls.some(call => call[0] === TASKS_QUEUES_PROTOCOL_FILE)).toBe(false);
+    expect(syncs.mock.calls.some(call => call[0] === TASKS_QUEUES_PROTOCOL_FILE)).toBe(true);
+    expect(syncs.mock.calls.some(call => call[0] === 'tasks/queues')).toBe(true);
+    await system.requestShutdown().completion;
+  });
+
+  it.each(['write', 'file-sync', 'parent-sync'] as const)('B02: activation %s failure is fail-closed with no execution, records or late watcher', async fault => {
+    const faulty = new ProtocolActivationFaultFs({ baseDir: clawDir });
+    faulty.fault = fault;
+    const execution = makeTaskExecutionStub();
+    const createWatcher = vi.fn();
+    const system = makeSystem(clawDir, faulty, { execution, createWatcher: createWatcher as unknown as WatcherFactory });
+    let failure: unknown;
+    try { await system.initialize(); } catch (error) { failure = error; }
+    expect(failure).toBeDefined();
+    if (fault === 'write') expect(failure).toMatchObject({ code: 'EIO' });
+    else expect(failure).toMatchObject({
+      name: 'ExecutionRecordDurabilityError',
+      stage: fault === 'file-sync' ? 'sync_file' : 'sync_parent',
+      cause: { code: 'EIO' },
+    });
+    expect(execution.start).not.toHaveBeenCalled();
+    expect(execution.resume).not.toHaveBeenCalled();
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, 'tasks/queues/results'))).toBe(false);
+    await expect(system.startDispatch()).rejects.toThrow('initialization is not complete');
+    expect(createWatcher).not.toHaveBeenCalled();
+    await system.requestShutdown().completion;
+  });
+
+  it('B03: initialized schedule, prepared schedule and input migration writers refuse v2 before publishing', async () => {
+    const system = makeSystem(clawDir, nodeFs);
+    await system.initialize();
+    writeProtocol(clawDir, { version: 2 });
+    await expect(system.schedule('subagent', SUBAGENT_PAYLOAD)).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    const id = makeFullTaskId('550e8401-e29b-41d4-a716-4466554400bb');
+    await expect(system.schedulePrepared('subagent', {
+      id, createdAt: new Date().toISOString(), payload: SUBAGENT_PAYLOAD,
+    })).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    await expect(system.commitPreparedInput({
+      taskId: id, sourceHash: 'sha256:fixture', migrationSource: 'ordinary_legacy', input: { kind: 'fixture' },
+    })).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    expect(fs.readdirSync(path.join(clawDir, TASKS_QUEUES_PENDING_DIR))).toEqual([]);
+    expect(fs.existsSync(path.join(clawDir, 'tasks/queues/claims'))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, `tasks/queues/results/${id}`))).toBe(false);
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+    await system.requestShutdown().completion;
+  });
+
+  it('B04: initialized async-exec still requires exact confirmed v3 and does not spawn on v2', async () => {
+    const system = makeSystem(clawDir, nodeFs);
+    await system.initialize();
+    writeProtocol(clawDir, { version: 2 });
+    const execWithHandle = vi.fn();
+    const tool = system.createAsyncExecWrapper({ execWithHandle });
+    const ctx = makeExecContext({ fs: nodeFs, clawDir, workspaceDir: clawDir });
+    await expect(tool.execute({ command: 'echo must-not-run' }, ctx))
+      .rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    expect(execWithHandle).not.toHaveBeenCalled();
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+    expect(fs.readdirSync(path.join(clawDir, TASKS_QUEUES_RUNNING_DIR))).toEqual([]);
+    await system.requestShutdown().completion;
+  });
+
+  it('B03/B06: direct cancellation and completion-migration writers cannot bypass exact v3', async () => {
+    writeProtocol(clawDir, { version: 2 });
+    const id = '550e8401-e29b-41d4-a716-4466554400aa';
+    const identity = { runId: id, resultDir: `tasks/queues/results/${id}`, attemptId: 'attempt-a' };
+    await expect(persistCancelIntent(nodeFs, id, 'running')).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    await expect(persistCancelTarget(nodeFs, {
+      version: 1, kind: 'ats_cancel_target', taskId: id,
+      requestId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', identity,
+      reason: 'caller_requested', boundAt: new Date().toISOString(),
+    })).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    await expect(persistCancellationObservation(nodeFs, {
+      schema_version: 2, kind: 'ats_cancellation_observation', taskId: id,
+      state: 'requested', observedAtMs: Date.now(), sequence: 1,
+    })).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    const task: SubAgentTask = {
+      ...SUBAGENT_PAYLOAD, id: makeFullTaskId(id), shortId: makeShortTaskId(id.slice(0, 8)),
+      createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox',
+    };
+    await expect(migrateLegacyTaskToV2({ fs: nodeFs }, { task }))
+      .rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+    expect(fs.existsSync(path.join(clawDir, 'tasks/queues/results'))).toBe(false);
+  });
+
+  it('B06: the existing pending-cancel synthetic completion path cannot bypass writer admission', async () => {
+    const system = makeSystem(clawDir, nodeFs);
+    await system.initialize();
+    const shortId = await system.schedule('subagent', SUBAGENT_PAYLOAD);
+    const fullId = system.resolveFullTaskId(shortId);
+    if (!fullId) throw new Error('scheduled task id missing');
+    writeProtocol(clawDir, { version: 2 });
+    await expect(system.cancelDetailed(fullId)).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    expect(fs.existsSync(path.join(clawDir, `tasks/queues/results/${fullId}/cancel-intent.json`))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, `tasks/queues/results/${fullId}/result-envelope.json`))).toBe(false);
+    expect(fs.existsSync(path.join(clawDir, `${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`))).toBe(true);
+    await system.requestShutdown().completion;
+  });
+
+  it('B06: requireActivated remains a pure exact-version read while writer admission confirms file and parent', async () => {
+    writeProtocol(clawDir, { version: 3 });
+    const { requireActivatedQueueProtocol } = await import('../../../src/core/async-task-system/queue-protocol.js');
+    const sync = vi.spyOn(nodeFs, 'syncSync');
+    await requireActivatedQueueProtocol(nodeFs);
+    expect(sync).not.toHaveBeenCalled();
+    await requireConfirmedQueueProtocol(nodeFs);
+    expect(sync.mock.calls.map(call => call[0])).toEqual([TASKS_QUEUES_PROTOCOL_FILE, 'tasks/queues']);
   });
 });

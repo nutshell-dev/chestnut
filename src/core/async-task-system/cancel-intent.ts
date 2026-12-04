@@ -2,6 +2,7 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import { TASKS_QUEUES_RESULTS_DIR, RESULT_ENVELOPE_FILE } from './dirs.js';
 import { requireDurableRecordWrite, confirmExistingRecordDurability } from './execution-durability.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 
 interface CancelIntent {
   readonly version: 1;
@@ -24,6 +25,7 @@ export async function readCancelIntent(fs: FileSystem, id: string): Promise<Canc
 }
 
 export async function persistCancelIntent(fs: FileSystem, id: string, sourceQueue: CancelIntent['sourceQueue']): Promise<void> {
+  await requireConfirmedQueueProtocol(fs);
   const location = { kind: 'result_envelope' as const, path: intentPath(id) };
   if (await readCancelIntent(fs, id) === undefined) {
     await fs.ensureDir(`${TASKS_QUEUES_RESULTS_DIR}/${id}`);

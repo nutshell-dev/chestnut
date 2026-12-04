@@ -165,13 +165,47 @@ export async function activateQueueProtocol(
   confirmExistingRecordDurability(fs as FileSystem, { kind: 'result_envelope', path: protocolPath });
 }
 
-/** Activation must be at/above v3 before R2A completion submissions are written. */
+function requireExactQueueProtocolVersion(
+  current: QueueProtocolReadResult,
+  protocolPath: string,
+): void {
+  if (current.version > QUEUE_PROTOCOL_SUPPORTED_VERSION) {
+    throw new QueueProtocolUnsupportedError(
+      protocolPath,
+      current.version,
+      QUEUE_PROTOCOL_SUPPORTED_VERSION,
+    );
+  }
+  if (current.version < QUEUE_PROTOCOL_SUPPORTED_VERSION) {
+    throw new QueueProtocolUnavailableError(
+      protocolPath,
+      'corrupt',
+      `protocol ${current.version}; expected ${QUEUE_PROTOCOL_SUPPORTED_VERSION}`,
+    );
+  }
+}
+
+/**
+ * Read-only exact-v3 admission. This never activates a marker and never syncs;
+ * pure readers therefore retain their zero-write/zero-fsync behavior.
+ */
 export async function requireActivatedQueueProtocol(
   fs: Pick<FileSystem, 'read'>,
   protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
 ): Promise<void> {
+  requireExactQueueProtocolVersion(await readQueueProtocol(fs, protocolPath), protocolPath);
+}
+
+/**
+ * Writer admission for every new v3 queue record. Only production initialize
+ * may activate an older marker; direct writers require the exact durable v3
+ * marker and confirm both the existing file and its parent on every call.
+ */
+export async function requireConfirmedQueueProtocol(
+  fs: FileSystem,
+  protocolPath: string = TASKS_QUEUES_PROTOCOL_FILE,
+): Promise<void> {
   const current = await readQueueProtocol(fs, protocolPath);
-  if (current.version < 3) {
-    throw new QueueProtocolUnavailableError(protocolPath, 'corrupt', `queue protocol is ${current.version}; completion submissions require an activated version 3 marker`);
-  }
+  requireExactQueueProtocolVersion(current, protocolPath);
+  confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: protocolPath });
 }

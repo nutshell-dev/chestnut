@@ -12,6 +12,7 @@ import {
   requireDurableRecordWrite,
 } from './execution-durability.js';
 import type { TaskExecutionIdentity } from './types.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 
 export const CANCEL_TARGET_FILE = 'cancel-target.json' as const;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -110,6 +111,7 @@ export async function persistCancelTarget(
   fs: FileSystem,
   candidate: CancelTarget,
 ): Promise<CancelTargetPersist> {
+  await requireConfirmedQueueProtocol(fs);
   const path = cancelTargetPath(candidate.taskId);
   const location = { kind: 'execution_link' as const, path };
   const existing = await readCancelTarget(fs, candidate.taskId);
