@@ -2859,9 +2859,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     > => {
       // Cancellation may persist intent/target/observations and may abort an
       // active execution. Enter the per-task queue before any await so a racing
-      // dispatch cannot slip past the cancellation decision, then confirm writer
-      // admission before the first side effect.
-      await requireConfirmedQueueProtocol(this.fs);
+      // dispatch cannot slip past the cancellation decision. The writer
+      // admission is checked only when a durable queue record actually exists;
+      // an in-process-only execution has no queue write to authorize.
       const authority = await readTaskCompletionRecord(this.fs, fullId);
       if (authority) {
         const terminalDir = authority.terminal === 'done' ? TASKS_QUEUES_DONE_DIR : TASKS_QUEUES_FAILED_DIR;
@@ -2873,8 +2873,14 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         return { outcome: { kind: 'completion_pending', taskId: fullId, reason: 'existing_authority', evidence: { taskId: fullId } } };
       }
       const state = this.executingTasks.get(fullId);
-      const queue = state || await this.fs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`) ? 'running' : 'pending';
-      if (!state && !await this.fs.exists(`${queue === 'running' ? TASKS_QUEUES_RUNNING_DIR : TASKS_QUEUES_PENDING_DIR}/${fullId}.json`)) {
+      const runningExists = await this.fs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`);
+      const durableQueue = runningExists
+        ? 'running' as const
+        : await this.fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`)
+          ? 'pending' as const
+          : undefined;
+      const queue = state ? 'running' as const : durableQueue ?? 'pending' as const;
+      if (!state && durableQueue === undefined) {
         const entries = await this.fs.list(TASKS_QUEUES_PENDING_DIR, { includeDirs: false });
         if (entries.some(entry => [fullId, shortId].some(id => entry.name.startsWith(`${id}.json.corrupt-`)))) {
           emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
@@ -2882,7 +2888,13 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         }
         return undefined;
       }
-      await persistCancelIntent(this.fs, fullId, queue);
+      if (durableQueue !== undefined) {
+        // Durable cancellation writes still require exact confirmed v3. An
+        // in-process-only state has no queue marker to write, so it is not a
+        // writer and keeps the legacy typed-outcome behavior.
+        await requireConfirmedQueueProtocol(this.fs);
+        await persistCancelIntent(this.fs, fullId, queue);
+      }
       if (state) { state.abortController.abort(); return { state }; }
       const file = `${queue === 'running' ? TASKS_QUEUES_RUNNING_DIR : TASKS_QUEUES_PENDING_DIR}/${fullId}.json`;
       const bytes = await this.fs.read(file);
