@@ -3361,19 +3361,24 @@ describe('Phase 2250 F final execution observation regressions', () => {
 
   it('2250 F03 drops an early gone wrapper observation when final observation throws', async () => {
     const fault = new Error('controlled F03 final wrapper observation EIO');
-    let goneCalls = 0;
+    let earlyGoneObserved = false;
+    let terminated = false;
     await runObservedSession({
-      observeWrapper: target => {
+      terminateWrapper: async (target, reason) => {
+        const result = await terminateExecutionTarget(target, reason);
+        terminated = true;
+        return result;
+      },
+      observeWrapper: (target, operation) => {
+        if (operation === 'final_observe') throw fault;
         const actual = observeExecutionTarget(target);
-        if (actual.kind === 'gone') {
-          goneCalls += 1;
-          if (goneCalls > 1) throw fault;
-        }
+        if (actual.kind === 'gone') earlyGoneObserved = true;
         return actual;
       },
     }, failure => {
       const result = failure.result;
-      expect(goneCalls).toBeGreaterThan(1);
+      expect(terminated).toBe(true);
+      expect(earlyGoneObserved).toBe(true);
       expect(result.wrapper.observation).toBeUndefined();
       expect(result.errors).toContainEqual({ operation: 'wrapper.final_observe', error: fault });
       expect(result.attempts.some(attempt => attempt.resource === 'wrapper'
