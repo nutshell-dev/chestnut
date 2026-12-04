@@ -102,7 +102,20 @@ export function createCancellationFailureStore(deps: {
     }
 
     const attemptId = newUuid();
+    const attemptsDir = `${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${item.id}/audit-attempts`;
+    const preparedPath = `${attemptsDir}/${attemptId}.prepared.json`;
     let auditError: unknown;
+    try {
+      await deps.fs.ensureDir(attemptsDir);
+      const prepared = await deps.fs.writeAtomic(preparedPath, JSON.stringify({
+        schema_version: 1, failureId: item.id, attemptId, atMs: deps.now(), status: 'prepared',
+      }, null, 2));
+      if (prepared.kind !== 'durable') throw new Error('prepared audit attempt was not durable');
+      deps.fs.syncSync(preparedPath); deps.fs.syncSync(attemptsDir);
+    } catch (preparedError) {
+      item.auditError = preparedError;
+      return;
+    }
     try {
       deps.auditWriter.write(
         TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED,
@@ -117,18 +130,17 @@ export function createCancellationFailureStore(deps: {
       auditError = error;
       item.auditError = error;
     }
-    const attemptPath = `${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${item.id}/audit-attempts/${attemptId}.json`;
+    const attemptPath = `${attemptsDir}/${attemptId}.json`;
     const attempt = {
       schema_version: 1, failureId: item.id, attemptId, atMs: deps.now(),
       status: auditError === undefined ? 'handed_off' : 'audit_threw',
       ...(auditError !== undefined ? { error: captureFailureEvidence(auditError).evidence } : {}),
     };
     try {
-      await deps.fs.ensureDir(`${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${item.id}/audit-attempts`);
       const receipt = await deps.fs.writeAtomic(attemptPath, JSON.stringify(attempt, null, 2));
       if (receipt.kind !== 'durable') throw new Error('audit attempt was not durable');
       deps.fs.syncSync(attemptPath);
-      deps.fs.syncSync(`${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${item.id}/audit-attempts`);
+      deps.fs.syncSync(attemptsDir);
     } catch (attemptError) {
       item.auditError ??= attemptError;
     }
@@ -160,6 +172,15 @@ export function createCancellationFailureStore(deps: {
         deps.fs.syncSync(entry.path);
         const evidence = readFailureEvidence(raw.evidence);
         if (evidence.kind !== 'ok' || raw.unsafe === true) unsafeRecovered.add(raw.id);
+        let attempts: Array<{ name: string; path: string }> = [];
+        try { attempts = await deps.fs.list(`${entry.path}/audit-attempts`, { includeDirs: false }); }
+        catch (error) { if (!isFileNotFound(error)) unsafeRecovered.add(raw.id); attempts = []; }
+        const finalized = new Set(attempts.filter(file => file.name.endsWith('.json') && !file.name.endsWith('.prepared.json'))
+          .map(file => file.name.slice(0, -'.json'.length)));
+        const preparedOnly = attempts.filter(file => file.name.endsWith('.prepared.json'))
+          .map(file => file.name.slice(0, -'.prepared.json'.length))
+          .filter(id => !finalized.has(id));
+        if (preparedOnly.length > 0) unsafeRecovered.add(raw.id);
         if (!recovered.includes(raw.id)) recovered.push(raw.id);
       } catch {
         // silent: unreadable historical facts stay unknown, never absence.

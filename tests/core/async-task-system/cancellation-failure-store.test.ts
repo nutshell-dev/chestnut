@@ -53,8 +53,10 @@ describe('Phase 2307 S5 cancellation failure store', () => {
     await store.flush();
     expect(store.observe().unsafe).toContain(id);
     const attempts = await fs.list(`${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${id}/audit-attempts`, { includeDirs: false });
-    expect(attempts).toHaveLength(1);
-    const attempt = JSON.parse(await fs.read(attempts[0].path)) as { status?: string; error?: unknown };
+    expect(attempts.filter(file => file.name.endsWith('.prepared.json'))).toHaveLength(1);
+    const finalized = attempts.filter(file => file.name.endsWith('.json') && !file.name.endsWith('.prepared.json'));
+    expect(finalized).toHaveLength(1);
+    const attempt = JSON.parse(await fs.read(finalized[0].path)) as { status?: string; error?: unknown };
     expect(attempt.status).toBe('audit_threw');
     expect(attempt.error).toBeDefined();
   });
