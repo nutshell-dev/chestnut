@@ -15,9 +15,11 @@ import {
   COMPLETION_SUBMISSION_FILE,
   buildCompletionSubmission,
   publishCompletionSubmission,
+  readCompletionSubmission,
 } from '../../../src/core/async-task-system/completion-submission.js';
 import { buildRecord } from '../../../src/core/async-task-system/completion-commit.js';
 import { makeFullTaskId, makeShortTaskId, type ToolTask } from '../../../src/core/async-task-system/types.js';
+import { TaskMutationQueue } from '../../../src/core/async-task-system/task-mutation-queue.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -29,13 +31,25 @@ class SubmissionFaultFs extends NodeFileSystem {
   failSubmissionWrites = 0;
   failSubmissionFileSyncs = 0;
   failSubmissionParentSyncs = 0;
+  failSubmissionLinks = 0;
+  submissionReadError?: Error;
+  readonly submissionStagingBytes: string[] = [];
   submissionFileSyncs = 0;
   submissionParentSyncs = 0;
   protocolReadError?: NodeJS.ErrnoException;
 
   override async read(recordPath: string): Promise<string> {
     if (recordPath === TASKS_QUEUES_PROTOCOL_FILE && this.protocolReadError) throw this.protocolReadError;
+    if (recordPath.endsWith(`/${COMPLETION_SUBMISSION_FILE}`) && this.submissionReadError) throw this.submissionReadError;
     return super.read(recordPath);
+  }
+
+  override linkExclusiveSync(source: string, target: string): void {
+    if (target.endsWith(`/${COMPLETION_SUBMISSION_FILE}`) && this.failSubmissionLinks > 0) {
+      this.failSubmissionLinks -= 1;
+      throw new Error('injected submission link failure');
+    }
+    super.linkExclusiveSync(source, target);
   }
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
@@ -43,9 +57,12 @@ class SubmissionFaultFs extends NodeFileSystem {
       this.failEnvelopeWrites -= 1;
       throw new Error('injected envelope write failure');
     }
-    if (this.failSubmissionWrites > 0 && recordPath.includes(`/.${COMPLETION_SUBMISSION_FILE}.staging-`)) {
-      this.failSubmissionWrites -= 1;
-      throw new Error('injected submission write failure');
+    if (recordPath.includes(`/.${COMPLETION_SUBMISSION_FILE}.staging-`)) {
+      this.submissionStagingBytes.push(content);
+      if (this.failSubmissionWrites > 0) {
+        this.failSubmissionWrites -= 1;
+        throw new Error('injected submission write failure');
+      }
     }
     return super.writeAtomic(recordPath, content);
   }
@@ -88,7 +105,12 @@ function taskFor(id = TASK_ID): ToolTask {
   };
 }
 
-async function fixture(tag: string, options: { fs?: (root: string) => SubmissionFaultFs; protocolVersion?: number } = {}) {
+async function fixture(tag: string, options: {
+  fs?: (root: string) => SubmissionFaultFs;
+  protocolVersion?: number;
+  now?: () => string;
+  mutationQueue?: TaskMutationQueue;
+} = {}) {
   const root = await createTrackedTempDir(`completion-submission-${tag}-`);
   roots.push(root);
   const fs = options.fs?.(root) ?? new SubmissionFaultFs({ baseDir: root });
@@ -104,7 +126,11 @@ async function fixture(tag: string, options: { fs?: (root: string) => Submission
     retryPendingCompletions: async () => { await owner.retryPendingCompletions(); },
   });
   drivers.push(driver);
-  const owner: InternalTaskCompletionOwner = createTaskCompletionOwner({ fs, auditWriter: audit, deliveryDriver: driver });
+  const owner: InternalTaskCompletionOwner = createTaskCompletionOwner({
+    fs, auditWriter: audit, deliveryDriver: driver,
+    ...(options.now !== undefined ? { now: options.now } : {}),
+    ...(options.mutationQueue !== undefined ? { mutationQueue: options.mutationQueue } : {}),
+  });
   await owner.initialize();
   return { root, fs, owner, driver };
 }
@@ -298,5 +324,153 @@ describe('Phase 2302 Step R2A completion submission ownership', () => {
     });
     await f.owner.retryPendingCompletions();
     expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toEqual(first);
+  });
+
+  it.each(['staging', 'link', 'file', 'parent'] as const)('C04: %s failure retries the fixed submission bytes and completedAt', async fault => {
+    let ticks = 0;
+    const f = await fixture(`c04-${fault}`, {
+      now: () => `2026-12-04T00:00:0${ticks++}.000Z`,
+      fs: root => {
+        const fs = new SubmissionFaultFs({ baseDir: root });
+        if (fault === 'staging') fs.failSubmissionWrites = 1;
+        if (fault === 'link') fs.failSubmissionLinks = 1;
+        if (fault === 'file') fs.failSubmissionFileSyncs = 1;
+        if (fault === 'parent') fs.failSubmissionParentSyncs = 1;
+        return fs;
+      },
+    });
+    const result = { content: `fixed-${fault}`, isError: true, metadata: { source: [fault, 1] } };
+    const first = await f.owner.complete(taskFor(), result, OPTIONS);
+    expect(first.kind).toBe('pending_confirmation');
+    if (first.kind !== 'pending_confirmation') throw new Error('expected pending submission');
+    const completedAt = first.record?.completedAt;
+    expect(completedAt).toBe('2026-12-04T00:00:00.000Z');
+    const visibleBefore = await f.fs.exists(submissionPath(f.root));
+    const bytesBefore = visibleBefore ? await f.fs.read(submissionPath(f.root)) : undefined;
+    const writesBefore = f.fs.submissionStagingBytes.length;
+
+    await f.owner.retryPendingCompletions();
+    const record = await readTaskCompletionRecord(f.fs, TASK_ID);
+    expect(record).toMatchObject({ completedAt, result: { content: result.content, is_error: true, metadata: result.metadata } });
+    const bytesAfter = await f.fs.read(submissionPath(f.root));
+    if (bytesBefore !== undefined) expect(bytesAfter).toBe(bytesBefore);
+    if (fault === 'staging' || fault === 'link') {
+      expect(f.fs.submissionStagingBytes).toHaveLength(writesBefore + 1);
+      expect(f.fs.submissionStagingBytes.at(-1)).toBe(f.fs.submissionStagingBytes[0]);
+    } else {
+      expect(f.fs.submissionStagingBytes).toHaveLength(writesBefore);
+    }
+  });
+
+  it('C04: a fresh instance only confirms a visible submission and never generates a replacement after confirmation failure', async () => {
+    const f = await fixture('c04-fresh-confirm', { fs: root => {
+      const fs = new SubmissionFaultFs({ baseDir: root });
+      fs.failSubmissionFileSyncs = 1;
+      return fs;
+    } });
+    f.driver.requestStop();
+    await f.driver.whenIdle();
+    const first = await f.owner.complete(taskFor(), { content: 'visible-unconfirmed', isError: false }, OPTIONS);
+    expect(first.kind).toBe('pending_confirmation');
+    const originalBytes = await f.fs.read(submissionPath(f.root));
+    const originalWrites = f.fs.submissionStagingBytes.length;
+    f.driver.requestStop();
+    await f.driver.whenIdle();
+
+    // Initialization performs its own scan and the real driver's immediate scan.
+    f.fs.failSubmissionFileSyncs = 3;
+    const audit = makeMockAudit();
+    let secondOwner!: InternalTaskCompletionOwner;
+    const secondDriver = createDeliveryDriver({
+      fs: f.fs, auditWriter: audit, writeInboxAsync: vi.fn(async () => undefined),
+      retryPendingCompletions: () => secondOwner.retryPendingCompletions(),
+    });
+    drivers.push(secondDriver);
+    secondOwner = createTaskCompletionOwner({ fs: f.fs, auditWriter: audit, deliveryDriver: secondDriver });
+    await secondOwner.initialize();
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
+    expect(f.fs.submissionStagingBytes).toHaveLength(originalWrites);
+    expect(await f.fs.read(submissionPath(f.root))).toBe(originalBytes);
+    expect(await secondOwner.inspect(TASK_ID)).toMatchObject({ kind: 'pending' });
+
+    await secondOwner.retryPendingCompletions();
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({ result: { content: 'visible-unconfirmed' } });
+    expect(f.fs.submissionStagingBytes).toHaveLength(originalWrites);
+    expect(await f.fs.read(submissionPath(f.root))).toBe(originalBytes);
+  });
+
+  it.each(['result', 'options', 'record', 'task', 'task-identity', 'token', 'future-schema'] as const)('C05: forged %s is held without envelope or processing admission', async forgery => {
+    const f = await fixture(`c05-${forgery}`);
+    const task = taskFor();
+    const result = { content: 'authoritative-input', isError: false, metadata: { exact: true } };
+    const built = buildRecord(makeFullTaskId(TASK_ID), result, OPTIONS, '2026-12-04T00:00:00.000Z');
+    if (!built.ok) throw new Error('invalid fixture record');
+    const candidate = buildCompletionSubmission({
+      task, result, options: { ...OPTIONS }, completedAt: built.record.completedAt,
+      processingToken: 'processing-token', record: built.record,
+    }) as unknown as Record<string, unknown>;
+    if (forgery === 'result') (candidate.result as { content: string }).content = 'forged-result';
+    if (forgery === 'options') (candidate.options as { delivery: string }).delivery = 'foreground';
+    if (forgery === 'record') (candidate.record as { result: { content: string } }).result.content = 'forged-record';
+    if (forgery === 'task') delete (candidate.task as { shortId?: string }).shortId;
+    if (forgery === 'task-identity') (candidate.task as { toolName: string }).toolName = 'forged-tool';
+    if (forgery === 'token') candidate.processingToken = '';
+    if (forgery === 'future-schema') candidate.schema_version = 2;
+    await f.fs.ensureDir(`tasks/queues/results/${TASK_ID}`);
+    await f.fs.writeAtomic(submissionPath(f.root), JSON.stringify(candidate, null, 2));
+
+    expect(await readCompletionSubmission(f.fs, TASK_ID)).toMatchObject({
+      kind: forgery === 'task-identity' ? 'ok' : 'unknown',
+    });
+    await expect(f.owner.recoverCompletions()).rejects.toThrow('Completion recovery remains pending');
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
+    expect(await f.fs.exists(`tasks/queues/running/${TASK_ID}.json`)).toBe(true);
+    expect(await f.owner.inspect(TASK_ID)).toMatchObject({ kind: 'held' });
+    expect(await f.owner.beginProcessing(task, 'must-not-run')).toMatchObject({ kind: 'held' });
+    expect(await f.fs.exists(`tasks/queues/results/${TASK_ID}/post-processing`)).toBe(false);
+  });
+
+  it.each(['complete', 'completeLocked', 'completeProcessing', 'completeTerminal', 'completeTerminalLocked'] as const)('C06: %s retains ownership across submission failure and retries through the same pipeline', async entry => {
+    const mutationQueue = new TaskMutationQueue();
+    const f = await fixture(`c06-${entry}`, {
+      mutationQueue,
+      fs: root => {
+        const fs = new SubmissionFaultFs({ baseDir: root });
+        fs.failSubmissionWrites = 1;
+        return fs;
+      },
+    });
+    f.driver.requestStop();
+    await f.driver.whenIdle();
+    const terminal = entry === 'completeTerminal' || entry === 'completeTerminalLocked';
+    const options = terminal
+      ? { terminal: 'failed', disposition: 'cancelled', delivery: 'inbox' } as const
+      : OPTIONS;
+    const result = { content: `${entry}-original`, isError: false, metadata: { entry } };
+    let receipt;
+    if (entry === 'completeProcessing') {
+      const admission = await f.owner.beginProcessing(taskFor(), 'c06-digest');
+      if (admission.kind !== 'run') throw new Error('processing admission failed');
+      receipt = await f.owner.completeProcessing(taskFor(), admission.token, result, options);
+    } else if (entry === 'completeLocked' || entry === 'completeTerminalLocked') {
+      receipt = await mutationQueue.run(TASK_ID, () => entry === 'completeLocked'
+        ? f.owner.completeLocked(taskFor(), result, options)
+        : f.owner.completeTerminalLocked(taskFor(), result, options));
+    } else {
+      receipt = entry === 'complete'
+        ? await f.owner.complete(taskFor(), result, options)
+        : await f.owner.completeTerminal(taskFor(), result, options);
+    }
+    expect(receipt.kind).toBe('pending_confirmation');
+    expect(await f.owner.inspect(TASK_ID)).toMatchObject({ kind: 'pending' });
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
+
+    await f.owner.retryPendingCompletions();
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      terminal: options.terminal,
+      disposition: options.disposition,
+      result: { content: result.content, is_error: false, metadata: { entry } },
+    });
+    expect(await f.fs.exists(`tasks/queues/${options.terminal}/${TASK_ID}.json`)).toBe(true);
   });
 });

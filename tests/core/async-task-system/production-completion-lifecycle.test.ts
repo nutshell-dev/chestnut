@@ -199,4 +199,41 @@ function makeSystem(): AsyncTaskSystem {
     expect((await queryTaskCompletion(nodeFs, fullId)).queueState).toBe('done');
     await second.requestShutdown().completion;
   });
+
+  it('C06/C07: a real processor result survives post-submission envelope failure, cold recovery and projection rebuild without re-running', async () => {
+    const first = makeSystem();
+    await first.initialize();
+    let failEnvelope = true;
+    let injected = false;
+    const writeAtomic = nodeFs.writeAtomic.bind(nodeFs);
+    vi.spyOn(nodeFs, 'writeAtomic').mockImplementation(async (file, bytes) => {
+      if (failEnvelope && file.endsWith('/result-envelope.json')) {
+        injected = true;
+        throw new Error('injected production submission failure');
+      }
+      return writeAtomic(file, bytes);
+    });
+    await schedule(first);
+    await first.startDispatch();
+    await waitFor(() => injected && processorRuns === 1);
+    await first.requestShutdown().completion;
+    expect(processorRuns).toBe(1);
+
+    const runningDir = path.join(clawDir, 'tasks/queues/running');
+    const fullId = fs.readdirSync(runningDir).find(name => name.endsWith('.json'))!.replace(/\.json$/, '');
+    expect(await readTaskCompletionRecord(nodeFs, fullId)).toBeUndefined();
+    await nodeFs.delete(`${TASKS_QUEUES_RESULTS_DIR}/${fullId}/result.txt`).catch(() => { /* projection may already be absent */ });
+
+    expect(await nodeFs.read(`${TASKS_QUEUES_RESULTS_DIR}/${fullId}/completion-submission.json`)).toContain('processed final result');
+    failEnvelope = false;
+    const second = makeSystem();
+    await second.initialize();
+    await waitFor(() => fs.existsSync(path.join(clawDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)));
+    expect(processorRuns).toBe(1);
+    expect((await readTaskCompletionRecord(nodeFs, fullId))?.result).toMatchObject({
+      content: 'processed final result', is_error: false, metadata: { k: 'v' },
+    });
+    expect(await nodeFs.read(`${TASKS_QUEUES_RESULTS_DIR}/${fullId}/result.txt`)).toBe('processed final result');
+    await second.requestShutdown().completion;
+  });
 });

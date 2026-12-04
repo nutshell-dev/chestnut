@@ -2,18 +2,39 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
-import { buildRecord, createTaskCompletionCommitter, type CompletionCommitReceipt, type TaskCompletionCommitOptions } from './completion-commit.js';
+import {
+  buildRecord,
+  createTaskCompletionCommitter,
+  type CompletionCommitReceipt,
+  type CompletionCommitStage,
+  type TaskCompletionCommitOptions,
+} from './completion-commit.js';
 import {
   buildCompletionSubmission,
+  confirmCompletionSubmission,
   publishCompletionSubmission,
   readCompletionSubmission,
   type CompletionSubmission,
 } from './completion-submission.js';
 import { requireConfirmedQueueProtocol } from './queue-protocol.js';
-import { readTaskCompletionRecord, sameTaskCompletionAuthority, persistTaskCompletionCandidate, type TaskCompletionRecord } from './processed-result-store.js';
+import {
+  createProcessedResultStore,
+  persistTaskCompletionCandidate,
+  readTaskCompletionRecord,
+  sameTaskCompletionAuthority,
+  validateTaskCompletionResult,
+  type TaskCompletionDiagnostic,
+  type TaskCompletionRecord,
+} from './processed-result-store.js';
 import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
-import { TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR, TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
+import {
+  TASKS_QUEUES_DONE_DIR,
+  TASKS_QUEUES_FAILED_DIR,
+  TASKS_QUEUES_PENDING_DIR,
+  TASKS_QUEUES_RESULTS_DIR,
+  TASKS_QUEUES_RUNNING_DIR,
+} from './dirs.js';
 import type { TaskCompletionResult } from './result-delivery-types.js';
 import { readFullTaskId, type SubAgentTask, type ToolTask, type TaskDeliveryDriverLifecycle } from './types.js';
 import { completeMigrationReceipt, readLegacySubmission } from './completion-migration.js';
@@ -52,7 +73,6 @@ export interface InternalTaskCompletionOwner extends CompletionProcessingPort {
   complete(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   /** Caller already holds the shared mutation queue; never acquires it again. */
   completeLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
-  /** ATS-generated terminal disposition with no processor output; no submission input is needed. */
   completeTerminal(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   completeTerminalLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt>;
   initialize(): Promise<void>;
@@ -61,17 +81,43 @@ export interface InternalTaskCompletionOwner extends CompletionProcessingPort {
   requestStop(): void;
   whenIdle(): Promise<void>;
   observe(): CompletionOwnerObservation;
-  /** R2A: pure read of the completion ownership for one task. */
+  /** Pure read of the completion ownership for one task. */
   inspect(taskId: string): Promise<CompletionOwnership>;
 }
-interface PendingCompletion {
+
+interface UnsafeCompletionInput {
+  readonly task: unknown;
+  readonly result: unknown;
+  readonly options: unknown;
+  readonly processingToken?: unknown;
+}
+
+interface CapturedCompletion {
+  readonly captureId: string;
+  readonly id: string;
   readonly task: AnyTask;
   readonly result: TaskCompletionResult;
   readonly options: TaskCompletionCommitOptions;
-  readonly record?: TaskCompletionRecord;
+  readonly completedAt: string;
+  readonly processingToken?: string;
+  readonly unsafe?: UnsafeCompletionInput;
+  readonly diagnostics?: readonly TaskCompletionDiagnostic[];
+  readonly captureError?: unknown;
+  readonly recovered?: boolean;
+  record?: TaskCompletionRecord;
+  submission?: CompletionSubmission;
   submissionPath?: string;
   receipt?: CompletionCommitReceipt;
+  candidatePayload?: unknown;
+  candidatePath?: string;
+  candidateError?: unknown;
+  processingConfirmed?: boolean;
 }
+
+interface PendingProjection {
+  readonly record: TaskCompletionRecord;
+}
+
 export interface TaskCompletionOwnerDeps {
   readonly fs: FileSystem;
   readonly auditWriter: AuditLog;
@@ -80,19 +126,78 @@ export interface TaskCompletionOwnerDeps {
   readonly mutationQueue?: TaskMutationQueue;
 }
 
+class CaptureJsonError extends Error {
+  constructor(readonly diagnostic: TaskCompletionDiagnostic) {
+    super(`completion input is not immutable JSON data at ${diagnostic.path}: ${diagnostic.reason}`);
+    this.name = 'CaptureJsonError';
+  }
+}
+
+function cloneJson(value: unknown, path = '$', seen = new Set<object>()): unknown {
+  if (value === undefined || value === null || typeof value === 'string' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (Number.isFinite(value)) return value;
+    throw new CaptureJsonError({ path, reason: 'non_finite_number', type: 'number' });
+  }
+  if (typeof value === 'bigint' || typeof value === 'function' || typeof value === 'symbol') {
+    throw new CaptureJsonError({
+      path,
+      reason: typeof value as 'bigint' | 'function' | 'symbol',
+      type: typeof value as 'bigint' | 'function' | 'symbol',
+    });
+  }
+  if (typeof value !== 'object') throw new CaptureJsonError({ path, reason: 'unsupported_type', type: typeof value });
+  if (seen.has(value)) throw new CaptureJsonError({ path, reason: 'circular_reference', type: 'object' });
+  seen.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((entry, index) => {
+        if (entry === undefined) throw new CaptureJsonError({ path: `${path}[${index}]`, reason: 'undefined_array_element' });
+        return cloneJson(entry, `${path}[${index}]`, seen);
+      });
+    }
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      throw new CaptureJsonError({ path, reason: 'non_plain_object', type: (value as { constructor?: { name?: string } }).constructor?.name });
+    }
+    const output: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      if (entry !== undefined) output[key] = cloneJson(entry, `${path}.${key}`, seen);
+    }
+    return output;
+  } finally {
+    seen.delete(value);
+  }
+}
+
+function deepFreeze<T>(value: T): T {
+  if (typeof value !== 'object' || value === null || Object.isFrozen(value)) return value;
+  Object.freeze(value);
+  for (const child of Object.values(value)) deepFreeze(child);
+  return value;
+}
+
+function sameTaskIdentity(left: AnyTask, right: AnyTask): boolean {
+  return left.id === right.id && left.shortId === right.shortId && left.kind === right.kind
+    && left.parentClawId === right.parentClawId
+    && (left.kind !== 'tool' || right.kind !== 'tool' || left.toolName === right.toolName);
+}
+
 export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): InternalTaskCompletionOwner {
   const { fs, auditWriter, deliveryDriver } = deps;
   const mutationQueue = deps.mutationQueue ?? new TaskMutationQueue();
   const now = deps.now ?? (() => new Date().toISOString());
   const committer = createTaskCompletionCommitter({ fs, auditWriter, mutationQueue, now });
   const preparer = createDeliveryPacketPreparer({ fs });
-  const pending = new Map<string, PendingCompletion>();
+  const resultStore = createProcessedResultStore(fs);
+  const pending = new Map<string, CapturedCompletion>();
+  const captures = new Map<string, CapturedCompletion>();
   const packets = new Map<string, TaskCompletionRecord>();
-  // A failed candidate write must retain its payload, not merely a boolean.
-  const unsavedCandidates = new Map<string, unknown[]>();
+  const projections = new Map<string, PendingProjection>();
+  const projectionErrors = new Map<string, unknown>();
   const runningProcessing = new Map<string, string>();
-  const processingTokenByTask = new Map<string, string>();
   const failedProcessing = new Map<string, string>();
+  const active = new Set<Promise<unknown>>();
   let processingStopped = false;
   let recoveryPending = false;
   let retryTail: Promise<void> = Promise.resolve();
@@ -101,6 +206,11 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     auditWriter.write(TASK_AUDIT_EVENTS.DELIVERY_BLOCKED, `taskId=${taskId}`, `stage=${stage}`, `error=${formatErr(error)}`);
   }
   function wake(): void { deliveryDriver.wake?.(); }
+  function track<T>(promise: Promise<T>): Promise<T> {
+    active.add(promise);
+    void promise.then(() => { active.delete(promise); }, () => { active.delete(promise); });
+    return promise;
+  }
 
   async function readTaskAt(file: string): Promise<AnyTask | undefined> {
     let raw: string;
@@ -116,75 +226,307 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     return task;
   }
 
-  async function retainCandidate(taskId: string, payload: unknown): Promise<string | undefined> {
-    const values = unsavedCandidates.get(taskId) ?? [];
-    values.push(payload);
-    unsavedCandidates.set(taskId, values);
-    const path = await persistTaskCompletionCandidate(fs, taskId, 'conflict', payload);
-    if (path !== undefined) {
-      // Candidate persistence's helper does not promise durability; verify it.
-      fs.syncSync(path);
-      fs.syncSync(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}`);
-      values.splice(values.indexOf(payload), 1);
-      if (values.length === 0) unsavedCandidates.delete(taskId);
-    }
-    return path;
-  }
-
-  async function commitLocked(
+  function capture(
     task: AnyTask,
     result: TaskCompletionResult,
     options: TaskCompletionCommitOptions,
-    preparedRecord?: TaskCompletionRecord,
-  ): Promise<CompletionCommitReceipt> {
-    await requireConfirmedQueueProtocol(fs);
-    const taskId = String(task.id);
-    const existing = pending.get(taskId);
-    const fullId = readFullTaskId(taskId);
-    const nextRecord = preparedRecord
-      ?? (fullId !== undefined
-        ? (() => {
-            const built = buildRecord(fullId, result, options, now());
-            return built.ok ? built.record : undefined;
-          })()
-        : undefined);
-    if (existing !== undefined) {
-      const oldRecord = existing.record;
-      if (existing.result !== result && (!oldRecord || !nextRecord
-          || !sameTaskCompletionAuthority(oldRecord, nextRecord))) {
-        if (!nextRecord) {
-          return {
-            kind: 'invalid_result', observedQueue: 'unknown', observedTerminal: null,
-            diagnostics: [], stage: 'task_identity',
-            error: new Error('completion candidate could not be built for pending conflict'),
-          };
-        }
-        const candidatePath = await retainCandidate(taskId, { result, options, candidate: nextRecord });
-        return { kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
-          ...(oldRecord ? { existing: oldRecord } : {}),
-          candidate: nextRecord,
-          ...(candidatePath ? { candidatePath } : {}),
-          error: new Error('Different completion already pending for this task') };
+    processingToken?: string,
+    fixedCompletedAt?: string,
+    recovered = false,
+  ): CapturedCompletion {
+    const id = String((task as { id?: unknown })?.id);
+    const completedAt = fixedCompletedAt ?? now();
+    const diagnostics: TaskCompletionDiagnostic[] = [];
+    let snapshot: { task: AnyTask; result: TaskCompletionResult; options: TaskCompletionCommitOptions } | undefined;
+    let captureError: unknown;
+    try {
+      const clonedTask = cloneJson(task, '$.task');
+      if (!validateTaskShape(clonedTask) || String(clonedTask.id) !== id) {
+        diagnostics.push({ path: '$.task', reason: 'unsupported_type', detail: 'invalid task snapshot' });
+      }
+      const validatedResult = validateTaskCompletionResult(result);
+      if (!validatedResult.ok) diagnostics.push(...validatedResult.diagnostics);
+      const clonedOptions = cloneJson(options, '$.options') as TaskCompletionCommitOptions;
+      const optionKeys = Object.keys(clonedOptions as object).sort().join(',');
+      if (optionKeys !== 'delivery,disposition,terminal'
+          || !['done', 'failed'].includes(clonedOptions.terminal)
+          || !['returned', 'execution_failed', 'cancelled', 'rejected', 'wait_expired'].includes(clonedOptions.disposition)
+          || !['inbox', 'foreground'].includes(clonedOptions.delivery)) {
+        diagnostics.push({ path: '$.options', reason: 'unsupported_type', detail: 'invalid completion options' });
+      }
+      if (processingToken !== undefined && (typeof processingToken !== 'string' || processingToken.length === 0)) {
+        diagnostics.push({ path: '$.processingToken', reason: 'non_string', type: typeof processingToken });
+      }
+      if (diagnostics.length === 0 && validatedResult.ok) {
+        snapshot = {
+          task: deepFreeze(clonedTask as AnyTask),
+          result: deepFreeze(validatedResult.value),
+          options: deepFreeze(clonedOptions),
+        };
+      }
+    } catch (error) {
+      captureError = error;
+      if (error instanceof CaptureJsonError) diagnostics.push(error.diagnostic);
+      else diagnostics.push({ path: '$', reason: 'unsupported_type', detail: formatErr(error) });
+    }
+
+    const captured: CapturedCompletion = {
+      captureId: newUuid(),
+      id,
+      task: snapshot?.task ?? task,
+      result: snapshot?.result ?? result,
+      options: snapshot?.options ?? options,
+      completedAt,
+      ...(processingToken !== undefined ? { processingToken } : {}),
+      ...(snapshot === undefined ? { unsafe: { task, result, options, ...(processingToken !== undefined ? { processingToken } : {}) } } : {}),
+      ...(diagnostics.length > 0 ? { diagnostics } : {}),
+      ...(captureError !== undefined ? { captureError } : {}),
+      ...(recovered ? { recovered: true } : {}),
+    };
+    if (snapshot !== undefined) {
+      const fullId = readFullTaskId(id);
+      const built = fullId === undefined ? undefined : buildRecord(fullId, snapshot.result, snapshot.options, completedAt);
+      if (built?.ok === true) {
+        captured.record = deepFreeze(built.record);
+        captured.submission = deepFreeze(buildCompletionSubmission({
+          task: snapshot.task,
+          result: snapshot.result,
+          options: snapshot.options,
+          completedAt,
+          ...(processingToken !== undefined ? { processingToken } : {}),
+          record: built.record,
+        }));
+      } else {
+        const buildDiagnostics = built?.ok === false ? built.diagnostics : [{ path: '$.taskId', reason: 'non_string' as const, type: 'invalid_full_task_id' }];
+        (captured as { diagnostics?: readonly TaskCompletionDiagnostic[] }).diagnostics = buildDiagnostics;
+        (captured as { unsafe?: UnsafeCompletionInput }).unsafe = { task, result, options, ...(processingToken !== undefined ? { processingToken } : {}) };
       }
     }
-    const item: PendingCompletion = existing ?? {
-      task, result, options,
-      ...(nextRecord !== undefined ? { record: nextRecord } : {}),
+    captures.set(captured.captureId, captured);
+    if (!pending.has(id)) pending.set(id, captured);
+    return captured;
+  }
+
+  function invalidReceipt(captured: CapturedCompletion): CompletionCommitReceipt {
+    const diagnostics = captured.diagnostics ?? [{ path: '$', reason: 'unsupported_type' as const }];
+    return {
+      kind: 'invalid_result', observedQueue: 'unknown', observedTerminal: null,
+      diagnostics, stage: 'task_identity',
+      error: captured.captureError ?? new Error(`invalid completion capture: ${diagnostics.map(d => `${d.path}:${d.reason}`).join('; ')}`),
     };
-    pending.set(taskId, item); // Ownership transfers before the first submission await.
-    const receipt = item.record !== undefined
-      ? await committer.commitPreparedLocked(item.task, item.record)
-      : await committer.commitTaskCompletionLocked(item.task, item.result, item.options);
-    item.receipt = receipt;
+  }
+
+  function pendingReceipt(
+    captured: CapturedCompletion,
+    error: unknown,
+    stage: CompletionCommitStage = 'write_envelope',
+  ): CompletionCommitReceipt {
+    return {
+      kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
+      ...(captured.record !== undefined ? { record: captured.record } : {}),
+      stage, error, confirmationPending: true,
+    };
+  }
+
+  function samePending(left: CapturedCompletion, right: CapturedCompletion): boolean {
+    return left.record !== undefined && right.record !== undefined
+      && left.processingToken === right.processingToken
+      && sameTaskCompletionAuthority(left.record, right.record);
+  }
+
+  async function retainCandidate(captured: CapturedCompletion, detail: unknown): Promise<string | undefined> {
+    captured.candidatePayload ??= {
+      captureId: captured.captureId,
+      taskId: captured.id,
+      task: captured.task,
+      result: captured.result,
+      options: captured.options,
+      completedAt: captured.completedAt,
+      ...(captured.processingToken !== undefined ? { processingToken: captured.processingToken } : {}),
+      ...(captured.record !== undefined ? { candidate: captured.record } : {}),
+      ...(captured.diagnostics !== undefined ? { diagnostics: captured.diagnostics } : {}),
+      detail,
+    };
+    try {
+      if (captured.candidatePath === undefined) {
+        const path = await persistTaskCompletionCandidate(fs, captured.id,
+          captured.diagnostics === undefined ? 'conflict' : 'invalid', captured.candidatePayload);
+        if (path === undefined) throw new Error(`Candidate write not confirmed for ${captured.id}/${captured.captureId}`);
+        captured.candidatePath = path;
+      }
+      fs.syncSync(captured.candidatePath);
+      fs.syncSync(`${TASKS_QUEUES_RESULTS_DIR}/${captured.id}`);
+      captured.candidateError = undefined;
+      return captured.candidatePath;
+    } catch (error) {
+      // silent: the candidate and original cause stay owned for delivery retry.
+      captured.candidateError = error;
+      blocked(captured.id, 'completion_candidate', error);
+      return captured.candidatePath;
+    }
+  }
+
+  async function flushProjection(taskId: string, errors?: unknown[]): Promise<void> {
+    const item = projections.get(taskId);
+    if (item === undefined) return;
+    try {
+      await resultStore.projectText(item.record.taskId, {
+        schema_version: 1,
+        content: item.record.result.content,
+        isError: item.record.result.is_error,
+      });
+      projections.delete(taskId);
+      projectionErrors.delete(taskId);
+    } catch (error) {
+      // silent: projection is rebuildable; its pending record and cause are retained.
+      projectionErrors.set(taskId, error);
+      errors?.push(error);
+      blocked(taskId, 'result_projection', error);
+    }
+  }
+
+  async function finish(captured: CapturedCompletion, receipt: CompletionCommitReceipt): Promise<CompletionCommitReceipt> {
+    captured.receipt = receipt;
     if (receipt.kind === 'committed') {
-      pending.delete(taskId);
-      if (receipt.record.delivery === 'inbox') packets.set(taskId, receipt.record);
-    } else if (receipt.kind === 'conflict' || receipt.kind === 'invalid_result') {
-      const candidatePath = await retainCandidate(taskId, { result, options, receipt });
-      if (candidatePath !== undefined) pending.delete(taskId);
-      blocked(taskId, `completion_${receipt.kind}`, receipt.error);
+      if (pending.get(captured.id) === captured) pending.delete(captured.id);
+      captures.delete(captured.captureId);
+      for (const [captureId, other] of [...captures]) {
+        if (other.id === captured.id && samePending(captured, other)) captures.delete(captureId);
+      }
+      projections.set(captured.id, { record: receipt.record });
+      if (receipt.record.delivery === 'inbox') packets.set(captured.id, receipt.record);
+      await flushProjection(captured.id);
+      return receipt;
+    }
+    if (receipt.kind === 'conflict' || receipt.kind === 'invalid_result') {
+      const candidatePath = await retainCandidate(captured, receipt);
+      const withEvidence = candidatePath !== undefined
+        ? { ...receipt, candidatePath } : receipt;
+      captured.receipt = withEvidence;
+      blocked(captured.id, `completion_${receipt.kind}`, receipt.error);
+      return withEvidence;
     }
     return receipt;
+  }
+
+  async function confirmProcessing(captured: CapturedCompletion): Promise<CompletionCommitReceipt | undefined> {
+    if (captured.processingToken === undefined || captured.processingConfirmed === true) return undefined;
+    const records = await listProcessing(captured.id);
+    const started = records.started.find(record => record.token === captured.processingToken);
+    if (started === undefined) {
+      return pendingReceipt(captured,
+        new Error(`post-processing token ${captured.processingToken} has no started record for ${captured.id}`));
+    }
+    captured.processingConfirmed = true;
+    return undefined;
+  }
+
+  async function commitCaptured(captured: CapturedCompletion): Promise<CompletionCommitReceipt> {
+    if (captured.diagnostics !== undefined || captured.record === undefined || captured.submission === undefined) {
+      return finish(captured, invalidReceipt(captured));
+    }
+    const tokenFailure = await confirmProcessing(captured);
+    if (tokenFailure !== undefined) {
+      captured.receipt = tokenFailure;
+      return tokenFailure;
+    }
+
+    // The durable authority is checked before any in-memory primary/conflict:
+    // a later capture can never hide or replace an already authoritative result.
+    let authority: TaskCompletionRecord | undefined;
+    try {
+      authority = await readTaskCompletionRecord(fs, captured.id);
+    } catch (error) {
+      // silent: unreadable authority becomes a typed conflict with candidate evidence.
+      return finish(captured, {
+        kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
+        candidate: captured.record, error,
+      });
+    }
+    if (authority !== undefined) {
+      if (!sameTaskCompletionAuthority(authority, captured.record)) {
+        return finish(captured, {
+          kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
+          existing: authority, candidate: captured.record,
+          error: new Error(`completion conflict for task ${captured.id}: existing authority differs from candidate`),
+        });
+      }
+      try {
+        await requireConfirmedQueueProtocol(fs);
+        return finish(captured, await committer.commitPreparedLocked(captured.task, authority));
+      } catch (error) {
+        // silent: the typed pending receipt preserves the confirmation cause.
+        captured.receipt = pendingReceipt(captured, error, 'confirm_existing');
+        return captured.receipt;
+      }
+    }
+
+    const primary = pending.get(captured.id);
+    if (primary !== undefined && primary !== captured) {
+      if (samePending(primary, captured)) {
+        captures.delete(captured.captureId);
+        return commitCaptured(primary);
+      }
+      if (captured.receipt?.kind === 'conflict') return captured.receipt;
+      const receipt: CompletionCommitReceipt = {
+        kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
+        ...(primary.record !== undefined ? { existing: primary.record } : {}),
+        candidate: captured.record,
+        error: new Error('Different completion already pending for this task'),
+      };
+      return finish(captured, receipt);
+    }
+    if (captured.receipt?.kind === 'conflict' || captured.receipt?.kind === 'invalid_result') return captured.receipt;
+
+    if (captured.submissionPath !== undefined) {
+      try {
+        confirmCompletionSubmission(fs, captured.id);
+      } catch (error) {
+        // silent: the typed pending receipt preserves the confirmation cause.
+        captured.receipt = pendingReceipt(captured, error, 'confirm_existing');
+        return captured.receipt;
+      }
+    } else {
+      let published: Awaited<ReturnType<typeof publishCompletionSubmission>>;
+      try {
+        published = await publishCompletionSubmission(fs, captured.submission);
+      } catch (error) {
+        // silent: publication failure is returned with the fixed captured input.
+        captured.receipt = pendingReceipt(captured, error);
+        return captured.receipt;
+      }
+      if (published.kind === 'unknown') {
+        captured.receipt = pendingReceipt(captured,
+          published.error ?? new Error(`completion submission publish failed: ${published.reason}`));
+        return captured.receipt;
+      }
+      if (published.kind === 'conflict') {
+        return finish(captured, {
+          kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
+          existing: published.existing.record, candidate: captured.record,
+          error: new Error(`completion submission conflict for task ${captured.id}`),
+        });
+      }
+      captured.submissionPath = published.path;
+    }
+
+    try {
+      return await finish(captured, await committer.commitPreparedLocked(captured.task, captured.record));
+    } catch (error) {
+      // silent: commit failure is a typed pending receipt, never a lost result.
+      captured.receipt = pendingReceipt(captured, error);
+      return captured.receipt;
+    }
+  }
+
+  async function advance(captured: CapturedCompletion): Promise<CompletionCommitReceipt> {
+    try {
+      return await commitCaptured(captured);
+    } catch (error) {
+      // silent: the outer capture remains the owner of any unexpected failure.
+      captured.receipt = pendingReceipt(captured, error);
+      return captured.receipt;
+    }
   }
 
   async function publishPendingPackets(errors: unknown[]): Promise<void> {
@@ -198,7 +540,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         if (!await readLegacySubmission(fs, record)) await preparer.preparePackets([{ task, completion: record }]);
         packets.delete(taskId);
       } catch (error) {
-        // silent: retained in the aggregate retry error and audited below.
+        // silent: packet remains queued and its error joins the retry aggregate.
         errors.push(error);
         blocked(taskId, 'packet_prepare', error);
       }
@@ -219,33 +561,57 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         await mutationQueue.run(entry.name, async () => {
           const record = await readTaskCompletionRecord(fs, entry.name);
           if (record) {
+            projections.set(entry.name, { record });
             const task = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${entry.name}.json`)
               ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${entry.name}.json`);
             if (task) {
-              await commitLocked(task, { content: record.result.content, isError: record.result.is_error,
+              const restored = capture(task, {
+                content: record.result.content,
+                isError: record.result.is_error,
                 ...(record.result.error !== undefined ? { error: record.result.error } : {}),
-                ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}) },
-              { terminal: record.terminal, disposition: record.disposition, delivery: record.delivery }, record);
+                ...(record.result.metadata !== undefined ? { metadata: record.result.metadata } : {}),
+              }, {
+                terminal: record.terminal, disposition: record.disposition, delivery: record.delivery,
+              }, undefined, record.completedAt, true);
+              restored.record = record;
+              const receipt = await advance(restored);
+              if (receipt.kind !== 'committed') {
+                incomplete = true;
+                if (receipt.kind === 'pending_confirmation') errors.push(receipt.error);
+              }
             } else if (record.delivery === 'inbox') packets.set(entry.name, record);
+            await flushProjection(entry.name, errors);
             return;
           }
           const submission = await readCompletionSubmission(fs, entry.name);
           if (submission.kind === 'unknown') {
             incomplete = true;
-            throw new Error(`completion submission unreadable for ${entry.name}: ${submission.reason}`);
+            throw submission.error ?? new Error(`completion submission unreadable for ${entry.name}: ${submission.reason}`);
           }
           if (submission.kind === 'ok') {
-            const receipt = await commitLocked(
+            const current = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${entry.name}.json`)
+              ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${entry.name}.json`);
+            if (current !== undefined && !sameTaskIdentity(current, submission.submission.task)) {
+              throw new Error(`completion submission task snapshot conflicts with the current queue task for ${entry.name}`);
+            }
+            const restored = capture(
               submission.submission.task,
               submission.submission.result,
               submission.submission.options,
-              submission.submission.record,
+              submission.submission.processingToken,
+              submission.submission.completedAt,
+              true,
             );
-            if (receipt.kind !== 'committed') incomplete = true;
+            restored.submissionPath = submission.path;
+            const receipt = await advance(restored);
+            if (receipt.kind !== 'committed') {
+              incomplete = true;
+              if (receipt.kind === 'pending_confirmation') errors.push(receipt.error);
+            }
           }
         });
       } catch (error) {
-        // silent: retained in the aggregate retry error and audited below.
+        // silent: this entry remains recoveryPending and other entries continue.
         incomplete = true; errors.push(error); blocked(entry.name, 'completion_recovery', error);
       }
     }
@@ -345,125 +711,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       startedAt: now(),
     });
     runningProcessing.set(taskId, token);
-    processingTokenByTask.set(taskId, token);
     return { kind: 'run', token };
-  }
-
-  async function ensureSubmission(
-    task: AnyTask,
-    result: TaskCompletionResult,
-    options: TaskCompletionCommitOptions,
-  ): Promise<
-    | { readonly kind: 'record'; readonly record: TaskCompletionRecord; readonly path: string }
-    | { readonly kind: 'receipt'; readonly receipt: CompletionCommitReceipt }
-  > {
-    const taskId = String(task.id);
-    const fullId = readFullTaskId(taskId);
-    if (fullId === undefined) {
-      return { kind: 'receipt', receipt: await commitLocked(task, result, options) };
-    }
-    const built = buildRecord(fullId, result, options, now());
-    if (!built.ok) {
-      return { kind: 'receipt', receipt: await commitLocked(task, result, options) };
-    }
-    const candidate = built.record;
-    try {
-      // Direct owners never activate a legacy root themselves. Production
-      // initialize is the sole v1/v2 -> v3 activation entry.
-      await requireConfirmedQueueProtocol(fs);
-    } catch (error) {
-      // silent: the typed pending_confirmation receipt carries the original error.
-      return { kind: 'receipt', receipt: {
-        kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-        record: candidate, stage: 'write_envelope', error, confirmationPending: true,
-      } };
-    }
-
-    const existing = await readCompletionSubmission(fs, taskId);
-    if (existing.kind === 'unknown') {
-      return { kind: 'receipt', receipt: {
-        kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-        record: candidate, stage: 'write_envelope',
-        error: new Error(`completion submission is unreadable: ${existing.reason}`),
-        confirmationPending: true,
-      } };
-    }
-    if (existing.kind === 'ok') {
-      if (!sameTaskCompletionAuthority(existing.submission.record, candidate)) {
-        const candidatePath = await retainCandidate(taskId, { result, options, existing: existing.submission.record, candidate });
-        return { kind: 'receipt', receipt: {
-          kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
-          existing: existing.submission.record, candidate,
-          ...(candidatePath ? { candidatePath } : {}),
-          error: new Error(`completion submission conflict for task ${taskId}`),
-        } };
-      }
-      const item = pending.get(taskId);
-      if (item !== undefined) item.submissionPath = existing.path;
-      return { kind: 'record', record: existing.submission.record, path: existing.path };
-    }
-
-    const processingToken = processingTokenByTask.get(taskId);
-    const candidateSubmission: CompletionSubmission = buildCompletionSubmission({
-      task, result, options, completedAt: candidate.completedAt,
-      ...(processingToken !== undefined ? { processingToken } : {}),
-      record: candidate,
-    });
-    const published = await publishCompletionSubmission(fs, candidateSubmission);
-    if (published.kind === 'unknown') {
-      // Keep the complete in-memory candidate; a later retry must republish the
-      // same fixed submission rather than rebuild it or skip the input record.
-      pending.set(taskId, { task, result, options, record: candidate });
-      return { kind: 'receipt', receipt: {
-        kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-        record: candidate, stage: 'write_envelope',
-        error: new Error(`completion submission publish failed: ${published.reason}`),
-        confirmationPending: true,
-      } };
-    }
-    if (published.kind === 'conflict') {
-      const candidatePath = await retainCandidate(taskId, { result, options, existing: published.existing.record, candidate });
-      return { kind: 'receipt', receipt: {
-        kind: 'conflict', observedQueue: 'unknown', observedTerminal: null,
-        existing: published.existing.record, candidate,
-        ...(candidatePath ? { candidatePath } : {}),
-        error: new Error(`completion submission conflict for task ${taskId}`),
-      } };
-    }
-    return { kind: 'record', record: published.submission.record, path: published.path };
-  }
-
-  async function commitWithSubmission(
-    task: AnyTask,
-    result: TaskCompletionResult,
-    options: TaskCompletionCommitOptions,
-  ): Promise<CompletionCommitReceipt> {
-    const prepared = await ensureSubmission(task, result, options);
-    if (prepared.kind === 'receipt') return prepared.receipt;
-    const item = pending.get(String(task.id));
-    if (item !== undefined) item.submissionPath = prepared.path;
-    else pending.set(String(task.id), { task, result, options, record: prepared.record, submissionPath: prepared.path });
-    return commitLocked(task, result, options, prepared.record);
-  }
-
-  async function commitTerminal(
-    task: AnyTask,
-    result: TaskCompletionResult,
-    options: TaskCompletionCommitOptions,
-  ): Promise<CompletionCommitReceipt> {
-    try {
-      await requireConfirmedQueueProtocol(fs);
-    } catch (error) {
-      // silent: the typed pending receipt retains the original admission error.
-      const fullId = readFullTaskId(String(task.id));
-      const built = fullId === undefined ? undefined : buildRecord(fullId, result, options, now());
-      return {
-        kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-        ...(built?.ok === true ? { record: built.record } : {}),
-        stage: 'write_envelope', error, confirmationPending: true,
-      };
-    }
-    return committer.commitTaskCompletionLocked(task, result, options);
   }
 
   async function inspect(taskId: string): Promise<CompletionOwnership> {
@@ -476,13 +724,29 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     if (record !== undefined) return { kind: 'committed', record };
     const item = pending.get(taskId);
     if (item !== undefined) {
+      if (item.receipt?.kind === 'conflict') {
+        return { kind: 'held', reason: formatErr(item.receipt.error), ...(item.submissionPath !== undefined ? { evidencePath: item.submissionPath } : {}) };
+      }
       return { kind: 'pending', ...(item.submissionPath !== undefined ? { evidencePath: item.submissionPath } : {}) };
+    }
+    const retained = [...captures.values()].find(item => item.id === taskId);
+    if (retained !== undefined) {
+      const error = retained.receipt !== undefined && retained.receipt.kind !== 'committed'
+        ? retained.receipt.error : retained.captureError ?? 'completion capture retained';
+      return { kind: 'held', reason: formatErr(error), ...(retained.candidatePath !== undefined ? { evidencePath: retained.candidatePath } : {}) };
     }
     const submission = await readCompletionSubmission(fs, taskId);
     if (submission.kind === 'unknown') {
       return { kind: 'held', reason: submission.reason, evidencePath: submission.path };
     }
-    if (submission.kind === 'ok') return { kind: 'pending', evidencePath: submission.path };
+    if (submission.kind === 'ok') {
+      const current = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`)
+        ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`);
+      if (current !== undefined && !sameTaskIdentity(current, submission.submission.task)) {
+        return { kind: 'held', reason: `completion submission task snapshot conflicts with current queue task ${taskId}`, evidencePath: submission.path };
+      }
+      return { kind: 'pending', evidencePath: submission.path };
+    }
     return { kind: 'absent' };
   }
 
@@ -490,51 +754,63 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     const errors: unknown[] = [];
     if (recoveryPending) await recover(errors);
     for (const [id, item] of [...pending]) {
+      if (item.receipt?.kind === 'conflict' || item.receipt?.kind === 'invalid_result') continue;
       try {
-        const receipt = await mutationQueue.run(id, () => item.submissionPath === undefined
-          ? commitWithSubmission(item.task, item.result, item.options)
-          : commitLocked(item.task, item.result, item.options, item.record));
-        if (receipt.kind !== 'committed') errors.push(receipt.error);
+        const receipt = await mutationQueue.run(id, () => advance(item));
+        if (receipt.kind === 'pending_confirmation') errors.push(receipt.error);
       } catch (error) {
-        // silent: retained in the aggregate retry error and audited below.
+        // silent: pending capture survives and the aggregate schedules retry.
         errors.push(error); blocked(id, 'completion_retry', error);
       }
     }
-    for (const [id, candidates] of [...unsavedCandidates]) {
-      for (const payload of [...candidates]) {
-        try {
-          const path = await persistTaskCompletionCandidate(fs, id, 'conflict', payload);
-          if (path === undefined) throw new Error(`Candidate write not confirmed for ${id}`);
-          fs.syncSync(path); fs.syncSync(`${TASKS_QUEUES_RESULTS_DIR}/${id}`);
-          candidates.splice(candidates.indexOf(payload), 1);
-        } catch (error) {
-          // silent: candidate stays owned; the aggregate error drives the retry deadline.
-          errors.push(error); blocked(id, 'completion_candidate', error);
+    for (const item of [...captures.values()]) {
+      if (item.candidatePayload === undefined || item.candidateError === undefined) continue;
+      try {
+        const path = await retainCandidate(item, item.receipt ?? 'retry candidate');
+        if (path === undefined || item.candidateError !== undefined) {
+          errors.push(item.candidateError ?? new Error(`Candidate write not confirmed for ${item.id}`));
         }
+      } catch (error) {
+        // silent: candidate payload survives and the aggregate schedules retry.
+        errors.push(error); blocked(item.id, 'completion_candidate', error);
       }
-      if (candidates.length === 0) unsavedCandidates.delete(id);
     }
+    for (const id of [...projections.keys()]) await flushProjection(id, errors);
     await publishPendingPackets(errors);
     if (errors.length) throw new AggregateError(errors, 'Completion work remains pending');
   }
+
   function retryPendingCompletions(): Promise<void> {
-    // A previous scan failure is delivered to its caller; it never skips the next scan.
     const current = retryTail.then(retry, retry);
     retryTail = current;
-    return current;
+    return track(current);
   }
+
   function observe(): CompletionOwnerObservation {
-    const unsafe: string[] = [...unsavedCandidates.keys()].map(id => `candidate:${id}`);
+    const unsafe: string[] = [];
     const recoverable = [...packets.keys()];
+    for (const item of captures.values()) {
+      if (item.candidateError !== undefined) unsafe.push(`candidate:${item.id}/${item.captureId}`);
+    }
     for (const [id, item] of pending) {
       const receipt = item.receipt;
+      if (receipt?.kind === 'conflict') continue;
+      if (receipt?.kind === 'invalid_result') {
+        unsafe.push(id);
+        continue;
+      }
       if (receipt?.kind === 'pending_confirmation' && receipt.record
-        && receipt.stage !== 'write_envelope' && receipt.stage !== 'confirm_envelope' && receipt.stage !== 'confirm_existing') recoverable.push(id);
-      else unsafe.push(id);
+        && receipt.stage !== 'write_envelope' && receipt.stage !== 'confirm_envelope' && receipt.stage !== 'confirm_existing') {
+        recoverable.push(id);
+      } else {
+        unsafe.push(id);
+      }
     }
+    for (const id of projections.keys()) recoverable.push(`projection:${id}`);
     if (recoveryPending) recoverable.push('completion_recovery');
-    return { unsafe, recoverable };
+    return { unsafe: [...new Set(unsafe)], recoverable: [...new Set(recoverable)] };
   }
+
   async function beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
     try {
       return await mutationQueue.run(String(task.id), () => beginProcessingLocked(task, sourceDigest));
@@ -567,70 +843,70 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     });
   }
 
-  async function completeProcessing(
+  function completeProcessing(
     task: AnyTask,
     token: string,
     result: TaskCompletionResult,
     options: TaskCompletionCommitOptions,
   ): Promise<CompletionCommitReceipt> {
-    try {
-      return await mutationQueue.run(String(task.id), async () => {
-        const taskId = String(task.id);
-        const records = await listProcessing(taskId);
-        const started = records.started.find(record => record.token === token);
-        if (started === undefined) {
-          return {
-            kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-            stage: 'write_envelope',
-            error: new Error(`post-processing token ${token} has no started record for ${taskId}`),
-            confirmationPending: true,
-          };
-        }
-        processingTokenByTask.set(taskId, token);
-        const receipt = await commitWithSubmission(task, result, options);
-        if (receipt.kind === 'committed' && runningProcessing.get(taskId) === token) {
-          runningProcessing.delete(taskId);
-        }
-        return receipt;
-      });
-    } finally {
-      wake();
-    }
+    const captured = capture(task, result, options, token);
+    return track(mutationQueue.run(captured.id, async () => {
+      const receipt = await advance(captured);
+      if (receipt.kind === 'committed' && runningProcessing.get(captured.id) === token) {
+        runningProcessing.delete(captured.id);
+      }
+      return receipt;
+    }).finally(wake));
+  }
+
+  function complete(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt> {
+    const captured = capture(task, result, options);
+    return track(mutationQueue.run(captured.id, () => advance(captured)).finally(wake));
+  }
+
+  function completeLocked(task: AnyTask, result: TaskCompletionResult, options: TaskCompletionCommitOptions): Promise<CompletionCommitReceipt> {
+    const captured = capture(task, result, options);
+    return track(Promise.resolve().then(() => advance(captured)).finally(wake));
+  }
+
+  async function recoverCompletions(): Promise<void> {
+    recoveryPending = true;
+    const errors: unknown[] = [];
+    await recover(errors);
+    if (errors.length > 0) throw new AggregateError(errors, 'Completion recovery remains pending');
+  }
+
+  async function initialize(): Promise<void> {
+    recoveryPending = true;
+    const errors: unknown[] = [];
+    await recover(errors);
+    // Initialization still starts the existing delivery retry driver. The scan
+    // errors remain represented by recoveryPending and are reported by retry().
+    await deliveryDriver.initialize();
   }
 
   return {
-    async complete(task, result, options) {
-      try { return await mutationQueue.run(String(task.id), () => commitWithSubmission(task, result, options)); }
-      finally { wake(); }
-    },
-    async completeLocked(task, result, options) {
-      try { return await commitWithSubmission(task, result, options); }
-      finally { wake(); }
-    },
-    async completeTerminal(task, result, options) {
-      try { return await mutationQueue.run(String(task.id), () => commitTerminal(task, result, options)); }
-      finally { wake(); }
-    },
-    async completeTerminalLocked(task, result, options) {
-      try { return await commitTerminal(task, result, options); }
-      finally { wake(); }
-    },
-    async recoverCompletions() {
-      recoveryPending = true;
-      await recover([]);
-    },
-    async initialize() {
-      recoveryPending = true;
-      await recover([]);
-      await deliveryDriver.initialize();
-    },
+    complete,
+    completeLocked,
+    completeTerminal: complete,
+    completeTerminalLocked: completeLocked,
+    async recoverCompletions() { return track(recoverCompletions()); },
+    async initialize() { return track(initialize()); },
     requestStop() {
       processingStopped = true;
       deliveryDriver.requestStop();
     },
     async whenIdle() {
+      while (active.size > 0) await Promise.allSettled([...active]);
+      // silent: observe() below reports the retained unsafe/recoverable work.
+      await retryTail.catch(() => undefined);
       await deliveryDriver.whenIdle();
-      if (observe().unsafe.length) throw new Error(`Unsaved completion work: ${observe().unsafe.join(',')}`);
+      if (active.size > 0) {
+        await Promise.allSettled([...active]);
+        await deliveryDriver.whenIdle();
+      }
+      const observation = observe();
+      if (observation.unsafe.length) throw new Error(`Unsaved completion work: ${observation.unsafe.join(',')}`);
     },
     observe,
     inspect,

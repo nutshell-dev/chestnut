@@ -37,6 +37,7 @@ import {
   persistTaskCompletionCandidate,
   readTaskCompletionRecord,
   sameTaskCompletionAuthority,
+  TaskCompletionRecordSchema,
   writeTaskCompletionRecord,
   type TaskCompletionDelivery,
   type TaskCompletionDiagnostic,
@@ -181,6 +182,31 @@ function isTerminalDispositionValid(terminal: TaskCompletionTerminal, dispositio
   return disposition === 'returned' ? terminal === 'done' : terminal === 'failed';
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) as string;
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+}
+
+function validatePreparedRecord(
+  taskId: FullTaskId,
+  finalResult: TaskCompletionResult,
+  options: TaskCompletionCommitOptions,
+  preparedRecord: TaskCompletionRecord,
+): ReturnType<typeof buildRecord> {
+  const decoded = TaskCompletionRecordSchema.safeParse(preparedRecord);
+  if (!decoded.success) {
+    return { ok: false, diagnostics: [{ path: '$.record', reason: 'unsupported_type', detail: formatErr(decoded.error) }] };
+  }
+  const built = buildRecord(taskId, finalResult, options, preparedRecord.completedAt);
+  if (!built.ok) return built;
+  if (canonicalJson(built.record) !== canonicalJson(decoded.data)) {
+    return { ok: false, diagnostics: [{ path: '$.record', reason: 'unsupported_type', detail: 'prepared record does not match task/result/options/completedAt' }] };
+  }
+  return { ok: true, record: preparedRecord };
+}
+
 export function buildRecord(
   taskId: FullTaskId,
   finalResult: TaskCompletionResult,
@@ -305,8 +331,11 @@ export function createTaskCompletionCommitter(deps: TaskCompletionCommitterDeps)
       }
 
       {
+        // A prepared record is a fixed candidate, never trusted merely because
+        // its TypeScript shape looks right. Rebuild from the same completedAt
+        // and require exact task/result/options/record consistency.
         const built = preparedRecord !== undefined
-          ? { ok: true as const, record: preparedRecord }
+          ? validatePreparedRecord(taskId, finalResult, options, preparedRecord)
           : buildRecord(taskId, finalResult, options, now());
         if (!built.ok) {
           const located = await locateTask(fs, taskId);
