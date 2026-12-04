@@ -205,9 +205,14 @@ describe('Phase 2302 Step R2B post-process admission', () => {
       await consumeObservedTaskOutcome(taskFor(), OUTCOME, deferFixture.deps as never, Date.now());
     }
     expect(deferFixture.processor).toHaveBeenCalledTimes(3);
-    expect(await readTaskCompletionRecord(deferFixture.fs, TASK_ID)).toMatchObject({
+    const terminalRecord = await readTaskCompletionRecord(deferFixture.fs, TASK_ID);
+    expect(terminalRecord).toMatchObject({
       terminal: 'failed', result: { content: 'handler deferred' },
     });
+    const fourth = await consumeObservedTaskOutcome(taskFor(), OUTCOME, deferFixture.deps as never, Date.now());
+    expect(fourth).toMatchObject({ kind: 'held' });
+    expect(deferFixture.processor).toHaveBeenCalledTimes(3);
+    expect(await readTaskCompletionRecord(deferFixture.fs, TASK_ID)).toEqual(terminalRecord);
 
     const deferWriteFault = await fixture('r2b-06-defer-write', {
       fs: root => {
