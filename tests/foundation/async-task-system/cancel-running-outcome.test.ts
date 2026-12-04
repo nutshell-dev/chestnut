@@ -15,7 +15,11 @@ import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-eve
 import { CANCEL_SETTLE_TIMEOUT_MS } from '../../../src/core/async-task-system/constants.js';
 import {
   TASKS_QUEUES_DONE_DIR,
+  TASKS_QUEUES_RUNNING_DIR,
+  TASKS_QUEUES_FAILED_DIR,
 } from '../../../src/core/async-task-system/dirs.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
+import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { makeAudit } from '../../helpers/audit.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
@@ -102,13 +106,26 @@ describe('cancel running typed outcome (phase 1806)', () => {
     });
   }
 
-  beforeEach(() => { makeSystem(); });
+  beforeEach(async () => {
+    makeSystem();
+    await activateQueueProtocol(mockFs, 3);
+  });
 
   afterEach(async () => {
     await system.shutdown(1).catch(() => { /* silent: shutdown */ });
   });
 
-  function injectRunning(taskId: string, promise: Promise<void>) {
+  async function seedRunning(taskId: string): Promise<void> {
+    await mockFs.writeAtomic(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`, JSON.stringify({
+      kind: 'subagent', mode: 'standard', id: makeFullTaskId(taskId),
+      shortId: makeShortTaskId(taskId.slice(0, 8)), intent: 'cancel running outcome',
+      timeoutMs: 60_000, maxSteps: 1, parentClawId: 'parent',
+      createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox',
+    }));
+  }
+
+  async function injectRunning(taskId: string, promise: Promise<void>): Promise<AbortController> {
+    await seedRunning(taskId);
     const abortController = new AbortController();
     (system as unknown as { executingTasks: Map<string, unknown> })
       .executingTasks.set(taskId, { abortController, promise });
@@ -117,7 +134,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
 
   it('fulfilled：settle.kind=fulfilled + terminal=not_observed + CANCELLED audit 保留', async () => {
     const taskId = '550e8400-e29b-41d4-a716-000000000001';
-    injectRunning(taskId, Promise.resolve());
+    await injectRunning(taskId, Promise.resolve());
 
     const outcome = await system.cancelDetailed(taskId);
 
@@ -139,7 +156,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
     const taskId = '550e8400-e29b-41d4-a716-000000000002';
     const promise = Promise.reject(new Error('abort-cleanup-explosion'));
     promise.catch(() => { /* silent: prevent unhandled rejection */ });
-    injectRunning(taskId, promise);
+    await injectRunning(taskId, promise);
 
     const outcome = await system.cancelDetailed(taskId);
 
@@ -158,7 +175,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
   it('timeout：settle.kind=timeout 携带 timeoutMs + cancelDetailed 不 throw + 无 CANCELLED audit', async () => {
     vi.useFakeTimers();
     const taskId = '550e8400-e29b-41d4-a716-000000000003';
-    injectRunning(taskId, new Promise<void>(() => { /* intentionally non-cooperative */ }));
+    await injectRunning(taskId, new Promise<void>(() => { /* intentionally non-cooperative */ }));
 
     try {
       const outcomePromise = system.cancelDetailed(taskId);
@@ -183,8 +200,13 @@ describe('cancel running typed outcome (phase 1806)', () => {
 
   it('terminal converged：settle 后文件已落 done/ → terminal=converged', async () => {
     const taskId = '550e8400-e29b-41d4-a716-000000000004';
-    makeSystem(async (p: string) => p === `${TASKS_QUEUES_DONE_DIR}/${taskId}.json`);
-    injectRunning(taskId, Promise.resolve());
+    await injectRunning(taskId, Promise.resolve());
+    await mockFs.writeAtomic(`${TASKS_QUEUES_DONE_DIR}/${taskId}.json`, JSON.stringify({
+      kind: 'subagent', mode: 'standard', id: makeFullTaskId(taskId),
+      shortId: makeShortTaskId(taskId.slice(0, 8)), intent: 'cancel running outcome',
+      timeoutMs: 60_000, maxSteps: 1, parentClawId: 'parent',
+      createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox',
+    }));
 
     const outcome = await system.cancelDetailed(taskId);
 
@@ -195,8 +217,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
 
   it('terminal not_observed：仍在 running（done/failed 均无）→ 不猜测 converged', async () => {
     const taskId = '550e8400-e29b-41d4-a716-000000000005';
-    makeSystem(async () => false);
-    injectRunning(taskId, Promise.resolve());
+    await injectRunning(taskId, Promise.resolve());
 
     const outcome = await system.cancelDetailed(taskId);
 
@@ -205,21 +226,49 @@ describe('cancel running typed outcome (phase 1806)', () => {
     expect(outcome.terminal).toBe('not_observed');
   });
 
+  it('S6-02: an in-memory state without a durable running record is unconfirmed and never aborts', async () => {
+    const taskId = '550e8400-e29b-41d4-a716-000000000009';
+    const abortController = new AbortController();
+    (system as unknown as { executingTasks: Map<string, unknown> })
+      .executingTasks.set(taskId, { abortController, promise: Promise.resolve() });
+
+    const outcome = await system.cancelDetailed(taskId);
+
+    expect(outcome).toMatchObject({
+      kind: 'completion_pending', taskId, reason: 'cancel_queue_record_missing',
+    });
+    expect(abortController.signal.aborted).toBe(false);
+    expect(await mockFs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`)).toBe(false);
+  });
+
+  it('S6-03: a durable v2 marker still blocks abort before the internal signal changes', async () => {
+    const taskId = '550e8400-e29b-41d4-a716-000000000010';
+    await mockFs.writeAtomic('tasks/queues/protocol.json', JSON.stringify({ version: 2 }));
+    await injectRunning(taskId, Promise.resolve());
+    const state = (system as unknown as { executingTasks: Map<string, { abortController: AbortController }> })
+      .executingTasks.get(taskId)!;
+
+    await expect(system.cancelDetailed(taskId)).rejects.toMatchObject({
+      name: 'QueueProtocolUnavailableError',
+    });
+    expect(state.abortController.signal.aborted).toBe(false);
+  });
+
   it('legacy cancel() 投影：fulfilled/rejected → void；timeout → 维持 throw', async () => {
     // fulfilled → void
-    injectRunning('550e8400-e29b-41d4-a716-000000000006', Promise.resolve());
+    await injectRunning('550e8400-e29b-41d4-a716-000000000006', Promise.resolve());
     await expect(system.cancel('550e8400-e29b-41d4-a716-000000000006')).resolves.toBeUndefined();
 
     // rejected → void（不抛原始 rejection）
     const rejecting = Promise.reject(new Error('legacy-boom'));
     rejecting.catch(() => { /* silent: prevent unhandled rejection */ });
-    injectRunning('550e8400-e29b-41d4-a716-000000000007', rejecting);
+    await injectRunning('550e8400-e29b-41d4-a716-000000000007', rejecting);
     await expect(system.cancel('550e8400-e29b-41d4-a716-000000000007')).resolves.toBeUndefined();
 
     // timeout → 维持原 throw 行为
     vi.useFakeTimers();
     try {
-      injectRunning('550e8400-e29b-41d4-a716-000000000008', new Promise<void>(() => { /* non-cooperative */ }));
+      await injectRunning('550e8400-e29b-41d4-a716-000000000008', new Promise<void>(() => { /* non-cooperative */ }));
       const cancelPromise = system.cancel('550e8400-e29b-41d4-a716-000000000008');
       const rejection = expect(cancelPromise).rejects.toThrow(/cancellation timed out/);
       await vi.advanceTimersByTimeAsync(CANCEL_SETTLE_TIMEOUT_MS);
