@@ -299,6 +299,17 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
   });
 
+  it('S2-02: a non-decimal defer counter is corrupt and never guesses a count', async () => {
+    const f = await fixture('s2-02-counter');
+    const run = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (run.kind !== 'run') throw new Error('expected run');
+    await f.fs.writeAtomic(`tasks/queues/results/${TASK_ID}/post-process.defer-count`, '1junk');
+    expect(await f.owner.finishProcessingDefer(TASK_ID, run.token, 'retry', taskFor())).toMatchObject({
+      kind: 'held', reason: 'defer_counter_corrupt',
+    });
+    expect(f.processor).not.toHaveBeenCalled();
+  });
+
   it('R2-03: defer and failure exits for one token are a held conflict, not a choice', async () => {
     const f = await fixture('r2-03');
     const run = await f.owner.beginProcessing(taskFor(), 'digest');

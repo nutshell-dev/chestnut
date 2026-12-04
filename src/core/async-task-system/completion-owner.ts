@@ -32,6 +32,7 @@ import { TaskMutationQueue } from './task-mutation-queue.js';
 import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import { readPostProcessInput, writePostProcessInput } from './post-process-input-store.js';
 import { captureFailureEvidence } from './failure-evidence.js';
+import { postProcessFailureResult } from './post-process-failure-result.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
@@ -63,7 +64,7 @@ export type ProcessingAdmission =
 
 export type DeferDisposition =
   | { readonly kind: 'retry'; readonly count: number }
-  | { readonly kind: 'exhausted'; readonly count: number }
+  | { readonly kind: 'exhausted'; readonly count: number; readonly completion?: CompletionCommitReceipt }
   | { readonly kind: 'held'; readonly reason: string };
 
 export interface CompletionProcessingPort {
@@ -73,7 +74,7 @@ export interface CompletionProcessingPort {
     source: { readonly content: string; readonly sourceIsError: boolean },
   ): Promise<ProcessingAdmission>;
   beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission>;
-  finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition>;
+  finishProcessingDefer(taskId: string, token: string, reason: string, task?: AnyTask): Promise<DeferDisposition>;
   finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void>;
   completeProcessing(
     task: AnyTask,
@@ -225,7 +226,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   const processingMeta = new Map<string, { readonly sourceDigest: string; readonly processorName: string }>();
   const pendingDeferCounts = new Map<string, number>();
   const pendingExits = new Map<string, PendingProcessingExit>();
-  const pendingDeferSeeds = new Map<string, { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string }>();
+  const pendingDeferSeeds = new Map<string, { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string; readonly task?: AnyTask }>();
   const active = new Set<Promise<unknown>>();
   let processingStopped = false;
   let recoveryPending = false;
@@ -671,6 +672,8 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     readonly started: ReadonlyArray<ProcessingStartedRecord>;
     readonly deferred: ReadonlySet<string>;
     readonly deferCounts: ReadonlyMap<string, number>;
+    readonly deferReasons: ReadonlyMap<string, string>;
+    readonly deferTimes: ReadonlyMap<string, string>;
     readonly failed: ReadonlySet<string>;
     readonly paths: ReadonlyArray<string>;
   }
@@ -692,12 +695,14 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     try {
       entries = await fs.list(directory, { includeDirs: false });
     } catch (error) {
-      if (isFileNotFound(error)) return { started: [], deferred: new Set(), deferCounts: new Map(), failed: new Set(), paths: [] };
+      if (isFileNotFound(error)) return { started: [], deferred: new Set(), deferCounts: new Map(), deferReasons: new Map(), deferTimes: new Map(), failed: new Set(), paths: [] };
       throw error;
     }
     const started: ProcessingStartedRecord[] = [];
     const deferred = new Set<string>();
     const deferCounts = new Map<string, number>();
+    const deferReasons = new Map<string, string>();
+    const deferTimes = new Map<string, string>();
     const failed = new Set<string>();
     const sequenceSignatures = new Map<number, string>();
     const tokenSequences = new Map<string, number>();
@@ -746,14 +751,27 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         });
       } else if (kind === 'ats_post_processing_defer') {
         if (!entry.name.endsWith('.defer.json')) throw new Error(`invalid defer record name ${entry.path}`);
-        const count = value.count === undefined ? 1 : value.count;
-        if (!isSafePositiveInteger(count)) throw new Error(`invalid defer record ${entry.path}: count`);
+        if (value.count === undefined) {
+          // Historical no-count defer only proves that a defer happened; it is
+          // not a numeric count and cannot be multiplied from record count.
+        } else {
+          const count = value.count;
+          if (!isSafePositiveInteger(count)) throw new Error(`invalid defer record ${entry.path}: count`);
+          deferCounts.set(token, Math.max(deferCounts.get(token) ?? 0, count));
+        }
+        if (value.sequence !== undefined && !isSafePositiveInteger(value.sequence)) {
+          throw new Error(`invalid defer record ${entry.path}: sequence`);
+        }
         deferred.add(token);
-        deferCounts.set(token, Math.max(deferCounts.get(token) ?? 0, count));
+        if (typeof value.reason === 'string') deferReasons.set(token, value.reason);
+        if (typeof value.deferredAt === 'string') deferTimes.set(token, value.deferredAt);
       } else if (kind === 'ats_post_processing_failure') {
         if (!entry.name.endsWith('.failure.json')) throw new Error(`invalid failure record name ${entry.path}`);
         if (typeof value.error !== 'object' || value.error === null) {
           throw new Error(`invalid failure record ${entry.path}: error`);
+        }
+        if (value.sequence !== undefined && !isSafePositiveInteger(value.sequence)) {
+          throw new Error(`invalid failure record ${entry.path}: sequence`);
         }
         failed.add(token);
       } else {
@@ -768,7 +786,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       if (!startedTokens.has(token)) throw new Error(`orphan post-processing exit for token ${token} of ${taskId}`);
     }
     started.sort((left, right) => left.sequence - right.sequence);
-    return { started, deferred, deferCounts, failed, paths };
+    return { started, deferred, deferCounts, deferReasons, deferTimes, failed, paths };
   }
 
   function confirmProcessingRecords(records: ProcessingRecords): void {
@@ -839,7 +857,8 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   async function readDeferCount(taskId: string): Promise<number | 'corrupt' | 'unreadable'> {
     try {
       const raw = await fs.read(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-process.defer-count`);
-      const parsed = Number.parseInt(raw, 10);
+      if (!/^(0|[1-9][0-9]*)$/.test(raw)) return 'corrupt';
+      const parsed = Number(raw);
       if (!Number.isSafeInteger(parsed) || parsed < 0) return 'corrupt';
       return parsed;
     } catch (error) {
@@ -1086,19 +1105,20 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
   }
 
-  function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition> {
+  function finishProcessingDefer(taskId: string, token: string, reason: string, task?: AnyTask): Promise<DeferDisposition> {
     const key = `${taskId}:${token}:defer`;
     if (!pendingDeferSeeds.has(key)) {
       pendingDeferSeeds.set(key, {
         taskId, token, reason,
         capturedAtMs: Date.now(),
         capturedAt: now(),
+        ...(task !== undefined ? { task } : {}),
       });
     }
     return track(Promise.resolve().then(() => advanceDefer(pendingDeferSeeds.get(key)!)).finally(wake));
   }
 
-  async function advanceDefer(seed: { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string }): Promise<DeferDisposition> {
+  async function advanceDefer(seed: { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string; readonly task?: AnyTask }): Promise<DeferDisposition> {
     const { taskId, token } = seed;
     const key = `${taskId}:${token}:defer`;
     // The seed is owned before this first await; a gate failure rejects the
@@ -1129,7 +1149,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
           const legacy = await readDeferCount(taskId);
           if (legacy === 'corrupt') return { kind: 'held', reason: 'defer_counter_corrupt' };
           if (legacy === 'unreadable') return { kind: 'held', reason: 'defer_counter_unreadable' };
-          count = Math.max(legacy, records.deferCounts.size) + 1;
+          count = Math.max(legacy, ...records.deferCounts.values()) + 1;
           pendingDeferCounts.set(key, count);
         }
         let pending = pendingExits.get(key);
@@ -1151,9 +1171,15 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         pendingDeferCounts.delete(key);
         pendingDeferSeeds.delete(key);
         if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
-        return count >= MAX_POST_PROCESSOR_DEFERS
-          ? { kind: 'exhausted', count }
-          : { kind: 'retry', count };
+        if (count < MAX_POST_PROCESSOR_DEFERS) return { kind: 'retry', count };
+        if (seed.task !== undefined) {
+          const failure = postProcessFailureResult(seed.reason);
+          const captured = capture(seed.task, failure.result, failure.options, token,
+            seed.capturedAt, true);
+          const completion = await advance(captured);
+          return { kind: 'exhausted', count, completion };
+        }
+        return { kind: 'exhausted', count };
       } catch (error) {
         // silent: the fixed seed/exit stays owned and retry resumes the same count.
         blocked(taskId, 'post_process_defer', error);
@@ -1213,7 +1239,11 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         pendingExits.delete(key);
         return;
       }
-      await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
+      const fixed = pending.document.sequence === undefined
+        ? { ...pending, document: { ...pending.document, sequence: latest.sequence } }
+        : pending;
+      if (fixed !== pending) pendingExits.set(key, fixed);
+      await publishProcessingRecordExclusive(taskId, fixed.name, fixed.document);
       pendingExits.delete(key);
       failedProcessing.set(taskId, `post_process_failure: ${formatErr(pending.original)}`);
     });
