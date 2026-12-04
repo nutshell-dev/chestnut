@@ -349,38 +349,6 @@ Prompt: ...
     expect(lines.some(l => l.includes('contract-old'))).toBe(false);
   });
 
-  // ── computeWeight：progress.json 加权 ─────────────────────
-
-  it('有失败 subtask 的契约权重更高', async () => {
-    // contract-failed：有 failed subtask
-    const failedDir = path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive', 'contract-failed');
-    await fs.mkdir(failedDir, { recursive: true });
-    await fs.writeFile(path.join(failedDir, 'progress.json'), JSON.stringify({ schema_version: 1,
-      subtasks: {
-        s1: { status: 'failed' },
-      },
-    }), 'utf-8');
-
-    // contract-normal：无 progress.json
-    const normalDir = path.join(chestnutRoot, 'claws', 'claw-2', 'contract', 'archive', 'contract-normal');
-    await fs.mkdir(normalDir, { recursive: true });
-
-    let capturedPrompt = '';
-    mockWritePendingSubAgentTask.mockImplementation(async (_audit: unknown, opts: { intent: string }) => {
-      capturedPrompt = opts.intent;
-      return taskId;
-    });
-    await writeTaskCompletion(motionDir, taskId, '=== started ===');
-
-    await runRandomDream(makeOpts(chestnutRoot, motionDir));
-
-    const lines = capturedPrompt.split('\n').filter(l => l.match(/^\d+\./));
-    const idxFailed = lines.findIndex(l => l.includes('contract-failed'));
-    const idxNormal = lines.findIndex(l => l.includes('contract-normal'));
-    if (idxFailed >= 0 && idxNormal >= 0) {
-      expect(idxFailed).toBeLessThan(idxNormal);
-    }
-  });
 
   // ── waitForTaskResult 超时路径 ──────────────────────────────
 

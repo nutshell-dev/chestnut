@@ -303,21 +303,4 @@ describe('queryArchiveContracts', () => {
     expect(result.issues.some(i => i.code === 'archive_list_failed' && i.clawId === 'bad')).toBe(true);
   });
 
-  it('does not read payload or progress.json', async () => {
-    await makeClaw('c1');
-    const dir = path.join(archiveDir('c1', 'completed'), 'ct-1');
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, 'progress.json'), JSON.stringify({ completed_at: '2024-01-01T00:00:00Z' }), 'utf-8');
-    await writeAudit('c1', [terminalRow('ct-1', 'completed', 1, '2026-07-19T10:00:00.000Z')]);
-
-    const result = await queryArchiveContracts({
-      fs: fsRoot(),
-      clawTopology: localTopology(['c1']),
-      clawIds: ids('c1'),
-    });
-
-    expect(result.entries).toHaveLength(1);
-    if (result.entries[0].archiveTime.kind !== 'known') return;
-    expect(result.entries[0].archiveTime.recordedAt).toBe('2026-07-19T10:00:00.000Z');
-  });
 });

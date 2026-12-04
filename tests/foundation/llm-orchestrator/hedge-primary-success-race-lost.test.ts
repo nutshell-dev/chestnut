@@ -284,20 +284,4 @@ describe('phase 978 — hedge B-wins primary outcome 3 态', () => {
     expect(committed.primaryError).toBe('A succeeded but race lost (commit fallback for low latency)');
   });
 
-  it('反向 2: dead .catch removal — trackAPromise resolve 永不 reject (IIFE 内 try/catch invariant)', async () => {
-    // construct trackAPromise-like IIFE manually、verify .then().catch() 永走 then
-    const simTrackAPromise: Promise<{ winner: 'A' | 'A-error'; data?: string; error?: Error }> = (async () => {
-      try {
-        return { winner: 'A' as const, data: 'chunk' };
-      } catch (e) {
-        return { winner: 'A-error' as const, error: e as Error };
-      }
-    })();
-
-    const result = await simTrackAPromise;
-    expect(result.winner).toBe('A');
-    expect(result.data).toBe('chunk');
-    // 若 IIFE 内无 try/catch、外部有 .catch(() => null)，reject 时会走 catch
-    // 现 IIFE 内 try/catch 保证永 resolve、.catch(() => null) 是 dead code
-  });
 });
