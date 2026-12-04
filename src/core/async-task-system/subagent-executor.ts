@@ -1,4 +1,5 @@
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
+import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { type StreamLog, STREAM_FILE, createPerResourceStreamWriter } from '../../foundation/stream/index.js';
 import { formatErr, sha256Hex } from '../../foundation/node-utils/index.js';
@@ -108,7 +109,6 @@ export class PostProcessorDeferredError extends Error {
  * Derivation: 3 = 与 MAX_RECOVERY_RETRIES 同型经验值（1 首跑 + 2 重试）；
  * 防 handler 永久 defer 使任务永留 running。
  */
-export const MAX_POST_PROCESSOR_DEFERS = 3;
 
 /** phase 1863 (AT-D14)：defer 计数持久化路径（result 目录内，跨重启累计）。 */
 const POST_PROCESS_DEFER_COUNT_PATH = (taskId: TaskId) =>
@@ -579,20 +579,26 @@ export async function consumeObservedTaskOutcome(
             source, ...(execErrorCategory !== undefined ? { errorCategory: execErrorCategory } : {}),
           };
         }
+        let deferCount: number;
+        let exhausted = false;
         if (deps.processing !== undefined && processingToken !== undefined) {
-          try {
-            await deps.processing.finishProcessingDefer(String(task.id), processingToken, processorErr.message);
-          } catch (deferWriteError) {
+          const disposition = await deps.processing.finishProcessingDefer(
+            String(task.id), processingToken, processorErr.message);
+          if (disposition.kind === 'held') {
             emitRecoveryFailed(auditWriter, {
               taskId: task.id,
               context: 'post_process_defer_record',
-              error: formatErr(deferWriteError),
+              error: disposition.reason,
             });
             return { kind: 'held', reason: 'post_process_defer_unconfirmed' };
           }
+          deferCount = disposition.count;
+          exhausted = disposition.kind === 'exhausted';
+        } else {
+          deferCount = await recordProcessorDefer(fs, auditWriter, task);
+          exhausted = deferCount >= MAX_POST_PROCESSOR_DEFERS;
         }
-        const deferCount = await recordProcessorDefer(fs, auditWriter, task);
-        if (deferCount >= MAX_POST_PROCESSOR_DEFERS) {
+        if (exhausted) {
           emitTaskPostProcessorMissing(auditWriter, {
             fullTaskId: task.id as FullTaskId,
             shortTaskId: taskShortId(task),

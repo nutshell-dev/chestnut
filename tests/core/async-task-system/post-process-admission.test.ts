@@ -20,9 +20,22 @@ class ProcessingFaultFs extends NodeFileSystem {
   failEnvelopeWrites = 0;
   failStartedSyncs = 0;
   failDeferWrites = 0;
+  failFailureWrites = 0;
+  failCountWrites = 0;
   failProjectionWrites = 0;
+  failCountSyncs = 0;
+  failDeferFileSyncs = 0;
+  failFailureFileSyncs = 0;
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (this.failCountWrites > 0 && recordPath.endsWith('post-process.defer-count')) {
+      this.failCountWrites -= 1;
+      throw new Error('injected defer count write failure');
+    }
+    if (this.failFailureWrites > 0 && recordPath.includes('.failure.json')) {
+      this.failFailureWrites -= 1;
+      throw new Error('injected failure record write failure');
+    }
     if (this.failProjectionWrites > 0 && recordPath.endsWith('/result.txt')) {
       this.failProjectionWrites -= 1;
       throw new Error('injected result.txt projection failure');
@@ -31,7 +44,7 @@ class ProcessingFaultFs extends NodeFileSystem {
       this.failEnvelopeWrites -= 1;
       throw new Error('injected envelope write failure');
     }
-    if (this.failDeferWrites > 0 && recordPath.includes('/post-processing/') && recordPath.endsWith('.defer.json')) {
+    if (this.failDeferWrites > 0 && recordPath.includes('/post-processing/') && recordPath.includes('.defer.json')) {
       this.failDeferWrites -= 1;
       throw new Error('injected defer write failure');
     }
@@ -42,6 +55,18 @@ class ProcessingFaultFs extends NodeFileSystem {
     if (this.failStartedSyncs > 0 && recordPath.includes('/post-processing/') && recordPath.includes('-started.json')) {
       this.failStartedSyncs -= 1;
       throw new Error('injected started sync failure');
+    }
+    if (this.failCountSyncs > 0 && recordPath.endsWith('post-process.defer-count')) {
+      this.failCountSyncs -= 1;
+      throw new Error('injected defer count sync failure');
+    }
+    if (this.failDeferFileSyncs > 0 && recordPath.endsWith('.defer.json')) {
+      this.failDeferFileSyncs -= 1;
+      throw new Error('injected defer file sync failure');
+    }
+    if (this.failFailureFileSyncs > 0 && recordPath.endsWith('.failure.json')) {
+      this.failFailureFileSyncs -= 1;
+      throw new Error('injected failure file sync failure');
     }
     super.syncSync(recordPath);
   }
@@ -93,6 +118,16 @@ async function fixture(tag: string, options: { fs?: (root: string) => Processing
   const processor = vi.fn(options.processor ?? (async () => ({ schema_version: 1 as const, content: 'processed', isError: false })));
   const built = await ownerFor(root, fs, processor);
   return { ...built, processor };
+}
+
+async function seedProcessingRecord(
+  f: Awaited<ReturnType<typeof fixture>>,
+  name: string,
+  document: Record<string, unknown>,
+): Promise<void> {
+  const directory = `tasks/queues/results/${TASK_ID}/post-processing`;
+  await f.fs.ensureDir(directory);
+  await f.fs.writeAtomic(`${directory}/${name}`, JSON.stringify(document));
 }
 
 describe('Phase 2302 Step R2B post-process admission', () => {
@@ -232,6 +267,166 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     // @ts-expect-error unified completion without the fixed processing owner must not compile
     const invalid: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit, unifiedCompletion: f.deps.unifiedCompletion };
     expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
+  });
+
+  it('E01: conflicting, malformed, unknown and orphan processing records hold before processor', async () => {
+    const cases: Array<{ name: string; records: Array<[string, Record<string, unknown>]> }> = [
+      { name: 'unknown-kind', records: [['00000001-x-started.json', {
+        schema_version: 1, kind: 'bogus', taskId: TASK_ID, token: 'x', sequence: 1,
+        sourceDigest: 'd', processorName: 'p', startedAt: new Date().toISOString(),
+      }]] },
+      { name: 'same-sequence', records: [
+        ['00000001-a-started.json', {
+          schema_version: 1, kind: 'ats_post_processing_started', taskId: TASK_ID, token: 'a', sequence: 1,
+          sourceDigest: 'd1', processorName: 'p', startedAt: new Date().toISOString(),
+        }],
+        ['00000001-b-started.json', {
+          schema_version: 1, kind: 'ats_post_processing_started', taskId: TASK_ID, token: 'b', sequence: 1,
+          sourceDigest: 'd2', processorName: 'p', startedAt: new Date().toISOString(),
+        }],
+      ] },
+      { name: 'orphan-defer', records: [['x.defer.json', {
+        schema_version: 1, kind: 'ats_post_processing_defer', taskId: TASK_ID, token: 'x',
+        reason: 'orphan', deferredAt: new Date().toISOString(),
+      }]] },
+      { name: 'bad-sequence', records: [['00000000-x-started.json', {
+        schema_version: 1, kind: 'ats_post_processing_started', taskId: TASK_ID, token: 'x', sequence: 0,
+        sourceDigest: 'd', processorName: 'p', startedAt: new Date().toISOString(),
+      }]] },
+      { name: 'bad-number', records: [['00000001-x-started.json', {
+        schema_version: 1, kind: 'ats_post_processing_started', taskId: TASK_ID, token: 'x', sequence: '1',
+        sourceDigest: 'd', processorName: 'p', startedAt: new Date().toISOString(),
+      }]] },
+    ];
+    for (const item of cases) {
+      const f = await fixture(`e01-${item.name}`);
+      for (const [name, document] of item.records) await seedProcessingRecord(f, name, document);
+      const admission = await f.owner.beginProcessing(taskFor(), 'digest');
+      expect(admission.kind, item.name).toBe('held');
+      expect(f.processor, item.name).not.toHaveBeenCalled();
+    }
+
+    const f = await fixture('e01-processor-change');
+    const started = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (started.kind !== 'run') throw new Error('expected run');
+    expect(await f.owner.finishProcessingDefer(TASK_ID, started.token, 'retry')).toMatchObject({ kind: 'retry' });
+    const changed = await f.owner.beginProcessing(taskFor(TASK_ID, 'other'), 'digest');
+    expect(changed).toMatchObject({ kind: 'held', reason: 'post_process_processor_changed' });
+    expect(f.processor).not.toHaveBeenCalled();
+  });
+
+  it('E02: unconfirmed started/defer records keep the new processor count at zero', async () => {
+    const f = await fixture('e02-start', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failStartedSyncs = 1;
+      return fs;
+    } });
+    expect(await f.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({ kind: 'held' });
+    expect(f.processor).not.toHaveBeenCalled();
+    const retried = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (retried.kind !== 'run') throw new Error('expected retry run');
+    expect(await f.owner.finishProcessingDefer(TASK_ID, retried.token, 'retry')).toMatchObject({ kind: 'retry' });
+    f.fs.failDeferFileSyncs = 1;
+    const fresh = await ownerFor(f.root, f.fs, f.processor);
+    expect(await fresh.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({ kind: 'held' });
+    expect(f.processor).not.toHaveBeenCalled();
+  });
+
+  it('E03: defer count/exit confirmation failures retry the same count without double increment', async () => {
+    const countWrite = await fixture('e03-count-write', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failCountWrites = 1;
+      return fs;
+    } });
+    const run = await countWrite.owner.beginProcessing(taskFor(), 'digest');
+    if (run.kind !== 'run') throw new Error('expected run');
+    expect(await countWrite.owner.finishProcessingDefer(TASK_ID, run.token, 'retry')).toMatchObject({ kind: 'held' });
+    expect(countWrite.owner.observe().unsafe.some(entry => entry.startsWith(`exit:${TASK_ID}:`))).toBe(true);
+    await countWrite.owner.retryPendingCompletions();
+    expect(await countWrite.fs.read(`tasks/queues/results/${TASK_ID}/post-process.defer-count`)).toBe('1');
+
+    const countSync = await fixture('e03-count-sync', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failCountSyncs = 1;
+      return fs;
+    } });
+    const runSync = await countSync.owner.beginProcessing(taskFor(), 'digest');
+    if (runSync.kind !== 'run') throw new Error('expected run');
+    expect(await countSync.owner.finishProcessingDefer(TASK_ID, runSync.token, 'retry')).toMatchObject({ kind: 'held' });
+    await countSync.owner.retryPendingCompletions();
+    expect(await countSync.fs.read(`tasks/queues/results/${TASK_ID}/post-process.defer-count`)).toBe('1');
+
+    const exitSync = await fixture('e03-exit-sync', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failDeferFileSyncs = 1;
+      return fs;
+    } });
+    const runExit = await exitSync.owner.beginProcessing(taskFor(), 'digest');
+    if (runExit.kind !== 'run') throw new Error('expected run');
+    expect(await exitSync.owner.finishProcessingDefer(TASK_ID, runExit.token, 'retry')).toMatchObject({ kind: 'held' });
+    await exitSync.owner.retryPendingCompletions();
+    expect(await exitSync.fs.read(`tasks/queues/results/${TASK_ID}/post-process.defer-count`)).toBe('1');
+    const names = await exitSync.fs.list(`tasks/queues/results/${TASK_ID}/post-processing`, { includeDirs: false });
+    expect(names.filter(entry => entry.name.endsWith('.defer.json'))).toHaveLength(1);
+
+    const maxed = await fixture('e03-max');
+    let token = '';
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const admission = await maxed.owner.beginProcessing(taskFor(), 'digest');
+      if (admission.kind !== 'run') throw new Error(`expected run ${attempt}`);
+      token = admission.token;
+      const disposition = await maxed.owner.finishProcessingDefer(TASK_ID, token, 'retry');
+      expect(disposition).toMatchObject({ count: attempt, kind: attempt === 3 ? 'exhausted' : 'retry' });
+    }
+    expect(await maxed.owner.finishProcessingDefer(TASK_ID, token, 'retry')).toMatchObject({ kind: 'exhausted', count: 3 });
+  });
+
+  it('E04: failure record write failure keeps the structured error observable and retryable', async () => {
+    const f = await fixture('e04', {
+      fs: root => {
+        const fs = new ProcessingFaultFs({ baseDir: root });
+        fs.failFailureWrites = 1;
+        return fs;
+      },
+      processor: async () => {
+        const error = Object.assign(new Error('processor exploded'), { code: 'E_PROCESSOR' });
+        error.cause = new Error('root cause');
+        throw error;
+      },
+    });
+    expect(await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now())).toMatchObject({ kind: 'held' });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+    expect(f.owner.observe().unsafe.some(entry => entry.startsWith(`exit:${TASK_ID}:`))).toBe(true);
+    await f.owner.retryPendingCompletions();
+    const failurePath = `tasks/queues/results/${TASK_ID}/post-processing`;
+    const entries = await f.fs.list(failurePath, { includeDirs: false });
+    const failureName = entries.find(entry => entry.name.endsWith('.failure.json'))!.name;
+    const document = JSON.parse(await f.fs.read(`${failurePath}/${failureName}`)) as { error: Record<string, unknown> };
+    expect(document.error).toMatchObject({
+      name: 'Error', message: 'processor exploded', code: 'E_PROCESSOR', cause: { message: 'root cause' },
+    });
+    const fresh = await ownerFor(f.root, f.fs, f.processor);
+    expect(await fresh.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({ kind: 'held', reason: 'post_process_failed' });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+  });
+
+  it('E05: an expired token cannot submit or block the current run', async () => {
+    const f = await fixture('e05');
+    const first = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (first.kind !== 'run') throw new Error('expected first run');
+    expect(await f.owner.finishProcessingDefer(TASK_ID, first.token, 'retry')).toMatchObject({ kind: 'retry' });
+    const current = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (current.kind !== 'run') throw new Error('expected current run');
+
+    const stale = await f.owner.completeProcessing(taskFor(), first.token,
+      { content: 'stale result', isError: false }, OPTIONS);
+    expect(stale.kind).not.toBe('committed');
+    const accepted = await f.owner.completeProcessing(taskFor(), current.token,
+      { content: 'current result', isError: false }, OPTIONS);
+    expect(accepted.kind).toBe('committed');
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      result: { content: 'current result' }, terminal: 'done', disposition: 'returned',
+    });
   });
 
   it('R2B-08: a blocked processor does not serialize cancellation or another task', async () => {
