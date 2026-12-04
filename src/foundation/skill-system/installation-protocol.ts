@@ -249,9 +249,11 @@ export function intentTargetViews(
   unknownTargetId?: string,
 ): SkillInstallationTarget[] {
   return targets.map((t) => {
-    const recorded = intent.targets.find((x) => x.id === t.id);
+    const recorded = intent.targets.find((x) => resolveTargetRef(intent, targets, x.id) === t);
     const raw = recorded?.state;
-    const state: SkillInstallationTarget['state'] = t.id === unknownTargetId
+    const forcedUnknown = unknownTargetId !== undefined
+      && (t.id === unknownTargetId || recorded?.id === unknownTargetId);
+    const state: SkillInstallationTarget['state'] = forcedUnknown
       ? 'unknown'
       : raw === 'published'
         ? 'published'

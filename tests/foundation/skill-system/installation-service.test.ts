@@ -15,6 +15,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillInstallations,
@@ -340,11 +341,14 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     };
   }
 
-  function makeInstallations(factory: (baseDir: string) => FileSystem = defaultFactory) {
+  function makeInstallations(
+    factory: (baseDir: string) => FileSystem = defaultFactory,
+    audit: AuditLog = makeAudit().audit,
+  ) {
     const p = paths();
     return createSkillInstallations({
       fsFactory: factory,
-      audit: makeAudit().audit,
+      audit,
       localSkillsDirectory: p.localSkillsDirectory,
       localInstallationDirectory: p.localInstallationDirectory,
       versions: {
@@ -477,6 +481,54 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
     expect(fs.existsSync(p.bobClaim)).toBe(false);
     expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+  });
+
+  it('J05 legacy single-target alias recovery reports published in result and COMPLETED', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-j05-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const { intent, payload } = await failingProofInstall();
+    expect(intent.sourceVersion).toBe(v1);
+    killHolder(p.bobClaim);
+    for (const name of fs.readdirSync(p.bobSkills).filter((n) => n.startsWith('.skill-srcsnap-'))) {
+      fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
+    }
+
+    // 只改记录目标别名为历史单目标 id；执行侧 resolver 仍按位置兼容。
+    const before = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    before.targets[0].id = 'claw';
+    fs.writeFileSync(p.bobClaim, JSON.stringify(before, null, 2));
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+    const audit = createAuditWriter(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
+    const result = await makeInstallations(defaultFactory, audit).installPublished({
+      name: 'myskill',
+      targetSkillsDirectory: p.bobSkills,
+    });
+
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(result.operationId).toBe(before.id);
+    expect(result.sourceVersion).toBe(v1);
+    expect(result.targets[0]?.state).toBe('published');
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+    expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+
+    const completed = fs.readFileSync(path.join(tmpDir, 'audit.tsv'), 'utf-8')
+      .split('\n').filter(Boolean).map((line) => line.split('\t'))
+      .filter((cols) => cols[2] === 'skill_install_completed'
+        && cols.includes(`operation_id=${before.id}`)).at(-1);
+    expect(completed).toBeDefined();
+    const payloadColumn = completed?.find((col) => col.startsWith('payload='));
+    expect(payloadColumn).toBeDefined();
+    expect(JSON.parse(payloadColumn!.slice('payload='.length)).targets)
+      .toMatchObject([{ state: 'published' }]);
   });
 
   it('H02 fixed-version recovery exports only the recorded v1 when latest query fails', async () => {
