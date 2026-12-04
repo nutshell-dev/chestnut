@@ -21,10 +21,23 @@ function formatErrWithDepth(err: unknown, depth: number): string {
     const code = (err as NodeJS.ErrnoException).code;
     const head = err.message || err.name || 'Error';
     const prefix = code ? `[${code}] ${head}` : head;
-    if (err.cause !== undefined) {
-      return `${prefix} -> caused by: ${formatErrWithDepth(err.cause, depth + 1)}`;
+    let projection = prefix;
+    if (err instanceof AggregateError) {
+      if (typeof prefix !== 'string') {
+        throw new TypeError('formatErr produced a non-string projection', { cause: prefix });
+      }
+      const members: unknown = err.errors;
+      if (!Array.isArray(members)) {
+        throw new TypeError('AggregateError.errors is not an array', { cause: members });
+      }
+      const details = Array.from({ length: members.length }, (_, index) =>
+        `${index}: ${formatErrAtDepth(members[index], depth + 1)}`);
+      projection = `${prefix} -> errors: [${details.join('; ')}]`;
     }
-    return prefix;
+    if (err.cause !== undefined) {
+      return `${projection} -> caused by: ${formatErrWithDepth(err.cause, depth + 1)}`;
+    }
+    return projection;
   }
   if (err === null || err === undefined) return String(err);
   const t = typeof err;
@@ -48,9 +61,9 @@ function inspectFormattingEvidence(value: unknown, depth = 0): string {
   }
 }
 
-export function formatErr(err: unknown): string {
+function formatErrAtDepth(err: unknown, depth: number): string {
   try {
-    const result: unknown = formatErrWithDepth(err, 0);
+    const result: unknown = formatErrWithDepth(err, depth);
     if (typeof result !== 'string') {
       throw new TypeError('formatErr produced a non-string projection', { cause: result });
     }
@@ -59,4 +72,8 @@ export function formatErr(err: unknown): string {
     // silent: not a silent fallback — the formatting failure is projected into the returned diagnostic string.
     return `[formatErr failed: ${inspectFormattingEvidence(formatFailure)}; input: ${inspectFormattingEvidence(err)}]`;
   }
+}
+
+export function formatErr(err: unknown): string {
+  return formatErrAtDepth(err, 0);
 }
