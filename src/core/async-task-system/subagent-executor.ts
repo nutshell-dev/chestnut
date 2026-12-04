@@ -67,7 +67,7 @@ export type UnifiedCompletionAdmission =
  * 执行引用归注入的 TaskExecutionPort；交付归 DeliverySink；
  * 本接口只留 ATS 自有的持久化/处理器/生命周期能力。
  */
-interface ExecuteSubAgentTaskDepsBase {
+interface ExecuteSubAgentTaskDeps {
   fs: FileSystem;
   auditWriter: AuditLog;
   parentStreamLog?: StreamLog;
@@ -90,7 +90,7 @@ interface ExecuteSubAgentTaskDepsBase {
   onWaitScheduled?: (fact: LLMWaitFact) => void;
 }
 
-type ExecuteSubAgentTaskDeps = ExecuteSubAgentTaskDepsBase & UnifiedCompletionAdmission;
+type AdmittedExecuteSubAgentTaskDeps = ExecuteSubAgentTaskDeps & UnifiedCompletionAdmission;
 
 /**
  * phase 1863 (AT-D14)：defer 来源可分辨——
@@ -738,7 +738,7 @@ export async function consumeObservedTaskOutcome(
 export async function executeSubAgentTask(
   task: SubAgentTask,
   signal: AbortSignal,
-  deps: ExecuteSubAgentTaskDeps,
+  deps: AdmittedExecuteSubAgentTaskDeps,
 ): Promise<void> {
   const { fs, auditWriter, parentStreamLog, postProcessors, moveTaskToDone, moveTaskToFailed } = deps;
   const taskStartTime = Date.now();
