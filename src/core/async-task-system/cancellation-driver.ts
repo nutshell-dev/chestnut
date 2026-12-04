@@ -79,6 +79,7 @@ export interface CancellationDriverObservation {
 interface TaskSchedule {
   readonly taskId: string;
   attempt: number;
+  action?: 'read_evidence' | 'advance_round';
   timer?: ReturnType<typeof setTimeout>;
   running: boolean;
   nextAt?: number;
@@ -233,7 +234,7 @@ export class CancellationDriver {
         latest = await readLatestCancellationObservation(this.deps.fs, taskId);
       } catch (error) {
         this.auditFailure('cancellation_deadline_restore', error, taskId);
-        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS);
+        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS, 'read_evidence');
         return;
       }
       if (latest.kind === 'ok') {
@@ -247,7 +248,7 @@ export class CancellationDriver {
               ?? Math.min(remaining, CANCELLATION_RECHECK_CAP_MS);
             const delay = Math.min(savedDelay, remaining, CANCELLATION_RECHECK_CAP_MS);
             schedule.nextAt = this.now() + delay;
-            this.arm(schedule, delay);
+            this.arm(schedule, delay, 'advance_round');
             return;
           }
         } else {
@@ -257,17 +258,17 @@ export class CancellationDriver {
           const delay = Math.min(Math.max(0, savedNext - this.now()), CANCELLATION_RECHECK_CAP_MS);
           schedule.attempt = Math.max(schedule.attempt, 6);
           schedule.nextAt = this.now() + delay;
-          this.arm(schedule, delay);
+          this.arm(schedule, delay, 'advance_round');
           return;
         }
       }
       if (latest.kind === 'unknown') {
         // Unreadable/conflicting evidence authorizes only a later re-read; it
         // must never trigger an external request.
-        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS);
+        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS, 'read_evidence');
         return;
       }
-      this.arm(schedule, 0);
+      this.arm(schedule, 0, 'advance_round');
     } finally {
       schedule.initializing = false;
     }
@@ -321,22 +322,69 @@ export class CancellationDriver {
     return created;
   }
 
-  private arm(schedule: TaskSchedule, delayMs: number): void {
+  private arm(schedule: TaskSchedule, delayMs: number, action: 'read_evidence' | 'advance_round' = 'advance_round'): void {
     if (this.stopped) return;
     if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+    schedule.action = action;
     schedule.nextAt = schedule.nextAt ?? this.now() + delayMs;
     schedule.dueMonoMs = this.monotonicNow() + delayMs;
     const timer = setTimeout(() => {
       schedule.timer = undefined;
       const remaining = (schedule.dueMonoMs ?? 0) - this.monotonicNow();
       if (remaining > 0) {
-        this.arm(schedule, remaining);
+        this.arm(schedule, remaining, action);
+        return;
+      }
+      if (action === 'read_evidence') {
+        void this.readEvidence(schedule);
         return;
       }
       void this.run(schedule);
     }, Math.max(0, delayMs));
     timer.unref?.();
     schedule.timer = timer;
+  }
+
+  private async readEvidence(schedule: TaskSchedule): Promise<void> {
+    if (this.stopped || schedule.running) return;
+    schedule.running = true;
+    const operation = async (): Promise<void> => {
+      try {
+        const latest = await readLatestCancellationObservation(this.deps.fs, schedule.taskId);
+        if (latest.kind === 'ok') {
+          this.observationSequence.set(schedule.taskId, latest.record.sequence ?? 0);
+          schedule.attempt = latest.record.retryOrdinal ?? schedule.attempt;
+          const nextAt = latest.record.nextAtMs;
+          const remaining = nextAt !== undefined ? Math.max(0, nextAt - this.now()) : 0;
+          schedule.action = 'advance_round';
+          schedule.nextAt = this.now() + remaining;
+          this.arm(schedule, remaining, 'advance_round');
+          return;
+        }
+        if (latest.kind === 'absent') {
+          schedule.action = 'advance_round';
+          this.arm(schedule, 0, 'advance_round');
+          return;
+        }
+        this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
+      } catch (error) {
+        this.auditFailure('cancellation_read_evidence', error, schedule.taskId);
+        this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
+      }
+    };
+    const held = this.deps.hold !== undefined
+      ? this.deps.hold(schedule.taskId, operation)
+      : operation();
+    const tracked = held.catch(error => {
+      this.auditFailure('cancellation_read_evidence', error, schedule.taskId);
+    });
+    this.active.set(schedule.taskId, tracked);
+    try {
+      await tracked;
+    } finally {
+      if (this.active.get(schedule.taskId) === tracked) this.active.delete(schedule.taskId);
+      schedule.running = false;
+    }
   }
 
   private async run(schedule: TaskSchedule): Promise<void> {
@@ -596,6 +644,7 @@ export class CancellationDriver {
       return;
     }
     const authority = await readTaskCompletionRecord(this.deps.fs, taskId);
+    if (this.stopped) return;
     if (authority !== undefined) {
       // Completion already owns the terminal move; cancellation must not race it.
       this.schedules.delete(taskId);
@@ -603,6 +652,7 @@ export class CancellationDriver {
     }
 
     const existingTarget = await readCancelTarget(this.deps.fs, taskId);
+    if (this.stopped) return;
     const requestId = existingTarget.kind === 'ok' ? existingTarget.target.requestId : newUuid();
     const resolved = await resolveCancellationTarget({
       fs: this.deps.fs,
@@ -650,6 +700,7 @@ export class CancellationDriver {
       return;
     }
     const target = persisted.target;
+    if (this.stopped) return;
 
     // Persist the conservative requesting deadline before the side-effecting
     // owner call. A crash after this point must wait the saved 60s window.
@@ -664,6 +715,7 @@ export class CancellationDriver {
       return;
     }
 
+    if (this.stopped) return;
     let observation: TaskStopObservation;
     try {
       observation = await this.deps.execution.requestStop({
@@ -682,6 +734,20 @@ export class CancellationDriver {
       return;
     }
 
+    if (this.stopped) {
+      // The returned fact is still owned: save it without issuing a new query
+      // or consuming a processor/completion.
+      const state = observation.kind === 'settled' ? 'settled'
+        : observation.kind === 'blocked' ? 'blocked'
+          : observation.kind === 'requested' ? 'requested'
+            : observation.kind === 'applied' ? 'applied' : 'unknown';
+      await this.persistObservation(schedule, this.record(taskId, state,
+        this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+          requestId: target.requestId, attemptId: target.identity.attemptId,
+          reason: 'stopped_with_returned_observation', evidence: this.safeObservation(observation),
+        }));
+      return;
+    }
     const consumption = await this.consumeObservation(task, target.requestId, target.identity, observation, schedule);
     if (consumption === 'done') {
       this.schedules.delete(taskId);
@@ -690,13 +756,13 @@ export class CancellationDriver {
     if (consumption === 'retry') {
       schedule.attempt += 1;
       const delay = schedule.nextAt !== undefined ? Math.max(0, schedule.nextAt - this.now()) : 0;
-      this.arm(schedule, delay);
+      this.arm(schedule, delay, 'advance_round');
     }
   }
 
   private async scheduleNextError(schedule: TaskSchedule): Promise<void> {
     schedule.nextAt = this.now() + CANCELLATION_ERROR_RECHECK_MS;
-    this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS);
+    this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
   }
 
   private async queryToObservation(requestId: string, identity: TaskStopObservation['identity']): Promise<TaskStopObservation> {
