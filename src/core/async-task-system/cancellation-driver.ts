@@ -143,6 +143,7 @@ export class CancellationDriver {
   private scanInFlight?: Promise<void>;
   private readonly failures = new Map<string, { readonly context: string; readonly error: unknown; readonly taskId?: string; readonly auditError?: unknown; readonly atMs: number }>();
   private readonly failureStore: CancellationFailureStore;
+  private failureRetryTimer?: ReturnType<typeof setTimeout>;
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
@@ -288,6 +289,10 @@ export class CancellationDriver {
       clearInterval(this.scanTimer);
       this.scanTimer = undefined;
     }
+    if (this.failureRetryTimer !== undefined) {
+      clearTimeout(this.failureRetryTimer);
+      this.failureRetryTimer = undefined;
+    }
     for (const schedule of this.schedules.values()) {
       if (schedule.timer !== undefined) {
         clearTimeout(schedule.timer);
@@ -316,6 +321,8 @@ export class CancellationDriver {
     }
     this.schedules.clear();
     this.observationSequence.clear();
+    if (this.failureRetryTimer !== undefined) clearTimeout(this.failureRetryTimer);
+    this.failureRetryTimer = undefined;
     this.stopped = false;
     this.initialized = false;
     this.initializePromise = undefined;
@@ -480,10 +487,32 @@ export class CancellationDriver {
       if (entry?.auditError !== undefined) {
         this.failures.set(key, { ...this.failures.get(key)!, auditError: entry.auditError });
       }
+      if (this.failureStore.observe().unsafe.length > 0) this.scheduleFailureRetry();
     }).catch((flushError: unknown) => {
       // silent: the store retains the raw failure; the driver mirrors the cause.
       this.failures.set(key, { ...this.failures.get(key)!, auditError: flushError });
+      this.scheduleFailureRetry();
     });
+  }
+
+  private scheduleFailureRetry(): void {
+    if (this.stopped || this.failureRetryTimer !== undefined) return;
+    this.failureRetryTimer = setTimeout(() => {
+      this.failureRetryTimer = undefined;
+      void this.failureStore.flush().then(() => {
+        if (this.failureStore.observe().unsafe.length > 0) this.scheduleFailureRetry();
+      }).catch((error: unknown) => {
+        // silent: raw facts stay owned; retry remains scheduled.
+        this.auditFailureStoreRetry(error);
+        this.scheduleFailureRetry();
+      });
+    }, CANCELLATION_ERROR_RECHECK_MS);
+    this.failureRetryTimer.unref?.();
+  }
+
+  private auditFailureStoreRetry(error: unknown): void {
+    const key = 'failure_store_retry:-';
+    this.failures.set(key, { context: 'failure_store_retry', error, atMs: this.now() });
   }
 
   /** Private fixed entry used by system for direct cancellation failures. */
@@ -834,6 +863,8 @@ export class CancellationDriver {
       queried = await this.queryToObservation(requestId, observation.identity);
       evidence.queryObservation = this.safeObservation(queried);
       if (this.stopped) {
+        // The query result is now a returned fact; persist it and stop before
+        // any completion/processor consumption or next query.
         const state = queried.kind === 'settled' ? 'settled'
           : queried.kind === 'applied' ? 'applied'
             : queried.kind === 'blocked' ? 'blocked'
