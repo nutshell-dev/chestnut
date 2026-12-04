@@ -833,6 +833,18 @@ export class CancellationDriver {
       // erases a failed request confirmation, and a query failure never promotes it.
       queried = await this.queryToObservation(requestId, observation.identity);
       evidence.queryObservation = this.safeObservation(queried);
+      if (this.stopped) {
+        const state = queried.kind === 'settled' ? 'settled'
+          : queried.kind === 'applied' ? 'applied'
+            : queried.kind === 'blocked' ? 'blocked'
+              : queried.kind === 'requested' ? 'requested' : 'unknown';
+        await this.persistObservation(schedule, this.record(taskId, state,
+          this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+            requestId, attemptId, reason: 'stopped_with_query_result', evidence,
+          }));
+        this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
+        return 'retry';
+      }
     }
 
     if (observation.kind === 'settled') {
@@ -847,6 +859,10 @@ export class CancellationDriver {
         requestId, attemptId, evidence,
       }))) {
         await this.scheduleNextError(schedule);
+        return 'retry';
+      }
+      if (this.stopped) {
+        this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
         return 'retry';
       }
       const consumed = await this.consumeOutcome(task, observation.outcome, attemptId);
@@ -892,9 +908,16 @@ export class CancellationDriver {
     }
 
     if (effective.kind === 'settled' && effective.durability?.durable === true) {
-      await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
+      if (!await this.persistObservation(schedule, this.record(taskId, 'settled', undefined, {
         requestId, attemptId, evidence,
-      }));
+      }))) {
+        await this.scheduleNextError(schedule);
+        return 'retry';
+      }
+      if (this.stopped) {
+        this.arm(schedule, CANCELLATION_ERROR_RECHECK_MS, 'read_evidence');
+        return 'retry';
+      }
       const consumed = await this.consumeOutcome(task, effective.outcome, attemptId);
       if (consumed === 'held') {
         await this.persistObservation(schedule, this.record(taskId, 'settled', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
