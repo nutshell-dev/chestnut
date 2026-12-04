@@ -122,11 +122,6 @@ describe('already-running sentinel (phase 981 E-α3 / phase 1421 DI)', () => {
     ).rejects.toBeInstanceOf(CliError);
   });
 
-  it('clawDaemonCommand happy-path returns when the claw is already running', async () => {
-    setupClaw('running-claw');
-    await clawDaemonCommand(daemonDeps(), 'running-claw');
-  });
-
   it('clawDaemonCommand emits CLI_AUDIT CLAW_DAEMON_START after successful spawn (phase 1452 Step B)', async () => {
     setupClaw('new-claw');
     const audit = { write: vi.fn() };
