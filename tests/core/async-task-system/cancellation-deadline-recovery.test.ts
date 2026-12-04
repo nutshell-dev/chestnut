@@ -202,6 +202,32 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     });
   });
 
+  it('T3-01: requesting and result phases keep separate fixed facts', async () => {
+    const root = await createTrackedTempDir('cancellation-t3-phase-');
+    roots.push(root);
+    const fs = new NodeFileSystem({ baseDir: root });
+    await activateQueueProtocol(fs, 3);
+    const directory = cancellationAttemptsDir(TASK_ID);
+    const base = {
+      schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      requestId: 'req-t3', attemptId: 'attempt-t3', state: 'unknown' as const,
+      observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+      retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS,
+    };
+    const requesting = { ...base, sequence: 1, stage: 'requesting', reason: 'stop_request_inflight' };
+    const result = { ...base, sequence: 2, stage: 'result', state: 'requested' as const, retryOrdinal: 1 };
+    const first = await publishCancellationObservation(fs, requesting);
+    const second = await publishCancellationObservation(fs, result);
+    expect(first.kind).toBe('confirmed');
+    expect(second.kind).toBe('confirmed');
+    const read = await readLatestCancellationObservation(fs, TASK_ID);
+    expect(read).toMatchObject({ kind: 'ok' });
+    if (read.kind !== 'ok') throw new Error('expected ok');
+    expect(read.record).toMatchObject({ sequence: 2, stage: 'result', retryOrdinal: 1 });
+    const entries = await fs.list(directory, { includeDirs: false });
+    expect(entries.filter(entry => entry.name.endsWith('.json'))).toHaveLength(2);
+  });
+
   it('F02: a visible but unconfirmed observation retries the same path and bytes', async () => {
     const root = await createTrackedTempDir('cancellation-f02-');
     roots.push(root);
