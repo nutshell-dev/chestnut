@@ -302,6 +302,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      linkExclusiveSync: vi.fn(),
     } as unknown as FileSystem;
   }
 
@@ -431,6 +432,7 @@ describe('phase885.test.ts', () => {
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      linkExclusiveSync: vi.fn(),
     } as unknown as FileSystem;
   }
 
@@ -732,6 +734,7 @@ describe('phase905.test.ts', () => {
       move: vi.fn().mockResolvedValue(undefined),
       delete: vi.fn().mockResolvedValue(undefined),
       writeAtomic: vi.fn().mockResolvedValue({ kind: 'durable' }),
+      linkExclusiveSync: vi.fn(),
     } as unknown as FileSystem;
   }
 

@@ -51,6 +51,9 @@ describe('pending queue overflow motion notify', () => {
     fs.mkdirSync(path.join(baseDir, 'sync'), { recursive: true });
     fs.mkdirSync(path.join(baseDir, 'subagents'), { recursive: true });
     fs.mkdirSync(path.join(baseDir, 'inbox', 'pending'), { recursive: true });
+    // Model a store already initialized by the daemon: the durable root marker
+    // exists before this process starts, so unit tests need no live initialize.
+    fs.writeFileSync(path.join(baseDir, 'tasks', 'queues', 'protocol.json'), JSON.stringify({ version: 3 }));
   });
 
   afterEach(() => {
@@ -261,6 +264,9 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
     fs.mkdirSync(path.join(baseDir, 'sync'), { recursive: true });
     fs.mkdirSync(path.join(baseDir, 'subagents'), { recursive: true });
     fs.mkdirSync(path.join(baseDir, 'inbox', 'pending'), { recursive: true });
+    // Already-initialized store marker; avoids starting live dispatch/watchers in
+    // these single-threaded overflow unit tests.
+    fs.writeFileSync(path.join(baseDir, 'tasks', 'queues', 'protocol.json'), JSON.stringify({ version: 3 }));
     return baseDir;
   }
 

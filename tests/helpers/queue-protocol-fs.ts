@@ -1,10 +1,10 @@
 /**
  * Test double adapter for the R1 queue-protocol admission.
  *
- * Partial FileSystem fakes predate the v2 root marker and often omit `read`,
+ * Partial FileSystem fakes predate the root marker and often omit `read`,
  * `syncSync` or return non-durable write receipts. Production requires both the
  * marker and a durable receipt, so this adapter exposes an already-activated
- * `{version:2}` protocol without changing the fake's task/file behaviour.
+ * `{version:3}` protocol without changing the fake's task/file behaviour.
  *
  * It never bypasses a test's task-write failure: only the protocol path is
  * answered here. `stubMissingWriteAtomic` is for cancel/move-race fakes that do
@@ -23,7 +23,7 @@ export function withQueueProtocol<T extends object>(
     get(obj, prop) {
       if (prop === 'read') {
         return async (path: string) => {
-          if (path === 'tasks/queues/protocol.json') return JSON.stringify({ version: 2 });
+          if (path === 'tasks/queues/protocol.json') return JSON.stringify({ version: 3 });
           const read = (obj as unknown as { read?: (p: string) => Promise<string> }).read;
           if (read === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
           return read.call(obj, path);

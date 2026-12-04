@@ -124,6 +124,14 @@ function makeInMemoryFs(seed: Record<string, string> = {}): FileSystem {
       updateList(dir);
       return Promise.resolve({ kind: 'durable' });
     }),
+    linkExclusiveSync: vi.fn((from: string, to: string) => {
+      if (fileMap.has(to)) throw Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+      const content = fileMap.get(from);
+      if (content === undefined) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      fileMap.set(to, content);
+      const dir = to.slice(0, to.lastIndexOf('/'));
+      updateList(dir);
+    }),
     syncSync: vi.fn(),
   } as unknown as FileSystem;
 }

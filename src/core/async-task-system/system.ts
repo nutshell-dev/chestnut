@@ -2179,8 +2179,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       {
         const receipt = await this.mutationQueue.run(fullId, async () => {
           if (await hasCompletionArtifact(this.fs, fullId) || await readCancelIntent(this.fs, fullId)) return undefined;
-          return this.completionOwner.completeLocked(task, overflowResult(pendingCount, this.pendingQueueMax),
-            { terminal: 'failed', disposition: 'rejected', delivery: task.deliveryMode ?? 'inbox' });
+          // The completion input is the authoritative persisted task, not a
+          // caller's partial in-memory view of it.
+          const authoritative = await this._loadTaskFromFile(`${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`) ?? task;
+          return this.completionOwner.completeLocked(authoritative, overflowResult(pendingCount, this.pendingQueueMax),
+            { terminal: 'failed', disposition: 'rejected', delivery: authoritative.deliveryMode ?? 'inbox' });
         });
         if (receipt === undefined) return;
         if (receipt.kind !== 'committed') {
@@ -2818,9 +2821,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   private async _cancelDetailedHeld(taskId: TaskId): Promise<CancelOutcome> {
-    // Cancellation may persist intent/target/observations and may abort an active
-    // execution. Confirm writer admission before either kind of side effect.
-    await requireConfirmedQueueProtocol(this.fs);
     const fullId = this._resolveFullTaskId(taskId);
     if (!fullId) {
       const violationMsg = `Task ${taskId} not found in ShortIdIndex (race / caller bug)`;
@@ -2838,6 +2838,11 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     const admission = await this.mutationQueue.run(fullId, async (): Promise<
       { state: TaskState } | { outcome: CancelOutcome } | undefined
     > => {
+      // Cancellation may persist intent/target/observations and may abort an
+      // active execution. Enter the per-task queue before any await so a racing
+      // dispatch cannot slip past the cancellation decision, then confirm writer
+      // admission before the first side effect.
+      await requireConfirmedQueueProtocol(this.fs);
       const authority = await readTaskCompletionRecord(this.fs, fullId);
       if (authority) {
         const terminalDir = authority.terminal === 'done' ? TASKS_QUEUES_DONE_DIR : TASKS_QUEUES_FAILED_DIR;

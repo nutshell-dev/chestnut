@@ -62,6 +62,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         ensureDir: vi.fn().mockResolvedValue(undefined),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
+        linkExclusiveSync: vi.fn(),
+        delete: vi.fn().mockResolvedValue(undefined),
       } as unknown as FileSystem;
 
       auditEvents = [];
@@ -296,6 +298,8 @@ describe('phase 556: race + dead-letter cluster fix', () => {
         syncSync: vi.fn(),
         list: vi.fn().mockResolvedValue([]),
         resolve: vi.fn((p: string) => `/abs/${p}`),
+        linkExclusiveSync: vi.fn(),
+        delete: vi.fn().mockResolvedValue(undefined),
       } as unknown as FileSystem;
 
       auditEvents = [];
