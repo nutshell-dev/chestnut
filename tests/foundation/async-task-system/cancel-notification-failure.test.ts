@@ -192,6 +192,20 @@ describe('phase 1790: cancelDetailed typed CancelOutcome', () => {
     expect(auditEvents.filter(e => e[0] === TASK_AUDIT_EVENTS.CANCELLED)).toHaveLength(1);
   });
 
+  it('R5-02: exclusive link copies immutable bytes, rejects missing targets and preserves the destination', async () => {
+    await fs.writeAtomic('tasks/queues/results/link-source', 'immutable');
+    expect(() => fs.linkExclusiveSync('tasks/queues/results/missing', 'tasks/queues/results/target')).toThrow(
+      expect.objectContaining({ code: 'ENOENT' }),
+    );
+    fs.linkExclusiveSync('tasks/queues/results/link-source', 'tasks/queues/results/target');
+    expect(await fs.read('tasks/queues/results/target')).toBe('immutable');
+    expect(() => fs.linkExclusiveSync('tasks/queues/results/link-source', 'tasks/queues/results/target')).toThrow(
+      expect.objectContaining({ code: 'EEXIST' }),
+    );
+    await fs.delete('tasks/queues/results/link-source');
+    expect(await fs.read('tasks/queues/results/target')).toBe('immutable');
+  });
+
   it('not_found: running/pending 均无 → typed not_found（INVARIANT_VIOLATION audit 保留）', async () => {
     await system.initialize();
 
