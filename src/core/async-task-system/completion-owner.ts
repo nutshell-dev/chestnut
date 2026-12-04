@@ -1,7 +1,7 @@
 /** ATS owns completion submission, recoverable pending work and packet publication. */
 import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
+import { formatErr, newUuid, sha256Hex } from '../../foundation/node-utils/index.js';
 import {
   buildRecord,
   createTaskCompletionCommitter,
@@ -30,6 +30,7 @@ import {
 import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
 import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
+import { readPostProcessInput, writePostProcessInput } from './post-process-input-store.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
@@ -65,6 +66,11 @@ export type DeferDisposition =
   | { readonly kind: 'held'; readonly reason: string };
 
 export interface CompletionProcessingPort {
+  /** Confirm the source input and publish the started record under one task lock. */
+  prepareAndBeginProcessing(
+    task: AnyTask,
+    source: { readonly content: string; readonly sourceIsError: boolean },
+  ): Promise<ProcessingAdmission>;
   beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission>;
   finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition>;
   finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void>;
@@ -1010,7 +1016,50 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
 
   async function beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
     try {
-      return await mutationQueue.run(String(task.id), () => beginProcessingLocked(task, sourceDigest));
+      return await mutationQueue.run(String(task.id), async () => {
+        // The legacy entry may not bypass input confirmation: a started record
+        // authorizes handler execution only when the exact input is visible and
+        // confirmed. Production uses prepareAndBeginProcessing for digesting.
+        const input = await readPostProcessInput(fs, `${TASKS_QUEUES_RESULTS_DIR}/${String(task.id)}`);
+        if (input === undefined) return { kind: 'held', reason: 'post_process_input_missing' };
+        return beginProcessingLocked(task, sourceDigest);
+      });
+    } catch (error) {
+      return { kind: 'held', reason: `post_process_admission_unconfirmed: ${formatErr(error)}`, error };
+    }
+  }
+
+  async function prepareAndBeginProcessing(
+    task: AnyTask,
+    source: { readonly content: string; readonly sourceIsError: boolean },
+  ): Promise<ProcessingAdmission> {
+    const taskId = String(task.id);
+    const captured = { content: source.content, sourceIsError: source.sourceIsError };
+    try {
+      return await mutationQueue.run(taskId, async () => {
+        const ownership = await inspect(taskId);
+        if (ownership.kind === 'committed') return { kind: 'owned', state: 'committed' };
+        if (ownership.kind === 'pending') return { kind: 'owned', state: 'pending' };
+        if (ownership.kind === 'held') return { kind: 'held', reason: ownership.reason };
+        const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}`;
+        try {
+          await writePostProcessInput(fs, resultDir, captured.content, captured.sourceIsError);
+          const confirmed = await readPostProcessInput(fs, resultDir);
+          if (confirmed === undefined
+              || confirmed.content !== captured.content
+              || confirmed.source_is_error !== captured.sourceIsError) {
+            return { kind: 'held', reason: 'post_process_input_unconfirmed' };
+          }
+        } catch (error) {
+          return { kind: 'held', reason: `post_process_input_unconfirmed: ${formatErr(error)}`, error };
+        }
+        const digest = sha256Hex(JSON.stringify({
+          content: captured.content,
+          sourceIsError: captured.sourceIsError,
+          postProcessor: (task as { postProcessor?: string }).postProcessor ?? null,
+        }));
+        return beginProcessingLocked(task, digest);
+      });
     } catch (error) {
       return { kind: 'held', reason: `post_process_admission_unconfirmed: ${formatErr(error)}`, error };
     }
@@ -1174,6 +1223,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     },
     observe,
     inspect,
+    prepareAndBeginProcessing,
     beginProcessing,
     finishProcessingDefer,
     finishProcessingFailure,

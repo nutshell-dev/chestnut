@@ -6,6 +6,7 @@ import { createDeliveryDriver, type DeliveryDriver } from '../../../src/core/asy
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import { consumeObservedTaskOutcome, PostProcessorDeferredError } from '../../../src/core/async-task-system/subagent-executor.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
+import { POST_PROCESS_INPUT_FILE } from '../../../src/core/async-task-system/dirs.js';
 import type { RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import { makeFullTaskId, makeShortTaskId, type SubAgentTask, type TaskExecutionOutcome } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
@@ -26,8 +27,15 @@ class ProcessingFaultFs extends NodeFileSystem {
   failCountSyncs = 0;
   failDeferFileSyncs = 0;
   failFailureFileSyncs = 0;
+  failInputWrites = 0;
+  failInputFileSyncs = 0;
+  failInputParentSyncs = 0;
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (this.failInputWrites > 0 && recordPath.endsWith('/post-process-input.json')) {
+      this.failInputWrites -= 1;
+      throw new Error('injected input write failure');
+    }
     if (this.failCountWrites > 0 && recordPath.endsWith('post-process.defer-count')) {
       this.failCountWrites -= 1;
       throw new Error('injected defer count write failure');
@@ -67,6 +75,14 @@ class ProcessingFaultFs extends NodeFileSystem {
     if (this.failFailureFileSyncs > 0 && recordPath.endsWith('.failure.json')) {
       this.failFailureFileSyncs -= 1;
       throw new Error('injected failure file sync failure');
+    }
+    if (this.failInputFileSyncs > 0 && recordPath.endsWith('/post-process-input.json')) {
+      this.failInputFileSyncs -= 1;
+      throw new Error('injected input file sync failure');
+    }
+    if (this.failInputParentSyncs > 0 && recordPath === `tasks/queues/results/${TASK_ID}`) {
+      this.failInputParentSyncs -= 1;
+      throw new Error('injected input parent sync failure');
     }
     super.syncSync(recordPath);
   }
@@ -108,12 +124,17 @@ async function ownerFor(root: string, fs: ProcessingFaultFs, processor: (input: 
   return { root, fs, owner, driver, deps, audit };
 }
 
-async function fixture(tag: string, options: { fs?: (root: string) => ProcessingFaultFs; processor?: () => Promise<{ schema_version: 1; content: string; isError: boolean }> } = {}) {
+async function fixture(tag: string, options: { fs?: (root: string) => ProcessingFaultFs; processor?: () => Promise<{ schema_version: 1; content: string; isError: boolean }>; seedInput?: boolean } = {}) {
   const root = await createTrackedTempDir(`post-process-admission-${tag}-`);
   roots.push(root);
   const fs = options.fs?.(root) ?? new ProcessingFaultFs({ baseDir: root });
   await fs.ensureDir('tasks/queues/running');
   await fs.writeAtomic(`tasks/queues/running/${TASK_ID}.json`, JSON.stringify(taskFor()));
+  if (options.seedInput !== false) {
+    await fs.writeAtomic(`tasks/queues/results/${TASK_ID}/${POST_PROCESS_INPUT_FILE}`, JSON.stringify({
+      schema_version: 1, content: 'raw-output', source_is_error: false,
+    }));
+  }
   await activateQueueProtocol(fs, 3);
   const processor = vi.fn(options.processor ?? (async () => ({ schema_version: 1 as const, content: 'processed', isError: false })));
   const built = await ownerFor(root, fs, processor);
@@ -267,6 +288,72 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     // @ts-expect-error unified completion without the fixed processing owner must not compile
     const invalid: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit, unifiedCompletion: f.deps.unifiedCompletion };
     expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
+  });
+
+  it('R1-01: a cancel-intent read fault after the processor returns cannot strand the result', async () => {
+    let failCancelRead = false;
+    const f = await fixture('r1-01', { processor: async () => {
+      failCancelRead = true;
+      return { schema_version: 1 as const, content: 'interrupted-body', isError: false };
+    } });
+    const read = f.fs.read.bind(f.fs);
+    vi.spyOn(f.fs, 'read').mockImplementation(async (file: string) => {
+      if (failCancelRead && file.includes('cancel-intent')) {
+        throw Object.assign(new Error('injected cancel-intent EIO'), { code: 'EIO' });
+      }
+      return read(file);
+    });
+
+    const consumption = await consumeObservedTaskOutcome(taskFor(), {
+      ...OUTCOME, sourceKind: 'interrupted',
+    }, f.deps as never, Date.now());
+
+    expect(consumption).toMatchObject({ kind: 'committed', unifiedCommitted: true });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      terminal: 'done', disposition: 'returned', result: { content: 'interrupted-body' },
+    });
+  });
+
+  it('R1-02: input write/file/parent failures publish no started and never run the processor', async () => {
+    const faults = ['write', 'file', 'parent'] as const;
+    for (const fault of faults) {
+      const f = await fixture(`r1-02-${fault}`, { seedInput: false, fs: root => {
+        const fs = new ProcessingFaultFs({ baseDir: root });
+        if (fault === 'write') fs.failInputWrites = 1;
+        if (fault === 'file') fs.failInputFileSyncs = 1;
+        if (fault === 'parent') fs.failInputParentSyncs = 1;
+        return fs;
+      } });
+
+      const first = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+      expect(first, fault).toMatchObject({ kind: 'held' });
+      expect(f.processor, fault).not.toHaveBeenCalled();
+      const directory = `tasks/queues/results/${TASK_ID}/post-processing`;
+      expect(await f.fs.exists(directory), fault).toBe(false);
+
+      const second = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+      expect(second, fault).toMatchObject({ kind: 'committed' });
+      expect(f.processor, fault).toHaveBeenCalledTimes(1);
+      expect(await readTaskCompletionRecord(f.fs, TASK_ID), fault).toMatchObject({
+        result: { content: 'processed' }, terminal: 'done',
+      });
+    }
+  });
+
+  it('R1-03: a terminal processor failure is owned before an audit throw', async () => {
+    const f = await fixture('r1-03', {
+      processor: async () => { throw new PostProcessorDeferredError('processor missing', 'not_registered'); },
+    });
+    vi.spyOn(f.audit, 'write').mockImplementation(() => { throw new Error('injected audit failure'); });
+
+    const consumption = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+
+    expect(consumption).toMatchObject({ kind: 'terminal', outcome: 'failed', unifiedCommitted: true });
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      terminal: 'failed', disposition: 'execution_failed', result: { content: 'processor missing', is_error: true },
+    });
+    expect(f.processor).toHaveBeenCalledTimes(1);
   });
 
   it('E01: conflicting, malformed, unknown and orphan processing records hold before processor', async () => {
