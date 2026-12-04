@@ -13,7 +13,7 @@ import type { AuditLog } from '../../src/foundation/audit/index.js';
 import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
 import { createAsyncTaskSystem } from '../../src/core/async-task-system/system.js';
 import { makeTaskExecutionStub, makeTaskSystemDeps } from '../helpers/task-system.js';
-import { readQueueProtocol } from '../../src/core/async-task-system/queue-protocol.js';
+import { QUEUE_PROTOCOL_SUPPORTED_VERSION, readQueueProtocol } from '../../src/core/async-task-system/queue-protocol.js';
 
 function makeAudit(): AuditLog {
   return {
@@ -40,7 +40,7 @@ describe('Phase 2296 Step R1: ATS production wiring', () => {
     await cleanupTempDir(tmpDir);
   });
 
-  it('factory needs no injected DeliverySink/driver/terminal port and activates v2 on initialize', async () => {
+  it('factory needs no injected DeliverySink/driver/terminal port and activates v3 on initialize', async () => {
     const { deliverySink: _legacySink, ...deps } = makeTaskSystemDeps(undefined, nodeFs, clawDir);
     const system = createAsyncTaskSystem(clawDir, nodeFs, {
       auditWriter: makeAudit(),
@@ -49,7 +49,10 @@ describe('Phase 2296 Step R1: ATS production wiring', () => {
       execution: makeTaskExecutionStub(),
     });
     await system.initialize();
-    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 2, source: 'file' });
+    // v3 is the current supported activation version; update with the contract,
+    // never loosen this to "any version".
+    expect(QUEUE_PROTOCOL_SUPPORTED_VERSION).toBe(3);
+    expect(await readQueueProtocol(nodeFs)).toEqual({ version: 3, source: 'file' });
     const snapshot = (system as unknown as { deliveryDriver: { observe(): { stopped: boolean } } }).deliveryDriver.observe();
     expect(snapshot.stopped).toBe(false);
     await system.shutdown(5_000).catch(() => undefined);
