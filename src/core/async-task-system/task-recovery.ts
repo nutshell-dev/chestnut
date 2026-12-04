@@ -10,6 +10,7 @@ import {
   TASKS_QUEUES_FAILED_DIR,
   TASKS_QUEUES_RESULTS_DIR,
 } from './dirs.js';
+import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import { ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS } from './async-exec-wrapper.js';
 import {
   emitRecovered,
@@ -50,7 +51,6 @@ import {
   applyPostProcessor,
   recordProcessorDefer,
   PostProcessorDeferredError,
-  MAX_POST_PROCESSOR_DEFERS,
   readPostProcessInput,
   PostProcessInputRecordError,
 } from './subagent-executor.js';

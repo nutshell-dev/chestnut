@@ -68,3 +68,7 @@ export const DELIVERY_BACKOFF_CAP_MS = 60_000;
 export const DELIVERY_MAX_CONCURRENT_PACKETS = 3;
 /** Recheck interval for scan/begin/outcome/ack failures. */
 export const DELIVERY_ERROR_RECHECK_MS = 60_000;
+
+// ─── Phase 2307 Step E: processed-result retry policy ────────────────────────
+/** One initial run plus two bounded post-processor deferrals. */
+export const MAX_POST_PROCESSOR_DEFERS = 3;

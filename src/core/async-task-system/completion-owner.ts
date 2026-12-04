@@ -17,6 +17,7 @@ import {
   type CompletionSubmission,
 } from './completion-submission.js';
 import { requireConfirmedQueueProtocol } from './queue-protocol.js';
+import { confirmExistingRecordDurability } from './execution-durability.js';
 import {
   createProcessedResultStore,
   persistTaskCompletionCandidate,
@@ -28,6 +29,7 @@ import {
 } from './processed-result-store.js';
 import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
+import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
@@ -57,9 +59,14 @@ export type ProcessingAdmission =
   | { readonly kind: 'owned'; readonly state: 'running' | 'pending' | 'committed' }
   | { readonly kind: 'held'; readonly reason: string; readonly error?: unknown };
 
+export type DeferDisposition =
+  | { readonly kind: 'retry'; readonly count: number }
+  | { readonly kind: 'exhausted'; readonly count: number }
+  | { readonly kind: 'held'; readonly reason: string };
+
 export interface CompletionProcessingPort {
   beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission>;
-  finishProcessingDefer(taskId: string, token: string, reason: string): Promise<void>;
+  finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition>;
   finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void>;
   completeProcessing(
     task: AnyTask,
@@ -116,6 +123,16 @@ interface CapturedCompletion {
 
 interface PendingProjection {
   readonly record: TaskCompletionRecord;
+}
+
+interface PendingProcessingExit {
+  readonly taskId: string;
+  readonly token: string;
+  readonly kind: 'defer' | 'failure';
+  readonly name: string;
+  readonly document: Record<string, unknown>;
+  readonly countPath?: string;
+  readonly count?: number;
 }
 
 export interface TaskCompletionOwnerDeps {
@@ -197,6 +214,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   const projectionErrors = new Map<string, unknown>();
   const runningProcessing = new Map<string, string>();
   const failedProcessing = new Map<string, string>();
+  const processingMeta = new Map<string, { readonly sourceDigest: string; readonly processorName: string }>();
+  const pendingDeferCounts = new Map<string, number>();
+  const pendingExits = new Map<string, PendingProcessingExit>();
   const active = new Set<Promise<unknown>>();
   let processingStopped = false;
   let recoveryPending = false;
@@ -412,10 +432,19 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   async function confirmProcessing(captured: CapturedCompletion): Promise<CompletionCommitReceipt | undefined> {
     if (captured.processingToken === undefined || captured.processingConfirmed === true) return undefined;
     const records = await listProcessing(captured.id);
-    const started = records.started.find(record => record.token === captured.processingToken);
-    if (started === undefined) {
+    confirmProcessingRecords(records);
+    const latest = records.started.at(-1);
+    if (latest === undefined || latest.token !== captured.processingToken) {
       return pendingReceipt(captured,
-        new Error(`post-processing token ${captured.processingToken} has no started record for ${captured.id}`));
+        new Error(`post-processing token ${captured.processingToken} is not the current started record for ${captured.id}`));
+    }
+    if (records.failed.has(captured.processingToken)) {
+      return pendingReceipt(captured,
+        new Error(`post-processing token ${captured.processingToken} belongs to a failed run for ${captured.id}`));
+    }
+    if (latest.processorName !== undefined && latest.processorName !== processingProcessorName(captured.task)) {
+      return pendingReceipt(captured,
+        new Error(`post-processing processor identity changed for ${captured.id}`));
     }
     captured.processingConfirmed = true;
     return undefined;
@@ -428,6 +457,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     const tokenFailure = await confirmProcessing(captured);
     if (tokenFailure !== undefined) {
       captured.receipt = tokenFailure;
+      // A stale/foreign processing token is evidence, not the primary candidate:
+      // the current run must still be able to submit its own result.
+      if (pending.get(captured.id) === captured) pending.delete(captured.id);
       return tokenFailure;
     }
 
@@ -618,50 +650,135 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     recoveryPending = incomplete;
   }
 
-  async function listProcessing(taskId: string): Promise<{
-    readonly started: ReadonlyArray<{ token: string; sequence: number; sourceDigest: string; processorName?: string; path: string }>;
+  interface ProcessingStartedRecord {
+    readonly token: string;
+    readonly sequence: number;
+    readonly sourceDigest: string;
+    readonly processorName?: string;
+    readonly path: string;
+  }
+
+  interface ProcessingRecords {
+    readonly started: ReadonlyArray<ProcessingStartedRecord>;
     readonly deferred: ReadonlySet<string>;
+    readonly deferCounts: ReadonlyMap<string, number>;
     readonly failed: ReadonlySet<string>;
-  }> {
+    readonly paths: ReadonlyArray<string>;
+  }
+
+  function isSafePositiveInteger(value: unknown): value is number {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+  }
+
+  function requireProcessingString(value: unknown, field: string, recordPath: string): string {
+    if (typeof value !== 'string' || value.length === 0) {
+      throw new Error(`invalid post-processing record ${recordPath}: ${field}`);
+    }
+    return value;
+  }
+
+  async function listProcessing(taskId: string): Promise<ProcessingRecords> {
     const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-processing`;
     let entries;
     try {
       entries = await fs.list(directory, { includeDirs: false });
     } catch (error) {
-      if (isFileNotFound(error)) return { started: [], deferred: new Set(), failed: new Set() };
+      if (isFileNotFound(error)) return { started: [], deferred: new Set(), deferCounts: new Map(), failed: new Set(), paths: [] };
       throw error;
     }
-    const started: Array<{ token: string; sequence: number; sourceDigest: string; processorName?: string; path: string }> = [];
+    const started: ProcessingStartedRecord[] = [];
     const deferred = new Set<string>();
+    const deferCounts = new Map<string, number>();
     const failed = new Set<string>();
+    const sequenceSignatures = new Map<number, string>();
+    const tokenSequences = new Map<string, number>();
+    const paths: string[] = [];
     for (const entry of entries) {
       if (!entry.isFile || entry.name.startsWith('.') || !entry.name.endsWith('.json')) continue;
-      const value = JSON.parse(await fs.read(entry.path)) as Record<string, unknown>;
-      if (value.taskId !== taskId || typeof value.token !== 'string') {
-        throw new Error(`invalid post-processing record ${entry.path}`);
+      paths.push(entry.path);
+      const parsed: unknown = JSON.parse(await fs.read(entry.path));
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+        throw new Error(`invalid post-processing record ${entry.path}: not an object`);
       }
-      if (entry.name.endsWith('-started.json')) {
-        if (typeof value.sequence !== 'number' || typeof value.sourceDigest !== 'string') {
-          throw new Error(`invalid started record ${entry.path}`);
+      const value = parsed as Record<string, unknown>;
+      if (value.schema_version !== 1) {
+        throw new Error(`invalid post-processing record ${entry.path}: schema_version`);
+      }
+      if (value.taskId !== taskId) {
+        throw new Error(`invalid post-processing record ${entry.path}: taskId`);
+      }
+      const token = requireProcessingString(value.token, 'token', entry.path);
+      const kind = requireProcessingString(value.kind, 'kind', entry.path);
+      if (kind === 'ats_post_processing_started') {
+        if (!entry.name.endsWith('-started.json')) throw new Error(`invalid started record name ${entry.path}`);
+        if (!isSafePositiveInteger(value.sequence)) throw new Error(`invalid started record ${entry.path}: sequence`);
+        if (typeof value.sourceDigest !== 'string' || value.sourceDigest.length === 0) {
+          throw new Error(`invalid started record ${entry.path}: sourceDigest`);
         }
+        const processorName = typeof value.processorName === 'string' && value.processorName.length > 0
+          ? value.processorName : undefined;
+        requireProcessingString(value.startedAt, 'startedAt', entry.path);
+        const sequence = value.sequence;
+        const signature = `${token}\u0000${value.sourceDigest}\u0000${processorName ?? ''}`;
+        const priorSignature = sequenceSignatures.get(sequence);
+        if (priorSignature !== undefined && priorSignature !== signature) {
+          throw new Error(`conflicting post-processing started sequence ${sequence} for ${taskId}`);
+        }
+        const priorSequence = tokenSequences.get(token);
+        if (priorSequence !== undefined && priorSequence !== sequence) {
+          throw new Error(`conflicting post-processing token ${token} sequences ${priorSequence}/${sequence}`);
+        }
+        sequenceSignatures.set(sequence, signature);
+        tokenSequences.set(token, sequence);
         started.push({
-          token: value.token,
-          sequence: value.sequence,
-          sourceDigest: value.sourceDigest,
-          ...(typeof value.processorName === 'string' ? { processorName: value.processorName } : {}),
+          token, sequence, sourceDigest: value.sourceDigest,
+          ...(processorName !== undefined ? { processorName } : {}),
           path: entry.path,
         });
-      } else if (entry.name.endsWith('.defer.json')) {
-        deferred.add(value.token);
-      } else if (entry.name.endsWith('.failure.json')) {
-        failed.add(value.token);
+      } else if (kind === 'ats_post_processing_defer') {
+        if (!entry.name.endsWith('.defer.json')) throw new Error(`invalid defer record name ${entry.path}`);
+        const count = value.count === undefined ? 1 : value.count;
+        if (!isSafePositiveInteger(count)) throw new Error(`invalid defer record ${entry.path}: count`);
+        deferred.add(token);
+        deferCounts.set(token, Math.max(deferCounts.get(token) ?? 0, count));
+      } else if (kind === 'ats_post_processing_failure') {
+        if (!entry.name.endsWith('.failure.json')) throw new Error(`invalid failure record name ${entry.path}`);
+        if (typeof value.error !== 'object' || value.error === null) {
+          throw new Error(`invalid failure record ${entry.path}: error`);
+        }
+        failed.add(token);
+      } else {
+        throw new Error(`unknown post-processing record kind ${kind} at ${entry.path}`);
       }
     }
+    const startedTokens = new Set(started.map(record => record.token));
+    for (const token of [...deferred, ...failed]) {
+      if (!startedTokens.has(token)) throw new Error(`orphan post-processing exit for token ${token} of ${taskId}`);
+    }
     started.sort((left, right) => left.sequence - right.sequence);
-    return { started, deferred, failed };
+    return { started, deferred, deferCounts, failed, paths };
   }
 
-  async function writeProcessingRecord(
+  function confirmProcessingRecords(records: ProcessingRecords): void {
+    for (const recordPath of records.paths) {
+      confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: recordPath });
+    }
+  }
+
+  function isEexist(error: unknown): boolean {
+    return typeof error === 'object' && error !== null
+      && (error as NodeJS.ErrnoException).code === 'EEXIST';
+  }
+
+  function canonicalRecordJson(value: unknown): string {
+    if (value === null || typeof value !== 'object') return JSON.stringify(value) as string;
+    if (Array.isArray(value)) return `[${value.map(canonicalRecordJson).join(',')}]`;
+    const record = value as Record<string, unknown>;
+    return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalRecordJson(record[key])}`).join(',')}}`;
+  }
+
+  /** Publish one immutable processing record; never overwrite an existing exit. */
+  async function publishProcessingRecordExclusive(
     taskId: string,
     name: string,
     document: Record<string, unknown>,
@@ -670,12 +787,68 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-processing`;
     const recordPath = `${directory}/${name}`;
     await fs.ensureDir(directory);
-    const receipt = await fs.writeAtomic(recordPath, JSON.stringify(document, null, 2));
-    if (receipt.kind !== 'durable') {
-      throw new Error(`post-processing record was not durable (${receipt.kind})`);
+    const bytes = JSON.stringify(document, null, 2);
+    const stagingPath = `${directory}/.${name}.staging-${newUuid()}`;
+    try {
+      const receipt = await fs.writeAtomic(stagingPath, bytes);
+      if (receipt.kind !== 'durable') throw new Error(`post-processing staging was not durable (${receipt.kind})`);
+      fs.syncSync(stagingPath);
+      fs.syncSync(directory);
+      try {
+        fs.linkExclusiveSync(stagingPath, recordPath);
+      } catch (error) {
+        if (!isEexist(error)) throw error;
+        const existing = JSON.parse(await fs.read(recordPath)) as unknown;
+        if (canonicalRecordJson(existing) !== canonicalRecordJson(document)) {
+          throw new Error(`post-processing record conflict at ${recordPath}`);
+        }
+        fs.syncSync(recordPath);
+        fs.syncSync(directory);
+        return;
+      }
+      fs.syncSync(recordPath);
+      fs.syncSync(directory);
+    } finally {
+      await fs.delete(stagingPath).catch(() => { /* silent: staging has no authority */ });
     }
+  }
+
+  async function writeDurableDeferCount(taskId: string, count: number): Promise<void> {
+    await requireConfirmedQueueProtocol(fs);
+    const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}`;
+    const recordPath = `${directory}/post-process.defer-count`;
+    await fs.ensureDir(directory);
+    const receipt = await fs.writeAtomic(recordPath, String(count));
+    if (receipt.kind !== 'durable') throw new Error(`defer count was not durable (${receipt.kind})`);
     fs.syncSync(recordPath);
     fs.syncSync(directory);
+  }
+
+  async function readDeferCount(taskId: string): Promise<number | 'corrupt' | 'unreadable'> {
+    try {
+      const raw = await fs.read(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-process.defer-count`);
+      const parsed = Number.parseInt(raw, 10);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) return 'corrupt';
+      return parsed;
+    } catch (error) {
+      if (isFileNotFound(error)) return 0;
+      return 'unreadable';
+    }
+  }
+
+  function processingProcessorName(task: AnyTask): string {
+    return (task as { postProcessor?: string }).postProcessor ?? 'identity';
+  }
+
+  function serializeProcessingError(error: unknown): Record<string, unknown> {
+    if (!(error instanceof Error)) return { message: formatErr(error) };
+    const record = error as Error & { code?: unknown; cause?: unknown };
+    return {
+      name: record.name,
+      message: record.message,
+      ...(record.code !== undefined ? { code: record.code } : {}),
+      ...(record.cause !== undefined ? { cause: serializeProcessingError(record.cause) } : {}),
+    };
   }
 
   async function beginProcessingLocked(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
@@ -689,27 +862,33 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       return { kind: 'held', reason: failedProcessing.get(taskId) ?? 'post_process_failed' };
     }
     const records = await listProcessing(taskId);
+    confirmProcessingRecords(records);
     if (records.failed.size > 0) return { kind: 'held', reason: 'post_process_failed' };
     const last = records.started.at(-1);
+    const processorName = processingProcessorName(task);
     if (last !== undefined) {
       if (runningProcessing.get(taskId) === last.token) return { kind: 'owned', state: 'running' };
       if (!records.deferred.has(last.token)) {
         return { kind: 'held', reason: 'post_process_outcome_unconfirmed' };
       }
       if (last.sourceDigest !== sourceDigest) return { kind: 'held', reason: 'post_process_input_changed' };
+      if (last.processorName !== undefined && last.processorName !== processorName) {
+        return { kind: 'held', reason: 'post_process_processor_changed' };
+      }
     }
     const token = newUuid();
     const sequence = (last?.sequence ?? 0) + 1;
-    await writeProcessingRecord(taskId, `${String(sequence).padStart(8, '0')}-${token}-started.json`, {
+    await publishProcessingRecordExclusive(taskId, `${String(sequence).padStart(8, '0')}-${token}-started.json`, {
       schema_version: 1,
       kind: 'ats_post_processing_started',
       taskId,
       token,
       sequence,
       sourceDigest,
-      processorName: (task as { postProcessor?: string }).postProcessor ?? 'identity',
+      processorName,
       startedAt: now(),
     });
+    processingMeta.set(token, { sourceDigest, processorName });
     runningProcessing.set(taskId, token);
     return { kind: 'run', token };
   }
@@ -775,6 +954,20 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         errors.push(error); blocked(item.id, 'completion_candidate', error);
       }
     }
+    for (const [key, exit] of [...pendingExits]) {
+      try {
+        if (exit.countPath !== undefined && exit.count !== undefined) {
+          await writeDurableDeferCount(exit.taskId, exit.count);
+        }
+        await publishProcessingRecordExclusive(exit.taskId, exit.name, exit.document);
+        pendingExits.delete(key);
+        if (exit.kind === 'defer') pendingDeferCounts.delete(`${exit.taskId}:${exit.token}:defer`);
+        if (runningProcessing.get(exit.taskId) === exit.token) runningProcessing.delete(exit.taskId);
+      } catch (error) {
+        // silent: the same fixed exit stays owned and the aggregate schedules retry.
+        errors.push(error); blocked(exit.taskId, `post_process_${exit.kind}`, error);
+      }
+    }
     for (const id of [...projections.keys()]) await flushProjection(id, errors);
     await publishPendingPackets(errors);
     if (errors.length) throw new AggregateError(errors, 'Completion work remains pending');
@@ -791,6 +984,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     const recoverable = [...packets.keys()];
     for (const item of captures.values()) {
       if (item.candidateError !== undefined) unsafe.push(`candidate:${item.id}/${item.captureId}`);
+      if (item.receipt?.kind === 'pending_confirmation' && pending.get(item.id) !== item) {
+        unsafe.push(`capture:${item.id}/${item.captureId}`);
+      }
     }
     for (const [id, item] of pending) {
       const receipt = item.receipt;
@@ -807,6 +1003,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       }
     }
     for (const id of projections.keys()) recoverable.push(`projection:${id}`);
+    for (const exit of pendingExits.values()) unsafe.push(`exit:${exit.taskId}:${exit.token}:${exit.kind}`);
     if (recoveryPending) recoverable.push('completion_recovery');
     return { unsafe: [...new Set(unsafe)], recoverable: [...new Set(recoverable)] };
   }
@@ -819,24 +1016,90 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
   }
 
-  async function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<void> {
-    await mutationQueue.run(taskId, async () => {
-      await writeProcessingRecord(taskId, `${token}.defer.json`, {
-        schema_version: 1, kind: 'ats_post_processing_defer',
-        taskId, token, reason, deferredAt: now(),
-      });
-      if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+  async function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition> {
+    // A direct writer must refuse an unconfirmed/old root exactly like the
+    // owner's admission path; this is not a fail-soft held receipt.
+    await requireConfirmedQueueProtocol(fs);
+    return mutationQueue.run(taskId, async (): Promise<DeferDisposition> => {
+      try {
+        const records = await listProcessing(taskId);
+        confirmProcessingRecords(records);
+        if (records.failed.has(token)) return { kind: 'held', reason: 'post_process_failed' };
+        const latest = records.started.at(-1);
+        if (latest === undefined || latest.token !== token) {
+          return { kind: 'held', reason: 'post_process_outcome_unconfirmed' };
+        }
+        const existing = records.deferCounts.get(token);
+        if (existing !== undefined) {
+          if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+          return existing >= MAX_POST_PROCESSOR_DEFERS
+            ? { kind: 'exhausted', count: existing }
+            : { kind: 'retry', count: existing };
+        }
+        const key = `${taskId}:${token}:defer`;
+        let count = pendingDeferCounts.get(key);
+        if (count === undefined) {
+          const legacy = await readDeferCount(taskId);
+          if (legacy === 'corrupt') return { kind: 'held', reason: 'defer_counter_corrupt' };
+          if (legacy === 'unreadable') return { kind: 'held', reason: 'defer_counter_unreadable' };
+          count = Math.max(legacy, records.deferCounts.size) + 1;
+          pendingDeferCounts.set(key, count);
+        }
+        let pending = pendingExits.get(key);
+        if (pending === undefined) {
+          const document: Record<string, unknown> = {
+            schema_version: 1,
+            kind: 'ats_post_processing_defer',
+            taskId,
+            token,
+            sequence: latest.sequence,
+            count,
+            reason,
+            deferredAt: now(),
+          };
+          pending = {
+            taskId, token, kind: 'defer', name: `${token}.defer.json`, document,
+            countPath: `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-process.defer-count`, count,
+          };
+          pendingExits.set(key, pending);
+        }
+        await writeDurableDeferCount(taskId, count);
+        await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
+        pendingExits.delete(key);
+        pendingDeferCounts.delete(key);
+        if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+        return count >= MAX_POST_PROCESSOR_DEFERS
+          ? { kind: 'exhausted', count }
+          : { kind: 'retry', count };
+      } catch (error) {
+        blocked(taskId, 'post_process_defer', error);
+        return { kind: 'held', reason: formatErr(error) };
+      }
     });
   }
 
   async function finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void> {
+    await requireConfirmedQueueProtocol(fs);
     await mutationQueue.run(taskId, async () => {
       failedProcessing.set(taskId, `post_process_failure: ${formatErr(error)}`);
+      const key = `${taskId}:${token}:failure`;
+      let pending = pendingExits.get(key);
+      if (pending === undefined) {
+        pending = {
+          taskId, token, kind: 'failure', name: `${token}.failure.json`,
+          document: {
+            schema_version: 1, kind: 'ats_post_processing_failure',
+            taskId, token, error: serializeProcessingError(error), failedAt: now(),
+          },
+        };
+        pendingExits.set(key, pending);
+      }
       try {
-        await writeProcessingRecord(taskId, `${token}.failure.json`, {
-          schema_version: 1, kind: 'ats_post_processing_failure',
-          taskId, token, error: formatErr(error), failedAt: now(),
-        });
+        await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
+        pendingExits.delete(key);
+      } catch (publishError) {
+        // silent: the fixed exit stays owned and retry publishes the same error.
+        blocked(taskId, 'post_process_failure', publishError);
       } finally {
         if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
       }
@@ -854,6 +1117,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       const receipt = await advance(captured);
       if (receipt.kind === 'committed' && runningProcessing.get(captured.id) === token) {
         runningProcessing.delete(captured.id);
+        processingMeta.delete(token);
       }
       return receipt;
     }).finally(wake));
