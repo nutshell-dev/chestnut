@@ -16,7 +16,7 @@ import {
   SkillInstallationError,
 } from '../../../src/foundation/skill-system/index.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER } from '../../../src/foundation/skill-system/skill-paths.js';
-import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditWriter, createAuditReader, type AuditRecord, type AuditLog } from '../../../src/foundation/audit/index.js';
 import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -759,7 +759,7 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
     expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toBe(userPayload);
   });
 
-  it('K07a recovery after takeover fault keeps original id/version and user edit', async () => {
+  it.each(TAKEOVER_FAULTS)('K07a recovery after takeover fault (%s) keeps original id/version and user edit', async (fault) => {
     tmpDir = await createTrackedTempDir('skill-install-k07a-');
     const p = paths();
     const v1 = await publishPool('v1');
@@ -768,21 +768,72 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
     for (const name of fs.readdirSync(p.bobSkills).filter((n) => n.startsWith('.skill-srcsnap-'))) {
       fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
     }
-    fs.writeFileSync(path.join(p.bobTarget, 'SKILL.md'), '# user edited pool copy\n');
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
     const audit = createAuditWriter(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
+    const injected = Object.assign(new Error('K07a takeover write fault'), { code: 'EIO' });
+    const injection = takeoverFault(p.bobSkills, '.myskill.installing', fault, injected);
+    const failure = await makeInstallations(injection.factory, audit)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(injection.hits()).toBe(1);
+    expect(typed.kind).toBe(fault === 'throw' ? 'io_failed' : 'persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(typed.details.operationId).toBe(intent.id);
+    expect(typed.details.sourceVersion).toBe(v1);
+    expect(typed.details.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
+    if (fault !== 'throw') {
+      expect(typed.details.diagnostics.some((d) =>
+        d.stage === 'record_write' && d.error === injection.receipt())).toBe(true);
+    }
+    // Read the actual post-fault record. Never restore the earlier `intent` fixture.
+    const afterFault = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(afterFault.id).toBe(intent.id);
+    expect(afterFault.sourceVersion).toBe(v1);
+    expect(afterFault.targets).toMatchObject([{ state: 'published' }]);
+    expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(true);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
+    // Existing helper changes only holder fields in that actual record.
+    killHolderAt(p.bobClaim);
+    const userEdit = '# user edited pool copy\n';
+    fs.writeFileSync(path.join(p.bobTarget, 'SKILL.md'), userEdit);
     const result = await makeInstallations(defaultFactory, audit)
       .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
     expect(result.operationId).toBe(intent.id);
     expect(result.sourceVersion).toBe(v1);
-    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe('# user edited pool copy\n');
+    expect(result.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(userEdit);
     expect(fs.existsSync(p.bobClaim)).toBe(false);
     expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
-    expect(payload).toContain('myskill v1');
-    const rows = fs.readFileSync(path.join(tmpDir, 'audit.tsv'), 'utf-8')
-      .split('\n').filter(Boolean).map((line) => line.split('\t'));
-    const completed = rows.find((cols) => cols[2] === 'skill_install_completed'
-      && cols.includes(`operation_id=${intent.id}`));
-    expect(completed).toBeDefined();
+    const reader = createAuditReader(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
+    const rows: AuditRecord[] = [];
+    for await (const row of reader.read()) rows.push(row);
+    reader.close();
+    const operationColumn = `operation_id=${intent.id}`;
+    const failed = rows.filter((row) => row.type === 'skill_install_failed');
+    const completed = rows.filter((row) => row.type === 'skill_install_completed');
+    const takeovers = rows.filter((row) => row.type === 'skill_install_claim'
+      && JSON.parse(row.cols.find((c) => c.startsWith('payload='))!.slice('payload='.length)).result === 'takeover');
+    expect(failed).toHaveLength(1);
+    expect(completed).toHaveLength(1);
+    expect(takeovers).toHaveLength(1);
+    for (const row of [failed[0], completed[0], takeovers[0]]) expect(row.cols).toContain(operationColumn);
+    const failedRequest = failed[0].cols.find((c) => c.startsWith('request_id='));
+    const completedRequest = completed[0].cols.find((c) => c.startsWith('request_id='));
+    expect(failedRequest).toEqual(expect.any(String));
+    expect(completedRequest).toEqual(expect.any(String));
+    expect(completedRequest).not.toBe(failedRequest);
+    expect(takeovers[0].cols).toContain(completedRequest);
+    const completedPayload = JSON.parse(completed[0].cols.find((c) => c.startsWith('payload='))!.slice('payload='.length));
+    expect(completedPayload.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
   });
 
   it('K07b local partial recovery after fault keeps the delivered user edit', async () => {
