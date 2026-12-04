@@ -30,6 +30,15 @@ class ProcessingFaultFs extends NodeFileSystem {
   failInputWrites = 0;
   failInputFileSyncs = 0;
   failInputParentSyncs = 0;
+  failProtocolReads = 0;
+
+  override async read(recordPath: string): Promise<string> {
+    if (this.failProtocolReads > 0 && recordPath.endsWith('tasks/queues/protocol.json')) {
+      this.failProtocolReads -= 1;
+      throw Object.assign(new Error('injected protocol EIO'), { code: 'EIO' });
+    }
+    return super.read(recordPath);
+  }
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
     if (this.failInputWrites > 0 && recordPath.endsWith('/post-process-input.json')) {
@@ -290,6 +299,56 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
   });
 
+  it('R2-03: defer and failure exits for one token are a held conflict, not a choice', async () => {
+    const f = await fixture('r2-03');
+    const run = await f.owner.beginProcessing(taskFor(), 'digest');
+    if (run.kind !== 'run') throw new Error('expected run');
+    const directory = `tasks/queues/results/${TASK_ID}/post-processing`;
+    await f.fs.writeAtomic(`${directory}/${run.token}.defer.json`, JSON.stringify({
+      schema_version: 1, kind: 'ats_post_processing_defer', taskId: TASK_ID,
+      token: run.token, count: 1, reason: 'defer', deferredAt: new Date().toISOString(),
+    }));
+    await f.fs.writeAtomic(`${directory}/${run.token}.failure.json`, JSON.stringify({
+      schema_version: 1, kind: 'ats_post_processing_failure', taskId: TASK_ID,
+      token: run.token, error: { message: 'failure' }, failedAt: new Date().toISOString(),
+    }));
+
+    const admission = await f.owner.beginProcessing(taskFor(), 'digest');
+    expect(admission.kind).toBe('held');
+    expect(admission).toMatchObject({ kind: 'held', reason: expect.stringContaining('conflicting') });
+    expect(f.processor).not.toHaveBeenCalled();
+  });
+
+  it('R2-01: a failure captured before the protocol gate stays unsafe and persists after release', async () => {
+    const f = await fixture('r2-01', {
+      processor: async () => {
+        f.fs.failProtocolReads = 1;
+        const error = Object.assign(new Error('processor exploded'), { code: 'E_R2' });
+        error.cause = new Error('root cause');
+        throw error;
+      },
+    });
+
+    const held = await consumeObservedTaskOutcome(taskFor(), OUTCOME, f.deps as never, Date.now());
+    expect(held).toMatchObject({ kind: 'held' });
+    expect(f.processor).toHaveBeenCalledTimes(1);
+    expect(f.owner.observe().unsafe.some(entry => entry.startsWith(`exit:${TASK_ID}:`))).toBe(true);
+
+    await f.owner.retryPendingCompletions();
+    const directory = `tasks/queues/results/${TASK_ID}/post-processing`;
+    const entries = await f.fs.list(directory, { includeDirs: false });
+    const failureName = entries.find(entry => entry.name.endsWith('.failure.json'))!.name;
+    const document = JSON.parse(await f.fs.read(`${directory}/${failureName}`)) as {
+      error: { nodes: Array<{ fields?: Record<string, { value?: unknown; id?: number }> }>; root: { id: number } };
+    };
+    const rootNode = document.error.nodes.find(node => node.id === document.error.root.id);
+    expect(rootNode?.fields?.message?.value).toBe('processor exploded');
+    expect(rootNode?.fields?.code?.value).toBe('E_R2');
+    const causeNode = document.error.nodes.find(node => node.id === rootNode?.fields?.cause?.id);
+    expect(causeNode?.fields?.message?.value).toBe('root cause');
+    expect(f.owner.observe().unsafe.some(entry => entry.startsWith(`exit:${TASK_ID}:`))).toBe(false);
+  });
+
   it('R1-01: a cancel-intent read fault after the processor returns cannot strand the result', async () => {
     let failCancelRead = false;
     const f = await fixture('r1-01', { processor: async () => {
@@ -462,6 +521,19 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     const names = await exitSync.fs.list(`tasks/queues/results/${TASK_ID}/post-processing`, { includeDirs: false });
     expect(names.filter(entry => entry.name.endsWith('.defer.json'))).toHaveLength(1);
 
+    const missingExit = await fixture('e03-missing-exit', { fs: root => {
+      const fs = new ProcessingFaultFs({ baseDir: root });
+      fs.failDeferWrites = 1;
+      return fs;
+    } });
+    const runMissing = await missingExit.owner.beginProcessing(taskFor(), 'digest');
+    if (runMissing.kind !== 'run') throw new Error('expected run');
+    expect(await missingExit.owner.finishProcessingDefer(TASK_ID, runMissing.token, 'retry')).toMatchObject({ kind: 'held' });
+    const freshAfterMissing = await ownerFor(missingExit.root, missingExit.fs, missingExit.processor);
+    expect(await freshAfterMissing.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({
+      kind: 'held', reason: 'post_process_outcome_unconfirmed',
+    });
+
     const maxed = await fixture('e03-max');
     let token = '';
     for (let attempt = 1; attempt <= 3; attempt += 1) {
@@ -472,6 +544,10 @@ describe('Phase 2302 Step R2B post-process admission', () => {
       expect(disposition).toMatchObject({ count: attempt, kind: attempt === 3 ? 'exhausted' : 'retry' });
     }
     expect(await maxed.owner.finishProcessingDefer(TASK_ID, token, 'retry')).toMatchObject({ kind: 'exhausted', count: 3 });
+    expect(await maxed.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({
+      kind: 'held', reason: 'post_process_defer_exhausted',
+    });
+    expect(maxed.processor).not.toHaveBeenCalled();
   });
 
   it('E04: failure record write failure keeps the structured error observable and retryable', async () => {
@@ -494,10 +570,18 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     const failurePath = `tasks/queues/results/${TASK_ID}/post-processing`;
     const entries = await f.fs.list(failurePath, { includeDirs: false });
     const failureName = entries.find(entry => entry.name.endsWith('.failure.json'))!.name;
-    const document = JSON.parse(await f.fs.read(`${failurePath}/${failureName}`)) as { error: Record<string, unknown> };
-    expect(document.error).toMatchObject({
-      name: 'Error', message: 'processor exploded', code: 'E_PROCESSOR', cause: { message: 'root cause' },
-    });
+    const document = JSON.parse(await f.fs.read(`${failurePath}/${failureName}`)) as {
+      error: { schema_version: number; root: { kind: string; id: number }; nodes: Array<{ id: number; kind: string; type: string; fields?: Record<string, { value?: unknown; id?: number }> }> };
+    };
+    expect(document.error.schema_version).toBe(1);
+    expect(document.error.root).toMatchObject({ kind: 'ref' });
+    const rootNode = document.error.nodes.find(node => node.id === document.error.root.id);
+    expect(rootNode).toMatchObject({ kind: 'error', type: 'Error' });
+    expect(rootNode?.fields?.name?.value).toBe('Error');
+    expect(rootNode?.fields?.message?.value).toBe('processor exploded');
+    expect(rootNode?.fields?.code?.value).toBe('E_PROCESSOR');
+    const causeNode = document.error.nodes.find(node => node.id === rootNode?.fields?.cause?.id);
+    expect(causeNode?.fields?.message?.value).toBe('root cause');
     const fresh = await ownerFor(f.root, f.fs, f.processor);
     expect(await fresh.owner.beginProcessing(taskFor(), 'digest')).toMatchObject({ kind: 'held', reason: 'post_process_failed' });
     expect(f.processor).toHaveBeenCalledTimes(1);
