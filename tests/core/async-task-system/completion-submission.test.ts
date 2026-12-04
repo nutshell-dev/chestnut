@@ -3,9 +3,20 @@ import * as path from 'node:path';
 import { NodeFileSystem, type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from '../../../src/core/async-task-system/completion-owner.js';
 import { createDeliveryDriver, type DeliveryDriver } from '../../../src/core/async-task-system/delivery-driver.js';
-import { activateQueueProtocol, assertQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
+import {
+  activateQueueProtocol,
+  readQueueProtocol,
+  TASKS_QUEUES_PROTOCOL_FILE,
+  QueueProtocolUnavailableError,
+  QueueProtocolUnsupportedError,
+} from '../../../src/core/async-task-system/queue-protocol.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
-import { COMPLETION_SUBMISSION_FILE } from '../../../src/core/async-task-system/completion-submission.js';
+import {
+  COMPLETION_SUBMISSION_FILE,
+  buildCompletionSubmission,
+  publishCompletionSubmission,
+} from '../../../src/core/async-task-system/completion-submission.js';
+import { buildRecord } from '../../../src/core/async-task-system/completion-commit.js';
 import { makeFullTaskId, makeShortTaskId, type ToolTask } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -20,6 +31,12 @@ class SubmissionFaultFs extends NodeFileSystem {
   failSubmissionParentSyncs = 0;
   submissionFileSyncs = 0;
   submissionParentSyncs = 0;
+  protocolReadError?: NodeJS.ErrnoException;
+
+  override async read(recordPath: string): Promise<string> {
+    if (recordPath === TASKS_QUEUES_PROTOCOL_FILE && this.protocolReadError) throw this.protocolReadError;
+    return super.read(recordPath);
+  }
 
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
     if (this.failEnvelopeWrites > 0 && recordPath.endsWith('/result-envelope.json')) {
@@ -198,6 +215,70 @@ describe('Phase 2302 Step R2A completion submission ownership', () => {
       expect(await f.fs.exists(submissionPath(f.root)), String(version)).toBe(false);
       expect(await readTaskCompletionRecord(f.fs, TASK_ID), String(version)).toBeUndefined();
     }
+  });
+
+  it('B03: direct beginProcessing refuses v2 without upgrading or writing started', async () => {
+    const f = await fixture('b03-v2', { protocolVersion: 2 });
+    const before = await f.fs.read(TASKS_QUEUES_PROTOCOL_FILE);
+    const admission = await f.owner.beginProcessing(taskFor(), 'digest-v2');
+    expect(admission).toMatchObject({ kind: 'held', error: { name: 'QueueProtocolUnavailableError' } });
+    expect(await f.fs.read(TASKS_QUEUES_PROTOCOL_FILE)).toBe(before);
+    expect(await f.fs.exists(`tasks/queues/results/${TASK_ID}/post-processing`)).toBe(false);
+  });
+
+  it.each(['absent', 'future', 'corrupt', 'EIO'] as const)('B03: direct beginProcessing refuses %s root without new records', async rootKind => {
+    const f = await fixture(`b03-${rootKind}`);
+    if (rootKind === 'EIO') {
+      const error = new Error('injected protocol EIO') as NodeJS.ErrnoException;
+      error.code = 'EIO';
+      f.fs.protocolReadError = error;
+    }
+    if (rootKind === 'absent') await f.fs.delete(TASKS_QUEUES_PROTOCOL_FILE);
+    if (rootKind === 'future') await f.fs.writeAtomic(TASKS_QUEUES_PROTOCOL_FILE, JSON.stringify({ version: 4 }));
+    if (rootKind === 'corrupt') await f.fs.writeAtomic(TASKS_QUEUES_PROTOCOL_FILE, '{not-json');
+    const admission = await f.owner.beginProcessing(taskFor(), `digest-${rootKind}`);
+    expect(admission.kind).toBe('held');
+    if (admission.kind !== 'held') throw new Error('expected held admission');
+    if (rootKind === 'future') expect(admission.error).toBeInstanceOf(QueueProtocolUnsupportedError);
+    else expect(admission.error).toBeInstanceOf(QueueProtocolUnavailableError);
+    if (rootKind === 'EIO') expect(admission.error).toMatchObject({ reason: 'unreadable', cause: { code: 'EIO' } });
+    expect(await f.fs.exists(`tasks/queues/results/${TASK_ID}/post-processing`)).toBe(false);
+    if (rootKind === 'absent') expect(await readQueueProtocol(f.fs)).toEqual({ version: 1, source: 'absent' });
+    if (rootKind === 'future') expect(await readQueueProtocol(f.fs)).toEqual({ version: 4, source: 'file' });
+    if (rootKind === 'corrupt') expect(await f.fs.read(TASKS_QUEUES_PROTOCOL_FILE)).toBe('{not-json');
+    if (rootKind === 'EIO') {
+      f.fs.protocolReadError = undefined;
+      expect(await readQueueProtocol(f.fs)).toEqual({ version: 3, source: 'file' });
+    }
+  });
+
+  it('B03: direct submission and processing-exit writers also refuse v2', async () => {
+    const f = await fixture('b03-direct-writers', { protocolVersion: 2 });
+    const fullId = makeFullTaskId(TASK_ID);
+    const built = buildRecord(fullId, { content: 'direct', isError: false }, OPTIONS, new Date().toISOString());
+    if (!built.ok) throw new Error('fixture record invalid');
+    const candidate = buildCompletionSubmission({
+      task: taskFor(), result: { content: 'direct', isError: false }, options: OPTIONS,
+      completedAt: built.record.completedAt, record: built.record,
+    });
+    await expect(publishCompletionSubmission(f.fs, candidate)).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    await expect(f.owner.finishProcessingDefer(TASK_ID, 'token-v2', 'retry')).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    await expect(f.owner.finishProcessingFailure(TASK_ID, 'token-v2', new Error('failure'))).rejects.toBeInstanceOf(QueueProtocolUnavailableError);
+    expect(await f.fs.exists(submissionPath(f.root))).toBe(false);
+    expect(await f.fs.exists(`tasks/queues/results/${TASK_ID}/post-processing`)).toBe(false);
+    expect(await readQueueProtocol(f.fs)).toEqual({ version: 2, source: 'file' });
+  });
+
+  it('B03: direct owner completion no longer implicitly activates an absent root', async () => {
+    const f = await fixture('b03-absent-complete');
+    await f.fs.delete(TASKS_QUEUES_PROTOCOL_FILE);
+    const receipt = await f.owner.complete(taskFor(), { content: 'must-not-publish', isError: false }, OPTIONS);
+    expect(receipt).toMatchObject({
+      kind: 'pending_confirmation', error: { name: 'QueueProtocolUnavailableError' },
+    });
+    expect(await f.fs.exists(submissionPath(f.root))).toBe(false);
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
+    expect(await readQueueProtocol(f.fs)).toEqual({ version: 1, source: 'absent' });
   });
 
   it('R2A-07: fixed completedAt, terminal, metadata and full task id survive repeated recovery', async () => {

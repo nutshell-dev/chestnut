@@ -2,7 +2,7 @@
  * Phase 2302 Step E: cancellation projection is derived only from ATS-owned
  * intent/target/observation/completion and is strictly read-only.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
@@ -13,9 +13,11 @@ import { persistCancellationObservation } from '../../../src/core/async-task-sys
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 
 const roots: string[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   while (roots.length > 0) await cleanupTempDir(roots.pop()!);
 });
 
@@ -29,6 +31,7 @@ async function fixture(tag: string) {
   const root = await createTrackedTempDir(`chestnut-cancel-query-${tag}-`);
   roots.push(root);
   const fs = new NodeFileSystem({ baseDir: root });
+  await activateQueueProtocol(fs, 3);
   const id = idFor(tag.length);
   const identity = {
     runId: id,
@@ -178,9 +181,13 @@ describe('Phase 2302 Step E cancellation projection', () => {
     await persistCancelIntent(f.fs, f.id, 'running');
     await targetAndObservation(f, { state: 'requested', nextAtMs: Date.now() + 1_000 });
     const before = await snapshot(f.fs);
+    const write = vi.spyOn(f.fs, 'writeAtomic');
+    const sync = vi.spyOn(f.fs, 'syncSync');
     await queryTaskCompletion(f.fs, f.id);
     await queryTaskCompletion(f.fs, f.id);
     expect(await snapshot(f.fs)).toBe(before);
+    expect(write).not.toHaveBeenCalled();
+    expect(sync).not.toHaveBeenCalled();
     expect(await f.fs.exists(path.join('tasks/queues/results', f.id, 'cancel-target.json'))).toBe(true);
   });
 });

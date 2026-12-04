@@ -143,9 +143,10 @@ export class CancellationDriver {
   }
 
   async initialize(): Promise<void> {
-    if (this.initialized) return;
+    if (this.initialized || this.stopped) return;
     this.initialized = true;
     await this.scanRunning();
+    if (this.stopped) return;
     this.scanTimer = setInterval(() => {
       void this.scanRunning().catch(error => {
         this.auditFailure('cancellation_scan', error);
@@ -212,6 +213,20 @@ export class CancellationDriver {
     while (this.active.size > 0) {
       await Promise.allSettled([...this.active.values()]);
     }
+  }
+
+  /** ATS initialization retry only; callers must drain after requestStop first. */
+  resetAfterFailedInitialize(): void {
+    if (this.active.size > 0) throw new Error('Cannot reset an active cancellation driver');
+    if (this.scanTimer !== undefined) clearInterval(this.scanTimer);
+    this.scanTimer = undefined;
+    for (const schedule of this.schedules.values()) {
+      if (schedule.timer !== undefined) clearTimeout(schedule.timer);
+    }
+    this.schedules.clear();
+    this.observationSequence.clear();
+    this.stopped = false;
+    this.initialized = false;
   }
 
   private scheduleFor(taskId: string): TaskSchedule {

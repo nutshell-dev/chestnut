@@ -32,7 +32,7 @@ import {
 } from './processed-result-store.js';
 import { createTaskCompletionCommitter } from './completion-commit.js';
 import { requireDurableRecordWrite, confirmExistingRecordDurability } from './execution-durability.js';
-import { requireActivatedQueueProtocol } from './queue-protocol.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 import { hasConfirmedSentMarker, SENT_MARKER } from './result-delivery.js';
 import { decodeMigratedExecResult, toMigratedTaskCompletion } from './migrated-exec-result.js';
 import { readFullTaskId, type SubAgentTask, type ToolTask } from './types.js';
@@ -166,7 +166,7 @@ export async function migrateLegacyTaskToV2(
   const task = input.task;
   const taskId = String(task.id);
 
-  await requireActivatedQueueProtocol(fs);
+  await requireConfirmedQueueProtocol(fs);
 
   let existingV2: TaskCompletionRecord | undefined;
   try { existingV2 = await readTaskCompletionRecord(fs, taskId); }
@@ -324,6 +324,7 @@ export async function migrateLegacyTaskToV2(
 
 /** Finish only an explicitly started conversion, including after a terminal move. */
 export async function completeMigrationReceipt(fs: FileSystem, record: TaskCompletionRecord): Promise<void> {
+  await requireConfirmedQueueProtocol(fs);
   const dir = migrationDir(record.taskId);
   const intentRaw = await readOptional(fs, `${dir}/conversion-intent.json`);
   if (intentRaw === undefined) return;

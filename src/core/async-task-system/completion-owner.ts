@@ -9,7 +9,7 @@ import {
   readCompletionSubmission,
   type CompletionSubmission,
 } from './completion-submission.js';
-import { activateQueueProtocol, readQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 import { readTaskCompletionRecord, sameTaskCompletionAuthority, persistTaskCompletionCandidate, type TaskCompletionRecord } from './processed-result-store.js';
 import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
@@ -34,7 +34,7 @@ export type CompletionOwnership =
 export type ProcessingAdmission =
   | { readonly kind: 'run'; readonly token: string }
   | { readonly kind: 'owned'; readonly state: 'running' | 'pending' | 'committed' }
-  | { readonly kind: 'held'; readonly reason: string };
+  | { readonly kind: 'held'; readonly reason: string; readonly error?: unknown };
 
 export interface CompletionProcessingPort {
   beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission>;
@@ -137,6 +137,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     options: TaskCompletionCommitOptions,
     preparedRecord?: TaskCompletionRecord,
   ): Promise<CompletionCommitReceipt> {
+    await requireConfirmedQueueProtocol(fs);
     const taskId = String(task.id);
     const existing = pending.get(taskId);
     const fullId = readFullTaskId(taskId);
@@ -187,6 +188,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   }
 
   async function publishPendingPackets(errors: unknown[]): Promise<void> {
+    if (packets.size > 0) await requireConfirmedQueueProtocol(fs);
     for (const [taskId, record] of [...packets]) {
       try {
         const task = await readTaskAt(`${TASKS_QUEUES_DONE_DIR}/${taskId}.json`)
@@ -298,6 +300,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     name: string,
     document: Record<string, unknown>,
   ): Promise<void> {
+    await requireConfirmedQueueProtocol(fs);
     const directory = `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-processing`;
     const recordPath = `${directory}/${name}`;
     await fs.ensureDir(directory);
@@ -365,22 +368,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
     const candidate = built.record;
     try {
-      let protocol = await readQueueProtocol(fs);
-      if (protocol.version === 1) {
-        // Direct owner/unit-level use may predate AsyncTaskSystem.initialize.
-        // Forward-activate before the first new submission so an old v2 writer
-        // cannot later ignore the new records; explicit v2/v4 markers still block.
-        await activateQueueProtocol(fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
-        protocol = await readQueueProtocol(fs);
-      }
-      if (protocol.version !== QUEUE_PROTOCOL_SUPPORTED_VERSION) {
-        return { kind: 'receipt', receipt: {
-          kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
-          record: candidate, stage: 'write_envelope',
-          error: new Error(`completion submission requires queue protocol ${QUEUE_PROTOCOL_SUPPORTED_VERSION}, observed ${protocol.version}`),
-          confirmationPending: true,
-        } };
-      }
+      // Direct owners never activate a legacy root themselves. Production
+      // initialize is the sole v1/v2 -> v3 activation entry.
+      await requireConfirmedQueueProtocol(fs);
     } catch (error) {
       // silent: the typed pending_confirmation receipt carries the original error.
       return { kind: 'receipt', receipt: {
@@ -456,6 +446,26 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     return commitLocked(task, result, options, prepared.record);
   }
 
+  async function commitTerminal(
+    task: AnyTask,
+    result: TaskCompletionResult,
+    options: TaskCompletionCommitOptions,
+  ): Promise<CompletionCommitReceipt> {
+    try {
+      await requireConfirmedQueueProtocol(fs);
+    } catch (error) {
+      // silent: the typed pending receipt retains the original admission error.
+      const fullId = readFullTaskId(String(task.id));
+      const built = fullId === undefined ? undefined : buildRecord(fullId, result, options, now());
+      return {
+        kind: 'pending_confirmation', observedQueue: 'unknown', observedTerminal: null,
+        ...(built?.ok === true ? { record: built.record } : {}),
+        stage: 'write_envelope', error, confirmationPending: true,
+      };
+    }
+    return committer.commitTaskCompletionLocked(task, result, options);
+  }
+
   async function inspect(taskId: string): Promise<CompletionOwnership> {
     let record: TaskCompletionRecord | undefined;
     try {
@@ -529,7 +539,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     try {
       return await mutationQueue.run(String(task.id), () => beginProcessingLocked(task, sourceDigest));
     } catch (error) {
-      return { kind: 'held', reason: `post_process_admission_unconfirmed: ${formatErr(error)}` };
+      return { kind: 'held', reason: `post_process_admission_unconfirmed: ${formatErr(error)}`, error };
     }
   }
 
@@ -598,11 +608,11 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       finally { wake(); }
     },
     async completeTerminal(task, result, options) {
-      try { return await mutationQueue.run(String(task.id), () => committer.commitTaskCompletionLocked(task, result, options)); }
+      try { return await mutationQueue.run(String(task.id), () => commitTerminal(task, result, options)); }
       finally { wake(); }
     },
     async completeTerminalLocked(task, result, options) {
-      try { return await committer.commitTaskCompletionLocked(task, result, options); }
+      try { return await commitTerminal(task, result, options); }
       finally { wake(); }
     },
     async recoverCompletions() {

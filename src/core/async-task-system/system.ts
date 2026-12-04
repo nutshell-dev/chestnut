@@ -41,7 +41,7 @@ import {
 } from './execution-input-store.js';
 import { executeToolTask } from './tool-executor.js';
 import { createAsyncExecWrapper, type AsyncExecWrapperParams, ASYNC_EXEC_MIGRATED_HARD_TIMEOUT_MS } from './async-exec-wrapper.js';
-import { activateQueueProtocol, assertQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
+import { activateQueueProtocol, assertQueueProtocol, requireConfirmedQueueProtocol, QUEUE_PROTOCOL_SUPPORTED_VERSION } from './queue-protocol.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from './completion-owner.js';
 import { createDeliveryDriver } from './delivery-driver.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
@@ -186,7 +186,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private readonly shortIdIndex: ShortIdIndex;
   private readonly pendingQueueMax: number;
   private readonly completionOwner: InternalTaskCompletionOwner;
-  private readonly deliveryDriver: import('./types.js').TaskDeliveryDriverLifecycle;
+  private readonly deliveryDriver: import('./delivery-driver.js').DeliveryDriver;
   private readonly cancellationDriver: import('./cancellation-driver.js').CancellationDriver;
   private readonly sendResult: SendResult<SubAgentTask>;
   private readonly sendFallbackResult: SendFallbackResult<SubAgentTask | ToolTask>;
@@ -209,6 +209,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   private configFrozen = false;
   private initialization: Promise<void> | undefined;
   private initialized = false;
+  private deliveryInitializationStarted = false;
+  private cancellationInitializationStarted = false;
 
   private assertInitialized(): void {
     if (!this.initialized) throw new Error('AsyncTaskSystem initialization is not complete; task admission rejected');
@@ -618,8 +620,74 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   async initialize(): Promise<void> {
-    this.initialization ??= this._runHeldWork('initialize', 'initialize', () => this._initializeHeld());
-    return this.initialization;
+    if (this.initialized) return;
+    if (this.initialization) return this.initialization;
+    const tracked = this._runHeldWork('initialize', 'initialize', () => this._initializeHeld());
+    const attempt = tracked.catch(async (error: unknown) => {
+      let failure = error;
+      try {
+        await this._cleanupFailedInitialization();
+      } catch (cleanupError) {
+        failure = new AggregateError([error, cleanupError], 'AsyncTaskSystem initialization and cleanup failed', { cause: error });
+      }
+      // A rejected attempt must not poison an explicit retry after the storage
+      // fault is repaired. All concurrent callers share this same cleanup first.
+      if (this.initialization === attempt) this.initialization = undefined;
+      throw failure;
+    });
+    this.initialization = attempt;
+    return attempt;
+  }
+
+  private async _cleanupFailedInitialization(): Promise<void> {
+    const errors: unknown[] = [];
+    const watcher = this.pendingWatcherHandle;
+    this.pendingWatcherHandle = undefined;
+    if (watcher) {
+      try { await watcher.close(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+        errors.push(error);
+      }
+    }
+    if (this._waitDeadlineTimer) {
+      clearTimeout(this._waitDeadlineTimer);
+      this._waitDeadlineTimer = undefined;
+      this._waitDeadlineAt = undefined;
+    }
+    if (this.deliveryInitializationStarted) {
+      try { this.deliveryDriver.requestStop(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+        errors.push(error);
+      }
+    }
+    if (this.cancellationInitializationStarted) {
+      try { this.cancellationDriver.requestStop(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+        errors.push(error);
+      }
+    }
+    try { await this.deliveryDriver.whenIdle(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+      errors.push(error);
+    }
+    try { await this.cancellationDriver.whenIdle(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+      errors.push(error);
+    }
+    if (!this._shuttingDown) {
+      if (this.deliveryInitializationStarted) {
+        try { this.deliveryDriver.resetAfterFailedInitialize(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+          errors.push(error);
+        }
+      }
+      if (this.cancellationInitializationStarted) {
+        try { this.cancellationDriver.resetAfterFailedInitialize(); } catch (error) { // silent: retained in the aggregate cleanup failure.
+          errors.push(error);
+        }
+      }
+    }
+    this.deliveryInitializationStarted = false;
+    this.cancellationInitializationStarted = false;
+    if (errors.length > 0) throw new AggregateError(errors, 'AsyncTaskSystem initialization cleanup failed');
+  }
+
+  private _assertInitializationContinues(): void {
+    if (this._shuttingDown) throw this._stoppingError('initialize');
   }
 
   private async _initializeHeld(): Promise<void> {
@@ -627,18 +695,23 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // queue directory or recovering a task. Absence is protocol 1; a marker
     // newer than this build is refused with zero task/execution side effects.
     await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
-    // R1 activation order: establish v3 before any new recovery record. If the
-    // root cannot be activated, keep initialized behavior observable; the
-    // completion owner refuses its first submission until v3 is established.
+    // R1 activation order: establish and confirm v3 before any new recovery
+    // record or execution side effect. Activation failure is fail-closed.
     try {
       await activateQueueProtocol(this.fs, 3);
     } catch (error) {
-      emitRecoveryFailed(this.auditWriter, {
-        taskId: 'queue-protocol',
-        context: 'queue_protocol_v3_activation_failed',
-        error: formatErr(error),
-      });
+      try {
+        emitRecoveryFailed(this.auditWriter, {
+          taskId: 'queue-protocol',
+          context: 'queue_protocol_v3_activation_failed',
+          error: formatErr(error),
+        });
+      } catch (auditError) {
+        throw new AggregateError([error, auditError], 'Queue protocol activation and audit failed', { cause: error });
+      }
+      throw error;
     }
+    this._assertInitializationContinues();
 
     // Ensure task directories exist
     await this.fs.ensureDir(TASKS_QUEUES_PENDING_DIR);
@@ -670,6 +743,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     // directories are read-only history and are never converted here.
     await this._migrateActiveLegacyTasks();
 
+    this._assertInitializationContinues();
     // R1: recover durable v2 completions/packets before the legacy execution
     // recovery. A saved completion is advanced to done/failed here, so recovery
     // never re-runs its callback/processor.
@@ -711,10 +785,16 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       // silent: the owner retains all failed work; initialization starts its retry driver below.
       emitRecoveryFailed(this.auditWriter, { context: 'initial_completion_pending', error: formatErr(error) });
     });
+    this._assertInitializationContinues();
+    this.deliveryInitializationStarted = true;
     await this.deliveryDriver.initialize();
+    this._assertInitializationContinues();
     await this._rescheduleWaitDeadlineFromDisk();
+    this._assertInitializationContinues();
     // Step D: start automatic cancellation recovery after the startup scan.
+    this.cancellationInitializationStarted = true;
     await this.cancellationDriver.initialize();
+    this._assertInitializationContinues();
     this.initialized = true;
 
   }
@@ -800,7 +880,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
 
   async commitPreparedInput(request: CommitPreparedExecutionInput): Promise<PreparedExecutionInputRecord> {
     // Phase 2296 Step B: owner-driven migration writes are queue admissions too.
-    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+    await requireConfirmedQueueProtocol(this.fs);
     return this._runHeldWork(
       'commit_prepared_input',
       request.taskId,
@@ -1207,7 +1287,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     slot: HeldWork,
   ): Promise<ShortTaskId> {
     // Phase 2296 Step B: no new task may be published before protocol admission.
-    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+    await requireConfirmedQueueProtocol(this.fs);
     // New writers must persist a complete owner-prepared declaration. The legacy
     // preparer below is exclusively for already-registered disk migration.
     const effectivePayload = payload;
@@ -1295,7 +1375,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   ): Promise<PreparedScheduleResult> {
     // Phase 2296 Step B: prepared scheduling (including replay) is an admission
     // action; refuse an unsupported queue before reading/writing identity state.
-    await assertQueueProtocol(this.fs, QUEUE_PROTOCOL_SUPPORTED_VERSION);
+    await requireConfirmedQueueProtocol(this.fs);
     const fullId = prepared.id;
     const shortId = deriveShortIdFromTaskId(fullId);
 
@@ -2738,6 +2818,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
   }
 
   private async _cancelDetailedHeld(taskId: TaskId): Promise<CancelOutcome> {
+    // Cancellation may persist intent/target/observations and may abort an active
+    // execution. Confirm writer admission before either kind of side effect.
+    await requireConfirmedQueueProtocol(this.fs);
     const fullId = this._resolveFullTaskId(taskId);
     if (!fullId) {
       const violationMsg = `Task ${taskId} not found in ShortIdIndex (race / caller bug)`;

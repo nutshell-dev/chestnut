@@ -23,6 +23,7 @@ import type { TaskCompletionResult } from './result-delivery-types.js';
 import type { TaskCompletionCommitOptions } from './completion-commit.js';
 import { readFullTaskId, type SubAgentTask, type ToolTask } from './types.js';
 import { validateTaskShape } from './task-corrupt-helpers.js';
+import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 
 export const COMPLETION_SUBMISSION_FILE = 'completion-submission.json' as const;
 
@@ -140,6 +141,9 @@ export async function publishCompletionSubmission(
   fs: FileSystem,
   candidate: CompletionSubmission,
 ): Promise<CompletionSubmissionPublish> {
+  // This low-level entry is also directly callable; owner-level checks are not
+  // a substitute for enforcing exact durable v3 admission at the write itself.
+  await requireConfirmedQueueProtocol(fs);
   const recordPath = completionSubmissionPath(candidate.taskId);
   const existing = await readCompletionSubmission(fs, candidate.taskId);
   if (existing.kind === 'unknown') {

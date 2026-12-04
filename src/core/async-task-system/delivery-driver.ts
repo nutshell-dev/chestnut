@@ -184,6 +184,15 @@ export class DeliveryDriver {
     if (this.active === 0 && !this.scanning) this.notifyIdle();
   }
 
+  /** ATS initialization retry only; callers must drain after requestStop first. */
+  resetAfterFailedInitialize(): void {
+    if (this.active !== 0 || this.scanning) throw new Error('Cannot reset an active delivery driver');
+    this.disarmTimer();
+    this.stopped = false;
+    this.initialized = false;
+    this.rescanRequested = false;
+  }
+
   observe(): DeliveryDriverObservation {
     return {
       active: this.active,
