@@ -18,6 +18,7 @@ export const TASKS_QUEUES_RESULTS_DIR = 'tasks/queues/results' as const;
  * 的唯一原子创建点（RACE-ATS-LIFECYCLE-CLAIM 治理）。
  */
 export const TASKS_QUEUES_CLAIMS_DIR = 'tasks/queues/claims' as const;
+export const TASKS_QUEUES_CANCELLATION_FAILURES_DIR = 'tasks/queues/cancellation-failures' as const;
 
 // Phase 1396 Step J: durable post-process input + authoritative outcome envelope
 export const POST_PROCESS_INPUT_FILE = 'post-process-input.json' as const;

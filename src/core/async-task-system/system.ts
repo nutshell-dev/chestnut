@@ -403,7 +403,9 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       // silent: shutdown observation retains the original flush error and unsafe work.
       this._recordFailure('completion_shutdown_flush', error);
     }
-    operation.finalState = operation.unknownPending.size > 0 || this.completionOwner.observe().unsafe.length > 0
+    operation.finalState = operation.unknownPending.size > 0
+      || this.completionOwner.observe().unsafe.length > 0
+      || this.cancellationDriver.observe().unsaved.length > 0
       ? 'unknown' : 'quiesced';
     try {
       const snapshot = this._snapshotShutdown(operation);

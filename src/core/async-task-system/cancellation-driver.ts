@@ -12,7 +12,6 @@ import { isFileNotFound, type FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import { emitRecoveryFailed } from './audit-emit.js';
-import { TASK_AUDIT_EVENTS } from './audit-events.js';
 import { readCancelIntent } from './cancel-intent.js';
 import { TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR } from './dirs.js';
 import { SubAgentTaskSchema } from './task-schemas.js';
@@ -40,6 +39,7 @@ import type { CompletionProcessingPort } from './completion-owner.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
 import { readCancelTarget } from './cancel-target.js';
 import { captureFailureEvidence } from './failure-evidence.js';
+import { createCancellationFailureStore, type CancellationFailureStore } from './cancellation-failure-store.js';
 import type { CompletionOwnership } from './completion-owner.js';
 
 const PERIODIC_SCAN_MS = 60_000;
@@ -74,6 +74,7 @@ export interface CancellationDriverObservation {
     readonly auditError?: unknown;
     readonly atMs: number;
   }>;
+  readonly unsaved: readonly string[];
 }
 
 interface TaskSchedule {
@@ -141,10 +142,14 @@ export class CancellationDriver {
   private initializePromise?: Promise<void>;
   private scanInFlight?: Promise<void>;
   private readonly failures = new Map<string, { readonly context: string; readonly error: unknown; readonly taskId?: string; readonly auditError?: unknown; readonly atMs: number }>();
+  private readonly failureStore: CancellationFailureStore;
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
     this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
+    this.failureStore = createCancellationFailureStore({
+      fs: deps.fs, auditWriter: deps.auditWriter, now: this.now,
+    });
   }
 
   observe(): CancellationDriverObservation {
@@ -156,6 +161,7 @@ export class CancellationDriver {
       scheduled,
       stopped: this.stopped,
       failures: [...this.failures.values()].map(failure => ({ ...failure })),
+      unsaved: this.failureStore.observe().unsafe,
     };
   }
 
@@ -173,6 +179,7 @@ export class CancellationDriver {
   private async initializeOnce(): Promise<void> {
     let failure: unknown;
     try {
+      await this.failureStore.recover();
       this.scanInFlight = this.scanRunning('initial');
       await this.scanInFlight;
     } catch (error) {
@@ -296,6 +303,7 @@ export class CancellationDriver {
     while (this.active.size > 0) {
       await Promise.allSettled([...this.active.values()]);
     }
+    await this.failureStore.flush();
   }
 
   /** ATS initialization retry only; callers must drain after requestStop first. */
@@ -461,21 +469,26 @@ export class CancellationDriver {
   private auditFailure(context: string, error: unknown, taskId?: string): void {
     const key = `${context}:${taskId ?? '-'}`;
     const prior = this.failures.get(key);
-    try {
-      this.deps.auditWriter.write(
-        TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED,
-        `site=async-task-system/cancellation-driver`,
-        `context=${context}`,
-        ...(taskId !== undefined ? [`taskId=${taskId}`] : []),
-        `error=${formatErr(error)}`,
-      );
-      this.failures.set(key, { context, error: prior?.error ?? error, taskId, atMs: prior?.atMs ?? this.now(),
-        ...(prior?.auditError !== undefined ? { auditError: prior.auditError } : {}) });
-    } catch (auditError) {
-      // silent: both the business error and audit error stay held by the driver.
-      this.failures.set(key, { context, error: prior?.error ?? error, taskId, auditError,
-        atMs: prior?.atMs ?? this.now() });
-    }
+    const failureId = this.failureStore.capture(context, error, taskId);
+    this.failures.set(key, {
+      context, error: prior?.error ?? error, taskId,
+      atMs: prior?.atMs ?? this.now(),
+      ...(prior?.auditError !== undefined ? { auditError: prior.auditError } : {}),
+    });
+    void this.failureStore.flush().then(() => {
+      const entry = this.failureStore.entries().find(candidate => candidate.id === failureId);
+      if (entry?.auditError !== undefined) {
+        this.failures.set(key, { ...this.failures.get(key)!, auditError: entry.auditError });
+      }
+    }).catch((flushError: unknown) => {
+      // silent: the store retains the raw failure; the driver mirrors the cause.
+      this.failures.set(key, { ...this.failures.get(key)!, auditError: flushError });
+    });
+  }
+
+  /** Private fixed entry used by system for direct cancellation failures. */
+  reportFailure(context: string, error: unknown, taskId?: string): void {
+    this.auditFailure(context, error, taskId);
   }
 
   clearFailures(taskId?: string): void {
