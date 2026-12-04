@@ -11,6 +11,7 @@ import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
 import type { SubAgentTask, TaskExecutionIdentity, TaskExecutionPort, TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 interface Job {
@@ -50,6 +51,9 @@ await fs.ensureDir('tasks/queues/pending');
 await fs.ensureDir(resultDir);
 await fs.writeAtomic(`tasks/queues/running/${job.taskId}.json`, JSON.stringify(task));
 await fs.writeAtomic(`${resultDir}/execution-link.json`, JSON.stringify({ schema_version: 1, ...job.identity }));
+// This fixture seeds a store already initialized by the daemon: activate the
+// exact root before the direct cancellation writer runs.
+await activateQueueProtocol(fs, 3);
 await persistCancelIntent(fs, job.taskId, 'running');
 
 const requested = (requestId: string): TaskStopObservation => ({

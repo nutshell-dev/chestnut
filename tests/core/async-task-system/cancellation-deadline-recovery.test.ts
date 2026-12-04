@@ -16,6 +16,9 @@ import { makeFullTaskId, type FullTaskId, type TaskExecutionIdentity, type TaskE
 const TASK_ID = '901ac804-e29b-41d4-a716-446655440004';
 const TASK_TIMEOUT_MS = 60_000; // Fixture task budget; deadline recovery assertions are call-count based.
 const R1_WAIT_BUDGET_MS = 6_000; // Covers the driver's 1s retry cadence plus fs flush.
+const FIXTURE_RETRY_DELAY_1_MS = 1_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
+const FIXTURE_RETRY_DELAY_2_MS = 2_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
+const FIXTURE_RETRY_DELAY_4_MS = 4_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
 
 interface PortState {
   readonly identity: TaskExecutionIdentity;
@@ -138,7 +141,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     const directory = cancellationAttemptsDir(id);
     const base = { schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: id,
       requestId: 'req-f01', attemptId: identity.attemptId, observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-      retryOrdinal: 1, retryDelayMs: 1_000, stage: 'requested' };
+      retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requested' };
     await f.fs.writeAtomic(`${directory}/00000001-a.json`, JSON.stringify({ ...base, sequence: 1, state: 'requested' }));
     await f.fs.writeAtomic(`${directory}/00000001-b.json`, JSON.stringify({ ...base, sequence: 1, state: 'applied' }));
     expect(await readLatestCancellationObservation(f.fs, id)).toMatchObject({ kind: 'unknown' });
@@ -186,7 +189,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
       requestId: 'req-f02', attemptId: 'attempt-f02', state: 'requested' as const,
       observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
-      sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000, stage: 'requested',
+      sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requested',
     };
     const first = await publishCancellationObservation(fs, record);
     expect(first.kind).toBe('held');
@@ -220,7 +223,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
       schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
       requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested',
       observedAtMs: Date.now(), nextAtMs: Date.now() + 1_000,
-      sequence: 5, retryOrdinal: 2, retryDelayMs: 4_000, stage: 'requested',
+      sequence: 5, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS, stage: 'requested',
     }));
     const v2 = await readLatestCancellationObservation(f.fs, TASK_ID);
     expect(v2).toMatchObject({ kind: 'ok' });
@@ -234,9 +237,9 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     const f = await fixture('f06');
     const directory = cancellationAttemptsDir(TASK_ID);
     for (const entry of [
-      { sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000 },
-      { sequence: 2, retryOrdinal: 1, retryDelayMs: 2_000 },
-      { sequence: 4, retryOrdinal: 2, retryDelayMs: 4_000 },
+      { sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS },
+      { sequence: 2, retryOrdinal: 1, retryDelayMs: FIXTURE_RETRY_DELAY_2_MS },
+      { sequence: 4, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS },
     ]) {
       await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-x.json`, JSON.stringify({
         schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
@@ -248,7 +251,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     const read = await readLatestCancellationObservation(f.fs, TASK_ID);
     expect(read).toMatchObject({ kind: 'ok' });
     if (read.kind !== 'ok') throw new Error('expected ok');
-    expect(read.record).toMatchObject({ sequence: 4, retryOrdinal: 2, retryDelayMs: 4_000 });
+    expect(read.record).toMatchObject({ sequence: 4, retryOrdinal: 2, retryDelayMs: FIXTURE_RETRY_DELAY_4_MS });
   });
 
   it('R1-09: a legacy v1 observation nextAt is still honored without rewriting the file', async () => {

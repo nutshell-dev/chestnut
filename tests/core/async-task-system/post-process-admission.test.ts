@@ -303,6 +303,12 @@ describe('Phase 2302 Step R2B post-process admission', () => {
       for (const [name, document] of item.records) await seedProcessingRecord(f, name, document);
       const admission = await f.owner.beginProcessing(taskFor(), 'digest');
       expect(admission.kind, item.name).toBe('held');
+      if (item.name === 'same-sequence') {
+        expect(admission).toMatchObject({ kind: 'held', reason: expect.stringContaining('conflicting') });
+      }
+      if (item.name === 'orphan-defer') {
+        expect(admission).toMatchObject({ kind: 'held', reason: expect.stringContaining('orphan') });
+      }
       expect(f.processor, item.name).not.toHaveBeenCalled();
     }
 
