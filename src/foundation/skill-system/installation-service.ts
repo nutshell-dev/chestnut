@@ -323,29 +323,6 @@ class SkillInstallationService implements SkillInstallations {
       throw this.versionsFailure(name, error);
     }
 
-    let sourceVersion: string;
-    try {
-      sourceVersion = (await versions.readPublished(name)).sourceVersion;
-    } catch (error) {
-      if (error instanceof SkillVersionError && error.kind === 'not_found') {
-        throw serviceError(name, 'source_missing', `dispatch-skill "${name}" not found`, {
-          cause: error,
-          evidence: [targetAbs],
-        });
-      }
-      if (error instanceof SkillVersionError) {
-        throw serviceError(
-          name,
-          'source_version_unavailable',
-          `Skill "${name}" published source version is unavailable: ${error.message}`,
-          { cause: error, evidence: error.evidence },
-        );
-      }
-      throw serviceError(name, 'io_failed', `Skill "${name}" published source could not be read`, {
-        cause: error,
-      });
-    }
-
     let targetPresent = false;
     try {
       targetPresent = await claimFs.stat(name).then(() => true).catch((err: unknown) => {
@@ -371,7 +348,6 @@ class SkillInstallationService implements SkillInstallations {
           targets: [targetDef],
           versions,
           pinned: true,
-          sourceVersion,
           diagnostics,
           audit: this.opts.audit,
           requestId,

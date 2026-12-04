@@ -21,8 +21,11 @@ import {
   createSkillVersions,
   SkillInstallationError,
   SkillSystem,
+  SkillVersionError,
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
+import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
+import { SKILL_COMMIT_PROOF } from '../../../src/foundation/skill-system/skill-paths.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -306,5 +309,507 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
     expect(factoryCalls).toBe(1);
     expect(fs.readFileSync(claimPath(), 'utf-8')).toBe(legacyBytes);
     expect(fs.existsSync(path.join(paths().localSkillsDirectory, 'myskill'))).toBe(false);
+  });
+});
+
+/* ============================ Phase 2304 Step H ============================ */
+
+describe('phase 2304 Step H: recovery source follows the actual branch', () => {
+  let tmpDir: string;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await cleanupTempDir(tmpDir);
+  });
+
+  const defaultFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
+
+  function paths() {
+    const motionDir = path.join(tmpDir, '.chestnut', 'motion');
+    const clawspace = path.join(motionDir, 'clawspace');
+    const bobSkills = path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills');
+    return {
+      motionDir,
+      localSkillsDirectory: path.join(motionDir, 'skills'),
+      localInstallationDirectory: path.join(tmpDir, '.chestnut', 'skill-install', 'local'),
+      clawspace,
+      poolDir: path.join(clawspace, 'dispatch-skills'),
+      bobSkills,
+      bobClaim: path.join(bobSkills, '.myskill.installing'),
+      bobTarget: path.join(bobSkills, 'myskill'),
+    };
+  }
+
+  function makeInstallations(factory: (baseDir: string) => FileSystem = defaultFactory) {
+    const p = paths();
+    return createSkillInstallations({
+      fsFactory: factory,
+      audit: makeAudit().audit,
+      localSkillsDirectory: p.localSkillsDirectory,
+      localInstallationDirectory: p.localInstallationDirectory,
+      versions: {
+        repositoryDir: p.poolDir,
+        workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+        stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      },
+    });
+  }
+
+  function makeSource(parent: string, version: string): string {
+    const src = path.join(tmpDir, parent, 'myskill');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'SKILL.md'), SKILL_MD('myskill', `desc ${version}`, `# myskill ${version}\n`));
+    fs.writeFileSync(path.join(src, 'run.sh'), `echo ${version}\n`);
+    return src;
+  }
+
+  async function poolVersions(): Promise<SkillVersions> {
+    const p = paths();
+    return createSkillVersions({
+      repositoryDir: p.poolDir,
+      workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+      stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      fsFactory: defaultFactory,
+      audit: makeAudit().audit,
+    });
+  }
+
+  async function publishPool(parent: string, version: string): Promise<string> {
+    await makeInstallations().installFromDirectory({ sourceDirectory: makeSource(parent, version) });
+    return (await poolVersions()).readPublished('myskill').then((r) => r.sourceVersion);
+  }
+
+  function manifestOf(dirAbs: string): { path: string; size: number; sha256: string }[] {
+    const out: { path: string; size: number; sha256: string }[] = [];
+    const walk = (rel: string): void => {
+      for (const name of fs.readdirSync(path.join(dirAbs, rel))) {
+        const r = rel === '' ? name : `${rel}/${name}`;
+        const st = fs.statSync(path.join(dirAbs, r));
+        if (st.isDirectory()) { walk(r); continue; }
+        const content = fs.readFileSync(path.join(dirAbs, r));
+        out.push({ path: r, size: content.length, sha256: sha256Hex(content.toString('utf-8')) });
+      }
+    };
+    walk('');
+    return out.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  function killHolder(claimFile: string): void {
+    const claim = JSON.parse(fs.readFileSync(claimFile, 'utf-8'));
+    claim.pid = 99999;
+    delete claim.holder;
+    delete claim.holder_observation;
+    delete claim.process_start_time;
+    fs.writeFileSync(claimFile, JSON.stringify(claim, null, 2));
+  }
+
+  function writeClaim(claimFile: string, intent: Record<string, unknown>): void {
+    fs.mkdirSync(path.dirname(claimFile), { recursive: true });
+    fs.writeFileSync(claimFile, JSON.stringify(intent, null, 2));
+  }
+
+  function legacyIntent(v1Manifest: { path: string; size: number; sha256: string }[], snapshot?: string) {
+    return {
+      schema_version: 2,
+      token: 'tok-legacy',
+      id: 'install-legacy',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: v1Manifest,
+      ...(snapshot !== undefined ? { sourceSnapshot: snapshot } : {}),
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    };
+  }
+
+  async function failingProofInstall(): Promise<{ intent: Record<string, unknown>; payload: string }> {
+    const p = paths();
+    const injected = Object.assign(new Error('proof delete EACCES'), { code: 'EACCES' });
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalDelete = real.deleteSync.bind(real);
+        real.deleteSync = (rel: string) => {
+          if (rel === `myskill/${SKILL_COMMIT_PROOF}`) throw injected;
+          return originalDelete(rel);
+        };
+      }
+      return real;
+    };
+    const failure = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('cleanup_incomplete');
+    const intent = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(intent.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);
+    const payload = fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8');
+    return { intent, payload };
+  }
+
+  it.each([
+    ['not_found', new SkillVersionError('not_found', 'simulated latest not_found')],
+    ['EIO', Object.assign(new Error('simulated latest EIO'), { code: 'EIO' })],
+  ])('H01 all-published recovery performs zero latest query/export (%s)', async (_label, fault) => {
+    tmpDir = await createTrackedTempDir('skill-install-h01-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const { intent, payload } = await failingProofInstall();
+    expect(intent.sourceVersion).toBe(v1);
+    killHolder(p.bobClaim);
+    for (const name of fs.readdirSync(p.bobSkills).filter((n) => n.startsWith('.skill-srcsnap-'))) {
+      fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
+    }
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw fault; },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+
+    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(result.operationId).toBe(intent.id);
+    expect(result.sourceVersion).toBe(v1);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+    expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+  });
+
+  it('H02 fixed-version recovery exports only the recorded v1 when latest query fails', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h02-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const crash = new Error('simulated export crash');
+    let crashed = false;
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input) => {
+        if (!crashed) { crashed = true; throw crash; }
+        return real.exportSkillVersion(input);
+      },
+    }));
+    const first = await makeInstallations()
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    crashSpy.mockRestore();
+    expect(first).toBeInstanceOf(SkillInstallationError);
+    const claim = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(claim.sourceVersion).toBe(v1);
+    expect(claim.manifest).toEqual([]);
+
+    await publishPool('b', 'v2');
+    killHolder(p.bobClaim);
+
+    let readHits = 0;
+    const exported: string[] = [];
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async (input) => { exported.push(input.version); return real.exportSkillVersion(input); },
+    }));
+
+    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(0);
+    expect(exported).toEqual([v1]);
+    expect(result.sourceVersion).toBe(v1);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+  });
+
+  it('H03 fixed-version export failure is source_version_unavailable with the original cause', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h03-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const crash = new Error('simulated export crash');
+    let crashed = false;
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input) => {
+        if (!crashed) { crashed = true; throw crash; }
+        return real.exportSkillVersion(input);
+      },
+    }));
+    await expect(makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills }))
+      .rejects.toThrow(/cannot be exported/);
+    crashSpy.mockRestore();
+    killHolder(p.bobClaim);
+
+    const injected = Object.assign(new Error('simulated v1 export failure'), { code: 'EIO' });
+    let readHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async () => { throw injected; },
+    }));
+
+    const failure = await makeInstallations()
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('source_version_unavailable');
+    expect(typed.cause).toBe(injected);
+    expect(readHits).toBe(0);
+    expect(fs.readFileSync(p.bobClaim, 'utf-8')).toContain(v1);
+    expect(fs.existsSync(p.bobTarget)).toBe(false);
+  });
+
+  it('H04a legacy with a complete snapshot reuses it with zero query/export', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h04a-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    fs.mkdirSync(p.bobSkills, { recursive: true });
+    const snapshot = path.join(p.bobSkills, '.skill-srcsnap-myskill-legacy');
+    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: snapshot });
+    writeClaim(p.bobClaim, legacyIntent(manifestOf(snapshot), '.skill-srcsnap-myskill-legacy'));
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('must not read latest'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(result.sourceVersion).toBeUndefined();
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+  });
+
+  it('H04b legacy without snapshot selects v1 once as comparison material only', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h04b-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const exportDir = path.join(tmpDir, 'v1-export');
+    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: exportDir });
+    writeClaim(p.bobClaim, legacyIntent(manifestOf(exportDir)));
+
+    let readHits = 0;
+    const exported: string[] = [];
+    const claimWrites: string[] = [];
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          if (rel === '.myskill.installing') claimWrites.push(content);
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+      exportSkillVersion: async (input) => { exported.push(input.version); return real.exportSkillVersion(input); },
+    }));
+    const result = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(1);
+    expect(exported).toEqual([v1]);
+    expect(result.sourceVersion).toBeUndefined();
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(claimWrites.length).toBeGreaterThan(0);
+    expect(claimWrites.every((raw) => JSON.parse(raw).sourceVersion === undefined)).toBe(true);
+  });
+
+  it('H04c legacy without snapshot and mismatching manifest is a preserved conflict', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h04c-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const exportDir = path.join(tmpDir, 'v1-export');
+    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: exportDir });
+    writeClaim(p.bobClaim, legacyIntent(manifestOf(exportDir)));
+    await publishPool('b', 'v2');
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+    const failure = await makeInstallations()
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('conflict');
+    expect((failure as SkillInstallationError).message).toMatch(/different source payload/);
+    expect(readHits).toBe(1);
+    expect(exportHits).toBe(1);
+    const retained = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(retained.id).toBe('install-legacy');
+    expect(retained.skillName).toBe('myskill');
+    expect(retained.source).toBe('dispatch://myskill');
+    expect(retained.sourceVersion).toBeUndefined();
+    expect(fs.existsSync(p.bobTarget)).toBe(false);
+  });
+
+  it('H04d legacy all-published recovery performs zero query/export', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h04d-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    const exportDir = path.join(tmpDir, 'v1-export');
+    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: exportDir });
+    const intent = legacyIntent(manifestOf(exportDir));
+    (intent.targets as { state: string }[])[0].state = 'published';
+    writeClaim(p.bobClaim, intent);
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('must not read latest'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(result.sourceVersion).toBeUndefined();
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+  });
+
+  it('H05 fresh pool install selects once and persists the claim before export', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h05-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    let readHits = 0;
+    let exportHits = 0;
+    const claimAtExport: { exists: boolean; sourceVersion?: string }[] = [];
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+      exportSkillVersion: async (input) => {
+        exportHits++;
+        const exists = fs.existsSync(p.bobClaim);
+        claimAtExport.push({
+          exists,
+          ...(exists ? { sourceVersion: JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8')).sourceVersion } : {}),
+        });
+        return real.exportSkillVersion(input);
+      },
+    }));
+    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(readHits).toBe(1);
+    expect(exportHits).toBe(1);
+    expect(claimAtExport).toEqual([{ exists: true, sourceVersion: v1 }]);
+    expect(result.sourceVersion).toBe(v1);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+  });
+
+  it('H05 fresh pool missing source still fails with one query and no claim', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h05b-');
+    const p = paths();
+    let readHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+    }));
+    const failure = await makeInstallations()
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('source_missing');
+    expect(readHits).toBe(1);
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+  });
+
+  it('H06 claim disappears between preflight and protocol: fresh reselects current', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h06a-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const v2 = await publishPool('b', 'v2');
+    expect(v2).not.toBe(v1);
+    writeClaim(p.bobClaim, {
+      schema_version: 3,
+      token: 'tok-old',
+      id: 'install-old',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      sourceVersion: v1,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      sourceSnapshot: '.skill-srcsnap-myskill-old',
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    });
+
+    let preflightReads = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalRead = real.readSync.bind(real);
+        real.readSync = (rel: string) => {
+          const raw = originalRead(rel);
+          if (rel === '.myskill.installing' && preflightReads === 0) {
+            preflightReads++;
+            fs.rmSync(p.bobClaim);
+          }
+          return raw;
+        };
+      }
+      return real;
+    };
+
+    let readHits = 0;
+    const exported: string[] = [];
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+      exportSkillVersion: async (input) => { exported.push(input.version); return real.exportSkillVersion(input); },
+    }));
+    const result = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(preflightReads).toBe(1);
+    expect(readHits).toBe(1);
+    expect(exported).toEqual([v2]);
+    expect(result.sourceVersion).toBe(v2);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v2');
+  });
+
+  it('H06 losing the exclusive claim discards our fresh selection and recovers the winner', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h06b-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    const v2 = await publishPool('b', 'v2');
+    const opponent = {
+      schema_version: 3,
+      token: 'tok-opponent',
+      id: 'install-opponent',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      sourceVersion: v1,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      sourceSnapshot: '.skill-srcsnap-myskill-opponent',
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    };
+    let exclusiveHits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalWrite = real.writeExclusiveSync.bind(real);
+        real.writeExclusiveSync = (rel: string, content: string) => {
+          if (rel === '.myskill.installing' && exclusiveHits === 0) {
+            exclusiveHits++;
+            fs.writeFileSync(p.bobClaim, JSON.stringify(opponent, null, 2));
+          }
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+
+    let readHits = 0;
+    const exported: string[] = [];
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async (name: string) => { readHits++; return real.readPublished(name); },
+      exportSkillVersion: async (input) => { exported.push(input.version); return real.exportSkillVersion(input); },
+    }));
+    const result = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(exclusiveHits).toBe(1);
+    expect(readHits).toBe(1);
+    expect(exported).toEqual([v1]);
+    expect(result.operationId).toBe('install-opponent');
+    expect(result.sourceVersion).toBe(v1);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+    expect(v2).not.toBe(v1);
   });
 });

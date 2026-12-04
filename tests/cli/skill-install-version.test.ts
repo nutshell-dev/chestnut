@@ -16,7 +16,8 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { skillInstallUserCommand, skillInstallClawCommand } from '../../src/cli/commands/skill.js';
-import { createSkillVersions } from '../../src/foundation/skill-system/index.js';
+import { createSkillVersions, SkillInstallationError, SkillVersionError } from '../../src/foundation/skill-system/index.js';
+import { CliError } from '../../src/cli/errors.js';
 import { SKILL_COMMIT_PROOF } from '../../src/foundation/skill-system/skill-paths.js';
 import { sha256Hex } from '../../src/foundation/node-utils/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
@@ -315,4 +316,84 @@ describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）
     expect(fs.existsSync(clawSkillDir('bob'))).toBe(false);
     expect(fs.existsSync(clawClaimPath('bob'))).toBe(true);
   });
+
+
+  it('H02 CLI：固定版本恢复在最新查询故障时仍返回记录版本 v1（零最新查询）', async () => {
+    await publishDispatch('a', 'v1');
+    const v1 = (await (await dispatchVersions()).readPublished('myskill')).sourceVersion;
+    makeClaw('bob');
+
+    let crashed = false;
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input) => {
+        if (!crashed) { crashed = true; throw new Error('simulated pinned export crash'); }
+        return real.exportSkillVersion(input);
+      },
+    }));
+    await expect(skillInstallClawCommand(deps, 'bob', 'myskill'))
+      .rejects.toThrow(/pinned source version .* cannot be exported/);
+    crashSpy.mockRestore();
+    const claim = JSON.parse(fs.readFileSync(clawClaimPath('bob'), 'utf-8'));
+    expect(claim.sourceVersion).toBe(v1);
+    expect(claim.manifest).toEqual([]);
+
+    await publishDispatch('b', 'v2');
+    killHolder(clawClaimPath('bob'));
+
+    let readHits = 0;
+    const exported: string[] = [];
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async (input) => { exported.push(input.version); return real.exportSkillVersion(input); },
+    }));
+    const { audit, events } = makeAudit();
+    await skillInstallClawCommand(deps, 'bob', 'myskill', { audit });
+
+    expect(readHits).toBe(0);
+    expect(exported).toEqual([v1]);
+    expect(fs.readFileSync(path.join(clawSkillDir('bob'), 'SKILL.md'), 'utf-8')).toBe('# myskill v1\n');
+    expect(fs.existsSync(clawClaimPath('bob'))).toBe(false);
+    const installEvents = events.filter((e) => e[0] === 'cli_skill_install');
+    expect(installEvents).toHaveLength(1);
+    expect(installEvents[0]).toContain(`source_version=${v1}`);
+  }, WORKFLOW_TEST_TIMEOUT_MS);
+
+  it('H04 CLI：legacy 无固定版本且无快照仍需要最新比较；查询失败时不追认来源', async () => {
+    await publishDispatch('a', 'v1');
+    const versions = await dispatchVersions();
+    const v1 = (await versions.readPublished('myskill')).sourceVersion;
+    const exportDir = path.join(testDir, 'h04-cli-export');
+    await versions.exportSkillVersion({ name: 'myskill', version: v1, destination: exportDir });
+    const intent = {
+      schema_version: 2,
+      token: 'tok-h04-cli',
+      id: 'install-h04-cli',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: manifestOf(exportDir),
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    };
+    fs.mkdirSync(clawSkillsParent('bob'), { recursive: true });
+    fs.writeFileSync(clawClaimPath('bob'), JSON.stringify(intent, null, 2));
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new SkillVersionError('not_found', 'simulated legacy latest unavailable'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+
+    const failure = await skillInstallClawCommand(deps, 'bob', 'myskill')
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(CliError);
+    const ownerError = (failure as CliError).cause;
+    expect(ownerError).toBeInstanceOf(SkillInstallationError);
+    expect((ownerError as SkillInstallationError).kind).toBe('source_missing');
+    expect(readHits).toBe(1);
+    expect(exportHits).toBe(0);
+    expect(fs.existsSync(clawClaimPath('bob'))).toBe(true);
+    expect(fs.existsSync(clawSkillDir('bob'))).toBe(false);
+  }, WORKFLOW_TEST_TIMEOUT_MS);
 });

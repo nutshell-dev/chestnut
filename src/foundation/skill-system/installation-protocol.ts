@@ -23,7 +23,7 @@ import {
 } from '../process-exec/index.js';
 import { copyDirectoryConfirmed, isFileNotFound, type AtomicWriteResult, type FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
-import type { SkillVersions } from './version-types.js';
+import { SkillVersionError, type SkillVersions } from './version-types.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX } from './skill-paths.js';
 import {
@@ -1296,10 +1296,8 @@ export interface RunSkillInstallOptions {
   targets: RunSkillInstallTarget[];
   /** 固定的 SkillVersions（同模块创建后注入，不是 caller 业务 callback）。 */
   versions: SkillVersions;
-  /** 池来源模式：fresh 固定该 commit；恢复以 intent 内 sourceVersion 为准。 */
+  /** 池来源模式：fresh 才选当前 published commit；恢复以 intent 内 sourceVersion 为准。 */
   pinned: boolean;
-  /** 池来源 begin 选定的当前 published commit（legacy 恢复只作 manifest 比对）。 */
-  sourceVersion?: string;
   /** 本地安装 user 目标采用 Motion 自有 skills 布局（schema 4）。 */
   localMotionLayout?: true;
   diagnostics: SkillInstallationDiagnostic[];
@@ -1361,6 +1359,40 @@ export async function runSkillInstall(
     requestId: opts.requestId,
   };
 
+  /**
+   * 只在真正需要新来源时读取当前 published 版本（H）：fresh 池安装一次；
+   * legacy 无固定版本、需要发布且无可用快照时一次，仅作 manifest 比较材料。
+   * 已固定版本/仅清理路径不得经过本查询。
+   */
+  const selectCurrentPublishedVersion = async (): Promise<string> => {
+    try {
+      return (await opts.versions.readPublished(opts.skillName)).sourceVersion;
+    } catch (error) {
+      if (error instanceof SkillVersionError && error.kind === 'not_found') {
+        throw installationError(
+          ctx,
+          'source_missing',
+          `dispatch-skill "${opts.skillName}" not found`,
+          { cause: error, evidence: [opts.claimFs.resolve(opts.claimRel)] },
+        );
+      }
+      if (error instanceof SkillVersionError) {
+        throw installationError(
+          ctx,
+          'source_version_unavailable',
+          `Skill "${opts.skillName}" published source version is unavailable: ${error.message}`,
+          { cause: error, evidence: error.evidence },
+        );
+      }
+      throw installationError(
+        ctx,
+        'io_failed',
+        `Skill "${opts.skillName}" published source could not be read`,
+        { cause: error, evidence: [opts.claimFs.resolve(opts.claimRel)] },
+      );
+    }
+  };
+
   // claim 是否已在场（恢复/冲突判读路径）——未知 I/O 原样上抛，不当可写。
   let claimExisted = true;
   try {
@@ -1418,15 +1450,7 @@ export async function runSkillInstall(
       });
     }
     if (opts.pinned) {
-      if (opts.sourceVersion === undefined) {
-        throw installationError(
-          ctx,
-          'source_version_unavailable',
-          `Skill "${opts.skillName}" has no fixed source version to install`,
-          { evidence: [opts.claimRel] },
-        );
-      }
-      const pinnedVersion = opts.sourceVersion;
+      const pinnedVersion = await selectCurrentPublishedVersion();
       await opts.claimFs.ensureDir(claimDirRel);
       const fresh: SkillInstallIntent = {
         schema_version: 3,
@@ -1601,16 +1625,7 @@ export async function runSkillInstall(
         if (opts.pinned) {
           // legacy 无 sourceVersion：用当前 published 导出物作「live 等价物」比对，
           // 相符才恢复；不把当前 commit 追认成旧 intent 的来源。
-          const comparatorVersion = opts.sourceVersion;
-          if (comparatorVersion === undefined) {
-            throw installationError(
-              ctx,
-              'source_version_unavailable',
-              `Skill "${opts.skillName}" has an interrupted install without a fixed source version ` +
-              `(claim: ${opts.claimRel}); fail-closed, not falling back to live bytes`,
-              { evidence: [opts.claimRel] },
-            );
-          }
+          const comparatorVersion = await selectCurrentPublishedVersion();
           await exportPinnedSnapshot(comparatorVersion, candidate);
           const liveManifest = computeSkillSourceManifest(deps.fsFactory(candidate));
           if (JSON.stringify(liveManifest) !== JSON.stringify(intent.manifest)) {
