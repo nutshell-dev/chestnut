@@ -31,6 +31,7 @@ import { createDeliveryPacketPreparer } from './delivery-packet-store.js';
 import { TaskMutationQueue } from './task-mutation-queue.js';
 import { MAX_POST_PROCESSOR_DEFERS } from './constants.js';
 import { readPostProcessInput, writePostProcessInput } from './post-process-input-store.js';
+import { captureFailureEvidence } from './failure-evidence.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_FAILED_DIR,
@@ -139,6 +140,7 @@ interface PendingProcessingExit {
   readonly document: Record<string, unknown>;
   readonly countPath?: string;
   readonly count?: number;
+  readonly original?: unknown;
 }
 
 export interface TaskCompletionOwnerDeps {
@@ -223,6 +225,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   const processingMeta = new Map<string, { readonly sourceDigest: string; readonly processorName: string }>();
   const pendingDeferCounts = new Map<string, number>();
   const pendingExits = new Map<string, PendingProcessingExit>();
+  const pendingDeferSeeds = new Map<string, { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string }>();
   const active = new Set<Promise<unknown>>();
   let processingStopped = false;
   let recoveryPending = false;
@@ -758,6 +761,9 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       }
     }
     const startedTokens = new Set(started.map(record => record.token));
+    for (const token of deferred) {
+      if (failed.has(token)) throw new Error(`conflicting post-processing exits for token ${token} of ${taskId}`);
+    }
     for (const token of [...deferred, ...failed]) {
       if (!startedTokens.has(token)) throw new Error(`orphan post-processing exit for token ${token} of ${taskId}`);
     }
@@ -846,17 +852,6 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     return (task as { postProcessor?: string }).postProcessor ?? 'identity';
   }
 
-  function serializeProcessingError(error: unknown): Record<string, unknown> {
-    if (!(error instanceof Error)) return { message: formatErr(error) };
-    const record = error as Error & { code?: unknown; cause?: unknown };
-    return {
-      name: record.name,
-      message: record.message,
-      ...(record.code !== undefined ? { code: record.code } : {}),
-      ...(record.cause !== undefined ? { cause: serializeProcessingError(record.cause) } : {}),
-    };
-  }
-
   async function beginProcessingLocked(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
     if (processingStopped) return { kind: 'held', reason: 'completion_owner_stopping' };
     const taskId = String(task.id);
@@ -876,6 +871,11 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
       if (runningProcessing.get(taskId) === last.token) return { kind: 'owned', state: 'running' };
       if (!records.deferred.has(last.token)) {
         return { kind: 'held', reason: 'post_process_outcome_unconfirmed' };
+      }
+      if ((records.deferCounts.get(last.token) ?? 0) >= MAX_POST_PROCESSOR_DEFERS) {
+        // An exhausted defer is a terminal decision; never publish a fourth
+        // started record before the fixed failure completion is committed.
+        return { kind: 'held', reason: 'post_process_defer_exhausted' };
       }
       if (last.sourceDigest !== sourceDigest) return { kind: 'held', reason: 'post_process_input_changed' };
       if (last.processorName !== undefined && last.processorName !== processorName) {
@@ -960,15 +960,33 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         errors.push(error); blocked(item.id, 'completion_candidate', error);
       }
     }
+    for (const seed of [...pendingDeferSeeds.values()]) {
+      try {
+        const disposition = await advanceDefer(seed);
+        if (disposition.kind === 'held') {
+          errors.push(new Error(disposition.reason));
+        }
+      } catch (error) {
+        // silent: the seed and original reason stay owned for the next retry.
+        errors.push(error); blocked(seed.taskId, 'post_process_defer', error);
+      }
+    }
     for (const [key, exit] of [...pendingExits]) {
       try {
-        if (exit.countPath !== undefined && exit.count !== undefined) {
-          await writeDurableDeferCount(exit.taskId, exit.count);
+        if (exit.kind === 'failure') {
+          await advanceExit(exit.taskId, key);
+          continue;
         }
-        await publishProcessingRecordExclusive(exit.taskId, exit.name, exit.document);
-        pendingExits.delete(key);
-        if (exit.kind === 'defer') pendingDeferCounts.delete(`${exit.taskId}:${exit.token}:defer`);
-        if (runningProcessing.get(exit.taskId) === exit.token) runningProcessing.delete(exit.taskId);
+        await mutationQueue.run(exit.taskId, async () => {
+          if (exit.countPath !== undefined && exit.count !== undefined) {
+            await writeDurableDeferCount(exit.taskId, exit.count);
+          }
+          await publishProcessingRecordExclusive(exit.taskId, exit.name, exit.document);
+          pendingExits.delete(key);
+          pendingDeferCounts.delete(`${exit.taskId}:${exit.token}:defer`);
+          pendingDeferSeeds.delete(key);
+          if (runningProcessing.get(exit.taskId) === exit.token) runningProcessing.delete(exit.taskId);
+        });
       } catch (error) {
         // silent: the same fixed exit stays owned and the aggregate schedules retry.
         errors.push(error); blocked(exit.taskId, `post_process_${exit.kind}`, error);
@@ -1010,6 +1028,7 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
     for (const id of projections.keys()) recoverable.push(`projection:${id}`);
     for (const exit of pendingExits.values()) unsafe.push(`exit:${exit.taskId}:${exit.token}:${exit.kind}`);
+    for (const seed of pendingDeferSeeds.values()) unsafe.push(`exit:${seed.taskId}:${seed.token}:defer`);
     if (recoveryPending) recoverable.push('completion_recovery');
     return { unsafe: [...new Set(unsafe)], recoverable: [...new Set(recoverable)] };
   }
@@ -1065,27 +1084,44 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
     }
   }
 
-  async function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition> {
-    // A direct writer must refuse an unconfirmed/old root exactly like the
-    // owner's admission path; this is not a fail-soft held receipt.
+  function finishProcessingDefer(taskId: string, token: string, reason: string): Promise<DeferDisposition> {
+    const key = `${taskId}:${token}:defer`;
+    if (!pendingDeferSeeds.has(key)) {
+      pendingDeferSeeds.set(key, {
+        taskId, token, reason,
+        capturedAtMs: Date.now(),
+        capturedAt: now(),
+      });
+    }
+    return track(Promise.resolve().then(() => advanceDefer(pendingDeferSeeds.get(key)!)).finally(wake));
+  }
+
+  async function advanceDefer(seed: { readonly taskId: string; readonly token: string; readonly reason: string; readonly capturedAtMs: number; readonly capturedAt: string }): Promise<DeferDisposition> {
+    const { taskId, token } = seed;
+    const key = `${taskId}:${token}:defer`;
+    // The seed is owned before this first await; a gate failure rejects the
+    // caller but never loses the reason.
     await requireConfirmedQueueProtocol(fs);
     return mutationQueue.run(taskId, async (): Promise<DeferDisposition> => {
       try {
         const records = await listProcessing(taskId);
         confirmProcessingRecords(records);
-        if (records.failed.has(token)) return { kind: 'held', reason: 'post_process_failed' };
+        if (records.failed.has(token)) {
+          pendingDeferSeeds.delete(key);
+          return { kind: 'held', reason: 'post_process_failed' };
+        }
         const latest = records.started.at(-1);
         if (latest === undefined || latest.token !== token) {
           return { kind: 'held', reason: 'post_process_outcome_unconfirmed' };
         }
         const existing = records.deferCounts.get(token);
         if (existing !== undefined) {
+          pendingDeferSeeds.delete(key);
           if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
           return existing >= MAX_POST_PROCESSOR_DEFERS
             ? { kind: 'exhausted', count: existing }
             : { kind: 'retry', count: existing };
         }
-        const key = `${taskId}:${token}:defer`;
         let count = pendingDeferCounts.get(key);
         if (count === undefined) {
           const legacy = await readDeferCount(taskId);
@@ -1096,18 +1132,13 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         }
         let pending = pendingExits.get(key);
         if (pending === undefined) {
-          const document: Record<string, unknown> = {
-            schema_version: 1,
-            kind: 'ats_post_processing_defer',
-            taskId,
-            token,
-            sequence: latest.sequence,
-            count,
-            reason,
-            deferredAt: now(),
-          };
           pending = {
-            taskId, token, kind: 'defer', name: `${token}.defer.json`, document,
+            taskId, token, kind: 'defer', name: `${token}.defer.json`,
+            document: {
+              schema_version: 1, kind: 'ats_post_processing_defer',
+              taskId, token, sequence: latest.sequence, count,
+              reason: seed.reason, deferredAt: seed.capturedAt,
+            },
             countPath: `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/post-process.defer-count`, count,
           };
           pendingExits.set(key, pending);
@@ -1116,42 +1147,57 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
         await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
         pendingExits.delete(key);
         pendingDeferCounts.delete(key);
+        pendingDeferSeeds.delete(key);
         if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
         return count >= MAX_POST_PROCESSOR_DEFERS
           ? { kind: 'exhausted', count }
           : { kind: 'retry', count };
       } catch (error) {
+        // silent: the fixed seed/exit stays owned and retry resumes the same count.
         blocked(taskId, 'post_process_defer', error);
         return { kind: 'held', reason: formatErr(error) };
       }
     });
   }
 
-  async function finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void> {
+  function finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void> {
+    const key = `${taskId}:${token}:failure`;
+    if (!pendingExits.has(key)) {
+      const capture = captureFailureEvidence(error);
+      pendingExits.set(key, {
+        taskId, token, kind: 'failure', name: `${token}.failure.json`,
+        document: {
+          schema_version: 1, kind: 'ats_post_processing_failure',
+          taskId, token, error: capture.evidence,
+          errorUnsafe: capture.unsafe,
+          ...(capture.diagnostics.length > 0 ? { errorDiagnostics: capture.diagnostics } : {}),
+          failedAt: now(),
+        },
+        original: error,
+      });
+    }
+    return track(Promise.resolve().then(() => advanceExit(taskId, key)).finally(wake));
+  }
+
+  async function advanceExit(taskId: string, key: string): Promise<void> {
+    // The candidate is already owned; this is the first await.
     await requireConfirmedQueueProtocol(fs);
     await mutationQueue.run(taskId, async () => {
-      failedProcessing.set(taskId, `post_process_failure: ${formatErr(error)}`);
-      const key = `${taskId}:${token}:failure`;
-      let pending = pendingExits.get(key);
-      if (pending === undefined) {
-        pending = {
-          taskId, token, kind: 'failure', name: `${token}.failure.json`,
-          document: {
-            schema_version: 1, kind: 'ats_post_processing_failure',
-            taskId, token, error: serializeProcessingError(error), failedAt: now(),
-          },
-        };
-        pendingExits.set(key, pending);
+      const pending = pendingExits.get(key);
+      if (pending === undefined) return;
+      const records = await listProcessing(taskId);
+      confirmProcessingRecords(records);
+      const latest = records.started.at(-1);
+      if (latest === undefined || latest.token !== pending.token) {
+        throw new Error(`post-processing exit token ${pending.token} is not the current started record`);
       }
-      try {
-        await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
+      if (records.failed.has(pending.token)) {
         pendingExits.delete(key);
-      } catch (publishError) {
-        // silent: the fixed exit stays owned and retry publishes the same error.
-        blocked(taskId, 'post_process_failure', publishError);
-      } finally {
-        if (runningProcessing.get(taskId) === token) runningProcessing.delete(taskId);
+        return;
       }
+      await publishProcessingRecordExclusive(taskId, pending.name, pending.document);
+      pendingExits.delete(key);
+      failedProcessing.set(taskId, `post_process_failure: ${formatErr(pending.original)}`);
     });
   }
 

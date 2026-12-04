@@ -28,6 +28,9 @@ describe('completion owner retains and schedules all unfinished work', () => {
       isIdempotent: true, maxRetries: 2, retryCount: 0, completionProtocol: 2, deliveryMode: 'inbox' };
     await fs.ensureDir('tasks/queues/running');
     await fs.writeAtomic(`tasks/queues/running/${ID}.json`, JSON.stringify(task));
+    await fs.writeAtomic(`tasks/queues/results/${ID}/post-process-input.json`, JSON.stringify({
+      schema_version: 1, content: 'raw', source_is_error: false,
+    }));
     await activateQueueProtocol(fs, 3);
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date', 'performance'] });
     send.mockClear();
