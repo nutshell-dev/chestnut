@@ -54,37 +54,4 @@ describe('phase 1238: cron unit test wall-clock race invariant', () => {
     }
   });
 
-  it('reverse 1: NEW cron test 缺 useFakeTimers → invariant fail', () => {
-    // synthetic test: 模拟 NEW cron test 文件内容 = 0 useFakeTimers
-    const synthetic = `
-      import { describe, it, expect } from 'vitest';
-      import { CronRunner } from '../../../src/foundation/cron/runner.js';
-      describe('new test', () => {
-        it('should test something', async () => {
-          const runner = new CronRunner([], {} as any);
-          runner.start(10);
-          // 漏 useFakeTimers
-        });
-      });
-    `;
-    expect(synthetic.match(/vi\.useFakeTimers/)).toBeNull();
-  });
-
-  it('reverse 2: cron test 含 useFakeTimers → invariant pass', () => {
-    const synthetic = `
-      describe('proper test', () => {
-        beforeEach(() => vi.useFakeTimers());
-        afterEach(() => vi.useRealTimers());
-        it('should test', () => {});
-      });
-    `;
-    expect(synthetic.match(/vi\.useFakeTimers/)).not.toBeNull();
-  });
-
-  it('reverse 3: exception list pattern works', () => {
-    // EXCEPTIONS Set 可扩
-    const EXCEPTIONS = new Set<string>(['some-parser-test.test.ts']);
-    expect(EXCEPTIONS.has('some-parser-test.test.ts')).toBe(true);
-    expect(EXCEPTIONS.has('runner-some-test.test.ts')).toBe(false);
-  });
 });

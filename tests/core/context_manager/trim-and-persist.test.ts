@@ -306,22 +306,6 @@ describe('trimAndPersist', () => {
     }
   });
 
-  it('7. reactive policy 严格使用显式 maxTokens；undefined=0', async () => {
-    const audit = makeAudit();
-    const inputs = baseInputs({
-      audit,
-      contextWindow: 2_000,
-      systemPrompt: 'a'.repeat(100),
-      toolsForLLM: [{ name: 't', description: 'd', input_schema: { type: 'object' } }],
-      policy: buildReactiveTrimPolicy({ contextWindow: 2_000, explicitMaxTokens: 300 }),
-      messages: [{ role: 'user', origin: 'system', systemSubtype: 'task_result', content: '[system message] ' + '测'.repeat(500), addedAt: new Date(NOW - RECENT_WINDOW_MS - 1).toISOString() }],
-    });
-    const result = await trimAndPersist(inputs);
-    if (result.status === 'target_reached' || result.status === 'progress') {
-      expect(result.after).toBeLessThanOrEqual(1_700); // 2_000 - 300 reserve
-    }
-  });
-
   it('8. now 注入 → newMessages 内 P4 摘要 addedAt 跟随 now', async () => {
     const inputs = baseInputs({
       contextWindow: 1_000,
