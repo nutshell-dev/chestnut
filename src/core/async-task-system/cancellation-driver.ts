@@ -136,7 +136,7 @@ export class CancellationDriver {
   private readonly now: () => number;
   private readonly monotonicNow: () => number;
   private readonly observationSequence = new Map<string, number>();
-  private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord }>();
+  private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord; readonly phase: 'requesting' | 'result'; readonly captureId: string }>();
   private initializePromise?: Promise<void>;
   private scanInFlight?: Promise<void>;
   private readonly failures = new Map<string, { readonly context: string; readonly error: unknown; readonly taskId?: string; readonly auditError?: unknown; readonly atMs: number }>();
@@ -520,7 +520,10 @@ export class CancellationDriver {
         committed.kind === 'conflict' ? `conflict:${committed.paths.join(',')}` : formatErr(committed.cause),
         schedule.taskId);
       if (committed.kind === 'held') {
-        this.pendingObservation.set(schedule.taskId, { path: committed.path, record: enriched });
+        const phase = requesting ? 'requesting' as const : 'result' as const;
+        this.pendingObservation.set(schedule.taskId, {
+          path: committed.path, record: enriched, phase, captureId: newUuid(),
+        });
       } else {
         this.observationSequence.set(schedule.taskId, sequence);
       }
