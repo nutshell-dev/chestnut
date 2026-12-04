@@ -573,7 +573,7 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     const document = JSON.parse(await f.fs.read(`${failurePath}/${failureName}`)) as {
       error: { schema_version: number; root: { kind: string; id: number }; nodes: Array<{ id: number; kind: string; type: string; fields?: Record<string, { value?: unknown; id?: number }> }> };
     };
-    expect(document.error.schema_version).toBe(1);
+    expect(document.error.schema_version).toBe(2);
     expect(document.error.root).toMatchObject({ kind: 'ref' });
     const rootNode = document.error.nodes.find(node => node.id === document.error.root.id);
     expect(rootNode).toMatchObject({ kind: 'error', type: 'Error' });
