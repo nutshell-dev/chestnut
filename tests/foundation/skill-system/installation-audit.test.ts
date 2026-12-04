@@ -9,7 +9,8 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
+import { captureCurrentProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
 import { skillInstallUserCommand, skillInstallClawCommand } from '../../../src/cli/commands/skill.js';
 import { CliError } from '../../../src/cli/errors.js';
@@ -358,7 +359,10 @@ describe('phase 2304 Step I: completion audit failure preserves operation facts'
       clawspace,
       auditFile: path.join(tmpDir, 'audit.tsv'),
       bobDir: path.join(tmpDir, '.chestnut', 'claws', 'bob'),
+      bobSkills: path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills'),
       bobTarget: path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills', 'myskill'),
+      bobClaim: path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills', '.myskill.installing'),
+      claimPath: path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'),
     };
   }
 
@@ -551,5 +555,245 @@ describe('phase 2304 Step I: completion audit failure preserves operation facts'
     expect(rows.find((r) => r.type === 'skill_install_failed')?.operationId).toBe(typed.details.operationId);
     expect(rows.some((r) => r.type === 'skill_install_completed')).toBe(false);
     expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
+  });
+
+
+  function killHolderAt(claimFile: string): void {
+    const claim = JSON.parse(fs.readFileSync(claimFile, 'utf-8'));
+    claim.pid = 99999;
+    delete claim.holder;
+    delete claim.holder_observation;
+    delete claim.process_start_time;
+    fs.writeFileSync(claimFile, JSON.stringify(claim, null, 2));
+  }
+
+  function takeoverWriteFault(claimRoot: string, claimRel: string, injected: Error) {
+    let hits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(claimRoot)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string): AtomicWriteResult => {
+          if (rel === claimRel && JSON.parse(content).holder_observation?.decision === 'takeover') {
+            hits++;
+            throw injected;
+          }
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+    return { factory, hits: () => hits };
+  }
+
+  it('K03a fixed pool normal takeover audit binds the original operation', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k03a-');
+    const p = paths();
+    fs.mkdirSync(p.bobDir, { recursive: true });
+    await makeInstallations(makeAudit().audit).installFromDirectory({ sourceDirectory: makeSource() });
+    const audit = makeAuditSink();
+
+    let crashed = false;
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      exportSkillVersion: async (input) => {
+        if (!crashed) { crashed = true; throw new Error('simulated export crash'); }
+        return real.exportSkillVersion(input);
+      },
+    }));
+    await expect(makeInstallations(audit).installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills }))
+      .rejects.toThrow(/cannot be exported/);
+    crashSpy.mockRestore();
+    const before = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    killHolderAt(p.bobClaim);
+
+    const result = await makeInstallations(audit).installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    const rows = readAuditRows(p.auditFile);
+    const takeovers = rows.filter((r) => r.type === 'skill_install_claim'
+      && r.payload.includes('"result":"takeover"'));
+    expect(takeovers).toHaveLength(1);
+    const firstAcquired = rows.find((r) => r.type === 'skill_install_claim'
+      && r.payload.includes('"result":"acquired"'));
+    const completed = rows.find((r) => r.type === 'skill_install_completed');
+    expect(takeovers[0].operationId).toBe(before.id);
+    expect(takeovers[0].requestId).not.toBe(firstAcquired?.requestId);
+    expect(takeovers[0].requestId).toBe(completed?.requestId);
+    expect(completed?.operationId).toBe(before.id);
+    expect(result.operationId).toBe(before.id);
+    expect(result.sourceVersion).toBe(before.sourceVersion);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+  });
+
+  it('K03b local partial normal takeover audit binds the original operation', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k03b-');
+    const src = makeSource();
+    const audit = makeAuditSink();
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      importSkill: async () => { throw new Error('simulated dispatch crash'); },
+    }));
+    await expect(makeInstallations(audit).installFromDirectory({ sourceDirectory: src }))
+      .rejects.toThrow(/simulated dispatch crash/);
+    crashSpy.mockRestore();
+    const before = JSON.parse(fs.readFileSync(path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'), 'utf-8'));
+    killHolderAt(path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'));
+
+    const result = await makeInstallations(audit).installFromDirectory({ sourceDirectory: src });
+    const rows = readAuditRows(paths().auditFile);
+    const takeovers = rows.filter((r) => r.type === 'skill_install_claim'
+      && r.payload.includes('"result":"takeover"'));
+    const completed = rows.find((r) => r.type === 'skill_install_completed');
+    expect(takeovers).toHaveLength(1);
+    expect(takeovers[0].operationId).toBe(before.id);
+    expect(takeovers[0].requestId).toBe(completed?.requestId);
+    expect(completed?.operationId).toBe(before.id);
+    expect(result.operationId).toBe(before.id);
+    expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing')))
+      .toBe(false);
+  });
+
+  it.each(['invalid', 'foreign', 'unknown', 'current'] as const)(
+    'K04 rejected %s holder keeps the observed operation association and claim bytes',
+    async (mode) => {
+      tmpDir = await createTrackedTempDir('skill-install-k04-');
+      const src = makeSource();
+      const p = paths();
+      fs.mkdirSync(path.dirname(paths().claimPath), { recursive: true });
+      const capture = mode === 'invalid'
+        ? { kind: 'captured', value: '{bad json' }
+        : mode === 'foreign'
+          ? {
+            kind: 'captured',
+            value: JSON.stringify({
+              version: 1,
+              pid: 99999,
+              startTime: 'Sat May 18 10:30:00 2026',
+              source: { platform: 'darwin', hostname: 'foreign-host', tzEnv: null, timeZone: 'UTC' },
+              basis: 'posix-lstart-second',
+              capturedAtMs: 1_000_000_000_000,
+            }),
+          }
+          : mode === 'unknown'
+            ? { kind: 'unknown', reason: 'identity_unverifiable', evidence: '' }
+            : captureCurrentProcessRef();
+      const intent = {
+        schema_version: 4,
+        token: `tok-k04-${mode}`,
+        id: `install-k04-${mode}`,
+        skillName: 'myskill',
+        source: src,
+        pid: 99999,
+        startedAt: new Date().toISOString(),
+        manifest: [],
+        targets: [
+          { id: 'user', state: 'pending', preState: 'absent' },
+          { id: 'dispatch', state: 'pending', preState: 'absent' },
+        ],
+        holder: { version: 1, capture },
+      };
+      fs.writeFileSync(paths().claimPath, JSON.stringify(intent, null, 2));
+      const claimBytes = fs.readFileSync(paths().claimPath, 'utf-8');
+      const audit = makeAuditSink();
+
+      const failure = await makeInstallations(audit).installFromDirectory({ sourceDirectory: src })
+        .then(() => undefined, (error: unknown) => error);
+      expect(failure).toBeInstanceOf(SkillInstallationError);
+      const typed = failure as SkillInstallationError;
+      expect(typed.kind).toBe('in_progress');
+      expect(typed.details.operationId).toBe(intent.id);
+      expect(typed.details.targets.every((t) => t.state === 'pending')).toBe(true);
+      expect(fs.readFileSync(paths().claimPath, 'utf-8')).toBe(claimBytes);
+      const rows = readAuditRows(paths().auditFile);
+      const rejected = rows.find((r) => r.type === 'skill_install_claim'
+        && r.payload.includes('"result":"rejected"'));
+      expect(rejected?.operationId).toBe(intent.id);
+      expect(rows.some((r) => r.type === 'skill_install_claim' && r.payload.includes('"result":"takeover"'))).toBe(false);
+      expect(rows.find((r) => r.type === 'skill_install_failed')?.operationId).toBe(intent.id);
+      expect(p).toBeDefined();
+    },
+  );
+
+  it('K05 takeover primary failure plus FAILED audit failure keeps the primary and both facts', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k05-');
+    setupCli();
+    const p = paths();
+    fs.mkdirSync(p.bobDir, { recursive: true });
+    fs.mkdirSync(p.bobSkills, { recursive: true });
+    const fixedVersion = '1'.repeat(40);
+    const intent = {
+      schema_version: 3,
+      token: 'tok-k05',
+      id: 'install-k05',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      sourceVersion: fixedVersion,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      targets: [{ id: 'claw', state: 'published', preState: 'absent' }],
+    };
+    fs.writeFileSync(p.bobClaim, JSON.stringify(intent, null, 2));
+    const claimBytes = fs.readFileSync(p.bobClaim, 'utf-8');
+
+    const primary = Object.assign(new Error('takeover write throw'), { code: 'EIO' });
+    const auditError = new Error('failed audit sink');
+    const { audit, counts } = selectiveAudit(makeAuditSink(), (type) =>
+      type === 'skill_install_failed' ? auditError : undefined);
+    const injection = takeoverWriteFault(p.bobSkills, '.myskill.installing', primary);
+    const failure = await skillInstallClawCommand({ fsFactory: injection.factory }, 'bob', 'myskill', { audit })
+      .then(() => undefined, (error: unknown) => error);
+    const typed = ownerErrorOf(failure);
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(primary);
+    expect(typed.details.operationId).toBe(intent.id);
+    expect(typed.details.sourceVersion).toBe(fixedVersion);
+    expect(typed.details.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
+    expect(typed.details.diagnostics.some((d) => d.stage === 'audit_emit' && d.path === 'skill_install_failed' && d.error === auditError)).toBe(true);
+    expect(counts.get('skill_install_failed')).toBe(1);
+    expect(injection.hits()).toBe(1);
+    expect(fs.readFileSync(p.bobClaim, 'utf-8')).toBe(claimBytes);
+  });
+
+  it('K06 takeover CLAIM audit single-point failure fails without COMPLETED and keeps content', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k06-');
+    const src = makeSource();
+    const p = paths();
+    fs.mkdirSync(p.targetParent, { recursive: true });
+    fs.mkdirSync(path.join(p.targetParent, 'myskill'), { recursive: true });
+    fs.writeFileSync(path.join(p.targetParent, 'myskill', 'SKILL.md'), '# published before takeover\n');
+    const intent = {
+      schema_version: 4,
+      token: 'tok-k06',
+      id: 'install-k06',
+      skillName: 'myskill',
+      source: src,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      targets: [
+        { id: 'user', state: 'published', preState: 'absent' },
+        { id: 'dispatch', state: 'published', preState: 'absent' },
+      ],
+    };
+    fs.mkdirSync(path.dirname(paths().claimPath), { recursive: true });
+    fs.writeFileSync(paths().claimPath, JSON.stringify(intent, null, 2));
+
+    const errorA = new Error('takeover claim audit sink');
+    const { audit, counts } = selectiveAudit(makeAuditSink(), (type, hit) =>
+      type === 'skill_install_claim' && hit === 1 ? errorA : undefined);
+    const failure = await makeInstallations(audit).installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.cause).toBe(errorA);
+    expect(typed.details.operationId).toBe(intent.id);
+    expect(typed.details.targets.every((t) => t.state === 'published')).toBe(true);
+    expect(typed.details.diagnostics.some((d) => d.stage === 'audit_emit' && d.path === 'skill_install_claim' && d.error === errorA)).toBe(true);
+    expect(counts.get('skill_install_completed') ?? 0).toBe(0);
+    expect(counts.get('skill_install_failed')).toBe(1);
+    const rows = readAuditRows(paths().auditFile);
+    expect(rows.some((r) => r.type === 'skill_install_completed')).toBe(false);
+    expect(rows.find((r) => r.type === 'skill_install_failed')?.operationId).toBe(intent.id);
+    expect(fs.readFileSync(path.join(p.targetParent, 'myskill', 'SKILL.md'), 'utf-8')).toBe('# published before takeover\n');
+    expect(fs.existsSync(paths().claimPath)).toBe(false);
   });
 });

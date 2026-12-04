@@ -1207,14 +1207,15 @@ function readExistingInstallIntent(
   claimFs: FileSystem,
   claimRel: string,
   skillName: string,
-  ctx: InstallProtocolContext,
+  requestCtx: InstallProtocolContext,
+  options: Pick<RunSkillInstallOptions, 'srcAbs' | 'pinned' | 'localMotionLayout' | 'targets'>,
 ): SkillInstallIntent {
   let raw: string;
   try {
     raw = claimFs.readSync(claimRel);
   } catch (err) {
     throw installationError(
-      ctx,
+      requestCtx,
       'io_failed',
       `Skill "${skillName}" install claim exists but is unreadable: ${claimRel}; ` +
       `inspect manually (${formatErr(err)})`,
@@ -1226,12 +1227,24 @@ function readExistingInstallIntent(
     intent = JSON.parse(raw) as SkillInstallIntent;
   } catch (err) {
     throw installationError(
-      ctx,
+      requestCtx,
       'unsupported_record',
       `Skill "${skillName}" install claim is malformed: ${claimRel}; evidence preserved, remove it manually to retry`,
       { cause: err, evidence: [claimRel] },
     );
   }
+  assertSupportedInstallIntent(intent, claimRel, {
+    skillName,
+    source: options.srcAbs,
+    pinned: options.pinned,
+    localMotionLayout: options.localMotionLayout,
+  }, requestCtx);
+  const ctx: InstallProtocolContext = {
+    ...requestCtx,
+    operationId: intent.id,
+    sourceVersion: intent.sourceVersion,
+    targets: intentTargetViews(intent, options.targets),
+  };
   const holderObservation = observeSkillInstallHolder(intent);
   if (holderObservation.decision !== 'takeover') {
     const outcome = holderObservation.observed?.kind
@@ -1253,16 +1266,6 @@ function readExistingInstallIntent(
         evidence: [claimRel],
         diagnostics: [...ctx.diagnostics, { stage: 'holder_observation', path: claimRel, error: holderObservation.raw }],
       },
-    );
-  }
-  // holder 已证明死亡
-  if (intent.skillName !== skillName) {
-    throw installationError(
-      ctx,
-      'conflict',
-      `Skill "${skillName}" has an interrupted install with a different source payload ` +
-      `(claim: ${claimRel}, source: ${intent.source}); evidence preserved, remove it manually to retry`,
-      { evidence: [claimRel] },
     );
   }
   // 先把旧 holder 的完整 gone 证据与新 capture 一起落盘，再允许调用方改写目标。
@@ -1546,7 +1549,9 @@ export async function runSkillInstall(
         localMotionLayout: opts.localMotionLayout,
       }, ctx);
     }
-    intent = readExistingInstallIntent(opts.claimFs, opts.claimRel, opts.skillName, ctx);
+    intent = readExistingInstallIntent(
+      opts.claimFs, opts.claimRel, opts.skillName, ctx, opts,
+    );
     resumed = true;
     const needsPublish = intent.targets.some((t) => t.state !== 'published');
     if (needsPublish && intent.sourceVersion !== undefined) {

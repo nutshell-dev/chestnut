@@ -16,6 +16,8 @@ import {
   SkillInstallationError,
 } from '../../../src/foundation/skill-system/index.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER } from '../../../src/foundation/skill-system/skill-paths.js';
+import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
+import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -510,5 +512,303 @@ describe('phase 2304 Step D: installation failure facts', () => {
       audit: makeAudit().audit,
     });
     expect(await versions.loadPublished('myskill')).toContain('# myskill v1');
+  });
+});
+
+/* ============================ Phase 2304 Step K ============================ */
+
+type TakeoverWriteFault = 'throw' | 'committed_platform_limited' | 'committed_durability_unknown';
+const TAKEOVER_FAULTS: TakeoverWriteFault[] = [
+  'throw', 'committed_platform_limited', 'committed_durability_unknown',
+];
+
+describe('phase 2304 Step K: takeover retains the original operation facts', () => {
+  let tmpDir: string;
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await cleanupTempDir(tmpDir);
+  });
+
+  const defaultFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
+
+  function paths() {
+    const motionDir = path.join(tmpDir, '.chestnut', 'motion');
+    const clawspace = path.join(motionDir, 'clawspace');
+    const bobSkills = path.join(tmpDir, '.chestnut', 'claws', 'bob', 'skills');
+    return {
+      motionDir,
+      targetParent: path.join(motionDir, 'skills'),
+      targetAbs: path.join(motionDir, 'skills', 'myskill'),
+      claimRoot: path.join(tmpDir, '.chestnut', 'skill-install', 'local'),
+      claimPath: path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'),
+      poolDir: path.join(clawspace, 'dispatch-skills'),
+      clawspace,
+      bobSkills,
+      bobClaim: path.join(bobSkills, '.myskill.installing'),
+      bobTarget: path.join(bobSkills, 'myskill'),
+    };
+  }
+
+  function makeInstallations(
+    factory: (baseDir: string) => FileSystem = defaultFactory,
+    audit: AuditLog = makeAudit().audit,
+  ) {
+    const p = paths();
+    return createSkillInstallations({
+      fsFactory: factory,
+      audit,
+      localSkillsDirectory: p.targetParent,
+      localInstallationDirectory: p.claimRoot,
+      versions: {
+        repositoryDir: p.poolDir,
+        workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+        stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      },
+    });
+  }
+
+  function makeSource(version = 'v1'): string {
+    const src = path.join(tmpDir, 'src', 'myskill');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'SKILL.md'), SKILL_MD('myskill', `desc ${version}`, `# myskill ${version}\n`));
+    fs.writeFileSync(path.join(src, 'run.sh'), `echo ${version}\n`);
+    return src;
+  }
+
+  function killHolderAt(claimFile: string): void {
+    const claim = JSON.parse(fs.readFileSync(claimFile, 'utf-8'));
+    claim.pid = 99999;
+    delete claim.holder;
+    delete claim.holder_observation;
+    delete claim.process_start_time;
+    fs.writeFileSync(claimFile, JSON.stringify(claim, null, 2));
+  }
+
+  async function poolVersions() {
+    const p = paths();
+    return createSkillVersions({
+      repositoryDir: p.poolDir,
+      workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
+      stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      fsFactory: defaultFactory,
+      audit: makeAudit().audit,
+    });
+  }
+
+  async function publishPool(version: string): Promise<string> {
+    await makeInstallations().installFromDirectory({ sourceDirectory: makeSource(version) });
+    return (await poolVersions()).readPublished('myskill').then((r) => r.sourceVersion);
+  }
+
+  async function leaveAllPublishedClaim(): Promise<{ intent: Record<string, unknown>; payload: string }> {
+    const p = paths();
+    const injected = Object.assign(new Error('proof delete EACCES'), { code: 'EACCES' });
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalDelete = real.deleteSync.bind(real);
+        real.deleteSync = (rel: string) => {
+          if (rel === `myskill/${SKILL_COMMIT_PROOF}`) throw injected;
+          return originalDelete(rel);
+        };
+      }
+      return real;
+    };
+    const failure = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('cleanup_incomplete');
+    const intent = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(intent.targets.every((t: { state: string }) => t.state === 'published')).toBe(true);
+    return { intent, payload: fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8') };
+  }
+
+  function takeoverFault(
+    claimRoot: string,
+    claimRel: string,
+    fault: TakeoverWriteFault,
+    injected: Error,
+  ) {
+    let hits = 0;
+    let receipt: AtomicWriteResult | undefined;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(claimRoot)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string): AtomicWriteResult => {
+          if (rel === claimRel && JSON.parse(content).holder_observation?.decision === 'takeover') {
+            hits++;
+            if (fault === 'throw') throw injected;
+            originalWrite(rel, content);
+            receipt = { kind: fault, error: injected } as AtomicWriteResult;
+            return receipt;
+          }
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+    return { factory, hits: () => hits, receipt: () => receipt };
+  }
+
+  it.each([
+    ['target', 'throw'],
+    ['target', 'committed_platform_limited'],
+    ['target', 'committed_durability_unknown'],
+    ['claw', 'throw'],
+    ['claw', 'committed_platform_limited'],
+    ['claw', 'committed_durability_unknown'],
+  ] as const)('K01 fixed pool all-published takeover write fault (%s, %s)', async (targetId, fault) => {
+    tmpDir = await createTrackedTempDir('skill-install-k01-');
+    const p = paths();
+    const v1 = await publishPool('v1');
+    const { intent, payload } = await leaveAllPublishedClaim();
+    expect(intent.sourceVersion).toBe(v1);
+    killHolderAt(p.bobClaim);
+    for (const name of fs.readdirSync(p.bobSkills).filter((n) => n.startsWith('.skill-srcsnap-'))) {
+      fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
+    }
+    const before = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    before.targets[0].id = targetId;
+    fs.writeFileSync(p.bobClaim, JSON.stringify(before, null, 2));
+    const beforeBytes = fs.readFileSync(p.bobClaim, 'utf-8');
+
+    let readHits = 0;
+    let exportHits = 0;
+    wrapSkillVersions((real) => withVersions(real, {
+      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
+      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
+    }));
+
+    const injected = Object.assign(new Error('takeover write fault'), { code: 'EIO' });
+    const injection = takeoverFault(p.bobSkills, '.myskill.installing', fault, injected);
+    const failure = await makeInstallations(injection.factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe(fault === 'throw' ? 'io_failed' : 'persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(injection.hits()).toBe(1);
+    expect(typed.details.operationId).toBe(before.id);
+    expect(typed.details.sourceVersion).toBe(v1);
+    expect(typed.details.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
+    if (fault !== 'throw') {
+      expect(typed.details.diagnostics.some((d) =>
+        d.stage === 'record_write' && d.error === injection.receipt())).toBe(true);
+    }
+    expect(readHits).toBe(0);
+    expect(exportHits).toBe(0);
+    expect(fs.existsSync(p.bobClaim)).toBe(true);
+    expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(true);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
+    if (fault === 'throw') {
+      expect(fs.readFileSync(p.bobClaim, 'utf-8')).toBe(beforeBytes);
+    } else {
+      const observed = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+      expect(observed.id).toBe(before.id);
+      expect(observed.sourceVersion).toBe(v1);
+      expect(observed.targets[0].state).toBe('published');
+    }
+  });
+
+  it.each(TAKEOVER_FAULTS)('K02 local partial publish takeover write fault (%s)', async (fault) => {
+    tmpDir = await createTrackedTempDir('skill-install-k02-');
+    const p = paths();
+    const src = makeSource('v1');
+    const crash = new Error('simulated dispatch crash');
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      importSkill: async () => { throw crash; },
+    }));
+    const first = await makeInstallations().installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    crashSpy.mockRestore();
+    expect(first).toBeInstanceOf(SkillInstallationError);
+    const before = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
+    expect(before.targets).toEqual([
+      { id: 'user', state: 'published', preState: 'absent' },
+      { id: 'dispatch', state: 'publishing', preState: 'absent' },
+    ]);
+    const userPayload = fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8');
+    killHolderAt(p.claimPath);
+
+    const injected = Object.assign(new Error('takeover write fault'), { code: 'EIO' });
+    const injection = takeoverFault(p.claimRoot, '.myskill.installing', fault, injected);
+    const failure = await makeInstallations(injection.factory)
+      .installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe(fault === 'throw' ? 'io_failed' : 'persistence_unconfirmed');
+    expect(typed.cause).toBe(injected);
+    expect(injection.hits()).toBe(1);
+    expect(typed.details.operationId).toBe(before.id);
+    expect(typed.details.sourceVersion).toBeUndefined();
+    expect(typed.details.targets).toMatchObject([
+      { directory: p.targetAbs, state: 'published' },
+      { directory: path.join(p.poolDir, 'myskill'), state: 'unknown' },
+    ]);
+    if (fault !== 'throw') {
+      expect(typed.details.diagnostics.some((d) =>
+        d.stage === 'record_write' && d.error === injection.receipt())).toBe(true);
+    }
+    expect(fs.existsSync(p.claimPath)).toBe(true);
+    expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toBe(userPayload);
+  });
+
+  it('K07a recovery after takeover fault keeps original id/version and user edit', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k07a-');
+    const p = paths();
+    const v1 = await publishPool('v1');
+    const { intent, payload } = await leaveAllPublishedClaim();
+    killHolderAt(p.bobClaim);
+    for (const name of fs.readdirSync(p.bobSkills).filter((n) => n.startsWith('.skill-srcsnap-'))) {
+      fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
+    }
+    fs.writeFileSync(path.join(p.bobTarget, 'SKILL.md'), '# user edited pool copy\n');
+    const audit = createAuditWriter(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
+    const result = await makeInstallations(defaultFactory, audit)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    expect(result.operationId).toBe(intent.id);
+    expect(result.sourceVersion).toBe(v1);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe('# user edited pool copy\n');
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+    expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+    expect(payload).toContain('myskill v1');
+    const rows = fs.readFileSync(path.join(tmpDir, 'audit.tsv'), 'utf-8')
+      .split('\n').filter(Boolean).map((line) => line.split('\t'));
+    const completed = rows.find((cols) => cols[2] === 'skill_install_completed'
+      && cols.includes(`operation_id=${intent.id}`));
+    expect(completed).toBeDefined();
+  });
+
+  it('K07b local partial recovery after fault keeps the delivered user edit', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k07b-');
+    const p = paths();
+    const src = makeSource('v1');
+    const crash = new Error('simulated dispatch crash');
+    const crashSpy = wrapSkillVersions((real) => withVersions(real, {
+      importSkill: async () => { throw crash; },
+    }));
+    await expect(makeInstallations().installFromDirectory({ sourceDirectory: src })).rejects.toThrow(/simulated dispatch crash/);
+    crashSpy.mockRestore();
+    const before = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
+    killHolderAt(p.claimPath);
+    const injected = Object.assign(new Error('takeover write fault'), { code: 'EIO' });
+    const injection = takeoverFault(p.claimRoot, '.myskill.installing', 'committed_durability_unknown', injected);
+    await expect(makeInstallations(injection.factory).installFromDirectory({ sourceDirectory: src }))
+      .rejects.toThrow();
+    killHolderAt(p.claimPath);
+    fs.writeFileSync(path.join(p.targetAbs, 'SKILL.md'), '# user edited local copy\n');
+
+    const result = await makeInstallations().installFromDirectory({ sourceDirectory: src });
+    expect(result.operationId).toBe(before.id);
+    expect(result.sourceVersion).toBeUndefined();
+    expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toBe('# user edited local copy\n');
+    expect(fs.existsSync(p.claimPath)).toBe(false);
+    expect(await (await poolVersions()).loadPublished('myskill')).toContain('# myskill v1');
   });
 });

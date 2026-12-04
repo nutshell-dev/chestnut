@@ -57,6 +57,7 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
       motionDir,
       localSkillsDirectory: path.join(motionDir, 'skills'),
       localInstallationDirectory: path.join(tmpDir, '.chestnut', 'skill-install', 'local'),
+      claimPath: path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'),
       clawspace,
       poolDir: path.join(clawspace, 'dispatch-skills'),
     };
@@ -333,6 +334,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
       motionDir,
       localSkillsDirectory: path.join(motionDir, 'skills'),
       localInstallationDirectory: path.join(tmpDir, '.chestnut', 'skill-install', 'local'),
+      claimPath: path.join(tmpDir, '.chestnut', 'skill-install', 'local', '.myskill.installing'),
       clawspace,
       poolDir: path.join(clawspace, 'dispatch-skills'),
       bobSkills,
@@ -863,5 +865,146 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
     expect(fs.existsSync(p.bobClaim)).toBe(false);
     expect(v2).not.toBe(v1);
+  });
+
+
+  it('K08 helper binds the actual third-read record, not the earlier preflight record', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-k08-');
+    const p = paths();
+    fs.mkdirSync(p.bobSkills, { recursive: true });
+    const claimA = {
+      schema_version: 3,
+      token: 'tok-a',
+      id: 'install-a',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      sourceVersion: '1'.repeat(40),
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    };
+    const claimB = {
+      ...claimA,
+      token: 'tok-b',
+      id: 'install-b',
+      sourceVersion: '2'.repeat(40),
+      targets: [{ id: 'claw', state: 'published', preState: 'absent' }],
+    };
+    writeClaim(p.bobClaim, claimA);
+    const bBytes = JSON.stringify(claimB, null, 2);
+
+    const injected = Object.assign(new Error('takeover write fault'), { code: 'EIO' });
+    let readHits = 0;
+    let writeHits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalRead = real.readSync.bind(real);
+        real.readSync = (rel: string) => {
+          if (rel === '.myskill.installing') {
+            readHits++;
+            if (readHits === 3) fs.writeFileSync(p.bobClaim, bBytes);
+          }
+          return originalRead(rel);
+        };
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          if (rel === '.myskill.installing' && JSON.parse(content).holder_observation?.decision === 'takeover') {
+            writeHits++;
+            throw injected;
+          }
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+
+    const failure = await makeInstallations(factory)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(injected);
+    expect(readHits).toBe(3);
+    expect(writeHits).toBe(1);
+    expect(typed.details.operationId).toBe(claimB.id);
+    expect(typed.details.sourceVersion).toBe(claimB.sourceVersion);
+    expect(typed.details.targets).toMatchObject([{ directory: p.bobTarget, state: 'published' }]);
+    expect(fs.readFileSync(p.bobClaim, 'utf-8')).toBe(bBytes);
+  });
+
+  it.each([
+    ['unsupported', 'unsupported_record'],
+    ['foreign-local', 'conflict'],
+    ['bad-json', 'unsupported_record'],
+    ['read-eio', 'io_failed'],
+  ] as const)('K09 helper rejects the actual third-read record (%s)', async (mode, expectedKind) => {
+    tmpDir = await createTrackedTempDir('skill-install-k09-');
+    const p = paths();
+    const src = makeSource('v1');
+    const claimA = {
+      schema_version: 4,
+      token: 'tok-a',
+      id: 'install-a',
+      skillName: 'myskill',
+      source: src,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      targets: [
+        { id: 'user', state: 'pending', preState: 'absent' },
+        { id: 'dispatch', state: 'pending', preState: 'absent' },
+      ],
+    };
+    const claimB = mode === 'unsupported'
+      ? { ...claimA, token: 'tok-b', id: 'install-b', schema_version: 9 }
+      : mode === 'foreign-local'
+        ? { ...claimA, token: 'tok-b', id: 'install-b', source: path.join(tmpDir, 'other', 'myskill') }
+        : claimA;
+    writeClaim(p.claimPath, claimA);
+    const aBytes = fs.readFileSync(p.claimPath, 'utf-8');
+    const bBytes = mode === 'bad-json' ? '{bad json' : mode === 'read-eio' ? aBytes : JSON.stringify(claimB, null, 2);
+    const injected = Object.assign(new Error('third read EIO'), { code: 'EIO' });
+    let readHits = 0;
+    let writeHits = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.localInstallationDirectory)) {
+        const originalRead = real.readSync.bind(real);
+        real.readSync = (rel: string) => {
+          if (rel === '.myskill.installing') {
+            readHits++;
+            if (readHits === 3) {
+              if (mode === 'read-eio') throw injected;
+              fs.writeFileSync(p.claimPath, bBytes);
+            }
+          }
+          return originalRead(rel);
+        };
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          if (rel === '.myskill.installing' && JSON.parse(content).holder_observation?.decision === 'takeover') {
+            writeHits++;
+          }
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
+    const { audit, events } = makeAudit();
+    const failure = await makeInstallations(factory, audit)
+      .installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe(expectedKind);
+    expect(typed.details.operationId).toBeUndefined();
+    expect(readHits).toBe(3);
+    expect(writeHits).toBe(0);
+    expect(fs.readFileSync(p.claimPath, 'utf-8')).toBe(bBytes);
+    expect(events.some((e) => e[0] === 'skill_install_claim'
+      && e.some((c) => String(c).includes('"result":"takeover"')))).toBe(false);
   });
 });
