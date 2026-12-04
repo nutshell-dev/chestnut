@@ -16,11 +16,11 @@ import { TASKS_QUEUES_RESULTS_DIR } from './dirs.js';
 import { confirmExistingRecordDurability, requireDurableRecordWrite } from './execution-durability.js';
 import {
   TaskCompletionRecordSchema,
-  sameTaskCompletionAuthority,
+  validateTaskCompletionResult,
   type TaskCompletionRecord,
 } from './processed-result-store.js';
 import type { TaskCompletionResult } from './result-delivery-types.js';
-import type { TaskCompletionCommitOptions } from './completion-commit.js';
+import { buildRecord, type TaskCompletionCommitOptions } from './completion-commit.js';
 import { readFullTaskId, type SubAgentTask, type ToolTask } from './types.js';
 import { validateTaskShape } from './task-corrupt-helpers.js';
 import { requireConfirmedQueueProtocol } from './queue-protocol.js';
@@ -58,13 +58,13 @@ export interface CompletionSubmission {
 export type CompletionSubmissionRead =
   | { readonly kind: 'absent' }
   | { readonly kind: 'ok'; readonly submission: CompletionSubmission; readonly path: string }
-  | { readonly kind: 'unknown'; readonly path: string; readonly reason: string };
+  | { readonly kind: 'unknown'; readonly path: string; readonly reason: string; readonly error?: unknown };
 
 export type CompletionSubmissionPublish =
   | { readonly kind: 'created'; readonly submission: CompletionSubmission; readonly path: string }
   | { readonly kind: 'existing'; readonly submission: CompletionSubmission; readonly path: string }
   | { readonly kind: 'conflict'; readonly existing: CompletionSubmission; readonly candidate: CompletionSubmission; readonly path: string }
-  | { readonly kind: 'unknown'; readonly path: string; readonly reason: string };
+  | { readonly kind: 'unknown'; readonly path: string; readonly reason: string; readonly error?: unknown };
 
 function isTerminalDispositionValid(terminal: 'done' | 'failed', disposition: string): boolean {
   return disposition === 'returned' ? terminal === 'done' : terminal === 'failed';
@@ -79,31 +79,52 @@ function isEexist(error: unknown): boolean {
     && (error as NodeJS.ErrnoException).code === 'EEXIST';
 }
 
+function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) as string;
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(',')}}`;
+}
+
+function unknownSubmission(path: string, reason: string, error?: unknown): CompletionSubmissionRead {
+  return { kind: 'unknown', path, reason, ...(error !== undefined ? { error } : {}) };
+}
+
 function parseSubmission(raw: string, taskId: string, path: string): CompletionSubmissionRead {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    return { kind: 'unknown', path, reason: `completion submission is not JSON: ${formatErr(error)}` };
+    return unknownSubmission(path, `completion submission is not JSON: ${formatErr(error)}`, error);
   }
   const result = submissionSchema.safeParse(parsed);
   if (!result.success) {
-    return { kind: 'unknown', path, reason: `completion submission schema mismatch: ${formatErr(result.error)}` };
+    return unknownSubmission(path, `completion submission schema mismatch: ${formatErr(result.error)}`, result.error);
   }
   const submission = result.data;
   if (submission.taskId !== taskId || submission.record.taskId !== taskId) {
-    return { kind: 'unknown', path, reason: 'completion submission task identity does not match its path' };
+    return unknownSubmission(path, 'completion submission task identity does not match its path');
   }
   if (!isTerminalDispositionValid(submission.record.terminal, submission.record.disposition)) {
-    return { kind: 'unknown', path, reason: 'completion submission terminal/disposition mismatch' };
+    return unknownSubmission(path, 'completion submission terminal/disposition mismatch');
   }
-  if (readFullTaskId(String((submission.task as { id?: unknown }).id)) === undefined
-      || String((submission.task as { id?: unknown }).id) !== taskId
+  const fullId = readFullTaskId(String((submission.task as { id?: unknown }).id));
+  if (fullId === undefined || String((submission.task as { id?: unknown }).id) !== taskId
       || !validateTaskShape(submission.task)) {
-    return { kind: 'unknown', path, reason: 'completion submission contains an invalid task snapshot' };
+    return unknownSubmission(path, 'completion submission contains an invalid task snapshot');
   }
-  const resultValidation = z.unknown().safeParse(submission.result);
-  if (!resultValidation.success) return { kind: 'unknown', path, reason: 'completion submission result is invalid' };
+  const resultValidation = validateTaskCompletionResult(submission.result);
+  if (!resultValidation.ok) {
+    return unknownSubmission(path, `completion submission result is invalid: ${resultValidation.diagnostics.map(d => `${d.path}:${d.reason}`).join('; ')}`);
+  }
+  const built = buildRecord(fullId, resultValidation.value, submission.options, submission.completedAt);
+  if (!built.ok) {
+    return unknownSubmission(path, `completion submission options are invalid: ${built.diagnostics.map(d => `${d.path}:${d.reason}`).join('; ')}`);
+  }
+  if (submission.completedAt !== submission.record.completedAt
+      || canonicalJson(built.record) !== canonicalJson(submission.record)) {
+    return unknownSubmission(path, 'completion submission result/options/record are not self-consistent');
+  }
   return { kind: 'ok', submission: submission as unknown as CompletionSubmission, path };
 }
 
@@ -118,18 +139,18 @@ export async function readCompletionSubmission(
     raw = await fs.read(path);
   } catch (error) {
     if (isFileNotFound(error)) return { kind: 'absent' };
-    return { kind: 'unknown', path, reason: `completion submission unreadable: ${formatErr(error)}` };
+    return { kind: 'unknown', path, reason: `completion submission unreadable: ${formatErr(error)}`, error };
   }
   return parseSubmission(raw, taskId, path);
 }
 
 function sameSubmission(left: CompletionSubmission, right: CompletionSubmission): boolean {
-  return left.taskId === right.taskId
-    && left.completedAt === right.completedAt
-    && left.record.completedAt === right.record.completedAt
-    && sameTaskCompletionAuthority(left.record, right.record)
-    && left.processingToken === right.processingToken
-    && JSON.stringify(left.options) === JSON.stringify(right.options);
+  return canonicalJson(left) === canonicalJson(right);
+}
+
+/** Confirm a visible submission without creating or replacing any bytes. */
+export function confirmCompletionSubmission(fs: FileSystem, taskId: string): void {
+  confirmExistingRecordDurability(fs, { kind: 'result_envelope', path: completionSubmissionPath(taskId) });
 }
 
 /**
@@ -147,7 +168,7 @@ export async function publishCompletionSubmission(
   const recordPath = completionSubmissionPath(candidate.taskId);
   const existing = await readCompletionSubmission(fs, candidate.taskId);
   if (existing.kind === 'unknown') {
-    return { kind: 'unknown', path: recordPath, reason: existing.reason };
+    return { kind: 'unknown', path: recordPath, reason: existing.reason, ...(existing.error !== undefined ? { error: existing.error } : {}) };
   }
   if (existing.kind === 'ok') {
     if (sameSubmission(existing.submission, candidate)) {
@@ -163,9 +184,7 @@ export async function publishCompletionSubmission(
   const stagingPath = path.join(directory, `.${COMPLETION_SUBMISSION_FILE}.staging-${newUuid()}`);
   try {
     const staged = await fs.writeAtomic(stagingPath, JSON.stringify(candidate, null, 2));
-    if (staged.kind !== 'durable') {
-      return { kind: 'unknown', path: recordPath, reason: `submission staging write was not durable (${staged.kind})` };
-    }
+    requireDurableRecordWrite(location, staged);
     try {
       fs.linkExclusiveSync(stagingPath, recordPath);
     } catch (error) {
@@ -175,7 +194,7 @@ export async function publishCompletionSubmission(
         confirmExistingRecordDurability(fs, location);
         return { kind: 'existing', submission: winner.submission, path: recordPath };
       }
-      if (winner.kind === 'unknown') return { kind: 'unknown', path: recordPath, reason: winner.reason };
+      if (winner.kind === 'unknown') return { kind: 'unknown', path: recordPath, reason: winner.reason, ...(winner.error !== undefined ? { error: winner.error } : {}) };
       if (winner.kind === 'absent') return { kind: 'unknown', path: recordPath, reason: 'submission raced to a non-visible state' };
       return { kind: 'conflict', existing: winner.submission, candidate, path: recordPath };
     }
@@ -183,7 +202,7 @@ export async function publishCompletionSubmission(
     confirmExistingRecordDurability(fs, location);
     return { kind: 'created', submission: candidate, path: recordPath };
   } catch (error) {
-    return { kind: 'unknown', path: recordPath, reason: `completion submission publish failed: ${formatErr(error)}` };
+    return { kind: 'unknown', path: recordPath, reason: `completion submission publish failed: ${formatErr(error)}`, error };
   } finally {
     await fs.delete(stagingPath).catch(() => { /* silent: staging has no authority */ });
   }
