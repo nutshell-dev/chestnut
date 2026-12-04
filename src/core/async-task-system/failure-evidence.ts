@@ -139,6 +139,8 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
       const fields: Record<string, FailureValue> = {};
       let diagnostic: string | undefined;
       for (const key of Object.getOwnPropertyNames(value)) {
+        // Standard Error.stack is handled below with the engine getter only.
+        if (isError && key === 'stack') continue;
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (descriptor === undefined) continue;
         if (descriptor.get !== undefined || descriptor.set !== undefined) {
@@ -149,11 +151,29 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
         fields[key] = visit(descriptor.value, `${path}.${key}`);
       }
       if (isError) {
+        const standardStackGetter = Object.getOwnPropertyDescriptor(Error.prototype, 'stack')?.get;
+        let nameIsAccessor = false;
         for (const key of ['name', 'message', 'stack', 'code', 'cause'] as const) {
           if (fields[key] !== undefined) continue;
           const descriptor = descriptorFor(value, key);
           if (descriptor === undefined) continue;
           if (descriptor.get !== undefined || descriptor.set !== undefined) {
+            const getter = descriptor.get;
+            if (key === 'name') nameIsAccessor = true;
+            if (key === 'stack' && !nameIsAccessor && getter !== undefined
+                && (getter === standardStackGetter
+                  || /\[native code\]/.test(Function.prototype.toString.call(getter)))) {
+              // The engine's standard stack getter is not user code; preserve it
+              // without treating every ordinary Error as unsafe.
+              try {
+                fields[key] = visit(getter.call(value), `${path}.${key}`);
+              } catch (stackError) {
+                // silent: the standard stack read failed; the diagnostic retains it.
+                diagnostics.push(`${path}.stack:standard_accessor_failed`);
+                fields[key] = { kind: 'unsupported', path: `${path}.stack`, type: 'accessor' };
+              }
+              continue;
+            }
             diagnostics.push(`${path}.${key}:inherited_accessor`);
             fields[key] = { kind: 'unsupported', path: `${path}.${key}`, type: 'accessor' };
           } else {

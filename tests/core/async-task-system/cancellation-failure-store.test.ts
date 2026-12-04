@@ -1,0 +1,68 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { createCancellationFailureStore } from '../../../src/core/async-task-system/cancellation-failure-store.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
+import { TASKS_QUEUES_CANCELLATION_FAILURES_DIR } from '../../../src/core/async-task-system/dirs.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+
+const roots: string[] = [];
+afterEach(async () => { while (roots.length > 0) await cleanupTempDir(roots.pop()!); });
+
+function auditThat(throwing = false): AuditLog {
+  return {
+    write: () => { if (throwing) throw new Error('audit sink down'); },
+    preview: String, message: String, summary: String,
+  };
+}
+
+describe('Phase 2307 S5 cancellation failure store', () => {
+  it('S5-01: different failures keep independent identities and evidence', async () => {
+    const root = await createTrackedTempDir('cancellation-failure-store-');
+    roots.push(root);
+    const fs = new NodeFileSystem({ baseDir: root });
+    await activateQueueProtocol(fs, 3);
+    const store = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 1000 });
+    const first = store.capture('scan', Object.assign(new Error('first'), { code: 'E_FIRST' }), 'task-1');
+    const second = store.capture('scan', new Error('second'), 'task-1');
+    expect(first).not.toBe(second);
+    await store.flush();
+    const entries = await fs.list(TASKS_QUEUES_CANCELLATION_FAILURES_DIR, { includeDirs: true });
+    expect(entries.filter(entry => entry.isDirectory)).toHaveLength(2);
+    const facts = await Promise.all(entries.filter(entry => entry.isDirectory)
+      .map(entry => fs.read(`${entry.path}/fact.json`)));
+    expect(facts.some(bytes => bytes.includes('"E_FIRST"'))).toBe(true);
+    expect(facts.some(bytes => bytes.includes('second'))).toBe(true);
+    expect(store.observe().unsafe).toEqual([]);
+  });
+
+  it('S5-02: audit throw is retained as a separate attempt and keeps unsafe', async () => {
+    const root = await createTrackedTempDir('cancellation-failure-audit-');
+    roots.push(root);
+    const fs = new NodeFileSystem({ baseDir: root });
+    await activateQueueProtocol(fs, 3);
+    const store = createCancellationFailureStore({ fs, auditWriter: auditThat(true), now: () => 2000 });
+    const id = store.capture('request', new Error('business failure'), 'task-2');
+    await store.flush();
+    expect(store.observe().unsafe).toContain(id);
+    const attempts = await fs.list(`${TASKS_QUEUES_CANCELLATION_FAILURES_DIR}/${id}/audit-attempts`, { includeDirs: false });
+    expect(attempts).toHaveLength(1);
+    const attempt = JSON.parse(await fs.read(attempts[0].path)) as { status?: string; error?: unknown };
+    expect(attempt.status).toBe('audit_threw');
+    expect(attempt.error).toBeDefined();
+  });
+
+  it('S5-04: a fresh store recovers confirmed facts without treating them as pending', async () => {
+    const root = await createTrackedTempDir('cancellation-failure-recover-');
+    roots.push(root);
+    const fs = new NodeFileSystem({ baseDir: root });
+    await activateQueueProtocol(fs, 3);
+    const first = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 3000 });
+    first.capture('scan', new Error('recoverable'), 'task-3');
+    await first.flush();
+    const restarted = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 4000 });
+    await restarted.recover();
+    expect(restarted.observe().recoverable.length).toBeGreaterThan(0);
+    expect(restarted.observe().unsafe).toEqual([]);
+  });
+});
