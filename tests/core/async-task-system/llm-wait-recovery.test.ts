@@ -138,6 +138,9 @@ function makeMapFs(seed: Record<string, string> = {}): { fs: FileSystem; fileMap
 
 function runningTaskSeed(task: SubAgentTask, extraFiles: Record<string, string> = {}): Record<string, string> {
   return {
+    // This fixture models a store that was already initialized by a previous
+    // daemon run, so the durable v3 root marker is present on disk.
+    'tasks/queues/protocol.json': JSON.stringify({ version: 3 }),
     [`tasks/queues/running/${task.id}.json`]: JSON.stringify(task),
     ...extraFiles,
   };

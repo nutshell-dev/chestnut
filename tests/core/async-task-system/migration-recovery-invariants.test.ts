@@ -127,6 +127,7 @@ describe('phase 886', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const id = stableId('overflow-task');
     writePendingFile(baseDir, id);
@@ -176,6 +177,7 @@ describe('phase 886', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440000';
     let moveAttempts = 0;
@@ -239,6 +241,7 @@ describe('phase 886', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     // Use a UUID-length task id so _resolveFullTaskId accepts it without a ShortIdIndex entry.
     const taskId = '550e8400-e29b-41d4-a716-446655440000';
@@ -280,6 +283,7 @@ describe('phase 886', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     // Fill to MAX-1.
     for (let i = 0; i < 2; i++) {
@@ -405,6 +409,7 @@ describe('phase 887', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440000';
     writeSubagentPendingFile(baseDir, taskId, { terminalState: 'failed' });
@@ -446,6 +451,7 @@ describe('phase 887', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440001';
     writeSubagentPendingFile(baseDir, taskId, { terminalState: 'failed' });
@@ -487,6 +493,7 @@ describe('phase 887', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440003';
     writeToolPendingFile(baseDir, taskId);
@@ -533,6 +540,7 @@ describe('phase 887', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const taskId = '550e8400-e29b-41d4-a716-446655440002';
     const pendingFile = path.join(baseDir, TASKS_QUEUES_PENDING_DIR, `${taskId}.json`);
@@ -975,10 +983,13 @@ describe('phase 902', () => {
     await expect(
       (system as any)._enqueueAndDispatch({
         id: taskId,
+        shortId: taskId.slice(0, 8),
         kind: 'subagent',
         mode: 'standard',
         parentClawId: 'parent-claw',
         parentClawDir: baseDir,
+        createdAt: new Date().toISOString(),
+        timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
         intent: 'test',
       } as any),
     ).resolves.toBeUndefined();
@@ -1026,6 +1037,7 @@ describe('phase 902', () => {
       sendToolResult: mockSendToolResult,
       createWatcher: mockWatcherFactory,
     });
+    await system.initialize();
 
     const pendingTasks = await (system as any)._getPendingTasks();
     expect(pendingTasks.some((t: { id: string }) => t.id === taskId)).toBe(false);

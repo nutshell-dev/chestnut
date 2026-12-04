@@ -870,8 +870,11 @@ export async function recoverMigratedToolTask(
         emitRecoveryFailed(auditWriter, { taskId: task.id, context: 'migrated_execution_unknown', error: converted.reason });
         return 0;
       }
-      await deps.unifiedCompletion.commit(task, converted.completion.result,
-        { ...converted.completion, delivery: task.deliveryMode ?? 'inbox' });
+      await deps.unifiedCompletion.commit(task, converted.completion.result, {
+        terminal: converted.completion.terminal,
+        disposition: converted.completion.disposition,
+        delivery: task.deliveryMode ?? 'inbox',
+      });
       return 0;
     }
 
