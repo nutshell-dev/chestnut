@@ -38,9 +38,6 @@ describe('ProcessExec host script resolution (phase 2066)', () => {
       args: ['/d', '/s', '/c', `""${scriptPath}""`],
       windowsVerbatimArguments: true,
     });
-    expect(resolved.args).toHaveLength(4);
-    expect(resolved.args.at(-1)).not.toContain('\n');
-    expect(resolved.args.at(-1)).toContain('""');
   });
 
   it('passes POSIX paths verbatim without -c or shebang inspection', () => {

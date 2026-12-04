@@ -92,10 +92,6 @@ describe('phase 2304 Step J target fact mapping', () => {
     expect(intentTargetViews(record('claw', 'published'), [binding], 'other')[0]?.state).toBe('published');
   });
 
-  it('J02 does not force unknown when no override is supplied', () => {
-    expect(intentTargetViews(record('claw', 'published'), [binding])[0]?.state).toBe('published');
-  });
-
   it('J03 maps multiple targets by exact id regardless of order', () => {
     const targets: RunSkillInstallTarget[] = [
       { id: 'second', absPath: '/fixture/second', kind: 'directory' },

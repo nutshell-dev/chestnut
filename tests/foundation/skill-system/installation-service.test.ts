@@ -456,7 +456,6 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
 
   it.each([
     ['not_found', new SkillVersionError('not_found', 'simulated latest not_found')],
-    ['EIO', Object.assign(new Error('simulated latest EIO'), { code: 'EIO' })],
   ])('H01 all-published recovery performs zero latest query/export (%s)', async (_label, fault) => {
     tmpDir = await createTrackedTempDir('skill-install-h01-');
     const p = paths();

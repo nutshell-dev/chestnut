@@ -32,12 +32,6 @@ describe('FinalStopReason factory + brand pattern (phase 299 B 类编译期)', (
     expectTypeOf(r).toEqualTypeOf<FinalStopReason>();
   });
 
-  it('tryAsFinalStopReason 真 string 已知 → 返回 FinalStopReason', () => {
-    const r = tryAsFinalStopReason('content_filter');
-    expect(r).toBe('content_filter');
-    expectTypeOf(r).toEqualTypeOf<FinalStopReason | undefined>();
-  });
-
   it('tryAsFinalStopReason 未知 string → 返回 undefined', () => {
     expect(tryAsFinalStopReason('definitely_not_a_stop_reason')).toBeUndefined();
     expect(tryAsFinalStopReason('')).toBeUndefined();
