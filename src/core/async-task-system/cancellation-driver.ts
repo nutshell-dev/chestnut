@@ -126,6 +126,8 @@ export class CancellationDriver {
   private readonly monotonicNow: () => number;
   private readonly observationSequence = new Map<string, number>();
   private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord }>();
+  private initializePromise?: Promise<void>;
+  private scanInFlight?: Promise<void>;
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
@@ -144,28 +146,66 @@ export class CancellationDriver {
   }
 
   async initialize(): Promise<void> {
-    if (this.initialized || this.stopped) return;
-    this.initialized = true;
-    await this.scanRunning();
     if (this.stopped) return;
-    this.scanTimer = setInterval(() => {
-      void this.scanRunning().catch(error => {
-        this.auditFailure('cancellation_scan', error);
+    if (this.initialized) return;
+    if (this.initializePromise === undefined) {
+      this.initializePromise = this.initializeOnce().finally(() => {
+        this.initializePromise = undefined;
       });
-    }, PERIODIC_SCAN_MS);
-    this.scanTimer.unref?.();
+    }
+    await this.initializePromise;
+  }
+
+  private async initializeOnce(): Promise<void> {
+    try {
+      this.scanInFlight = this.scanRunning().catch(error => {
+        this.auditFailure('cancellation_initial_scan', error);
+      });
+      await this.scanInFlight;
+    } finally {
+      if (this.scanInFlight !== undefined) this.scanInFlight = undefined;
+      if (!this.stopped) {
+        this.initialized = true;
+        if (this.scanTimer === undefined) {
+          this.scanTimer = setInterval(() => {
+            void this.scanNow().catch(error => {
+              this.auditFailure('cancellation_scan', error);
+            });
+          }, PERIODIC_SCAN_MS);
+          this.scanTimer.unref?.();
+        }
+      }
+    }
+  }
+
+  private scanNow(): Promise<void> {
+    if (this.scanInFlight !== undefined) return this.scanInFlight;
+    const scan = this.scanRunning().catch(error => {
+      this.auditFailure('cancellation_scan', error);
+    }).finally(() => {
+      if (this.scanInFlight === scan) this.scanInFlight = undefined;
+    });
+    this.scanInFlight = scan;
+    return scan;
   }
 
   /** Wake only requests a schedule; a persisted future deadline is never cleared by a wake. */
   wake(taskId: string): void {
-    void this.ensureScheduled(taskId);
+    const key = `wake:${taskId}`;
+    if (this.active.has(key)) return;
+    const work = this.ensureScheduled(taskId).catch(error => {
+      this.auditFailure('cancellation_wake', error, taskId);
+    }).finally(() => {
+      if (this.active.get(key) === work) this.active.delete(key);
+    });
+    this.active.set(key, work);
   }
 
   private async ensureScheduled(taskId: string): Promise<void> {
     if (this.stopped) return;
     const schedule = this.scheduleFor(taskId);
     if (schedule.running || schedule.initializing) return;
-    if (schedule.timer !== undefined && schedule.nextAt !== undefined && schedule.nextAt > this.now()) return;
+    if (schedule.timer !== undefined && schedule.dueMonoMs !== undefined && schedule.dueMonoMs > this.monotonicNow()) return;
     schedule.initializing = true;
     try {
       let latest;
@@ -229,6 +269,9 @@ export class CancellationDriver {
   }
 
   async whenIdle(): Promise<void> {
+    const initialization = this.initializePromise;
+    if (initialization !== undefined) await initialization.catch(() => undefined);
+    if (this.scanInFlight !== undefined) await this.scanInFlight.catch(() => undefined);
     while (this.active.size > 0) {
       await Promise.allSettled([...this.active.values()]);
     }
@@ -246,6 +289,8 @@ export class CancellationDriver {
     this.observationSequence.clear();
     this.stopped = false;
     this.initialized = false;
+    this.initializePromise = undefined;
+    this.scanInFlight = undefined;
   }
 
   private scheduleFor(taskId: string): TaskSchedule {
@@ -308,9 +353,11 @@ export class CancellationDriver {
         entries = await this.deps.fs.list(directory, { includeDirs: false });
       } catch (error) {
         if (isFileNotFound(error)) continue;
-        throw error;
+        this.auditFailure('cancellation_scan_directory', error);
+        continue;
       }
       for (const entry of entries) {
+        if (this.stopped) return;
         if (!entry.isFile || !entry.name.endsWith('.json')) continue;
         const taskId = entry.name.slice(0, -'.json'.length);
         try {
