@@ -1165,7 +1165,23 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
   function finishProcessingFailure(taskId: string, token: string, error: unknown): Promise<void> {
     const key = `${taskId}:${token}:failure`;
     if (!pendingExits.has(key)) {
-      const capture = captureFailureEvidence(error);
+      // The raw value is registered first; the encoder may fail without
+      // replacing the original error or removing its unsafe obligation.
+      let capture;
+      try {
+        capture = captureFailureEvidence(error);
+      } catch (encodeError) {
+        capture = {
+          evidence: {
+            schema_version: 2 as const,
+            root: { kind: 'unsupported' as const, path: '$', type: 'encoder_failed' },
+            nodes: [],
+          },
+          unsafe: true,
+          diagnostics: [`encoder_failed:${formatErr(encodeError)}`],
+          original: error,
+        };
+      }
       pendingExits.set(key, {
         taskId, token, kind: 'failure', name: `${token}.failure.json`,
         document: {

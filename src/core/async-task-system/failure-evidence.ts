@@ -1,14 +1,12 @@
 /**
- * ATS-private recoverable failure snapshot.
+ * ATS-private recoverable failure snapshot (schema v2).
  *
- * This is not a NodeUtils capability. It preserves the error graph without
- * invoking getters: unsupported values/accessors are diagnosed and reported as
- * unsafe while the caller keeps the original value in memory.
+ * Values are inspected through own/prototype property descriptors. Getters are
+ * never invoked, arrays are never iterated with map/iterators, and unsupported
+ * graphs are explicitly unsafe while the caller keeps the original reference.
  */
-import { formatErr } from '../../foundation/node-utils/index.js';
-
 export interface CapturedFailureEvidence {
-  readonly schema_version: 1;
+  readonly schema_version: 2;
   readonly root: FailureValue;
   readonly nodes: readonly FailureNode[];
 }
@@ -20,8 +18,8 @@ export interface FailureCapture {
   readonly original: unknown;
 }
 
-type FailureValue =
-  | { readonly kind: 'primitive'; readonly value: string | number | boolean | null }
+export type FailureValue =
+  | { readonly kind: 'primitive'; readonly value: string | number | boolean | null; readonly valueType?: string }
   | { readonly kind: 'ref'; readonly id: number }
   | { readonly kind: 'unsupported'; readonly path: string; readonly type: string };
 
@@ -32,21 +30,39 @@ interface FailureNode {
   readonly type: string;
   readonly fields?: Readonly<Record<string, FailureValue>>;
   readonly items?: readonly FailureValue[];
-  readonly refs?: readonly FailureValue[];
+  readonly length?: number;
+  readonly holes?: readonly number[];
+  readonly symbolKeys?: readonly string[];
   readonly diagnostic?: string;
 }
 
-function primitive(value: unknown): FailureValue | undefined {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') {
-    return { kind: 'primitive', value: value as string | boolean | null };
-  }
+function primitive(value: unknown): FailureValue {
+  if (value === null) return { kind: 'primitive', value: null };
+  if (typeof value === 'string' || typeof value === 'boolean') return { kind: 'primitive', value };
   if (typeof value === 'number') {
-    if (!Number.isFinite(value)) return { kind: 'unsupported', path: '', type: 'non_finite_number' };
+    if (Number.isNaN(value)) return { kind: 'primitive', value: 'NaN', valueType: 'non_finite' };
+    if (!Number.isFinite(value)) return { kind: 'primitive', value: String(value), valueType: 'non_finite' };
+    if (Object.is(value, -0)) return { kind: 'primitive', value: '-0', valueType: 'negative_zero' };
     return { kind: 'primitive', value };
   }
-  if (typeof value === 'bigint') return { kind: 'primitive', value: value.toString() };
-  if (value === undefined) return { kind: 'primitive', value: 'undefined' };
+  if (typeof value === 'bigint') return { kind: 'primitive', value: value.toString(), valueType: 'bigint' };
+  if (value === undefined) return { kind: 'primitive', value: 'undefined', valueType: 'undefined' };
+  throw new Error('not primitive');
+}
+
+function descriptorFor(value: object, key: string): PropertyDescriptor | undefined {
+  let cursor: object | null = value;
+  while (cursor !== null) {
+    const descriptor = Object.getOwnPropertyDescriptor(cursor, key);
+    if (descriptor !== undefined) return descriptor;
+    cursor = Object.getPrototypeOf(cursor) as object | null;
+  }
   return undefined;
+}
+
+function isPlainObject(value: object): boolean {
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
 }
 
 export function captureFailureEvidence(error: unknown): FailureCapture {
@@ -56,7 +72,7 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
   let nextId = 0;
 
   const visit = (value: unknown, path: string): FailureValue => {
-    const simple = primitive(value);
+    const simple = (() => { try { return primitive(value); } catch { return undefined; } })();
     if (simple !== undefined) return simple;
     if (typeof value === 'function' || typeof value === 'symbol') {
       diagnostics.push(`${path}:${typeof value}`);
@@ -72,17 +88,56 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
     nextId += 1;
     seen.set(value, id);
 
-    if (Array.isArray(value)) {
-      const items = value.map((entry, index) => visit(entry, `${path}[${index}]`));
-      nodes.push({ id, kind: 'array', path, type: 'array', items });
-      return { kind: 'ref', id };
-    }
-
-    const isError = value instanceof Error;
-    const fields: Record<string, FailureValue> = {};
-    let kind: FailureNode['kind'] = isError ? 'error' : 'object';
-    let diagnostic: string | undefined;
     try {
+      if (Array.isArray(value)) {
+        const lengthDescriptor = Object.getOwnPropertyDescriptor(value, 'length');
+        const length = typeof lengthDescriptor?.value === 'number' ? lengthDescriptor.value : 0;
+        const items: FailureValue[] = [];
+        const holes: number[] = [];
+        for (let index = 0; index < length; index += 1) {
+          const descriptor = Object.getOwnPropertyDescriptor(value, String(index));
+          if (descriptor === undefined) {
+            holes.push(index);
+            items.push({ kind: 'unsupported', path: `${path}[${index}]`, type: 'array_hole' });
+          } else if (descriptor.get !== undefined || descriptor.set !== undefined) {
+            diagnostics.push(`${path}[${index}]:accessor`);
+            items.push({ kind: 'unsupported', path: `${path}[${index}]`, type: 'accessor' });
+          } else {
+            items.push(visit(descriptor.value, `${path}[${index}]`));
+          }
+        }
+        const fields: Record<string, FailureValue> = {};
+        for (const key of Object.getOwnPropertyNames(value)) {
+          if (key === 'length' || /^\d+$/.test(key)) continue;
+          const descriptor = Object.getOwnPropertyDescriptor(value, key);
+          if (descriptor === undefined) continue;
+          if (descriptor.get !== undefined || descriptor.set !== undefined) {
+            diagnostics.push(`${path}.${key}:accessor`);
+            fields[key] = { kind: 'unsupported', path: `${path}.${key}`, type: 'accessor' };
+          } else {
+            fields[key] = visit(descriptor.value, `${path}.${key}`);
+          }
+        }
+        const symbolKeys = Object.getOwnPropertySymbols(value).map(symbol => String(symbol));
+        if (symbolKeys.length > 0) diagnostics.push(`${path}:symbol_keys`);
+        nodes.push({
+          id, kind: 'array', path, type: 'array', length, items, holes,
+          ...(Object.keys(fields).length > 0 ? { fields } : {}),
+          ...(symbolKeys.length > 0 ? { symbolKeys } : {}),
+        });
+        return { kind: 'ref', id };
+      }
+
+      const isError = value instanceof Error;
+      const isAggregate = typeof AggregateError !== 'undefined' && value instanceof AggregateError;
+      if (!isError && !isPlainObject(value)) {
+        diagnostics.push(`${path}:unsupported_object:${(value as { constructor?: { name?: string } }).constructor?.name ?? 'unknown'}`);
+        nodes.push({ id, kind: 'unsupported', path, type: (value as { constructor?: { name?: string } }).constructor?.name ?? 'unknown' });
+        return { kind: 'ref', id };
+      }
+
+      const fields: Record<string, FailureValue> = {};
+      let diagnostic: string | undefined;
       for (const key of Object.getOwnPropertyNames(value)) {
         const descriptor = Object.getOwnPropertyDescriptor(value, key);
         if (descriptor === undefined) continue;
@@ -93,43 +148,51 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
         }
         fields[key] = visit(descriptor.value, `${path}.${key}`);
       }
+      if (isError) {
+        for (const key of ['name', 'message', 'stack', 'code', 'cause'] as const) {
+          if (fields[key] !== undefined) continue;
+          const descriptor = descriptorFor(value, key);
+          if (descriptor === undefined) continue;
+          if (descriptor.get !== undefined || descriptor.set !== undefined) {
+            diagnostics.push(`${path}.${key}:inherited_accessor`);
+            fields[key] = { kind: 'unsupported', path: `${path}.${key}`, type: 'accessor' };
+          } else {
+            fields[key] = visit(descriptor.value, `${path}.${key}`);
+          }
+        }
+      }
+      if (isAggregate) {
+        const descriptor = descriptorFor(value, 'errors');
+        if (descriptor?.get !== undefined || descriptor?.set !== undefined) {
+          diagnostics.push(`${path}.errors:accessor`);
+          fields.errors = { kind: 'unsupported', path: `${path}.errors`, type: 'accessor' };
+        } else if (descriptor?.value !== undefined) {
+          fields.errors = visit(descriptor.value, `${path}.errors`);
+        }
+      }
+      const symbolKeys = Object.getOwnPropertySymbols(value).map(symbol => String(symbol));
+      if (symbolKeys.length > 0) diagnostics.push(`${path}:symbol_keys`);
+      nodes.push({
+        id,
+        kind: isAggregate ? 'aggregate' : isError ? 'error' : 'object',
+        path,
+        type: isAggregate ? 'AggregateError' : isError ? 'Error' : 'object',
+        fields,
+        ...(diagnostic !== undefined ? { diagnostic } : {}),
+        ...(symbolKeys.length > 0 ? { symbolKeys } : {}),
+      });
+      return { kind: 'ref', id };
     } catch (cause) {
-      // silent: the diagnostic retains the cause as evidence, not a throw.
-      diagnostic = `own-property-read-failed:${formatErr(cause)}`;
-      diagnostics.push(diagnostic);
+      // silent: the original object reference is retained and the probe failure diagnosed.
+      diagnostics.push(`${path}:probe_failed`);
+      nodes.push({ id, kind: 'unsupported', path, type: 'probe_failed', diagnostic: String(cause) });
+      return { kind: 'ref', id };
     }
-
-    if (value instanceof AggregateError) {
-      kind = 'aggregate';
-      fields.errors = visit(value.errors, `${path}.errors`);
-    }
-    if (isError) {
-      // name/stack commonly live on Error.prototype; these are standard data
-      // properties, not user accessors. message is usually own but the fallback
-      // also covers subclasses that only expose the inherited value.
-      for (const key of ['name', 'message', 'stack'] as const) {
-        if (fields[key] === undefined) {
-          const standard = (value as Error)[key];
-          if (typeof standard === 'string') fields[key] = visit(standard, `${path}.${key}`);
-        }
-      }
-      for (const key of ['code', 'cause'] as const) {
-        if (fields[key] === undefined) {
-          const descriptor = Object.getOwnPropertyDescriptor(value, key);
-          if (descriptor?.value !== undefined) fields[key] = visit(descriptor.value, `${path}.${key}`);
-        }
-      }
-    }
-    nodes.push({
-      id, kind, path, type: isError ? value.name : 'object', fields,
-      ...(diagnostic !== undefined ? { diagnostic } : {}),
-    });
-    return { kind: 'ref', id };
   };
 
   const root = visit(error, '$');
   return {
-    evidence: { schema_version: 1, root, nodes },
+    evidence: { schema_version: 2, root, nodes },
     unsafe: diagnostics.length > 0,
     diagnostics,
     original: error,
