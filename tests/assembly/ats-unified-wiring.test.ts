@@ -23,7 +23,20 @@ function deferred() {
 }
 
 class LateInitializationFaultFs extends NodeFileSystem {
-  failCancellationInitialScan = true;
+  failActivationWrite = true;
+
+  override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
+    if (this.failActivationWrite && recordPath === TASKS_QUEUES_PROTOCOL_FILE) {
+      const error = new Error('injected fatal activation EIO') as NodeJS.ErrnoException;
+      error.code = 'EIO';
+      throw error;
+    }
+    return super.writeAtomic(recordPath, content);
+  }
+}
+
+class RecoverableCancellationScanFs extends NodeFileSystem {
+  private failOnce = true;
   private deliveryScanned = false;
   private runningReadsAfterDelivery = 0;
 
@@ -31,8 +44,9 @@ class LateInitializationFaultFs extends NodeFileSystem {
     if (recordPath === 'tasks/queues/results/delivery-packets') this.deliveryScanned = true;
     if (this.deliveryScanned && recordPath === 'tasks/queues/running') {
       this.runningReadsAfterDelivery += 1;
-      if (this.failCancellationInitialScan && this.runningReadsAfterDelivery === 2) {
-        const error = new Error('injected cancellation initial scan EIO') as NodeJS.ErrnoException;
+      if (this.failOnce && this.runningReadsAfterDelivery === 2) {
+        this.failOnce = false;
+        const error = new Error('injected recoverable cancellation scan EIO') as NodeJS.ErrnoException;
         error.code = 'EIO';
         throw error;
       }
@@ -170,7 +184,7 @@ describe('Phase 2296 Step R1: ATS production wiring', () => {
     };
     expect(drivers.deliveryDriver.observe().stopped).toBe(false);
     expect(drivers.cancellationDriver.observe().stopped).toBe(false);
-    faulty.failCancellationInitialScan = false;
+    faulty.failActivationWrite = false;
     await system.initialize();
     await system.startDispatch();
     await system.startDispatch();
@@ -181,6 +195,41 @@ describe('Phase 2296 Step R1: ATS production wiring', () => {
     expect(active).toBe(0);
     expect(drivers.deliveryDriver.observe().stopped).toBe(true);
     expect(drivers.cancellationDriver.observe().stopped).toBe(true);
+  });
+
+  it('R4-03: a cancellation initial-scan EIO resolves, retains the driver failure and keeps one handle set', async () => {
+    const faulty = new RecoverableCancellationScanFs({ baseDir: clawDir });
+    let created = 0;
+    let active = 0;
+    let closed = 0;
+    const createWatcher: WatcherFactory = watchPath => {
+      created += 1;
+      active += 1;
+      return {
+        close: async () => { closed += 1; active -= 1; },
+        isActive: () => active > 0,
+        getPath: () => watchPath,
+      };
+    };
+    const { deliverySink: _legacySink, ...deps } = makeTaskSystemDeps(undefined, faulty, clawDir);
+    const system = createAsyncTaskSystem(clawDir, faulty, {
+      auditWriter: makeAudit(), shortIdIndex: new InMemoryShortIdIndex(), ...deps,
+      execution: makeTaskExecutionStub(), createWatcher,
+    });
+
+    await expect(system.initialize()).resolves.toBeUndefined();
+    const drivers = system as unknown as {
+      cancellationDriver: { observe(): { stopped: boolean; failures: ReadonlyArray<{ context: string }> } };
+    };
+    expect(drivers.cancellationDriver.observe().failures.some(failure =>
+      failure.context === 'cancellation_scan_directory')).toBe(true);
+    await system.startDispatch();
+    await system.startDispatch();
+    expect(created).toBe(1);
+    expect(active).toBe(1);
+    await system.requestShutdown().completion;
+    expect(closed).toBe(1);
+    expect(active).toBe(0);
   });
 
   it('B05: shutdown interleaved with blocked activation cannot create late watcher or driver handles', async () => {

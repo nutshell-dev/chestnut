@@ -344,6 +344,10 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     const deliveryObservation = this.deliveryDriver.observe();
     for (const packetId of deliveryObservation.inFlight) pending.add(`delivery:${packetId}`);
     if (deliveryObservation.scanning) pending.add('delivery:scan');
+    const cancellation = this.cancellationDriver.observe();
+    for (const failure of cancellation.failures) {
+      pending.add(`cancellation:${failure.context}${failure.taskId !== undefined ? `:${failure.taskId}` : ''}`);
+    }
     const deliveryActive = deliveryObservation.active > 0 || deliveryObservation.scanning;
     return {
       observedAt: new Date().toISOString(),
@@ -379,6 +383,19 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
     while (this.heldWork.size > 0 || deliveryBusy()) {
       if (deliveryBusy()) await driver.whenIdle();
       else await this._waitForWorkDrain();
+    }
+    try {
+      await this.cancellationDriver.whenIdle();
+    } catch (error) {
+      // silent: retained in the shutdown observation before completion flush.
+      this._recordFailure('cancellation_shutdown_wait', error);
+    }
+    for (const failure of this.cancellationDriver.observe().failures) {
+      operation.failures.push({
+        stage: `cancellation_${failure.context}`,
+        error: `${formatErr(failure.error)}${failure.auditError !== undefined ? `; audit=${formatErr(failure.auditError)}` : ''}`,
+        ...(failure.taskId !== undefined ? { workRef: failure.taskId } : {}),
+      });
     }
     try {
       await this.completionOwner.retryPendingCompletions();
@@ -520,6 +537,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       mutationQueue: this.mutationQueue,
       completion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
       processing: completionOwner,
+      inspectCompletion: taskId => completionOwner.inspect(taskId),
       postProcessors: this.postProcessors,
       deliverySink: this.deliverySink,
       ...(options.selfInbox !== undefined ? { selfInbox: options.selfInbox } : {}),

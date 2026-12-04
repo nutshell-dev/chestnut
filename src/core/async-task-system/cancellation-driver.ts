@@ -40,6 +40,7 @@ import type { CompletionProcessingPort } from './completion-owner.js';
 import type { TaskMutationQueue } from './task-mutation-queue.js';
 import { readCancelTarget } from './cancel-target.js';
 import { captureFailureEvidence } from './failure-evidence.js';
+import type { CompletionOwnership } from './completion-owner.js';
 
 const PERIODIC_SCAN_MS = 60_000;
 
@@ -50,6 +51,8 @@ export interface CancellationDriverDeps {
   readonly mutationQueue: TaskMutationQueue;
   readonly completion: UnifiedCompletionPort;
   readonly processing: CompletionProcessingPort;
+  /** Fixed read-only owner query; system binds completionOwner.inspect. */
+  readonly inspectCompletion: (taskId: string) => Promise<CompletionOwnership>;
   readonly postProcessors: Map<string, PostProcessor>;
   readonly deliverySink: DeliverySink;
   readonly selfInbox?: ExecutionContextNoticeInbox;
@@ -64,6 +67,13 @@ export interface CancellationDriverObservation {
   readonly active: readonly string[];
   readonly scheduled: readonly string[];
   readonly stopped: boolean;
+  readonly failures: ReadonlyArray<{
+    readonly context: string;
+    readonly error: unknown;
+    readonly taskId?: string;
+    readonly auditError?: unknown;
+    readonly atMs: number;
+  }>;
 }
 
 interface TaskSchedule {
@@ -129,6 +139,7 @@ export class CancellationDriver {
   private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord }>();
   private initializePromise?: Promise<void>;
   private scanInFlight?: Promise<void>;
+  private readonly failures = new Map<string, { readonly context: string; readonly error: unknown; readonly taskId?: string; readonly auditError?: unknown; readonly atMs: number }>();
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
@@ -143,6 +154,7 @@ export class CancellationDriver {
       active: [...this.active.keys()],
       scheduled,
       stopped: this.stopped,
+      failures: [...this.failures.values()].map(failure => ({ ...failure })),
     };
   }
 
@@ -353,7 +365,7 @@ export class CancellationDriver {
     }
   }
 
-  private async scanRunning(mode: 'initial' | 'periodic'): Promise<void> {
+  private async scanRunning(_mode: 'initial' | 'periodic'): Promise<void> {
     if (this.stopped) return;
     for (const directory of [TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_PENDING_DIR]) {
       let entries;
@@ -361,7 +373,8 @@ export class CancellationDriver {
         entries = await this.deps.fs.list(directory, { includeDirs: false });
       } catch (error) {
         if (isFileNotFound(error)) continue;
-        if (mode === 'initial') throw error;
+        // A directory failure is recoverable evidence; other directories and the
+        // 60-second rescan continue. Fatal protocol activation remains system-owned.
         this.auditFailure('cancellation_scan_directory', error);
         continue;
       }
@@ -398,6 +411,8 @@ export class CancellationDriver {
   }
 
   private auditFailure(context: string, error: unknown, taskId?: string): void {
+    const key = `${context}:${taskId ?? '-'}`;
+    const prior = this.failures.get(key);
     try {
       this.deps.auditWriter.write(
         TASK_AUDIT_EVENTS.ASYNC_TASK_INVARIANT_VIOLATED,
@@ -406,9 +421,18 @@ export class CancellationDriver {
         ...(taskId !== undefined ? [`taskId=${taskId}`] : []),
         `error=${formatErr(error)}`,
       );
-    } catch {
-      // silent: the driver must keep scanning even when its audit sink fails.
+      this.failures.set(key, { context, error: prior?.error ?? error, taskId, atMs: prior?.atMs ?? this.now(),
+        ...(prior?.auditError !== undefined ? { auditError: prior.auditError } : {}) });
+    } catch (auditError) {
+      // silent: both the business error and audit error stay held by the driver.
+      this.failures.set(key, { context, error: prior?.error ?? error, taskId, auditError,
+        atMs: prior?.atMs ?? this.now() });
     }
+  }
+
+  clearFailures(taskId?: string): void {
+    if (taskId === undefined) this.failures.clear();
+    else for (const [key, failure] of this.failures) if (failure.taskId === taskId) this.failures.delete(key);
   }
 
   private async readRunningTask(taskId: string): Promise<SubAgentTask | undefined> {
@@ -526,13 +550,46 @@ export class CancellationDriver {
   private async runOnceInner(taskId: string): Promise<void> {
     const schedule = this.scheduleFor(taskId);
     const task = await this.readRunningTask(taskId);
+    if (this.stopped) return;
     if (task === undefined) {
+      const exists = await this.deps.fs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`)
+        || await this.deps.fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`);
+      if (exists) {
+        // A visible but unreadable/invalid task is unknown evidence, not absence.
+        this.auditFailure('cancellation_task_unreadable', new Error('task file is visible but unreadable/invalid'), taskId);
+        await this.scheduleNextError(schedule);
+        return;
+      }
       this.schedules.delete(taskId);
       return;
     }
     const intent = await readCancelIntent(this.deps.fs, taskId);
+    if (this.stopped) return;
     if (intent === undefined) {
       this.schedules.delete(taskId);
+      return;
+    }
+    let completion: CompletionOwnership;
+    try {
+      completion = await this.deps.inspectCompletion(taskId);
+    } catch (error) {
+      this.auditFailure('cancellation_completion_inspect', error, taskId);
+      await this.scheduleNextError(schedule);
+      return;
+    }
+    if (completion.kind === 'committed') {
+      this.schedules.delete(taskId);
+      return;
+    }
+    if (completion.kind === 'pending' || completion.kind === 'held') {
+      await this.persistObservation(schedule, this.record(taskId, 'unknown', this.now() + CANCELLATION_ERROR_RECHECK_MS, {
+        reason: completion.kind === 'pending' ? 'completion_pending' : `completion_${completion.kind}`,
+        evidence: completion.kind === 'held' ? { reason: completion.reason } : undefined,
+      }));
+      if (completion.kind === 'held') {
+        this.auditFailure('cancellation_completion_held', new Error(completion.reason), taskId);
+      }
+      await this.scheduleNextError(schedule);
       return;
     }
     const authority = await readTaskCompletionRecord(this.deps.fs, taskId);
