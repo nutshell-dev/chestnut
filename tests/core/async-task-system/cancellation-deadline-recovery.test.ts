@@ -8,6 +8,9 @@ import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { persistCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
+import { cancellationAttemptsDir, publishCancellationObservation, readLatestCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
+import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
+import { createHash } from 'node:crypto';
 import { makeFullTaskId, type FullTaskId, type TaskExecutionIdentity, type TaskExecutionPort, type TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 const TASK_ID = '901ac804-e29b-41d4-a716-446655440004';
@@ -120,6 +123,132 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     expect(state.stopCalls).toHaveLength(1);
     await vi.waitFor(() => expect(state.stopCalls).toHaveLength(2), { timeout: R1_WAIT_BUDGET_MS });
     await restarted.requestShutdown().completion;
+  });
+
+  it('F01: conflicting/malformed observations are unknown and never call the owner', async () => {
+    const f = await fixture('f01');
+    const identity: TaskExecutionIdentity = { runId: TASK_ID, resultDir: `tasks/queues/results/${TASK_ID}`, attemptId: 'attempt-f01' };
+    const state: PortState = { identity, stopCalls: [], queryCalls: [] };
+    const first = f.makeOwner(portFor(state));
+    await first.initialize();
+    const id = await seedTask(first, f.fs, identity);
+    await first.requestShutdown().completion;
+    state.stopCalls.length = 0;
+
+    const directory = cancellationAttemptsDir(id);
+    const base = { schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: id,
+      requestId: 'req-f01', attemptId: identity.attemptId, observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+      retryOrdinal: 1, retryDelayMs: 1_000, stage: 'requested' };
+    await f.fs.writeAtomic(`${directory}/00000001-a.json`, JSON.stringify({ ...base, sequence: 1, state: 'requested' }));
+    await f.fs.writeAtomic(`${directory}/00000001-b.json`, JSON.stringify({ ...base, sequence: 1, state: 'applied' }));
+    expect(await readLatestCancellationObservation(f.fs, id)).toMatchObject({ kind: 'unknown' });
+
+    const restarted = f.makeOwner(portFor(state));
+    await restarted.initialize();
+    await tick();
+    expect(state.stopCalls).toHaveLength(0);
+    await restarted.requestShutdown().completion;
+
+    const other = await fixture('f01-malformed');
+    const otherIdentity: TaskExecutionIdentity = { runId: TASK_ID, resultDir: `tasks/queues/results/${TASK_ID}`, attemptId: 'attempt-f01b' };
+    const otherState: PortState = { identity: otherIdentity, stopCalls: [], queryCalls: [] };
+    const otherOwner = other.makeOwner(portFor(otherState));
+    await otherOwner.initialize();
+    const otherId = await seedTask(otherOwner, other.fs, otherIdentity);
+    await otherOwner.requestShutdown().completion;
+    otherState.stopCalls.length = 0;
+    await other.fs.writeAtomic(`${cancellationAttemptsDir(otherId)}/bad.json`, '{not-json');
+    expect(await readLatestCancellationObservation(other.fs, otherId)).toMatchObject({ kind: 'unknown' });
+    const otherRestarted = other.makeOwner(portFor(otherState));
+    await otherRestarted.initialize();
+    await tick();
+    expect(otherState.stopCalls).toHaveLength(0);
+    await otherRestarted.requestShutdown().completion;
+  });
+
+  it('F02: a visible but unconfirmed observation retries the same path and bytes', async () => {
+    const root = await createTrackedTempDir('cancellation-f02-');
+    roots.push(root);
+    class FaultSyncFs extends NodeFileSystem {
+      failTargetSync = true;
+      override syncSync(recordPath: string): void {
+        if (this.failTargetSync && recordPath.includes('cancellation-attempts')
+            && recordPath.endsWith('.json') && !recordPath.includes('.staging')) {
+          this.failTargetSync = false;
+          throw new Error('injected observation confirm failure');
+        }
+        super.syncSync(recordPath);
+      }
+    }
+    const fs = new FaultSyncFs({ baseDir: root });
+    await activateQueueProtocol(fs, 3);
+    const record = {
+      schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      requestId: 'req-f02', attemptId: 'attempt-f02', state: 'requested' as const,
+      observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+      sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000, stage: 'requested',
+    };
+    const first = await publishCancellationObservation(fs, record);
+    expect(first.kind).toBe('held');
+    if (first.kind !== 'held') throw new Error('expected held');
+    const before = await fs.read(first.path);
+    const hash = createHash('sha256').update(before).digest('hex');
+    const second = await publishCancellationObservation(fs, record, { path: first.path });
+    expect(second).toMatchObject({ kind: 'confirmed', path: first.path });
+    const after = await fs.read(first.path);
+    expect(createHash('sha256').update(after).digest('hex')).toBe(hash);
+    const entries = await fs.list(cancellationAttemptsDir(TASK_ID), { includeDirs: false });
+    expect(entries.filter(entry => entry.name.endsWith('.json'))).toHaveLength(1);
+  });
+
+  it('F04: v1 readings are conservative and a later v2 record keeps the basis paths', async () => {
+    const f = await fixture('f04');
+    const directory = cancellationAttemptsDir(TASK_ID);
+    const base = { schema_version: 1 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested' as const, observedAtMs: Date.now() };
+    const paths = [`${directory}/v1-a.json`, `${directory}/v1-b.json`, `${directory}/v1-c.json`];
+    await f.fs.writeAtomic(paths[0], JSON.stringify({ ...base, nextAtMs: Date.now() + 100 }));
+    await f.fs.writeAtomic(paths[1], JSON.stringify({ ...base, nextAtMs: Date.now() + 500 }));
+    await f.fs.writeAtomic(paths[2], JSON.stringify({ ...base, nextAtMs: Date.now() + 200 }));
+    const before = await Promise.all(paths.map(file => f.fs.read(file)));
+    const v1 = await readLatestCancellationObservation(f.fs, TASK_ID);
+    expect(v1.kind).toBe('ok');
+    if (v1.kind !== 'ok') throw new Error('expected ok');
+    expect(v1.record.nextAtMs).toBeGreaterThan(Date.now() + 300);
+
+    await f.fs.writeAtomic(`${directory}/00000005-v2.json`, JSON.stringify({
+      schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
+      requestId: 'req-f04', attemptId: 'attempt-f04', state: 'requested',
+      observedAtMs: Date.now(), nextAtMs: Date.now() + 1_000,
+      sequence: 5, retryOrdinal: 2, retryDelayMs: 4_000, stage: 'requested',
+    }));
+    const v2 = await readLatestCancellationObservation(f.fs, TASK_ID);
+    expect(v2).toMatchObject({ kind: 'ok' });
+    if (v2.kind !== 'ok') throw new Error('expected ok');
+    expect(v2.record.sequence).toBe(5);
+    expect(v2.basisPaths).toEqual(expect.arrayContaining(paths));
+    expect(await Promise.all(paths.map(file => f.fs.read(file)))).toEqual(before);
+  });
+
+  it('F06: retry ordinal and delay restore from the highest sequence without regression', async () => {
+    const f = await fixture('f06');
+    const directory = cancellationAttemptsDir(TASK_ID);
+    for (const entry of [
+      { sequence: 1, retryOrdinal: 0, retryDelayMs: 1_000 },
+      { sequence: 2, retryOrdinal: 1, retryDelayMs: 2_000 },
+      { sequence: 4, retryOrdinal: 2, retryDelayMs: 4_000 },
+    ]) {
+      await f.fs.writeAtomic(`${directory}/0000000${entry.sequence}-x.json`, JSON.stringify({
+        schema_version: 2, kind: 'ats_cancellation_observation', taskId: TASK_ID,
+        requestId: 'req-f06', attemptId: 'attempt-f06', state: 'requested',
+        observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+        ...entry, stage: 'requested',
+      }));
+    }
+    const read = await readLatestCancellationObservation(f.fs, TASK_ID);
+    expect(read).toMatchObject({ kind: 'ok' });
+    if (read.kind !== 'ok') throw new Error('expected ok');
+    expect(read.record).toMatchObject({ sequence: 4, retryOrdinal: 2, retryDelayMs: 4_000 });
   });
 
   it('R1-09: a legacy v1 observation nextAt is still honored without rewriting the file', async () => {

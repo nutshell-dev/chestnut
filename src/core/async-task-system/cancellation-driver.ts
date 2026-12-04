@@ -24,7 +24,7 @@ import {
   CANCELLATION_ERROR_RECHECK_MS,
   CANCELLATION_RECHECK_CAP_MS,
   nextBackoffMs,
-  persistCancellationObservation,
+  publishCancellationObservation,
   persistResolvedCancelTarget,
   readLatestCancellationObservation,
   resolveCancellationTarget,
@@ -125,6 +125,7 @@ export class CancellationDriver {
   private readonly now: () => number;
   private readonly monotonicNow: () => number;
   private readonly observationSequence = new Map<string, number>();
+  private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord }>();
 
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
@@ -172,21 +173,39 @@ export class CancellationDriver {
         latest = await readLatestCancellationObservation(this.deps.fs, taskId);
       } catch (error) {
         this.auditFailure('cancellation_deadline_restore', error, taskId);
-        this.arm(schedule, 0);
+        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS);
         return;
       }
       if (latest.kind === 'ok') {
-        this.observationSequence.set(taskId, latest.record.sequence ?? 0);
-        schedule.attempt = latest.record.retryOrdinal ?? schedule.attempt;
-        const nextAt = latest.record.nextAtMs;
-        if (nextAt !== undefined) {
-          schedule.nextAt = nextAt;
-          const savedDelay = latest.record.retryDelayMs
-            ?? Math.min(Math.max(0, nextAt - this.now()), CANCELLATION_RECHECK_CAP_MS);
-          const delay = Math.min(savedDelay, Math.max(0, nextAt - this.now()));
+        if (latest.record.schema_version === 2) {
+          this.observationSequence.set(taskId, latest.record.sequence ?? 0);
+          schedule.attempt = latest.record.retryOrdinal ?? schedule.attempt;
+          const nextAt = latest.record.nextAtMs;
+          if (nextAt !== undefined) {
+            const remaining = Math.max(0, nextAt - this.now());
+            const savedDelay = latest.record.retryDelayMs
+              ?? Math.min(remaining, CANCELLATION_RECHECK_CAP_MS);
+            const delay = Math.min(savedDelay, remaining, CANCELLATION_RECHECK_CAP_MS);
+            schedule.nextAt = this.now() + delay;
+            this.arm(schedule, delay);
+            return;
+          }
+        } else {
+          // v1 has no ordering/round fact: use the latest saved deadline, but
+          // never wait more than one recheck interval and never rewrite it.
+          const savedNext = latest.record.nextAtMs ?? (this.now() + CANCELLATION_RECHECK_CAP_MS);
+          const delay = Math.min(Math.max(0, savedNext - this.now()), CANCELLATION_RECHECK_CAP_MS);
+          schedule.attempt = Math.max(schedule.attempt, 6);
+          schedule.nextAt = this.now() + delay;
           this.arm(schedule, delay);
           return;
         }
+      }
+      if (latest.kind === 'unknown') {
+        // Unreadable/conflicting evidence authorizes only a later re-read; it
+        // must never trigger an external request.
+        this.arm(schedule, CANCELLATION_RECHECK_CAP_MS);
+        return;
       }
       this.arm(schedule, 0);
     } finally {
@@ -379,6 +398,28 @@ export class CancellationDriver {
     schedule: TaskSchedule,
     record: CancellationObservationRecord,
   ): Promise<boolean> {
+    const pending = this.pendingObservation.get(schedule.taskId);
+    if (pending !== undefined) {
+      const retried = await publishCancellationObservation(this.deps.fs, pending.record, { path: pending.path });
+      if (retried.kind === 'confirmed') {
+        this.pendingObservation.delete(schedule.taskId);
+        this.observationSequence.set(schedule.taskId, pending.record.sequence ?? 0);
+        if (pending.record.nextAtMs !== undefined) schedule.nextAt = pending.record.nextAtMs;
+        return true;
+      }
+      this.auditFailure('cancellation_observation',
+        retried.kind === 'conflict' ? `conflict:${retried.paths.join(',')}` : formatErr(retried.cause),
+        schedule.taskId);
+      if (retried.kind === 'held') return false;
+      // A conflict is a different durable fact at the same sequence. Preserve
+      // both files, advance past the disputed slot, and let a later round write
+      // a new sequence instead of rewriting the original.
+      this.pendingObservation.delete(schedule.taskId);
+      this.observationSequence.set(schedule.taskId, Math.max(
+        this.observationSequence.get(schedule.taskId) ?? 0, pending.record.sequence ?? 0));
+      return false;
+    }
+
     const sequence = (this.observationSequence.get(schedule.taskId) ?? 0) + 1;
     const enriched: CancellationObservationRecord = {
       ...record,
@@ -390,11 +431,16 @@ export class CancellationDriver {
         : {}),
       stage: record.stage ?? record.state,
     };
-    const persisted = await persistCancellationObservation(this.deps.fs, enriched);
-    if (!persisted.ok) {
-      // The in-memory schedule remains authoritative for this process; the
-      // failure is visible and never presented as a durable retry promise.
-      this.auditFailure('cancellation_observation', persisted.error ?? 'unknown', schedule.taskId);
+    const committed = await publishCancellationObservation(this.deps.fs, enriched);
+    if (committed.kind !== 'confirmed') {
+      this.auditFailure('cancellation_observation',
+        committed.kind === 'conflict' ? `conflict:${committed.paths.join(',')}` : formatErr(committed.cause),
+        schedule.taskId);
+      if (committed.kind === 'held') {
+        this.pendingObservation.set(schedule.taskId, { path: committed.path, record: enriched });
+      } else {
+        this.observationSequence.set(schedule.taskId, sequence);
+      }
       if (enriched.nextAtMs !== undefined) schedule.nextAt = enriched.nextAtMs;
       return false;
     }
