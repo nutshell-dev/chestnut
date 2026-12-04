@@ -272,12 +272,14 @@ export async function publishCancellationObservation(
   record: CancellationObservationRecord,
   options: { readonly path?: string } = {},
 ): Promise<ObservationCommit> {
-  await requireConfirmedQueueProtocol(fs);
   const directory = cancellationAttemptsDir(record.taskId);
   const sequence = record.sequence ?? 0;
   const path = options.path ?? `${directory}/${String(sequence).padStart(8, '0')}-${newUuid()}.json`;
   const staging = `${directory}/.${newUuid()}.staging.json`;
   try {
+    // The fixed candidate/path exists before the gate: a gate failure is a held
+    // commit carrying the same path and original cause, not a lost throw.
+    await requireConfirmedQueueProtocol(fs);
     await fs.ensureDir(directory);
     const receipt = await fs.writeAtomic(staging, JSON.stringify(record, null, 2));
     if (receipt.kind !== 'durable') throw new Error(`observation staging was not durable (${receipt.kind})`);

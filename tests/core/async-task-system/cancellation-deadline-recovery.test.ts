@@ -169,6 +169,39 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
     await otherRestarted.requestShutdown().completion;
   });
 
+  it('S3-01: a publication gate failure keeps the fixed candidate path and cause', async () => {
+    const root = await createTrackedTempDir('cancellation-s3-01-');
+    roots.push(root);
+    class GateFaultFs extends NodeFileSystem {
+      failProtocol = true;
+      override async read(recordPath: string): Promise<string> {
+        if (this.failProtocol && recordPath === 'tasks/queues/protocol.json') {
+          throw Object.assign(new Error('injected observation gate EIO'), { code: 'EIO' });
+        }
+        return super.read(recordPath);
+      }
+    }
+    const fs = new GateFaultFs({ baseDir: root });
+    fs.failProtocol = false;
+    await activateQueueProtocol(fs, 3);
+    fs.failProtocol = true;
+    const record = {
+      schema_version: 2 as const, kind: 'ats_cancellation_observation' as const, taskId: TASK_ID,
+      requestId: 'req-s3', attemptId: 'attempt-s3', state: 'requested' as const,
+      observedAtMs: Date.now(), nextAtMs: Date.now() + 60_000,
+      sequence: 1, retryOrdinal: 0, retryDelayMs: FIXTURE_RETRY_DELAY_1_MS, stage: 'requesting',
+    };
+    const held = await publishCancellationObservation(fs, record);
+    expect(held.kind).toBe('held');
+    if (held.kind !== 'held') throw new Error('expected held');
+    expect(held.path).toContain('cancellation-attempts');
+    expect(held.cause).toMatchObject({ reason: 'unreadable', cause: { code: 'EIO' } });
+    fs.failProtocol = false;
+    expect(await publishCancellationObservation(fs, record, { path: held.path })).toMatchObject({
+      kind: 'confirmed', path: held.path,
+    });
+  });
+
   it('F02: a visible but unconfirmed observation retries the same path and bytes', async () => {
     const root = await createTrackedTempDir('cancellation-f02-');
     roots.push(root);
