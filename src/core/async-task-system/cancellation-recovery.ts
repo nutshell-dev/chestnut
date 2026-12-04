@@ -52,7 +52,7 @@ export interface CancellationObservationRecord {
 
 export type CancellationRead =
   | { readonly kind: 'absent' }
-  | { readonly kind: 'ok'; readonly record: CancellationObservationRecord; readonly path: string }
+  | { readonly kind: 'ok'; readonly record: CancellationObservationRecord; readonly path: string; readonly basisPaths?: readonly string[] }
   | { readonly kind: 'unknown'; readonly reason: string; readonly path?: string };
 
 export function cancellationAttemptsDir(taskId: string): string {
@@ -178,43 +178,140 @@ export async function persistResolvedCancelTarget(
   return { kind: 'persisted', target: persisted.target };
 }
 
-const observationSchema = (value: unknown): value is CancellationObservationRecord => {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
-  const record = value as Record<string, unknown>;
-  return (record.schema_version === 1 || record.schema_version === 2)
-    && record.kind === 'ats_cancellation_observation'
-    && typeof record.taskId === 'string'
-    && typeof record.observedAtMs === 'number'
-    && (record.sequence === undefined || typeof record.sequence === 'number')
-    && ['requested', 'applied', 'settled', 'blocked', 'unknown', 'not_found', 'unconfirmed', 'conflict']
-      .includes(String(record.state));
-};
+export type ObservationCommit =
+  | { readonly kind: 'confirmed'; readonly path: string }
+  | { readonly kind: 'held'; readonly path: string; readonly cause: unknown }
+  | { readonly kind: 'conflict'; readonly paths: readonly string[] };
 
-/** Every round is a new record; prior observations are never overwritten. */
-export async function persistCancellationObservation(
+function canonicalObservationJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) as string;
+  if (Array.isArray(value)) return `[${value.map(canonicalObservationJson).join(',')}]`;
+  const record = value as Record<string, unknown>;
+  return `{${Object.keys(record).sort().map(key => `${JSON.stringify(key)}:${canonicalObservationJson(record[key])}`).join(',')}}`;
+}
+
+function isNonNegativeSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function isFiniteTime(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isEexist(error: unknown): boolean {
+  return typeof error === 'object' && error !== null
+    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+}
+
+type ParsedObservation =
+  | { readonly ok: true; readonly record: CancellationObservationRecord }
+  | { readonly ok: false; readonly reason: string };
+
+function parseObservation(value: unknown, taskId: string): ParsedObservation {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { ok: false, reason: 'observation is not an object' };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.schema_version !== 1 && record.schema_version !== 2) {
+    return { ok: false, reason: 'observation schema_version' };
+  }
+  if (record.kind !== 'ats_cancellation_observation') {
+    return { ok: false, reason: 'observation kind' };
+  }
+  if (record.taskId !== taskId) return { ok: false, reason: 'observation task identity' };
+  if (!['requested', 'applied', 'settled', 'blocked', 'unknown', 'not_found', 'unconfirmed', 'conflict']
+    .includes(String(record.state))) {
+    return { ok: false, reason: 'observation state' };
+  }
+  if (!isFiniteTime(record.observedAtMs)) return { ok: false, reason: 'observation observedAtMs' };
+  if (record.nextAtMs !== undefined && !isFiniteTime(record.nextAtMs)) {
+    return { ok: false, reason: 'observation nextAtMs' };
+  }
+  if (record.requestId !== undefined && typeof record.requestId !== 'string') {
+    return { ok: false, reason: 'observation requestId' };
+  }
+  if (record.attemptId !== undefined && typeof record.attemptId !== 'string') {
+    return { ok: false, reason: 'observation attemptId' };
+  }
+  if (record.reason !== undefined && typeof record.reason !== 'string') {
+    return { ok: false, reason: 'observation reason' };
+  }
+  if (record.stage !== undefined && typeof record.stage !== 'string') {
+    return { ok: false, reason: 'observation stage' };
+  }
+  if (record.previousRef !== undefined && typeof record.previousRef !== 'string') {
+    return { ok: false, reason: 'observation previousRef' };
+  }
+  if (record.schema_version === 2) {
+    if (!isNonNegativeSafeInteger(record.sequence)) return { ok: false, reason: 'observation sequence' };
+    if (!isNonNegativeSafeInteger(record.retryOrdinal)) return { ok: false, reason: 'observation retryOrdinal' };
+    if (record.retryDelayMs !== undefined
+        && (!isFiniteTime(record.retryDelayMs) || record.retryDelayMs > CANCELLATION_RECHECK_CAP_MS)) {
+      return { ok: false, reason: 'observation retryDelayMs' };
+    }
+  }
+  return { ok: true, record: record as unknown as CancellationObservationRecord };
+}
+
+/**
+ * Publish one immutable observation. The caller may pin the exact path after a
+ * failed attempt; retrying that path never allocates a second sequence record.
+ */
+export async function publishCancellationObservation(
   fs: FileSystem,
   record: CancellationObservationRecord,
-): Promise<{ readonly ok: boolean; readonly path?: string; readonly error?: string }> {
+  options: { readonly path?: string } = {},
+): Promise<ObservationCommit> {
   await requireConfirmedQueueProtocol(fs);
   const directory = cancellationAttemptsDir(record.taskId);
-  const path = `${directory}/${newUuid()}.json`;
+  const sequence = record.sequence ?? 0;
+  const path = options.path ?? `${directory}/${String(sequence).padStart(8, '0')}-${newUuid()}.json`;
+  const staging = `${directory}/.${newUuid()}.staging.json`;
   try {
-    // writeAtomic creates the parent; an explicit ensureDir is unnecessary.
-    const receipt = await fs.writeAtomic(path, JSON.stringify(record, null, 2));
+    await fs.ensureDir(directory);
+    const receipt = await fs.writeAtomic(staging, JSON.stringify(record, null, 2));
+    if (receipt.kind !== 'durable') throw new Error(`observation staging was not durable (${receipt.kind})`);
+    fs.syncSync(staging);
+    fs.syncSync(directory);
     try {
+      fs.linkExclusiveSync(staging, path);
+    } catch (error) {
+      if (!isEexist(error)) throw error;
+      const existing = JSON.parse(await fs.read(path)) as unknown;
+      if (canonicalObservationJson(existing) !== canonicalObservationJson(record)) {
+        return { kind: 'conflict', paths: [path] };
+      }
       fs.syncSync(path);
       fs.syncSync(directory);
-    } catch (error) {
-      return { ok: false, path, error: `observation confirm failed: ${formatErr(error)}` };
+      return { kind: 'confirmed', path };
     }
-    return { ok: receipt.kind === 'durable' || receipt.kind === 'committed_platform_limited'
-      || receipt.kind === 'committed_durability_unknown', path };
+    fs.syncSync(path);
+    fs.syncSync(directory);
+    return { kind: 'confirmed', path };
   } catch (error) {
-    return { ok: false, path, error: formatErr(error) };
+    // silent: the typed held commit carries the original cause and path.
+    return { kind: 'held', path, cause: error };
+  } finally {
+    // silent: staging has no authority; the pinned record path is untouched.
+    await fs.delete(staging).catch(() => { /* silent: staging has no authority */ });
   }
 }
 
-/** Pure read of the latest visible observation; corruption is explicit. */
+/** Legacy-compatible wrapper; returns a typed commit without overwriting. */
+export async function persistCancellationObservation(
+  fs: FileSystem,
+  record: CancellationObservationRecord,
+  options: { readonly path?: string } = {},
+): Promise<{ readonly ok: boolean; readonly path?: string; readonly error?: string; readonly commit: ObservationCommit }> {
+  const commit = await publishCancellationObservation(fs, record, options);
+  if (commit.kind === 'confirmed') return { ok: true, path: commit.path, commit };
+  if (commit.kind === 'conflict') {
+    return { ok: false, path: commit.paths[0], error: `observation conflict at ${commit.paths.join(',')}`, commit };
+  }
+  return { ok: false, path: commit.path, error: formatErr(commit.cause), commit };
+}
+
+/** Pure read of the latest visible observation; corruption/conflict is explicit. */
 export async function readLatestCancellationObservation(
   fs: Pick<FileSystem, 'read' | 'list'>,
   taskId: string,
@@ -227,26 +324,55 @@ export async function readLatestCancellationObservation(
     if (isFileNotFound(error)) return { kind: 'absent' };
     return { kind: 'unknown', reason: `cancellation observation list failed: ${formatErr(error)}`, path: directory };
   }
-  let latest: { record: CancellationObservationRecord; path: string } | undefined;
+  const v2: Array<{ record: CancellationObservationRecord; path: string }> = [];
+  const v1: Array<{ record: CancellationObservationRecord; path: string }> = [];
   for (const entry of entries) {
     if (!entry.isFile || !entry.name.endsWith('.json') || entry.name.startsWith('.')) continue;
+    let parsedValue: unknown;
     try {
-      const parsed = JSON.parse(await fs.read(entry.path)) as unknown;
-      if (!observationSchema(parsed) || parsed.taskId !== taskId) {
-        return { kind: 'unknown', reason: 'cancellation observation schema or identity mismatch', path: entry.path };
-      }
-      if (latest === undefined
-          || (parsed.sequence ?? -1) > (latest.record.sequence ?? -1)
-          || ((parsed.sequence ?? -1) === (latest.record.sequence ?? -1)
-            && parsed.observedAtMs >= latest.record.observedAtMs)) {
-        latest = { record: parsed, path: entry.path };
-      }
+      parsedValue = JSON.parse(await fs.read(entry.path)) as unknown;
     } catch (error) {
       return { kind: 'unknown', reason: `cancellation observation unreadable: ${formatErr(error)}`, path: entry.path };
     }
+    const parsed = parseObservation(parsedValue, taskId);
+    if (!parsed.ok) {
+      return { kind: 'unknown', reason: `cancellation observation ${parsed.reason}`, path: entry.path };
+    }
+    if (parsed.record.schema_version === 2) v2.push({ record: parsed.record, path: entry.path });
+    else v1.push({ record: parsed.record, path: entry.path });
   }
-  if (latest === undefined) return { kind: 'absent' };
-  return { kind: 'ok', record: latest.record, path: latest.path };
+
+  if (v2.length > 0) {
+    const bySequence = new Map<number, { record: CancellationObservationRecord; path: string; signature: string }>();
+    for (const item of v2) {
+      const sequence = item.record.sequence as number;
+      const signature = canonicalObservationJson(item.record);
+      const prior = bySequence.get(sequence);
+      if (prior !== undefined && prior.signature !== signature) {
+        return { kind: 'unknown', reason: `conflicting cancellation observation sequence ${sequence}`, path: item.path };
+      }
+      if (prior === undefined) bySequence.set(sequence, { ...item, signature });
+    }
+    const selected = [...bySequence.values()].sort((left, right) => (left.record.sequence ?? 0) - (right.record.sequence ?? 0)).at(-1);
+    if (selected === undefined) return { kind: 'absent' };
+    return {
+      kind: 'ok', record: selected.record, path: selected.path,
+      basisPaths: [...v2, ...v1].map(item => item.path),
+    };
+  }
+
+  if (v1.length === 0) return { kind: 'absent' };
+  // v1 has no ordering fact. Use the latest saved deadline conservatively and
+  // let the driver cap the wait at one recheck interval.
+  const selected = [...v1].sort((left, right) => {
+    const leftNext = left.record.nextAtMs ?? left.record.observedAtMs;
+    const rightNext = right.record.nextAtMs ?? right.record.observedAtMs;
+    return rightNext - leftNext || right.record.observedAtMs - left.record.observedAtMs;
+  })[0];
+  return {
+    kind: 'ok', record: selected.record, path: selected.path,
+    basisPaths: v1.map(item => item.path),
+  };
 }
 
 export function nextBackoffMs(previousAttempts: number): number {
