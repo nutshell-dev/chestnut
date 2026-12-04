@@ -1035,6 +1035,8 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
 
   async function beginProcessing(task: AnyTask, sourceDigest: string): Promise<ProcessingAdmission> {
     try {
+      // Keep the direct writer's protocol refusal ahead of any input probe.
+      await requireConfirmedQueueProtocol(fs);
       return await mutationQueue.run(String(task.id), async () => {
         // The legacy entry may not bypass input confirmation: a started record
         // authorizes handler execution only when the exact input is visible and
