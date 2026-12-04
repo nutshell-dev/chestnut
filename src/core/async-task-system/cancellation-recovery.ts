@@ -249,6 +249,16 @@ function parseObservation(value: unknown, taskId: string): ParsedObservation {
         && (!isFiniteTime(record.retryDelayMs) || record.retryDelayMs > CANCELLATION_RECHECK_CAP_MS)) {
       return { ok: false, reason: 'observation retryDelayMs' };
     }
+    const allowedStages = new Set([
+      'requesting', 'requested', 'applied', 'settled', 'blocked',
+      'unknown', 'not_found', 'unconfirmed', 'conflict', 'result',
+    ]);
+    if (record.stage !== undefined && !allowedStages.has(String(record.stage))) {
+      return { ok: false, reason: 'observation stage' };
+    }
+    if ((record.requestId === undefined) !== (record.attemptId === undefined)) {
+      return { ok: false, reason: 'observation request/attempt pairing' };
+    }
   }
   return { ok: true, record: record as unknown as CancellationObservationRecord };
 }
