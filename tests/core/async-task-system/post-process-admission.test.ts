@@ -362,7 +362,7 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     expect(rootNode?.fields?.code?.value).toBe('E_R2');
     const causeNode = document.error.nodes.find(node => node.id === rootNode?.fields?.cause?.id);
     expect(causeNode?.fields?.message?.value).toBe('root cause');
-    expect(f.owner.observe().unsafe.some(entry => entry.startsWith(`exit:${TASK_ID}:`))).toBe(false);
+    expect(f.owner.observe().unsafe.some(entry => entry.startsWith('unsafe-failure:'))).toBe(true);
   });
 
   it('R1-01: a cancel-intent read fault after the processor returns cannot strand the result', async () => {

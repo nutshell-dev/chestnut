@@ -9,6 +9,13 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 const roots: string[] = [];
 afterEach(async () => { while (roots.length > 0) await cleanupTempDir(roots.pop()!); });
 
+function safeError(message: string, code?: string): Error {
+  const error = new Error(message);
+  Object.defineProperty(error, 'stack', { value: `fixture:${message}`, configurable: true, writable: true });
+  if (code !== undefined) Object.defineProperty(error, 'code', { value: code, configurable: true, writable: true });
+  return error;
+}
+
 function auditThat(throwing = false): AuditLog {
   return {
     write: () => { if (throwing) throw new Error('audit sink down'); },
@@ -23,8 +30,8 @@ describe('Phase 2307 S5 cancellation failure store', () => {
     const fs = new NodeFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const store = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 1000 });
-    const first = store.capture('scan', Object.assign(new Error('first'), { code: 'E_FIRST' }), 'task-1');
-    const second = store.capture('scan', new Error('second'), 'task-1');
+    const first = store.capture('scan', safeError('first', 'E_FIRST'), 'task-1');
+    const second = store.capture('scan', safeError('second'), 'task-1');
     expect(first).not.toBe(second);
     await store.flush();
     const entries = await fs.list(TASKS_QUEUES_CANCELLATION_FAILURES_DIR, { includeDirs: true });
@@ -58,7 +65,7 @@ describe('Phase 2307 S5 cancellation failure store', () => {
     const fs = new NodeFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const first = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 3000 });
-    first.capture('scan', new Error('recoverable'), 'task-3');
+    first.capture('scan', safeError('recoverable'), 'task-3');
     await first.flush();
     const restarted = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 4000 });
     await restarted.recover();

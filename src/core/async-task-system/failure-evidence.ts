@@ -6,7 +6,7 @@
  * graphs are explicitly unsafe while the caller keeps the original reference.
  */
 export interface CapturedFailureEvidence {
-  readonly schema_version: 2;
+  readonly schema_version: 1 | 2;
   readonly root: FailureValue;
   readonly nodes: readonly FailureNode[];
 }
@@ -15,6 +15,7 @@ export interface FailureCapture {
   readonly evidence: CapturedFailureEvidence;
   readonly unsafe: boolean;
   readonly diagnostics: readonly string[];
+  readonly probeFailures: readonly { readonly path: string; readonly cause: unknown }[];
   readonly original: unknown;
 }
 
@@ -69,6 +70,7 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
   const nodes: FailureNode[] = [];
   const seen = new Map<object, number>();
   const diagnostics: string[] = [];
+  const probeFailures: Array<{ readonly path: string; readonly cause: unknown }> = [];
   let nextId = 0;
 
   const visit = (value: unknown, path: string): FailureValue => {
@@ -106,9 +108,13 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
             items.push(visit(descriptor.value, `${path}[${index}]`));
           }
         }
-        const fields: Record<string, FailureValue> = {};
+        const fields: Record<string, FailureValue> = Object.create(null) as Record<string, FailureValue>;
         for (const key of Object.getOwnPropertyNames(value)) {
-          if (key === 'length' || /^\d+$/.test(key)) continue;
+          if (key === 'length') continue;
+          const numeric = Number(key);
+          const canonicalIndex = Number.isInteger(numeric) && numeric >= 0 && numeric < 4_294_967_295
+            && String(numeric) === key;
+          if (canonicalIndex) continue;
           const descriptor = Object.getOwnPropertyDescriptor(value, key);
           if (descriptor === undefined) continue;
           if (descriptor.get !== undefined || descriptor.set !== undefined) {
@@ -131,12 +137,12 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
       const isError = value instanceof Error;
       const isAggregate = typeof AggregateError !== 'undefined' && value instanceof AggregateError;
       if (!isError && !isPlainObject(value)) {
-        diagnostics.push(`${path}:unsupported_object:${(value as { constructor?: { name?: string } }).constructor?.name ?? 'unknown'}`);
-        nodes.push({ id, kind: 'unsupported', path, type: (value as { constructor?: { name?: string } }).constructor?.name ?? 'unknown' });
+        diagnostics.push(`${path}:unsupported_object`);
+        nodes.push({ id, kind: 'unsupported', path, type: 'unsupported_object' });
         return { kind: 'ref', id };
       }
 
-      const fields: Record<string, FailureValue> = {};
+      const fields: Record<string, FailureValue> = Object.create(null) as Record<string, FailureValue>;
       let diagnostic: string | undefined;
       for (const key of Object.getOwnPropertyNames(value)) {
         // Standard Error.stack is handled below with the engine getter only.
@@ -151,29 +157,11 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
         fields[key] = visit(descriptor.value, `${path}.${key}`);
       }
       if (isError) {
-        const standardStackGetter = Object.getOwnPropertyDescriptor(Error.prototype, 'stack')?.get;
-        let nameIsAccessor = false;
         for (const key of ['name', 'message', 'stack', 'code', 'cause'] as const) {
           if (fields[key] !== undefined) continue;
           const descriptor = descriptorFor(value, key);
           if (descriptor === undefined) continue;
           if (descriptor.get !== undefined || descriptor.set !== undefined) {
-            const getter = descriptor.get;
-            if (key === 'name') nameIsAccessor = true;
-            if (key === 'stack' && !nameIsAccessor && getter !== undefined
-                && (getter === standardStackGetter
-                  || /\[native code\]/.test(Function.prototype.toString.call(getter)))) {
-              // The engine's standard stack getter is not user code; preserve it
-              // without treating every ordinary Error as unsafe.
-              try {
-                fields[key] = visit(getter.call(value), `${path}.${key}`);
-              } catch (stackError) {
-                // silent: the standard stack read failed; the diagnostic retains it.
-                diagnostics.push(`${path}.stack:standard_accessor_failed`);
-                fields[key] = { kind: 'unsupported', path: `${path}.stack`, type: 'accessor' };
-              }
-              continue;
-            }
             diagnostics.push(`${path}.${key}:inherited_accessor`);
             fields[key] = { kind: 'unsupported', path: `${path}.${key}`, type: 'accessor' };
           } else {
@@ -203,18 +191,87 @@ export function captureFailureEvidence(error: unknown): FailureCapture {
       });
       return { kind: 'ref', id };
     } catch (cause) {
-      // silent: the original object reference is retained and the probe failure diagnosed.
+      // silent: the original probe cause is retained without invoking toString.
       diagnostics.push(`${path}:probe_failed`);
-      nodes.push({ id, kind: 'unsupported', path, type: 'probe_failed', diagnostic: String(cause) });
+      probeFailures.push({ path, cause });
+      nodes.push({ id, kind: 'unsupported', path, type: 'probe_failed', diagnostic: 'probe_failed' });
       return { kind: 'ref', id };
     }
   };
 
   const root = visit(error, '$');
+  const evidence = deepFreezeEvidence({ schema_version: 2 as const, root, nodes });
   return {
-    evidence: { schema_version: 2, root, nodes },
-    unsafe: diagnostics.length > 0,
+    evidence,
+    unsafe: diagnostics.length > 0 || probeFailures.length > 0,
     diagnostics,
+    probeFailures,
     original: error,
   };
+}
+
+function deepFreezeEvidence(evidence: CapturedFailureEvidence): CapturedFailureEvidence {
+  for (const node of evidence.nodes) {
+    if (node.fields !== undefined) {
+      for (const value of Object.values(node.fields)) Object.freeze(value);
+      Object.freeze(node.fields);
+    }
+    if (node.items !== undefined) Object.freeze(node.items);
+    Object.freeze(node);
+  }
+  Object.freeze(evidence.nodes);
+  Object.freeze(evidence.root);
+  return Object.freeze(evidence);
+}
+
+export type FailureEvidenceRead =
+  | { readonly kind: 'ok'; readonly evidence: CapturedFailureEvidence }
+  | { readonly kind: 'unknown'; readonly reason: string };
+
+/** Validate historical v1/v2 evidence for display/recovery; never reconstruct classes/functions. */
+export function readFailureEvidence(value: unknown): FailureEvidenceRead {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { kind: 'unknown', reason: 'failure evidence is not an object' };
+  }
+  const record = value as Record<string, unknown>;
+  if (record.schema_version !== 1 && record.schema_version !== 2) {
+    return { kind: 'unknown', reason: 'unsupported failure evidence version' };
+  }
+  if (!Array.isArray(record.nodes)) return { kind: 'unknown', reason: 'failure evidence nodes missing' };
+  const nodes: FailureNode[] = [];
+  const ids = new Set<number>();
+  for (const candidate of record.nodes) {
+    if (candidate === null || typeof candidate !== 'object') return { kind: 'unknown', reason: 'failure node is not an object' };
+    const node = candidate as FailureNode;
+    if (!Number.isSafeInteger(node.id) || node.id < 0 || ids.has(node.id)) {
+      return { kind: 'unknown', reason: 'failure node id invalid or duplicate' };
+    }
+    ids.add(node.id);
+    nodes.push(node);
+  }
+  const root = record.root as FailureValue | undefined;
+  if (root === undefined || (root.kind === 'ref' && !ids.has(root.id))) {
+    return { kind: 'unknown', reason: 'failure root ref missing' };
+  }
+  return {
+    kind: 'ok',
+    evidence: deepFreezeEvidence({ schema_version: record.schema_version as 1 | 2, root, nodes }),
+  };
+}
+
+/** Safe display projection; consumes only validated graph data, never the raw object. */
+export function projectFailureEvidence(evidence: CapturedFailureEvidence, fallback: string): string {
+  const byId = new Map(evidence.nodes.map(node => [node.id, node]));
+  const readField = (nodeId: number | undefined, key: string): string | undefined => {
+    if (nodeId === undefined) return undefined;
+    const value = byId.get(nodeId)?.fields?.[key];
+    if (value?.kind === 'primitive') return String(value.value);
+    return undefined;
+  };
+  const rootId = evidence.root.kind === 'ref' ? evidence.root.id : undefined;
+  const name = readField(rootId, 'name');
+  const message = readField(rootId, 'message');
+  const code = readField(rootId, 'code');
+  if (message === undefined && name === undefined && code === undefined) return fallback;
+  return [name ?? 'Error', message ?? fallback, ...(code !== undefined ? [`code=${code}`] : [])].join(': ');
 }
