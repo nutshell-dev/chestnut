@@ -38,6 +38,37 @@ function makeRecord(overrides: Partial<WatchdogOwnerRecord> = {}): WatchdogOwner
   return { ...newWatchdogAttempt(process.pid), ...overrides };
 }
 
+function captureHandler(event: 'uncaughtException' | 'unhandledRejection'): {
+  readonly handler: (reason: unknown) => void;
+  readonly listenersBefore: NodeJS.EventEmitter['listeners'] extends never ? never : ReturnType<typeof process.listeners>;
+} {
+  const listenersBefore = process.listeners(event);
+  let handler: ((reason: unknown) => void) | undefined;
+  const onSpy = vi.spyOn(process, 'on').mockImplementation(((
+    eventName: string,
+    listener: (reason: unknown) => void,
+  ) => {
+    if (eventName === event) handler = listener;
+    return process;
+  }) as typeof process.on);
+  try {
+    registerWatchdogCrashHandlers(fsFactory);
+  } finally {
+    onSpy.mockRestore();
+  }
+  expect(handler).toBeDefined();
+  return { handler: handler!, listenersBefore };
+}
+
+function expectExitThrow(invoke: () => void): void {
+  const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
+  try {
+    expect(invoke).toThrow('exit');
+  } finally {
+    exitSpy.mockRestore();
+  }
+}
+
 function readActiveJson(): string {
   return fs.readFileSync(path.join(chestnutDir, WATCHDOG_ACTIVE_DIR, 'owner.json'), 'utf-8');
 }
@@ -70,13 +101,9 @@ describe('registerWatchdogCrashHandlers', () => {
     prepareCandidate(chestnutFs, record);
     commitOwnership(chestnutFs, record);
 
-    registerWatchdogCrashHandlers(fsFactory);
-
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
-    expect(() => {
-      process.emit('uncaughtException', new Error('simulated crash'));
-    }).toThrow('exit');
-    exitSpy.mockRestore();
+    const { handler, listenersBefore } = captureHandler('uncaughtException');
+    expectExitThrow(() => handler(new Error('simulated crash')));
+    expect(process.listeners('uncaughtException')).toEqual(listenersBefore);
 
     const terminal = inspectTerminal(chestnutFs);
     expect(terminal.status).toBe('ok');
@@ -93,13 +120,9 @@ describe('registerWatchdogCrashHandlers', () => {
     prepareCandidate(chestnutFs, record);
     commitOwnership(chestnutFs, record);
 
-    registerWatchdogCrashHandlers(fsFactory);
-
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
-    expect(() => {
-      process.emit('unhandledRejection', new Error('simulated rejection'));
-    }).toThrow('exit');
-    exitSpy.mockRestore();
+    const { handler, listenersBefore } = captureHandler('unhandledRejection');
+    expectExitThrow(() => handler(new Error('simulated rejection')));
+    expect(process.listeners('unhandledRejection')).toEqual(listenersBefore);
 
     const terminal = inspectTerminal(chestnutFs);
     expect(terminal.status).toBe('ok');
@@ -110,12 +133,8 @@ describe('registerWatchdogCrashHandlers', () => {
   });
 
   it('无 active 时崩溃不抛错、仍调用 exit', () => {
-    registerWatchdogCrashHandlers(fsFactory);
-
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
-    expect(() => {
-      process.emit('uncaughtException', new Error('no active'));
-    }).toThrow('exit');
-    exitSpy.mockRestore();
+    const { handler, listenersBefore } = captureHandler('uncaughtException');
+    expectExitThrow(() => handler(new Error('no active')));
+    expect(process.listeners('uncaughtException')).toEqual(listenersBefore);
   });
 });
