@@ -315,6 +315,30 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     expect(f.processor).not.toHaveBeenCalled();
   });
 
+  it('T2-01: a fresh owner turns a confirmed third defer into the fixed failure completion', async () => {
+    const f = await fixture('t2-cold-exhausted', { seedInput: false });
+    const directory = `tasks/queues/results/${TASK_ID}/post-processing`;
+    const token = 'cold-token';
+    await f.fs.writeAtomic(`${directory}/00000001-${token}-started.json`, JSON.stringify({
+      schema_version: 1, kind: 'ats_post_processing_started', taskId: TASK_ID,
+      token, sequence: 1, sourceDigest: 'digest', processorName: 'p', startedAt: new Date().toISOString(),
+    }));
+    await f.fs.writeAtomic(`${directory}/${token}.defer.json`, JSON.stringify({
+      schema_version: 1, kind: 'ats_post_processing_defer', taskId: TASK_ID,
+      token, sequence: 1, count: 3, reason: 'cold exhausted', deferredAt: new Date().toISOString(),
+    }));
+    await f.fs.writeAtomic(`tasks/queues/results/${TASK_ID}/post-process.defer-count`, '3');
+
+    const fresh = await ownerFor(f.root, f.fs, f.processor);
+    await fresh.owner.initialize();
+
+    expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toMatchObject({
+      terminal: 'failed', disposition: 'execution_failed',
+      result: { content: 'cold exhausted', is_error: true },
+    });
+    expect(f.processor).not.toHaveBeenCalled();
+  });
+
   it('R2-03: defer and failure exits for one token are a held conflict, not a choice', async () => {
     const f = await fixture('r2-03');
     const run = await f.owner.beginProcessing(taskFor(), 'digest');

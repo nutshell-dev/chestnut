@@ -651,6 +651,28 @@ export function createTaskCompletionOwner(deps: TaskCompletionOwnerDeps): Intern
               incomplete = true;
               if (receipt.kind === 'pending_confirmation') errors.push(receipt.error);
             }
+            return;
+          }
+          // No submission/record: a confirmed third defer is an exhausted exit.
+          // The owner itself must turn it into the fixed failure completion so a
+          // fresh instance never publishes a fourth started record.
+          const records = await listProcessing(entry.name);
+          const exhausted = [...records.deferCounts.entries()].find(([, count]) => count >= MAX_POST_PROCESSOR_DEFERS);
+          if (exhausted === undefined) return;
+          const [token] = exhausted;
+          const task = await readTaskAt(`${TASKS_QUEUES_PENDING_DIR}/${entry.name}.json`)
+            ?? await readTaskAt(`${TASKS_QUEUES_RUNNING_DIR}/${entry.name}.json`);
+          if (task === undefined) {
+            throw new Error(`exhausted defer has no queue task for ${entry.name}`);
+          }
+          const reason = records.deferReasons.get(token) ?? 'post processor deferred';
+          const completedAt = records.deferTimes.get(token) ?? now();
+          const failure = postProcessFailureResult(reason);
+          const restored = capture(task, failure.result, failure.options, token, completedAt, true);
+          const receipt = await advance(restored);
+          if (receipt.kind !== 'committed') {
+            incomplete = true;
+            if (receipt.kind === 'pending_confirmation') errors.push(receipt.error);
           }
         });
       } catch (error) {
