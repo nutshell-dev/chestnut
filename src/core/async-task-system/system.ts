@@ -2876,13 +2876,62 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       }
       const state = this.executingTasks.get(fullId);
       const runningExists = await this.fs.exists(`${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`);
+      const pendingExists = await this.fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`);
       const durableQueue = runningExists
         ? 'running' as const
-        : await this.fs.exists(`${TASKS_QUEUES_PENDING_DIR}/${fullId}.json`)
+        : pendingExists
           ? 'pending' as const
           : undefined;
-      const queue = state ? 'running' as const : durableQueue ?? 'pending' as const;
-      if (!state && durableQueue === undefined) {
+      const queue = durableQueue ?? 'pending' as const;
+
+      if (state) {
+        // An in-memory handle is not queue authority. Before aborting or asking
+        // the owner to stop, the durable running record must exist alone and be
+        // a valid task; otherwise the result is typed unconfirmed.
+        if (durableQueue === undefined) {
+          return { outcome: {
+            kind: 'completion_pending', taskId: fullId, reason: 'cancel_queue_record_missing',
+            evidence: { taskId: fullId, running: false, pending: false },
+          } };
+        }
+        if (durableQueue !== 'running' || pendingExists) {
+          return { outcome: {
+            kind: 'completion_pending', taskId: fullId, reason: 'cancel_queue_record_conflict',
+            evidence: { taskId: fullId, running: runningExists, pending: pendingExists },
+          } };
+        }
+        const stateFile = `${TASKS_QUEUES_RUNNING_DIR}/${fullId}.json`;
+        let stateBytes: string;
+        try {
+          stateBytes = await this.fs.read(stateFile);
+        } catch (error) {
+          return { outcome: {
+            kind: 'completion_pending', taskId: fullId, reason: 'cancel_queue_record_unreadable',
+            evidence: { taskId: fullId, path: stateFile, error: formatErr(error) },
+          } };
+        }
+        let stateParsed: unknown;
+        try {
+          stateParsed = JSON.parse(stateBytes);
+        } catch (error) {
+          return { outcome: {
+            kind: 'completion_pending', taskId: fullId, reason: 'cancel_queue_record_invalid',
+            evidence: { taskId: fullId, path: stateFile, error: formatErr(error) },
+          } };
+        }
+        if (!validateTaskShape(stateParsed) || String((stateParsed as { id?: unknown }).id) !== fullId) {
+          return { outcome: {
+            kind: 'completion_pending', taskId: fullId, reason: 'cancel_queue_record_invalid',
+            evidence: { taskId: fullId, path: stateFile },
+          } };
+        }
+        await requireConfirmedQueueProtocol(this.fs);
+        await persistCancelIntent(this.fs, fullId, 'running');
+        state.abortController.abort();
+        return { state };
+      }
+
+      if (durableQueue === undefined) {
         const entries = await this.fs.list(TASKS_QUEUES_PENDING_DIR, { includeDirs: false });
         if (entries.some(entry => [fullId, shortId].some(id => entry.name.startsWith(`${id}.json.corrupt-`)))) {
           emitCancelled(this.auditWriter, { fullTaskId: fullId, shortTaskId: shortId, from: 'pending_corrupt' });
@@ -2890,14 +2939,8 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
         }
         return undefined;
       }
-      if (durableQueue !== undefined) {
-        // Durable cancellation writes still require exact confirmed v3. An
-        // in-process-only state has no queue marker to write, so it is not a
-        // writer and keeps the legacy typed-outcome behavior.
-        await requireConfirmedQueueProtocol(this.fs);
-        await persistCancelIntent(this.fs, fullId, queue);
-      }
-      if (state) { state.abortController.abort(); return { state }; }
+      await requireConfirmedQueueProtocol(this.fs);
+      await persistCancelIntent(this.fs, fullId, queue);
       const file = `${queue === 'running' ? TASKS_QUEUES_RUNNING_DIR : TASKS_QUEUES_PENDING_DIR}/${fullId}.json`;
       const bytes = await this.fs.read(file);
       let parsed: unknown;

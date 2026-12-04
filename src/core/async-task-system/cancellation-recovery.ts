@@ -320,7 +320,9 @@ export async function persistCancellationObservation(
   if (commit.kind === 'conflict') {
     return { ok: false, path: commit.paths[0], error: `observation conflict at ${commit.paths.join(',')}`, commit };
   }
-  return { ok: false, path: commit.path, error: formatErr(commit.cause), commit };
+  // The legacy direct writer keeps its typed rejection; the driver-facing
+  // publish entry exposes the same cause as a held commit.
+  throw commit.cause;
 }
 
 /** Pure read of the latest visible observation; corruption/conflict is explicit. */
