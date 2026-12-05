@@ -35,23 +35,26 @@ type ParseScheduleResult =
 function parseScheduleRaw(s: string): ParseScheduleResult {
   if (s === 'hourly') return { ok: true, schedule: { type: 'hourly' } };
   if (s.startsWith('daily:')) {
-    const [hh, mm] = s.slice(6).split(':').map(Number);
-    if (isNaN(hh) || isNaN(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    const time = s.slice(6);
+    const match = time.match(/^(\d{1,2}):(\d{2})$/);
+    if (!match || match[0] !== time || Number(match[1]) > 23 || Number(match[2]) > 59) {
       return { ok: false, reason: 'invalid_daily_time' };
     }
-    return { ok: true, schedule: { type: 'daily', time: s.slice(6) } };
+    return { ok: true, schedule: { type: 'daily', time } };
   }
   if (s.startsWith('interval:')) {
-    const match = s.slice(9).match(/^(\d+)([smh])$/);
-    if (!match) {
+    const raw = s.slice(9);
+    const match = raw.match(/^(\d+)([smh])$/);
+    if (!match || match[0] !== raw) {
       return { ok: false, reason: 'invalid_interval' };
     }
-    const value = parseInt(match[1], 10);
-    if (value <= 0) {
-      return { ok: false, reason: 'invalid_interval' };
-    }
+    const value = Number(match[1]);
     const multiplier = { s: 1_000, m: 60_000, h: 3_600_000 }[match[2] as 's' | 'm' | 'h'];
-    return { ok: true, schedule: { type: 'interval', ms: value * multiplier } };
+    const ms = value * multiplier;
+    if (!Number.isSafeInteger(ms) || ms <= 0) {
+      return { ok: false, reason: 'invalid_interval' };
+    }
+    return { ok: true, schedule: { type: 'interval', ms } };
   }
   return { ok: false, reason: 'fallback_hourly' };
 }
