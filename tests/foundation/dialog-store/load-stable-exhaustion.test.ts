@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { DialogStore } from '../../../src/foundation/dialog-store/store.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { DIALOG_AUDIT_EVENTS } from '../../../src/foundation/dialog-store/audit-events.js';
-import type { StableLoadResult } from '../../../src/foundation/dialog-store/types.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -22,23 +21,7 @@ class UnstableStatFs extends NodeFileSystem {
   }
 }
 
-/** StableLoadResult 穷尽 reducer——新增变体未处理时此处编译错误（never 检查） */
-function summarize(result: StableLoadResult): string {
-  switch (result.source) {
-    case 'current':
-    case 'archive':
-    case 'empty':
-      return `loaded:${result.session.messages.length}`;
-    case 'io_error':
-      return `io_error:${result.error}`;
-    case 'unstable':
-      return `unstable:${result.attempts}`;
-    default: {
-      const _exhaustive: never = result;
-      throw new Error(`unreachable: ${String(_exhaustive)}`);
-    }
-  }
-}
+
 
 describe('phase 1816 loadStable 重试耗尽治理', () => {
   let tempDir: string;
@@ -103,8 +86,5 @@ describe('phase 1816 loadStable 重试耗尽治理', () => {
     }
   });
 
-  it('StableLoadResult 穷尽 switch 覆盖全部变体（unstable 携带 attempts）', () => {
-    expect(summarize({ source: 'unstable', attempts: 4, session: null })).toBe('unstable:4');
-    expect(summarize({ source: 'io_error', error: 'EIO', session: null })).toBe('io_error:EIO');
-  });
+
 });

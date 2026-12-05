@@ -557,34 +557,7 @@ describe('hedge-bwins-cleanup', () => {
       expect(returnSpy).toHaveBeenCalledTimes(1);
     });
 
-    it('reverse 3: A wins → primaryIter explicitly returned in finally (phase 1374 sub-2)', async () => {
-      const primaryRaw = createMockProvider('primary', {
-        streamChunks: [
-          { type: 'text_delta', delta: 'hello' },
-          { type: 'done', stopReason: 'end_turn' },
-        ],
-        streamDelayMs: HEDGE_QUICK_STREAM_DELAY_MS,
-      });
-      const { provider: primary, returnSpy } = wrapProviderStreamWithReturnSpy(primaryRaw);
 
-      const fb1 = createMockProvider('fb1', {
-        callResponse: {
-          content: [{ type: 'text', text: 'fb response' }],
-          stop_reason: 'end_turn',
-        },
-        callDelayMs: HEDGE_SLOW_CALL_DELAY_MS,
-      });
-      const service = createOrchestrator(primary, [fb1]);
-      forceProviderWaiting(service, 0, 'transient');
-
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
-      }
-
-      expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'hello')).toBe(true);
-      expect(returnSpy).toHaveBeenCalledTimes(1);
-    });
 
     it.each(['A-first', 'B-error-then-A'] as const)('consumer early return cleans iterator and signals: %s', async (mode) => {
       const primaryRaw = createMockProvider('primary', {

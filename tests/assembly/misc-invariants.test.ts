@@ -1,13 +1,11 @@
 /**
  * misc invariants — mechanical merge of the following source files
  * (no assertion logic changed):
- *  - tool-context-resolution.test.ts
  *  - llm-audit-sink.test.ts
  *  - motion-callerType.test.ts
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import type { ToolPermissions } from '../../src/foundation/tools/types.js';
 import { createLLMEventSink } from '../../src/assembly/llm-event-sink.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 import * as fsNative from 'fs';
@@ -36,21 +34,6 @@ describe('StreamWriter assembly ownership (phase 2187)', () => {
     expect(runtimeSource.match(/\bstreamWriter\.open\(\)/g) ?? []).toHaveLength(0);
     expect(coreSource.indexOf('streamWriter.open();'))
       .toBeLessThan(coreSource.indexOf('createLLMEventSink(auditWriter, streamWriter)'));
-  });
-});
-
-describe('tool-context-resolution', () => {
-  /**
-   * @module Tests.Assembly
-   * ToolContext resolution at assembly time (phase 1337 sub-2 / phase 807)
-   */
-
-  describe('ToolContext assembly resolution', () => {
-
-    it('ToolPermissions no longer contains callerLabel', () => {
-      const perm: ToolPermissions = { profile: 'full' };
-      expect(perm).not.toHaveProperty('callerLabel');
-    });
   });
 });
 

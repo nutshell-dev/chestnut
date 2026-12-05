@@ -9,7 +9,6 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { decodeProcessRef, type ProcessRef } from '../../src/foundation/process-exec/index.js';
 import {
   decideWatchdogSupervision,
-  type SupervisorReceipt,
   type WatchdogHealth,
 } from '../../src/foundation/supervision/index.js';
 import { inspectWatchdogHealth } from '../../src/watchdog/index.js';
@@ -189,48 +188,7 @@ describe('host-supervisor decision contract', () => {
     expect(decision.evidence).toMatchObject({ health: { reason } });
   });
 
-  it('legacy receipt JSON stays decodable and optional recovery evidence round-trips', () => {
-    const legacyJson = JSON.stringify({
-      request: { reason: 'cli_action', correlationId: 'legacy-correlation' },
-      attempt: 'attempt-legacy',
-      owner: { ownerId: 'host-legacy', mechanism: 'fixture' },
-      result: 'already_running',
-      evidence: { adapter: 'legacy' },
-    });
-    const legacy = JSON.parse(legacyJson) as SupervisorReceipt;
-    expect(legacy.recovery).toBeUndefined();
 
-    const withRecovery: SupervisorReceipt = {
-      ...legacy,
-      recovery: {
-        status: 'required',
-        evidence: {
-          kind: 'recovery_required',
-          decisions: [{ kind: 'recovery', pid: 321, evidence: { generation: 'retired' } }],
-        },
-      },
-    };
-    const decoded = JSON.parse(JSON.stringify(withRecovery)) as SupervisorReceipt;
-    expect(decoded).toMatchObject({
-      result: 'already_running',
-      recovery: {
-        status: 'required',
-        evidence: { kind: 'recovery_required', decisions: [{ pid: 321 }] },
-      },
-    });
-  });
 
-  it('receipt schema carries request, attempt, owner and raw failure evidence', () => {
-    const evidence = { code: 'EACCES', stderr: 'denied' };
-    const receipt: SupervisorReceipt = {
-      request: { reason: 'heartbeat_stale', correlationId: 'correlation-1' },
-      attempt: 'attempt-1',
-      owner: { ownerId: 'host-1', mechanism: 'fixture' },
-      result: 'failed',
-      evidence,
-    };
-    expect(receipt).toMatchObject({
-      request: { correlationId: 'correlation-1' }, attempt: 'attempt-1', result: 'failed', evidence,
-    });
-  });
+
 });

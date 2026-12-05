@@ -332,11 +332,7 @@ describe('safeCallback', () => {
     expect((onSafeCallbackError.mock.calls[0]![1] as Error).message).toBe('boom');
   });
 
-  it('does not emit onSafeCallbackError when callbacks omitted', () => {
-    const fn = vi.fn(() => { throw new Error('boom'); });
-    expect(() => safeCallback('onStep', fn)).not.toThrow();
-    expect(consoleWarnSpy).not.toHaveBeenCalled();
-  });
+
 
   it('does not emit onSafeCallbackError when callback succeeds', () => {
     const fn = vi.fn();

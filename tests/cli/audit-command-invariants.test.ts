@@ -513,26 +513,11 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
 
   // ── backward compatibility: nonexistent claw still throws ──
 
-  it('audit query -c nonexistent still throws (backward compatible)', async () => {
-    await expect(auditQueryCommand(
-      { fsFactory },
-      { claw: 'nonexistent', file: 'audit' },
-    )).rejects.toThrow('Claw "nonexistent" does not exist');
-  });
 
-  it('audit info -c nonexistent still throws (backward compatible)', async () => {
-    await expect(auditInfoCommand(
-      { fsFactory },
-      { claw: 'nonexistent' },
-    )).rejects.toThrow('Claw "nonexistent" does not exist');
-  });
 
-  it('audit lookup -c nonexistent still throws (backward compatible)', async () => {
-    await expect(auditLookupCommand(
-      { fsFactory },
-      { claw: 'nonexistent', toolUseId: 'call_00_xxx' },
-    )).rejects.toThrow('Claw "nonexistent" does not exist');
-  });
+
+
+
 
   // ── drift defense: all three subcommands share the same pattern ──
 

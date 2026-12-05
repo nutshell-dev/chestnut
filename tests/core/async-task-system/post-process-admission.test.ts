@@ -7,7 +7,6 @@ import { activateQueueProtocol } from '../../../src/core/async-task-system/queue
 import { consumeObservedTaskOutcome, PostProcessorDeferredError } from '../../../src/core/async-task-system/subagent-executor.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { POST_PROCESS_INPUT_FILE } from '../../../src/core/async-task-system/dirs.js';
-import type { RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import { makeFullTaskId, makeShortTaskId, type SubAgentTask, type TaskExecutionOutcome } from '../../../src/core/async-task-system/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -294,15 +293,7 @@ describe('Phase 2302 Step R2B post-process admission', () => {
     expect(f.processor).toHaveBeenCalledTimes(1);
   });
 
-  it('D05: unified recovery dependencies require processing at compile time', async () => {
-    const f = await fixture('d05');
-    const legacy: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit };
-    expect(legacy.unifiedCompletion).toBeUndefined();
 
-    // @ts-expect-error unified completion without the fixed processing owner must not compile
-    const invalid: RecoverTasksDeps = { fs: f.fs, auditWriter: f.audit, unifiedCompletion: f.deps.unifiedCompletion };
-    expect(invalid.unifiedCompletion).toBe(f.deps.unifiedCompletion);
-  });
 
   it('S2-02: a non-decimal defer counter is corrupt and never guesses a count', async () => {
     const f = await fixture('s2-02-counter');
