@@ -1,6 +1,6 @@
 import { createMemoryCompletionGate } from '../../src/assembly/motion-addons.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, symlinkSync, watch, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
 import {
@@ -73,8 +73,8 @@ afterEach(async () => {
   vi.restoreAllMocks();
 }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
-async function createFixture(): Promise<InheritedAccessFixture> {
-  const fixture = await InheritedAccessFixture.create();
+async function createFixture(options: { motion?: boolean } = {}): Promise<InheritedAccessFixture> {
+  const fixture = await InheritedAccessFixture.create(options);
   fixtures.push(fixture);
   return fixture;
 }
@@ -443,7 +443,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
 
-  it('V16: detached shadow survives parent cancellation while synchronous cancel and timeout still interrupt the child', async () => {
+  it('V16: detached shadow survives parent cancellation while synchronous cancel and timeout still interrupt the child', async context => {
     const fixture = await createFixture();
     const motion = await fixture.root('motion');
     const detachedTag = 'v16-detached-shadow';
@@ -475,16 +475,44 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       fixedText('cancelled response must not win'),
     ]);
     const cancelController = new AbortController();
+    const errors: unknown[] = [];
+    // Arm before starting the operation and recheck after subscribing, so both
+    // marker-before-listener and marker-after-listener orders are observed.
+    const watcher = watch(path.dirname(marker), { signal: context.signal });
+    const started = new Promise<void>((resolve, reject) => {
+      const check = () => { if (existsSync(marker)) resolve(); };
+      watcher.on('change', check);
+      watcher.on('error', error => { errors.push(error); reject(error); });
+      watcher.on('close', () => reject(new Error('Child readiness watcher closed before the marker', {
+        cause: context.signal.reason,
+      })));
+      check();
+    });
     const cancelling = fixture.invokeTool(motion, 'spawn', {
       intent: `E2E:${cancelTag}`, async: false, timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, maxSteps: 4,
     }, cloneExecContext(motion.ctx, { signal: cancelController.signal }));
-    await vi.waitFor(() => expect(existsSync(marker)).toBe(true));
-    cancelController.abort({ type: 'phase2284_sync_cancel' });
-    writeFileSync(release, 'release test shell');
-    expect((await cancelling).success).toBe(false);
-    const cancelled = await fixture.observation(motion, cancelTag);
-    expect(cancelled.access).toEqual(motion.access);
-    expect(cancelled.outcome).toMatchObject({ kind: 'interrupted' });
+    try {
+      await Promise.race([
+        started,
+        cancelling.then(result => { throw new Error('Child operation settled before its start marker', { cause: result }); }),
+      ]);
+      watcher.close();
+      cancelController.abort({ type: 'phase2284_sync_cancel' });
+      // The command stays blocked until cancellation settles; releasing it here
+      // would let a natural exit stand in for the interruption under test.
+      expect((await cancelling).success).toBe(false);
+      const cancelled = await fixture.observation(motion, cancelTag);
+      expect(cancelled.access).toEqual(motion.access);
+      expect(cancelled.outcome).toMatchObject({ kind: 'interrupted' });
+    } catch (error) {
+      if (!errors.includes(error)) errors.push(error);
+    } finally {
+      cancelController.abort({ type: 'phase2284_sync_cancel_cleanup' });
+      try { writeFileSync(release, 'release test shell'); } catch (error) { errors.push(error); }
+      try { watcher.close(); } catch (error) { errors.push(error); }
+      try { await cancelling; } catch (error) { if (!errors.includes(error)) errors.push(error); }
+    }
+    if (errors.length > 0) throw new AggregateError(errors, 'Child cancellation test or cleanup failed');
 
     const timeoutTag = 'v16-sync-timeout';
     fixture.network.script(timeoutTag, [
@@ -878,7 +906,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
     });
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
   it('V21/E: accepted SubAgent M02 reaches sync Spawn runner and compatibility content verbatim', async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ motion: false });
     fixture.retainEvidence('phase2286-e');
     const alpha = await fixture.root('alpha');
     const tag = 'v21-spawn-context-m02';
@@ -956,7 +984,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V22/E: an existing real-resume M03 ref is delivered verbatim by sync Spawn', async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ motion: false });
     fixture.retainEvidence('phase2286-e');
     const alpha = await fixture.root('alpha');
     const tag = 'v22-spawn-context-m03';
@@ -1010,7 +1038,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V23/F: accepted SubAgent M02 reaches sync Shadow runner and compatibility content verbatim', async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ motion: false });
     fixture.retainEvidence('phase2286-f');
     const alpha = await fixture.root('alpha');
     const tag = 'v23-shadow-context-m02';
@@ -1079,7 +1107,7 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
 
   it('V24/F: an existing real-resume M03 ref is delivered verbatim by sync Shadow', async () => {
-    const fixture = await createFixture();
+    const fixture = await createFixture({ motion: false });
     fixture.retainEvidence('phase2286-f');
     const alpha = await fixture.root('alpha');
     const tag = 'v24-shadow-context-m03';

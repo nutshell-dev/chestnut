@@ -38,6 +38,7 @@ import { spawnSync, execSync } from 'node:child_process';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import type { TestProject } from 'vitest/node';
 import { inspectRetention, RETENTION_RECORD_FILENAME } from '../tests/utils/resource-retention.js';
 import { archiveRunEvidence } from '../tests/utils/process-action-evidence.js';
 
@@ -285,7 +286,45 @@ export function createRunRootTeardown(manifest: RunManifest): () => Promise<void
   };
 }
 
-export default function globalSetup(): () => Promise<void> {
+declare module 'vitest' {
+  export interface ProvidedContext {
+    chestnutChildCompileCache: { directory?: string; disabled?: string };
+  }
+}
+
+/** Share compiled code, never module state, between this run's Node children. */
+export function configureChildCompileCache(
+  runRoot: string,
+  coverageEnabled: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): () => Promise<void> {
+  const previousCache = env.NODE_COMPILE_CACHE;
+  const previousDisable = env.NODE_DISABLE_COMPILE_CACHE;
+  let ownedCache: string | undefined;
+  if (coverageEnabled || env.NODE_V8_COVERAGE !== undefined) {
+    // V8 reports less precise coverage for functions deserialized from code cache.
+    env.NODE_DISABLE_COMPILE_CACHE = '1';
+  } else if (previousDisable !== '1' && previousCache === undefined) {
+    ownedCache = path.join(runRoot, '.node-compile-cache');
+    fs.mkdirSync(ownedCache);
+    env.NODE_COMPILE_CACHE = ownedCache;
+  }
+  return async () => {
+    try {
+      // This derived cache is expendable even when failure evidence retains the
+      // run root. Caller-supplied caches and all runtime evidence remain owned
+      // by their existing lifecycle, not this optimization.
+      if (ownedCache !== undefined) await fs.promises.rm(ownedCache, { recursive: true, force: true });
+    } finally {
+      if (previousCache === undefined) delete env.NODE_COMPILE_CACHE;
+      else env.NODE_COMPILE_CACHE = previousCache;
+      if (previousDisable === undefined) delete env.NODE_DISABLE_COMPILE_CACHE;
+      else env.NODE_DISABLE_COMPILE_CACHE = previousDisable;
+    }
+  };
+}
+
+export default function globalSetup(project: TestProject): () => Promise<void> {
   // 先创建运行根目录，让 worker 在测试运行期间可读取 CHESTNUT_RUN_ROOT
   const manifest = createRunRoot();
 
@@ -315,6 +354,20 @@ export default function globalSetup(): () => Promise<void> {
     }
   }
 
-  // 返回 teardown 函数，在 invocation 结束时清理 run root
-  return createRunRootTeardown(manifest);
+  // Global teardown precedes Vitest pool.close(). Do not enable native caching
+  // in workers at startup: their exit flush would race run-root cleanup.
+  const childEnv = { ...process.env };
+  const releaseCache = configureChildCompileCache(manifest.runRoot, project.globalConfig.coverage.enabled, childEnv);
+  project.provide('chestnutChildCompileCache', {
+    directory: childEnv.NODE_COMPILE_CACHE,
+    disabled: childEnv.NODE_DISABLE_COMPILE_CACHE,
+  });
+  const teardown = createRunRootTeardown(manifest);
+  return async () => {
+    const errors: unknown[] = [];
+    try { await releaseCache(); } catch (error) { errors.push(error); }
+    try { await teardown(); } catch (error) { errors.push(error); }
+    if (errors.length === 1) throw errors[0];
+    if (errors.length > 1) throw new AggregateError(errors, 'Test cache and run-root cleanup failed');
+  };
 }
