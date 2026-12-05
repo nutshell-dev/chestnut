@@ -85,7 +85,10 @@ export interface CronJob {
   enabled: boolean;
   schedule: CronSchedule | null;
   handler: (signal?: AbortSignal) => Promise<void>;
-  /** Per-job timeout: handler 超过此值后 audit + 强制清 running 让下 tick 重试 / undefined 不包 race / 兼容旧 jobs */
+  /**
+   * Per-job timeout：到期记录审计并发 cooperative abort；原 handler 真实 settle 前
+   * 保留 cancelling/stuck 门禁，不允许同名重入；undefined 不安装 timeout timer。
+   */
   timeoutMs?: number;
 }
 
@@ -119,8 +122,8 @@ export interface CronStopHandle {
 
 /**
  * Cron handler timeout 后视为 stuck 的 tick 阈值.
- * Derivation: timeout 后 10 ticks（≈ 10s @ 1s cron tick）仍 cancelling 视为 handler 永挂;
- * 触发 fail-loud audit + 释 inflight slot 给后续 schedule.
+ * 超时后持续 10 个 tick 未 settle 则标记 stuck 并审计；不释放 inflight 槽；
+ * 只有原 handler 与 runner 收尾完成后才恢复准入。
  * 配 CRON_TICK_INTERVAL_MS=1000、总 stuck detection budget = CANCELLING_STUCK_TICKS × tick_ms ≈ 10s.
  */
 const CANCELLING_STUCK_TICKS = 10;
