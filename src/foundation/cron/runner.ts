@@ -151,11 +151,10 @@ interface CronStopState {
  * Cron 调度器、**stateless** 设计（D4 显式豁免、详 `design/modules/l2a_cron.md §4`）。
  *
  * 所有运行时状态（`lastRunKey`、`running`、`cancelling`、`cancellingTicks`、
- * `inflightWork`、`_initialScanDone` 等）在**进程内存**、**0 磁盘 artifact**。
+ * `inflightWork` 等）在**进程内存**、**0 磁盘 artifact**。
  *
  * Daemon 重启行为：
  * - `lastRunKey` 重置 → 重启时刻跨 daily 目标的 job 会重新触发（去重靠新累积 lastRunKey）
- * - `_initialScanDone` 重置 → F5 startup-scan guard 仅在进程生命周期内有效
  *
  * **Handler 必须 idempotent 的契约**：cross-restart 安全靠 handler 自身幂等性
  * + 各 job 自治 cooldown（如 dream `.random-dream-state.json`、`.deep-dream-state.json`）
@@ -181,8 +180,6 @@ export class CronRunner {
   private abortController = new AbortController();
   // phase 1232 r132 C: per-job AbortController for真 abort on timeout / stuck
   private _activeAbortControllers = new Map<string, AbortController>();
-  // F5: per-job initial scan guard to prevent daily double-fire on daemon restart
-  private _initialScanDone = new Set<string>();
   // Phase 1073: cancelling 期间超过 stuck 阈值仍未 settle 的 job 标记为 degraded，
   // 在 handler 真实 settle 后仍阻塞同名后续调度，防止并发写相同资源。
   private stuckJobs = new Set<string>();
@@ -326,13 +323,12 @@ export class CronRunner {
       if (!job.enabled) continue;
       if (job.schedule === null) continue; // invalid schedule — skip registration (G3)
       if (this.running.has(job.name) || this.cancelling.has(job.name) || this.stuckJobs.has(job.name)) continue; // 上次还没跑完 / cancelling 中 / 已 degraded，跳过
-      // F5: daily first-tick guard — skip if daemon started before target time
-      if (job.schedule.type === 'daily' && !this._initialScanDone.has(job.name)) {
+      // daily 准入：本地时分未到目标前，本次 tick 既不执行也不登记周期。
+      if (job.schedule.type === 'daily') {
         const [h, m] = job.schedule.time.split(':').map(Number);
         const targetMin = h * 60 + m;
         const nowMin = now.getHours() * 60 + now.getMinutes();
-        this._initialScanDone.add(job.name);
-        if (nowMin < targetMin) continue; // skip until target time
+        if (nowMin < targetMin) continue;
       }
       const key = this.computeRunKey(now, job.schedule);
       if (this.lastRunKey.get(job.name) === key) continue;
@@ -641,13 +637,9 @@ export class CronRunner {
     const pad = (n: number) => String(n).padStart(2, '0');
     const date = now.toISOString().slice(0, 10); // "YYYY-MM-DD"
     switch (schedule.type) {
-      case 'daily': {
-        const [h, m] = schedule.time.split(':').map(Number);
-        // 当前时间 >= 目标时刻 → 今日 key；否则 pending
-        const nowMin = now.getHours() * 60 + now.getMinutes();
-        const targetMin = h * 60 + m;
-        return nowMin >= targetMin ? date : `${date}-pending`;
-      }
+      case 'daily':
+        // daily 的周期归属使用宿主本地日历日，与准入的本地时分同一口径。
+        return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
       case 'hourly':
         return `${date}T${pad(now.getHours())}`;
       case 'interval': {
