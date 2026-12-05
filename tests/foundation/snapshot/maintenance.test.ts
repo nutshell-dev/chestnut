@@ -4,6 +4,11 @@ import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
+import {
+  SNAPSHOT_MAINTENANCE_DEFAULT_DISK_AVAILABLE_WARN_BYTES,
+  SNAPSHOT_MAINTENANCE_DEFAULT_GIT_WARN_BYTES,
+  SNAPSHOT_MAINTENANCE_DEFAULT_LOOSE_OBJECT_WARN_COUNT,
+} from '../../../src/foundation/snapshot/maintenance.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { exec } from '../../../src/foundation/process-exec/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
@@ -41,18 +46,42 @@ describe('Snapshot maintenance (phase 2196)', () => {
       expect(result.after.gitBytes).toBeGreaterThan(0);
       expect(result.after.diskAvailableBytes).toBeGreaterThan(0);
       expect(result.after.packBytes).toBeGreaterThan(0);
+      expect(head(dir)).toBe(beforeHead);
+
+      // This fresh repository is small; available disk space belongs to the host.
+      // Warnings describe the pre-GC observation, which can differ from `after`.
+      expect(result.before.gitBytes).toBeLessThan(SNAPSHOT_MAINTENANCE_DEFAULT_GIT_WARN_BYTES);
+      expect(result.before.looseObjectCount).toBeLessThan(SNAPSHOT_MAINTENANCE_DEFAULT_LOOSE_OBJECT_WARN_COUNT);
+      const expectedWarnings = result.before.diskAvailableBytes <= SNAPSHOT_MAINTENANCE_DEFAULT_DISK_AVAILABLE_WARN_BYTES
+        ? [{
+          kind: 'disk_available' as const,
+          actual: result.before.diskAvailableBytes,
+          threshold: SNAPSHOT_MAINTENANCE_DEFAULT_DISK_AVAILABLE_WARN_BYTES,
+        }]
+        : [];
+      expect(result.warnings).toEqual(expectedWarnings);
+      const warningCalls = audit.write.mock.calls.filter(call => call[0] === SNAPSHOT_AUDIT_EVENTS.SPACE_WARNING);
+      expect(warningCalls).toHaveLength(expectedWarnings.length);
+      for (const warning of expectedWarnings) {
+        expect(audit.write).toHaveBeenCalledWith(
+          SNAPSHOT_AUDIT_EVENTS.SPACE_WARNING,
+          `dir=${dir}`,
+          `kind=${warning.kind}`,
+          `actual=${warning.actual}`,
+          `threshold=${warning.threshold}`,
+        );
+      }
+      expect(audit.write).toHaveBeenCalledWith(
+        SNAPSHOT_AUDIT_EVENTS.MAINTENANCE_COMPLETED,
+        expect.stringContaining('dir='),
+        expect.stringContaining('before_git_bytes='),
+        expect.stringContaining('after_git_bytes='),
+        expect.stringContaining('loose_objects='),
+        expect.stringContaining('pack_bytes='),
+        expect.stringContaining('disk_available_bytes='),
+        `warnings=${expectedWarnings.length}`,
+      );
     }
-    expect(head(dir)).toBe(beforeHead);
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.MAINTENANCE_COMPLETED,
-      expect.stringContaining('dir='),
-      expect.stringContaining('before_git_bytes='),
-      expect.stringContaining('after_git_bytes='),
-      expect.stringContaining('loose_objects='),
-      expect.stringContaining('pack_bytes='),
-      expect.stringContaining('disk_available_bytes='),
-      'warnings=0',
-    );
   });
 
   it('emits actionable threshold warnings with actual values', async () => {

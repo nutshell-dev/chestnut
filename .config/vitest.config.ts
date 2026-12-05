@@ -357,6 +357,8 @@ const RESOURCE_FILES = [
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  // Phase 2312: real Node compilation cache and independent process state.
+  'tests/utils/node-compile-cache.integration.test.ts',
   'tests/core/memory/task-completion-owner.test.ts',
   'tests/assembly/memory-completion-wiring.test.ts',
   'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
@@ -491,10 +493,6 @@ const INFRA_FILES = [
  */
 const ARCH_COMPILE_FILES = [
   'tests/foundation/arch/process-manager-failure-surface.test.ts',
-  'tests/foundation/arch/ensure-running-outcome-deep-surface.test.ts',
-  'tests/foundation/arch/process-spawn-conflict-reason-surface.test.ts',
-  'tests/foundation/arch/process-winner-convergence-reason-deep-surface.test.ts',
-  'tests/foundation/arch/spawn-options-surface.test.ts',
   'tests/foundation/arch/eslint-config.invariant.test.ts',
   'tests/foundation/arch/messaging-message-direction-surface.test.ts',
   'tests/foundation/arch/messaging-message-kind-surface.test.ts',
@@ -578,6 +576,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(FAST_WORKER_CAP)],
         test: {
           name: 'fast',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 0 },
           globals: true,
           environment: 'node',
@@ -605,6 +604,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
         test: {
           name: 'resource',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -624,6 +624,7 @@ export default defineConfig({
           // isolate + 低并发（2 worker）使其不与其余测试争 worker；60s 预算 =
           // 隔离峰值（~5.5s 实测 / 登记观察 ~10s）的 6-10×，防并行装载再超时。
           name: 'arch-compile',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -640,6 +641,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
         test: {
           name: 'isolated',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -664,6 +666,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
         test: {
           name: 'integration-process',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -680,6 +683,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
         test: {
           name: 'integration-io',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 1 },
           globals: true,
           environment: 'node',
@@ -696,6 +700,7 @@ export default defineConfig({
         plugins: [workerCapPlugin(INFRA_WORKER_CAP)],
         test: {
           name: 'infra',
+          setupFiles: ['.config/vitest-child-cache.ts'],
           sequence: { groupOrder: 2 },
           globals: true,
           environment: 'node',
