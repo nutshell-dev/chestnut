@@ -3366,6 +3366,12 @@ describe('Phase 2250 F final execution observation regressions', () => {
     await runObservedSession({
       terminateWrapper: async (target, reason) => {
         const result = await terminateExecutionTarget(target, reason);
+        // A termination receipt can still be indeterminate while the real group
+        // exits. Establish F03's early-gone precondition before disposeWrapper
+        // performs its next observation; final_observe alone injects the fault.
+        await vi.waitFor(() => {
+          expect(observeExecutionTarget(target).kind).toBe('gone');
+        }, { timeout: EXIT_WAIT_TIMEOUT_MS, interval: EXIT_POLL_MS });
         terminated = true;
         return result;
       },
