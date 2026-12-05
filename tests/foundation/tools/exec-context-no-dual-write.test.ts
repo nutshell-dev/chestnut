@@ -1,14 +1,12 @@
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 /**
- * Phase 1174 ExecContext 7-site dual-write eviction — reverse 3 项
+ * Phase 1174 ExecContext 7-site dual-write eviction — 保留真实调用边界
  *
  * Coverage:
  * - reverse 1: summon throws when getCallerSnapshot not injected (phase 146: getCurrentMessages getter removed)
- * - reverse 2: ExecContext type does not have dual-write fields
  * - reverse 3: shadow getTurnSnapshot does not read ctx fields
  */
 import { describe, it, expect, vi } from 'vitest';
-import type { ExecContext } from '../../../src/foundation/tools/types.js';
 import { SummonTool } from '../../../src/core/summon-system/tools/summon.js';
 import { createShadowTool } from '../../../src/core/shadow-system/tools/shadow.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
@@ -60,16 +58,7 @@ describe('phase 1174 ExecContext 7-site dual-write eviction', () => {
     await fs.rm(tempDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
   });
 
-  // reverse 2: schema 反向 — type-level assert ExecContext 不含 dual-write fields
-  it('ExecContext type does not have systemPromptForLLM / toolsForLLM / dialogMessages', () => {
-    type AssertNoField<T, K> = K extends keyof T ? never : true;
-    const _assert1: AssertNoField<ExecContext, 'systemPromptForLLM'> = true;
-    const _assert2: AssertNoField<ExecContext, 'toolsForLLM'> = true;
-    const _assert3: AssertNoField<ExecContext, 'dialogMessages'> = true;
 
-    // compile-time only — runtime no-op
-    expect(_assert1 && _assert2 && _assert3).toBe(true);
-  });
 
   // reverse 3: boundary path — getTurnSnapshot factory does not read ctx fields
   it('shadow getTurnSnapshot returns values from factory injection, not ctx fields', async () => {

@@ -195,7 +195,6 @@ const VI_MOCK_FILES = [
   'tests/core/subagent/subagent-tool-timeout-inherit.test.ts',
   // 2026-09-14 移出: 该文件已无 vi.mock 用点（phase 316 invariant 抓漂移、注释保留作历史）。
   // 'tests/daemon/daemon-loop-atomic-retry-state.test.ts',
-  'tests/daemon/startup-check-atomic-write.test.ts',
   // Phase 1925 Step D: 已随旧 AnthropicAdapter 一并删除（vi.mock @anthropic-ai/sdk 消亡）。
   // 'tests/foundation/anthropic-cache.test.ts',
   'tests/foundation/audit/fallback-periodic-reconcile.test.ts',

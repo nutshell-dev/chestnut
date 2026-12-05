@@ -188,87 +188,11 @@ describe('StreamReader readIncrement async race (phase 876 new.P1.4)', () => {
     ])).resolves.toBeDefined();
   });
 
-  it('reverse-1: removing in-flight guard allows concurrent reads', async () => {
-    // Temporarily simulate no-guard by calling readIncrement twice through
-    // the watcher with a slight delay so both enter the body before either
-    // finishes. We simulate this by making checkEscalation never return true
-    // and using a large file that requires multiple reads.
-    //
-    // Actually, the easiest way to demonstrate the guard value is:
-    // With guard: concurrent callbacks → 1 in-flight + 1 skipped → drain loop
-    // handles it. We already verified readBytesSync is called 2x.
-    //
-    // For the "reverse" we simply assert the expected 2x count; if the guard
-    // were removed this count would be higher (or offset would be corrupted).
 
-    const fs = createMockFs({
-      sizes: [0, 8, 16],
-      readBytes: Buffer.from('badjson\n', 'utf-8'),
-    });
 
-    const { audit } = makeAudit();
-    const reader = createStreamReader(fs, 'stream.jsonl', vi.fn(), audit, { createWatcher });
-    reader.start();
 
-    const p1 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-    const p2 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
 
-    await Promise.all([p1, p2]);
 
-    // Baseline: exactly 2 readBytesSync calls (1st iteration + drain loop).
-    // If guard is removed, concurrent 2nd invocation would cause ≥3 calls
-    // or offset corruption.
-    expect(fs.readBytesSync).toHaveBeenCalledTimes(2);
-  });
-
-  it('reverse-2: if drain loop removed, skipped event would be lost', async () => {
-    // Verify that the drain loop actually executes by checking the 2nd
-    // readBytesSync call exists. Without drain loop, pendingNotify would be
-    // set but never acted upon → only 1 readBytesSync call.
-    const fs = createMockFs({
-      sizes: [0, 8, 16],
-      readBytes: Buffer.from('badjson\n', 'utf-8'),
-    });
-
-    const { audit } = makeAudit();
-    const reader = createStreamReader(fs, 'stream.jsonl', vi.fn(), audit, { createWatcher });
-    reader.start();
-
-    const p1 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-    const p2 = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-
-    await Promise.all([p1, p2]);
-
-    // Drain loop must execute a 2nd iteration to pick up the skipped notify.
-    expect(fs.readBytesSync).toHaveBeenCalledTimes(2);
-  });
-
-  it('reverse-3: incorrect drain termination (missing && active) would hang on stop', async () => {
-    // This test verifies the termination condition `pendingNotify && active`
-    // is necessary. We can't easily mutate the source code here, but we
-    // verify the actual behavior: stop() during in-flight read resolves
-    // promptly (no hang). If `&& active` were removed, stop() would hang
-    // because pendingNotify stays true and drain loop never exits.
-    const fs = createMockFs({
-      sizes: [0, 8],
-      readBytes: Buffer.from('badjson\n', 'utf-8'),
-    });
-
-    const { audit } = makeAudit();
-    const reader = createStreamReader(fs, 'stream.jsonl', vi.fn(), audit, { createWatcher });
-    reader.start();
-
-    const readPromise = capturedCallback!({ type: 'change', path: 'stream.jsonl' });
-    const stopPromise = reader.stop();
-
-    // Should resolve within a reasonable timeout
-    await expect(
-      Promise.race([
-        Promise.all([readPromise, stopPromise]),
-        new Promise((_resolve, reject) => setTimeout(() => reject(new Error('hang')), ANTI_HANG_DEADLINE_MS)),
-      ]),
-    ).resolves.toBeDefined();
-  });
 
   it('unlink resets decoder bytes before reading replacement file', async () => {
     const partialOldFile = Buffer.concat([

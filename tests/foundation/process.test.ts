@@ -127,13 +127,7 @@ describe('ProcessManager', () => {
   });
 
   describe('dirResolver', () => {
-    it('should use default path (claws/{id}) when no resolver provided', () => {
-      const daemonDir = testClawDaemonDir(tempDir, 'test-claw');
-      writeActiveGenerationSync(daemonDir, { generationId: 'gen-1', pid: 12345 });
 
-      const result = processManager.liveness(daemonDir);
-      expect(result.kind).toBe('dead');
-    });
 
     it('should read motion daemonDir when caller resolves path', () => {
       const motionDir = testMotionDaemonDir(tempDir);

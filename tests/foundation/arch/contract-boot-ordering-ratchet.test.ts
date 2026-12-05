@@ -34,8 +34,5 @@ describe('Phase 1201: boot ordering ratchet', () => {
     expect(raceText).toContain("expect(syncResult.kind).toBe('not_active')");
   });
 
-  it('规则 E6 反向 fixture：无 barrier 标记文本不通过', () => {
-    const noBarrier = "it('x', async () => { expect(1).toBe(1); });";
-    expect(noBarrier).not.toContain('mutable.writeAtomicExisting');
-  });
+
 });

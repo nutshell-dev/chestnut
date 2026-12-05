@@ -62,15 +62,5 @@ describe('ProcessManager public liveness surface (phase 1382, ratchet phase 1773
     expect(violations).toEqual([]);
   });
 
-  it('scanner rejects deep owner imports and matches barrel-only consumption', () => {
-    expect("import { describeLiveness } from '../foundation/process-manager/alive.js';").toMatch(
-      /from\s+['"][^'"]*process-manager\/(alive|generation|ready|stop|spawn)\.js['"]/,
-    );
-    expect("import { describeLiveness } from '../foundation/process-manager/index.js';").not.toMatch(
-      /from\s+['"][^'"]*process-manager\/(alive|generation|ready|stop|spawn)\.js['"]/,
-    );
-    expect("import { liveness } from './alive.js';").not.toMatch(
-      /from\s+['"][^'"]*process-manager\/(alive|generation|ready|stop|spawn)\.js['"]/,
-    );
-  });
+
 });

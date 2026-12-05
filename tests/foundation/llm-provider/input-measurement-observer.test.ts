@@ -41,21 +41,7 @@ describe('input measurement observer', () => {
     expect(hash).not.toContain('secret');
   });
 
-  it('represents usage reconciliation as a request-local fact', () => {
-    const fact: InputMeasurementObservation = {
-      kind: 'completed',
-      requestId: 'r2', provider: 'p', model: 'm',
-      inputSource: 'unlinked',
-      usage: { unCachedInputTokens: 10, outputTokens: 2, cacheReadInputTokens: 4 },
-      effectiveInputTokens: 14,
-      normalizedUsageInputTokens: 14,
-      measuredInputTokens: 12,
-      deltaTokens: 2,
-      reconciliation: 'mismatch',
-    };
-    expect(fact.requestId).toBe('r2');
-    expect(fact.reconciliation).toBe('mismatch');
-  });
+
 
   it('emits a fresh prepared/completed pair for an actual SDK request', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response([

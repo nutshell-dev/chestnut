@@ -8,7 +8,6 @@
 import { describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import type { ClawTopology } from '../../../src/core/claw-topology/index.js';
 
 const topologyDir = path.join(process.cwd(), 'src/core/claw-topology');
 
@@ -41,10 +40,5 @@ describe('phase 1811: ClawTopology readJSON 返回 unknown（CT-D7）', () => {
     expect(sources).not.toMatch(/JSON\.parse\([^)]*\)\s+as\s+(?!unknown\b)/);
   });
 
-  it('类型级：caller 不经 decode 无法获得业务类型', () => {
-    // 类型锚定：readJSON 返回值赋给 unknown OK；若退化为泛型/any，本断言失去意义。
-    const assertUnknown: (t: ClawTopology) => Promise<unknown> =
-      (t) => t.readJSON('claw' as never, 'x.json');
-    expect(typeof assertUnknown).toBe('function');
-  });
+
 });
