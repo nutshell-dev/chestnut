@@ -15,5 +15,7 @@ export type {
   OperationInspection,
   VersionHistoryEntry,
   VersionStoreErrorKind,
+  VersionFailureContext,
+  CommitFact,
 } from './version-types.js';
 export { VERSION_STORE_FILE_ROUTING } from './audit-events.js';

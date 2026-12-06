@@ -20,9 +20,9 @@ describe('version-store typed audit emit (phase 1918 Step B)', () => {
 
   it('emitVersionStoreInitFailed serialize 顺序正确（含 reason）', () => {
     const audit = makeMockAuditLocal();
-    emitVersionStoreInitFailed(audit, { dir: '/x', kind: 'repo_invalid', reason: 'boom' });
+    emitVersionStoreInitFailed(audit, { dir: '/x', kind: 'repository_incompatible', reason: 'boom' });
     expect(audit.write).toHaveBeenCalledWith(
-      VERSION_STORE_AUDIT_EVENTS.VERSION_INIT_FAILED, 'dir=/x', 'kind=repo_invalid', 'reason=boom');
+      VERSION_STORE_AUDIT_EVENTS.VERSION_INIT_FAILED, 'dir=/x', 'kind=repository_incompatible', 'reason=boom');
   });
 
   it('emitVersionStoreInitFailed 无 reason 时不输出 col', () => {

@@ -4,12 +4,12 @@
  * 命题：gitExec 成功数据仅取纯 stdout；注入 exec 包装把 warning 混进
  * output/stderr 而保持 r.stdout 不变，全链（create→begin→save→publish→
  * history/listPrefixes→export）必须正常；真实失败（git log 非零 / spawn 失败）
- * 语义不变；诊断经 BACKEND_DIAGNOSTIC 观察、审计失败时 fallback 留证且不覆盖 Git 结果。
+ * 分类明确；诊断经 BACKEND_DIAGNOSTIC 观察，审计失败改由独立诊断文件 loud 留证。
  *
  * 不用 mock 固定 SHA 冒充真实 ref 更新：所有发布都走真实 Git 提交。
  */
 
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
@@ -182,7 +182,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     expect(recAfter.result.kind).toBe('published');
   });
 
-  it('真正 git log 非零继续 git_error，不据 stderr 文案伪造 absent', async () => {
+  it('真正 git log 非零继续 backend_failure，不据 stderr 文案伪造 absent', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'logfail', { 'skills/b/SKILL.md': 'b1\n' });
@@ -196,10 +196,10 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     const store = await f.makeStore(logFailExec);
     await expect(store.publish({
       operationId: 'op-logfail', candidate: edit.candidate, prefix: 'skills/b', expectedPathRevision: null, metadata: 'm',
-    })).rejects.toSatisfy((e) => e instanceof VersionStoreError && e.kind === 'git_error');
+    })).rejects.toSatisfy((e) => e instanceof VersionStoreError && e.kind === 'backend_failure');
   });
 
-  it('spawn 失败仍抛原错，不包装为 git_error', async () => {
+  it('spawn 失败包装为 backend_failure，并保留原 cause 与 unknown 提交事实', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'spawn', { 'skills/c/SKILL.md': 'c1\n' });
@@ -212,36 +212,44 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     const store = await f.makeStore(spawnFailExec);
     await expect(store.publish({
       operationId: 'op-spawn', candidate: edit.candidate, prefix: 'skills/c', expectedPathRevision: null, metadata: 'm',
-    })).rejects.toBe(spawnErr);
+    })).rejects.toSatisfy((e) => e instanceof VersionStoreError &&
+      e.kind === 'backend_failure' && e.cause === spawnErr &&
+      e.context.stage === 'observe' && e.context.commit.kind === 'unknown');
   });
 
-  it('audit.write 抛错 → stderr fallback 留证（原诊断+观察错误），Git 成功值保持', async () => {
-    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    try {
-      const repositoryDir = path.join(tmpDir, 'repo');
-      const workspaceParent = path.join(tmpDir, 'ws-parent');
-      fsSync.mkdirSync(repositoryDir, { recursive: true });
-      const { audit } = makeAudit();
-      const brokenAudit = {
-        ...audit,
-        write: () => { throw new Error('audit medium broken'); },
-      };
-      const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      // open + readPublished 全程警告注入且审计介质失败：Git 成功值不被覆盖
-      const store = await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit: brokenAudit }, warningExec());
-      const published = await store.readPublished();
-      expect(published).toBe(git(repositoryDir, 'rev-parse', 'refs/version/published'));
+  it('audit.write 抛错 → 独立诊断保留原 stderr/audit 原因，成功 Git 不伪装返回值', async () => {
+    const repositoryDir = path.join(tmpDir, 'repo');
+    const workspaceParent = path.join(tmpDir, 'ws-parent');
+    fsSync.mkdirSync(repositoryDir, { recursive: true });
+    const { audit } = makeAudit();
+    const auditError = new Error('audit medium broken');
+    const brokenAudit = {
+      ...audit,
+      write: () => { throw auditError; },
+    };
+    const fs = new NodeFileSystem({ baseDir: repositoryDir });
+    const error = await createGitVersionStore(
+      { repositoryDir, workspaceParent, fs, audit: brokenAudit },
+      warningExec(),
+    ).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'backend_failure',
+      cause: auditError,
+      context: { stage: 'audit', commit: { kind: 'not_applied' } },
+    });
 
-      const fallbackLines = stderrSpy.mock.calls
-        .map((c) => String(c[0]))
-        .filter((s) => s.includes('directory_version_backend_diagnostic_audit_failed'));
-      expect(fallbackLines.length).toBeGreaterThan(0);
-      const payload = JSON.parse(fallbackLines[0]) as { dir: string; stderr: string; error: string };
-      expect(payload.dir).toBe(repositoryDir);
-      expect(payload.stderr).toContain(WARNING.trim());
-      expect(payload.error).toContain('audit medium broken');
-    } finally {
-      stderrSpy.mockRestore();
-    }
+    const diagnosticsDir = path.join(repositoryDir, '.git', 'version-store', 'diagnostics');
+    const names = fsSync.readdirSync(diagnosticsDir).filter(name => name.endsWith('.json'));
+    expect(names).toHaveLength(1);
+    const payload = JSON.parse(fsSync.readFileSync(path.join(diagnosticsDir, names[0]), 'utf8')) as {
+      diagnosticId: string;
+      diagnostic: { dir: string; stderr: string };
+      auditError: { message: string };
+    };
+    expect(names[0]).toBe(`${payload.diagnosticId}.json`);
+    expect(payload.diagnostic.dir).toBe(repositoryDir);
+    expect(payload.diagnostic.stderr).toContain(WARNING.trim());
+    expect(payload.auditError.message).toContain('audit medium broken');
   });
 });

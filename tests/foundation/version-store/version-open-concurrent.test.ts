@@ -435,7 +435,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       audit: makeAudit().audit,
     }, hookedExec({ fail: failSymbolicRef })).catch((e: unknown) => e);
     expect(aErr).toBeInstanceOf(VersionStoreError);
-    expect((aErr as VersionStoreError).kind).toBe('git_error');
+    expect((aErr as VersionStoreError).kind).toBe('backend_failure');
     // A 释放了自己取得的锁；.git 现场保留（不删除）
     expect(fsSync.existsSync(initLockPath())).toBe(false);
     expect(fsSync.existsSync(path.join(dir, '.git'))).toBe(true);
@@ -510,12 +510,12 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       audit: audit.audit,
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
-    expect((err as VersionStoreError).kind).toBe('repo_invalid');
+    expect((err as VersionStoreError).kind).toBe('repository_incompatible');
     // 现场保留：损坏的 .git 内容原样在场
     expect(fsSync.readFileSync(path.join(dir, '.git', ' garbage'), 'utf8')).toBe('junk');
     // 本次已取得的锁必须释放（否则好库也会被自己的失败锁死）
     expect(fsSync.existsSync(initLockPath(dir))).toBe(false);
-    expect(audit.events.some(([type, , kind]) => type === 'snapshot_version_init_failed' && kind === 'kind=repo_invalid')).toBe(true);
+    expect(audit.events.some(([type, , kind]) => type === 'snapshot_version_init_failed' && kind === 'kind=repository_incompatible')).toBe(true);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
   it('失败保全：释放单独失败时拒绝成功，cause 为释放错误且锁现场保留', async () => {
@@ -566,7 +566,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     const errors = (cause as AggregateError).errors as unknown[];
     expect(errors).toHaveLength(2);
     expect(errors[0]).toBeInstanceOf(VersionStoreError);
-    expect((errors[0] as VersionStoreError).kind).toBe('git_error');
+    expect((errors[0] as VersionStoreError).kind).toBe('backend_failure');
     expect(errors[1]).toBe(releaseError);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
