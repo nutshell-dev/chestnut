@@ -8,6 +8,10 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type LLMProvider = llmProviderCall.LLMProvider;
+type ProviderFactory = llmProviderCall.ProviderFactory;
+type ProviderHandle = llmProviderCall.ProviderHandle;
+type ProviderInput = llmProviderCall.ProviderInput;
+import { createProviderFromInput } from '../../../src/foundation/llm-provider/provider-factory.js';
 import type { ProviderConnection } from './provider-test-fixtures.js';
 
 function config(
@@ -300,5 +304,79 @@ describe('ProviderRuntime cache and reload lifecycle', () => {
     expect(goodClose).toHaveBeenCalledTimes(1);
     expect(runtime.clientCache.size).toBe(0);
     expect(eventSink.events).toContainEqual({ type: 'provider_close_failed', error: 'Error: close failed' });
+  });
+});
+
+describe('Phase 2318 omitted-identity credential reuse', () => {
+  it('reloads to the new credential adapter through real L1 descriptors and keeps same-key reuse', async () => {
+    const eventSink = sink();
+    const calls: Array<{ readonly key: string; readonly handle: ProviderHandle }> = [];
+    const handles: ProviderHandle[] = [];
+    const providerFactory: ProviderFactory = {
+      create(input) {
+        const handle = createProviderFromInput(input);
+        handles.push(handle);
+        return {
+          descriptor: handle.descriptor,
+          provider: {
+            ...handle.provider,
+            call: async () => {
+              calls.push({ key: input.authentication.value, handle });
+              return { content: [], stop_reason: 'end_turn' };
+            },
+          },
+        };
+      },
+    };
+    const inputFor = (value: string): ProviderInput => ({
+      baseUrl: 'https://same-endpoint.test/v1',
+      model: 'same-model',
+      protocol: 'openai',
+      authentication: { kind: 'api_key', value },
+    });
+    const runtimeConfig = (value: string): LLMOrchestratorConfig => ({
+      primary: inputFor(value),
+      maxAttempts: 1,
+      retryDelayMs: 0,
+      events: eventSink.sink,
+      providerFactory,
+    });
+
+    const runtime = new LLMProviderRuntime(runtimeConfig('runtime-key-a'));
+    const keyAProvider = runtime.primary();
+    const keyADescriptor = runtime.descriptors()[0]!;
+    expect(handles).toHaveLength(1);
+    expect(keyADescriptor).toBe(handles[0]!.descriptor);
+    expect(keyADescriptor.cacheKey).not.toContain('runtime-key-a');
+
+    const prepared = runtime.prepareReload(runtimeConfig('runtime-key-b'));
+    expect(runtime.primary()).toBe(keyAProvider);
+    expect(prepared.descriptors[0]!.cacheKey).not.toBe(keyADescriptor.cacheKey);
+    runtime.commitReload(prepared);
+
+    const keyBProvider = runtime.primary();
+    expect(keyBProvider).not.toBe(keyAProvider);
+    expect(keyBProvider).toBe(prepared.primary);
+    expect(runtime.currentView().candidates[0]!.adapter).toBe(keyBProvider);
+    expect(runtime.descriptors()[0]!.cacheKey).toBe(prepared.descriptors[0]!.cacheKey);
+    expect(runtime.clientCache.size).toBe(1);
+    expect([...runtime.clientCache.values()].map(handle => handle.provider)).toEqual([keyBProvider]);
+    expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_miss')).toHaveLength(2);
+
+    await keyBProvider.call({ messages: [] });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.key).toBe('runtime-key-b');
+    expect(calls[0]!.handle).toBe(handles[1]);
+    expect(calls.some(call => call.key === 'runtime-key-a')).toBe(false);
+
+    const reused = runtime.prepareReload(runtimeConfig('runtime-key-b'));
+    expect(reused.primary).toBe(keyBProvider);
+    runtime.commitReload(reused);
+    await runtime.primary().call({ messages: [] });
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.key).toBe('runtime-key-b');
+    expect(calls[1]!.handle).toBe(handles[1]);
+    expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_hit')).toHaveLength(1);
+    await runtime.close();
   });
 });

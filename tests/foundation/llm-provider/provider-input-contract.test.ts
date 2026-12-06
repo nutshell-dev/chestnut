@@ -8,6 +8,7 @@ import {
 } from '../../../src/foundation/llm-provider/provider-connection.js';
 import { toProviderConfig } from '../../../src/foundation/llm-provider/config-adapter.js';
 import { llmProviderConfigSchema } from '../../../src/foundation/llm-provider/llm-provider-config-schema.js';
+import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 
 const input: ProviderInput = {
   baseUrl: 'https://api.test.invalid/v1',
@@ -64,5 +65,41 @@ describe('ProviderInput contract', () => {
     expect(rotated.stableIdentity).toBe(first.stableIdentity);
     expect(rotated.cacheKey).not.toBe(first.cacheKey);
     expect(JSON.stringify(rotated)).not.toContain('next-secret');
+    // Explicit identity retains its existing cache-key shape and never uses the omitted-identity suffix.
+    expect(first.cacheKey).not.toContain('credential-sha256');
+  });
+
+  it('separates omitted-identity API keys by a full SHA-256 credential fingerprint', () => {
+    const omitted: ProviderInput = {
+      baseUrl: 'https://api.test.invalid/v1',
+      model: 'model',
+      protocol: 'openai',
+      authentication: { kind: 'api_key', value: 'credential-a' },
+    };
+    const first = createProviderFromInput(omitted).descriptor;
+    const copied = createProviderFromInput({
+      ...omitted,
+      authentication: { ...omitted.authentication },
+    }).descriptor;
+    const rotated = createProviderFromInput({
+      ...omitted,
+      authentication: { kind: 'api_key', value: 'credential-b' },
+    }).descriptor;
+
+    expect(copied).toEqual(first);
+    expect(rotated.cacheKey).not.toBe(first.cacheKey);
+    expect(rotated.identity).toBe(first.identity);
+    expect(rotated.legacyIdentity).toBe(first.legacyIdentity);
+    expect(rotated.stableIdentity).toBe(first.stableIdentity);
+
+    const suffix = ':credential-sha256:';
+    expect(first.cacheKey).toContain(suffix);
+    expect(rotated.cacheKey).toContain(suffix);
+    expect(first.cacheKey.slice(first.cacheKey.lastIndexOf(suffix) + suffix.length))
+      .toBe(sha256Hex('credential-a'));
+    expect(rotated.cacheKey.slice(rotated.cacheKey.lastIndexOf(suffix) + suffix.length))
+      .toBe(sha256Hex('credential-b'));
+    expect(JSON.stringify(first)).not.toContain('credential-a');
+    expect(JSON.stringify(rotated)).not.toContain('credential-b');
   });
 });
