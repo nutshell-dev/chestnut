@@ -23,9 +23,9 @@ import {
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { convertOperationsToLegacyFixture } from '../version-store/operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -82,11 +82,6 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     const abs = path.join(handle.path, rel);
     fsSync.mkdirSync(path.dirname(abs), { recursive: true });
     fsSync.writeFileSync(abs, content);
-  }
-
-  /** Snapshot publish 操作记录文件（.git/version-store/publishes/<sha256(publish:opId)>.json） */
-  function publishRecordPath(operationId: string): string {
-    return path.join(repositoryDir(), '.git', 'version-store', 'publishes', `${sha256Hex(`publish:${operationId}`)}.json`);
   }
 
   it('混合来源对账：baseline/import/edit 发布去重合并，conflict 事务独立呈现', async () => {
@@ -154,15 +149,13 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
 
   it('旧记录（无持久 metadata 原文）依据显式 null 缺失，不伪造；损坏记录 loud', async () => {
     seedBaseline();
-    const svc = await makeService();
+    let svc = await makeService();
     const imp = await svc.importSkill({ name: 'beta', source: skillSrc('beta', '# Beta v1\n'), operationId: 'imp-beta-legacy', basis: importBasis });
     expect(imp.kind).toBe('published');
 
-    // 模拟 pre-1920 旧记录：移除 metadata 原文字段（hash 字段保留，记录形状仍合法）
-    const recPath = publishRecordPath('imp-beta-legacy');
-    const rec = JSON.parse(fsSync.readFileSync(recPath, 'utf-8')) as Record<string, unknown>;
-    delete rec.metadata;
-    fsSync.writeFileSync(recPath, JSON.stringify(rec, null, 2));
+    // 通过模块测试 helper 降级为真实 format1 旧记录；业务测试不读取私有 ref 协议。
+    convertOperationsToLegacyFixture(repositoryDir(), { publishWithoutMetadata: true });
+    svc = await makeService();
 
     const history = await svc.skillHistory('beta');
     expect(history.length).toBe(1);
@@ -174,9 +167,8 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     expect(entry.basis).toBeNull(); // 缺失事实显式呈现，绝不伪造依据
 
     // 损坏的持久依据（无法解析为 basis）→ loud store_error，不静默降级为缺失
-    rec.metadata = 'not-a-basis-json';
-    rec.metadataSha256 = sha256Hex('not-a-basis-json');
-    fsSync.writeFileSync(recPath, JSON.stringify(rec, null, 2));
+    convertOperationsToLegacyFixture(repositoryDir(), { publishMetadata: 'not-a-basis-json' });
+    svc = await makeService();
     await expect(svc.skillHistory('beta')).rejects.toMatchObject({
       name: 'SkillVersionError',
       kind: 'store_error',

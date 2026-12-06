@@ -11,7 +11,6 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
-import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
@@ -22,6 +21,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { readOperationFact, replaceOperationFact } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -46,12 +46,6 @@ function warningExec(): Exec {
     const r = await realExec(cmd, args, opts as never);
     return { ...r, output: r.output + WARNING, stderr: (r.stderr ?? '') + WARNING };
   }) as Exec;
-}
-
-/** publish 记录相对 repositoryDir 的稳定路径（与 version-store STATE_DIR 布局一致）。 */
-function publishRecordAbsPath(repositoryDir: string, operationId: string): string {
-  const opHash = createHash('sha256').update(`publish:${operationId}`).digest('hex');
-  return path.join(repositoryDir, '.git', 'version-store', 'publishes', `${opHash}.json`);
 }
 
 describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase 1935 Step C）', () => {
@@ -167,19 +161,22 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     const publishedV1 = f.published();
 
     // 降级本地记录为 prepared/无 attempts（模拟 twin 窗口）
-    const recPath = publishRecordAbsPath(f.repositoryDir, 'op-twin');
-    const completedRec = JSON.parse(fsSync.readFileSync(recPath, 'utf8'));
-    expect(completedRec.status).toBe('completed');
-    fsSync.writeFileSync(recPath, JSON.stringify({ ...completedRec, status: 'prepared', attempts: [], result: undefined }));
+    const completed = await readOperationFact(f.repositoryDir, 'op-twin');
+    expect(completed.record.kind === 'publish' && completed.record.data.status).toBe('completed');
+    if (completed.record.kind !== 'publish') throw new Error('publish fixture expected');
+    await replaceOperationFact(f.repositoryDir, completed, {
+      ...completed.record,
+      data: { ...completed.record.data, status: 'prepared', attempts: [], result: undefined },
+    });
 
     // 警告注入下重放：恢复既有 published（twin 胜），不写 conflict
     const replayStore = await f.makeStore(warningExec());
     const recovered = await replayStore.publish(twinInput);
     expect(recovered).toEqual({ kind: 'published', version: publishedV1 });
     expect(f.events.filter((e) => e[0] === 'snapshot_version_publish_conflict')).toHaveLength(0);
-    const recAfter = JSON.parse(fsSync.readFileSync(recPath, 'utf8'));
-    expect(recAfter.status).toBe('completed');
-    expect(recAfter.result.kind).toBe('published');
+    const recAfter = await readOperationFact(f.repositoryDir, 'op-twin');
+    expect(recAfter.record.kind === 'publish' && recAfter.record.data.status).toBe('completed');
+    expect(recAfter.record.kind === 'publish' && recAfter.record.data.result?.kind).toBe('published');
   });
 
   it('真正 git log 非零继续 backend_failure，不据 stderr 文案伪造 absent', async () => {

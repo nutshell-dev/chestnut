@@ -19,6 +19,10 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import {
+  convertOperationsToLegacyFixture,
+  failOperationRecordExec,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -48,12 +52,16 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'ws-parent');
 
-  async function makeStore(events?: { events: Array<[string, ...(string | number)[]]> }, fsOverride?: FileSystem): Promise<VersionStore> {
+  async function makeStore(
+    events?: { events: Array<[string, ...(string | number)[]]> },
+    fsOverride?: FileSystem,
+    exec: typeof defaultExec = defaultExec,
+  ): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     const fs = fsOverride ?? new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit, events: ev } = makeAudit();
     if (events) events.events = ev;
-    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, defaultExec);
+    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, exec);
   }
 
   async function beginEdit(store: VersionStore, base: VersionId, opTag: string, files: Record<string, string>): Promise<VersionId> {
@@ -120,23 +128,17 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
   it('CAS 后回执丢失：重启（新实例）按 ref 历史识别已提交，不重发、不改版本身份', async () => {
     const holder = { events: [] as Array<[string, ...(string | number)[]]> };
     // 第一实例：注入 fs 故障——completed 结果记录写入失败（模拟 CAS 成功后崩溃）
-    const baseFs = new NodeFileSystem({ baseDir: (fsSync.mkdirSync(repositoryDir(), { recursive: true }), repositoryDir()) });
-    let failCompleted = true;
-    const flakyFs = Object.create(baseFs) as FileSystem;
-    const origWrite = baseFs.writeAtomic.bind(baseFs);
-    flakyFs.writeAtomic = (rel: string, content: string) => {
-      if (failCompleted && rel.includes('publishes') && content.includes('"status":"completed"')) {
-        return Promise.reject(new Error('injected: crash after CAS before receipt'));
-      }
-      return origWrite(rel, content);
-    };
-    const store1 = await makeStore(holder, flakyFs);
+    fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    const failCompleted = { value: true };
+    const injectExec = failOperationRecordExec(failCompleted,
+      record => record.kind === 'publish' && record.data.status === 'completed');
+    const store1 = await makeStore(holder, undefined, injectExec);
     const v0 = await store1.readPublished();
     const candidate = await beginEdit(store1, v0, 'rec', { 'skills/a/SKILL.md': 'v1\n' });
 
     await expect(
       store1.publish({ operationId: 'pub-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' }),
-    ).rejects.toThrow('injected: crash after CAS before receipt');
+    ).rejects.toThrow('injected operation record failure');
 
     // CAS 已真实发生：published 已推进，但记录停在 prepared
     const attemptCommit = git(repositoryDir(), 'rev-parse', 'refs/version/published');
@@ -145,7 +147,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     expect(inspBefore.kind === 'publish' && inspBefore.status).toBe('prepared');
 
     // 重启：全新实例（无注入），同 operationId 重试 → 识别已提交，不再次发布
-    failCompleted = false;
+    failCompleted.value = false;
     const store2 = await makeStore(holder);
     const healed = await store2.publish({ operationId: 'pub-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' });
     expect(healed).toEqual({ kind: 'published', version: attemptCommit as VersionId });
@@ -188,8 +190,8 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     const insp = await store1.inspectOperation('pub-stale');
     expect(insp.kind === 'publish' && insp.status).toBe('prepared');
     expect(insp.kind === 'publish' && 'attempts' in insp).toBe(false);
-    expect(git(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/'))
-      .toContain('refs/version/attempts/publish-');
+    expect(git(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/'))
+      .toContain('refs/version/candidates/');
 
     // 重启：全新实例（无注入）续作 → prepared 记录 + 尝试 ref 保留 → 发布成功
     const store2 = await makeStore(holder);
@@ -201,29 +203,22 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
   it('save 回执丢失后重启（新实例）：按持久事实恢复首次保存版本，不二次捕获（phase 1920）', async () => {
     const holder = { events: [] as Array<[string, ...(string | number)[]]> };
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
-    const baseFs = new NodeFileSystem({ baseDir: repositoryDir() });
-    let failCompleted = true;
-    const flakyFs = Object.create(baseFs) as FileSystem;
-    const origWrite = baseFs.writeAtomic.bind(baseFs);
-    flakyFs.writeAtomic = (rel: string, content: string) => {
-      if (failCompleted && rel.includes('saves') && content.includes('"status":"completed"')) {
-        return Promise.reject(new Error('injected: crash after CAS before save receipt'));
-      }
-      return origWrite(rel, content);
-    };
-    const store1 = await makeStore(holder, flakyFs);
+    const failCompleted = { value: true };
+    const injectExec = failOperationRecordExec(failCompleted,
+      record => record.kind === 'save' && record.data.status === 'completed');
+    const store1 = await makeStore(holder, undefined, injectExec);
     const v0 = await store1.readPublished();
     const ws = await store1.begin({ operationId: 'rec-save-begin', base: v0 });
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v1\n');
 
     await expect(store1.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'm' }))
-      .rejects.toThrow('injected: crash after CAS before save receipt');
+      .rejects.toThrow('injected operation record failure');
     // CAS 已真实发生：分支尖 = 首次提交
     const firstTip = git(repositoryDir(), 'rev-parse', workspaceRef(ws.id));
     expect(firstTip).not.toBe(v0);
 
     // 重启：全新实例（无注入）；工作区在崩溃后继续被改写
-    failCompleted = false;
+    failCompleted.value = false;
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-after-crash\n');
     const store2 = await makeStore(holder);
     const healed = await store2.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'm' });
@@ -244,26 +239,19 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
 
     // 第一实例：CAS 后完成记录写失败（回执丢失）
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
-    const baseFs = new NodeFileSystem({ baseDir: repositoryDir() });
-    let failCompleted = true;
-    const flakyFs = Object.create(baseFs) as FileSystem;
-    const origWrite = baseFs.writeAtomic.bind(baseFs);
-    flakyFs.writeAtomic = (rel: string, content: string) => {
-      if (failCompleted && rel.includes('publishes') && content.includes('"status":"completed"')) {
-        return Promise.reject(new Error('injected: crash after CAS before receipt'));
-      }
-      return origWrite(rel, content);
-    };
-    const store1 = await makeStore(holder, flakyFs);
+    const failCompleted = { value: true };
+    const injectExec = failOperationRecordExec(failCompleted,
+      record => record.kind === 'publish' && record.data.status === 'completed');
+    const store1 = await makeStore(holder, undefined, injectExec);
     const v0 = await store1.readPublished();
     const candidate = await beginEdit(store1, v0, 'meta-rec', { 'skills/a/SKILL.md': 'v1\n' });
     await expect(
       store1.publish({ operationId: 'pub-meta-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata }),
-    ).rejects.toThrow('injected: crash after CAS before receipt');
+    ).rejects.toThrow('injected operation record failure');
     const committed = git(repositoryDir(), 'rev-parse', 'refs/version/published');
 
     // 重启（新实例）：识别已提交，同一版本；metadata 原文仍在
-    failCompleted = false;
+    failCompleted.value = false;
     const store2 = await makeStore(holder);
     const healed = await store2.publish({ operationId: 'pub-meta-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata });
     expect(healed).toEqual({ kind: 'published', version: committed as VersionId });
@@ -271,23 +259,20 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     expect(insp.kind).toBe('publish');
     expect(insp.kind === 'publish' && insp.metadata).toBe(metadata);
 
-    // 旧记录（pre-1920，无 metadata 字段）：重放按 hash 兼容，inspect 显式 null 不伪造依据
-    const dir = path.join(repositoryDir(), '.git', 'version-store', 'publishes');
-    const name = fsSync.readdirSync(dir).filter(n => n.endsWith('.json'))
-      .find(n => (JSON.parse(fsSync.readFileSync(path.join(dir, n), 'utf8')) as Record<string, unknown>).operationId === 'pub-meta-rec');
-    expect(name).toBeDefined();
-    const full = path.join(dir, name as string);
-    const rec = JSON.parse(fsSync.readFileSync(full, 'utf8')) as Record<string, unknown>;
-    delete rec.metadata;
-    fsSync.writeFileSync(full, JSON.stringify(rec));
-    const legacyInsp = await store2.inspectOperation('pub-meta-rec');
+    // 旧记录无 metadata 经一次性升级后显式 null；format2 不再消费旧 JSON。
+    convertOperationsToLegacyFixture(repositoryDir(), { publishWithoutMetadata: true });
+    const store3 = await makeStore(holder);
+    const legacyInsp = await store3.inspectOperation('pub-meta-rec');
     expect(legacyInsp.kind === 'publish' && legacyInsp.metadata).toBe(null);
-    const legacyReplay = await store2.publish({ operationId: 'pub-meta-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata });
+    const legacyReplay = await store3.publish({ operationId: 'pub-meta-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata });
     expect(legacyReplay).toEqual(healed);
-    // 记录原文与 hash 不自洽 → loud record_corrupt，不静默接受
-    rec.metadata = 'tampered 原文';
-    fsSync.writeFileSync(full, JSON.stringify(rec));
-    await expect(store2.inspectOperation('pub-meta-rec')).rejects.toMatchObject({ kind: 'record_corrupt' });
+    const dir = path.join(repositoryDir(), '.git', 'version-store', 'publishes');
+    const full = path.join(dir, fsSync.readdirSync(dir)[0]);
+    const legacy = JSON.parse(fsSync.readFileSync(full, 'utf8')) as Record<string, unknown>;
+    legacy.metadata = 'tampered 原文';
+    fsSync.writeFileSync(full, JSON.stringify(legacy));
+    const format2Insp = await store3.inspectOperation('pub-meta-rec');
+    expect(format2Insp.kind === 'publish' && format2Insp.metadata).toBe(null);
   });
 
   it('inspectOperation：unknown / workspace / publish 各形态只暴露持久事实', async () => {

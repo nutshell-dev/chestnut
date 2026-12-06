@@ -22,6 +22,11 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import {
+  convertOperationsToLegacyFixture,
+  failOperationRecordExec,
+  readOperationFact,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -136,10 +141,11 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     expect(ws).toEqual({ id: ws.id, base: published, path: ws.path });
     expect(fsSync.existsSync(path.join(ws.path, '.git'))).toBe(true);
     expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(published);
-    // 工作区记录落盘
-    const recRaw = fsSync.readFileSync(
-      path.join(repositoryDir, '.git', 'version-store', 'workspaces', `${ws.id}.json`), 'utf8');
-    expect(JSON.parse(recRaw)).toMatchObject({ kind: 'workspace', operationId: 'op-begin-1', base: published });
+    const fact = await readOperationFact(repositoryDir, 'op-begin-1');
+    expect(fact.record).toMatchObject({
+      kind: 'begin', state: 'ready',
+      data: { kind: 'workspace', operationId: 'op-begin-1', base: published },
+    });
     expect(events.some(([t]) => t === 'snapshot_version_workspace_began')).toBe(true);
   });
 
@@ -274,22 +280,15 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
   it('save 回执丢失（CAS 后完成记录写失败）：重试返回首次版本，绝不重新捕获可变工作区（phase 1920）', async () => {
     const repositoryDir = path.join(tmpDir, 'repo');
     fsSync.mkdirSync(repositoryDir, { recursive: true });
-    const baseFs = new NodeFileSystem({ baseDir: repositoryDir });
-    let failCompleted = true;
-    const flakyFs = Object.create(baseFs) as FileSystem;
-    const origWrite = baseFs.writeAtomic.bind(baseFs);
-    flakyFs.writeAtomic = (rel: string, content: string) => {
-      if (failCompleted && rel.includes('saves') && content.includes('"status":"completed"')) {
-        return Promise.reject(new Error('injected: crash after CAS before save receipt'));
-      }
-      return origWrite(rel, content);
-    };
-    const { store, repositoryDir: repo, published } = await makeStore({ fs: flakyFs });
+    const failCompleted = { value: true };
+    const injectExec = failOperationRecordExec(failCompleted,
+      record => record.kind === 'save' && record.data.status === 'completed');
+    const { store, repositoryDir: repo, published } = await makeStore({ exec: injectExec });
     const ws = await store.begin({ operationId: 'op-rcpt', base: published as VersionId });
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v1\n');
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-rcpt', message: 'm' }))
-      .rejects.toThrow('injected: crash after CAS before save receipt');
+      .rejects.toThrow('injected operation record failure');
 
     // CAS 已真实发生：分支尖 = 首次提交；记录停在 prepared
     const firstTip = git(repo, 'rev-parse', workspaceRef(ws.id));
@@ -298,7 +297,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
 
     // 工作区继续改写：重试不得重新捕获这些内容，只能返回首次保存版本
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-after-crash\n');
-    failCompleted = false;
+    failCompleted.value = false;
     const healed = await store.save({ workspaceId: ws.id, operationId: 'save-rcpt', message: 'm' });
     expect(healed).toBe(firstTip);
     expect(git(repo, 'rev-parse', workspaceRef(ws.id))).toBe(firstTip);
@@ -335,7 +334,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-cas', message: 'm' }))
       .rejects.toMatchObject({ kind: 'backend_failure' });
     // 候选已持久：确定性 attempt ref 可达，分支尖未推进
-    const attemptRefs = git(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/')
+    const attemptRefs = git(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/')
       .split('\n').filter(Boolean);
     expect(attemptRefs.length).toBe(1);
     const candidate = git(repositoryDir, 'rev-parse', attemptRefs[0]);
@@ -352,30 +351,23 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
   it('save 候选记录补全前崩溃：重试经确定性 attempt ref 恢复同一候选（phase 1920）', async () => {
     const repositoryDir = path.join(tmpDir, 'repo');
     fsSync.mkdirSync(repositoryDir, { recursive: true });
-    const baseFs = new NodeFileSystem({ baseDir: repositoryDir });
-    let failCandidate = true;
-    const flakyFs = Object.create(baseFs) as FileSystem;
-    const origWrite = baseFs.writeAtomic.bind(baseFs);
-    flakyFs.writeAtomic = (rel: string, content: string) => {
-      if (failCandidate && rel.includes('saves') && content.includes('"candidate"')) {
-        return Promise.reject(new Error('injected: crash after commit-tree before candidate receipt'));
-      }
-      return origWrite(rel, content);
-    };
-    const { store, repositoryDir: repo, published } = await makeStore({ fs: flakyFs });
+    const failCandidate = { value: true };
+    const injectExec = failOperationRecordExec(failCandidate,
+      record => record.kind === 'save' && record.data.candidate !== undefined);
+    const { store, repositoryDir: repo, published } = await makeStore({ exec: injectExec });
     const ws = await store.begin({ operationId: 'op-candrec', base: published as VersionId });
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v1\n');
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-candrec', message: 'm' }))
-      .rejects.toThrow('injected: crash after commit-tree before candidate receipt');
+      .rejects.toThrow('injected operation record failure');
     // 候选仅存于确定性 attempt ref；分支尖未推进；记录停在 prepared（无 candidate）
-    const attemptRefs = git(repo, 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/')
+    const attemptRefs = git(repo, 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/')
       .split('\n').filter(Boolean);
     expect(attemptRefs.length).toBe(1);
     const candidate = git(repo, 'rev-parse', attemptRefs[0]);
     expect(git(repo, 'rev-parse', workspaceRef(ws.id))).toBe(published);
 
-    failCandidate = false;
+    failCandidate.value = false;
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-late\n');
     const v = await store.save({ workspaceId: ws.id, operationId: 'save-candrec', message: 'm' });
     expect(v).toBe(candidate);
@@ -384,26 +376,14 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
   });
 
   it('旧 schema（pre-1920，无 status 字段）save 记录兼容读取：重放返回同一版本（phase 1920）', async () => {
-    const { store, repositoryDir, published } = await makeStore();
+    const { repositoryDir, published } = await makeStore();
+    let store = (await makeStore()).store;
     const ws = await store.begin({ operationId: 'op-legacy', base: published as VersionId });
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'a\n');
     const v1 = await store.save({ workspaceId: ws.id, operationId: 'save-legacy', message: 'm' });
 
-    // 重写为 pre-1920 记录形态（只有完成态字段，无 status/tree/baseTip/candidate）
-    const dir = path.join(repositoryDir, '.git', 'version-store', 'saves', ws.id);
-    const file = fsSync.readdirSync(dir)[0];
-    const full = path.join(dir, file);
-    const rec = JSON.parse(fsSync.readFileSync(full, 'utf8')) as Record<string, unknown>;
-    fsSync.writeFileSync(full, JSON.stringify({
-      schema: 1,
-      kind: 'save',
-      operationId: rec.operationId,
-      workspaceId: rec.workspaceId,
-      version: rec.version,
-      messageSha256: rec.messageSha256,
-      noChange: rec.noChange,
-    }));
-
+    convertOperationsToLegacyFixture(repositoryDir, { saveWithoutStatus: true });
+    store = (await makeStore()).store;
     const v2 = await store.save({ workspaceId: ws.id, operationId: 'save-legacy', message: 'm' });
     expect(v2).toBe(v1);
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-legacy', message: 'drift' }))
@@ -437,9 +417,8 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const ws3 = await store2.begin({ operationId: 'op-drift', base: published as VersionId });
     expect(ws3).toEqual(ws2);
     expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(other);
-    const recRaw = JSON.parse(fsSync.readFileSync(
-      path.join(repositoryDir, '.git', 'version-store', 'workspaces', `${ws.id}.json`), 'utf8')) as Record<string, unknown>;
-    expect(recRaw.base).toBe(published);
+    const fact = await readOperationFact(repositoryDir, 'op-drift');
+    expect(fact.record.kind === 'begin' && fact.record.input.base).toBe(published);
   });
 
   it('save 未知工作区抛 unknown_workspace；非法 base 抛 invalid_argument/unknown_version', async () => {

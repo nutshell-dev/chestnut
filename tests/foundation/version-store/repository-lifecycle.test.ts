@@ -14,6 +14,7 @@ import {
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { convertOperationsToLegacyFixture } from './operation-test-helper.js';
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' };
 const DESCRIPTOR = '.version-store-repository.json';
@@ -198,6 +199,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     fsSync.writeFileSync(path.join(repositoryDir, 'live.txt'), 'legacy live tree\n');
     const branch = `refs/version/workspaces/${workspace.id}`;
     expect(git(repositoryDir, 'rev-parse', branch)).toBe(candidate);
+    convertOperationsToLegacyFixture(repositoryDir);
     fsSync.rmSync(path.join(repositoryDir, DESCRIPTOR));
 
     expect(await inspectVersionRepository({ repositoryDir, fs: repoFs() })).toEqual({

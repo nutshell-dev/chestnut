@@ -8,13 +8,15 @@
  */
 import * as path from 'path';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
-import { formatErr, newUuid, sha256Hex } from '../node-utils/index.js';
+import { formatErr, newUuid } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
 import {
   emitVersionStoreAuditChecked,
   emitVersionStoreInitFailed,
 } from './audit-emit.js';
 import { observeVersionStoreGitStderr } from './git-diagnostics.js';
+import { GitOperationJournal } from './operation-journal.js';
+import { importLegacyOperationRecords, scanLegacyOperationRecords } from './legacy-records.js';
 import {
   VersionStoreError,
   type RepositoryInspection,
@@ -26,7 +28,6 @@ import {
 export const VERSION_REPOSITORY_DESCRIPTOR = '.version-store-repository.json';
 export const VERSION_INIT_LOCK = '.version-store-init.lock';
 const PUBLISHED_REF = 'refs/version/published';
-const STATE_DIR = '.git/version-store';
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA1_RE = /^[0-9a-f]{40}$/;
 const VERSION_OPEN_WAIT_MS = 10_000;
@@ -37,7 +38,7 @@ interface RepositoryDescriptor {
   repositoryId: string;
   backend: 'git';
   state: 'initializing' | 'ready';
-  storageFormat: 1;
+  storageFormat: 1 | 2;
 }
 
 interface DescriptorObservation {
@@ -173,15 +174,6 @@ async function statOptional(fs: FileSystem, rel: string) {
   }
 }
 
-async function listOptional(fs: FileSystem, rel: string) {
-  try {
-    return await fs.list(rel);
-  } catch (error) {
-    if (isFileNotFound(error)) return [];
-    throw observationFailed(`failed to list ${rel}: ${formatErr(error)}`, error, [`path=${rel}`]);
-  }
-}
-
 function validateCoordinates(options: RepositoryInspectionOptions): RepositoryInspection | undefined {
   if (!path.isAbsolute(options.repositoryDir)) {
     throw new VersionStoreError('invalid_argument', `repositoryDir must be absolute: ${options.repositoryDir}`, {
@@ -222,14 +214,15 @@ async function readDescriptor(fs: FileSystem): Promise<DescriptorObservation> {
   if (value.backend !== undefined && value.backend !== 'git') {
     return { value, inspection: incompatible(`unsupported repository backend: ${String(value.backend)}`) };
   }
-  if (value.storageFormat !== undefined && value.storageFormat !== 1) {
+  if (value.storageFormat !== undefined && value.storageFormat !== 1 && value.storageFormat !== 2) {
     return { value, inspection: incompatible(`unsupported repository storage format: ${String(value.storageFormat)}`) };
   }
   if (value.state !== undefined && value.state !== 'initializing' && value.state !== 'ready') {
     return { value, inspection: incompatible(`unsupported repository state: ${String(value.state)}`) };
   }
   if (
-    value.schema !== 1 || value.backend !== 'git' || value.storageFormat !== 1 ||
+    value.schema !== 1 || value.backend !== 'git' ||
+    (value.storageFormat !== 1 && value.storageFormat !== 2) ||
     (value.state !== 'initializing' && value.state !== 'ready') ||
     typeof value.repositoryId !== 'string' || value.repositoryId.length === 0
   ) {
@@ -324,159 +317,12 @@ async function objectType(
   return result.ok && result.stdout === expected;
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-async function parseRecord(fs: FileSystem, rel: string): Promise<Record<string, unknown> | undefined> {
-  const raw = await readOptional(fs, rel);
-  if (raw === undefined) return undefined;
-  try {
-    const parsed: unknown = JSON.parse(raw);
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * Legacy adoption requires every persisted operation record to agree with its
- * deterministic path and referenced Git objects. This is intentionally read-only.
- */
-async function validateRecords(
-  options: RepositoryInspectionOptions,
-  execute: Exec,
-  probe: GitProbe,
-): Promise<readonly string[]> {
-  const { fs } = options;
-  const evidence: string[] = [];
-  const workspaces = new Map<string, Record<string, unknown>>();
-  for (const entry of await listOptional(fs, `${STATE_DIR}/workspaces`)) {
-    if (!entry.isFile || !entry.name.endsWith('.json')) continue;
-    const rel = `${STATE_DIR}/workspaces/${entry.name}`;
-    const record = await parseRecord(fs, rel);
-    const workspaceId = record?.workspaceId;
-    if (
-      record === undefined || record.schema !== 1 || record.kind !== 'workspace' ||
-      typeof workspaceId !== 'string' || entry.name !== `${workspaceId}.json` ||
-      typeof record.operationId !== 'string' || typeof record.base !== 'string' ||
-      record.branch !== `refs/version/workspaces/${workspaceId}` ||
-      typeof record.path !== 'string' || !path.isAbsolute(record.path) ||
-      typeof record.gitDir !== 'string' ||
-      !(record.gitDir as string).startsWith(`${probe.realGitDir}${path.sep}worktrees${path.sep}`) ||
-      !(await objectType(options, execute, probe, record.base, 'commit'))
-    ) {
-      evidence.push(`invalid-workspace-record:${rel}`);
-      continue;
-    }
-    const tip = await observationGit(
-      execute, options.repositoryDir, probe.realGitDir, path.dirname(probe.realGitDir),
-      ['rev-parse', '--verify', '--quiet', `${record.branch as string}^{commit}`],
-    );
-    if (!tip.ok || !SHA1_RE.test(tip.stdout)) {
-      evidence.push(`unresolved-workspace-ref:${rel}`);
-      continue;
-    }
-    workspaces.set(workspaceId, record);
-  }
-
-  for (const workspaceDir of await listOptional(fs, `${STATE_DIR}/saves`)) {
-    if (!workspaceDir.isDirectory) continue;
-    for (const entry of await listOptional(fs, `${STATE_DIR}/saves/${workspaceDir.name}`)) {
-      if (!entry.isFile || !entry.name.endsWith('.json')) continue;
-      const rel = `${STATE_DIR}/saves/${workspaceDir.name}/${entry.name}`;
-      const record = await parseRecord(fs, rel);
-      if (record === undefined) {
-        evidence.push(`invalid-save-record:${rel}`);
-        continue;
-      }
-      const workspaceId = record.workspaceId;
-      const operationId = record.operationId;
-      const expectedHash = typeof workspaceId === 'string' && typeof operationId === 'string'
-        ? sha256Hex(`save:${workspaceId}:${operationId}`) : '';
-      const status = record.status ?? 'completed';
-      let valid = record.schema === 1 && record.kind === 'save' &&
-        workspaceDir.name === workspaceId && workspaces.has(workspaceId as string) &&
-        entry.name === `${expectedHash}.json` && typeof record.messageSha256 === 'string' &&
-        /^[0-9a-f]{64}$/.test(record.messageSha256) &&
-        (status === 'prepared' || status === 'completed') &&
-        (status !== 'prepared' || record.version === undefined);
-      if (valid && status === 'completed') {
-        valid = typeof record.version === 'string' &&
-          await objectType(options, execute, probe, record.version, 'commit');
-      }
-      if (valid && record.tree !== undefined) {
-        valid = typeof record.tree === 'string' && await objectType(options, execute, probe, record.tree, 'tree');
-      }
-      if (valid && record.baseTip !== undefined) {
-        valid = typeof record.baseTip === 'string' && await objectType(options, execute, probe, record.baseTip, 'commit');
-      }
-      if (valid && record.candidate !== undefined) {
-        valid = typeof record.candidate === 'string' && typeof record.baseTip === 'string' &&
-          await objectType(options, execute, probe, record.candidate, 'commit');
-      }
-      if (!valid) evidence.push(`invalid-save-record:${rel}`);
-    }
-  }
-
-  for (const entry of await listOptional(fs, `${STATE_DIR}/publishes`)) {
-    if (!entry.isFile || !entry.name.endsWith('.json')) continue;
-    const rel = `${STATE_DIR}/publishes/${entry.name}`;
-    const record = await parseRecord(fs, rel);
-    if (record === undefined) {
-      evidence.push(`invalid-publish-record:${rel}`);
-      continue;
-    }
-    const operationId = record.operationId;
-    const expectedHash = typeof operationId === 'string' ? sha256Hex(`publish:${operationId}`) : '';
-    const attempts = record?.attempts;
-    let valid = record.schema === 1 && record.kind === 'publish' &&
-      entry.name === `${expectedHash}.json` && typeof record.candidate === 'string' &&
-      typeof record.prefix === 'string' && typeof record.metadataSha256 === 'string' &&
-      /^[0-9a-f]{64}$/.test(record.metadataSha256) &&
-      (record.status === 'prepared' || record.status === 'completed') && Array.isArray(attempts) &&
-      await objectType(options, execute, probe, record.candidate, 'commit');
-    if (valid && record.expectedPathRevision !== null) {
-      valid = typeof record.expectedPathRevision === 'string' &&
-        await objectType(options, execute, probe, record.expectedPathRevision, 'commit');
-    }
-    if (valid && record.metadata !== undefined) {
-      valid = typeof record.metadata === 'string' && sha256Hex(record.metadata) === record.metadataSha256;
-    }
-    if (valid) {
-      for (const attempt of attempts as unknown[]) {
-        if (!isRecord(attempt) || typeof attempt.commit !== 'string' || typeof attempt.base !== 'string' ||
-          !(await objectType(options, execute, probe, attempt.commit, 'commit')) ||
-          !(await objectType(options, execute, probe, attempt.base, 'commit'))) {
-          valid = false;
-          break;
-        }
-      }
-    }
-    if (valid && record.status === 'completed') {
-      const result = record.result;
-      if (!isRecord(result)) {
-        valid = false;
-      } else if (result.kind === 'published') {
-        valid = typeof result.version === 'string' && await objectType(options, execute, probe, result.version, 'commit');
-      } else if (result.kind === 'conflict') {
-        valid = typeof result.current === 'string' && typeof result.retainedCandidate === 'string' &&
-          await objectType(options, execute, probe, result.current, 'commit') &&
-          await objectType(options, execute, probe, result.retainedCandidate, 'commit');
-      } else {
-        valid = false;
-      }
-    }
-    if (!valid) evidence.push(`invalid-publish-record:${rel}`);
-  }
-  return evidence;
-}
-
 async function operationalEvidence(
   options: RepositoryInspectionOptions,
   execute: Exec,
   probe: GitProbe,
   requireCurrentConfig: boolean,
+  storageFormat: 1 | 2 = 1,
 ): Promise<readonly string[]> {
   const evidence: string[] = [];
   if (probe.config['chestnut.versionstore'] !== '1918') evidence.push('missing-version-store-marker');
@@ -499,7 +345,15 @@ async function operationalEvidence(
     !(await objectType(options, execute, probe, published.stdout, 'commit'))) {
     evidence.push('published-ref-not-a-valid-commit');
   }
-  evidence.push(...await validateRecords(options, execute, probe));
+  if (storageFormat === 1) {
+    const legacy = await scanLegacyOperationRecords({
+      repositoryDir: options.repositoryDir,
+      realGitDir: probe.realGitDir,
+      fs: options.fs,
+      execute,
+    });
+    evidence.push(...legacy.evidence);
+  }
   return evidence;
 }
 
@@ -585,10 +439,17 @@ async function observeRepository(
       realGitDir: probe.realGitDir,
     };
   }
-  const evidence = await operationalEvidence(options, execute, probe, true);
+  const evidence = await operationalEvidence(options, execute, probe, true, descriptor.complete.storageFormat);
   if (evidence.length > 0) {
     return {
       inspection: incomplete(['ready-descriptor-backend-incomplete', ...evidence]),
+      descriptor: descriptor.complete,
+      realGitDir: probe.realGitDir,
+    };
+  }
+  if (descriptor.complete.storageFormat === 1) {
+    return {
+      inspection: incomplete(['operation-record-upgrade-required']),
       descriptor: descriptor.complete,
       realGitDir: probe.realGitDir,
     };
@@ -786,7 +647,8 @@ class GitRepositoryLifecycle {
     let descriptor: RepositoryDescriptor;
     const existing = observation.descriptor;
     if (
-      existing?.schema === 1 && existing.backend === 'git' && existing.storageFormat === 1 &&
+      existing?.schema === 1 && existing.backend === 'git' &&
+      (existing.storageFormat === 1 || existing.storageFormat === 2) &&
       (existing.state === 'initializing' || existing.state === 'ready') &&
       typeof existing.repositoryId === 'string' && existing.repositoryId.length > 0
     ) {
@@ -901,7 +763,9 @@ class GitRepositoryLifecycle {
     if (finalProbe.probe === undefined) {
       throw openFailure('repository_incompatible', 'Git backend disappeared during initialization');
     }
-    const finalEvidence = await operationalEvidence(this.options, this.execute, finalProbe.probe, true);
+    const finalEvidence = await operationalEvidence(
+      this.options, this.execute, finalProbe.probe, true, descriptor.storageFormat,
+    );
     if (finalEvidence.length > 0) {
       throw openFailure(
         'repo_init_failed',
@@ -910,13 +774,39 @@ class GitRepositoryLifecycle {
         finalEvidence,
       );
     }
-    await this.writeDescriptor({ ...descriptor, state: 'ready' });
+    if (descriptor.storageFormat === 1) {
+      // The initialization lock is held across validation, create-only import,
+      // complete verification and the single descriptor format transition.
+      const legacy = await scanLegacyOperationRecords({
+        repositoryDir: this.options.repositoryDir,
+        realGitDir,
+        fs: this.options.fs,
+        execute: this.execute,
+      });
+      if (legacy.evidence.length > 0) {
+        throw openFailure(
+          'repo_init_failed',
+          'legacy operation records are invalid; storage format was not switched',
+          undefined,
+          legacy.evidence,
+        );
+      }
+      const journal = new GitOperationJournal({
+        repositoryDir: this.options.repositoryDir,
+        realGitDir,
+        fs: this.options.fs,
+        execute: this.execute,
+      });
+      await importLegacyOperationRecords(journal, legacy);
+    }
+    await this.writeDescriptor({ ...descriptor, state: 'ready', storageFormat: 2 });
+    await this.confirmDescriptor();
     return realGitDir;
   }
 
   async open(): Promise<{ realGitDir: string }> {
     const initial = await observeRepository(this.options, this.execute);
-    if (initial.inspection.kind === 'ready') {
+    if (initial.inspection.kind === 'ready' && initial.descriptor?.storageFormat === 2) {
       if (initial.realGitDir === undefined) {
         throw observationFailed('ready repository observation did not retain its Git root');
       }
@@ -956,7 +846,7 @@ class GitRepositoryLifecycle {
     let realGitDir = '';
     try {
       const current = await observeRepository(this.options, this.execute);
-      if (current.inspection.kind === 'ready') {
+      if (current.inspection.kind === 'ready' && current.descriptor?.storageFormat === 2) {
         if (current.realGitDir === undefined) {
           throw observationFailed('ready repository observation did not retain its Git root');
         }
