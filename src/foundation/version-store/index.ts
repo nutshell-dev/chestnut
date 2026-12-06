@@ -4,7 +4,7 @@
  */
 export { createVersionStore } from './version-store.js';
 export { inspectVersionRepository } from './repository.js';
-export { VERSION_STORE_SNAPSHOT_IGNORE } from './snapshot-ignore.js';
+export { VERSION_STORE_SNAPSHOT_IGNORE } from './assembly-ignore.js';
 export { VersionStoreError } from './version-types.js';
 export type {
   VersionStore,

@@ -282,6 +282,61 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     expect(bConflict.basis.sourceRefs).toEqual([`subagent-task:${taskB.id}`, taskB.correlationRef]);
   }, WORKFLOW_TEST_TIMEOUT_MS);
 
+  it('CLI 在真实发布后业务回执故障：新实例 status 恢复 published，不二次发布', async () => {
+    const skillDir = path.join(dispatchDir(), 'report-pattern');
+    fsSync.mkdirSync(skillDir, { recursive: true });
+    fsSync.writeFileSync(path.join(skillDir, 'SKILL.md'), SKILL_MD('report-pattern', '# Report v1\n'));
+    const versions = await makeVersions();
+    const task = await persistRetroTask(versions);
+    const begun = await runAs(task.id, () => beginVia('report-pattern', '恢复真实发布事实'));
+    const bytes = SKILL_MD('report-pattern', '# Report recovered\n');
+    fsSync.writeFileSync(path.join(begun.workspace, 'SKILL.md'), bytes);
+    const injected = new Error('injected business receipt failure after publish');
+    let armed = true;
+    const crashingFactory = (baseDir: string): FileSystem => {
+      const backend = new NodeFileSystem({ baseDir });
+      return new Proxy(backend, {
+        get(target, key) {
+          if (key === 'writeAtomic') {
+            return async (rel: string, content: string) => {
+              if (armed && baseDir === versionStateDir() && rel.startsWith('edits/')
+                && content.includes('"status": "published"')) {
+                armed = false;
+                throw injected;
+              }
+              return target.writeAtomic(rel, content);
+            };
+          }
+          const value = Reflect.get(target, key);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+
+    await expect(runAs(task.id, () => skillEditSubmitCommand(
+      { fsFactory: crashingFactory }, begun.editId,
+    ))).rejects.toBe(injected);
+    expect(armed).toBe(false);
+    const version = (await versions.readPublished('report-pattern')).sourceVersion;
+    const saved = JSON.parse(fsSync.readFileSync(
+      path.join(versionStateDir(), 'edits', `${begun.editId}.json`), 'utf8',
+    )) as { status: string };
+    expect(saved.status).toBe('saved');
+
+    const cap = captureStdout();
+    try {
+      await skillEditStatusCommand(deps, begun.editId);
+    } finally {
+      cap.restore();
+    }
+    expect(cap.text()).toContain('Status: published');
+    expect(cap.text()).toContain(`Version: ${version}`);
+    await expect((await makeVersions()).editStatus(begun.editId)).resolves.toMatchObject({
+      status: 'published', version,
+    });
+    expect(await versions.loadPublished('report-pattern')).toBe(bytes);
+  }, WORKFLOW_TEST_TIMEOUT_MS);
+
   it('timeout/中断：工作区与候选留存、依据不丢，不伪报已发布', async () => {
     const versions = await makeVersions();
     const taskC = await persistRetroTask(versions);

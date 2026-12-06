@@ -92,7 +92,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     if (publish.record.kind !== 'publish') throw new Error('publish fixture expected');
     await replaceOperationFact(repositoryDir(), publish, {
       ...publish.record,
-      data: { ...publish.record.data, status: 'prepared', result: undefined },
+      data: { ...publish.record.data, status: 'prepared', attempts: [], result: undefined },
     });
     convertOperationsToLegacyFixture(repositoryDir());
     const reopened = await makeStore();

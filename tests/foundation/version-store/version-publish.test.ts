@@ -671,21 +671,10 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     const f = await makeFixture();
     const { pathRev } = await f.seed('skills/a', { 'skills/a/SKILL.md': 'v1\n' }, 'seed-busy');
     const base = f.published();
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
-
-    let injectLock = true;
-    const lockExec = (async (file: string, args: string[], opts: unknown) => {
-      if (injectLock && args.includes('update-ref') && args.includes('refs/version/published')) {
-        const e = new Error('fatal: cannot lock ref') as Error & { exitCode: number; output: string };
-        e.exitCode = 128;
-        e.output = "fatal: cannot lock ref 'refs/version/published': Unable to create lock File exists";
-        throw e;
-      }
-      return realExec(file as 'git', args, opts as never);
-    }) as typeof realExec;
-
-    const storeBusy = await f.makeStore(lockExec);
+    const storeBusy = await f.makeStore();
+    const lockPath = path.join(f.repositoryDir, '.git', 'refs', 'version', 'published.lock');
     const { candidate } = await f.beginEdit(base as VersionId, 'busy', { 'skills/a/SKILL.md': 'v2\n' });
+    fsSync.writeFileSync(lockPath, 'held by a real Git ref lock\n');
     const r = await storeBusy.publish({ operationId: 'pub-busy', candidate, prefix: 'skills/a', expectedPathRevision: pathRev as VersionId, metadata: 'm' });
     expect(r).toEqual({ kind: 'busy', operationId: 'pub-busy' });
     expect(f.events.some(([t]) => t === 'snapshot_version_publish_busy')).toBe(true);
@@ -693,8 +682,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     // ref 未被伪造推进
     expect(f.published()).toBe(base);
 
-    // 恢复：去掉注入后同 operationId 续作（prepared 记录 + 尝试 ref 保留）
-    injectLock = false;
+    // 恢复：释放真实锁后同 operationId 续作（prepared 记录 + 尝试 ref 保留）
+    fsSync.rmSync(lockPath);
     const r2 = await storeBusy.publish({ operationId: 'pub-busy', candidate, prefix: 'skills/a', expectedPathRevision: pathRev as VersionId, metadata: 'm' });
     expect(r2.kind).toBe('published');
     expect(git(f.repositoryDir, 'show', `${f.published()}:skills/a/SKILL.md`)).toBe('v2');

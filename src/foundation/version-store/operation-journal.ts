@@ -103,7 +103,7 @@ export class GitOperationJournal implements OperationJournal {
         '--git-dir', this.options.realGitDir, ...args,
       ], {
         cwd: this.options.repositoryDir,
-        env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' },
+        env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
         stdin: opts.stdin,
       });
       return { ok: true, stdout: opts.raw ? result.stdout : result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };

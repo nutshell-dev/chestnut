@@ -94,16 +94,19 @@ function readVersion(dir: string): string {
  * Phase 1919 Step B：dispatch 已发布内容经版本服务固定版本读取——live 目录
  * （库根工作区）只是历史遗留投影，不是读取/写入权威。
  */
-async function readDispatchPublished(skill = 'myskill'): Promise<string> {
+async function dispatchVersions() {
   const clawspace = path.join(testDir, '.chestnut', 'motion', 'clawspace');
-  const versions = await createSkillVersions({
+  return createSkillVersions({
     repositoryDir: path.join(clawspace, 'dispatch-skills'),
     workspaceParent: path.join(clawspace, '.dispatch-workspaces'),
     stateDir: path.join(clawspace, '.dispatch-version-state'),
     fsFactory,
     audit: makeAudit().audit,
   });
-  return versions.loadPublished(skill);
+}
+
+async function readDispatchPublished(skill = 'myskill'): Promise<string> {
+  return (await dispatchVersions()).loadPublished(skill);
 }
 
 /**
@@ -113,6 +116,16 @@ async function readDispatchPublished(skill = 'myskill'): Promise<string> {
 function crashDispatchPublish(): ReturnType<typeof wrapSkillVersions> {
   return wrapSkillVersions((real) => withVersions(real, {
     importSkill: async () => { throw new Error('simulated crash at dispatch publish'); },
+  }));
+}
+
+/** The real import and published CAS complete before the owner acknowledgement fails. */
+function crashAfterDispatchPublish(): ReturnType<typeof wrapSkillVersions> {
+  return wrapSkillVersions((real) => withVersions(real, {
+    importSkill: async (input) => {
+      await real.importSkill(input);
+      throw new Error('simulated crash after dispatch publish');
+    },
   }));
 }
 
@@ -292,6 +305,32 @@ describe('skill install multi-root consistent commit (phase 1911 Step G)', { tim
     expect(await readDispatchPublished()).toBe('# myskill v1\n');
     expect(fs.existsSync(claimPath())).toBe(false);
     expect(logSpy.mock.calls.flat().join('\n')).toContain('resumed');
+  });
+
+  it('真实 dispatch 发布后回执故障：同 payload 恢复复用原 version，不二次发布', async () => {
+    const src = makeSkillSource('a', 'v1');
+    const spy = crashAfterDispatchPublish();
+    try {
+      await expect(skillInstallUserCommand(deps, src)).rejects.toThrow('simulated crash after dispatch publish');
+    } finally {
+      spy.mockRestore();
+    }
+    const version = (await (await dispatchVersions()).readPublished('myskill')).sourceVersion;
+    expect(version).toMatch(/^[0-9a-f]{40}$/);
+    expect(fs.existsSync(claimPath())).toBe(true);
+    const claim = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
+    claim.pid = 99999;
+    delete claim.holder;
+    delete claim.holder_observation;
+    delete claim.process_start_time;
+    fs.writeFileSync(claimPath(), JSON.stringify(claim, null, 2));
+
+    await skillInstallUserCommand(deps, src);
+
+    expect((await (await dispatchVersions()).readPublished('myskill')).sourceVersion).toBe(version);
+    expect(await readDispatchPublished()).toBe('# myskill v1\n');
+    expect(readVersion(userSkillDir())).toBe('# myskill v1\n');
+    expect(fs.existsSync(claimPath())).toBe(false);
   });
 
   it('崩溃窗口：holder 已死 + 异 payload → 显式冲突留证，不覆盖', async () => {

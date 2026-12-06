@@ -82,8 +82,6 @@ const MAX_MESSAGE_CHARS = 32_000;
 const MAX_METADATA_CHARS = 16_000;
 /** publish CAS 有界重试上限（耗尽返回 busy，不伪造语义冲突） */
 const PUBLISH_MAX_ATTEMPTS = 3;
-/** 孪生胜检测：published 首父链回扫深度上限 */
-const TWIN_SCAN_DEPTH = 32;
 
 interface GitFailure {
   ok: false;
@@ -270,7 +268,9 @@ class GitVersionStore implements VersionStore {
    * @param raw true 时 stdout 不 trim（blob 等字节内容读取专用）
    */
   private async gitExec(args: string[], opts: GitOptions): Promise<GitResult> {
-    const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' };
+    const env: Record<string, string> = {
+      GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C',
+    };
     if (opts.indexFile !== undefined) env.GIT_INDEX_FILE = opts.indexFile;
     let fullArgs = args;
     if (opts.gitDir !== undefined) {
@@ -1021,40 +1021,6 @@ operation-id: ${record.operationId}
     return r.stdout === '' ? null : asVersionId(r.stdout);
   }
 
-  /** published 首父链有界回扫：本 operation-id 的发布提交是否已在历史中（孪生胜检测） */
-  private async findOperationCommit(
-    head: string,
-    operationId: string,
-    context: VersionFailureContext,
-  ): Promise<string | null> {
-    const r = await this.gitExec(
-      ['log', '--first-parent', '-n', String(TWIN_SCAN_DEPTH), '--format=%H%x00%cI%x00%B%x00', head],
-      { failure: context },
-    );
-    // 历史查询失败 ≠ 未找到——正常非零退出抛 backend_failure，
-    // 不得 fall through 到路径基准比对而写出 completed conflict；
-    // 只有成功查询且未匹配才返回 null。
-    if (!r.ok) {
-      throw gitBackendFailure(`git log failed (exit ${r.exitCode}): ${r.output.slice(0, 300)}`, r, context);
-    }
-    if (r.stdout === '') return null;
-    const triples = this.parseLogTriples(r.stdout);
-    if (triples.length === 0) {
-      // 成功返回但无可解析条目 = 输出非法（exec/协议异常），同样拒绝继续。
-      throw structuredFailure(
-        'observation_failed',
-        'git log output malformed: no parsable entries',
-        withEvidence(context, [`stdout=${r.stdout}`]),
-      );
-    }
-    for (const { sha, body } of triples) {
-      if (body.split('\n').includes(`operation-id: ${operationId}`)) {
-        return sha;
-      }
-    }
-    return null;
-  }
-
   /** 私有 index 组合：最新 published tree 替换该子树，其他子树原样保留 */
   private async composeTree(
     published: string,
@@ -1099,9 +1065,111 @@ operation-id: ${record.operationId}
     const input = head.record.input.metadata === null
       ? { ...head.record.input, metadata, metadataSha256: sha256Hex(metadata) }
       : head.record.input;
-    return this.journal.replace(head, {
-      schema: 2, kind: 'publish', operationId: data.operationId, input, data,
-    }, fact);
+    try {
+      return await this.journal.replace(head, {
+        schema: 2, kind: 'publish', operationId: data.operationId, input, data,
+      }, fact);
+    } catch (error) {
+      if (fact !== undefined && error instanceof VersionStoreError && error.context.commit.kind === 'unknown') {
+        throw new VersionStoreError(error.kind, error.message, {
+          cause: error.cause,
+          context: {
+            ...error.context,
+            stage: fact.stage,
+            operationId: data.operationId,
+            commit: fact.commit,
+          },
+        });
+      }
+      throw error;
+    }
+  }
+
+  /** Reconcile every selected attempt; commit messages and bounded history scans are not facts. */
+  private async inspectKnownPublication(record: PublishRecord): Promise<VersionId | null> {
+    let appliedVersion: VersionId | null = null;
+    for (const attempt of record.attempts) {
+      const context = failureContext('observe', unknownCommit(), record.operationId, [
+        `attempt=${attempt.commit}`, `base=${attempt.base}`,
+      ]);
+      const ancestor = await this.gitExec(['merge-base', '--is-ancestor', attempt.commit, PUBLISHED_REF], {
+        failure: context,
+      });
+      if (ancestor.ok) {
+        if (appliedVersion !== null && appliedVersion !== attempt.commit) {
+          throw structuredFailure(
+            'record_corrupt',
+            'multiple publish attempts from one operation are applied',
+            withEvidence(context, [`applied=${appliedVersion}`, `alsoApplied=${attempt.commit}`]),
+          );
+        }
+        appliedVersion = asVersionId(attempt.commit);
+        continue;
+      }
+      if (ancestor.exitCode !== 1) {
+        throw gitBackendFailure(
+          `git merge-base failed while reconciling publish attempt: ${ancestor.output.slice(0, 300)}`,
+          ancestor,
+          context,
+        );
+      }
+    }
+    return appliedVersion;
+  }
+
+  private publishObservationFailure(
+    message: string,
+    observation: unknown,
+    original: unknown,
+    operationId: string,
+  ): VersionStoreError {
+    return structuredFailure(
+      'observation_failed',
+      message,
+      failureContext('observe', unknownCommit(), operationId),
+      new AggregateError([original, observation], 'publish CAS and reconciliation both failed'),
+    );
+  }
+
+  private async publishedHeadAfterCasFailure(
+    operationId: string,
+    original: unknown,
+  ): Promise<string> {
+    const observed = await this.gitExec(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
+      failure: failureContext('observe', unknownCommit(), operationId),
+    }).catch(error => {
+      throw this.publishObservationFailure('failed to read published head after publish CAS failure', error, original, operationId);
+    });
+    if (!observed.ok) {
+      throw this.publishObservationFailure(
+        'failed to resolve published head after publish CAS failure', observed.cause, original, operationId,
+      );
+    }
+    return observed.stdout;
+  }
+
+  private async knownPublicationAfterCasFailure(
+    record: PublishRecord,
+    original: unknown,
+  ): Promise<VersionId | null> {
+    try {
+      return await this.inspectKnownPublication(record);
+    } catch (error) {
+      if (error instanceof VersionStoreError && error.kind === 'record_corrupt') throw error;
+      throw this.publishObservationFailure(
+        'failed to reconcile publish attempts after publish CAS failure', error, original, record.operationId,
+      );
+    }
+  }
+
+  /** Match only Git's C-locale EEXIST diagnostic for this exact published ref lock. */
+  private isPublishedRefLock(result: GitFailure): boolean {
+    const output = `${result.stderr ?? ''}\n${result.output}`;
+    const ref = PUBLISHED_REF.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const pattern = new RegExp(
+      `cannot lock ref '${PUBLISHED_REF}': Unable to create '[^\\n]*${ref}\\.lock': File exists\\.`,
+    );
+    return pattern.test(output);
   }
 
   private async completePublish(
@@ -1179,50 +1247,41 @@ operation-id: ${record.operationId}
       recordContention++;
       return recordContention >= OPERATION_RECORD_MAX_ATTEMPTS;
     };
+    const finish = async (
+      result: PublishRecordResult,
+      outcome?: 'recovered',
+    ): Promise<'continue' | 'break' | PublishResult> => {
+      const completed = await this.completePublish(operationHead, result, input.metadata, outcome);
+      if (completed.kind === 'done') return completed.result;
+      return advanced(completed.head) ? 'break' : 'continue';
+    };
 
     while (publishAttempts < PUBLISH_MAX_ATTEMPTS && recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
       const record = this.publishData(operationHead);
       if (record.status === 'completed') return this.publishResult(record);
-      const last = record.attempts[record.attempts.length - 1];
-      if (last !== undefined) {
-        const won = await this.gitExec(['merge-base', '--is-ancestor', last.commit, PUBLISHED_REF], {
-          failure: failureContext('observe', unknownCommit(), input.operationId),
-        });
-        if (won.ok) {
-          const completed = await this.completePublish(operationHead,
-            { kind: 'published', version: last.commit }, input.metadata, 'recovered');
-          if (completed.kind === 'done') return completed.result;
-          if (advanced(completed.head)) break;
-          continue;
-        }
-        if (won.exitCode !== 1) {
-          throw gitBackendFailure(`git merge-base failed: ${won.output.slice(0, 300)}`, won,
-            failureContext('observe', unknownCommit(), input.operationId));
-        }
+
+      // Journal-bound attempts are the only recovery identity. Check all of them
+      // before looking at the current head or constructing another candidate.
+      const known = await this.inspectKnownPublication(record);
+      if (known !== null) {
+        const finished = await finish({ kind: 'published', version: known }, 'recovered');
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
       }
 
       const publishedHead = (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
         failure: failureContext('observe', unknownCommit(), input.operationId),
       })).stdout;
-      const twin = await this.findOperationCommit(publishedHead, input.operationId,
-        failureContext('observe', unknownCommit(), input.operationId));
-      if (twin !== null) {
-        const completed = await this.completePublish(operationHead,
-          { kind: 'published', version: twin }, input.metadata);
-        if (completed.kind === 'done') return completed.result;
-        if (advanced(completed.head)) break;
-        continue;
-      }
-
       const currentRevision = await this.pathRevisionOf(publishedHead, prefix,
         failureContext('observe', unknownCommit(), input.operationId));
       if (currentRevision !== input.expectedPathRevision) {
-        const completed = await this.completePublish(operationHead, {
+        const finished = await finish({
           kind: 'conflict', current: publishedHead, retainedCandidate: record.candidate,
-        }, input.metadata);
-        if (completed.kind === 'done') return completed.result;
-        if (advanced(completed.head)) break;
-        continue;
+        });
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
       }
 
       const forkPoint = (await this.git(['merge-base', record.candidate, publishedHead], {
@@ -1231,7 +1290,7 @@ operation-id: ${record.operationId}
       const diff = await this.git(['diff', '--name-only', '-z', forkPoint, record.candidate], {
         failure: failureContext('publish_commit', notApplied(), input.operationId),
       });
-      for (const changed of diff.stdout.split(' ').filter(Boolean)) {
+      for (const changed of diff.stdout.split('\0').filter(Boolean)) {
         if (changed !== prefix && !changed.startsWith(`${prefix}/`)) {
           const failure = structuredFailure('candidate_out_of_scope',
             `candidate modifies path outside prefix: ${changed}`,
@@ -1248,7 +1307,7 @@ operation-id: ${record.operationId}
       }
 
       const indexFile = path.join(this.realGitDir, 'version-store', 'index',
-        `publish-${opHash.slice(0, 16)}-${record.attempts.length}.index`);
+        `publish-${opHash.slice(0, 16)}-${newUuid()}.index`);
       await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
       const newTree = await this.composeTree(publishedHead, record.candidate, prefix, indexFile,
         failureContext('publish_commit', notApplied(), input.operationId));
@@ -1256,11 +1315,11 @@ operation-id: ${record.operationId}
         failure: failureContext('publish_commit', notApplied(), input.operationId),
       })).stdout;
       if (newTree === headTree) {
-        const completed = await this.completePublish(operationHead,
-          { kind: 'published', version: publishedHead }, input.metadata);
-        if (completed.kind === 'done') return completed.result;
-        if (advanced(completed.head)) break;
-        continue;
+        // noChange is still a terminal fact selected by the journal revision CAS.
+        const finished = await finish({ kind: 'published', version: publishedHead });
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
       }
 
       const newCommit = (await this.git([
@@ -1273,29 +1332,74 @@ metadata-sha256: ${record.metadataSha256}
       ], { failure: failureContext('publish_commit', notApplied(), input.operationId) })).stdout;
       const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/publish-${record.attempts.length}`;
       const commit = await this.retainCandidate(candidateRef, newCommit, input.operationId, 'publish_commit');
-      const data: PublishRecord = {
+      const selected: PublishRecord = {
         ...record, attempts: [...record.attempts, { commit, base: publishedHead }],
       };
-      const written = await this.replacePublish(operationHead, data, input.metadata);
+      const written = await this.replacePublish(operationHead, selected, input.metadata);
       operationHead = written.head;
       if (written.kind === 'advanced') {
+        // A journal loser never applies its unselected local candidate.
         if (advanced(operationHead)) break;
         continue;
       }
-      publishAttempts++;
 
-      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, publishedHead], {
-        failure: failureContext('publish_commit', unknownCommit(), input.operationId), successCommit: applied(commit),
-      });
-      if (cas.ok) {
-        const completed = await this.completePublish(operationHead,
-          { kind: 'published', version: commit }, input.metadata);
-        if (completed.kind === 'done') return completed.result;
-        if (advanced(completed.head)) break;
+      let cas: GitResult;
+      try {
+        cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, publishedHead], {
+          failure: failureContext('publish_commit', unknownCommit(), input.operationId), successCommit: applied(commit),
+        });
+      } catch (error) {
+        if (error instanceof VersionStoreError && error.context.commit.kind === 'applied') throw error;
+        const appliedVersion = await this.knownPublicationAfterCasFailure(selected, error);
+        if (appliedVersion !== null) {
+          const finished = await finish({ kind: 'published', version: appliedVersion }, 'recovered');
+          if (finished === 'continue') continue;
+          if (finished === 'break') break;
+          return finished;
+        }
+        throw error;
       }
+
+      if (cas.ok) {
+        const finished = await finish({ kind: 'published', version: commit });
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      const observedHead = await this.publishedHeadAfterCasFailure(input.operationId, cas.cause);
+      const appliedVersion = await this.knownPublicationAfterCasFailure(selected, cas.cause);
+      if (appliedVersion !== null) {
+        const finished = await finish({ kind: 'published', version: appliedVersion }, 'recovered');
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+      if (observedHead !== publishedHead) {
+        publishAttempts++;
+        continue;
+      }
+      if (this.isPublishedRefLock(cas)) {
+        publishAttempts++;
+        continue;
+      }
+      throw gitBackendFailure(
+        `published ref update failed without contention or an exact ref lock: ${cas.output.slice(0, 300)}`,
+        cas,
+        failureContext('publish_commit', notApplied(), input.operationId),
+      );
     }
 
     const record = this.publishData(operationHead);
+    if (record.status === 'completed') return this.publishResult(record);
+    const appliedAtExhaustion = await this.inspectKnownPublication(record);
+    if (appliedAtExhaustion !== null) {
+      throw structuredFailure(
+        'backend_failure',
+        'publish is applied but its completion record could not be selected',
+        failureContext('publish_receipt', applied(appliedAtExhaustion), input.operationId),
+      );
+    }
     await emitVersionStoreAuditChecked(this.fs, {
       event: 'snapshot_version_publish_busy',
       detail: { dir: this.repositoryDir, prefix, operationId: input.operationId, attempts: record.attempts.length },
@@ -1580,6 +1684,16 @@ metadata-sha256: ${record.metadataSha256}
       return {
         kind: 'save', operationId, status: 'prepared', workspaceId: record.data.workspaceId, version: null,
       };
+    }
+    if (record.data.status === 'prepared') {
+      const known = await this.inspectKnownPublication(record.data);
+      if (known !== null) {
+        // Read-only recovery: expose the Git fact without requiring a receipt write.
+        return {
+          kind: 'publish', operationId, status: 'completed',
+          result: { kind: 'published', version: known }, metadata: record.input.metadata,
+        };
+      }
     }
     return {
       kind: 'publish', operationId, status: record.data.status,
