@@ -183,6 +183,7 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
       workspaceParent: workspaceParent(),
       fs: fsFactory(repositoryDir()),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     });
     const err = await makeService().catch((e: unknown) => e);
     expect(err).toBeInstanceOf(SkillVersionError);

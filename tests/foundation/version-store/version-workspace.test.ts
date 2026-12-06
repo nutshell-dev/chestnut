@@ -62,7 +62,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     const fs = opts?.fs ?? new NodeFileSystem({ baseDir: repositoryDir });
     const { audit, events } = makeAudit();
-    const store = await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, opts?.exec ?? defaultExec);
+    const store = await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, opts?.exec ?? defaultExec);
     const published = git(repositoryDir, 'rev-parse', 'refs/version/published');
     return { store, repositoryDir, workspaceParent, events, published };
   }
@@ -89,6 +89,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       workspaceParent: first.workspaceParent,
       fs: fs2,
       audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     expect(store2).toBeDefined();
     expect(git(first.repositoryDir, 'rev-parse', 'refs/version/published')).toBe(first.published);
@@ -101,7 +102,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     const fs = new NodeFileSystem({ baseDir: repositoryDir });
     const { audit } = makeAudit();
-    await createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'ws'), fs, audit }, defaultExec);
+    await createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'ws'), fs, audit, openMode: 'create-if-absent' }, defaultExec);
 
     expect(git(repositoryDir, 'rev-parse', '--path-format=absolute', '--show-toplevel'))
       .toBe(fsSync.realpathSync(repositoryDir));
@@ -120,6 +121,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       workspaceParent: path.join(tmpDir, 'ws'),
       fs,
       audit,
+      openMode: 'create-if-absent',
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repository_incompatible');
@@ -164,6 +166,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       workspaceParent: first.workspaceParent,
       fs: fs2,
       audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     const ws2 = await store2.begin({ operationId: 'op-restart', base: first.published as VersionId });
 
@@ -427,6 +430,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const { audit } = makeAudit();
     const store2 = await createGitVersionStore({
       repositoryDir, workspaceParent: path.join(tmpDir, 'ws-parent'), fs: fs2, audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     await expect(store2.begin({ operationId: 'op-drift', base: other }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });

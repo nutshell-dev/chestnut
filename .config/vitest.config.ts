@@ -353,6 +353,8 @@ const RESOURCE_FILES = [
   'tests/foundation/skill-system/skill-basis-required.test.ts',
   'tests/foundation/version-store/version-export.test.ts',
   'tests/foundation/version-store/failure-facts.test.ts',
+  'tests/foundation/version-store/repository-inspection.test.ts',
+  'tests/foundation/version-store/repository-lifecycle.test.ts',
   'tests/foundation/version-store/version-operation-query-failure.test.ts',
   'tests/foundation/version-store/version-recovery.test.ts',
   'tests/foundation/version-store/version-publish.test.ts',
@@ -390,6 +392,7 @@ const INTEGRATION_PROCESS_FILES = [
   // phase 1011: root file is not matched by **/*.test.ts
   'tests/foundation/process-exec.test.ts',
   'tests/foundation/process-exec/**/*.test.ts',
+  'tests/foundation/version-store/version-open-concurrent.test.ts',
   'tests/foundation/process/**/*.test.ts',
   'tests/foundation/process-manager/*spawn*.test.ts',
   'tests/foundation/process-manager/ready-spawn*.test.ts',

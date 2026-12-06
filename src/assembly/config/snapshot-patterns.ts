@@ -15,6 +15,7 @@
  * - foundation/audit → AUDIT_SNAPSHOT_IGNORE
  * - core/async-task-system → TASK_SNAPSHOT_IGNORE（仅 tasks/queues/）
  * - core/subagent → SUBAGENT_SNAPSHOT_IGNORE（phase 1490 Step B：tasks/subagents/ 归 SubAgent owner）
+ * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（库根相对 owner 元数据）
  *
  * Assembly-own composition（跨 owner policy、非任一模块单一资源）：
  * - phase 1489 Step B: tasks/sync/ 覆盖多个 claw 内业务 owner，由 Assembly 用 ClawIdentity
@@ -28,6 +29,7 @@ import { TASK_SNAPSHOT_IGNORE } from '../../core/async-task-system/index.js';
 import { SUBAGENT_SNAPSHOT_IGNORE } from '../../core/subagent/index.js';
 import { TASKS_SYNC_DIR } from '../../foundation/claw-identity/index.js';
 import { DISPATCH_SKILLS_PATH } from '../../core/evolution-system/index.js';
+import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';
 import {
   DISPATCH_WORKSPACES_DIR_NAME,
   DISPATCH_VERSION_STATE_DIR_NAME,
@@ -43,7 +45,7 @@ export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   // Phase 1919 Step B：dispatch 版本库 Git 元数据、候选工作区与版本服务状态
   // 绝不进入 Motion agent repo 快照（payload 字节仍按普通内容快照；路径由
   // 各 owner 声明名组合，不由 Snapshot 预设上层语义）
-  `${DISPATCH_SKILLS_PATH}/.git/`,
+  ...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),
   `clawspace/${DISPATCH_WORKSPACES_DIR_NAME}/`,
   `clawspace/${DISPATCH_VERSION_STATE_DIR_NAME}/`,
 ];

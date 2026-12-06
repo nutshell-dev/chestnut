@@ -3,16 +3,16 @@
  *
  * 契约：一次 open 的完整初始化写入（.git 初始化 → 归属/独立根/sha1 验证 → 三项本地
  * 配置 → published create-only CAS → HEAD 绑定）必须整体落在同一个 `.version-store-init.lock`
- * 磁盘互斥区内；**所有** open 都必须参与，不得因 `.git` 已可解析而绕过；持锁退出要么
+ * 磁盘互斥区内；创建/旧库接纳/续建必须参与，完整 ready 快开不取锁；持锁退出要么
  * 成功，要么 loud 失败且保留现场（不删 .git、不删他人/残留锁）。
  *
  * 覆盖：
  * - 确定性屏障：A 持锁停在首次 config 写前，B 收到 EEXIST 且未进入任何初始化写区；
  *   放行后两者成功且 config/HEAD/published 一致；已有 .git 但配置待修同样不得绕过锁。
- * - 失败矩阵：A 失败后 B 可继续；等待超时不删持有者锁（可控时钟，不用真实 10s sleep）；
+ * - ready 预放残留锁仍快开且不抢锁；失败矩阵：A 失败后 B 可继续；等待超时不删持有者锁；
  *   损坏 .git 保留现场；释放单独失败拒绝成功；初始化+释放双失败 cause 含两者；
  *   取锁非 EEXIST 原错误保全；不同库不互相等待；已有完整库重复 open 保持 published 身份。
- * - 跨进程 smoke：两个独立进程（esbuild 临时 bundle + spawn + IPC）同库 createGitVersionStore。
+ * - 跨进程 smoke：两个独立进程同库 createGitVersionStore，最终只建立一个 repositoryId。
  *
  * 屏障只用 promise/事件构造，不用固定 sleep 猜到达点；bounded wait 仅防挂死。
  */
@@ -182,7 +182,7 @@ function resolveEsbuildBin(): string {
   throw new Error('esbuild bin not found under node_modules/.pnpm');
 }
 
-interface WorkerMessage { type: string; pid?: number; kind?: string; message?: string }
+interface WorkerMessage { type: string; pid?: number; kind?: string; message?: string; repositoryId?: string }
 
 interface WorkerHandle {
   proc: ChildProcess;
@@ -288,7 +288,14 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expect(git(dir, 'config', 'user.name')).toBe('chestnut');
     expect(git(dir, 'config', 'user.email')).toBe('chestnut@local');
     expect(git(dir, 'config', 'chestnut.versionstore')).toBe('1918');
+    expect(git(dir, 'config', 'core.fsync')).toBe('all');
+    expect(git(dir, 'config', 'core.fsyncMethod')).toBe('fsync');
     expect(git(dir, 'symbolic-ref', 'HEAD')).toBe('refs/version/published');
+    const descriptor = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as {
+      schema: number; repositoryId: string; backend: string; state: string; storageFormat: number;
+    };
+    expect(descriptor).toMatchObject({ schema: 1, backend: 'git', state: 'ready', storageFormat: 1 });
+    expect(descriptor.repositoryId).toMatch(/^[0-9a-f-]{36}$/);
     const published = git(dir, 'rev-parse', 'refs/version/published');
     expect(git(dir, 'cat-file', '-t', published)).toBe('commit');
     expect(git(dir, 'rev-list', '--count', published)).toBe('1');
@@ -309,6 +316,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: aAudit.audit,
+      openMode: 'create-if-absent',
     }, hookedExec({
       before: async (args) => {
         // 首次 config 写入（此前已有 config --get 读取）发生在初始化写区中段
@@ -330,16 +338,20 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: bControl.fs,
       audit: bAudit.audit,
+      openMode: 'create-if-absent',
     }, hookedExec({ onCall: (args) => bWriteCalls.push(args) }));
 
-    // 旧实现会因 .git 已可解析而绕过锁并直接完成初始化 → 先拿到 'b-finished'
+    // B 在锁外只读观察到 initializing 现场，随后必须收到 EEXIST 而不是进入写区。
     const reached = await Promise.race([
       bEexist.promise.then(() => 'eexist' as const),
       bPromise.then(() => 'b-finished' as const, () => 'b-failed' as const),
     ]);
     expect(reached).toBe('eexist');
-    // B 在锁外的尝试没有执行任何 git 调用：没有 config / published / HEAD 写入
-    expect(bWriteCalls).toEqual([]);
+    // 锁外只允许只读观察；不得进入 config/ref/HEAD 写区。
+    expect(bWriteCalls.filter(args =>
+      (args.includes('config') && !args.includes('--get')) ||
+      args.includes('update-ref') || args.includes('symbolic-ref') || args.includes('init')))
+      .toEqual([]);
     // A 仍持锁：B 只是等待，锁文件未被删/接管
     expect(fsSync.existsSync(initLockPath())).toBe(true);
 
@@ -354,9 +366,13 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
   it('屏障：已存在 .git 但配置待修时，B 同样不得绕过锁（readiness 探针不能放行）', async () => {
     const dir = repositoryDir();
     fsSync.mkdirSync(dir, { recursive: true });
-    // 真实 git init：probe 可通过；本地身份是陈旧值 → 需要修复
+    // 本模块中断现场：描述证明归属，本地身份仍需持锁续建。
     git(dir, 'init');
     git(dir, 'config', 'user.name', 'stale-name');
+    fsSync.writeFileSync(path.join(dir, '.version-store-repository.json'), JSON.stringify({
+      schema: 1, repositoryId: '11111111-1111-4111-8111-111111111111',
+      backend: 'git', state: 'initializing', storageFormat: 1,
+    }));
 
     const entered = deferred();
     const releaseA = deferred();
@@ -365,6 +381,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, hookedExec({
       before: async (args) => {
         if (isConfigWriteOf(args, 'user.name', 'chestnut')) {
@@ -383,13 +400,17 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: bControl.fs,
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, hookedExec({ onCall: (args) => bWriteCalls.push(args) }));
     const reached = await Promise.race([
       bEexist.promise.then(() => 'eexist' as const),
       bPromise.then(() => 'b-finished' as const, () => 'b-failed' as const),
     ]);
     expect(reached).toBe('eexist');
-    expect(bWriteCalls).toEqual([]);
+    expect(bWriteCalls.filter(args =>
+      (args.includes('config') && !args.includes('--get')) ||
+      args.includes('update-ref') || args.includes('symbolic-ref') || args.includes('init')))
+      .toEqual([]);
     expect(git(dir, 'config', 'user.name')).toBe('stale-name');
 
     releaseA.resolve();
@@ -397,7 +418,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expectConsistentRepo(dir);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
-  it('已有完整库重复 open 仍取锁，published 身份与 HEAD 不变', async () => {
+  it('完整 ready 库快开不取 init 锁；预放残留锁原样保留，published/HEAD/repositoryId 不变', async () => {
     const dir = repositoryDir();
     fsSync.mkdirSync(dir, { recursive: true });
     await createGitVersionStore({
@@ -405,21 +426,28 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     const published = git(dir, 'rev-parse', 'refs/version/published');
 
+    const before = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as { repositoryId: string };
+    fsSync.writeFileSync(initLockPath(dir), 'stale-lock-preserved');
     const control = controlledFs(dir);
     await createGitVersionStore({
       repositoryDir: dir,
       workspaceParent: workspaceParent(),
       fs: control.fs,
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
 
-    expect(control.lockAcquisitions()).toBe(1);
+    expect(control.lockAcquisitions()).toBe(0);
     expect(control.eexistCount()).toBe(0);
+    expect(fsSync.readFileSync(initLockPath(dir), 'utf8')).toBe('stale-lock-preserved');
     expect(git(dir, 'rev-parse', 'refs/version/published')).toBe(published);
-    expectConsistentRepo(dir);
+    const after = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as { repositoryId: string };
+    expect(after.repositoryId).toBe(before.repositoryId);
+    expect(git(dir, 'symbolic-ref', 'HEAD')).toBe('refs/version/published');
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
   /* ---------------- 失败矩阵 ---------------- */
@@ -433,6 +461,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, hookedExec({ fail: failSymbolicRef })).catch((e: unknown) => e);
     expect(aErr).toBeInstanceOf(VersionStoreError);
     expect((aErr as VersionStoreError).kind).toBe('backend_failure');
@@ -445,6 +474,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     expectConsistentRepo(dir);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
@@ -468,6 +498,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
         workspaceParent: workspaceParent(),
         fs: control.fs,
         audit: audit.audit,
+        openMode: 'create-if-absent',
       }, defaultExec).then(
         () => { state = 'opened'; return 'opened' as const; },
         (e: unknown) => { outcome = e; state = 'failed'; return 'failed' as const; },
@@ -508,6 +539,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir }),
       audit: audit.audit,
+      openMode: 'create-if-absent',
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repository_incompatible');
@@ -530,6 +562,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: control.fs,
       audit: audit.audit,
+      openMode: 'create-if-absent',
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repo_init_failed');
@@ -558,6 +591,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: control.fs,
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, hookedExec({ fail: failSymbolicRef })).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repo_init_failed');
@@ -581,6 +615,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: control.fs,
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repo_init_failed');
@@ -602,6 +637,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir1 }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, hookedExec({
       before: async (args) => {
         if (isConfigWriteOf(args, 'user.name', 'chestnut')) {
@@ -617,6 +653,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: dir2 }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, defaultExec);
     expectConsistentRepo(dir2);
 
@@ -656,6 +693,10 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       expect(followerHandle.messages.some((m) => m.type === 'ok')).toBe(true);
 
       expectConsistentRepo(dir);
+      const descriptor = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as { repositoryId: string };
+      const ids = new Set([initiator, followerHandle].map(handle =>
+        handle.messages.find(message => message.type === 'ok')?.repositoryId));
+      expect(ids).toEqual(new Set([descriptor.repositoryId]));
     } finally {
       // 释放屏障 + 等子进程退出（afterEach 再兜底 kill/清理）
       for (const handle of [initiator, follower]) {

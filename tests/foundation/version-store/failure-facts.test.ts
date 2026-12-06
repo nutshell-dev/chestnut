@@ -61,7 +61,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     const nodeFs = new NodeFileSystem({ baseDir: repositoryDir });
     const fs = options?.wrapFs?.(nodeFs) ?? nodeFs;
     const store = await createGitVersionStore(
-      { repositoryDir, workspaceParent, fs, audit: options?.audit ?? audit },
+      { repositoryDir, workspaceParent, fs, audit: options?.audit ?? audit, openMode: 'create-if-absent' },
       options?.exec ?? realExec,
     );
     const base = await store.readPublished();
@@ -99,6 +99,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       workspaceParent: f.workspaceParent,
       fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, logFailure);
 
     const error = await store.publish({
@@ -144,6 +145,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       workspaceParent: f.workspaceParent,
       fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
       audit: makeAudit().audit,
+      openMode: 'create-if-absent',
     }, signalExec);
 
     const error = await store.publish({

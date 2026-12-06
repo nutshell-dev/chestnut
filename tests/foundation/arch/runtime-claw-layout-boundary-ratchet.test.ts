@@ -137,3 +137,16 @@ describe('phase 1490: tasks/subagents/ snapshot ignore policy owned by SubAgent'
     expect(matches).toHaveLength(1);
   });
 });
+
+
+describe('Phase 2319 Step D: VersionStore snapshot ignore ownership', () => {
+  it('Assembly composes every fixed repository artifact from the owner declaration', async () => {
+    const patterns = read('src/assembly/config/snapshot-patterns.ts');
+    expect(patterns).toContain('VERSION_STORE_SNAPSHOT_IGNORE.map');
+    const { SNAPSHOT_IGNORE_PATTERNS } = await import('../../../src/assembly/config/snapshot-patterns.js');
+    for (const artifact of ['.git/', '.version-store-repository.json', '.version-store-init.lock']) {
+      expect(SNAPSHOT_IGNORE_PATTERNS.filter((p: string) => p === `clawspace/dispatch-skills/${artifact}`))
+        .toHaveLength(1);
+    }
+  });
+});

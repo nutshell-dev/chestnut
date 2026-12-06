@@ -25,6 +25,7 @@ interface WorkerMessage {
   pid?: number;
   kind?: string;
   message?: string;
+  repositoryId?: string;
 }
 
 function send(message: WorkerMessage): Promise<void> {
@@ -89,8 +90,9 @@ async function main(): Promise<void> {
   };
 
   try {
-    await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit: noopAuditLog }, execImpl);
-    await send({ type: 'ok', pid: process.pid });
+    await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit: noopAuditLog, openMode: 'create-if-absent' }, execImpl);
+    const descriptor = JSON.parse(await inner.read('.version-store-repository.json')) as { repositoryId: string };
+    await send({ type: 'ok', pid: process.pid, repositoryId: descriptor.repositoryId });
   } catch (error) {
     const e = error as { kind?: string; message?: string };
     await send({

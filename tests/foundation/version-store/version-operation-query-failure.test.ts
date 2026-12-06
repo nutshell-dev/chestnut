@@ -65,7 +65,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
 
     async function makeStore(exec?: Exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, exec ?? realExec);
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, exec ?? realExec);
     }
 
     const fixture = {

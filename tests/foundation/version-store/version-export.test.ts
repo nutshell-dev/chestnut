@@ -47,7 +47,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本导出（phase 1918 St
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     const fs = new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit } = makeAudit();
-    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, defaultExec);
+    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, defaultExec);
   }
 
   async function beginEditRaw(

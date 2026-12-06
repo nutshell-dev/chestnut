@@ -75,7 +75,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
 
     async function makeStore(e?: Exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, e ?? realExec);
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, e ?? realExec);
     }
 
     const fixture = {
@@ -229,7 +229,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     };
     const fs = new NodeFileSystem({ baseDir: repositoryDir });
     const error = await createGitVersionStore(
-      { repositoryDir, workspaceParent, fs, audit: brokenAudit },
+      { repositoryDir, workspaceParent, fs, audit: brokenAudit, openMode: 'create-if-absent' },
       warningExec(),
     ).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(VersionStoreError);

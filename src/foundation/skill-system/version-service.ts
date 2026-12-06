@@ -207,6 +207,8 @@ export class SkillVersionService implements SkillVersions {
       workspaceParent: opts.workspaceParent,
       fs: repoFs,
       audit: opts.audit,
+      // Step D retains the original migration behavior; Step E replaces the .git probe above.
+      openMode: 'create-if-absent',
     });
     const service = new SkillVersionService(
       opts,
