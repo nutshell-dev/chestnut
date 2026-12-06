@@ -164,4 +164,3 @@ export function corruptLegacySave(repositoryDir: string): string {
   fsSync.writeFileSync(file, '{broken');
   return file;
 }
-
