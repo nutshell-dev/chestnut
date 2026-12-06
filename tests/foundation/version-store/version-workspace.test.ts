@@ -210,9 +210,12 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'a\n');
     const v1 = await store.save({ workspaceId: ws.id, operationId: 'save-idem', message: 'm' });
 
+    // G：重放不得再次 add；保存后的工作区改写不属于原操作事实。
+    fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'late-rewrite\n');
     const v2 = await store.save({ workspaceId: ws.id, operationId: 'save-idem', message: 'm' });
     expect(v2).toBe(v1);
     expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(v1);
+    expect(git(repositoryDir, 'show', `${v1}:a.txt`)).toBe('a');
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-idem', message: 'different' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });

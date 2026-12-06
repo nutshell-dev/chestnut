@@ -20,7 +20,7 @@
  */
 
 import * as path from 'path';
-import { sha256Hex, sha256ShortHex } from '../node-utils/index.js';
+import { newUuid, sha256Hex, sha256ShortHex } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
 import type { FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
@@ -61,6 +61,7 @@ import {
   type OperationRecord,
   type PublishRecord,
   type PublishRecordResult,
+  saveRecordStage,
   type SaveRecord,
   type WorkspaceRecord,
 } from './operation-records.js';
@@ -96,6 +97,10 @@ interface GitFailure {
 type GitResult =
   | { ok: true; stdout: string; stderr: string }
   | GitFailure;
+
+type SaveProgress =
+  | { kind: 'done'; version: VersionId }
+  | { kind: 'advanced'; head: OperationHead };
 
 type GitOptions = {
   cwd?: string;
@@ -552,9 +557,24 @@ class GitVersionStore implements VersionStore {
     const input = head.record.input.message === null
       ? { ...head.record.input, message, messageSha256: sha256Hex(message) }
       : head.record.input;
-    return this.journal.replace(head, {
-      schema: 2, kind: 'save', operationId: data.operationId, input, data,
-    }, fact);
+    try {
+      return await this.journal.replace(head, {
+        schema: 2, kind: 'save', operationId: data.operationId, input, data,
+      }, fact);
+    } catch (error) {
+      if (fact !== undefined && error instanceof VersionStoreError && error.context.commit.kind === 'unknown') {
+        throw new VersionStoreError(error.kind, error.message, {
+          cause: error.cause,
+          context: {
+            ...error.context,
+            stage: fact.stage,
+            operationId: data.operationId,
+            commit: fact.commit,
+          },
+        });
+      }
+      throw error;
+    }
   }
 
   private saveContentionFailure(operationId: string): VersionStoreError {
@@ -584,13 +604,41 @@ class GitVersionStore implements VersionStore {
     version: string,
     noChange: boolean,
     message: string,
-  ): Promise<{ kind: 'done'; version: VersionId } | { kind: 'advanced'; head: OperationHead }> {
+  ): Promise<SaveProgress> {
     const previous = this.saveData(head);
+    if ((noChange && previous.baseTip !== version) || (!noChange && previous.candidate !== version)) {
+      throw structuredFailure(
+        'record_corrupt',
+        'save completion does not match its captured/candidate facts',
+        failureContext('save_receipt', applied(version), previous.operationId, [
+          `version=${version}`, `noChange=${noChange}`, `baseTip=${previous.baseTip ?? '<absent>'}`,
+          `candidate=${previous.candidate ?? '<absent>'}`,
+        ]),
+      );
+    }
     const data: SaveRecord = { ...previous, status: 'completed', version, noChange };
     const result = await this.replaceSave(head, data, message, {
       stage: 'save_receipt', commit: applied(version),
     });
-    if (result.kind === 'advanced') return { kind: 'advanced', head: result.head };
+    if (result.kind === 'advanced') {
+      const winner = this.saveData(result.head);
+      if (winner.status === 'completed') {
+        // The other writer owns the receipt. Adopt it only when the bound input
+        // (checked by the journal) and terminal facts are identical.
+        if (winner.version === version && winner.noChange === noChange) {
+          return { kind: 'done', version: asVersionId(winner.version as string) };
+        }
+        throw structuredFailure(
+          'record_corrupt',
+          'concurrent save completion is incompatible with the applied candidate',
+          failureContext('save_receipt', applied(version), previous.operationId, [
+            `expectedVersion=${version}`, `expectedNoChange=${noChange}`,
+            `observedVersion=${winner.version ?? '<absent>'}`, `observedNoChange=${String(winner.noChange)}`,
+          ]),
+        );
+      }
+      return { kind: 'advanced', head: result.head };
+    }
     await emitVersionStoreAuditChecked(this.fs, {
       event: 'snapshot_version_saved',
       detail: { dir: this.repositoryDir, workspace: data.workspaceId, version, operationId: data.operationId, noChange },
@@ -599,6 +647,243 @@ class GitVersionStore implements VersionStore {
       operationId: data.operationId, outcome: noChange ? 'no_change' : undefined,
     }));
     return { kind: 'done', version: asVersionId(version) };
+  }
+
+  private async saveConflict(record: SaveRecord, baseTip: string, currentTip: string, candidate: string): Promise<never> {
+    const reason = `branch advanced concurrently: ${baseTip} -> ${currentTip}`;
+    const failure = structuredFailure(
+      'save_conflict',
+      `workspace branch advanced concurrently: ${record.workspaceId}`,
+      failureContext('save_commit', unknownCommit(), record.operationId, [
+        `baseTip=${baseTip}`, `currentTip=${currentTip}`, `candidate=${candidate}`,
+      ]),
+    );
+    return this.failAudited(failure, 'snapshot_version_save_failed', {
+      dir: this.repositoryDir, reason, workspace: record.workspaceId, operationId: record.operationId,
+    }, () => emitVersionStoreSaveFailed(this.audit, {
+      dir: this.repositoryDir, reason, workspace: record.workspaceId, operationId: record.operationId,
+    }));
+  }
+
+  /** Capture exactly once per attempt, into an index no other save can share. */
+  private async captureSave(
+    head: OperationHead,
+    rec: WorkspaceRecord,
+    opHash: string,
+    message: string,
+  ) {
+    const record = this.saveData(head);
+    const context = failureContext('capture', notApplied(), record.operationId);
+    const indexFile = path.join(
+      this.realGitDir,
+      'version-store',
+      'index',
+      `save-${rec.workspaceId}-${opHash}-${newUuid()}.index`,
+    );
+    await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
+
+    // baseTip is read before read-tree/add/write-tree and is never refreshed.
+    const baseTip = (await this.git(['rev-parse', '--verify', `${rec.branch}^{commit}`], {
+      failure: context,
+    })).stdout;
+    await this.git(['--work-tree', rec.path, 'read-tree', baseTip], {
+      cwd: rec.path, gitDir: rec.gitDir, indexFile, failure: context,
+    });
+    const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], {
+      cwd: rec.path, gitDir: rec.gitDir, indexFile, failure: context,
+    });
+    if (!add.ok) {
+      const failure = gitBackendFailure(
+        `git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`,
+        add,
+        context,
+      );
+      return this.failAudited(failure, 'snapshot_version_save_failed', {
+        dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
+      }, () => emitVersionStoreSaveFailed(this.audit, {
+        dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
+      }));
+    }
+    const tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
+      cwd: rec.path, gitDir: rec.gitDir, indexFile, failure: context,
+    })).stdout;
+    return this.replaceSave(head, { ...record, status: 'captured', tree, baseTip }, message);
+  }
+
+  private async validateSaveCandidate(candidate: string, record: SaveRecord): Promise<void> {
+    if (record.tree === undefined || record.baseTip === undefined) {
+      throw structuredFailure(
+        'record_corrupt',
+        'save candidate has no captured tree/baseTip pair',
+        failureContext('observe', unknownCommit(), record.operationId, [`candidate=${candidate}`]),
+      );
+    }
+    const context = failureContext('observe', unknownCommit(), record.operationId);
+    const tree = (await this.git(['rev-parse', '--verify', `${candidate}^{tree}`], { failure: context })).stdout;
+    const parents = (await this.git(['rev-list', '--parents', '-n', '1', candidate], { failure: context })).stdout;
+    if (tree !== record.tree || parents !== `${candidate} ${record.baseTip}`) {
+      throw structuredFailure(
+        'record_corrupt',
+        'retained save candidate does not match the selected capture',
+        failureContext('observe', unknownCommit(), record.operationId, [
+          `candidate=${candidate}`, `expectedTree=${record.tree}`, `observedTree=${tree}`,
+          `expectedParents=${candidate} ${record.baseTip}`, `observedParents=${parents}`,
+        ]),
+      );
+    }
+  }
+
+  private async saveCandidateApplied(candidate: string, tip: string, operationId: string): Promise<boolean> {
+    const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, tip], {
+      failure: failureContext('observe', unknownCommit(), operationId),
+    });
+    if (won.ok) return true;
+    if (won.exitCode === 1) return false;
+    throw gitBackendFailure(
+      `git merge-base failed: ${won.output.slice(0, 300)}`,
+      won,
+      failureContext('observe', unknownCommit(), operationId),
+    );
+  }
+
+  private saveCasObservationFailure(
+    message: string,
+    cause: unknown,
+    original: unknown,
+    record: SaveRecord,
+  ): VersionStoreError {
+    return structuredFailure(
+      'observation_failed',
+      message,
+      failureContext('observe', unknownCommit(), record.operationId),
+      original === undefined ? cause : new AggregateError([original, cause], 'save CAS and reconciliation both failed'),
+    );
+  }
+
+  private saveCasExceptionWithFact(error: unknown, candidate: string, record: SaveRecord): VersionStoreError {
+    if (error instanceof VersionStoreError) {
+      return new VersionStoreError(error.kind, error.message, {
+        cause: error.cause,
+        context: { ...error.context, commit: applied(candidate) },
+      });
+    }
+    return structuredFailure(
+      'backend_failure',
+      'save branch update failed after its outcome became unknown',
+      failureContext('save_commit', applied(candidate), record.operationId),
+      error,
+    );
+  }
+
+  /** Unknown CAS outcomes are reconciled, never relabelled as conflict from tip alone. */
+  private async reconcileSaveCasException(
+    head: OperationHead,
+    rec: WorkspaceRecord,
+    candidate: string,
+    original: unknown,
+  ): Promise<never> {
+    const record = this.saveData(head);
+    if (original instanceof VersionStoreError && original.context.commit.kind === 'applied') throw original;
+    const now = await this.gitExec(['rev-parse', '--verify', '--quiet', `${rec.branch}^{commit}`], {
+      failure: failureContext('observe', unknownCommit(), record.operationId),
+    }).catch(error => {
+      throw this.saveCasObservationFailure('failed to read workspace tip after save CAS failure', error, original, record);
+    });
+    if (!now.ok) {
+      throw this.saveCasObservationFailure(
+        'failed to resolve workspace tip after save CAS failure',
+        now.cause,
+        original,
+        record,
+      );
+    }
+    let won: boolean;
+    try {
+      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId);
+    } catch (error) {
+      throw this.saveCasObservationFailure(
+        'failed to reconcile candidate ancestry after save CAS failure',
+        error,
+        original,
+        record,
+      );
+    }
+    if (won) throw this.saveCasExceptionWithFact(original, candidate, record);
+    throw original;
+  }
+
+  private async applySavedCandidate(
+    head: OperationHead,
+    rec: WorkspaceRecord,
+    message: string,
+  ): Promise<SaveProgress> {
+    const record = this.saveData(head);
+    const candidate = record.candidate;
+    const baseTip = record.baseTip;
+    if (candidate === undefined || baseTip === undefined) {
+      throw structuredFailure(
+        'record_corrupt',
+        'prepared save has no candidate/baseTip pair',
+        failureContext('observe', unknownCommit(), record.operationId),
+      );
+    }
+
+    const tip = (await this.git(['rev-parse', '--verify', `${rec.branch}^{commit}`], {
+      failure: failureContext('observe', unknownCommit(), record.operationId),
+    })).stdout;
+    if (await this.saveCandidateApplied(candidate, tip, record.operationId)) {
+      return this.completeSave(head, candidate, false, message);
+    }
+    if (tip !== baseTip) return this.saveConflict(record, baseTip, tip, candidate);
+
+    let cas: GitResult;
+    try {
+      cas = await this.gitExec(['update-ref', rec.branch, candidate, baseTip], {
+        failure: failureContext('save_commit', unknownCommit(), record.operationId),
+        successCommit: applied(candidate),
+      });
+    } catch (error) {
+      return this.reconcileSaveCasException(head, rec, candidate, error);
+    }
+    if (cas.ok) return this.completeSave(head, candidate, false, message);
+
+    // A normal non-zero CAS can be contention or a backend/lock failure. Read a
+    // fixed tip and test ancestry before deciding; a twin may have applied the
+    // same candidate and the branch may since have advanced again.
+    const now = await this.gitExec(['rev-parse', '--verify', '--quiet', `${rec.branch}^{commit}`], {
+      failure: failureContext('observe', unknownCommit(), record.operationId),
+    });
+    if (!now.ok) {
+      throw this.saveCasObservationFailure(
+        'failed to resolve workspace tip after save CAS rejection',
+        now.cause,
+        cas,
+        record,
+      );
+    }
+    let won: boolean;
+    try {
+      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId);
+    } catch (error) {
+      throw this.saveCasObservationFailure(
+        'failed to reconcile candidate ancestry after save CAS rejection',
+        error,
+        cas,
+        record,
+      );
+    }
+    if (won) return this.completeSave(head, candidate, false, message);
+    if (now.stdout !== baseTip) return this.saveConflict(record, baseTip, now.stdout, candidate);
+    const failure = gitBackendFailure(
+      `branch update failed: ${cas.output.slice(0, 300)}`,
+      cas,
+      failureContext('save_commit', unknownCommit(), record.operationId),
+    );
+    return this.failAudited(failure, 'snapshot_version_save_failed', {
+      dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
+    }, () => emitVersionStoreSaveFailed(this.audit, {
+      dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
+    }));
   }
 
   private async resumeSave(
@@ -611,141 +896,85 @@ class GitVersionStore implements VersionStore {
     let contention = 0;
     const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(initialHead.record.operationId)}/save`;
     const legacyAttemptRef = `${SAVE_ATTEMPT_REF_PREFIX}${rec.workspaceId}-${opHash.slice(0, 16)}`;
+    const advanced = (next: OperationHead, operationId: string): void => {
+      head = next;
+      contention++;
+      if (contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(operationId);
+    };
 
     for (;;) {
       const record = this.saveData(head);
       if (record.status === 'completed') return asVersionId(record.version as string);
-      let candidate = record.candidate;
-      if (candidate === undefined) {
-        let probe = await this.gitExec(['rev-parse', '--verify', '--quiet', candidateRef], {
-          failure: failureContext('observe', unknownCommit(), record.operationId),
-        });
-        if (!probe.ok) {
-          probe = await this.gitExec(['rev-parse', '--verify', '--quiet', legacyAttemptRef], {
-            failure: failureContext('observe', unknownCommit(), record.operationId),
-          });
-        }
-        if (probe.ok && SHA1_RE.test(probe.stdout)) {
-          if (record.baseTip === undefined) {
-            throw structuredFailure('record_corrupt', 'save candidate has no baseTip',
-              failureContext('observe', unknownCommit(), record.operationId, [`candidate=${probe.stdout}`]));
-          }
-          const result = await this.replaceSave(head, { ...record, candidate: probe.stdout }, message);
-          head = result.head;
-          if (result.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
-            throw this.saveContentionFailure(record.operationId);
-          }
-          continue;
-        }
-      }
+      const stage = saveRecordStage(record);
 
-      if (candidate !== undefined) {
-        const baseTip = record.baseTip as string;
-        const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, rec.branch], {
-          failure: failureContext('observe', unknownCommit(), record.operationId),
-        });
-        if (won.ok) {
-          const completed = await this.completeSave(head, candidate, false, message);
-          if (completed.kind === 'done') return completed.version;
-          head = completed.head;
-          if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
-          continue;
-        }
-        if (won.exitCode !== 1) {
-          throw gitBackendFailure(`git merge-base failed: ${won.output.slice(0, 300)}`, won,
-            failureContext('observe', unknownCommit(), record.operationId));
-        }
-        const cas = await this.gitExec(['update-ref', rec.branch, candidate, baseTip], {
-          failure: failureContext('save_commit', unknownCommit(), record.operationId), successCommit: applied(candidate),
-        });
-        if (cas.ok) {
-          const completed = await this.completeSave(head, candidate, false, message);
-          if (completed.kind === 'done') return completed.version;
-          head = completed.head;
-          if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
-          continue;
-        }
-        const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
-          failure: failureContext('observe', unknownCommit(), record.operationId),
-        });
-        if (now.ok && now.stdout !== baseTip) {
-          const failure = structuredFailure('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`,
-            failureContext('save_commit', unknownCommit(), record.operationId,
-              [`baseTip=${baseTip}`, `currentTip=${now.stdout}`, `candidate=${candidate}`]));
-          return this.failAudited(failure, 'snapshot_version_save_failed', {
-            dir: this.repositoryDir, reason: `branch advanced concurrently: ${baseTip} -> ${now.stdout}`,
-            workspace: rec.workspaceId, operationId: record.operationId,
-          }, () => emitVersionStoreSaveFailed(this.audit, {
-            dir: this.repositoryDir, reason: `branch advanced concurrently: ${baseTip} -> ${now.stdout}`,
-            workspace: rec.workspaceId, operationId: record.operationId,
-          }));
-        }
-        const failure = gitBackendFailure(`branch update failed: ${cas.output.slice(0, 300)}`, cas,
-          failureContext('save_commit', unknownCommit(), record.operationId));
-        return this.failAudited(failure, 'snapshot_version_save_failed', {
-          dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
-        }, () => emitVersionStoreSaveFailed(this.audit, {
-          dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
-        }));
-      }
-
-      let tree = record.tree;
-      if (tree === undefined) {
-        const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], {
-          cwd: rec.path, gitDir: rec.gitDir, failure: failureContext('capture', notApplied(), record.operationId),
-        });
-        if (!add.ok) {
-          const failure = gitBackendFailure(`git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`, add,
-            failureContext('capture', notApplied(), record.operationId));
-          return this.failAudited(failure, 'snapshot_version_save_failed', {
-            dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
-          }, () => emitVersionStoreSaveFailed(this.audit, {
-            dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
-          }));
-        }
-        tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
-          cwd: rec.path, gitDir: rec.gitDir, failure: failureContext('capture', notApplied(), record.operationId),
-        })).stdout;
-        const baseTip = (await this.git(['rev-parse', '--verify', rec.branch], {
-          failure: failureContext('capture', notApplied(), record.operationId),
-        })).stdout;
-        const result = await this.replaceSave(head, { ...record, tree, baseTip }, message);
-        head = result.head;
-        if (result.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
-          throw this.saveContentionFailure(record.operationId);
-        }
+      if (stage === 'claimed') {
+        const captured = await this.captureSave(head, rec, opHash, message);
+        head = captured.head;
+        if (captured.kind === 'advanced') advanced(captured.head, record.operationId);
         continue;
       }
 
-      const tip = (await this.git(['rev-parse', '--verify', rec.branch], {
+      if (stage === 'candidate') {
+        const appliedCandidate = await this.applySavedCandidate(head, rec, message);
+        if (appliedCandidate.kind === 'done') return appliedCandidate.version;
+        advanced(appliedCandidate.head, record.operationId);
+        continue;
+      }
+
+      // The selected capture, not a losing local variable or a fresh branch tip,
+      // decides both noChange and the candidate's parent.
+      const tree = record.tree as string;
+      const baseTip = record.baseTip as string;
+      const baseTree = (await this.git(['rev-parse', '--verify', `${baseTip}^{tree}`], {
         failure: failureContext('save_commit', notApplied(), record.operationId),
       })).stdout;
-      const tipTree = (await this.git(['rev-parse', `${tip}^{tree}`], {
-        failure: failureContext('save_commit', notApplied(), record.operationId),
-      })).stdout;
-      if (tree === tipTree) {
-        const completed = await this.completeSave(head, tip, true, message);
+      if (tree === baseTree) {
+        const completed = await this.completeSave(head, baseTip, true, message);
         if (completed.kind === 'done') return completed.version;
-        head = completed.head;
-        if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
+        advanced(completed.head, record.operationId);
         continue;
       }
 
-      const commitMessage = `${message}
+      let candidate: string | undefined;
+      const context = failureContext('observe', unknownCommit(), record.operationId);
+      const retained = await this.gitExec(['rev-parse', '--verify', '--quiet', `${candidateRef}^{commit}`], {
+        failure: context,
+      });
+      if (retained.ok) {
+        candidate = retained.stdout;
+      } else if (retained.exitCode !== 1) {
+        throw gitBackendFailure('failed to resolve retained save candidate', retained, context);
+      } else {
+        const legacy = await this.gitExec(['rev-parse', '--verify', '--quiet', `${legacyAttemptRef}^{commit}`], {
+          failure: context,
+        });
+        if (legacy.ok) candidate = legacy.stdout;
+        else if (legacy.exitCode !== 1) throw gitBackendFailure('failed to resolve legacy save candidate', legacy, context);
+      }
+
+      if (candidate === undefined) {
+        const commitMessage = `${message}
 
 workspace: ${rec.workspaceId}
 operation-id: ${record.operationId}
 `;
-      const newCommit = (await this.git(['commit-tree', tree, '-p', tip, '-m', commitMessage], {
-        failure: failureContext('save_commit', notApplied(), record.operationId),
-      })).stdout;
-      candidate = await this.retainCandidate(candidateRef, newCommit, record.operationId);
-      const prepared = await this.replaceSave(head, { ...record, candidate, baseTip: tip }, message);
-      head = prepared.head;
-      if (prepared.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
-        throw this.saveContentionFailure(record.operationId);
+        const proposed = (await this.git(['commit-tree', tree, '-p', baseTip, '-m', commitMessage], {
+          failure: failureContext('save_commit', notApplied(), record.operationId),
+        })).stdout;
+        candidate = await this.retainCandidate(candidateRef, proposed, record.operationId);
       }
-      // Re-read the winner before the branch CAS; never reuse stale prepared data.
+      if (!SHA1_RE.test(candidate)) {
+        throw structuredFailure(
+          'record_corrupt',
+          'retained save candidate is not a commit OID',
+          failureContext('observe', unknownCommit(), record.operationId, [`candidate=${candidate}`]),
+        );
+      }
+      await this.validateSaveCandidate(candidate, record);
+      const prepared = await this.replaceSave(head, { ...record, status: 'candidate', candidate }, message);
+      head = prepared.head;
+      if (prepared.kind === 'advanced') advanced(prepared.head, record.operationId);
+      // Always re-read the CAS-selected candidate before applying it.
     }
   }
 
@@ -764,7 +993,7 @@ operation-id: ${record.operationId}
     };
     const data: SaveRecord = {
       schema: 1, kind: 'save', operationId: input.operationId, workspaceId: rec.workspaceId,
-      messageSha256: sha256Hex(input.message), status: 'prepared',
+      messageSha256: sha256Hex(input.message), status: 'claimed',
     };
     const initial: OperationRecord = {
       schema: 2, kind: 'save', operationId: input.operationId, input: operationInput, data,
@@ -1325,9 +1554,31 @@ metadata-sha256: ${record.metadataSha256}
       };
     }
     if (record.kind === 'save') {
+      if (record.data.status === 'completed') {
+        return {
+          kind: 'save', operationId, status: 'completed', workspaceId: record.data.workspaceId,
+          version: asVersionId(record.data.version as string),
+        };
+      }
+      if (saveRecordStage(record.data) === 'candidate' && record.data.candidate !== undefined) {
+        const workspace = await this.loadWorkspaceRecord(
+          record.data.workspaceId,
+          failureContext('observe', unknownCommit(), operationId),
+        );
+        const tip = (await this.git(['rev-parse', '--verify', `${workspace.branch}^{commit}`], {
+          failure: failureContext('observe', unknownCommit(), operationId),
+        })).stdout;
+        if (await this.saveCandidateApplied(record.data.candidate, tip, operationId)) {
+          // Read-only reconciliation: later saves may have advanced the branch,
+          // so ancestry rather than tip equality proves the candidate was applied.
+          return {
+            kind: 'save', operationId, status: 'completed', workspaceId: record.data.workspaceId,
+            version: asVersionId(record.data.candidate),
+          };
+        }
+      }
       return {
-        kind: 'save', operationId, status: record.data.status, workspaceId: record.data.workspaceId,
-        version: record.data.status === 'completed' ? asVersionId(record.data.version as string) : null,
+        kind: 'save', operationId, status: 'prepared', workspaceId: record.data.workspaceId, version: null,
       };
     }
     return {
