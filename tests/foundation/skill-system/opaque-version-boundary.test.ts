@@ -18,8 +18,10 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import * as versionStoreModule from '../../../src/foundation/version-store/index.js';
 import {
   VersionStoreError,
+  type RepositoryInspection,
   type VersionId,
   type VersionStore,
+  type VersionStoreOptions,
 } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -31,10 +33,12 @@ const basis: SkillBasis = { actor: 'opaque-boundary-test', reason: 'preserve opa
 
 class OpaqueVersionFixture {
   readonly exported: Array<{ version: VersionId; prefix: string; destination: string }> = [];
+  readonly openModes: VersionStoreOptions['openMode'][] = [];
   readonly store: VersionStore;
   exportFailure: VersionStoreError | null = null;
 
   private published = ROOT_VERSION;
+  private repositoryReady = false;
   private fixedContent: string | null = null;
   private publishOperationId: string | null = null;
   private metadata: string | null = null;
@@ -98,6 +102,17 @@ class OpaqueVersionFixture {
       },
     };
   }
+
+  observe(openMode: VersionStoreOptions['openMode']): void {
+    this.openModes.push(openMode);
+    this.repositoryReady = true;
+  }
+
+  inspect(): RepositoryInspection {
+    return this.repositoryReady
+      ? { kind: 'ready', repositoryId: 'opaque-repository' }
+      : { kind: 'absent' };
+  }
 }
 
 describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
@@ -111,9 +126,10 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('opaque-version-boundary-');
     fixture = new OpaqueVersionFixture(workspaceParent());
+    // 中立观察与打开由同一夹具串起来；不伪造 .git，也不静态以 ready 遮掉首次初始化。
+    vi.spyOn(versionStoreModule, 'inspectVersionRepository').mockImplementation(async () => fixture.inspect());
     vi.spyOn(versionStoreModule, 'createVersionStore').mockImplementation(async opts => {
-      // 服务重启只检查 owner 标记是否存在；本测试不执行或模拟 Git。
-      fsSync.mkdirSync(path.join(opts.repositoryDir, '.git'), { recursive: true });
+      fixture.observe(opts.openMode);
       return fixture.store;
     });
   });
@@ -124,7 +140,6 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
   });
 
   async function makeService(): Promise<SkillVersions> {
-    fsSync.mkdirSync(repositoryDir(), { recursive: true });
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
@@ -148,6 +163,7 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
     expect(persisted).toMatchObject({ candidate: FIXED_VERSION, version: FIXED_VERSION });
 
     const svc2 = await makeService();
+    expect(fixture.openModes).toEqual(['create-if-absent', 'existing']);
     expect(await svc2.readPublished('alpha')).toEqual({ name: 'alpha', sourceVersion: FIXED_VERSION });
     expect(await svc2.editStatus(edit.editId)).toMatchObject({
       status: 'published', candidate: FIXED_VERSION, version: FIXED_VERSION,

@@ -73,7 +73,6 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     fsFactory?: (baseDir: string) => FileSystem;
     audit?: SkillVersionsOptions['audit'];
   }): Promise<SkillVersions> {
-    fsSync.mkdirSync(repositoryDir(), { recursive: true });
     if (opts?.exec !== undefined) interceptVersionStoreExec(repositoryDir(), opts.exec);
     return createSkillVersions({
       repositoryDir: repositoryDir(),

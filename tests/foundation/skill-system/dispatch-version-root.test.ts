@@ -7,6 +7,7 @@
  * - 旧活动 intent/marker/staging 在场 → 迁移阻断 loud 失败，不绕过
  * - 全部读取走固定版本物化投影：dirty live 不漏入；.git 不当 payload
  * - import 分支保存 + 条件发布：新版本发布、幂等重放、晚发布者冲突候选保留
+ * - Phase 2319 Step E：中立库观察状态表、首次迁移状态回执停止与原 ID/备份恢复
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -19,6 +20,8 @@ import {
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
+import * as versionStoreModule from '../../../src/foundation/version-store/index.js';
 import { createVersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -61,14 +64,16 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     return new NodeFileSystem({ baseDir });
   }
 
-  async function makeService(opts?: { exec?: typeof realExec }): Promise<SkillVersions> {
-    fsSync.mkdirSync(repositoryDir(), { recursive: true });
+  async function makeService(opts?: {
+    exec?: typeof realExec;
+    fsFactory?: (baseDir: string) => FileSystem;
+  }): Promise<SkillVersions> {
     if (opts?.exec !== undefined) interceptVersionStoreExec(repositoryDir(), opts.exec);
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
-      fsFactory,
+      fsFactory: opts?.fsFactory ?? fsFactory,
       audit: makeAudit().audit,
     });
   }
@@ -101,6 +106,7 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
   const basis = { actor: 'test', reason: 'unit test import', sourceRefs: ['test://fixture'] };
 
   it('空目录 baseline：版本库建立、无技能、重复启动不重建', async () => {
+    expect(fsSync.existsSync(repositoryDir())).toBe(false);
     const svc = await makeService();
     expect(await svc.formatPublishedForContext()).toContain('No skills loaded');
     await expect(svc.readPublished('nope')).rejects.toMatchObject({ kind: 'not_found' });
@@ -189,6 +195,223 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     expect(err).toBeInstanceOf(SkillVersionError);
     expect((err as SkillVersionError).kind).toBe('baseline_failed');
   });
+
+  for (const migration of ['ready', 'null'] as const) {
+    it(`状态表：${migration} state + absent 库 → baseline_failed，且不创建空库`, async () => {
+      await makeService();
+      const statePath = path.join(stateDir(), 'state.json');
+      const original = JSON.parse(fsSync.readFileSync(statePath, 'utf8')) as { migration: unknown };
+      if (migration === 'null') {
+        original.migration = null;
+        fsSync.writeFileSync(statePath, JSON.stringify(original, null, 2));
+      }
+      const before = fsSync.readFileSync(statePath, 'utf8');
+      fsSync.rmSync(repositoryDir(), { recursive: true });
+
+      const error = await makeService().catch((e: unknown) => e);
+      expect(error).toBeInstanceOf(SkillVersionError);
+      expect((error as SkillVersionError).kind).toBe('baseline_failed');
+      expect(fsSync.existsSync(repositoryDir())).toBe(false);
+      expect(fsSync.readFileSync(statePath, 'utf8')).toBe(before);
+    });
+  }
+
+  it('状态表：无 state + incomplete 库 → baseline_failed，初始化现场原样保留', async () => {
+    fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    const descriptorPath = path.join(repositoryDir(), '.version-store-repository.json');
+    const lockPath = path.join(repositoryDir(), '.version-store-init.lock');
+    const descriptor = JSON.stringify({
+      schema: 1, repositoryId: 'interrupted-id', backend: 'git', state: 'initializing', storageFormat: 1,
+    });
+    fsSync.writeFileSync(descriptorPath, descriptor);
+    fsSync.writeFileSync(lockPath, 'residual-lock');
+
+    const error = await makeService().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SkillVersionError);
+    expect(error).toMatchObject({
+      kind: 'baseline_failed',
+      evidence: expect.arrayContaining(['initializing-repository-descriptor', 'initialization-lock-present']),
+    });
+    expect(fsSync.readFileSync(descriptorPath, 'utf8')).toBe(descriptor);
+    expect(fsSync.readFileSync(lockPath, 'utf8')).toBe('residual-lock');
+    expect(fsSync.existsSync(path.join(repositoryDir(), '.git'))).toBe(false);
+    expect(fsSync.existsSync(path.join(stateDir(), 'state.json'))).toBe(false);
+  });
+
+  it('状态表：无 state + incompatible 库 → baseline_failed，cause/evidence 与外来库字节保留', async () => {
+    fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    git(repositoryDir(), 'init');
+    fsSync.writeFileSync(path.join(repositoryDir(), 'ordinary.txt'), 'foreign payload\n');
+    const configBefore = fsSync.readFileSync(path.join(repositoryDir(), '.git', 'config'), 'utf8');
+
+    const error = await makeService().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SkillVersionError);
+    expect(error).toMatchObject({
+      kind: 'baseline_failed',
+      cause: expect.any(Error),
+      evidence: expect.arrayContaining(['foreign-git-repository']),
+    });
+    expect(fsSync.readFileSync(path.join(repositoryDir(), '.git', 'config'), 'utf8')).toBe(configBefore);
+    expect(fsSync.readFileSync(path.join(repositoryDir(), 'ordinary.txt'), 'utf8')).toBe('foreign payload\n');
+    expect(fsSync.existsSync(path.join(repositoryDir(), '.version-store-repository.json'))).toBe(false);
+    expect(fsSync.existsSync(path.join(stateDir(), 'state.json'))).toBe(false);
+  });
+
+  it('观察抛错不得折叠成 absent：保留原 cause/evidence，零版本写入', async () => {
+    const injected = Object.assign(new Error('injected repository observation EIO'), { code: 'EIO' });
+    const failingFsFactory = (baseDir: string): FileSystem => {
+      const backend = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) !== path.resolve(repositoryDir())) return backend;
+      return new Proxy(backend, {
+        get(target, property) {
+          if (property === 'stat') {
+            return async (rel: string) => {
+              if (rel === '.git') throw injected;
+              return target.stat(rel);
+            };
+          }
+          const value = Reflect.get(target, property);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+    };
+
+    const error = await makeService({ fsFactory: failingFsFactory }).catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SkillVersionError);
+    expect(error).toMatchObject({
+      kind: 'store_error',
+      cause: { kind: 'observation_failed', cause: injected },
+      evidence: expect.arrayContaining(['path=.git']),
+    });
+    expect(fsSync.existsSync(repositoryDir())).toBe(false);
+    expect(fsSync.existsSync(path.join(stateDir(), 'state.json'))).toBe(false);
+  });
+
+  it('状态表：ready state + 可恢复 incomplete 库 → existing 接纳，不重跑 baseline', async () => {
+    seedLiveSkill('alpha', '# Alpha existing\n');
+    const svc1 = await makeService();
+    const published = git(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const statePath = path.join(stateDir(), 'state.json');
+    const stateBefore = fsSync.readFileSync(statePath, 'utf8');
+    fsSync.rmSync(path.join(repositoryDir(), '.version-store-repository.json'));
+
+    const svc2 = await makeService();
+    expect(await svc2.loadPublished('alpha')).toContain('# Alpha existing');
+    expect(git(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(published);
+    expect(fsSync.readFileSync(statePath, 'utf8')).toBe(stateBefore);
+    expect(fsSync.readdirSync(stateDir()).filter(name => name.startsWith('migration-backup-'))).toHaveLength(1);
+    await expect(svc1.readPublished('alpha')).resolves.toEqual(await svc2.readPublished('alpha'));
+  });
+
+  it('状态表：migration=null + ready 库 → existing，不重跑业务 baseline', async () => {
+    seedLiveSkill('alpha', '# Alpha null migration\n');
+    await makeService();
+    const published = git(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const statePath = path.join(stateDir(), 'state.json');
+    const state = JSON.parse(fsSync.readFileSync(statePath, 'utf8')) as { migration: unknown };
+    state.migration = null;
+    fsSync.writeFileSync(statePath, JSON.stringify(state, null, 2));
+    const before = fsSync.readFileSync(statePath, 'utf8');
+
+    const svc = await makeService();
+    expect(await svc.loadPublished('alpha')).toContain('# Alpha null migration');
+    expect(git(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(published);
+    expect(fsSync.readFileSync(statePath, 'utf8')).toBe(before);
+  });
+
+  for (const observation of ['ready', 'incomplete'] as const) {
+    it(`状态表：migrating state + ${observation} 库 → existing 后续作同一 migrationId`, async () => {
+      seedLiveSkill('alpha', `# Alpha resumed ${observation}\n`);
+      await createVersionStore({
+        repositoryDir: repositoryDir(),
+        workspaceParent: workspaceParent(),
+        fs: fsFactory(repositoryDir()),
+        audit: makeAudit().audit,
+        openMode: 'create-if-absent',
+      });
+      const migrationId = `interrupted-${observation}`;
+      fsSync.mkdirSync(stateDir(), { recursive: true });
+      fsSync.writeFileSync(path.join(stateDir(), 'state.json'), JSON.stringify({
+        schema: 1,
+        migration: {
+          schema: 1, phase: 'migrating', migrationId, contentSha256: null,
+          at: '2026-01-02T03:04:05.000Z', skills: ['alpha'],
+        },
+        skills: ['alpha'],
+      }, null, 2));
+      if (observation === 'incomplete') {
+        fsSync.rmSync(path.join(repositoryDir(), '.version-store-repository.json'));
+      }
+
+      const svc = await makeService();
+      expect(await svc.loadPublished('alpha')).toContain(`# Alpha resumed ${observation}`);
+      expect(JSON.parse(fsSync.readFileSync(path.join(stateDir(), 'state.json'), 'utf8'))).toMatchObject({
+        migration: { phase: 'ready', migrationId },
+      });
+    });
+  }
+
+  for (const receiptKind of ['committed_platform_limited', 'committed_durability_unknown'] as const) {
+    it(`首次 migration state 回执 ${receiptKind}：当轮停在建库前，下轮确认原文件并续用原 ID/备份`, async () => {
+      seedLiveSkill('alpha', '# Alpha durable recovery\n');
+      const createSpy = vi.spyOn(versionStoreModule, 'createVersionStore');
+      const receiptError = Object.assign(new Error(`injected ${receiptKind}`), { code: 'EIO' });
+      const syncs: string[] = [];
+      let inject = true;
+      const failingFsFactory = (baseDir: string): FileSystem => {
+        const backend = new NodeFileSystem({ baseDir });
+        if (path.resolve(baseDir) !== path.resolve(stateDir())) return backend;
+        return new Proxy(backend, {
+          get(target, property) {
+            if (property === 'writeAtomic') {
+              return async (rel: string, content: string): Promise<AtomicWriteResult> => {
+                const result = await target.writeAtomic(rel, content);
+                if (inject && rel === 'state.json' && content.includes('"phase": "migrating"')) {
+                  inject = false;
+                  return { kind: receiptKind, error: receiptError };
+                }
+                return result;
+              };
+            }
+            if (property === 'syncSync') {
+              return (rel: string): void => {
+                syncs.push(rel);
+                target.syncSync(rel);
+              };
+            }
+            const value = Reflect.get(target, property);
+            return typeof value === 'function' ? value.bind(target) : value;
+          },
+        });
+      };
+
+      const first = await makeService({ fsFactory: failingFsFactory }).catch((e: unknown) => e);
+      expect(first).toBeInstanceOf(SkillVersionError);
+      expect(first).toMatchObject({ kind: 'store_error', cause: receiptError });
+      expect(createSpy).not.toHaveBeenCalled();
+      expect(fsSync.existsSync(path.join(repositoryDir(), '.git'))).toBe(false);
+      const statePath = path.join(stateDir(), 'state.json');
+      const initial = JSON.parse(fsSync.readFileSync(statePath, 'utf8')) as {
+        migration: { migrationId: string; phase: string };
+      };
+      expect(initial.migration.phase).toBe('migrating');
+      const backupName = fsSync.readdirSync(stateDir()).find(name => name.startsWith('migration-backup-'));
+      expect(backupName).toBeDefined();
+      const backupPath = path.join(stateDir(), backupName as string, 'alpha', 'SKILL.md');
+      const backupBefore = fsSync.readFileSync(backupPath, 'utf8');
+
+      const svc = await makeService({ fsFactory: failingFsFactory });
+      expect(createSpy).toHaveBeenCalledTimes(1);
+      expect(syncs.slice(0, 2)).toEqual(['state.json', '.']);
+      const recovered = JSON.parse(fsSync.readFileSync(statePath, 'utf8')) as {
+        migration: { migrationId: string; phase: string };
+      };
+      expect(recovered.migration).toMatchObject({ migrationId: initial.migration.migrationId, phase: 'ready' });
+      expect(fsSync.readdirSync(stateDir()).filter(name => name.startsWith('migration-backup-'))).toEqual([backupName]);
+      expect(fsSync.readFileSync(backupPath, 'utf8')).toBe(backupBefore);
+      expect(await svc.loadPublished('alpha')).toContain('# Alpha durable recovery');
+    });
+  }
 
   it('importSkill：新技能发布、幂等重放同版本、更新产生新版本、重启后历史不丢', async () => {
     const svc = await makeService();
