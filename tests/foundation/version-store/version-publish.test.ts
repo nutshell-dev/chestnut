@@ -184,7 +184,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
 
     async function makeStore(exec: Exec | undefined = options.exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, exec ?? defaultExec);
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, exec ?? defaultExec);
     }
 
     // 每个fixture只初始化一个准备实例；显式makeStore仍创建独立发布者。

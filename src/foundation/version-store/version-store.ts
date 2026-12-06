@@ -6,6 +6,7 @@
  * - 分支工作区由本模块在调用者允许的 workspace parent 创建（git worktree --detach +
  *   独立分支 ref + 每工作区独立 index），Git 元数据由本模块唯一访问
  * - begin/save 以 operationId 幂等：重试返回相同持久结果，不以节流返回假成功
+ * - 只读观察不写库；创建/旧库接纳/续建持 O_EXCL 锁，ready 快开不取锁
  * - init/并发 init 不清理任何 `.git`，失败保留现场
  *
  * 磁盘事实布局（fs.baseDir 必须等于 repositoryDir，caller 装配责任，同 Snapshot）：
@@ -26,7 +27,6 @@ import type { AuditLog } from '../audit/index.js';
 import {
   emitVersionStoreExported,
   emitVersionStoreExportFailed,
-  emitVersionStoreInitFailed,
   emitVersionStorePublishBusy,
   emitVersionStorePublishConflict,
   emitVersionStorePublished,
@@ -50,7 +50,9 @@ import {
   type VersionStore,
   type VersionStoreErrorKind,
   type VersionFailureContext,
+  type VersionStoreOptions,
 } from './version-types.js';
+import { openGitVersionRepository } from './repository.js';
 
 // Node.js child_process / exec 抛错时未声明的 dynamic property（同 snapshot.ts 形态）
 type NodeExecError = Error & Partial<ProcessExecError> & { stdout?: string };
@@ -70,17 +72,6 @@ const MAX_METADATA_CHARS = 16_000;
 const PUBLISH_MAX_ATTEMPTS = 3;
 /** 孪生胜检测：published 首父链回扫深度上限 */
 const TWIN_SCAN_DEPTH = 32;
-
-/**
- * phase 2084 Step B：一次 open 的**完整**初始化写入区由该 O_EXCL 锁独占
- * （.git 初始化 → 归属/独立根/sha1 验证 → 三项本地配置 → published create-only
- * CAS → HEAD 绑定 → 释放）。已有 .git、已有完整库同样必须取锁，不得以 readiness
- * 探测绕过。锁文件不含字节语义，仅互斥；不探测 PID、不偷锁、失败不清理现场。
- */
-const VERSION_INIT_LOCK = '.version-store-init.lock';
-/** 沿用 phase 1919 Step B 的 init 等待策略：10_000ms 预算 / 20ms 轮询，不暗增 */
-const VERSION_OPEN_WAIT_MS = 10_000;
-const VERSION_OPEN_POLL_MS = 20;
 
 interface WorkspaceRecord {
   schema: 1;
@@ -226,15 +217,6 @@ function structuredFailure(
   return new VersionStoreError(kind, message, { cause, context });
 }
 
-export interface VersionStoreOptions {
-  /** 版本库根目录绝对路径（必须等于 fs.baseDir，caller 装配责任） */
-  repositoryDir: string;
-  /** 分支工作区 parent 绝对路径（本模块在其内创建 <wsId>/ 工作区） */
-  workspaceParent: string;
-  fs: FileSystem;
-  audit: AuditLog;
-}
-
 function asVersionId(sha: string): VersionId {
   return sha as VersionId;
 }
@@ -293,6 +275,7 @@ class GitVersionStore implements VersionStore {
   private readonly workspaceParent: string;
   private readonly fs: FileSystem;
   private readonly audit: AuditLog;
+  private readonly openMode: VersionStoreOptions['openMode'];
   private readonly execImpl: typeof defaultExec;
   /** fs.realpath('.git') 解析出的物理 git dir；open() 归属验证后设置 */
   private realGitDir = '';
@@ -302,6 +285,7 @@ class GitVersionStore implements VersionStore {
     this.workspaceParent = options.workspaceParent;
     this.fs = options.fs;
     this.audit = options.audit;
+    this.openMode = options.openMode;
     this.execImpl = execute;
   }
 
@@ -325,7 +309,7 @@ class GitVersionStore implements VersionStore {
    * @param raw true 时 stdout 不 trim（blob 等字节内容读取专用）
    */
   private async gitExec(args: string[], opts: GitOptions): Promise<GitResult> {
-    const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: '1' };
+    const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' };
     if (opts.indexFile !== undefined) env.GIT_INDEX_FILE = opts.indexFile;
     let fullArgs = args;
     if (opts.gitDir !== undefined) {
@@ -384,17 +368,10 @@ class GitVersionStore implements VersionStore {
   }
 
   // ========================================================================
-  // open：创建或验证独立 Git 根（幂等；并发安全；绝不清理 .git）
+  // open：中立只读观察 + existing/create-if-absent 明确生命周期
   // ========================================================================
 
   async open(): Promise<void> {
-    if (!path.isAbsolute(this.repositoryDir)) {
-      throw structuredFailure(
-        'invalid_argument',
-        `repositoryDir must be absolute: ${this.repositoryDir}`,
-        failureContext('validate', notApplied()),
-      );
-    }
     if (!path.isAbsolute(this.workspaceParent)) {
       throw structuredFailure(
         'invalid_argument',
@@ -402,279 +379,14 @@ class GitVersionStore implements VersionStore {
         failureContext('validate', notApplied()),
       );
     }
-
-    await this.acquireInitLock();
-
-    // 持锁退出（phase 2084 Step B）：用显式 failed 标记区分「初始化失败」与「成功」，
-    // 不用 undefined 判定——JS 允许 throw undefined。释放失败绝不报成功：初始化与释放
-    // 双失败用 AggregateError 保留两者，主异常不被清理异常替换。
-    let failed = false;
-    let primary: unknown;
-    try {
-      await this.initializeLocked();
-    } catch (error) {
-      // silent: 本 catch 不吞错——主异常暂存于此，持锁退出释放后再原样抛出（双失败时聚合）
-      failed = true;
-      primary = error;
-    }
-    try {
-      await this.fs.delete(VERSION_INIT_LOCK);
-    } catch (releaseError) {
-      const cause = failed
-        ? new AggregateError([primary, releaseError], 'initialization and lock release failed')
-        : releaseError;
-      const error = structuredFailure(
-        'repo_init_failed',
-        'initialization lock release failed; site preserved',
-        failureContext('open', notApplied(), undefined, [formatErr(cause)]),
-        cause,
-      );
-      return this.failAudited(error, 'snapshot_version_init_failed', {
-        dir: this.repositoryDir,
-        kind: error.kind,
-        reason: `initialization lock release failed: ${formatErr(releaseError)}`,
-      }, () => emitVersionStoreInitFailed(this.audit, {
-        dir: this.repositoryDir,
-        kind: 'repo_init_failed',
-        reason: `initialization lock release failed: ${formatErr(releaseError)}`,
-      }));
-    }
-    if (failed) throw primary;
-  }
-
-  /**
-   * 取 `.version-store-init.lock`（唯一初始化锁）：只对 EEXIST 等待，其他错误立即带
-   * cause 抛出；未取得锁的调用绝不 delete（不得清理他人/残留锁）；等待超时只记一条审计。
-   */
-  private async acquireInitLock(): Promise<void> {
-    const deadline = Date.now() + VERSION_OPEN_WAIT_MS;
-    for (;;) {
-      try {
-        await this.fs.writeExclusive(VERSION_INIT_LOCK, String(process.pid));
-        return;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
-          // 文件可能已创建但写入/fsync 失败：所有权未确立 → 保留现场，不接管、不删除
-          throw structuredFailure(
-            'repo_init_failed',
-            `version-store initialization lock acquire failed: ${formatErr(error)}`,
-            failureContext('open', notApplied(), undefined, [formatErr(error)]),
-            error,
-          );
-        }
-        if (Date.now() >= deadline) {
-          const failure = structuredFailure(
-            'repo_init_failed',
-            `timed out waiting for concurrent version-store initialization (lock: ${VERSION_INIT_LOCK}); site preserved`,
-            failureContext('open', notApplied(), undefined, [formatErr(error)]),
-            error,
-          );
-          return this.failAudited(failure, 'snapshot_version_init_failed', {
-            dir: this.repositoryDir,
-            kind: failure.kind,
-            reason: `initialization lock wait timed out after ${VERSION_OPEN_WAIT_MS}ms`,
-          }, () => emitVersionStoreInitFailed(this.audit, {
-            dir: this.repositoryDir,
-            kind: 'repo_init_failed',
-            reason: `initialization lock wait timed out after ${VERSION_OPEN_WAIT_MS}ms (lock: ${VERSION_INIT_LOCK}); site preserved`,
-          }));
-        }
-        await new Promise((resolve) => setTimeout(resolve, VERSION_OPEN_POLL_MS));
-      }
-    }
-  }
-
-  /**
-   * 持锁初始化主体（调用前必须已取得 `.version-store-init.lock`）：.git 初始化 →
-   * 归属/独立根/sha1 验证 → 三项本地配置核验写入 → published create-only CAS → HEAD。
-   * 任何失败都保留现场（不删 .git、不删锁）；异常原样冒泡，由 open 统一释放并保全。
-   */
-  private async initializeLocked(): Promise<void> {
-    // 独立根初始化：.git 不存在才 init（锁内不存在并发 init，故 exists 即事实）。
-    // .git 在场但 probe 不过（损坏现场）→ 不 reinit，落入下方归属验证 loud 拒绝。
-    if (!(await this.fs.exists('.git'))) {
-      const init = await this.gitExec(['init'], {
-        discovery: true,
-        failure: failureContext('open', notApplied()),
-      });
-      if (!init.ok) {
-        // phase 1918: 持久版本库不适用 Snapshot.init 的 tryCleanupGit——现场保留
-        const failure = structuredFailure(
-          'repo_init_failed',
-          `git init failed: ${init.output.slice(0, 300)}`,
-          withEvidence(failureContext('open', notApplied()), gitFailureEvidence(init)),
-          init.cause,
-        );
-        return this.failAudited(failure, 'snapshot_version_init_failed', {
-          dir: this.repositoryDir,
-          kind: failure.kind,
-          reason: init.output,
-        }, () => emitVersionStoreInitFailed(this.audit, {
-          dir: this.repositoryDir,
-          kind: 'repo_init_failed',
-          reason: init.output,
-        }));
-      }
-    }
-
-    // 归属验证：git-dir 必须解析为本目录的 .git（拒绝 .git 指针文件 / 损坏现场）；
-    // discovery 模式仅在 .git 已确认存在后使用，向上发现只会命中本目录。
-    let resolvedGitDir: string;
-    try {
-      resolvedGitDir = await this.fs.realpath('.git');
-    } catch (e) {
-      throw structuredFailure(
-        'repository_incompatible',
-        `realpath(.git) failed: ${formatErr(e)}`,
-        failureContext('open', notApplied(), undefined, [formatErr(e)]),
-        e,
-      );
-    }
-    const gitDirProbe = await this.gitExec(['rev-parse', '--path-format=absolute', '--git-dir'], {
-      discovery: true,
-      failure: failureContext('open', notApplied()),
-    });
-    if (!gitDirProbe.ok) {
-      const failure = structuredFailure(
-        'repository_incompatible',
-        `not a valid git repository: ${gitDirProbe.output.slice(0, 300)}`,
-        withEvidence(failureContext('open', notApplied()), gitFailureEvidence(gitDirProbe)),
-        gitDirProbe.cause,
-      );
-      return this.failAudited(failure, 'snapshot_version_init_failed', {
-        dir: this.repositoryDir,
-        kind: failure.kind,
-        reason: gitDirProbe.output,
-      }, () => emitVersionStoreInitFailed(this.audit, {
-        dir: this.repositoryDir,
-        kind: 'repository_incompatible',
-        reason: gitDirProbe.output,
-      }));
-    }
-    if (gitDirProbe.stdout !== resolvedGitDir) {
-      const failure = structuredFailure(
-        'repository_incompatible',
-        'repository .git does not resolve to the local git dir',
-        failureContext('open', notApplied(), undefined, [`gitDir=${gitDirProbe.stdout}`, `resolvedGitDir=${resolvedGitDir}`]),
-      );
-      return this.failAudited(failure, 'snapshot_version_init_failed', {
-        dir: this.repositoryDir,
-        kind: failure.kind,
-        reason: `git-dir ${gitDirProbe.stdout} != ${resolvedGitDir}`,
-      }, () => emitVersionStoreInitFailed(this.audit, {
-        dir: this.repositoryDir,
-        kind: 'repository_incompatible',
-        reason: `git-dir ${gitDirProbe.stdout} != ${resolvedGitDir}`,
-      }));
-    }
-    // 独立根验证：toplevel 必须就是 repositoryDir（绝不接受向上发现的 agent repo）
-    const topProbe = await this.git(['rev-parse', '--path-format=absolute', '--show-toplevel'], {
-      discovery: true,
-      failure: failureContext('open', notApplied()),
-    });
-    if (topProbe.stdout !== path.dirname(resolvedGitDir)) {
-      const failure = structuredFailure(
-        'repository_incompatible',
-        'repository is not an independent git root',
-        failureContext('open', notApplied(), undefined, [`topLevel=${topProbe.stdout}`]),
-      );
-      return this.failAudited(failure, 'snapshot_version_init_failed', {
-        dir: this.repositoryDir,
-        kind: failure.kind,
-        reason: `toplevel ${topProbe.stdout} != ${path.dirname(resolvedGitDir)}`,
-      }, () => emitVersionStoreInitFailed(this.audit, {
-        dir: this.repositoryDir,
-        kind: 'repository_incompatible',
-        reason: `toplevel ${topProbe.stdout} != ${path.dirname(resolvedGitDir)}`,
-      }));
-    }
-    const format = await this.git(['rev-parse', '--show-object-format'], {
-      discovery: true,
-      failure: failureContext('open', notApplied()),
-    });
-    if (format.stdout !== 'sha1') {
-      throw structuredFailure(
-        'repository_incompatible',
-        `unsupported object format: ${format.stdout}`,
-        failureContext('open', notApplied(), undefined, [`objectFormat=${format.stdout}`]),
-      );
-    }
-    this.realGitDir = resolvedGitDir;
-
-    // 本地身份 + 归属标记（幂等）：先读后写——并发 open 时败者读到胜者写入的
-    // 同值即收敛；写遇 config 锁竞争则重读终值判定（值相同 = 语义幂等，不视为失败）
-    for (const [key, value] of [
-      ['user.name', 'chestnut'],
-      ['user.email', 'chestnut@local'],
-      ['chestnut.versionstore', '1918'],
-    ] as const) {
-      const cur = await this.gitExec(['config', '--get', key], {
-        failure: failureContext('open', notApplied()),
-      });
-      if (cur.ok && cur.stdout === value) continue;
-      const set = await this.gitExec(['config', key, value], {
-        failure: failureContext('open', notApplied()),
-      });
-      if (!set.ok) {
-        const recheck = await this.gitExec(['config', '--get', key], {
-          failure: failureContext('open', unknownCommit()),
-        });
-        if (!(recheck.ok && recheck.stdout === value)) {
-          throw structuredFailure(
-            'repo_init_failed',
-            `git config ${key} failed: ${set.output.slice(0, 300)}`,
-            withEvidence(failureContext('open', notApplied()), gitFailureEvidence(set)),
-            set.cause,
-          );
-        }
-      }
-    }
-
-    // published ref：缺失则建空初始提交；create-only CAS 保证并发 init 只有一方创建，
-    // 败者重读已存在的 ref 视为成功（不清理、不覆盖）
-    const published = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`], {
-      failure: failureContext('open', notApplied()),
-    });
-    if (!published.ok) {
-      const emptyTree = (await this.git(['mktree'], {
-        stdin: '',
-        failure: failureContext('open', notApplied()),
-      })).stdout;
-      const c0 = (
-        await this.git(['commit-tree', emptyTree, '-m', 'version-store init'], {
-          failure: failureContext('open', notApplied()),
-        })
-      ).stdout;
-      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, c0, ZERO_SHA], {
-        failure: failureContext('open', unknownCommit()),
-        successCommit: applied(c0),
-      });
-      if (!cas.ok) {
-        const recheck = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`], {
-          failure: failureContext('open', unknownCommit()),
-        });
-        if (!recheck.ok) {
-          const failure = structuredFailure(
-            'repo_init_failed',
-            `published ref init failed: ${cas.output.slice(0, 300)}`,
-            withEvidence(failureContext('open', unknownCommit()), gitFailureEvidence(cas)),
-            cas.cause,
-          );
-          return this.failAudited(failure, 'snapshot_version_init_failed', {
-            dir: this.repositoryDir,
-            kind: failure.kind,
-            reason: cas.output,
-          }, () => emitVersionStoreInitFailed(this.audit, {
-            dir: this.repositoryDir,
-            kind: 'repo_init_failed',
-            reason: cas.output,
-          }));
-        }
-      }
-    }
-    await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF], {
-      failure: failureContext('open', unknownCommit()),
-    });
+    const opened = await openGitVersionRepository({
+      repositoryDir: this.repositoryDir,
+      workspaceParent: this.workspaceParent,
+      fs: this.fs,
+      audit: this.audit,
+      openMode: this.openMode,
+    }, this.execImpl);
+    this.realGitDir = opened.realGitDir;
   }
 
   // ========================================================================

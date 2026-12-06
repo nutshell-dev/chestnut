@@ -8,6 +8,27 @@
  * summon / 复盘等业务语义。
  */
 
+import type { AuditLog } from '../audit/index.js';
+import type { FileSystem } from '../fs/index.js';
+
+/** Neutral repository facts observed without audit or any write side effect. */
+export type RepositoryInspection =
+  | { kind: 'absent' }
+  | { kind: 'ready'; repositoryId: string }
+  | { kind: 'incomplete'; evidence: readonly string[] }
+  | { kind: 'incompatible'; reason: string; evidence: readonly string[] };
+
+export interface RepositoryInspectionOptions {
+  repositoryDir: string;
+  fs: FileSystem;
+}
+
+export interface VersionStoreOptions extends RepositoryInspectionOptions {
+  workspaceParent: string;
+  audit: AuditLog;
+  openMode: 'existing' | 'create-if-absent';
+}
+
 /**
  * 不透明版本标识。只能由 VersionStore 内部验证过的对象解析产生，
  * 调用方不得自行拼造或假设其编码格式；跨重启可持久保存并按字符串原样回传。

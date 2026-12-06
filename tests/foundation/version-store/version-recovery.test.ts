@@ -53,7 +53,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     const fs = fsOverride ?? new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit, events: ev } = makeAudit();
     if (events) events.events = ev;
-    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, defaultExec);
+    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, defaultExec);
   }
 
   async function beginEdit(store: VersionStore, base: VersionId, opTag: string, files: Record<string, string>): Promise<VersionId> {
@@ -179,7 +179,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     await makeStore();
     const fs = new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit } = makeAudit();
-    const store1 = await createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, lockExec);
+    const store1 = await createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, lockExec);
     const v0 = await store1.readPublished();
     const candidate = await beginEdit(store1, v0, 'stale', { 'skills/a/SKILL.md': 'v1\n' });
     const busy = await store1.publish({ operationId: 'pub-stale', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' });
