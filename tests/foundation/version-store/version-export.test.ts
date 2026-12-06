@@ -4,7 +4,7 @@
  * 真实 Git 验证：
  * - 导出固定版本完整内容（二进制、模式位、目录结构）；后续发布不改变已固定导出
  * - symlink 安全策略：根内相对链接物化；逃逸/绝对链接明确拒绝（symlink_escape）
- * - 缺失/损坏对象不能用 live 内容冒充旧版本（loud git_error）
+ * - 缺失/损坏对象不能用 live 内容冒充旧版本（loud backend_failure）
  * - 读固定 commit 不 checkout 共享根、不写全局 index、不动 published ref
  */
 
@@ -175,7 +175,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本导出（phase 1918 St
     fsSync.rmSync(objPath);
 
     const dest = path.join(tmpDir, 'export-corrupt');
-    await expect(store.exportVersion(v1, 'skills/a', dest)).rejects.toMatchObject({ kind: 'git_error' });
+    await expect(store.exportVersion(v1, 'skills/a', dest)).rejects.toMatchObject({ kind: 'backend_failure' });
     // 不用 live 内容冒充：dest 无 SKILL.md
     expect(fsSync.existsSync(path.join(dest, 'SKILL.md'))).toBe(false);
   });

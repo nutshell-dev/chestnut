@@ -1,26 +1,34 @@
 /**
- * VersionStore 成功 Git 调用的 stderr 诊断观察（模块私有 helper）。
+ * VersionStore Git stderr 诊断观察（模块私有 helper）。
  *
- * 诊断不污染协议解析，也不静默丢弃。审计介质失败时 fallback 到进程 stderr；
- * fallback 自身失败则按终端 best-effort 放弃，绝不覆盖已完成的 Git 结果。
- * 事件只含 dir/stderr（经 audit.message 编码），不写 argv/stdin/env。
+ * 成功数据只消费 stdout；stderr 原文进入审计。审计失败时改用独立诊断 ID
+ * 持久保存原文并 loud 失败，不能覆盖/伪装版本提交事实，也不再静默 fallback。
  */
 
-import { formatErr } from '../node-utils/index.js';
 import type { AuditLog } from '../audit/index.js';
-import { emitVersionStoreBackendDiagnostic } from './audit-emit.js';
+import type { FileSystem } from '../fs/index.js';
+import type { VersionFailureContext } from './version-types.js';
+import {
+  emitVersionStoreAuditChecked,
+  emitVersionStoreBackendDiagnostic,
+} from './audit-emit.js';
+import { VERSION_STORE_AUDIT_EVENTS } from './audit-events.js';
 
-export function observeVersionStoreGitStderr(audit: AuditLog, dir: string, stderr: string | undefined): void {
+export async function observeVersionStoreGitStderr(
+  fs: FileSystem,
+  audit: AuditLog,
+  dir: string,
+  stderr: string | undefined,
+  context: VersionFailureContext,
+): Promise<void> {
   if (!stderr) return;
-  try {
-    emitVersionStoreBackendDiagnostic(audit, { dir, stderr: audit.message(stderr) });
-  } catch (err) {
-    try {
-      process.stderr.write(
-        JSON.stringify({ type: 'directory_version_backend_diagnostic_audit_failed', dir, stderr, error: formatErr(err) }) + '\n',
-      );
-    } catch {
-      // silent: 诊断 fallback 是终端 best-effort 边界，不覆盖 Git 成功值。
-    }
-  }
+  await emitVersionStoreAuditChecked(
+    fs,
+    {
+      event: VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC,
+      detail: { dir, stderr },
+    },
+    context,
+    () => emitVersionStoreBackendDiagnostic(audit, { dir, stderr: audit.message(stderr) }),
+  );
 }

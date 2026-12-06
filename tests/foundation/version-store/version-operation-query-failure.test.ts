@@ -3,10 +3,10 @@
  *
  * 覆盖：
  * ① 发布已生效但本地记录未完成（prepared/无 attempts，twin 窗口）时 git log 非零：
- *    必须抛 git_error，ref/候选/记录不变，绝不写 completed conflict
+ *    必须抛 backend_failure，ref/候选/记录不变，绝不写 completed conflict
  * ② 撤销故障后同 operationId 重放恢复既有 published（twin 胜）
  * ③ git log 成功但未命中（无 twin）正常走路径基准比对（新 operation 可发布）
- * ④ spawn 级故障（无 exitCode）原样传播，不包装为 git_error
+ * ④ spawn 级故障（无 exitCode）包装 backend_failure，保留原 cause 与 unknown 提交事实
  * ⑤ git log 成功但输出非法（无可解析条目）拒绝，不按「未找到」继续
  * 反向三项：
  * R1 真正路径冲突（git log 健康）仍 conflict
@@ -111,7 +111,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     }) as Exec;
   }
 
-  it('①② 发布已生效但记录未完成 + git log 非零 → git_error、零 completed conflict；故障撤销后重放恢复 published', async () => {
+  it('①② 发布已生效但记录未完成 + git log 非零 → backend_failure、零 completed conflict；故障撤销后重放恢复 published', async () => {
     const f = await makeFixture();
     // seed：prefix 首次发布
     const seedBase = f.published() as VersionId;
@@ -139,10 +139,11 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     expect(completedRec.status).toBe('completed');
     fsSync.writeFileSync(recPath, JSON.stringify({ ...completedRec, status: 'prepared', attempts: [], result: undefined }));
 
-    // 重放时 git log 非零 → 必须 git_error；旧行为 fall through 写 completed conflict
+    // 重放时 git log 非零 → 必须 backend_failure；旧行为 fall through 写 completed conflict
     const armed = { value: true };
     await expect(f.publish(logFailExec(armed), twinInput)).rejects.toSatisfy(
-      (e) => e instanceof VersionStoreError && e.kind === 'git_error',
+      (e) => e instanceof VersionStoreError && e.kind === 'backend_failure' &&
+        e.context.stage === 'observe' && e.context.commit.kind === 'unknown',
     );
 
     // 断言事实不变：ref 未动、记录仍 prepared、无 conflict 审计、无 completed 记录
@@ -176,7 +177,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     expect(result.kind).toBe('published');
   });
 
-  it('④ spawn 级故障（无 exitCode）原样传播，不包装为 git_error', async () => {
+  it('④ spawn 级故障（无 exitCode）包装 backend_failure，保留原 cause 与 unknown', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'spawn', { 'skills/c/SKILL.md': 'c1\n' });
@@ -189,13 +190,14 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     await expect(f.publish(spawnFailExec, {
       operationId: 'op-spawn', candidate: edit.candidate, prefix: 'skills/c',
       expectedPathRevision: null, metadata: 'spawn',
-    })).rejects.toBe(spawnErr);
+    })).rejects.toSatisfy((e) => e instanceof VersionStoreError &&
+      e.kind === 'backend_failure' && e.cause === spawnErr && e.context.commit.kind === 'unknown');
     // 记录保持 prepared（查询失败不完成任何方向）
     const rec = JSON.parse(fsSync.readFileSync(publishRecordAbsPath(f.repositoryDir, 'op-spawn'), 'utf8'));
     expect(rec.status).toBe('prepared');
   });
 
-  it('⑤ git log 成功但输出非法 → git_error，不按「未找到」继续', async () => {
+  it('⑤ git log 成功但输出非法 → observation_failed，不按「未找到」继续', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'garbage', { 'skills/d/SKILL.md': 'd1\n' });
@@ -210,7 +212,9 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       operationId: 'op-garbage', candidate: edit.candidate, prefix: 'skills/d',
       expectedPathRevision: null, metadata: 'garbage',
     })).rejects.toSatisfy(
-      (e) => e instanceof VersionStoreError && e.kind === 'git_error',
+      (e) => e instanceof VersionStoreError && e.kind === 'observation_failed' &&
+        e.context.stage === 'observe' && e.context.commit.kind === 'unknown' &&
+        e.context.evidence.some(line => line.includes('not-a-sha')),
     );
     const rec = JSON.parse(fsSync.readFileSync(publishRecordAbsPath(f.repositoryDir, 'op-garbage'), 'utf8'));
     expect(rec.status).toBe('prepared');

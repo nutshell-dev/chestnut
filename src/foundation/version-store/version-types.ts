@@ -101,11 +101,27 @@ export type OperationInspection =
     }
   | { kind: 'unknown'; operationId: string };
 
+/** 版本操作已经提交、明确未提交，或失败窗口内无法核实的唯一事实。 */
+export type CommitFact =
+  | { kind: 'not_applied' }
+  | { kind: 'applied'; version: VersionId }
+  | { kind: 'unknown' };
+
+/** 结构化失败现场：阶段、幂等身份、未截断证据与已知提交事实。 */
+export interface VersionFailureContext {
+  stage: string;
+  operationId?: string;
+  evidence: readonly string[];
+  commit: CommitFact;
+}
+
 export type VersionStoreErrorKind =
   /** 参数契约错误（prefix/version/message/metadata/operationId 校验失败、幂等键输入漂移） */
   | 'invalid_argument'
   /** 仓库归属/形态校验失败（外来 .git、非独立根、非 sha1） */
-  | 'repo_invalid'
+  | 'repository_incompatible'
+  /** 明确打开既有库时仓库缺席（只读观察协议使用） */
+  | 'repository_absent'
   /** git init / 初始提交失败（现场保留，绝不清理 .git） */
   | 'repo_init_failed'
   | 'unknown_workspace'
@@ -122,15 +138,25 @@ export type VersionStoreErrorKind =
   | 'symlink_escape'
   /** export 遇到无法物化的条目（gitlink 等） */
   | 'unsupported_entry'
-  /** 其他 git 失败（非 CAS 语义、非 lock 竞争误判） */
-  | 'git_error';
+  /** 后端执行失败（非 CAS 语义、非 lock 竞争误判） */
+  | 'backend_failure'
+  /** 已发生事实的读取/解析失败；不得伪装成未找到或业务结论 */
+  | 'observation_failed'
+  /** 写入可能已可见但耐久性未确认 */
+  | 'persistence_unconfirmed';
 
 export class VersionStoreError extends Error {
   readonly kind: VersionStoreErrorKind;
+  readonly context: VersionFailureContext;
 
-  constructor(kind: VersionStoreErrorKind, message: string, options?: { cause?: unknown }) {
-    super(message, options);
+  constructor(
+    kind: VersionStoreErrorKind,
+    message: string,
+    options: { cause?: unknown; context: VersionFailureContext },
+  ) {
+    super(message, { cause: options.cause });
     this.name = 'VersionStoreError';
     this.kind = kind;
+    this.context = options.context;
   }
 }

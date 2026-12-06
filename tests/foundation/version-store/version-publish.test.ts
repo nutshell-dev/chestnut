@@ -17,7 +17,7 @@ import { createRequire } from 'node:module';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
-import type { PublishResult, VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
+import { VersionStoreError, type PublishResult, type VersionId, type VersionStore } from '../../../src/foundation/version-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import {
@@ -318,7 +318,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
           try { await store.history('skills/a'); }
           catch (caught) { converted = caught; }
           expect(converted).not.toBe(raw);
-          expect(converted).toMatchObject({ kind: 'git_error' });
+          expect(converted).toMatchObject({ kind: 'backend_failure' });
         }, {
           startExec(file, args, execOptions) {
             if (armed && args.includes('log')) {
@@ -430,7 +430,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
       const error = await captureError(runPublishCase(context, resource, async owned => {
         await runManagedRace(owned, { beforeBBarrier() { throw primary; } });
       }));
-      expect(error).toBe(primary);
+      expect(error).toBeInstanceOf(VersionStoreError);
+      expect((error as VersionStoreError).cause).toBe(primary);
       expect(fsSync.existsSync(resource.dir)).toBe(true);
       expect(retentionRecords(runRoot).some(event => event.code === 'test_failed')).toBe(true);
     });
@@ -453,8 +454,11 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
           });
         }));
         const causes = error instanceof AggregateError ? error.errors : [error];
-        expect(causes[0]).toBe(primary);
-        if (error instanceof AggregateError) expect(error.cause).toBe(primary);
+        const firstCause = causes[0] instanceof VersionStoreError ? causes[0].cause : causes[0];
+        expect(firstCause).toBe(primary);
+        if (error instanceof AggregateError) {
+          expect(error.cause instanceof VersionStoreError ? error.cause.cause : error.cause).toBe(primary);
+        }
         const tasks = retainedTasks(runRoot, resource.retention.id);
         expect(tasks.filter(task => task.status === 'pending')).toEqual([]);
         expect(['fulfilled', 'rejected']).toContain(tasks.find(task => task.actor === 'B')?.status);
@@ -488,10 +492,13 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         });
       }));
       expect(error).toBeInstanceOf(AggregateError);
-      expect((error as AggregateError).errors).toContain(primary);
-      expect((error as AggregateError).errors).toContain(secondary);
-      expect((error as AggregateError).errors[0]).toBe(primary);
-      expect((error as AggregateError).cause).toBe(primary);
+      const causes = (error as AggregateError).errors.map((cause: unknown) =>
+        cause instanceof VersionStoreError ? cause.cause : cause);
+      expect(causes).toContain(primary);
+      expect(causes).toContain(secondary);
+      expect(causes[0]).toBe(primary);
+      const aggregateCause = (error as AggregateError).cause;
+      expect(aggregateCause instanceof VersionStoreError ? aggregateCause.cause : aggregateCause).toBe(primary);
       const tasks = retainedTasks(runRoot, resource.retention.id);
       expect(tasks.filter(task => task.status === 'pending')).toEqual([]);
       expect(tasks.find(task => task.actor === 'B')?.status).toBe('rejected');

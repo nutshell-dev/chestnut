@@ -1,5 +1,140 @@
 import type { AuditLog } from '../audit/index.js';
+import type { FileSystem } from '../fs/index.js';
+import { formatErr, newUuid } from '../node-utils/index.js';
 import { VERSION_STORE_AUDIT_EVENTS } from './audit-events.js';
+import {
+  VersionStoreError,
+  type VersionFailureContext,
+} from './version-types.js';
+
+const DIAGNOSTICS_DIR = '.git/version-store/diagnostics';
+
+export interface VersionStoreAuditDiagnostic {
+  event: string;
+  /** 原始诊断输入；不得只保留 audit.message 的截断投影。 */
+  detail: unknown;
+}
+
+interface ErrorDiagnostic {
+  name?: string;
+  message: string;
+  stack?: string;
+  kind?: unknown;
+  context?: unknown;
+  cause?: string;
+  code?: unknown;
+  exitCode?: unknown;
+  signal?: unknown;
+  killed?: unknown;
+  termination?: unknown;
+  stdout?: unknown;
+  stderr?: unknown;
+  output?: unknown;
+}
+
+function serializeError(error: unknown): ErrorDiagnostic | string | null {
+  if (error === undefined) return null;
+  if (!(error instanceof Error) && (typeof error !== 'object' || error === null)) return formatErr(error);
+  const e = error as Error & Record<string, unknown>;
+  return {
+    name: e.name,
+    message: e.message,
+    stack: e.stack,
+    kind: e.kind,
+    context: e.context,
+    cause: e.cause === undefined ? undefined : formatErr(e.cause),
+    code: e.code,
+    exitCode: e.exitCode,
+    signal: e.signal,
+    killed: e.killed,
+    termination: e.termination,
+    stdout: e.stdout,
+    stderr: e.stderr,
+    output: e.output,
+  };
+}
+
+/**
+ * 审计介质失败时把原始事件、业务错误、提交事实和审计错误写入独立诊断。
+ * 返回给调用方的错误始终保留审计原因；诊断介质也失败时以 AggregateError
+ * 同时保留业务、审计、磁盘原因。非 durable 回执绝不视为已保全。
+ */
+export async function createVersionStoreAuditFailure(
+  fs: FileSystem,
+  diagnostic: VersionStoreAuditDiagnostic,
+  context: VersionFailureContext,
+  auditError: unknown,
+  businessError?: unknown,
+): Promise<VersionStoreError> {
+  const diagnosticId = newUuid();
+  const rel = `${DIAGNOSTICS_DIR}/${diagnosticId}.json`;
+  let diskError: unknown;
+  let receiptKind = 'durable';
+  try {
+    const body = JSON.stringify({
+      schema: 1,
+      diagnosticId,
+      event: diagnostic.event,
+      diagnostic: diagnostic.detail,
+      originalStage: context.stage,
+      operationId: context.operationId,
+      commit: context.commit,
+      businessError: serializeError(businessError),
+      auditError: serializeError(auditError),
+    }, null, 2);
+    await fs.ensureDir(DIAGNOSTICS_DIR);
+    const receipt = await fs.writeAtomic(rel, body);
+    receiptKind = receipt.kind;
+    if (receipt.kind !== 'durable') diskError = receipt.error;
+  } catch (error) {
+    // silent: 磁盘原因暂存，并与业务/审计原因经下方 AggregateError 结构化抛出。
+    receiptKind = 'write_failed';
+    diskError = error;
+  }
+
+  const reasons = [
+    ...(businessError === undefined ? [] : [businessError]),
+    auditError,
+    ...(diskError === undefined ? [] : [diskError]),
+  ];
+  const cause = reasons.length === 1
+    ? reasons[0]
+    : new AggregateError(reasons, 'version-store business/audit/diagnostic preservation failure');
+  return new VersionStoreError(
+    diskError === undefined ? 'backend_failure' : 'persistence_unconfirmed',
+    `version-store audit failed; diagnostic ${diagnosticId} ${receiptKind}`,
+    {
+      cause,
+      context: {
+        stage: 'audit',
+        operationId: context.operationId,
+        evidence: [
+          ...context.evidence,
+          `originalStage=${context.stage}`,
+          `diagnosticId=${diagnosticId}`,
+          `diagnosticPath=${rel}`,
+          `diagnosticReceipt=${receiptKind}`,
+        ],
+        commit: context.commit,
+      },
+    },
+  );
+}
+
+/** 所有 VersionStore 审计出口的检查边界；审计失败不得被成功结果静默吞掉。 */
+export async function emitVersionStoreAuditChecked(
+  fs: FileSystem,
+  diagnostic: VersionStoreAuditDiagnostic,
+  context: VersionFailureContext,
+  write: () => void,
+  businessError?: unknown,
+): Promise<void> {
+  try {
+    write();
+  } catch (auditError) {
+    throw await createVersionStoreAuditFailure(fs, diagnostic, context, auditError, businessError);
+  }
+}
 
 // === BACKEND_DIAGNOSTIC ===
 // 成功 Git 调用的诊断（仅 dir/stderr；不写 argv/stdin/env）。

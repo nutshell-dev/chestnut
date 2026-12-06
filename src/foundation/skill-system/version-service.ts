@@ -936,7 +936,7 @@ export class SkillVersionService implements SkillVersions {
           `candidate=${record.candidate}`,
           `reason=${reason}`,
         );
-        throw new SkillVersionError('invalid_argument', `${reason} (candidate ${record.candidate} retained)`);
+        throw new SkillVersionError('invalid_argument', `${reason} (candidate ${record.candidate} retained)`, { cause: e });
       }
       throw e;
     }

@@ -108,7 +108,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     expect(git(repositoryDir, 'rev-parse', '--verify', 'refs/version/published')).toBeTruthy();
   });
 
-  it('反向：init 失败（损坏 .git 现场）抛 repo_invalid 且绝不清理 .git', async () => {
+  it('反向：init 失败（损坏 .git 现场）抛 repository_incompatible 且绝不清理 .git', async () => {
     const repositoryDir = path.join(tmpDir, 'repo');
     fsSync.mkdirSync(path.join(repositoryDir, '.git'), { recursive: true });
     fsSync.writeFileSync(path.join(repositoryDir, '.git', ' garbage'), 'junk');
@@ -122,7 +122,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       audit,
     }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
-    expect((err as VersionStoreError).kind).toBe('repo_invalid');
+    expect((err as VersionStoreError).kind).toBe('repository_incompatible');
     // 现场保留：.git 未被清理
     expect(fsSync.existsSync(path.join(repositoryDir, '.git'))).toBe(true);
   });
@@ -257,7 +257,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'a\n');
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-fail', message: 'm' }))
-      .rejects.toMatchObject({ kind: 'git_error' });
+      .rejects.toMatchObject({ kind: 'backend_failure' });
     // 库完好、published 不动、无成功记录
     expect(git(repositoryDir, 'rev-parse', 'refs/version/published')).toBe(published);
     expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(published);
@@ -330,7 +330,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v1\n');
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-cas', message: 'm' }))
-      .rejects.toMatchObject({ kind: 'git_error' });
+      .rejects.toMatchObject({ kind: 'backend_failure' });
     // 候选已持久：确定性 attempt ref 可达，分支尖未推进
     const attemptRefs = git(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/')
       .split('\n').filter(Boolean);

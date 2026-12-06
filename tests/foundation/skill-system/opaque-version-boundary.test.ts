@@ -76,7 +76,9 @@ class OpaqueVersionFixture {
         this.exported.push({ version, prefix, destination });
         if (this.exportFailure !== null) throw this.exportFailure;
         if (version !== FIXED_VERSION || prefix !== 'alpha' || this.fixedContent === null) {
-          throw new VersionStoreError('not_found', `fixture has no ${prefix} at ${version}`);
+          throw new VersionStoreError('not_found', `fixture has no ${prefix} at ${version}`, {
+            context: { stage: 'export', evidence: [], commit: { kind: 'not_applied' } },
+          });
         }
         fsSync.mkdirSync(destination, { recursive: true });
         fsSync.writeFileSync(path.join(destination, 'SKILL.md'), this.fixedContent);
@@ -168,7 +170,9 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
     await expect(svc2.exportSkillVersion({ name: 'alpha', version: '', destination }))
       .rejects.toMatchObject({ kind: 'invalid_argument', message: 'version must be a non-empty string' });
 
-    const failure = new VersionStoreError('not_found', 'injected missing opaque version');
+    const failure = new VersionStoreError('not_found', 'injected missing opaque version', {
+      context: { stage: 'export', evidence: [], commit: { kind: 'not_applied' } },
+    });
     fixture.exportFailure = failure;
     const error = await svc2.exportSkillVersion({ name: 'alpha', version: FIXED_VERSION, destination })
       .catch((e: unknown) => e);

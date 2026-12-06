@@ -34,10 +34,12 @@ import {
   emitVersionStoreSaved,
   emitVersionStoreSaveFailed,
   emitVersionStoreWorkspaceBegan,
+  emitVersionStoreAuditChecked,
 } from './audit-emit.js';
 import { observeVersionStoreGitStderr } from './git-diagnostics.js';
 import {
   VersionStoreError,
+  type CommitFact,
   type EditWorkspace,
   type OperationId,
   type OperationInspection,
@@ -46,10 +48,12 @@ import {
   type VersionHistoryEntry,
   type VersionId,
   type VersionStore,
+  type VersionStoreErrorKind,
+  type VersionFailureContext,
 } from './version-types.js';
 
 // Node.js child_process / exec 抛错时未声明的 dynamic property（同 snapshot.ts 形态）
-type NodeExecError = Error & Partial<ProcessExecError>;
+type NodeExecError = Error & Partial<ProcessExecError> & { stdout?: string };
 
 const PUBLISHED_REF = 'refs/version/published';
 const WORKSPACE_REF_PREFIX = 'refs/version/workspaces/';
@@ -134,9 +138,93 @@ interface PublishRecord {
   result?: PublishRecordResult;
 }
 
+interface GitFailure {
+  ok: false;
+  exitCode: number;
+  output: string;
+  stdout?: string;
+  stderr?: string;
+  cause: unknown;
+}
+
 type GitResult =
   | { ok: true; stdout: string; stderr: string }
-  | { ok: false; exitCode: number; output: string };
+  | GitFailure;
+
+type GitOptions = {
+  cwd?: string;
+  gitDir?: string;
+  discovery?: boolean;
+  indexFile?: string;
+  stdin?: string;
+  raw?: boolean;
+  /** 失败/诊断调用的逐点事实，不做统一默认值。 */
+  failure: VersionFailureContext;
+  /** 成功命令本身已确认提交时，成功 stderr 审计失败也必须携带该事实。 */
+  successCommit?: CommitFact;
+};
+
+function notApplied(): CommitFact {
+  return { kind: 'not_applied' };
+}
+
+function unknownCommit(): CommitFact {
+  return { kind: 'unknown' };
+}
+
+function applied(version: string): CommitFact {
+  return { kind: 'applied', version: asVersionId(version) };
+}
+
+function failureContext(
+  stage: string,
+  commit: CommitFact,
+  operationId?: string,
+  evidence: readonly string[] = [],
+): VersionFailureContext {
+  return { stage, operationId, evidence, commit };
+}
+
+function processEvidence(error: NodeExecError): string[] {
+  return [
+    `exitCode=${String(error.exitCode)}`,
+    `signal=${String(error.signal)}`,
+    `killed=${String(error.killed)}`,
+    `termination=${error.termination === undefined ? 'undefined' : JSON.stringify(error.termination)}`,
+    `stdout=${error.stdout === undefined ? '<unavailable>' : error.stdout}`,
+    `stderr=${error.stderr === undefined ? '<unavailable>' : error.stderr}`,
+    `output=${error.output ?? '<unavailable>'}`,
+  ];
+}
+
+function gitFailureEvidence(error: GitFailure): string[] {
+  return [
+    `exitCode=${error.exitCode}`,
+    `stdout=${error.stdout === undefined ? '<unavailable>' : error.stdout}`,
+    `stderr=${error.stderr === undefined ? '<unavailable>' : error.stderr}`,
+    `output=${error.output}`,
+  ];
+}
+
+function withEvidence(context: VersionFailureContext, evidence: readonly string[]): VersionFailureContext {
+  return { ...context, evidence: [...context.evidence, ...evidence] };
+}
+
+function gitBackendFailure(message: string, result: GitFailure, context: VersionFailureContext): VersionStoreError {
+  return new VersionStoreError('backend_failure', message, {
+    cause: result.cause,
+    context: withEvidence(context, gitFailureEvidence(result)),
+  });
+}
+
+function structuredFailure(
+  kind: VersionStoreErrorKind,
+  message: string,
+  context: VersionFailureContext,
+  cause?: unknown,
+): VersionStoreError {
+  return new VersionStoreError(kind, message, { cause, context });
+}
 
 export interface VersionStoreOptions {
   /** 版本库根目录绝对路径（必须等于 fs.baseDir，caller 装配责任） */
@@ -153,7 +241,11 @@ function asVersionId(sha: string): VersionId {
 
 function validateOperationId(operationId: string): void {
   if (typeof operationId !== 'string' || operationId.length === 0) {
-    throw new VersionStoreError('invalid_argument', 'operationId must be a non-empty string');
+    throw structuredFailure(
+      'invalid_argument',
+      'operationId must be a non-empty string',
+      failureContext('validate', notApplied()),
+    );
   }
 }
 
@@ -164,17 +256,33 @@ function validateOperationId(operationId: string): void {
  */
 function validatePrefix(prefix: string): string {
   if (typeof prefix !== 'string' || prefix.length === 0) {
-    throw new VersionStoreError('invalid_argument', 'prefix must be a non-empty relative subdirectory path');
+    throw structuredFailure(
+      'invalid_argument',
+      'prefix must be a non-empty relative subdirectory path',
+      failureContext('validate', notApplied()),
+    );
   }
   if (/[\0\\:*?[\]]/.test(prefix)) {
-    throw new VersionStoreError('invalid_argument', `prefix contains forbidden character: ${prefix}`);
+    throw structuredFailure(
+      'invalid_argument',
+      `prefix contains forbidden character: ${prefix}`,
+      failureContext('validate', notApplied()),
+    );
   }
   if (prefix.startsWith('/') || prefix.endsWith('/')) {
-    throw new VersionStoreError('invalid_argument', `prefix must not start/end with '/': ${prefix}`);
+    throw structuredFailure(
+      'invalid_argument',
+      `prefix must not start/end with '/': ${prefix}`,
+      failureContext('validate', notApplied()),
+    );
   }
   for (const seg of prefix.split('/')) {
     if (seg === '' || seg === '.' || seg === '..') {
-      throw new VersionStoreError('invalid_argument', `prefix has invalid segment: ${prefix}`);
+      throw structuredFailure(
+        'invalid_argument',
+        `prefix has invalid segment: ${prefix}`,
+        failureContext('validate', notApplied()),
+      );
     }
   }
   return prefix;
@@ -197,6 +305,16 @@ class GitVersionStore implements VersionStore {
     this.execImpl = execute;
   }
 
+  private async failAudited(
+    error: VersionStoreError,
+    event: string,
+    detail: unknown,
+    write: () => void,
+  ): Promise<never> {
+    await emitVersionStoreAuditChecked(this.fs, { event, detail }, error.context, write, error);
+    throw error;
+  }
+
   // ========================================================================
   // git 执行（argv 调用，绝不拼 shell；env 白名单 GIT_CONFIG_NOSYSTEM 防全局配置干扰）
   // ========================================================================
@@ -206,47 +324,60 @@ class GitVersionStore implements VersionStore {
    *                  调用前必须已确认目标目录自身持有 .git，不会向上发现外来 repo）
    * @param raw true 时 stdout 不 trim（blob 等字节内容读取专用）
    */
-  private async gitExec(
-    args: string[],
-    opts?: { cwd?: string; gitDir?: string; discovery?: boolean; indexFile?: string; stdin?: string; raw?: boolean },
-  ): Promise<GitResult> {
+  private async gitExec(args: string[], opts: GitOptions): Promise<GitResult> {
     const env: Record<string, string> = { GIT_CONFIG_NOSYSTEM: '1' };
-    if (opts?.indexFile !== undefined) env.GIT_INDEX_FILE = opts.indexFile;
+    if (opts.indexFile !== undefined) env.GIT_INDEX_FILE = opts.indexFile;
     let fullArgs = args;
-    if (opts?.gitDir !== undefined) {
+    if (opts.gitDir !== undefined) {
       fullArgs = ['--git-dir', opts.gitDir, ...args];
-    } else if (!opts?.discovery && this.realGitDir) {
+    } else if (!opts.discovery && this.realGitDir) {
       fullArgs = ['--git-dir', this.realGitDir, ...args];
     }
     try {
       const r = await this.execImpl('git', fullArgs, {
-        cwd: opts?.cwd ?? this.repositoryDir,
+        cwd: opts.cwd ?? this.repositoryDir,
         env,
-        stdin: opts?.stdin,
+        stdin: opts.stdin,
       });
-      // phase 1935 Step C: 成功数据仅取纯 stdout（combined output 混入 stderr 诊断，
-      // 禁止 stdout ?? output 降级）；成功 stderr 统一观察一次。raw 保持不 trim。
-      observeVersionStoreGitStderr(this.audit, this.repositoryDir, r.stderr);
-      return { ok: true, stdout: opts?.raw ? r.stdout : r.stdout.trim(), stderr: r.stderr?.trim() ?? '' };
+      // 成功数据仅取纯 stdout；stderr 原文独立观察，审计失败也不伪装提交事实。
+      await observeVersionStoreGitStderr(this.fs, this.audit, this.repositoryDir, r.stderr, {
+        ...opts.failure,
+        commit: opts.successCommit ?? opts.failure.commit,
+      });
+      return { ok: true, stdout: opts.raw ? r.stdout : r.stdout.trim(), stderr: r.stderr?.trim() ?? '' };
     } catch (e) {
+      if (e instanceof VersionStoreError) throw e;
       const ne = e as NodeExecError;
-      if (typeof ne.exitCode === 'number') {
-        return { ok: false, exitCode: ne.exitCode, output: ne.output ?? ne.message };
+      const hasSignal = typeof ne.signal === 'string' && ne.signal.length > 0;
+      const executionUnknown = hasSignal || ne.killed === true || ne.maxBufferExceeded === true ||
+        ne.termination !== undefined;
+      // signal/timeout/spawn 必须先于普通 exitCode 判定；signal+exitCode 不是 CAS 竞争。
+      if (executionUnknown || typeof ne.exitCode !== 'number') {
+        throw structuredFailure(
+          'backend_failure',
+          `git ${args[0]} execution outcome unknown: ${ne.message.slice(0, 300)}`,
+          withEvidence(opts.failure, processEvidence(ne)),
+          e,
+        );
       }
-      // spawn 失败 / 信号终止 / 超时：不可预期，原样冒泡
-      throw e;
+      return {
+        ok: false,
+        exitCode: ne.exitCode,
+        output: ne.output ?? ne.message,
+        stdout: ne.stdout,
+        stderr: ne.stderr,
+        cause: e,
+      };
     }
   }
 
-  private async git(
-    args: string[],
-    opts?: { cwd?: string; gitDir?: string; discovery?: boolean; indexFile?: string; stdin?: string; raw?: boolean },
-  ): Promise<{ stdout: string; stderr: string }> {
+  private async git(args: string[], opts: GitOptions): Promise<{ stdout: string; stderr: string }> {
     const r = await this.gitExec(args, opts);
     if (!r.ok) {
-      throw new VersionStoreError(
-        'git_error',
+      throw gitBackendFailure(
         `git ${args[0]} failed (exit ${r.exitCode}): ${r.output.slice(0, 300)}`,
+        r,
+        opts.failure,
       );
     }
     return { stdout: r.stdout, stderr: r.stderr };
@@ -258,10 +389,18 @@ class GitVersionStore implements VersionStore {
 
   async open(): Promise<void> {
     if (!path.isAbsolute(this.repositoryDir)) {
-      throw new VersionStoreError('invalid_argument', `repositoryDir must be absolute: ${this.repositoryDir}`);
+      throw structuredFailure(
+        'invalid_argument',
+        `repositoryDir must be absolute: ${this.repositoryDir}`,
+        failureContext('validate', notApplied()),
+      );
     }
     if (!path.isAbsolute(this.workspaceParent)) {
-      throw new VersionStoreError('invalid_argument', `workspaceParent must be absolute: ${this.workspaceParent}`);
+      throw structuredFailure(
+        'invalid_argument',
+        `workspaceParent must be absolute: ${this.workspaceParent}`,
+        failureContext('validate', notApplied()),
+      );
     }
 
     await this.acquireInitLock();
@@ -284,12 +423,21 @@ class GitVersionStore implements VersionStore {
       const cause = failed
         ? new AggregateError([primary, releaseError], 'initialization and lock release failed')
         : releaseError;
-      emitVersionStoreInitFailed(this.audit, {
+      const error = structuredFailure(
+        'repo_init_failed',
+        'initialization lock release failed; site preserved',
+        failureContext('open', notApplied(), undefined, [formatErr(cause)]),
+        cause,
+      );
+      return this.failAudited(error, 'snapshot_version_init_failed', {
+        dir: this.repositoryDir,
+        kind: error.kind,
+        reason: `initialization lock release failed: ${formatErr(releaseError)}`,
+      }, () => emitVersionStoreInitFailed(this.audit, {
         dir: this.repositoryDir,
         kind: 'repo_init_failed',
         reason: `initialization lock release failed: ${formatErr(releaseError)}`,
-      });
-      throw new VersionStoreError('repo_init_failed', 'initialization lock release failed; site preserved', { cause });
+      }));
     }
     if (failed) throw primary;
   }
@@ -307,23 +455,29 @@ class GitVersionStore implements VersionStore {
       } catch (error) {
         if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') {
           // 文件可能已创建但写入/fsync 失败：所有权未确立 → 保留现场，不接管、不删除
-          throw new VersionStoreError(
+          throw structuredFailure(
             'repo_init_failed',
             `version-store initialization lock acquire failed: ${formatErr(error)}`,
-            { cause: error },
+            failureContext('open', notApplied(), undefined, [formatErr(error)]),
+            error,
           );
         }
         if (Date.now() >= deadline) {
-          emitVersionStoreInitFailed(this.audit, {
+          const failure = structuredFailure(
+            'repo_init_failed',
+            `timed out waiting for concurrent version-store initialization (lock: ${VERSION_INIT_LOCK}); site preserved`,
+            failureContext('open', notApplied(), undefined, [formatErr(error)]),
+            error,
+          );
+          return this.failAudited(failure, 'snapshot_version_init_failed', {
+            dir: this.repositoryDir,
+            kind: failure.kind,
+            reason: `initialization lock wait timed out after ${VERSION_OPEN_WAIT_MS}ms`,
+          }, () => emitVersionStoreInitFailed(this.audit, {
             dir: this.repositoryDir,
             kind: 'repo_init_failed',
             reason: `initialization lock wait timed out after ${VERSION_OPEN_WAIT_MS}ms (lock: ${VERSION_INIT_LOCK}); site preserved`,
-          });
-          throw new VersionStoreError(
-            'repo_init_failed',
-            `timed out waiting for concurrent version-store initialization (lock: ${VERSION_INIT_LOCK}); site preserved`,
-            { cause: error },
-          );
+          }));
         }
         await new Promise((resolve) => setTimeout(resolve, VERSION_OPEN_POLL_MS));
       }
@@ -339,15 +493,27 @@ class GitVersionStore implements VersionStore {
     // 独立根初始化：.git 不存在才 init（锁内不存在并发 init，故 exists 即事实）。
     // .git 在场但 probe 不过（损坏现场）→ 不 reinit，落入下方归属验证 loud 拒绝。
     if (!(await this.fs.exists('.git'))) {
-      const init = await this.gitExec(['init'], { discovery: true });
+      const init = await this.gitExec(['init'], {
+        discovery: true,
+        failure: failureContext('open', notApplied()),
+      });
       if (!init.ok) {
-        emitVersionStoreInitFailed(this.audit, {
+        // phase 1918: 持久版本库不适用 Snapshot.init 的 tryCleanupGit——现场保留
+        const failure = structuredFailure(
+          'repo_init_failed',
+          `git init failed: ${init.output.slice(0, 300)}`,
+          withEvidence(failureContext('open', notApplied()), gitFailureEvidence(init)),
+          init.cause,
+        );
+        return this.failAudited(failure, 'snapshot_version_init_failed', {
+          dir: this.repositoryDir,
+          kind: failure.kind,
+          reason: init.output,
+        }, () => emitVersionStoreInitFailed(this.audit, {
           dir: this.repositoryDir,
           kind: 'repo_init_failed',
           reason: init.output,
-        });
-        // phase 1918: 持久版本库不适用 Snapshot.init 的 tryCleanupGit——现场保留
-        throw new VersionStoreError('repo_init_failed', `git init failed: ${init.output.slice(0, 300)}`);
+        }));
       }
     }
 
@@ -357,38 +523,81 @@ class GitVersionStore implements VersionStore {
     try {
       resolvedGitDir = await this.fs.realpath('.git');
     } catch (e) {
-      throw new VersionStoreError('repo_invalid', `realpath(.git) failed: ${formatErr(e)}`, { cause: e });
+      throw structuredFailure(
+        'repository_incompatible',
+        `realpath(.git) failed: ${formatErr(e)}`,
+        failureContext('open', notApplied(), undefined, [formatErr(e)]),
+        e,
+      );
     }
-    const gitDirProbe = await this.gitExec(['rev-parse', '--path-format=absolute', '--git-dir'], { discovery: true });
+    const gitDirProbe = await this.gitExec(['rev-parse', '--path-format=absolute', '--git-dir'], {
+      discovery: true,
+      failure: failureContext('open', notApplied()),
+    });
     if (!gitDirProbe.ok) {
-      emitVersionStoreInitFailed(this.audit, {
+      const failure = structuredFailure(
+        'repository_incompatible',
+        `not a valid git repository: ${gitDirProbe.output.slice(0, 300)}`,
+        withEvidence(failureContext('open', notApplied()), gitFailureEvidence(gitDirProbe)),
+        gitDirProbe.cause,
+      );
+      return this.failAudited(failure, 'snapshot_version_init_failed', {
         dir: this.repositoryDir,
-        kind: 'repo_invalid',
+        kind: failure.kind,
         reason: gitDirProbe.output,
-      });
-      throw new VersionStoreError('repo_invalid', `not a valid git repository: ${gitDirProbe.output.slice(0, 300)}`);
+      }, () => emitVersionStoreInitFailed(this.audit, {
+        dir: this.repositoryDir,
+        kind: 'repository_incompatible',
+        reason: gitDirProbe.output,
+      }));
     }
     if (gitDirProbe.stdout !== resolvedGitDir) {
-      emitVersionStoreInitFailed(this.audit, {
+      const failure = structuredFailure(
+        'repository_incompatible',
+        'repository .git does not resolve to the local git dir',
+        failureContext('open', notApplied(), undefined, [`gitDir=${gitDirProbe.stdout}`, `resolvedGitDir=${resolvedGitDir}`]),
+      );
+      return this.failAudited(failure, 'snapshot_version_init_failed', {
         dir: this.repositoryDir,
-        kind: 'repo_invalid',
+        kind: failure.kind,
         reason: `git-dir ${gitDirProbe.stdout} != ${resolvedGitDir}`,
-      });
-      throw new VersionStoreError('repo_invalid', 'repository .git does not resolve to the local git dir');
+      }, () => emitVersionStoreInitFailed(this.audit, {
+        dir: this.repositoryDir,
+        kind: 'repository_incompatible',
+        reason: `git-dir ${gitDirProbe.stdout} != ${resolvedGitDir}`,
+      }));
     }
     // 独立根验证：toplevel 必须就是 repositoryDir（绝不接受向上发现的 agent repo）
-    const topProbe = await this.git(['rev-parse', '--path-format=absolute', '--show-toplevel'], { discovery: true });
+    const topProbe = await this.git(['rev-parse', '--path-format=absolute', '--show-toplevel'], {
+      discovery: true,
+      failure: failureContext('open', notApplied()),
+    });
     if (topProbe.stdout !== path.dirname(resolvedGitDir)) {
-      emitVersionStoreInitFailed(this.audit, {
+      const failure = structuredFailure(
+        'repository_incompatible',
+        'repository is not an independent git root',
+        failureContext('open', notApplied(), undefined, [`topLevel=${topProbe.stdout}`]),
+      );
+      return this.failAudited(failure, 'snapshot_version_init_failed', {
         dir: this.repositoryDir,
-        kind: 'repo_invalid',
+        kind: failure.kind,
         reason: `toplevel ${topProbe.stdout} != ${path.dirname(resolvedGitDir)}`,
-      });
-      throw new VersionStoreError('repo_invalid', 'repository is not an independent git root');
+      }, () => emitVersionStoreInitFailed(this.audit, {
+        dir: this.repositoryDir,
+        kind: 'repository_incompatible',
+        reason: `toplevel ${topProbe.stdout} != ${path.dirname(resolvedGitDir)}`,
+      }));
     }
-    const format = await this.git(['rev-parse', '--show-object-format'], { discovery: true });
+    const format = await this.git(['rev-parse', '--show-object-format'], {
+      discovery: true,
+      failure: failureContext('open', notApplied()),
+    });
     if (format.stdout !== 'sha1') {
-      throw new VersionStoreError('repo_invalid', `unsupported object format: ${format.stdout}`);
+      throw structuredFailure(
+        'repository_incompatible',
+        `unsupported object format: ${format.stdout}`,
+        failureContext('open', notApplied(), undefined, [`objectFormat=${format.stdout}`]),
+      );
     }
     this.realGitDir = resolvedGitDir;
 
@@ -399,63 +608,125 @@ class GitVersionStore implements VersionStore {
       ['user.email', 'chestnut@local'],
       ['chestnut.versionstore', '1918'],
     ] as const) {
-      const cur = await this.gitExec(['config', '--get', key]);
+      const cur = await this.gitExec(['config', '--get', key], {
+        failure: failureContext('open', notApplied()),
+      });
       if (cur.ok && cur.stdout === value) continue;
-      const set = await this.gitExec(['config', key, value]);
+      const set = await this.gitExec(['config', key, value], {
+        failure: failureContext('open', notApplied()),
+      });
       if (!set.ok) {
-        const recheck = await this.gitExec(['config', '--get', key]);
+        const recheck = await this.gitExec(['config', '--get', key], {
+          failure: failureContext('open', unknownCommit()),
+        });
         if (!(recheck.ok && recheck.stdout === value)) {
-          throw new VersionStoreError('repo_init_failed', `git config ${key} failed: ${set.output.slice(0, 300)}`);
+          throw structuredFailure(
+            'repo_init_failed',
+            `git config ${key} failed: ${set.output.slice(0, 300)}`,
+            withEvidence(failureContext('open', notApplied()), gitFailureEvidence(set)),
+            set.cause,
+          );
         }
       }
     }
 
     // published ref：缺失则建空初始提交；create-only CAS 保证并发 init 只有一方创建，
     // 败者重读已存在的 ref 视为成功（不清理、不覆盖）
-    const published = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`]);
+    const published = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`], {
+      failure: failureContext('open', notApplied()),
+    });
     if (!published.ok) {
-      const emptyTree = (await this.git(['mktree'], { stdin: '' })).stdout;
+      const emptyTree = (await this.git(['mktree'], {
+        stdin: '',
+        failure: failureContext('open', notApplied()),
+      })).stdout;
       const c0 = (
-        await this.git(['commit-tree', emptyTree, '-m', 'version-store init'])
+        await this.git(['commit-tree', emptyTree, '-m', 'version-store init'], {
+          failure: failureContext('open', notApplied()),
+        })
       ).stdout;
-      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, c0, ZERO_SHA]);
+      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, c0, ZERO_SHA], {
+        failure: failureContext('open', unknownCommit()),
+        successCommit: applied(c0),
+      });
       if (!cas.ok) {
-        const recheck = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`]);
+        const recheck = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`], {
+          failure: failureContext('open', unknownCommit()),
+        });
         if (!recheck.ok) {
-          emitVersionStoreInitFailed(this.audit, {
+          const failure = structuredFailure(
+            'repo_init_failed',
+            `published ref init failed: ${cas.output.slice(0, 300)}`,
+            withEvidence(failureContext('open', unknownCommit()), gitFailureEvidence(cas)),
+            cas.cause,
+          );
+          return this.failAudited(failure, 'snapshot_version_init_failed', {
+            dir: this.repositoryDir,
+            kind: failure.kind,
+            reason: cas.output,
+          }, () => emitVersionStoreInitFailed(this.audit, {
             dir: this.repositoryDir,
             kind: 'repo_init_failed',
             reason: cas.output,
-          });
-          throw new VersionStoreError('repo_init_failed', `published ref init failed: ${cas.output.slice(0, 300)}`);
+          }));
         }
       }
     }
-    await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF]);
+    await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF], {
+      failure: failureContext('open', unknownCommit()),
+    });
   }
 
   // ========================================================================
   // 记录持久化（操作事实唯一权威，FileSystem writeAtomic）
   // ========================================================================
 
-  private async readRecord(rel: string): Promise<unknown | undefined> {
+  private async readRecord(rel: string, context: VersionFailureContext): Promise<unknown | undefined> {
     let raw: string;
     try {
       raw = await this.fs.read(rel);
     } catch (e) {
       if (isFileNotFound(e)) return undefined;
-      throw e;
+      throw structuredFailure(
+        'observation_failed',
+        `failed to read record ${rel}: ${formatErr(e)}`,
+        withEvidence(context, [`record=${rel}`, formatErr(e)]),
+        e,
+      );
     }
     try {
       return JSON.parse(raw) as unknown;
     } catch (e) {
-      throw new VersionStoreError('record_corrupt', `corrupt record ${rel}: ${formatErr(e)}`, { cause: e });
+      throw structuredFailure(
+        'record_corrupt',
+        `corrupt record ${rel}: ${formatErr(e)}`,
+        withEvidence(context, [`record=${rel}`, raw]),
+        e,
+      );
     }
   }
 
-  private async writeRecord(rel: string, value: unknown): Promise<void> {
-    await this.fs.ensureDir(path.dirname(rel));
-    await this.fs.writeAtomic(rel, JSON.stringify(value));
+  private async writeRecord(rel: string, value: unknown, context: VersionFailureContext): Promise<void> {
+    try {
+      await this.fs.ensureDir(path.dirname(rel));
+      const receipt = await this.fs.writeAtomic(rel, JSON.stringify(value));
+      if (receipt.kind !== 'durable') {
+        throw structuredFailure(
+          'persistence_unconfirmed',
+          `record ${rel} is visible but not durable (${receipt.kind})`,
+          withEvidence(context, [`record=${rel}`, `receipt=${receipt.kind}`, formatErr(receipt.error)]),
+          receipt.error,
+        );
+      }
+    } catch (e) {
+      if (e instanceof VersionStoreError) throw e;
+      throw structuredFailure(
+        'persistence_unconfirmed',
+        `failed to confirm record ${rel}: ${formatErr(e)}`,
+        withEvidence(context, [`record=${rel}`, formatErr(e)]),
+        e,
+      );
+    }
   }
 
   private workspaceRecordPath(workspaceId: string): string {
@@ -471,13 +742,25 @@ class GitVersionStore implements VersionStore {
   // ========================================================================
 
   /** 版本标识只能由库内验证过的对象解析：40-hex + cat-file 证实为 commit */
-  private async requireCommit(sha: string, what: string): Promise<VersionId> {
+  private async requireCommit(sha: string, what: string, context: VersionFailureContext): Promise<VersionId> {
     if (typeof sha !== 'string' || !SHA1_RE.test(sha)) {
-      throw new VersionStoreError('invalid_argument', `${what} must be a 40-hex sha1: ${String(sha)}`);
+      throw structuredFailure('invalid_argument', `${what} must be a 40-hex sha1: ${String(sha)}`, context);
     }
-    const r = await this.gitExec(['cat-file', '-t', sha]);
-    if (!r.ok || r.stdout !== 'commit') {
-      throw new VersionStoreError('unknown_version', `${what} does not resolve to a commit: ${sha}`);
+    const r = await this.gitExec(['cat-file', '-t', sha], { failure: context });
+    if (!r.ok) {
+      throw structuredFailure(
+        'unknown_version',
+        `${what} does not resolve to a commit: ${sha}`,
+        withEvidence(context, gitFailureEvidence(r)),
+        r.cause,
+      );
+    }
+    if (r.stdout !== 'commit') {
+      throw structuredFailure(
+        'unknown_version',
+        `${what} does not resolve to a commit: ${sha}`,
+        withEvidence(context, [`objectType=${r.stdout}`]),
+      );
     }
     return asVersionId(sha);
   }
@@ -486,7 +769,7 @@ class GitVersionStore implements VersionStore {
     return this.realGitDir + path.sep + 'worktrees' + path.sep;
   }
 
-  private assertWorkspaceRecord(raw: unknown, workspaceId: string): WorkspaceRecord {
+  private assertWorkspaceRecord(raw: unknown, workspaceId: string, context: VersionFailureContext): WorkspaceRecord {
     const r = raw as Partial<WorkspaceRecord> | undefined;
     if (
       r === null || typeof r !== 'object' ||
@@ -498,17 +781,21 @@ class GitVersionStore implements VersionStore {
       typeof r.path !== 'string' ||
       typeof r.gitDir !== 'string' || !r.gitDir.startsWith(this.worktreesPrefix())
     ) {
-      throw new VersionStoreError('record_corrupt', `workspace record invalid: ${workspaceId}`);
+      throw structuredFailure(
+        'record_corrupt',
+        `workspace record invalid: ${workspaceId}`,
+        withEvidence(context, [`workspaceId=${workspaceId}`]),
+      );
     }
     return r as WorkspaceRecord;
   }
 
-  private async loadWorkspaceRecord(workspaceId: string): Promise<WorkspaceRecord> {
-    const raw = await this.readRecord(this.workspaceRecordPath(workspaceId));
+  private async loadWorkspaceRecord(workspaceId: string, context: VersionFailureContext): Promise<WorkspaceRecord> {
+    const raw = await this.readRecord(this.workspaceRecordPath(workspaceId), context);
     if (raw === undefined) {
-      throw new VersionStoreError('unknown_workspace', `unknown workspace: ${workspaceId}`);
+      throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
     }
-    return this.assertWorkspaceRecord(raw, workspaceId);
+    return this.assertWorkspaceRecord(raw, workspaceId, context);
   }
 
   /**
@@ -519,7 +806,7 @@ class GitVersionStore implements VersionStore {
   private async probeWorktreeGitDir(wsPath: string): Promise<string | null> {
     const r = await this.gitExec(
       ['-C', wsPath, 'rev-parse', '--path-format=absolute', '--git-dir'],
-      { discovery: true },
+      { discovery: true, failure: failureContext('begin', notApplied()) },
     );
     if (!r.ok) return null;
     if (!r.stdout.startsWith(this.worktreesPrefix())) return null;
@@ -532,32 +819,60 @@ class GitVersionStore implements VersionStore {
 
   async begin(input: { operationId: OperationId; base: VersionId }): Promise<EditWorkspace> {
     validateOperationId(input.operationId);
-    const base = await this.requireCommit(input.base, 'base');
+    const base = await this.requireCommit(
+      input.base,
+      'base',
+      failureContext('validate', notApplied(), input.operationId),
+    );
     const workspaceId = `ws-${sha256ShortHex(`begin:${input.operationId}`, 24)}`;
 
     // 幂等重开：记录在场 → 逐字段校验 operationId 绑定输入未漂移（phase 1920：含 base）→
     // 校验分支仍解析 → 原样返回（不触碰工作区目录，保留未保存编辑）
-    const existing = await this.readRecord(this.workspaceRecordPath(workspaceId));
+    const existing = await this.readRecord(
+      this.workspaceRecordPath(workspaceId),
+      failureContext('observe', notApplied(), input.operationId),
+    );
     if (existing !== undefined) {
-      const rec = this.assertWorkspaceRecord(existing, workspaceId);
+      const rec = this.assertWorkspaceRecord(
+        existing,
+        workspaceId,
+        failureContext('observe', notApplied(), input.operationId),
+      );
       if (rec.operationId !== input.operationId || rec.base !== base) {
         // 输入漂移 = 调用方契约错误：不覆盖旧工作区、不静默采用新基准
-        throw new VersionStoreError('invalid_argument', 'operationId replayed with different begin inputs');
+        throw structuredFailure(
+          'invalid_argument',
+          'operationId replayed with different begin inputs',
+          failureContext('validate', notApplied(), input.operationId),
+        );
       }
-      const tip = await this.gitExec(['rev-parse', '--verify', '--quiet', `${rec.branch}^{commit}`]);
+      const tip = await this.gitExec(['rev-parse', '--verify', '--quiet', `${rec.branch}^{commit}`], {
+        failure: failureContext('observe', notApplied(), input.operationId),
+      });
       if (!tip.ok) {
-        throw new VersionStoreError('record_corrupt', `workspace branch missing: ${rec.branch}`);
+        throw structuredFailure(
+          'record_corrupt',
+          `workspace branch missing: ${rec.branch}`,
+          withEvidence(failureContext('observe', notApplied(), input.operationId), gitFailureEvidence(tip)),
+          tip.cause,
+        );
       }
       return { id: rec.workspaceId, base: asVersionId(rec.base), path: rec.path };
     }
 
     const branch = WORKSPACE_REF_PREFIX + workspaceId;
     // 分支：create-only CAS；并发孪生已建则采纳（重启不新建重复分支）
-    const tipProbe = await this.gitExec(['rev-parse', '--verify', '--quiet', `${branch}^{commit}`]);
+    const tipProbe = await this.gitExec(['rev-parse', '--verify', '--quiet', `${branch}^{commit}`], {
+      failure: failureContext('begin', notApplied(), input.operationId),
+    });
     if (!tipProbe.ok) {
-      const cas = await this.gitExec(['update-ref', branch, base, ZERO_SHA]);
+      const cas = await this.gitExec(['update-ref', branch, base, ZERO_SHA], {
+        failure: failureContext('begin', notApplied(), input.operationId),
+      });
       if (!cas.ok) {
-        await this.git(['rev-parse', '--verify', `${branch}^{commit}`]);
+        await this.git(['rev-parse', '--verify', `${branch}^{commit}`], {
+          failure: failureContext('observe', unknownCommit(), input.operationId),
+        });
       }
     }
 
@@ -566,12 +881,18 @@ class GitVersionStore implements VersionStore {
     // 工作区 HEAD 游离不影响 save 的 commit-tree + CAS 协议）
     let gitDir = await this.probeWorktreeGitDir(wsPath);
     if (gitDir === null) {
-      const add = await this.gitExec(['worktree', 'add', '--detach', wsPath, base]);
+      const add = await this.gitExec(['worktree', 'add', '--detach', wsPath, base], {
+        failure: failureContext('begin', notApplied(), input.operationId),
+      });
       if (!add.ok) {
         // 并发孪生可能已注册：重探一次，仍无 → 真实失败
         gitDir = await this.probeWorktreeGitDir(wsPath);
         if (gitDir === null) {
-          throw new VersionStoreError('git_error', `git worktree add failed: ${add.output.slice(0, 300)}`);
+          throw gitBackendFailure(
+            `git worktree add failed: ${add.output.slice(0, 300)}`,
+            add,
+            failureContext('begin', notApplied(), input.operationId),
+          );
         }
       }
     }
@@ -579,7 +900,11 @@ class GitVersionStore implements VersionStore {
       gitDir = await this.probeWorktreeGitDir(wsPath);
     }
     if (gitDir === null) {
-      throw new VersionStoreError('git_error', `worktree registration probe failed: ${wsPath}`);
+      throw structuredFailure(
+        'observation_failed',
+        `worktree registration probe failed: ${wsPath}`,
+        failureContext('observe', notApplied(), input.operationId, [`workspacePath=${wsPath}`]),
+      );
     }
 
     const record: WorkspaceRecord = {
@@ -592,14 +917,21 @@ class GitVersionStore implements VersionStore {
       path: wsPath,
       gitDir,
     };
-    await this.writeRecord(this.workspaceRecordPath(workspaceId), record);
-    emitVersionStoreWorkspaceBegan(this.audit, {
+    await this.writeRecord(
+      this.workspaceRecordPath(workspaceId),
+      record,
+      failureContext('begin', notApplied(), input.operationId),
+    );
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_workspace_began',
+      detail: { dir: this.repositoryDir, workspace: workspaceId, base, branch, operationId: input.operationId },
+    }, failureContext('begin', notApplied(), input.operationId), () => emitVersionStoreWorkspaceBegan(this.audit, {
       dir: this.repositoryDir,
       workspace: workspaceId,
       base,
       branch,
       operationId: input.operationId,
-    });
+    }));
     return { id: workspaceId, base, path: wsPath };
   }
 
@@ -608,7 +940,13 @@ class GitVersionStore implements VersionStore {
   // ========================================================================
 
   /** save 记录形态校验：旧记录（无 status）按 completed 判读；prepared 各阶段字段完整性强校验 */
-  private assertSaveRecordShape(raw: unknown, savePath: string, rec: WorkspaceRecord, operationId: string): SaveRecord {
+  private assertSaveRecordShape(
+    raw: unknown,
+    savePath: string,
+    rec: WorkspaceRecord,
+    operationId: string,
+    context: VersionFailureContext,
+  ): SaveRecord {
     const r = raw as Partial<SaveRecord> | undefined;
     if (
       r === null || typeof r !== 'object' ||
@@ -617,12 +955,12 @@ class GitVersionStore implements VersionStore {
       r.workspaceId !== rec.workspaceId ||
       typeof r.messageSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.messageSha256)
     ) {
-      throw new VersionStoreError('record_corrupt', `save record invalid: ${savePath}`);
+      throw structuredFailure('record_corrupt', `save record invalid: ${savePath}`, context);
     }
     const status = r.status ?? 'completed';
     if (status === 'completed') {
       if (typeof r.version !== 'string' || !SHA1_RE.test(r.version)) {
-        throw new VersionStoreError('record_corrupt', `save record completed without version: ${savePath}`);
+        throw structuredFailure('record_corrupt', `save record completed without version: ${savePath}`, context);
       }
     } else if (status === 'prepared') {
       const badTree = r.tree !== undefined && (typeof r.tree !== 'string' || !SHA1_RE.test(r.tree));
@@ -630,10 +968,10 @@ class GitVersionStore implements VersionStore {
       const badCandidate = r.candidate !== undefined &&
         (typeof r.candidate !== 'string' || !SHA1_RE.test(r.candidate) || r.baseTip === undefined);
       if (r.version !== undefined || badTree || badBaseTip || badCandidate) {
-        throw new VersionStoreError('record_corrupt', `save record prepared shape invalid: ${savePath}`);
+        throw structuredFailure('record_corrupt', `save record prepared shape invalid: ${savePath}`, context);
       }
     } else {
-      throw new VersionStoreError('record_corrupt', `save record unknown status: ${savePath}`);
+      throw structuredFailure('record_corrupt', `save record unknown status: ${savePath}`, context);
     }
     return r as SaveRecord;
   }
@@ -643,14 +981,21 @@ class GitVersionStore implements VersionStore {
     record.status = 'completed';
     record.version = version;
     record.noChange = noChange;
-    await this.writeRecord(savePath, record);
-    emitVersionStoreSaved(this.audit, {
+    await this.writeRecord(
+      savePath,
+      record,
+      failureContext('save_receipt', applied(version), record.operationId),
+    );
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_saved',
+      detail: { dir: this.repositoryDir, workspace: record.workspaceId, version, operationId: record.operationId, noChange },
+    }, failureContext('save_receipt', applied(version), record.operationId), () => emitVersionStoreSaved(this.audit, {
       dir: this.repositoryDir,
       workspace: record.workspaceId,
       version,
       operationId: record.operationId,
       outcome: noChange ? 'no_change' : undefined,
-    });
+    }));
     return asVersionId(version);
   }
 
@@ -671,103 +1016,208 @@ class GitVersionStore implements VersionStore {
     // (a) 候选已建立（记录或确定性 attempt ref 可达）→ 判定 CAS 结果，绝不重新捕获
     let candidate = record.candidate;
     if (candidate === undefined) {
-      const probe = await this.gitExec(['rev-parse', '--verify', '--quiet', attemptRef]);
+      const probe = await this.gitExec(['rev-parse', '--verify', '--quiet', attemptRef], {
+        failure: failureContext('observe', unknownCommit(), record.operationId),
+      });
       if (probe.ok && SHA1_RE.test(probe.stdout)) {
         // 崩溃发生在建提交之后、记录补全之前：候选由 attempt ref 恢复并先落盘
         candidate = probe.stdout;
         record.candidate = candidate;
         if (record.baseTip === undefined) {
-          throw new VersionStoreError('record_corrupt', `save record candidate without baseTip: ${savePath}`);
+          throw structuredFailure(
+          'record_corrupt',
+          `save record candidate without baseTip: ${savePath}`,
+          failureContext('observe', unknownCommit(), record.operationId, [`candidate=${candidate}`]),
+        );
         }
-        await this.writeRecord(savePath, record);
+        await this.writeRecord(
+          savePath,
+          record,
+          failureContext('save_receipt', unknownCommit(), record.operationId),
+        );
       }
     }
     if (candidate !== undefined) {
-      const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, rec.branch]);
+      const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, rec.branch], {
+        failure: failureContext('observe', unknownCommit(), record.operationId),
+      });
       if (won.ok) {
         return this.completeSave(savePath, record, candidate, false);
       }
       if (won.exitCode !== 1) {
-        throw new VersionStoreError('git_error', `git merge-base failed: ${won.output.slice(0, 300)}`);
+        throw gitBackendFailure(
+          `git merge-base failed: ${won.output.slice(0, 300)}`,
+          won,
+          failureContext('observe', unknownCommit(), record.operationId),
+        );
       }
       // CAS 从未成功：以记录的 baseTip 重试同一 CAS（候选身份不变，不产生第二次捕获）
-      const cas = await this.gitExec(['update-ref', rec.branch, candidate, record.baseTip as string]);
+      const cas = await this.gitExec(['update-ref', rec.branch, candidate, record.baseTip as string], {
+        failure: failureContext('save_commit', unknownCommit(), record.operationId),
+        successCommit: applied(candidate),
+      });
       if (cas.ok) {
         return this.completeSave(savePath, record, candidate, false);
       }
-      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch]);
+      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
+        failure: failureContext('observe', unknownCommit(), record.operationId),
+      });
       if (now.ok && now.stdout !== record.baseTip) {
-        emitVersionStoreSaveFailed(this.audit, {
+        const failure = structuredFailure(
+          'save_conflict',
+          `workspace branch advanced concurrently: ${rec.branch}`,
+          failureContext('save_commit', unknownCommit(), record.operationId, [
+            `baseTip=${String(record.baseTip)}`,
+            `currentTip=${now.stdout}`,
+            `candidate=${candidate}`,
+          ]),
+        );
+        return this.failAudited(failure, 'snapshot_version_save_failed', {
           dir: this.repositoryDir,
           reason: `branch advanced concurrently: ${record.baseTip as string} -> ${now.stdout}`,
           workspace: rec.workspaceId,
           operationId: record.operationId,
-        });
-        throw new VersionStoreError('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`);
+        }, () => emitVersionStoreSaveFailed(this.audit, {
+          dir: this.repositoryDir,
+          reason: `branch advanced concurrently: ${record.baseTip as string} -> ${now.stdout}`,
+          workspace: rec.workspaceId,
+          operationId: record.operationId,
+        }));
       }
-      emitVersionStoreSaveFailed(this.audit, {
+      const failure = gitBackendFailure(
+        `branch update failed: ${cas.output.slice(0, 300)}`,
+        cas,
+        failureContext('save_commit', unknownCommit(), record.operationId),
+      );
+      return this.failAudited(failure, 'snapshot_version_save_failed', {
         dir: this.repositoryDir,
         reason: cas.output,
         workspace: rec.workspaceId,
         operationId: record.operationId,
-      });
-      throw new VersionStoreError('git_error', `branch update failed: ${cas.output.slice(0, 300)}`);
+      }, () => emitVersionStoreSaveFailed(this.audit, {
+        dir: this.repositoryDir,
+        reason: cas.output,
+        workspace: rec.workspaceId,
+        operationId: record.operationId,
+      }));
     }
 
     // (b) 捕获（或复用已持久 tree）：tree+baseTip 先落盘，再建提交，再 CAS
     let tree = record.tree;
     if (tree === undefined) {
       // 完整捕获：-f 覆盖 ignore 规则，候选内容不静默缺字节（独立 index 在工作区 admin dir 内）
-      const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], { cwd: rec.path, gitDir: rec.gitDir });
+      const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], {
+        cwd: rec.path,
+        gitDir: rec.gitDir,
+        failure: failureContext('capture', notApplied(), record.operationId),
+      });
       if (!add.ok) {
-        emitVersionStoreSaveFailed(this.audit, {
+        const failure = gitBackendFailure(
+          `git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`,
+          add,
+          failureContext('capture', notApplied(), record.operationId),
+        );
+        return this.failAudited(failure, 'snapshot_version_save_failed', {
           dir: this.repositoryDir,
           reason: add.output,
           workspace: rec.workspaceId,
           operationId: record.operationId,
-        });
-        throw new VersionStoreError('git_error', `git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`);
+        }, () => emitVersionStoreSaveFailed(this.audit, {
+          dir: this.repositoryDir,
+          reason: add.output,
+          workspace: rec.workspaceId,
+          operationId: record.operationId,
+        }));
       }
-      tree = (await this.git(['--work-tree', rec.path, 'write-tree'], { cwd: rec.path, gitDir: rec.gitDir })).stdout;
+      tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
+        cwd: rec.path,
+        gitDir: rec.gitDir,
+        failure: failureContext('capture', notApplied(), record.operationId),
+      })).stdout;
       record.tree = tree;
-      record.baseTip = (await this.git(['rev-parse', '--verify', rec.branch])).stdout;
-      await this.writeRecord(savePath, record);
+      record.baseTip = (await this.git(['rev-parse', '--verify', rec.branch], {
+        failure: failureContext('capture', notApplied(), record.operationId),
+      })).stdout;
+      await this.writeRecord(
+        savePath,
+        record,
+        failureContext('capture', notApplied(), record.operationId),
+      );
     }
 
-    const tip = (await this.git(['rev-parse', '--verify', rec.branch])).stdout;
-    const tipTree = (await this.git(['rev-parse', `${tip}^{tree}`])).stdout;
+    const tip = (await this.git(['rev-parse', '--verify', rec.branch], {
+      failure: failureContext('save_commit', notApplied(), record.operationId),
+    })).stdout;
+    const tipTree = (await this.git(['rev-parse', `${tip}^{tree}`], {
+      failure: failureContext('save_commit', notApplied(), record.operationId),
+    })).stdout;
     if (tree === tipTree) {
       // 空修改：稳定提交身份（当前分支尖），不制造新提交
       return this.completeSave(savePath, record, tip, true);
     }
 
     const commitMessage = `${message}\n\nworkspace: ${rec.workspaceId}\noperation-id: ${record.operationId}\n`;
-    const newCommit = (await this.git(['commit-tree', tree, '-p', tip, '-m', commitMessage])).stdout;
+    const newCommit = (await this.git(['commit-tree', tree, '-p', tip, '-m', commitMessage], {
+      failure: failureContext('save_commit', notApplied(), record.operationId),
+    })).stdout;
     // 孤儿留存：分支 CAS 失败也不丢提交（确定性 attempt ref 可达，不靠 reflog）
-    await this.git(['update-ref', attemptRef, newCommit]);
+    await this.git(['update-ref', attemptRef, newCommit], {
+      failure: failureContext('save_commit', notApplied(), record.operationId),
+    });
     record.candidate = newCommit;
     record.baseTip = tip;
-    await this.writeRecord(savePath, record);
+    await this.writeRecord(
+      savePath,
+      record,
+      failureContext('save_commit', notApplied(), record.operationId),
+    );
 
-    const cas = await this.gitExec(['update-ref', rec.branch, newCommit, tip]);
+    const cas = await this.gitExec(['update-ref', rec.branch, newCommit, tip], {
+      failure: failureContext('save_commit', unknownCommit(), record.operationId),
+      successCommit: applied(newCommit),
+    });
     if (!cas.ok) {
-      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch]);
+      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
+        failure: failureContext('observe', unknownCommit(), record.operationId),
+      });
       if (now.ok && now.stdout !== tip) {
-        emitVersionStoreSaveFailed(this.audit, {
+        const failure = structuredFailure(
+          'save_conflict',
+          `workspace branch advanced concurrently: ${rec.branch}`,
+          failureContext('save_commit', unknownCommit(), record.operationId, [
+            `baseTip=${tip}`,
+            `currentTip=${now.stdout}`,
+            `candidate=${newCommit}`,
+          ]),
+        );
+        return this.failAudited(failure, 'snapshot_version_save_failed', {
           dir: this.repositoryDir,
           reason: `branch advanced concurrently: ${tip} -> ${now.stdout}`,
           workspace: rec.workspaceId,
           operationId: record.operationId,
-        });
-        throw new VersionStoreError('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`);
+        }, () => emitVersionStoreSaveFailed(this.audit, {
+          dir: this.repositoryDir,
+          reason: `branch advanced concurrently: ${tip} -> ${now.stdout}`,
+          workspace: rec.workspaceId,
+          operationId: record.operationId,
+        }));
       }
-      emitVersionStoreSaveFailed(this.audit, {
+      const failure = gitBackendFailure(
+        `branch update failed: ${cas.output.slice(0, 300)}`,
+        cas,
+        failureContext('save_commit', unknownCommit(), record.operationId),
+      );
+      return this.failAudited(failure, 'snapshot_version_save_failed', {
         dir: this.repositoryDir,
         reason: cas.output,
         workspace: rec.workspaceId,
         operationId: record.operationId,
-      });
-      throw new VersionStoreError('git_error', `branch update failed: ${cas.output.slice(0, 300)}`);
+      }, () => emitVersionStoreSaveFailed(this.audit, {
+        dir: this.repositoryDir,
+        reason: cas.output,
+        workspace: rec.workspaceId,
+        operationId: record.operationId,
+      }));
     }
     return this.completeSave(savePath, record, newCommit, false);
   }
@@ -775,22 +1225,46 @@ class GitVersionStore implements VersionStore {
   async save(input: { workspaceId: string; operationId: OperationId; message: string }): Promise<VersionId> {
     validateOperationId(input.operationId);
     if (typeof input.message !== 'string' || input.message.length === 0) {
-      throw new VersionStoreError('invalid_argument', 'message must be a non-empty string');
+      throw structuredFailure(
+        'invalid_argument',
+        'message must be a non-empty string',
+        failureContext('validate', notApplied(), input.operationId),
+      );
     }
     if (input.message.length > MAX_MESSAGE_CHARS) {
-      throw new VersionStoreError('invalid_argument', `message exceeds ${MAX_MESSAGE_CHARS} chars`);
+      throw structuredFailure(
+        'invalid_argument',
+        `message exceeds ${MAX_MESSAGE_CHARS} chars`,
+        failureContext('validate', notApplied(), input.operationId),
+      );
     }
-    const rec = await this.loadWorkspaceRecord(input.workspaceId);
+    const rec = await this.loadWorkspaceRecord(
+      input.workspaceId,
+      failureContext('observe', unknownCommit(), input.operationId),
+    );
     const opHash = sha256Hex(`save:${rec.workspaceId}:${input.operationId}`);
     const savePath = this.saveRecordPath(rec.workspaceId, opHash);
     const messageSha = sha256Hex(input.message);
 
     // 幂等重放/恢复：记录在场 → 校验输入未漂移 → 完成态直接返回首次版本，prepared 续作
-    const existing = await this.readRecord(savePath);
+    const existing = await this.readRecord(
+      savePath,
+      failureContext('observe', unknownCommit(), input.operationId),
+    );
     if (existing !== undefined) {
-      const record = this.assertSaveRecordShape(existing, savePath, rec, input.operationId);
+      const record = this.assertSaveRecordShape(
+        existing,
+        savePath,
+        rec,
+        input.operationId,
+        failureContext('observe', unknownCommit(), input.operationId),
+      );
       if (record.messageSha256 !== messageSha) {
-        throw new VersionStoreError('invalid_argument', 'operationId replayed with a different message');
+        throw structuredFailure(
+          'invalid_argument',
+          'operationId replayed with a different message',
+          failureContext('validate', unknownCommit(), input.operationId),
+        );
       }
       if (record.status !== 'prepared') {
         return asVersionId(record.version as string);
@@ -807,7 +1281,11 @@ class GitVersionStore implements VersionStore {
       messageSha256: messageSha,
       status: 'prepared',
     };
-    await this.writeRecord(savePath, prepared);
+    await this.writeRecord(
+      savePath,
+      prepared,
+      failureContext('save_receipt', notApplied(), input.operationId),
+    );
     return this.resumeSave(savePath, prepared, rec, opHash, input.message);
   }
 
@@ -819,7 +1297,7 @@ class GitVersionStore implements VersionStore {
     return path.join(STATE_DIR, 'publishes', `${opHash}.json`);
   }
 
-  private assertPublishRecordShape(raw: unknown, opHash: string): PublishRecord {
+  private assertPublishRecordShape(raw: unknown, opHash: string, context: VersionFailureContext): PublishRecord {
     const r = raw as Partial<PublishRecord> | undefined;
     if (
       r === null || typeof r !== 'object' ||
@@ -833,7 +1311,7 @@ class GitVersionStore implements VersionStore {
       !Array.isArray(r.attempts) ||
       !r.attempts.every(a => typeof a?.commit === 'string' && SHA1_RE.test(a.commit) && typeof a?.base === 'string' && SHA1_RE.test(a.base))
     ) {
-      throw new VersionStoreError('record_corrupt', `publish record invalid: ${opHash}`);
+      throw structuredFailure('record_corrupt', `publish record invalid: ${opHash}`, context);
     }
     if (r.status === 'completed') {
       const res = r.result as Partial<PublishRecordResult> | undefined;
@@ -841,18 +1319,23 @@ class GitVersionStore implements VersionStore {
       const validConflict = res?.kind === 'conflict' && typeof res.current === 'string' && SHA1_RE.test(res.current)
         && typeof (res as { retainedCandidate?: unknown }).retainedCandidate === 'string';
       if (!validPublished && !validConflict) {
-        throw new VersionStoreError('record_corrupt', `publish record result invalid: ${opHash}`);
+        throw structuredFailure('record_corrupt', `publish record result invalid: ${opHash}`, context);
       }
     }
     // metadata 原文持久化后必须与记录 hash 自洽（防记录篡改/半截写入被当作合法依据）
     if (r.metadata !== undefined && (typeof r.metadata !== 'string' || sha256Hex(r.metadata) !== r.metadataSha256)) {
-      throw new VersionStoreError('record_corrupt', `publish record metadata inconsistent with its hash: ${opHash}`);
+      throw structuredFailure('record_corrupt', `publish record metadata inconsistent with its hash: ${opHash}`, context);
     }
     return r as PublishRecord;
   }
 
   /** 幂等键输入漂移 = 调用方契约错误（重放必须带相同输入；原文在场时逐字比较，不只比 hash） */
-  private assertPublishInputsMatch(rec: PublishRecord, input: PublishInput, metadataSha: string): void {
+  private assertPublishInputsMatch(
+    rec: PublishRecord,
+    input: PublishInput,
+    metadataSha: string,
+    context: VersionFailureContext,
+  ): void {
     if (
       rec.operationId !== input.operationId ||
       rec.candidate !== input.candidate ||
@@ -861,33 +1344,50 @@ class GitVersionStore implements VersionStore {
       rec.metadataSha256 !== metadataSha ||
       (rec.metadata !== undefined && rec.metadata !== input.metadata)
     ) {
-      throw new VersionStoreError('invalid_argument', 'operationId replayed with different publish inputs');
+      throw structuredFailure('invalid_argument', 'operationId replayed with different publish inputs', context);
     }
   }
 
   /** 该 prefix 最近一次发布变更的版本身份（TREESAME 简化，改后改回仍产生新身份） */
-  private async pathRevisionOf(version: string, prefix: string): Promise<VersionId | null> {
-    const r = await this.gitExec(['rev-list', '--first-parent', '-n', '1', version, '--', prefix]);
+  private async pathRevisionOf(
+    version: string,
+    prefix: string,
+    context: VersionFailureContext,
+  ): Promise<VersionId | null> {
+    const r = await this.gitExec(['rev-list', '--first-parent', '-n', '1', version, '--', prefix], {
+      failure: context,
+    });
     if (!r.ok) {
-      throw new VersionStoreError('git_error', `git rev-list failed: ${r.output.slice(0, 300)}`);
+      throw gitBackendFailure(`git rev-list failed: ${r.output.slice(0, 300)}`, r, context);
     }
     return r.stdout === '' ? null : asVersionId(r.stdout);
   }
 
   /** published 首父链有界回扫：本 operation-id 的发布提交是否已在历史中（孪生胜检测） */
-  private async findOperationCommit(head: string, operationId: string): Promise<string | null> {
-    const r = await this.gitExec(['log', '--first-parent', '-n', String(TWIN_SCAN_DEPTH), '--format=%H%x00%cI%x00%B%x00', head]);
-    // Phase 1934 Step F（F-10）：历史查询失败 ≠ 未找到——非零退出抛 git_error，
+  private async findOperationCommit(
+    head: string,
+    operationId: string,
+    context: VersionFailureContext,
+  ): Promise<string | null> {
+    const r = await this.gitExec(
+      ['log', '--first-parent', '-n', String(TWIN_SCAN_DEPTH), '--format=%H%x00%cI%x00%B%x00', head],
+      { failure: context },
+    );
+    // 历史查询失败 ≠ 未找到——正常非零退出抛 backend_failure，
     // 不得 fall through 到路径基准比对而写出 completed conflict；
     // 只有成功查询且未匹配才返回 null。
     if (!r.ok) {
-      throw new VersionStoreError('git_error', `git log failed (exit ${r.exitCode}): ${r.output.slice(0, 300)}`);
+      throw gitBackendFailure(`git log failed (exit ${r.exitCode}): ${r.output.slice(0, 300)}`, r, context);
     }
     if (r.stdout === '') return null;
     const triples = this.parseLogTriples(r.stdout);
     if (triples.length === 0) {
       // 成功返回但无可解析条目 = 输出非法（exec/协议异常），同样拒绝继续。
-      throw new VersionStoreError('git_error', 'git log output malformed: no parsable entries');
+      throw structuredFailure(
+        'observation_failed',
+        'git log output malformed: no parsable entries',
+        withEvidence(context, [`stdout=${r.stdout}`]),
+      );
     }
     for (const { sha, body } of triples) {
       if (body.split('\n').includes(`operation-id: ${operationId}`)) {
@@ -898,14 +1398,22 @@ class GitVersionStore implements VersionStore {
   }
 
   /** 私有 index 组合：最新 published tree 替换该子树，其他子树原样保留 */
-  private async composeTree(published: string, candidate: string, prefix: string, indexFile: string): Promise<string> {
-    await this.git(['read-tree', published], { indexFile });
-    await this.git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', prefix], { indexFile });
-    const sub = await this.gitExec(['rev-parse', '--verify', '--quiet', `${candidate}:${prefix}`]);
+  private async composeTree(
+    published: string,
+    candidate: string,
+    prefix: string,
+    indexFile: string,
+    context: VersionFailureContext,
+  ): Promise<string> {
+    await this.git(['read-tree', published], { indexFile, failure: context });
+    await this.git(['rm', '-r', '-q', '--cached', '--ignore-unmatch', '--', prefix], { indexFile, failure: context });
+    const sub = await this.gitExec(['rev-parse', '--verify', '--quiet', `${candidate}:${prefix}`], {
+      failure: context,
+    });
     if (sub.ok && sub.stdout !== '') {
-      await this.git(['read-tree', `--prefix=${prefix}/`, sub.stdout], { indexFile });
+      await this.git(['read-tree', `--prefix=${prefix}/`, sub.stdout], { indexFile, failure: context });
     }
-    return (await this.git(['write-tree'], { indexFile })).stdout;
+    return (await this.git(['write-tree'], { indexFile, failure: context })).stdout;
   }
 
   /** 完整结果记录后返回（成功 CAS 之外的唯一事实出口）；replay 亦走此路径 */
@@ -917,24 +1425,38 @@ class GitVersionStore implements VersionStore {
   ): Promise<PublishResult> {
     rec.status = 'completed';
     rec.result = result;
-    await this.writeRecord(recPath, rec);
+    const commit = result.kind === 'published' ? applied(result.version) : notApplied();
+    const context = failureContext('publish_receipt', commit, rec.operationId);
+    await this.writeRecord(recPath, rec, context);
     if (result.kind === 'published') {
-      emitVersionStorePublished(this.audit, {
+      await emitVersionStoreAuditChecked(this.fs, {
+        event: 'snapshot_version_published',
+        detail: { dir: this.repositoryDir, prefix: rec.prefix, version: result.version, operationId: rec.operationId, outcome },
+      }, context, () => emitVersionStorePublished(this.audit, {
         dir: this.repositoryDir,
         prefix: rec.prefix,
         version: result.version,
         operationId: rec.operationId,
         outcome,
-      });
+      }));
       return { kind: 'published', version: asVersionId(result.version) };
     }
-    emitVersionStorePublishConflict(this.audit, {
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_publish_conflict',
+      detail: {
+        dir: this.repositoryDir,
+        prefix: rec.prefix,
+        current: result.current,
+        candidate: result.retainedCandidate,
+        operationId: rec.operationId,
+      },
+    }, context, () => emitVersionStorePublishConflict(this.audit, {
       dir: this.repositoryDir,
       prefix: rec.prefix,
       current: result.current,
       candidate: result.retainedCandidate,
       operationId: rec.operationId,
-    });
+    }));
     return {
       kind: 'conflict',
       current: asVersionId(result.current),
@@ -945,22 +1467,46 @@ class GitVersionStore implements VersionStore {
   async publish(input: PublishInput): Promise<PublishResult> {
     validateOperationId(input.operationId);
     const prefix = validatePrefix(input.prefix);
-    const candidate = await this.requireCommit(input.candidate, 'candidate');
+    const candidate = await this.requireCommit(
+      input.candidate,
+      'candidate',
+      failureContext('validate', notApplied(), input.operationId),
+    );
     if (input.expectedPathRevision !== null) {
-      await this.requireCommit(input.expectedPathRevision, 'expectedPathRevision');
+      await this.requireCommit(
+        input.expectedPathRevision,
+        'expectedPathRevision',
+        failureContext('validate', notApplied(), input.operationId),
+      );
     }
     if (typeof input.metadata !== 'string' || input.metadata.length > MAX_METADATA_CHARS) {
-      throw new VersionStoreError('invalid_argument', `metadata must be a string of at most ${MAX_METADATA_CHARS} chars`);
+      throw structuredFailure(
+        'invalid_argument',
+        `metadata must be a string of at most ${MAX_METADATA_CHARS} chars`,
+        failureContext('validate', notApplied(), input.operationId),
+      );
     }
     const metadataSha = sha256Hex(input.metadata);
     const opHash = sha256Hex(`publish:${input.operationId}`);
     const recPath = this.publishRecordPath(opHash);
 
     let rec: PublishRecord;
-    const existing = await this.readRecord(recPath);
+    const existing = await this.readRecord(
+      recPath,
+      failureContext('observe', unknownCommit(), input.operationId),
+    );
     if (existing !== undefined) {
-      rec = this.assertPublishRecordShape(existing, opHash);
-      this.assertPublishInputsMatch(rec, input, metadataSha);
+      rec = this.assertPublishRecordShape(
+        existing,
+        opHash,
+        failureContext('observe', unknownCommit(), input.operationId),
+      );
+      this.assertPublishInputsMatch(
+        rec,
+        input,
+        metadataSha,
+        failureContext('validate', unknownCommit(), input.operationId),
+      );
       if (rec.status === 'completed') {
         // 反复提交同 operationId 重放相同持久结果
         const res = rec.result as PublishRecordResult;
@@ -975,12 +1521,18 @@ class GitVersionStore implements VersionStore {
       // 按 ref 历史识别已提交，不再次发布；未赢则保持待重试进入新尝试
       const last = rec.attempts[rec.attempts.length - 1];
       if (last !== undefined) {
-        const won = await this.gitExec(['merge-base', '--is-ancestor', last.commit, PUBLISHED_REF]);
+        const won = await this.gitExec(['merge-base', '--is-ancestor', last.commit, PUBLISHED_REF], {
+          failure: failureContext('observe', unknownCommit(), input.operationId),
+        });
         if (won.ok) {
           return this.completePublish(recPath, rec, { kind: 'published', version: last.commit }, 'recovered');
         }
         if (won.exitCode !== 1) {
-          throw new VersionStoreError('git_error', `git merge-base failed: ${won.output.slice(0, 300)}`);
+          throw gitBackendFailure(
+            `git merge-base failed: ${won.output.slice(0, 300)}`,
+            won,
+            failureContext('observe', unknownCommit(), input.operationId),
+          );
         }
       }
     } else {
@@ -998,20 +1550,34 @@ class GitVersionStore implements VersionStore {
         status: 'prepared',
         attempts: [],
       };
-      await this.writeRecord(recPath, rec);
+      await this.writeRecord(
+        recPath,
+        rec,
+        failureContext('publish_receipt', notApplied(), input.operationId),
+      );
     }
 
     for (let attempt = 0; attempt < PUBLISH_MAX_ATTEMPTS; attempt++) {
-      const head = (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`])).stdout;
+      const head = (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
+        failure: failureContext('observe', unknownCommit(), input.operationId),
+      })).stdout;
 
       // 孪生胜：同 operationId 的发布提交已在 published 首父链 → 重放其结果
-      const twin = await this.findOperationCommit(head, input.operationId);
+      const twin = await this.findOperationCommit(
+        head,
+        input.operationId,
+        failureContext('observe', unknownCommit(), input.operationId),
+      );
       if (twin !== null) {
         return this.completePublish(recPath, rec, { kind: 'published', version: twin });
       }
 
       // 路径基准：该 prefix 最近一次发布变更的版本身份（非 tree hash，改后改回仍过期）
-      const currentRevision = await this.pathRevisionOf(head, prefix);
+      const currentRevision = await this.pathRevisionOf(
+        head,
+        prefix,
+        failureContext('observe', unknownCommit(), input.operationId),
+      );
       if (currentRevision !== input.expectedPathRevision) {
         return this.completePublish(recPath, rec, {
           kind: 'conflict',
@@ -1021,19 +1587,32 @@ class GitVersionStore implements VersionStore {
       }
 
       // 候选范围：相对其与其与 published 的分叉点，候选只许修改 prefix 子树
-      const forkPoint = (await this.git(['merge-base', candidate, head])).stdout;
-      const diff = await this.git(['diff', '--name-only', '-z', forkPoint, candidate]);
+      const forkPoint = (await this.git(['merge-base', candidate, head], {
+        failure: failureContext('publish_commit', notApplied(), input.operationId),
+      })).stdout;
+      const diff = await this.git(['diff', '--name-only', '-z', forkPoint, candidate], {
+        failure: failureContext('publish_commit', notApplied(), input.operationId),
+      });
       const changedPaths = diff.stdout.split('\0').filter(s => s.length > 0);
       for (const p of changedPaths) {
         if (p !== prefix && !p.startsWith(`${prefix}/`)) {
-          emitVersionStorePublishFailed(this.audit, {
+          // 拒绝并保留候选（工作区分支 ref 可达，绝不删除分支清理失败尝试）
+          const failure = structuredFailure(
+            'candidate_out_of_scope',
+            `candidate modifies path outside prefix: ${p}`,
+            failureContext('validate', notApplied(), input.operationId, [`path=${p}`, `candidate=${candidate}`]),
+          );
+          return this.failAudited(failure, 'snapshot_version_publish_failed', {
             dir: this.repositoryDir,
             reason: `candidate modifies path outside prefix: ${p}`,
             prefix,
             operationId: input.operationId,
-          });
-          // 拒绝并保留候选（工作区分支 ref 可达，绝不删除分支清理失败尝试）
-          throw new VersionStoreError('candidate_out_of_scope', `candidate modifies path outside prefix: ${p}`);
+          }, () => emitVersionStorePublishFailed(this.audit, {
+            dir: this.repositoryDir,
+            reason: `candidate modifies path outside prefix: ${p}`,
+            prefix,
+            operationId: input.operationId,
+          }));
         }
       }
 
@@ -1041,9 +1620,17 @@ class GitVersionStore implements VersionStore {
         this.realGitDir, 'version-store', 'index', `publish-${opHash.slice(0, 16)}-${rec.attempts.length}.index`,
       );
       await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
-      const newTree = await this.composeTree(head, candidate, prefix, indexFile);
+      const newTree = await this.composeTree(
+        head,
+        candidate,
+        prefix,
+        indexFile,
+        failureContext('publish_commit', notApplied(), input.operationId),
+      );
 
-      const headTree = (await this.git(['rev-parse', `${head}^{tree}`])).stdout;
+      const headTree = (await this.git(['rev-parse', `${head}^{tree}`], {
+        failure: failureContext('publish_commit', notApplied(), input.operationId),
+      })).stdout;
       if (newTree === headTree) {
         // 候选内容已完整反映在当前 published：真实结果即 published(head)，无需推进 ref
         return this.completePublish(recPath, rec, { kind: 'published', version: head });
@@ -1053,14 +1640,25 @@ class GitVersionStore implements VersionStore {
       const commit = (await this.git([
         'commit-tree', newTree, '-p', head, '-m',
         `publish ${prefix}\n\noperation-id: ${input.operationId}\nmetadata-sha256: ${metadataSha}\n`,
-      ])).stdout;
+      ], {
+        failure: failureContext('publish_commit', notApplied(), input.operationId),
+      })).stdout;
       // 每次发布尝试均以 refs 保持可达；prepare 记录候选、旧 ref、目标 commit、operationId
-      await this.git(['update-ref', `${PUBLISH_ATTEMPT_REF_PREFIX}${opHash.slice(0, 16)}-${rec.attempts.length}`, commit]);
+      await this.git(['update-ref', `${PUBLISH_ATTEMPT_REF_PREFIX}${opHash.slice(0, 16)}-${rec.attempts.length}`, commit], {
+        failure: failureContext('publish_commit', notApplied(), input.operationId),
+      });
       rec.attempts.push({ commit, base: head });
-      await this.writeRecord(recPath, rec);
+      await this.writeRecord(
+        recPath,
+        rec,
+        failureContext('publish_commit', notApplied(), input.operationId),
+      );
 
       // 唯一提交点：带旧值的 update-ref 原子推进（无默认无条件 force）
-      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, head]);
+      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, head], {
+        failure: failureContext('publish_commit', unknownCommit(), input.operationId),
+        successCommit: applied(commit),
+      });
       if (cas.ok) {
         return this.completePublish(recPath, rec, { kind: 'published', version: commit });
       }
@@ -1069,12 +1667,15 @@ class GitVersionStore implements VersionStore {
       // 不归为语义冲突
     }
 
-    emitVersionStorePublishBusy(this.audit, {
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_publish_busy',
+      detail: { dir: this.repositoryDir, prefix, operationId: input.operationId, attempts: rec.attempts.length },
+    }, failureContext('publish_commit', unknownCommit(), input.operationId), () => emitVersionStorePublishBusy(this.audit, {
       dir: this.repositoryDir,
       prefix,
       operationId: input.operationId,
       attempts: rec.attempts.length,
-    });
+    }));
     // 有界耗尽返回 busy；记录保持 prepared，同 operationId 重试可续作
     return { kind: 'busy', operationId: input.operationId };
   }
@@ -1084,12 +1685,14 @@ class GitVersionStore implements VersionStore {
   // ========================================================================
 
   async readPublished(): Promise<VersionId> {
-    return asVersionId((await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`])).stdout);
+    return asVersionId((await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
+      failure: failureContext('observe', notApplied()),
+    })).stdout);
   }
 
   async pathRevision(version: VersionId, prefix: string): Promise<VersionId | null> {
-    const v = await this.requireCommit(version, 'version');
-    return this.pathRevisionOf(v, validatePrefix(prefix));
+    const v = await this.requireCommit(version, 'version', failureContext('validate', notApplied()));
+    return this.pathRevisionOf(v, validatePrefix(prefix), failureContext('observe', notApplied()));
   }
 
   /** 解析 `git log --format=%H%x00%cI%x00%B%x00` 输出为 {sha, committedAt, body}（body 不含 NUL） */
@@ -1105,12 +1708,22 @@ class GitVersionStore implements VersionStore {
 
   async history(prefix: string): Promise<VersionHistoryEntry[]> {
     const p = validatePrefix(prefix);
-    const r = await this.gitExec(['log', '--first-parent', '--format=%H%x00%cI%x00%B%x00', PUBLISHED_REF, '--', p]);
+    const r = await this.gitExec(['log', '--first-parent', '--format=%H%x00%cI%x00%B%x00', PUBLISHED_REF, '--', p], {
+      failure: failureContext('observe', notApplied()),
+    });
     if (!r.ok) {
-      throw new VersionStoreError('git_error', `git log failed: ${r.output.slice(0, 300)}`);
+      throw gitBackendFailure(`git log failed: ${r.output.slice(0, 300)}`, r, failureContext('observe', notApplied()));
     }
     if (r.stdout === '') return [];
-    return this.parseLogTriples(r.stdout).map(({ sha, committedAt, body }) => {
+    const triples = this.parseLogTriples(r.stdout);
+    if (triples.length === 0) {
+      throw structuredFailure(
+        'observation_failed',
+        'git log output malformed: no parsable entries',
+        failureContext('observe', notApplied(), undefined, [`stdout=${r.stdout}`]),
+      );
+    }
+    return triples.map(({ sha, committedAt, body }) => {
       const opLine = body.split('\n').find(l => l.startsWith('operation-id: '));
       return {
         version: asVersionId(sha),
@@ -1126,19 +1739,31 @@ class GitVersionStore implements VersionStore {
    */
   private validateSymlinkTarget(entryPath: string, target: string, prefix: string): void {
     if (target.length === 0 || target.includes('\0') || path.posix.isAbsolute(target)) {
-      throw new VersionStoreError('symlink_escape', `symlink ${entryPath} has forbidden target: ${target}`);
+      throw structuredFailure(
+        'symlink_escape',
+        `symlink ${entryPath} has forbidden target: ${target}`,
+        failureContext('export', notApplied(), undefined, [`entry=${entryPath}`, `target=${target}`]),
+      );
     }
     const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(entryPath), target));
     if (resolved !== prefix && !resolved.startsWith(`${prefix}/`)) {
-      throw new VersionStoreError('symlink_escape', `symlink ${entryPath} escapes export root: ${target}`);
+      throw structuredFailure(
+        'symlink_escape',
+        `symlink ${entryPath} escapes export root: ${target}`,
+        failureContext('export', notApplied(), undefined, [`entry=${entryPath}`, `target=${target}`]),
+      );
     }
   }
 
   async exportVersion(version: VersionId, prefix: string, destination: string): Promise<void> {
-    const v = await this.requireCommit(version, 'version');
+    const v = await this.requireCommit(version, 'version', failureContext('validate', notApplied()));
     const p = validatePrefix(prefix);
     if (!path.isAbsolute(destination)) {
-      throw new VersionStoreError('invalid_argument', `destination must be absolute: ${destination}`);
+      throw structuredFailure(
+        'invalid_argument',
+        `destination must be absolute: ${destination}`,
+        failureContext('validate', notApplied()),
+      );
     }
     const dest = path.normalize(destination);
     const realRepoDir = path.dirname(this.realGitDir);
@@ -1148,60 +1773,113 @@ class GitVersionStore implements VersionStore {
     const forbidden = [realRepoDir, this.realGitDir, path.resolve(this.repositoryDir), rawGitDir];
     for (const root of forbidden) {
       if (dest === root || dest.startsWith(root + path.sep)) {
-        throw new VersionStoreError('invalid_argument', 'destination must not be inside the repository directory');
+        throw structuredFailure(
+          'invalid_argument',
+          'destination must not be inside the repository directory',
+          failureContext('validate', notApplied()),
+        );
       }
     }
 
     // 枚举条目：gitlink 拒绝；symlink 按已定义安全策略校验（不默默当普通文本）
-    const lst = await this.gitExec(['ls-tree', '-r', '-z', v, '--', p]);
+    const lst = await this.gitExec(['ls-tree', '-r', '-z', v, '--', p], {
+      failure: failureContext('export', notApplied()),
+    });
     if (!lst.ok) {
-      throw new VersionStoreError('git_error', `git ls-tree failed: ${lst.output.slice(0, 300)}`);
+      throw gitBackendFailure(`git ls-tree failed: ${lst.output.slice(0, 300)}`, lst, failureContext('export', notApplied()));
     }
     const entries = lst.stdout.split('\0').filter(s => s.length > 0).map(line => {
       const m = line.match(/^(\d{6}) (\w+) ([0-9a-f]{40})\t(.*)$/);
       if (m === null) {
-        throw new VersionStoreError('git_error', `unparseable ls-tree entry: ${line.slice(0, 200)}`);
+        throw structuredFailure(
+          'observation_failed',
+          `unparseable ls-tree entry: ${line.slice(0, 200)}`,
+          failureContext('observe', notApplied(), undefined, [`entry=${line}`]),
+        );
       }
       return { mode: m[1], oid: m[3], path: m[4] };
     });
     if (entries.length === 0) {
-      throw new VersionStoreError('not_found', `prefix ${p} does not exist at version ${v}`);
+      throw structuredFailure(
+        'not_found',
+        `prefix ${p} does not exist at version ${v}`,
+        failureContext('export', notApplied(), undefined, [`version=${v}`, `prefix=${p}`]),
+      );
     }
     for (const entry of entries) {
       if (entry.mode === '160000') {
-        emitVersionStoreExportFailed(this.audit, {
+        const failure = structuredFailure(
+          'unsupported_entry',
+          `gitlink entry cannot be materialized: ${entry.path}`,
+          failureContext('export', notApplied(), undefined, [`entry=${entry.path}`]),
+        );
+        return this.failAudited(failure, 'snapshot_version_export_failed', {
+          dir: this.repositoryDir,
+          reason: `gitlink entry cannot be materialized: ${entry.path}`,
+          version: v,
+          prefix: p,
+          destination: dest,
+        }, () => emitVersionStoreExportFailed(this.audit, {
           dir: this.repositoryDir, reason: `gitlink entry cannot be materialized: ${entry.path}`, version: v, prefix: p, destination: dest,
-        });
-        throw new VersionStoreError('unsupported_entry', `gitlink entry cannot be materialized: ${entry.path}`);
+        }));
       }
       if (entry.mode === '120000') {
-        const blob = await this.git(['cat-file', 'blob', entry.oid], { raw: true });
+        const blob = await this.git(['cat-file', 'blob', entry.oid], {
+          raw: true,
+          failure: failureContext('export', notApplied()),
+        });
         try {
           this.validateSymlinkTarget(entry.path, blob.stdout, p);
         } catch (e) {
-          emitVersionStoreExportFailed(this.audit, {
+          if (!(e instanceof VersionStoreError)) throw e;
+          return this.failAudited(e, 'snapshot_version_export_failed', {
+            dir: this.repositoryDir,
+            reason: e.message,
+            version: v,
+            prefix: p,
+            destination: dest,
+          }, () => emitVersionStoreExportFailed(this.audit, {
             dir: this.repositoryDir, reason: (e as Error).message, version: v, prefix: p, destination: dest,
-          });
-          throw e;
+          }));
         }
       }
     }
 
     // 私有 index 读固定 commit 子树并 checkout（不 checkout 共享根、不写全局 index）
-    const sub = (await this.git(['rev-parse', `${v}:${p}`])).stdout;
+    const sub = (await this.git(['rev-parse', `${v}:${p}`], {
+      failure: failureContext('export', notApplied()),
+    })).stdout;
     await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
     const indexFile = path.join(
       this.realGitDir, 'version-store', 'index', `export-${sha256ShortHex(`${v}:${p}:${dest}`, 16)}.index`,
     );
-    await this.git(['read-tree', sub], { indexFile });
-    const checkout = await this.gitExec(['checkout-index', '-f', '-a', `--prefix=${dest}/`], { indexFile });
+    await this.git(['read-tree', sub], { indexFile, failure: failureContext('export', notApplied()) });
+    const checkout = await this.gitExec(['checkout-index', '-f', '-a', `--prefix=${dest}/`], {
+      indexFile,
+      failure: failureContext('export', notApplied()),
+    });
     if (!checkout.ok) {
-      emitVersionStoreExportFailed(this.audit, {
+      const failure = gitBackendFailure(
+        `git checkout-index failed: ${checkout.output.slice(0, 300)}`,
+        checkout,
+        failureContext('export', notApplied()),
+      );
+      return this.failAudited(failure, 'snapshot_version_export_failed', {
+        dir: this.repositoryDir,
+        reason: checkout.output,
+        version: v,
+        prefix: p,
+        destination: dest,
+      }, () => emitVersionStoreExportFailed(this.audit, {
         dir: this.repositoryDir, reason: checkout.output, version: v, prefix: p, destination: dest,
-      });
-      throw new VersionStoreError('git_error', `git checkout-index failed: ${checkout.output.slice(0, 300)}`);
+      }));
     }
-    emitVersionStoreExported(this.audit, { dir: this.repositoryDir, version: v, prefix: p, destination: dest });
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_exported',
+      detail: { dir: this.repositoryDir, version: v, prefix: p, destination: dest },
+    }, failureContext('export', notApplied()), () => {
+      emitVersionStoreExported(this.audit, { dir: this.repositoryDir, version: v, prefix: p, destination: dest });
+    });
   }
 
   /**
@@ -1210,16 +1888,23 @@ class GitVersionStore implements VersionStore {
    * gitlink 不是 prefix。
    */
   async listPrefixes(version: VersionId): Promise<string[]> {
-    const v = await this.requireCommit(version, 'version');
-    const lst = await this.gitExec(['ls-tree', '-z', v], { raw: true });
+    const v = await this.requireCommit(version, 'version', failureContext('validate', notApplied()));
+    const lst = await this.gitExec(['ls-tree', '-z', v], {
+      raw: true,
+      failure: failureContext('observe', notApplied()),
+    });
     if (!lst.ok) {
-      throw new VersionStoreError('git_error', `git ls-tree failed: ${lst.output.slice(0, 300)}`);
+      throw gitBackendFailure(`git ls-tree failed: ${lst.output.slice(0, 300)}`, lst, failureContext('observe', notApplied()));
     }
     const names: string[] = [];
     for (const line of lst.stdout.split('\0').filter((s) => s.length > 0)) {
       const m = line.match(/^(\d{6}) (\w+) ([0-9a-f]{40})\t(.*)$/);
       if (m === null) {
-        throw new VersionStoreError('git_error', `unparseable ls-tree entry: ${line.slice(0, 200)}`);
+        throw structuredFailure(
+          'observation_failed',
+          `unparseable ls-tree entry: ${line.slice(0, 200)}`,
+          failureContext('observe', notApplied(), undefined, [`entry=${line}`]),
+        );
       }
       if (m[2] !== 'tree') continue; // 顶层文件/gitlink 不是 prefix
       names.push(m[4]);
@@ -1230,9 +1915,16 @@ class GitVersionStore implements VersionStore {
   async inspectOperation(operationId: string): Promise<OperationInspection> {
     validateOperationId(operationId);
     const workspaceId = `ws-${sha256ShortHex(`begin:${operationId}`, 24)}`;
-    const wsRaw = await this.readRecord(this.workspaceRecordPath(workspaceId));
+    const wsRaw = await this.readRecord(
+      this.workspaceRecordPath(workspaceId),
+      failureContext('observe', notApplied(), operationId),
+    );
     if (wsRaw !== undefined) {
-      const rec = this.assertWorkspaceRecord(wsRaw, workspaceId);
+      const rec = this.assertWorkspaceRecord(
+        wsRaw,
+        workspaceId,
+        failureContext('observe', notApplied(), operationId),
+      );
       return {
         kind: 'workspace',
         operationId: rec.operationId,
@@ -1242,9 +1934,16 @@ class GitVersionStore implements VersionStore {
       };
     }
     const opHash = sha256Hex(`publish:${operationId}`);
-    const pubRaw = await this.readRecord(this.publishRecordPath(opHash));
+    const pubRaw = await this.readRecord(
+      this.publishRecordPath(opHash),
+      failureContext('observe', notApplied(), operationId),
+    );
     if (pubRaw !== undefined) {
-      const rec = this.assertPublishRecordShape(pubRaw, opHash);
+      const rec = this.assertPublishRecordShape(
+        pubRaw,
+        opHash,
+        failureContext('observe', notApplied(), operationId),
+      );
       let result: PublishResult | undefined;
       if (rec.status === 'completed') {
         const res = rec.result as PublishRecordResult;
@@ -1266,9 +1965,9 @@ class GitVersionStore implements VersionStore {
 }
 
 /**
- * phase 1918 Step B：独立失败协议——预期失败抛 typed VersionStoreError
- * （kind 携带分类），不可预期失败（spawn/signal/timeout/IO）原样冒泡；
- * 绝不清理 .git / 工作区 / 操作记录。
+ * 独立失败协议：typed VersionStoreError 同时携带 kind、原 cause、阶段与提交事实；
+ * spawn/signal/timeout 是 backend_failure，绝不作为普通 CAS 竞争，也绝不清理
+ * .git / 工作区 / 操作记录。
  */
 export async function createVersionStore(options: VersionStoreOptions): Promise<VersionStore> {
   return createGitVersionStore(options, defaultExec);
