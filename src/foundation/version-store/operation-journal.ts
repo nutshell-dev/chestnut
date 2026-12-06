@@ -263,6 +263,15 @@ export class GitOperationJournal implements OperationJournal {
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
       return { kind: 'written', head: observed };
     }
+    if (observed !== null && expected !== null && observed.revision === expected.revision) {
+      // An unchanged authority is not a winner. Treating expected as its own
+      // successor would make save recapture/retry after an ordinary CAS failure.
+      throw error(
+        'backend_failure', 'operation ref CAS failed without advancing the record', next.operationId,
+        cas.cause, [...gitEvidence(cas), `expected=${expectedRevision}`, `unadoptedCommit=${commit}`,
+          `observed=${observed.revision}`],
+      );
+    }
     if (observed !== null && expected !== null) {
       const ancestor = await this.gitExec(['merge-base', '--is-ancestor', expected.revision, observed.revision]);
       if (ancestor.ok) return { kind: 'advanced', head: observed };

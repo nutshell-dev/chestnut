@@ -22,6 +22,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import {
   convertOperationsToLegacyFixture,
   failOperationRecordExec,
+  readOperationFact,
 } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
@@ -231,6 +232,43 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     expect(replay).toBe(firstTip);
     await expect(store2.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'drift' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
+  });
+
+  it('inspectOperation 只读对账 prepared candidate：后续分支推进仍按祖先识别原版本', async () => {
+    const failCompleted = { value: true };
+    const injectExec = failOperationRecordExec(failCompleted,
+      record => record.kind === 'save' && record.data.status === 'completed');
+    const store1 = await makeStore(undefined, undefined, injectExec);
+    const base = await store1.readPublished();
+    const ws = await store1.begin({ operationId: 'inspect-ancestor-begin', base });
+    const file = path.join(ws.path, 'skills', 'a', 'SKILL.md');
+    fsSync.mkdirSync(path.dirname(file), { recursive: true });
+    fsSync.writeFileSync(file, 'candidate bytes\n');
+    await expect(store1.save({ workspaceId: ws.id, operationId: 'inspect-ancestor-save', message: 'first' }))
+      .rejects.toThrow('injected operation record failure');
+    const candidate = git(repositoryDir(), 'rev-parse', workspaceRef(ws.id));
+
+    expect(await store1.inspectOperation('inspect-ancestor-save')).toEqual({
+      kind: 'save', operationId: 'inspect-ancestor-save', status: 'completed', workspaceId: ws.id,
+      version: candidate,
+    });
+    // 记录仍是 candidate/prepared；另一个保存把 branch 推到 candidate 之后。
+    const stalled = await readOperationFact(repositoryDir(), 'inspect-ancestor-save');
+    expect(stalled.record.kind === 'save' && stalled.record.data.status).toBe('candidate');
+    fsSync.writeFileSync(file, 'later bytes\n');
+    const store2 = await makeStore();
+    const later = await store2.save({ workspaceId: ws.id, operationId: 'inspect-ancestor-later', message: 'later' });
+    expect(git(repositoryDir(), 'rev-parse', workspaceRef(ws.id))).toBe(later);
+    expect(await store2.inspectOperation('inspect-ancestor-save')).toEqual({
+      kind: 'save', operationId: 'inspect-ancestor-save', status: 'completed', workspaceId: ws.id,
+      version: candidate,
+    });
+
+    failCompleted.value = false;
+    const healed = await store2.save({ workspaceId: ws.id, operationId: 'inspect-ancestor-save', message: 'first' });
+    expect(healed).toBe(candidate);
+    expect(git(repositoryDir(), 'rev-parse', workspaceRef(ws.id))).toBe(later);
+    expect(git(repositoryDir(), 'show', `${healed}:skills/a/SKILL.md`)).toBe('candidate bytes');
   });
 
   it('metadata 原文恢复：发布后重启可读取；CAS 后回执丢失恢复同版本同依据；旧记录显式 null（phase 1920）', async () => {

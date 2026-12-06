@@ -84,7 +84,9 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     if (save.record.kind !== 'save') throw new Error('save fixture expected');
     await replaceOperationFact(repositoryDir(), save, {
       ...save.record,
-      data: { ...save.record.data, status: 'prepared', version: undefined, noChange: undefined },
+      data: {
+        ...save.record.data, status: 'prepared', candidate: undefined, version: undefined, noChange: undefined,
+      },
     });
     const publish = await readOperationFact(repositoryDir(), 'legacy-publish');
     if (publish.record.kind !== 'publish') throw new Error('publish fixture expected');

@@ -353,6 +353,7 @@ const RESOURCE_FILES = [
   'tests/foundation/skill-system/skill-basis-required.test.ts',
   'tests/foundation/version-store/version-export.test.ts',
   'tests/foundation/version-store/failure-facts.test.ts',
+  'tests/foundation/version-store/save-facts.test.ts',
   'tests/foundation/version-store/repository-inspection.test.ts',
   'tests/foundation/version-store/repository-lifecycle.test.ts',
   'tests/foundation/version-store/version-operation-query-failure.test.ts',

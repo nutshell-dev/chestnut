@@ -23,18 +23,29 @@ export interface WorkspaceRecord {
   gitDir: string;
 }
 
+export type SaveRecordStatus = 'claimed' | 'captured' | 'candidate' | 'completed' | 'prepared';
+
 export interface SaveRecord {
   schema: 1;
   kind: 'save';
   operationId: string;
   workspaceId: string;
   messageSha256: string;
-  status: 'prepared' | 'completed';
+  /** prepared is the pre-G persisted shape; new writes use the explicit stage names. */
+  status: SaveRecordStatus;
   tree?: string;
   baseTip?: string;
   candidate?: string;
   version?: string;
   noChange?: boolean;
+}
+
+/** Derive the stage of a legacy prepared record without changing its persisted bytes. */
+export function saveRecordStage(record: SaveRecord): Exclude<SaveRecordStatus, 'prepared'> {
+  if (record.status !== 'prepared') return record.status;
+  if (record.candidate !== undefined) return 'candidate';
+  if (record.tree !== undefined) return 'captured';
+  return 'claimed';
 }
 
 export type PublishRecordResult =
@@ -169,7 +180,8 @@ function validateWorkspace(data: unknown, operationId: string, input: Extract<Op
 function validateSave(data: unknown, operationId: string, input: Extract<OperationInput, { kind: 'save' }>): void {
   if (!isObject(data) || data.schema !== 1 || data.kind !== 'save' || data.operationId !== operationId ||
     data.workspaceId !== input.workspaceId || data.messageSha256 !== input.messageSha256 ||
-    (data.status !== 'prepared' && data.status !== 'completed')) {
+    (data.status !== 'claimed' && data.status !== 'captured' && data.status !== 'candidate' &&
+      data.status !== 'completed' && data.status !== 'prepared')) {
     throw failure('save operation data is invalid', operationId);
   }
   for (const key of ['tree', 'baseTip', 'candidate', 'version'] as const) {
@@ -182,9 +194,42 @@ function validateSave(data: unknown, operationId: string, input: Extract<Operati
     throw failure('save operation noChange is invalid', operationId);
   }
   if (data.status === 'completed') {
-    if (!SHA1_RE.test(data.version as string)) throw failure('completed save has no version', operationId);
-  } else if (data.version !== undefined || (data.candidate !== undefined && data.baseTip === undefined)) {
-    throw failure('prepared save shape is invalid', operationId);
+    // Legacy completed records may omit noChange; every G write records it.
+    if (!SHA1_RE.test(data.version as string)) {
+      throw failure('completed save has no version', operationId);
+    }
+    // Format-1 completed records may contain only version/noChange. Whenever the
+    // captured facts are present, they must agree with the terminal fact.
+    if (data.noChange === true && data.baseTip !== undefined && data.version !== data.baseTip) {
+      throw failure('completed noChange save does not name its captured baseTip', operationId);
+    }
+    if (data.noChange === false && data.candidate !== undefined && data.version !== data.candidate) {
+      throw failure('completed save does not name its candidate', operationId);
+    }
+    return;
+  }
+  if (data.version !== undefined || data.noChange !== undefined) {
+    throw failure('unfinished save has a terminal result', operationId);
+  }
+  const legacyCandidateWithoutTree = data.status === 'prepared' && data.candidate !== undefined &&
+    data.tree === undefined && data.baseTip !== undefined;
+  if ((data.tree === undefined) !== (data.baseTip === undefined) && !legacyCandidateWithoutTree) {
+    throw failure('captured save tree/baseTip must be recorded as a pair', operationId);
+  }
+  if (data.status === 'claimed' && (data.tree !== undefined || data.candidate !== undefined)) {
+    throw failure('claimed save has captured facts', operationId);
+  }
+  if (data.status === 'captured' && (data.tree === undefined || data.candidate !== undefined)) {
+    throw failure('captured save shape is invalid', operationId);
+  }
+  if (data.status === 'candidate' &&
+    (data.tree === undefined || data.baseTip === undefined || data.candidate === undefined)) {
+    throw failure('candidate save shape is invalid', operationId);
+  }
+  // Legacy prepared candidate records did not always retain tree. All other
+  // prepared shapes follow the same pair invariants as their derived G stage.
+  if (data.status === 'prepared' && data.candidate !== undefined && data.baseTip === undefined) {
+    throw failure('prepared save candidate has no baseTip', operationId);
   }
 }
 
