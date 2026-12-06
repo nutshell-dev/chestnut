@@ -184,6 +184,13 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     }
   }
 
+  function readPersistedCandidate(editId: string): string | null {
+    const record = JSON.parse(fsSync.readFileSync(
+      path.join(versionStateDir(), 'edits', `${editId}.json`), 'utf8',
+    )) as { candidate: string | null };
+    return record.candidate;
+  }
+
   async function beginVia(name: string, reason: string): Promise<{ editId: string; workspace: string }> {
     const cap = captureStdout();
     try {
@@ -266,9 +273,9 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     const [bRetry, aPublished, bConflict] = history;
     expect(bRetry.editId).toBe(bRetryId);
     expect(bRetry.parentEditId).toBe(bBegin.editId);
-    expect(bRetry.version).toMatch(/^[0-9a-f]{40}$/);
+    expect(bRetry.version).toBe((await versions.readPublished('report-pattern')).sourceVersion);
     expect(bConflict.editId).toBe(bBegin.editId);
-    expect(bConflict.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(bConflict.candidate).toBe(readPersistedCandidate(bBegin.editId));
     expect(bConflict.current).toBe(aPublished.version);
     expect(aPublished.basis.actor).toBe(`subagent:${deriveShortIdFromTaskId(makeFullTaskId(taskA.id))}`);
     expect(aPublished.basis.sourceRefs).toEqual([`subagent-task:${taskA.id}`, taskA.correlationRef]);
@@ -296,10 +303,11 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     // 显式取消：先保存可保存内容再登记，候选长期可读
     const cancelled = await versions.cancelEdit(cBegin.editId);
     expect(cancelled.status).toBe('cancelled');
-    expect(cancelled.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(cancelled.candidate).toBe(readPersistedCandidate(cBegin.editId));
     // 历史仍呈现 cancelled（含候选与依据），不消失
     const history = await versions.editHistory('timeout-skill');
     expect(history).toHaveLength(1);
     expect(history[0].status).toBe('cancelled');
+    expect(history[0].candidate).toBe(cancelled.candidate);
   });
 });

@@ -169,7 +169,8 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     const entry: SkillHistoryEntry = history[0];
     expect(entry.status).toBe('published');
     expect(entry.operationId).toBe('imp-beta-legacy');
-    expect(entry.version).toMatch(/^[0-9a-f]{40}$/);
+    expect(entry.version).toBe(imp.kind === 'published' ? imp.version : null);
+    expect(entry.version).toBe((await svc.readPublished('beta')).sourceVersion);
     expect(entry.basis).toBeNull(); // 缺失事实显式呈现，绝不伪造依据
 
     // 损坏的持久依据（无法解析为 basis）→ loud store_error，不静默降级为缺失

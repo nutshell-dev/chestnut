@@ -209,7 +209,6 @@ describe.skipIf(!gitAvailable)('SkillVersions 多实例索引一致性（Phase 1
       expect(armed).toBe(false);
       const publishedHead = git(repositoryDir(), 'rev-parse', 'refs/version/published');
       const published = await svc1.readPublished('beta');
-      expect(published.sourceVersion).toMatch(/^[0-9a-f]{40}$/);
       expect(readStateSkills()).toEqual(['alpha']);
       expect(readImportRecord(input.operationId)).toMatchObject({ status: 'prepared' });
 

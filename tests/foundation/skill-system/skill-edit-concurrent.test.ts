@@ -90,6 +90,13 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     fsSync.writeFileSync(abs, content);
   }
 
+  function readPersistedCandidate(editId: string): string | null {
+    const record = JSON.parse(fsSync.readFileSync(
+      path.join(stateDir(), 'edits', `${editId}.json`), 'utf8',
+    )) as { candidate: string | null };
+    return record.candidate;
+  }
+
   /** exec 屏障：match 命中且 armed 时先执行 hook 再放行真实 git（确定性并发交错） */
   async function barrierExec(
     ref: { armed: boolean },
@@ -124,7 +131,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     });
     const editB = await svcB.beginEdit({ skillName: 'alpha', requestId: 'req-alpha-B', basis });
     expect(editB.base).toBe(editA.base);
-    expect(editA.basePathRevision).toMatch(/^[0-9a-f]{40}$/);
+    expect(editA.basePathRevision).toBe((await svcA.readPublished('alpha')).sourceVersion);
     expect(editA.path.startsWith(workspaceParent())).toBe(true);
     expect(editA.path.endsWith(`${path.sep}alpha`)).toBe(true);
 
@@ -137,7 +144,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     if (rB.kind === 'conflict') {
       expect(rB.editId).toBe(editB.editId);
       expect(rB.base).toBe(editB.base);
-      expect(rB.current).toMatch(/^[0-9a-f]{40}$/);
+      expect(rB.current).toBe((await svcA.readPublished('alpha')).sourceVersion);
       expect(rB.current).not.toBe(editB.base);
       // 冲突候选保留可达（不删除 loser 分支）
       expect(git(repositoryDir(), 'show', `${rB.candidate}:alpha/extra.md`)).toContain('EXTRA-B');
@@ -283,7 +290,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
 
     const info = await svc.cancelEdit(edit.editId);
     expect(info.status).toBe('cancelled');
-    expect(info.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(info.candidate).toBe(readPersistedCandidate(edit.editId));
     // 取消前保存的候选长期可读
     expect(git(repositoryDir(), 'show', `${info.candidate}:alpha/SKILL.md`)).toContain('# Alpha cancelled work');
 
@@ -337,7 +344,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     // 候选保留：状态 saved、候选可读、不伪装终态
     const info = await svc.editStatus(edit.editId);
     expect(info.status).toBe('saved');
-    expect(info.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(info.candidate).toBe(readPersistedCandidate(edit.editId));
     expect(git(repositoryDir(), 'show', `${info.candidate}:beta/SKILL.md`)).toContain('# Beta hijacked');
     // 已发布 beta 不受影响
     expect(await svc.loadPublished('beta')).toContain('# Beta orig');
@@ -367,7 +374,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     });
     const info = await svc.editStatus(edit.editId);
     expect(info.status).toBe('saved');
-    expect(info.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(info.candidate).toBe(readPersistedCandidate(edit.editId));
     expect(events.some(e => e[0] === 'skill_version_edit_validation_failed')).toBe(true);
     expect(events.some(e => e[0] === 'skill_version_edit_began')).toBe(true);
   });

@@ -28,7 +28,7 @@ export interface SkillBasis {
  */
 export interface PublishedSkill {
   name: string;
-  /** 该技能最近一次发布变更的版本身份（40-hex commit；不可变、可持久化） */
+  /** 该技能最近一次发布变更的不透明版本身份（不可变、可持久化） */
   sourceVersion: string;
 }
 
@@ -144,7 +144,7 @@ export interface AmendEditBasisInput {
  * 缺失字段显式 null，绝不伪造。
  */
 export interface SkillHistoryEntry {
-  /** 已发布版本身份（40-hex；未发布的事务条目为 null） */
+  /** 已发布的不透明版本身份（未发布的事务条目为 null） */
   version: string | null;
   /** 条目时间（ISO 8601）：published = commit 时间；事务条目 = 记录 updatedAt */
   at: string;
@@ -162,7 +162,7 @@ export interface SkillHistoryEntry {
 export interface ExportSkillVersionInput {
   /** 技能名（版本库顶层前缀） */
   name: string;
-  /** 已发布版本身份（40-hex commit；来源选定后跨重启不变） */
+  /** 已发布的不透明版本身份（来源选定后跨重启不变） */
   version: string;
   /** 独占空目标绝对目录（覆盖同名文件、不清理多余文件；不得在版本库内） */
   destination: string;
@@ -227,9 +227,9 @@ export interface SkillVersions {
   // ---- Phase 1919 Step F：安装来源版本固定 ----
 
   /**
-   * 导出指定已发布版本的技能子树到独占空目录（安装 pinning：来源 commit 选定后
-   * 跨重启/并发发布不变）。commit 缺失/损坏 typed 失败（不回退 live）；
-   * version 必须是 40-hex commit 身份。
+   * 导出指定已发布版本的技能子树到独占空目录（安装 pinning：来源版本选定后
+   * 跨重启/并发发布不变）。版本缺失/损坏 typed 失败（不回退 live）；
+   * version 只要求非空字符串，由版本 owner 验证并解析不透明身份。
    */
   exportSkillVersion(input: ExportSkillVersionInput): Promise<void>;
 }

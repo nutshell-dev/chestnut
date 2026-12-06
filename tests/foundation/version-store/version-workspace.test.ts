@@ -31,6 +31,10 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
+function workspaceRef(workspaceId: string): string {
+  return `refs/version/workspaces/${workspaceId}`;
+}
+
 interface Fixture {
   store: VersionStore;
   repositoryDir: string;
@@ -125,10 +129,9 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const { store, repositoryDir, events, published } = await makeStore();
     const ws = await store.begin({ operationId: 'op-begin-1', base: published as VersionId });
 
-    expect(ws.base).toBe(published);
-    expect(ws.branch).toBe(`refs/version/workspaces/${ws.id}`);
+    expect(ws).toEqual({ id: ws.id, base: published, path: ws.path });
     expect(fsSync.existsSync(path.join(ws.path, '.git'))).toBe(true);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(published);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(published);
     // 工作区记录落盘
     const recRaw = fsSync.readFileSync(
       path.join(repositoryDir, '.git', 'version-store', 'workspaces', `${ws.id}.json`), 'utf8');
@@ -142,10 +145,8 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.writeFileSync(path.join(ws1.path, 'draft.txt'), 'unsaved\n');
 
     const ws2 = await store.begin({ operationId: 'op-reopen', base: published as VersionId });
-    expect(ws2.id).toBe(ws1.id);
-    expect(ws2.path).toBe(ws1.path);
-    expect(ws2.branch).toBe(ws1.branch);
-    expect(git(repositoryDir, 'rev-parse', ws1.branch)).toBe(published);
+    expect(ws2).toEqual(ws1);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws1.id))).toBe(published);
     expect(fsSync.readFileSync(path.join(ws2.path, 'draft.txt'), 'utf8')).toBe('unsaved\n');
   });
 
@@ -200,7 +201,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
 
     const v2 = await store.save({ workspaceId: ws.id, operationId: 'save-idem', message: 'm' });
     expect(v2).toBe(v1);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(v1);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(v1);
 
     await expect(store.save({ workspaceId: ws.id, operationId: 'save-idem', message: 'different' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
@@ -214,7 +215,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
 
     const v2 = await store.save({ workspaceId: ws.id, operationId: 'save-nc-2', message: 'm2' });
     expect(v2).toBe(v1);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(v1);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(v1);
   });
 
   it('反向：两个工作区不共享 index——各自捕获各自内容', async () => {
@@ -257,12 +258,12 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       .rejects.toMatchObject({ kind: 'git_error' });
     // 库完好、published 不动、无成功记录
     expect(git(repositoryDir, 'rev-parse', 'refs/version/published')).toBe(published);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(published);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(published);
     expect(events.some(([t]) => t === 'snapshot_version_save_failed')).toBe(true);
 
     failAdd = false;
     const v = await store.save({ workspaceId: ws.id, operationId: 'save-fail', message: 'm' });
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(v);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(v);
   });
 
   it('save 回执丢失（CAS 后完成记录写失败）：重试返回首次版本，绝不重新捕获可变工作区（phase 1920）', async () => {
@@ -286,17 +287,17 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       .rejects.toThrow('injected: crash after CAS before save receipt');
 
     // CAS 已真实发生：分支尖 = 首次提交；记录停在 prepared
-    const firstTip = git(repo, 'rev-parse', ws.branch);
+    const firstTip = git(repo, 'rev-parse', workspaceRef(ws.id));
     expect(firstTip).not.toBe(published);
-    const commitsBefore = git(repo, 'rev-list', '--count', ws.branch);
+    const commitsBefore = git(repo, 'rev-list', '--count', workspaceRef(ws.id));
 
     // 工作区继续改写：重试不得重新捕获这些内容，只能返回首次保存版本
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-after-crash\n');
     failCompleted = false;
     const healed = await store.save({ workspaceId: ws.id, operationId: 'save-rcpt', message: 'm' });
     expect(healed).toBe(firstTip);
-    expect(git(repo, 'rev-parse', ws.branch)).toBe(firstTip);
-    expect(git(repo, 'rev-list', '--count', ws.branch)).toBe(commitsBefore);
+    expect(git(repo, 'rev-parse', workspaceRef(ws.id))).toBe(firstTip);
+    expect(git(repo, 'rev-list', '--count', workspaceRef(ws.id))).toBe(commitsBefore);
     expect(git(repo, 'show', `${healed}:a.txt`)).toBe('v1');
     // 再次重放稳定
     const again = await store.save({ workspaceId: ws.id, operationId: 'save-rcpt', message: 'm' });
@@ -333,13 +334,13 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       .split('\n').filter(Boolean);
     expect(attemptRefs.length).toBe(1);
     const candidate = git(repositoryDir, 'rev-parse', attemptRefs[0]);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(published);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(published);
 
     failCas = false;
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-late\n');
     const v = await store.save({ workspaceId: ws.id, operationId: 'save-cas', message: 'm' });
     expect(v).toBe(candidate);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(candidate);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(candidate);
     expect(git(repositoryDir, 'show', `${v}:a.txt`)).toBe('v1');
   });
 
@@ -367,7 +368,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       .split('\n').filter(Boolean);
     expect(attemptRefs.length).toBe(1);
     const candidate = git(repo, 'rev-parse', attemptRefs[0]);
-    expect(git(repo, 'rev-parse', ws.branch)).toBe(published);
+    expect(git(repo, 'rev-parse', workspaceRef(ws.id))).toBe(published);
 
     failCandidate = false;
     fsSync.writeFileSync(path.join(ws.path, 'a.txt'), 'v2-late\n');
@@ -429,7 +430,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
       .rejects.toMatchObject({ kind: 'invalid_argument' });
     const ws3 = await store2.begin({ operationId: 'op-drift', base: published as VersionId });
     expect(ws3).toEqual(ws2);
-    expect(git(repositoryDir, 'rev-parse', ws.branch)).toBe(other);
+    expect(git(repositoryDir, 'rev-parse', workspaceRef(ws.id))).toBe(other);
     const recRaw = JSON.parse(fsSync.readFileSync(
       path.join(repositoryDir, '.git', 'version-store', 'workspaces', `${ws.id}.json`), 'utf8')) as Record<string, unknown>;
     expect(recRaw.base).toBe(published);

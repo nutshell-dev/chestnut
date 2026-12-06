@@ -96,6 +96,13 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     fsSync.writeFileSync(abs, content);
   }
 
+  function readPersistedCandidate(editId: string): string | null {
+    const record = JSON.parse(fsSync.readFileSync(
+      path.join(stateDir(), 'edits', `${editId}.json`), 'utf8',
+    )) as { candidate: string | null };
+    return record.candidate;
+  }
+
   it('新技能 edit 发布后 state.lock 写入失败：同实例重试恢复索引且不重发', async () => {
     seedAlphaBaseline();
     let armed = false;
@@ -128,7 +135,6 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     expect(armed).toBe(false);
     const publishedHead = git(repositoryDir(), 'rev-parse', 'refs/version/published');
     const published = await svc.readPublished('beta');
-    expect(published.sourceVersion).toMatch(/^[0-9a-f]{40}$/);
     expect(JSON.parse(fsSync.readFileSync(path.join(stateDir(), 'state.json'), 'utf-8')).skills).toEqual(['alpha']);
     expect(JSON.parse(
       fsSync.readFileSync(path.join(stateDir(), 'edits', `${edit.editId}.json`), 'utf-8'),
@@ -221,7 +227,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
 
     const info = await svc2.editStatus(edit.editId);
     expect(info.status).toBe('published');
-    expect(info.version).toMatch(/^[0-9a-f]{40}$/);
+    expect(info.version).toBe(raw[0].version);
     // 不重复发布：对账不推进 published ref
     expect(git(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(publishedHead);
     // 新内容可经固定版本读取
@@ -299,7 +305,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     const info1 = await svc1.editStatus(edit.editId);
     expect(info1.status).toBe('saved');
     expect(info1.publishOperationId).toBe(r.operationId);
-    expect(info1.candidate).toMatch(/^[0-9a-f]{40}$/);
+    expect(info1.candidate).toBe(readPersistedCandidate(edit.editId));
     expect(git(repositoryDir(), 'show', `${info1.candidate}:alpha/SKILL.md`)).toContain('# Alpha busy');
 
     // 重启查询不误报：Snapshot 记录 prepared 未完成，业务状态保持 saved
@@ -330,7 +336,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     expect(alphaHistory.map(i => i.editId)).toEqual([edit2.editId, edit1.editId]); // 新→旧
     expect(alphaHistory[0].status).toBe('cancelled');
     expect(alphaHistory[1].status).toBe('published');
-    expect(alphaHistory[1].version).toMatch(/^[0-9a-f]{40}$/);
+    expect(alphaHistory[1].version).toBe((await svc2.readPublished('alpha')).sourceVersion);
     expect(alphaHistory[1].basis).toEqual(basis);
     expect(alphaHistory[1].parentEditId).toBeNull();
 

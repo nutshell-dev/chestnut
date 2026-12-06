@@ -1255,8 +1255,8 @@ export class SkillVersionService implements SkillVersions {
    */
   async exportSkillVersion(input: ExportSkillVersionInput): Promise<void> {
     const name = validateSkillName(input.name);
-    if (!/^[0-9a-f]{40}$/.test(input.version)) {
-      throw new SkillVersionError('invalid_argument', `version must be a 40-hex commit id: ${input.version}`);
+    if (typeof input.version !== 'string' || input.version.length === 0) {
+      throw new SkillVersionError('invalid_argument', 'version must be a non-empty string');
     }
     if (!path.isAbsolute(input.destination)) {
       throw new SkillVersionError('invalid_argument', `destination must be an absolute path: ${input.destination}`);
@@ -1271,6 +1271,7 @@ export class SkillVersionService implements SkillVersions {
         throw new SkillVersionError(
           kind,
           `export skill "${name}" at version ${input.version} failed: ${e.message}`,
+          { cause: e },
         );
       }
       throw e;

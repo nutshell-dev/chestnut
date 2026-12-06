@@ -549,7 +549,7 @@ class GitVersionStore implements VersionStore {
       if (!tip.ok) {
         throw new VersionStoreError('record_corrupt', `workspace branch missing: ${rec.branch}`);
       }
-      return { id: rec.workspaceId, base: asVersionId(rec.base), path: rec.path, branch: rec.branch };
+      return { id: rec.workspaceId, base: asVersionId(rec.base), path: rec.path };
     }
 
     const branch = WORKSPACE_REF_PREFIX + workspaceId;
@@ -601,7 +601,7 @@ class GitVersionStore implements VersionStore {
       branch,
       operationId: input.operationId,
     });
-    return { id: workspaceId, base, path: wsPath, branch };
+    return { id: workspaceId, base, path: wsPath };
   }
 
   // ========================================================================
@@ -1239,7 +1239,6 @@ class GitVersionStore implements VersionStore {
         operationId: rec.operationId,
         workspaceId: rec.workspaceId,
         path: rec.path,
-        branch: rec.branch,
         base: asVersionId(rec.base),
       };
     }
@@ -1258,7 +1257,6 @@ class GitVersionStore implements VersionStore {
         kind: 'publish',
         operationId: rec.operationId,
         status: rec.status,
-        attempts: rec.attempts.map(a => a.commit),
         result,
         // 旧记录无原文：null 显式标记不可完整恢复，绝不伪造依据
         metadata: rec.metadata ?? null,

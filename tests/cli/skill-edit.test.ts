@@ -74,13 +74,13 @@ const REAL_CLI_WORKFLOW_TEST_TIMEOUT_MS = 2 * WORKFLOW_TEST_TIMEOUT_MS;
 describe('技能编辑 Workspace 输出解析契约（phase 2254 Step C）', () => {
   it('LF：完整保留绝对路径中的空格、单引号、非 ASCII 与尾部空白', () => {
     const workspace = "/tmp/skill edit's/技能工作区 ";
-    const output = `Edit began: edit-123\nWorkspace: ${workspace}\nBase: ${'0'.repeat(40)}\n`;
+    const output = `Edit began: edit-123\nWorkspace: ${workspace}\nBase: revision:sample/甲\n`;
     expect(readSkillEditWorkspace(output)).toBe(workspace);
   });
 
   it('CRLF：只移除行结束符并返回完整路径', () => {
     const workspace = "/tmp/retry workspace's/技能";
-    const output = `Retry edit began: edit-456\r\nWorkspace: ${workspace}\r\nBase: ${'0'.repeat(40)}\r\n`;
+    const output = `Retry edit began: edit-456\r\nWorkspace: ${workspace}\r\nBase: revision:sample/甲\r\n`;
     expect(readSkillEditWorkspace(output)).toBe(workspace);
   });
 
@@ -232,7 +232,6 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     expect(text).toContain('Source refs: none');
     expect(text).toContain(`History for dispatch skill "alpha" (newest first):`);
     // Phase 1923 Step B：提交信息完整——版本/操作/commit 时间/编辑事务身份
-    expect(text).toMatch(/Version: [0-9a-f]{40}/);
     expect(text).toContain(`Operation: edit-publish-${editId}`);
     expect(text).toMatch(/At: \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/);
     expect(text).toContain(`Edit: ${editId}`);
@@ -245,6 +244,8 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
+    const publishedInfo = await versions.editStatus(editId);
+    expect(text).toContain(`Version: ${publishedInfo.version}`);
     expect(await versions.loadPublished('alpha')).toContain('# Alpha v2');
   });
 
@@ -297,9 +298,17 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     const cliErr = err as CliError;
     expect(cliErr.code).toBe(EXIT_EDIT_CONFLICT);
     expect(cliErr.message).toContain('kind=conflict');
-    expect(cliErr.message).toMatch(/current: [0-9a-f]{40}/);
+    const versions = await createSkillVersions({
+      repositoryDir: dispatchDir(),
+      workspaceParent: workspacesDir(),
+      stateDir: versionStateDir(),
+      fsFactory: deps.fsFactory,
+      audit: makeAudit().audit,
+    });
+    const conflictInfo = await versions.editStatus(b.editId);
+    expect(cliErr.message).toContain(`current: ${conflictInfo.current}`);
     expect(cliErr.message).toContain(`chestnut dispatch-skill edit retry ${b.editId}`);
-    expect(cliErr.message).toMatch(/candidate retained.*[0-9a-f]{40}/);
+    expect(cliErr.message).toContain(`candidate retained (not overwritten, not merged): ${conflictInfo.candidate}`);
   });
 
   it('busy：CAS 锁注入耗尽 → 退出码 4 + kind=busy；解锁后同命令续作发布', async () => {
@@ -352,7 +361,15 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     const cliErr = err as CliError;
     expect(cliErr.code).toBe(EXIT_EDIT_BASIS_REQUIRED);
     expect(cliErr.message).toContain('kind=basis_required');
-    expect(cliErr.message).toMatch(/candidate retained.*[0-9a-f]{40}/);
+    const versions = await createSkillVersions({
+      repositoryDir: dispatchDir(),
+      workspaceParent: workspacesDir(),
+      stateDir: versionStateDir(),
+      fsFactory: deps.fsFactory,
+      audit: makeAudit().audit,
+    });
+    const blockedInfo = await versions.editStatus(editId);
+    expect(cliErr.message).toContain(`candidate retained (saved, not published, not overwritten): ${blockedInfo.candidate}`);
     expect(cliErr.message).toContain(`chestnut dispatch-skill edit basis ${editId} --actor`);
     expect(cliErr.message).toContain(`chestnut dispatch-skill edit submit ${editId}`);
 
@@ -523,7 +540,14 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
     expect(editId).toMatch(/^edit-[0-9a-f]{24}$/);
     expect(workspace.startsWith(workspacesDir())).toBe(true);
     expect(fsSync.existsSync(workspace)).toBe(true);
-    expect(begin.stdout).toMatch(/Base: [0-9a-f]{40}/);
+    const versions = await createSkillVersions({
+      repositoryDir: dispatchDir(),
+      workspaceParent: workspacesDir(),
+      stateDir: versionStateDir(),
+      fsFactory: deps.fsFactory,
+      audit: makeAudit().audit,
+    });
+    expect(begin.stdout).toContain(`Base: ${(await versions.editStatus(editId)).base}`);
 
     writeWs(workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha real chain\n'));
     const submit = await runCli(['dispatch-skill', 'edit', 'submit', editId]);
