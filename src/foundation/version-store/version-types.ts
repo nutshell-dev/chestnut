@@ -1,5 +1,5 @@
 /**
- * Phase 1918 Step B: Snapshot 通用版本库类型契约。
+ * Phase 1918 Step B: VersionStore 通用版本库类型契约。
  *
  * 与 Snapshot（自动快照 init/commit）正交：本族类型承载「独立目录版本库」的
  * 显式版本操作。Step B 冻结最小接口（分支工作区 begin/save）；按路径条件发布

@@ -16,8 +16,8 @@ import { createHash } from 'crypto';
 import { createRequire } from 'node:module';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore } from '../../../src/foundation/snapshot/index.js';
-import type { PublishResult, VersionId, VersionStore } from '../../../src/foundation/snapshot/index.js';
+import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import type { PublishResult, VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import {
@@ -35,7 +35,7 @@ import {
   type ExecHandle,
   type ExecutionIdentity,
 } from '../../../src/foundation/process-exec/index.js';
-import { runPublishCase, type PublishCase } from './publish-case.js';
+import { runPublishCase, type PublishCase } from '../snapshot/publish-case.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -741,7 +741,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
         process.execPath,
         [
           cli, 'run', '--config', path.join(repoRoot, '.config/vitest.config.ts'),
-          'tests/foundation/snapshot/version-publish.test.ts', '-t', INNER_TIMEOUT_TITLE,
+          'tests/foundation/version-store/version-publish.test.ts', '-t', INNER_TIMEOUT_TITLE,
         ],
         {
           cwd: repoRoot,

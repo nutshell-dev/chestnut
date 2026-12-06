@@ -1412,7 +1412,9 @@
       "snapshot_status_stderr",
       "snapshot_sync_clean_failed",
       "snapshot_sync_restore_failed",
-      "snapshot_try_clear_failed",
+      "snapshot_try_clear_failed"
+    ],
+    "foundation_version-store_audit-events": [
       "snapshot_version_init_failed",
       "snapshot_version_workspace_began",
       "snapshot_version_saved",
@@ -1422,7 +1424,8 @@
       "snapshot_version_publish_busy",
       "snapshot_version_publish_failed",
       "snapshot_version_exported",
-      "snapshot_version_export_failed"
+      "snapshot_version_export_failed",
+      "directory_version_backend_diagnostic"
     ],
     "foundation_stream_audit-events": [
       "stream_append_failed",

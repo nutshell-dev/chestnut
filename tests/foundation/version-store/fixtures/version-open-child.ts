@@ -14,7 +14,7 @@ import { exec as defaultExec } from '../../../../src/foundation/process-exec/ind
 import { noopAuditLog } from '../../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
-import { createVersionStore } from '../../../../src/foundation/snapshot/index.js';
+import { createVersionStore } from '../../../../src/foundation/version-store/index.js';
 
 type WorkerMode = 'initiator' | 'follower';
 

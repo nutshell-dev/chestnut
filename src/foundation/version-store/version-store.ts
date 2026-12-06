@@ -20,23 +20,22 @@
 
 import * as path from 'path';
 import { formatErr, sha256Hex, sha256ShortHex } from '../node-utils/index.js';
-import { exec as defaultExec } from '../process-exec/index.js';
+import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
 import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
-import type { GitExecError } from './git-errors.js';
 import {
-  emitSnapshotVersionExported,
-  emitSnapshotVersionExportFailed,
-  emitSnapshotVersionInitFailed,
-  emitSnapshotVersionPublishBusy,
-  emitSnapshotVersionPublishConflict,
-  emitSnapshotVersionPublished,
-  emitSnapshotVersionPublishFailed,
-  emitSnapshotVersionSaved,
-  emitSnapshotVersionSaveFailed,
-  emitSnapshotVersionWorkspaceBegan,
+  emitVersionStoreExported,
+  emitVersionStoreExportFailed,
+  emitVersionStoreInitFailed,
+  emitVersionStorePublishBusy,
+  emitVersionStorePublishConflict,
+  emitVersionStorePublished,
+  emitVersionStorePublishFailed,
+  emitVersionStoreSaved,
+  emitVersionStoreSaveFailed,
+  emitVersionStoreWorkspaceBegan,
 } from './audit-emit.js';
-import { observeGitStderr } from './git-diagnostics.js';
+import { observeVersionStoreGitStderr } from './git-diagnostics.js';
 import {
   VersionStoreError,
   type EditWorkspace,
@@ -50,7 +49,7 @@ import {
 } from './version-types.js';
 
 // Node.js child_process / exec 抛错时未声明的 dynamic property（同 snapshot.ts 形态）
-type NodeExecError = Error & Partial<GitExecError>;
+type NodeExecError = Error & Partial<ProcessExecError>;
 
 const PUBLISHED_REF = 'refs/version/published';
 const WORKSPACE_REF_PREFIX = 'refs/version/workspaces/';
@@ -228,7 +227,7 @@ class GitVersionStore implements VersionStore {
       });
       // phase 1935 Step C: 成功数据仅取纯 stdout（combined output 混入 stderr 诊断，
       // 禁止 stdout ?? output 降级）；成功 stderr 统一观察一次。raw 保持不 trim。
-      observeGitStderr(this.audit, this.repositoryDir, r.stderr);
+      observeVersionStoreGitStderr(this.audit, this.repositoryDir, r.stderr);
       return { ok: true, stdout: opts?.raw ? r.stdout : r.stdout.trim(), stderr: r.stderr?.trim() ?? '' };
     } catch (e) {
       const ne = e as NodeExecError;
@@ -286,7 +285,7 @@ class GitVersionStore implements VersionStore {
       const cause = failed
         ? new AggregateError([primary, releaseError], 'initialization and lock release failed')
         : releaseError;
-      emitSnapshotVersionInitFailed(this.audit, {
+      emitVersionStoreInitFailed(this.audit, {
         dir: this.repositoryDir,
         kind: 'repo_init_failed',
         reason: `initialization lock release failed: ${formatErr(releaseError)}`,
@@ -316,7 +315,7 @@ class GitVersionStore implements VersionStore {
           );
         }
         if (Date.now() >= deadline) {
-          emitSnapshotVersionInitFailed(this.audit, {
+          emitVersionStoreInitFailed(this.audit, {
             dir: this.repositoryDir,
             kind: 'repo_init_failed',
             reason: `initialization lock wait timed out after ${VERSION_OPEN_WAIT_MS}ms (lock: ${VERSION_INIT_LOCK}); site preserved`,
@@ -343,7 +342,7 @@ class GitVersionStore implements VersionStore {
     if (!(await this.fs.exists('.git'))) {
       const init = await this.gitExec(['init'], { discovery: true });
       if (!init.ok) {
-        emitSnapshotVersionInitFailed(this.audit, {
+        emitVersionStoreInitFailed(this.audit, {
           dir: this.repositoryDir,
           kind: 'repo_init_failed',
           reason: init.output,
@@ -363,7 +362,7 @@ class GitVersionStore implements VersionStore {
     }
     const gitDirProbe = await this.gitExec(['rev-parse', '--path-format=absolute', '--git-dir'], { discovery: true });
     if (!gitDirProbe.ok) {
-      emitSnapshotVersionInitFailed(this.audit, {
+      emitVersionStoreInitFailed(this.audit, {
         dir: this.repositoryDir,
         kind: 'repo_invalid',
         reason: gitDirProbe.output,
@@ -371,7 +370,7 @@ class GitVersionStore implements VersionStore {
       throw new VersionStoreError('repo_invalid', `not a valid git repository: ${gitDirProbe.output.slice(0, 300)}`);
     }
     if (gitDirProbe.stdout !== resolvedGitDir) {
-      emitSnapshotVersionInitFailed(this.audit, {
+      emitVersionStoreInitFailed(this.audit, {
         dir: this.repositoryDir,
         kind: 'repo_invalid',
         reason: `git-dir ${gitDirProbe.stdout} != ${resolvedGitDir}`,
@@ -381,7 +380,7 @@ class GitVersionStore implements VersionStore {
     // 独立根验证：toplevel 必须就是 repositoryDir（绝不接受向上发现的 agent repo）
     const topProbe = await this.git(['rev-parse', '--path-format=absolute', '--show-toplevel'], { discovery: true });
     if (topProbe.stdout !== path.dirname(resolvedGitDir)) {
-      emitSnapshotVersionInitFailed(this.audit, {
+      emitVersionStoreInitFailed(this.audit, {
         dir: this.repositoryDir,
         kind: 'repo_invalid',
         reason: `toplevel ${topProbe.stdout} != ${path.dirname(resolvedGitDir)}`,
@@ -424,7 +423,7 @@ class GitVersionStore implements VersionStore {
       if (!cas.ok) {
         const recheck = await this.gitExec(['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`]);
         if (!recheck.ok) {
-          emitSnapshotVersionInitFailed(this.audit, {
+          emitVersionStoreInitFailed(this.audit, {
             dir: this.repositoryDir,
             kind: 'repo_init_failed',
             reason: cas.output,
@@ -595,7 +594,7 @@ class GitVersionStore implements VersionStore {
       gitDir,
     };
     await this.writeRecord(this.workspaceRecordPath(workspaceId), record);
-    emitSnapshotVersionWorkspaceBegan(this.audit, {
+    emitVersionStoreWorkspaceBegan(this.audit, {
       dir: this.repositoryDir,
       workspace: workspaceId,
       base,
@@ -646,7 +645,7 @@ class GitVersionStore implements VersionStore {
     record.version = version;
     record.noChange = noChange;
     await this.writeRecord(savePath, record);
-    emitSnapshotVersionSaved(this.audit, {
+    emitVersionStoreSaved(this.audit, {
       dir: this.repositoryDir,
       workspace: record.workspaceId,
       version,
@@ -699,7 +698,7 @@ class GitVersionStore implements VersionStore {
       }
       const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch]);
       if (now.ok && now.stdout !== record.baseTip) {
-        emitSnapshotVersionSaveFailed(this.audit, {
+        emitVersionStoreSaveFailed(this.audit, {
           dir: this.repositoryDir,
           reason: `branch advanced concurrently: ${record.baseTip as string} -> ${now.stdout}`,
           workspace: rec.workspaceId,
@@ -707,7 +706,7 @@ class GitVersionStore implements VersionStore {
         });
         throw new VersionStoreError('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`);
       }
-      emitSnapshotVersionSaveFailed(this.audit, {
+      emitVersionStoreSaveFailed(this.audit, {
         dir: this.repositoryDir,
         reason: cas.output,
         workspace: rec.workspaceId,
@@ -722,7 +721,7 @@ class GitVersionStore implements VersionStore {
       // 完整捕获：-f 覆盖 ignore 规则，候选内容不静默缺字节（独立 index 在工作区 admin dir 内）
       const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], { cwd: rec.path, gitDir: rec.gitDir });
       if (!add.ok) {
-        emitSnapshotVersionSaveFailed(this.audit, {
+        emitVersionStoreSaveFailed(this.audit, {
           dir: this.repositoryDir,
           reason: add.output,
           workspace: rec.workspaceId,
@@ -755,7 +754,7 @@ class GitVersionStore implements VersionStore {
     if (!cas.ok) {
       const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch]);
       if (now.ok && now.stdout !== tip) {
-        emitSnapshotVersionSaveFailed(this.audit, {
+        emitVersionStoreSaveFailed(this.audit, {
           dir: this.repositoryDir,
           reason: `branch advanced concurrently: ${tip} -> ${now.stdout}`,
           workspace: rec.workspaceId,
@@ -763,7 +762,7 @@ class GitVersionStore implements VersionStore {
         });
         throw new VersionStoreError('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`);
       }
-      emitSnapshotVersionSaveFailed(this.audit, {
+      emitVersionStoreSaveFailed(this.audit, {
         dir: this.repositoryDir,
         reason: cas.output,
         workspace: rec.workspaceId,
@@ -921,7 +920,7 @@ class GitVersionStore implements VersionStore {
     rec.result = result;
     await this.writeRecord(recPath, rec);
     if (result.kind === 'published') {
-      emitSnapshotVersionPublished(this.audit, {
+      emitVersionStorePublished(this.audit, {
         dir: this.repositoryDir,
         prefix: rec.prefix,
         version: result.version,
@@ -930,7 +929,7 @@ class GitVersionStore implements VersionStore {
       });
       return { kind: 'published', version: asVersionId(result.version) };
     }
-    emitSnapshotVersionPublishConflict(this.audit, {
+    emitVersionStorePublishConflict(this.audit, {
       dir: this.repositoryDir,
       prefix: rec.prefix,
       current: result.current,
@@ -1028,7 +1027,7 @@ class GitVersionStore implements VersionStore {
       const changedPaths = diff.stdout.split('\0').filter(s => s.length > 0);
       for (const p of changedPaths) {
         if (p !== prefix && !p.startsWith(`${prefix}/`)) {
-          emitSnapshotVersionPublishFailed(this.audit, {
+          emitVersionStorePublishFailed(this.audit, {
             dir: this.repositoryDir,
             reason: `candidate modifies path outside prefix: ${p}`,
             prefix,
@@ -1071,7 +1070,7 @@ class GitVersionStore implements VersionStore {
       // 不归为语义冲突
     }
 
-    emitSnapshotVersionPublishBusy(this.audit, {
+    emitVersionStorePublishBusy(this.audit, {
       dir: this.repositoryDir,
       prefix,
       operationId: input.operationId,
@@ -1171,7 +1170,7 @@ class GitVersionStore implements VersionStore {
     }
     for (const entry of entries) {
       if (entry.mode === '160000') {
-        emitSnapshotVersionExportFailed(this.audit, {
+        emitVersionStoreExportFailed(this.audit, {
           dir: this.repositoryDir, reason: `gitlink entry cannot be materialized: ${entry.path}`, version: v, prefix: p, destination: dest,
         });
         throw new VersionStoreError('unsupported_entry', `gitlink entry cannot be materialized: ${entry.path}`);
@@ -1181,7 +1180,7 @@ class GitVersionStore implements VersionStore {
         try {
           this.validateSymlinkTarget(entry.path, blob.stdout, p);
         } catch (e) {
-          emitSnapshotVersionExportFailed(this.audit, {
+          emitVersionStoreExportFailed(this.audit, {
             dir: this.repositoryDir, reason: (e as Error).message, version: v, prefix: p, destination: dest,
           });
           throw e;
@@ -1198,12 +1197,12 @@ class GitVersionStore implements VersionStore {
     await this.git(['read-tree', sub], { indexFile });
     const checkout = await this.gitExec(['checkout-index', '-f', '-a', `--prefix=${dest}/`], { indexFile });
     if (!checkout.ok) {
-      emitSnapshotVersionExportFailed(this.audit, {
+      emitVersionStoreExportFailed(this.audit, {
         dir: this.repositoryDir, reason: checkout.output, version: v, prefix: p, destination: dest,
       });
       throw new VersionStoreError('git_error', `git checkout-index failed: ${checkout.output.slice(0, 300)}`);
     }
-    emitSnapshotVersionExported(this.audit, { dir: this.repositoryDir, version: v, prefix: p, destination: dest });
+    emitVersionStoreExported(this.audit, { dir: this.repositoryDir, version: v, prefix: p, destination: dest });
   }
 
   /**

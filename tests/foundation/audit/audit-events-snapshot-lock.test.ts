@@ -19,6 +19,7 @@ import { PERMISSIONS_FILE_ROUTING } from '../../../src/core/permissions/audit-ev
 import { SUBAGENT_FILE_ROUTING } from '../../../src/core/subagent/audit-events.js';
 import { MESSAGING_FILE_ROUTING } from '../../../src/foundation/messaging/audit-events.js';
 import { SNAPSHOT_FILE_ROUTING } from '../../../src/foundation/snapshot/audit-events.js';
+import { VERSION_STORE_FILE_ROUTING } from '../../../src/foundation/version-store/audit-events.js';
 import { STREAM_FILE_ROUTING } from '../../../src/foundation/stream/audit-events.js';
 import { TOOLS_FILE_ROUTING } from '../../../src/foundation/tools/audit-events.js';
 import { WATCHDOG_FILE_ROUTING } from '../../../src/watchdog/audit-events.js';
@@ -149,6 +150,7 @@ describe('audit-events snapshot lock', () => {
       ...SUBAGENT_FILE_ROUTING,
       ...MESSAGING_FILE_ROUTING,
       ...SNAPSHOT_FILE_ROUTING,
+      ...VERSION_STORE_FILE_ROUTING,
       ...STREAM_FILE_ROUTING,
       ...TOOLS_FILE_ROUTING,
       ...WATCHDOG_FILE_ROUTING,
@@ -179,6 +181,7 @@ describe('audit-events snapshot lock', () => {
       ...SUBAGENT_FILE_ROUTING,
       ...MESSAGING_FILE_ROUTING,
       ...SNAPSHOT_FILE_ROUTING,
+      ...VERSION_STORE_FILE_ROUTING,
       ...STREAM_FILE_ROUTING,
       ...TOOLS_FILE_ROUTING,
       ...WATCHDOG_FILE_ROUTING,
@@ -214,6 +217,7 @@ describe('audit-events snapshot lock', () => {
       ...SUBAGENT_FILE_ROUTING,
       ...MESSAGING_FILE_ROUTING,
       ...SNAPSHOT_FILE_ROUTING,
+      ...VERSION_STORE_FILE_ROUTING,
       ...STREAM_FILE_ROUTING,
       ...TOOLS_FILE_ROUTING,
       ...WATCHDOG_FILE_ROUTING,
@@ -239,6 +243,7 @@ describe('audit-events snapshot lock', () => {
       'core/subagent/audit-events.ts',
       'foundation/messaging/audit-events.ts',
       'foundation/snapshot/audit-events.ts',
+      'foundation/version-store/audit-events.ts',
       'foundation/stream/audit-events.ts',
       'foundation/tools/audit-events.ts',
       'watchdog/audit-events.ts',

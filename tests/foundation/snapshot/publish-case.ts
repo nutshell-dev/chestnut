@@ -8,7 +8,7 @@ import {
   type ExecutionIdentity,
   type ExecutionTerminationFact,
 } from '../../../src/foundation/process-exec/index.js';
-import type { PublishResult } from '../../../src/foundation/snapshot/index.js';
+import type { PublishResult } from '../../../src/foundation/version-store/index.js';
 import type { RetentionScope } from '../../utils/resource-retention.js';
 import { untrackTempDir } from '../../utils/temp.js';
 

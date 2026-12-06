@@ -10,16 +10,6 @@ import {
   emitSnapshotStatusStderr,
   emitSnapshotSyncCleanFailed,
   emitSnapshotSyncRestoreFailed,
-  emitSnapshotVersionInitFailed,
-  emitSnapshotVersionExported,
-  emitSnapshotVersionExportFailed,
-  emitSnapshotVersionPublishBusy,
-  emitSnapshotVersionPublishConflict,
-  emitSnapshotVersionPublished,
-  emitSnapshotVersionPublishFailed,
-  emitSnapshotVersionSaved,
-  emitSnapshotVersionSaveFailed,
-  emitSnapshotVersionWorkspaceBegan,
 } from '../../../src/foundation/snapshot/audit-emit.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
 import { makeMockAudit } from '../../helpers/audit.js';
@@ -183,112 +173,5 @@ describe('snapshot typed audit emit (phase 1127)', () => {
     expect(audit.write).toHaveBeenCalledWith(SNAPSHOT_AUDIT_EVENTS.INIT_FAILED, 'dir=/x');
     // 确认 cols 数 = 1（仅 dir）
     expect((audit.write.mock.calls[0] as unknown as unknown[]).length).toBe(2); // event + dir col
-  });
-});
-
-describe('version-store typed audit emit (phase 1918 Step B)', () => {
-  const makeMockAuditLocal = makeMockAudit;
-
-  it('emitSnapshotVersionInitFailed serialize 顺序正确（含 reason）', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionInitFailed(audit, { dir: '/x', kind: 'repo_invalid', reason: 'boom' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_INIT_FAILED, 'dir=/x', 'kind=repo_invalid', 'reason=boom');
-  });
-
-  it('emitSnapshotVersionInitFailed 无 reason 时不输出 col', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionInitFailed(audit, { dir: '/x', kind: 'repo_init_failed' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_INIT_FAILED, 'dir=/x', 'kind=repo_init_failed');
-  });
-
-  it('emitSnapshotVersionWorkspaceBegan serialize 顺序正确', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionWorkspaceBegan(audit, {
-      dir: '/x', workspace: 'ws-1', base: 'b', branch: 'refs/version/workspaces/ws-1', operationId: 'op',
-    });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_WORKSPACE_BEGAN,
-      'dir=/x', 'workspace=ws-1', 'base=b', 'branch=refs/version/workspaces/ws-1', 'operationId=op');
-  });
-
-  it('emitSnapshotVersionSaved 含 outcome=no_change；缺省不输出', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionSaved(audit, { dir: '/x', workspace: 'ws-1', version: 'v', operationId: 'op', outcome: 'no_change' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_SAVED, 'dir=/x', 'workspace=ws-1', 'version=v', 'operationId=op', 'outcome=no_change');
-    const audit2 = makeMockAuditLocal();
-    emitSnapshotVersionSaved(audit2, { dir: '/x', workspace: 'ws-1', version: 'v', operationId: 'op' });
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_SAVED, 'dir=/x', 'workspace=ws-1', 'version=v', 'operationId=op');
-  });
-
-  it('emitSnapshotVersionSaveFailed 含 optional workspace/operationId', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionSaveFailed(audit, { dir: '/x', reason: 'r', workspace: 'ws-1', operationId: 'op' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_SAVE_FAILED, 'dir=/x', 'reason=r', 'workspace=ws-1', 'operationId=op');
-  });
-});
-
-describe('version-store publish typed audit emit (phase 1918 Step C)', () => {
-  const makeMockAuditLocal = makeMockAudit;
-
-  it('emitSnapshotVersionPublished serialize 顺序正确（含 outcome=recovered）', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionPublished(audit, { dir: '/x', prefix: 'skills/a', version: 'v', operationId: 'op', outcome: 'recovered' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISHED, 'dir=/x', 'prefix=skills/a', 'version=v', 'operationId=op', 'outcome=recovered');
-    const audit2 = makeMockAuditLocal();
-    emitSnapshotVersionPublished(audit2, { dir: '/x', prefix: 'skills/a', version: 'v', operationId: 'op' });
-    expect(audit2.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISHED, 'dir=/x', 'prefix=skills/a', 'version=v', 'operationId=op');
-  });
-
-  it('emitSnapshotVersionPublishConflict serialize 顺序正确', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionPublishConflict(audit, { dir: '/x', prefix: 'skills/a', current: 'c', candidate: 'k', operationId: 'op' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISH_CONFLICT,
-      'dir=/x', 'prefix=skills/a', 'current=c', 'candidate=k', 'operationId=op');
-  });
-
-  it('emitSnapshotVersionPublishBusy serialize 顺序正确', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionPublishBusy(audit, { dir: '/x', prefix: 'skills/a', operationId: 'op', attempts: 3 });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISH_BUSY, 'dir=/x', 'prefix=skills/a', 'operationId=op', 'attempts=3');
-  });
-
-  it('emitSnapshotVersionPublishFailed 含 optional prefix/operationId；缺省不输出', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionPublishFailed(audit, { dir: '/x', reason: 'r', prefix: 'skills/a', operationId: 'op' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISH_FAILED, 'dir=/x', 'reason=r', 'prefix=skills/a', 'operationId=op');
-    const audit2 = makeMockAuditLocal();
-    emitSnapshotVersionPublishFailed(audit2, { dir: '/x', reason: 'r' });
-    expect(audit2.write).toHaveBeenCalledWith(SNAPSHOT_AUDIT_EVENTS.VERSION_PUBLISH_FAILED, 'dir=/x', 'reason=r');
-  });
-});
-
-describe('version-store export typed audit emit (phase 1918 Step D)', () => {
-  const makeMockAuditLocal = makeMockAudit;
-
-  it('emitSnapshotVersionExported serialize 顺序正确', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionExported(audit, { dir: '/x', version: 'v', prefix: 'skills/a', destination: '/d' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_EXPORTED, 'dir=/x', 'version=v', 'prefix=skills/a', 'destination=/d');
-  });
-
-  it('emitSnapshotVersionExportFailed 含 optional 字段；缺省不输出', () => {
-    const audit = makeMockAuditLocal();
-    emitSnapshotVersionExportFailed(audit, { dir: '/x', reason: 'r', version: 'v', prefix: 'skills/a', destination: '/d' });
-    expect(audit.write).toHaveBeenCalledWith(
-      SNAPSHOT_AUDIT_EVENTS.VERSION_EXPORT_FAILED, 'dir=/x', 'reason=r', 'version=v', 'prefix=skills/a', 'destination=/d');
-    const audit2 = makeMockAuditLocal();
-    emitSnapshotVersionExportFailed(audit2, { dir: '/x', reason: 'r' });
-    expect(audit2.write).toHaveBeenCalledWith(SNAPSHOT_AUDIT_EVENTS.VERSION_EXPORT_FAILED, 'dir=/x', 'reason=r');
   });
 });

@@ -13,7 +13,7 @@ export const SNAPSHOT_AUDIT_EVENTS = {
   SYNC_CLEAN_FAILED: 'snapshot_sync_clean_failed',
   SYNC_RESTORE_FAILED: 'snapshot_sync_restore_failed',
   STATUS_STDERR: 'snapshot_status_stderr',
-  // phase 1935 Step C: 成功 Git 调用 stderr 诊断观察（双入口统一经 git-diagnostics 发出一次）
+  // phase 1935 Step C: Snapshot 成功 Git 调用 stderr 诊断观察
   GIT_STDERR: 'snapshot_git_stderr',
   PERSIST_FAILED: 'snapshot_persist_failed',
   TRY_CLEAR_FAILED: 'snapshot_try_clear_failed',
@@ -31,19 +31,6 @@ export const SNAPSHOT_AUDIT_EVENTS = {
   MAINTENANCE_SKIPPED: 'snapshot_maintenance_skipped',
   MAINTENANCE_FAILED: 'snapshot_maintenance_failed',
   SPACE_WARNING: 'snapshot_space_warning',
-  // phase 1918 Step B: 通用版本库（version-store）事件族
-  VERSION_INIT_FAILED: 'snapshot_version_init_failed',
-  VERSION_WORKSPACE_BEGAN: 'snapshot_version_workspace_began',
-  VERSION_SAVED: 'snapshot_version_saved',
-  VERSION_SAVE_FAILED: 'snapshot_version_save_failed',
-  // phase 1918 Step C: 按路径条件发布
-  VERSION_PUBLISHED: 'snapshot_version_published',
-  VERSION_PUBLISH_CONFLICT: 'snapshot_version_publish_conflict',
-  VERSION_PUBLISH_BUSY: 'snapshot_version_publish_busy',
-  VERSION_PUBLISH_FAILED: 'snapshot_version_publish_failed',
-  // phase 1918 Step D: 固定版本导出
-  VERSION_EXPORTED: 'snapshot_version_exported',
-  VERSION_EXPORT_FAILED: 'snapshot_version_export_failed',
 } as const;
 
 
@@ -78,14 +65,4 @@ export const SNAPSHOT_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
   snapshot_maintenance_skipped: 'audit',
   snapshot_maintenance_failed: 'audit',
   snapshot_space_warning: 'audit',
-  snapshot_version_init_failed: 'audit',
-  snapshot_version_workspace_began: 'audit',
-  snapshot_version_saved: 'audit',
-  snapshot_version_save_failed: 'audit',
-  snapshot_version_published: 'audit',
-  snapshot_version_publish_conflict: 'audit',
-  snapshot_version_publish_busy: 'audit',
-  snapshot_version_publish_failed: 'audit',
-  snapshot_version_exported: 'audit',
-  snapshot_version_export_failed: 'audit',
 } as const;

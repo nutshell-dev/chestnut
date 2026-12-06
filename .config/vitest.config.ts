@@ -346,10 +346,10 @@ const RESOURCE_FILES = [
   'tests/foundation/skill-system/skill-version-state.test.ts',
   'tests/foundation/skill-system/skill-history.test.ts',
   'tests/foundation/skill-system/skill-basis-required.test.ts',
-  'tests/foundation/snapshot/version-export.test.ts',
-  'tests/foundation/snapshot/version-operation-query-failure.test.ts',
-  'tests/foundation/snapshot/version-recovery.test.ts',
-  'tests/foundation/snapshot/version-publish.test.ts',
+  'tests/foundation/version-store/version-export.test.ts',
+  'tests/foundation/version-store/version-operation-query-failure.test.ts',
+  'tests/foundation/version-store/version-recovery.test.ts',
+  'tests/foundation/version-store/version-publish.test.ts',
 ];
 
 /**
@@ -530,7 +530,7 @@ const PROCESS_OUTPUT_FILES = [
   'tests/foundation/dialog-store/lookup.test.ts',
   'tests/foundation/messaging/notify-claw.test.ts',
   'tests/foundation/snapshot/git-output-channels.test.ts',
-  'tests/foundation/snapshot/version-output-channels.test.ts',
+  'tests/foundation/version-store/version-output-channels.test.ts',
 ];
 
 const ISOLATED_FILES = [...new Set([

@@ -31,6 +31,7 @@ import { PERMISSIONS_FILE_ROUTING } from '../core/permissions/index.js';
 import { SUBAGENT_FILE_ROUTING } from '../core/subagent/index.js';
 import { MESSAGING_FILE_ROUTING } from '../foundation/messaging/index.js';
 import { SNAPSHOT_FILE_ROUTING } from '../foundation/snapshot/index.js';
+import { VERSION_STORE_FILE_ROUTING } from '../foundation/version-store/index.js';
 import { STREAM_FILE_ROUTING } from '../foundation/stream/index.js';
 import { TOOLS_FILE_ROUTING } from '../foundation/tools/index.js';
 import { WATCHDOG_FILE_ROUTING } from '../watchdog/index.js';
@@ -54,6 +55,7 @@ const INTERNAL_FILE_ROUTING: Readonly<Record<string, FileName>> = {
   ...SUBAGENT_FILE_ROUTING,
   ...MESSAGING_FILE_ROUTING,
   ...SNAPSHOT_FILE_ROUTING,
+  ...VERSION_STORE_FILE_ROUTING,
   ...STREAM_FILE_ROUTING,
   ...TOOLS_FILE_ROUTING,
   ...WATCHDOG_FILE_ROUTING,

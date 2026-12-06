@@ -2,12 +2,12 @@
  * Phase 1919 Step B: dispatch 技能版本服务类型契约（L2c.SkillSystem）。
  *
  * SkillSystem 拥有的 dispatch 技能版本能力：正式发布/读取入口统一经本服务，
- * 所有消费者获得提交版本。git 分支/提交/CAS/导出原语归 Snapshot VersionStore
+ * 所有消费者获得提交版本。git 分支/提交/CAS/导出原语归 VersionStore
  * （L2a）；本服务只理解技能名、路径前缀、版本标识与调用方依据，不理解
  * Motion/EvolutionSystem/summon/retro 业务语义（依据是不透明记录）。
  *
  * 磁盘归属（caller 装配责任，均在 Motion 可访问的 clawspace 内）：
- * - repositoryDir：dispatch 版本库根（独立 Git 根，`.git` 归 Snapshot 管理）；
+ * - repositoryDir：dispatch 版本库根（独立 Git 根，`.git` 归 VersionStore 管理）；
  *   库根工作区只是历史遗留投影，不是读取权威
  * - workspaceParent：候选编辑工作区 parent（不被扫描为技能、不被清扫）
  * - stateDir：服务自有状态（迁移记录/技能清单/投影清单/固定版本物化投影）
@@ -109,7 +109,7 @@ export interface SkillEditInfo {
   status: SkillEditStatus;
   /** retry 链：本编辑由哪个冲突编辑派生（首轮为 null） */
   parentEditId: string | null;
-  /** saved（发布未决）时在场：稳定发布幂等键，业务状态可经 Snapshot 操作记录重建 */
+  /** saved（发布未决）时在场：稳定发布幂等键，业务状态可经 VersionStore 操作记录重建 */
   publishOperationId: string | null;
   /** published：发布版本身份；其他状态 null */
   version: string | null;
@@ -139,7 +139,7 @@ export interface AmendEditBasisInput {
 
 /**
  * Phase 1923 Step B：技能版本提交历史条目。
- * 事实源 = Snapshot 已发布历史（commit/操作记录）与 SkillSystem 编辑事务记录，
+ * 事实源 = VersionStore 已发布历史（commit/操作记录）与 SkillSystem 编辑事务记录，
  * 按 publishOperationId 对账去重并保留两侧身份（version/operationId + editId）；
  * 缺失字段显式 null，绝不伪造。
  */
@@ -202,14 +202,14 @@ export interface SkillVersions {
   retryEdit(input: RetryEditInput): Promise<SkillEditHandle>;
   /** 取消编辑：先保存可保存内容为候选再登记 cancelled；保存失败 loud 拒绝并保留工作区 */
   cancelEdit(editId: string): Promise<SkillEditInfo>;
-  /** 事务状态查询（重启后准确；saved + publishOperationId 经 Snapshot 操作记录自愈对账） */
+  /** 事务状态查询（重启后准确；saved + publishOperationId 经 VersionStore 操作记录自愈对账） */
   editStatus(editId: string): Promise<SkillEditInfo>;
   /** 事务历史（新→旧；skillName 缺席返回全部技能） */
   editHistory(skillName?: string): Promise<readonly SkillEditInfo[]>;
 
   /**
    * Phase 1923 Step C：原地补依据——只更新 saved 编辑的依据记录并派生新的
-   * publishOperationId（与旧失败尝试区分，避免 Snapshot 幂等键输入漂移），
+   * publishOperationId（与旧失败尝试区分，避免 VersionStore 幂等键输入漂移），
    * 候选内容不变、旧尝试不删除；补依据不等于自动发布，随后仍经 submitEdit
    * 从已保存 candidate 继续。同 requestId 重放幂等。
    */
