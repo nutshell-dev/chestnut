@@ -38,7 +38,9 @@ function operationRecordForUpdate(args: readonly string[]): OperationRecord | un
   return JSON.parse(raw) as OperationRecord;
 }
 
-describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）', { timeout: 120_000 }, () => {
+const PUBLISH_FACTS_RUNNER_TIMEOUT_MS = 120_000;
+
+describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）', { timeout: PUBLISH_FACTS_RUNNER_TIMEOUT_MS }, () => {
   let tmpDir: string;
   beforeEach(async () => { tmpDir = await createTrackedTempDir('version-publish-facts-'); });
   afterEach(async () => { await cleanupTempDir(tmpDir); });

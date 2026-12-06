@@ -26,7 +26,9 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
-describe.skipIf(!gitAvailable)('SkillSystem 最终发布恢复（Phase 2319 Step H）', { timeout: 120_000 }, () => {
+const RECOVERY_FLOW_RUNNER_TIMEOUT_MS = 120_000;
+
+describe.skipIf(!gitAvailable)('SkillSystem 最终发布恢复（Phase 2319 Step H）', { timeout: RECOVERY_FLOW_RUNNER_TIMEOUT_MS }, () => {
   let tmpDir: string;
   beforeEach(async () => { tmpDir = await createTrackedTempDir('skill-publish-facts-'); });
   afterEach(async () => { await cleanupTempDir(tmpDir); });
