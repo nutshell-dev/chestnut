@@ -115,6 +115,8 @@ const VI_MOCK_FILES = [
   'tests/cli/step-d-ambient-oauth.test.ts',  // phase 1926 Step D: vi.mock readline + llm-connection-check + llm-login + watchdog/ensure
   'tests/cli/start-watchdog-spawn-race.test.ts',  // phase 1282 Step B: vi.mock init/motion/process-manager/contract/claw-topology/readline
   'tests/cli/start.test.ts',
+  // Phase 2319 Step C2: real VersionStore factory spies inject repository-scoped Git barriers.
+  'tests/cli/skill-edit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — tests no longer need vi.mock for process-exec isAlive.
   // 'tests/cli/stop-orphan-cleanup-audit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext.
@@ -216,6 +218,9 @@ const VI_MOCK_FILES = [
   'tests/foundation/messaging/inbox-claim-observation.test.ts',
   'tests/foundation/messaging/outbox-claim-observation.test.ts',
   'tests/foundation/messaging/outbox-reader-reconcile.test.ts',  // vi.mock process-exec inspectProcessRef
+  'tests/foundation/skill-system/dispatch-version-root.test.ts',
+  'tests/foundation/skill-system/skill-edit-concurrent.test.ts',
+  'tests/foundation/skill-system/skill-edit-recovery.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.
   // 'tests/foundation/process-manager/isready-stale-self-cleanup.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.

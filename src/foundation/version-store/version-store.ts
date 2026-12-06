@@ -145,7 +145,6 @@ export interface VersionStoreOptions {
   workspaceParent: string;
   fs: FileSystem;
   audit: AuditLog;
-  exec?: typeof defaultExec;
 }
 
 function asVersionId(sha: string): VersionId {
@@ -190,12 +189,12 @@ class GitVersionStore implements VersionStore {
   /** fs.realpath('.git') 解析出的物理 git dir；open() 归属验证后设置 */
   private realGitDir = '';
 
-  constructor(options: VersionStoreOptions) {
+  constructor(options: VersionStoreOptions, execute: typeof defaultExec) {
     this.repositoryDir = options.repositoryDir;
     this.workspaceParent = options.workspaceParent;
     this.fs = options.fs;
     this.audit = options.audit;
-    this.execImpl = options.exec ?? defaultExec;
+    this.execImpl = execute;
   }
 
   // ========================================================================
@@ -1272,7 +1271,15 @@ class GitVersionStore implements VersionStore {
  * 绝不清理 .git / 工作区 / 操作记录。
  */
 export async function createVersionStore(options: VersionStoreOptions): Promise<VersionStore> {
-  const store = new GitVersionStore(options);
+  return createGitVersionStore(options, defaultExec);
+}
+
+/** 模块内部测试缝：执行依赖在构造时固定，实例创建后不可切换。不得从公共 barrel 导出。 */
+export async function createGitVersionStore(
+  options: VersionStoreOptions,
+  execute: typeof defaultExec,
+): Promise<VersionStore> {
+  const store = new GitVersionStore(options, execute);
   await store.open();
   return store;
 }

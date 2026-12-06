@@ -1,7 +1,7 @@
 /**
  * phase 2084 Step B：跨进程 open worker（仅 version-open-concurrent.test.ts 使用）。
  *
- * 只调用生产 createVersionStore，不放任何业务逻辑；通过 IPC 报告屏障点与结果：
+ * 只调用模块内部 createGitVersionStore 并自行注入 exec，不放任何业务逻辑；通过 IPC 报告屏障点与结果：
  * - `initiator`：在首次 `git config user.name` 写入前 `send({type:'entered'})` 并等待
  *   `{type:'release'}`，其余 exec 原样转发生产 exec（屏障点位于完整初始化互斥区中段）。
  * - `follower`：`NodeFileSystem.writeExclusive` 命中 `.version-store-init.lock` 的 EEXIST
@@ -14,7 +14,7 @@ import { exec as defaultExec } from '../../../../src/foundation/process-exec/ind
 import { noopAuditLog } from '../../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
-import { createVersionStore } from '../../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../../src/foundation/version-store/version-store.js';
 
 type WorkerMode = 'initiator' | 'follower';
 
@@ -89,7 +89,7 @@ async function main(): Promise<void> {
   };
 
   try {
-    await createVersionStore({ repositoryDir, workspaceParent, fs, audit: noopAuditLog, exec: execImpl });
+    await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit: noopAuditLog }, execImpl);
     await send({ type: 'ok', pid: process.pid });
   } catch (error) {
     const e = error as { kind?: string; message?: string };

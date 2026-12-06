@@ -16,7 +16,7 @@ import { createHash } from 'crypto';
 import { createRequire } from 'node:module';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import type { PublishResult, VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -31,6 +31,7 @@ import { RETENTION_RECORD_FILENAME, type RetentionScope } from '../../utils/reso
 import { runChildProcess } from '../../utils/child-process.js';
 import { reclaimStaleRunRoots } from '../../../.config/vitest-global-setup.js';
 import {
+  exec as defaultExec,
   execWithHandle,
   type ExecHandle,
   type ExecutionIdentity,
@@ -55,7 +56,7 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
-type Exec = NonNullable<Parameters<typeof createVersionStore>[0]['exec']>;
+type Exec = typeof defaultExec;
 
 interface Fixture {
   repositoryDir: string;
@@ -183,7 +184,7 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
 
     async function makeStore(exec: Exec | undefined = options.exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createVersionStore({ repositoryDir, workspaceParent, fs, audit, exec });
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, exec ?? defaultExec);
     }
 
     // 每个fixture只初始化一个准备实例；显式makeStore仍创建独立发布者。

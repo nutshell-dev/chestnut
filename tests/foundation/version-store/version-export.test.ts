@@ -12,7 +12,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { exec as defaultExec } from '../../../src/foundation/process-exec/index.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -46,7 +47,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本导出（phase 1918 St
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     const fs = new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit } = makeAudit();
-    return createVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit });
+    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, defaultExec);
   }
 
   async function beginEditRaw(

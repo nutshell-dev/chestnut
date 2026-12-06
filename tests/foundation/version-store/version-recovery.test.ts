@@ -12,7 +12,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { exec as defaultExec } from '../../../src/foundation/process-exec/index.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -52,7 +53,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     const fs = fsOverride ?? new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit, events: ev } = makeAudit();
     if (events) events.events = ev;
-    return createVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit });
+    return createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, defaultExec);
   }
 
   async function beginEdit(store: VersionStore, base: VersionId, opTag: string, files: Record<string, string>): Promise<VersionId> {
@@ -178,7 +179,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     await makeStore();
     const fs = new NodeFileSystem({ baseDir: repositoryDir() });
     const { audit } = makeAudit();
-    const store1 = await createVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, exec: lockExec });
+    const store1 = await createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit }, lockExec);
     const v0 = await store1.readPublished();
     const candidate = await beginEdit(store1, v0, 'stale', { 'skills/a/SKILL.md': 'v1\n' });
     const busy = await store1.publish({ operationId: 'pub-stale', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' });

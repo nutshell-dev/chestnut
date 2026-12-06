@@ -11,7 +11,7 @@
  * - requestId 幂等：重放返回首次编辑事实，输入漂移 typed 拒绝
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
@@ -20,11 +20,16 @@ import {
   type SkillBasis,
   type SkillEditHandle,
   type SkillVersions,
-  type SkillVersionsOptions,
 } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { interceptVersionStoreExec } from '../../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+
+vi.mock('../../../src/foundation/version-store/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/foundation/version-store/index.js')>()),
+}));
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -50,6 +55,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
@@ -61,15 +67,15 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     return new NodeFileSystem({ baseDir });
   }
 
-  async function makeService(opts?: { exec?: SkillVersionsOptions['exec'] }): Promise<SkillVersions> {
+  async function makeService(opts?: { exec?: typeof realExec }): Promise<SkillVersions> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    if (opts?.exec !== undefined) interceptVersionStoreExec(repositoryDir(), opts.exec);
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
       fsFactory,
       audit: makeAudit().audit,
-      exec: opts?.exec,
     });
   }
 
@@ -102,15 +108,14 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     ref: { armed: boolean },
     match: (args: string[]) => boolean,
     hook: () => Promise<void>,
-  ): Promise<SkillVersionsOptions['exec']> {
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
+  ): Promise<typeof realExec> {
     return (async (file: string, args: string[], opts: unknown) => {
       if (ref.armed && match(args)) {
         ref.armed = false;
         await hook();
       }
       return realExec(file as 'git', args, opts as never);
-    }) as SkillVersionsOptions['exec'];
+    }) as typeof realExec;
   }
 
   it('同技能并发编辑（不同文件）：一方发布，晚到者 conflict 候选保留，晚提交不覆盖', async () => {

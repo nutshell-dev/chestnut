@@ -14,7 +14,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore, VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { exec as defaultExec } from '../../../src/foundation/process-exec/index.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -54,13 +56,13 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     await cleanupTempDir(tmpDir);
   });
 
-  async function makeStore(opts?: { exec?: Parameters<typeof createVersionStore>[0]['exec']; fs?: FileSystem }): Promise<Fixture> {
+  async function makeStore(opts?: { exec?: typeof defaultExec; fs?: FileSystem }): Promise<Fixture> {
     const repositoryDir = path.join(tmpDir, 'repo');
     const workspaceParent = path.join(tmpDir, 'ws-parent');
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     const fs = opts?.fs ?? new NodeFileSystem({ baseDir: repositoryDir });
     const { audit, events } = makeAudit();
-    const store = await createVersionStore({ repositoryDir, workspaceParent, fs, audit, exec: opts?.exec });
+    const store = await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, opts?.exec ?? defaultExec);
     const published = git(repositoryDir, 'rev-parse', 'refs/version/published');
     return { store, repositoryDir, workspaceParent, events, published };
   }
@@ -82,12 +84,12 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const first = await makeStore();
     const fs2 = new NodeFileSystem({ baseDir: first.repositoryDir });
     const { audit } = makeAudit();
-    const store2 = await createVersionStore({
+    const store2 = await createGitVersionStore({
       repositoryDir: first.repositoryDir,
       workspaceParent: first.workspaceParent,
       fs: fs2,
       audit,
-    });
+    }, defaultExec);
     expect(store2).toBeDefined();
     expect(git(first.repositoryDir, 'rev-parse', 'refs/version/published')).toBe(first.published);
   });
@@ -99,7 +101,7 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     const fs = new NodeFileSystem({ baseDir: repositoryDir });
     const { audit } = makeAudit();
-    await createVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'ws'), fs, audit });
+    await createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'ws'), fs, audit }, defaultExec);
 
     expect(git(repositoryDir, 'rev-parse', '--path-format=absolute', '--show-toplevel'))
       .toBe(fsSync.realpathSync(repositoryDir));
@@ -113,12 +115,12 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const fs = new NodeFileSystem({ baseDir: repositoryDir });
     const { audit } = makeAudit();
 
-    const err = await createVersionStore({
+    const err = await createGitVersionStore({
       repositoryDir,
       workspaceParent: path.join(tmpDir, 'ws'),
       fs,
       audit,
-    }).catch((e: unknown) => e);
+    }, defaultExec).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(VersionStoreError);
     expect((err as VersionStoreError).kind).toBe('repo_invalid');
     // 现场保留：.git 未被清理
@@ -157,12 +159,12 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
 
     const fs2 = new NodeFileSystem({ baseDir: first.repositoryDir });
     const { audit } = makeAudit();
-    const store2 = await createVersionStore({
+    const store2 = await createGitVersionStore({
       repositoryDir: first.repositoryDir,
       workspaceParent: first.workspaceParent,
       fs: fs2,
       audit,
-    });
+    }, defaultExec);
     const ws2 = await store2.begin({ operationId: 'op-restart', base: first.published as VersionId });
 
     expect(ws2.id).toBe(ws.id);
@@ -423,9 +425,9 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     // 重启（新实例）后漂移仍拒绝，工作区记录与分支不变
     const fs2 = new NodeFileSystem({ baseDir: repositoryDir });
     const { audit } = makeAudit();
-    const store2 = await createVersionStore({
+    const store2 = await createGitVersionStore({
       repositoryDir, workspaceParent: path.join(tmpDir, 'ws-parent'), fs: fs2, audit,
-    });
+    }, defaultExec);
     await expect(store2.begin({ operationId: 'op-drift', base: other }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
     const ws3 = await store2.begin({ operationId: 'op-drift', base: published as VersionId });

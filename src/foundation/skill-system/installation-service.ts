@@ -44,7 +44,7 @@ interface InstallationOptions {
   audit: AuditLog;
   localSkillsDirectory: string;
   localInstallationDirectory: string;
-  versions: Pick<SkillVersionsOptions, 'repositoryDir' | 'workspaceParent' | 'stateDir' | 'exec'>;
+  versions: Pick<SkillVersionsOptions, 'repositoryDir' | 'workspaceParent' | 'stateDir'>;
 }
 
 const SKILL_NAME_PATTERN_MESSAGE = (name: string): string => JSON.stringify(name);
