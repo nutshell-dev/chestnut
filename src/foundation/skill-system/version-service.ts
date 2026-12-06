@@ -26,7 +26,6 @@ import {
   type VersionId,
   type VersionStore,
 } from '../version-store/index.js';
-import { exec as defaultExec } from '../process-exec/index.js';
 import { parseFrontmatterFrame } from '../messaging/index.js';
 import { SkillSystem } from './registry.js';
 import { withSkillStateLock } from './state-lock.js';
@@ -135,8 +134,6 @@ export interface SkillVersionsOptions {
   stateDir: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
-  /** 测试/恢复判读缝：透传 VersionStore 的 git exec（故障注入、确定性并发屏障） */
-  exec?: typeof defaultExec;
 }
 
 function validateSkillName(name: string): string {
@@ -210,7 +207,6 @@ export class SkillVersionService implements SkillVersions {
       workspaceParent: opts.workspaceParent,
       fs: repoFs,
       audit: opts.audit,
-      exec: opts.exec,
     });
     const service = new SkillVersionService(
       opts,

@@ -9,7 +9,7 @@
  * - 重启后 editHistory 事实不丢（新→旧、按技能过滤）
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
@@ -23,8 +23,14 @@ import {
 import { skillEditId } from '../../../src/foundation/skill-system/edit-store.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { interceptVersionStoreExec } from '../../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+
+vi.mock('../../../src/foundation/version-store/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/foundation/version-store/index.js')>()),
+}));
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -50,6 +56,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
@@ -62,18 +69,18 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
   }
 
   async function makeService(opts?: {
-    exec?: SkillVersionsOptions['exec'];
+    exec?: typeof realExec;
     fsFactory?: (baseDir: string) => FileSystem;
     audit?: SkillVersionsOptions['audit'];
   }): Promise<SkillVersions> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    if (opts?.exec !== undefined) interceptVersionStoreExec(repositoryDir(), opts.exec);
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
       fsFactory: opts?.fsFactory ?? fsFactory,
       audit: opts?.audit ?? makeAudit().audit,
-      exec: opts?.exec,
     });
   }
 
@@ -242,7 +249,6 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     seedBaseline();
     // 故障注入：首个 git worktree add 失败（模拟工作区创建瞬间进程死亡）。
     // 服务创建（baseline 迁移）也用 worktree add——创建完成后再 armed
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
     const crash = { armed: false };
     const crashExec = (async (file: string, args: string[], opts: unknown) => {
       if (crash.armed && args.includes('worktree') && args.includes('add')) {
@@ -280,7 +286,6 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     seedBaseline();
     // 故障注入：published ref 的 CAS（update-ref）持续失败 → 有界重试耗尽 → busy。
     // open() 初始化也用 published CAS——beginEdit 完成后再持有锁
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
     const lock = { held: false };
     const lockExec = (async (file: string, args: string[], opts: unknown) => {
       if (lock.held && args.includes('update-ref') && args.includes('refs/version/published')) {

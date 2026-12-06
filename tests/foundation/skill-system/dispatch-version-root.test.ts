@@ -9,7 +9,7 @@
  * - import 分支保存 + 条件发布：新版本发布、幂等重放、晚发布者冲突候选保留
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
@@ -18,11 +18,16 @@ import {
   SkillVersionError,
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
-import type { SkillVersionsOptions } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { interceptVersionStoreExec } from '../../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+
+vi.mock('../../../src/foundation/version-store/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../src/foundation/version-store/index.js')>()),
+}));
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -44,6 +49,7 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
@@ -55,15 +61,15 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     return new NodeFileSystem({ baseDir });
   }
 
-  async function makeService(opts?: { exec?: SkillVersionsOptions['exec'] }): Promise<SkillVersions> {
+  async function makeService(opts?: { exec?: typeof realExec }): Promise<SkillVersions> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
+    if (opts?.exec !== undefined) interceptVersionStoreExec(repositoryDir(), opts.exec);
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
       fsFactory,
       audit: makeAudit().audit,
-      exec: opts?.exec,
     });
   }
 
@@ -290,7 +296,6 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     const srcB = writeSource('b/eta', '# Eta from B\n');
 
     const svcA = await makeService();
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
     let barrierArmed = true;
     const barrierExec = (async (file: string, args: string[], opts: unknown) => {
       // exec 实参带 --git-dir 前缀：按子命令匹配，只拦 B 的 publish 提交点

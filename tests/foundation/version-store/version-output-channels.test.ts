@@ -14,7 +14,8 @@ import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore, VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -32,7 +33,7 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
-type Exec = NonNullable<Parameters<typeof createVersionStore>[0]['exec']>;
+type Exec = typeof realExec;
 
 const WARNING = 'warning: confstr(_CS_DARWIN_USER_TEMP_DIR) failed\n';
 
@@ -74,7 +75,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
 
     async function makeStore(e?: Exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createVersionStore({ repositoryDir, workspaceParent, fs, audit, ...(e !== undefined ? { exec: e } : {}) });
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, e ?? realExec);
     }
 
     const fixture = {
@@ -227,7 +228,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
       };
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
       // open + readPublished 全程警告注入且审计介质失败：Git 成功值不被覆盖
-      const store = await createVersionStore({ repositoryDir, workspaceParent, fs, audit: brokenAudit, exec: warningExec() });
+      const store = await createGitVersionStore({ repositoryDir, workspaceParent, fs, audit: brokenAudit }, warningExec());
       const published = await store.readPublished();
       expect(published).toBe(git(repositoryDir, 'rev-parse', 'refs/version/published'));
 

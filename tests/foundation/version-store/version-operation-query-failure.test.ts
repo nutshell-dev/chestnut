@@ -19,7 +19,8 @@ import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore, VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -36,7 +37,7 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
-type Exec = NonNullable<Parameters<typeof createVersionStore>[0]['exec']>;
+type Exec = typeof realExec;
 
 /** publish 记录相对 repositoryDir 的稳定路径（与 version-store STATE_DIR 布局一致）。 */
 function publishRecordAbsPath(repositoryDir: string, operationId: string): string {
@@ -64,7 +65,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
 
     async function makeStore(exec?: Exec): Promise<VersionStore> {
       const fs = new NodeFileSystem({ baseDir: repositoryDir });
-      return createVersionStore({ repositoryDir, workspaceParent, fs, audit, ...(exec !== undefined ? { exec } : {}) });
+      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit }, exec ?? realExec);
     }
 
     const fixture = {

@@ -13,7 +13,7 @@
  *   （catalog 注册）与来源引用完整（subagent-task + retro correlation）
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, execSync, spawn } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
@@ -30,7 +30,7 @@ import {
 } from '../../src/cli/commands/skill-edit.js';
 import { CliError } from '../../src/cli/errors.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
+import { captureOwnedProcessRef, exec as realExec } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import {
   createSkillVersions,
@@ -45,6 +45,7 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../src/core/evolution-system/index.js';
 import { makeAudit } from '../helpers/audit.js';
 import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';
+import { interceptVersionStoreExec } from '../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { Command } from 'commander';
 import { captureCliCallerIdentity, registerMotionCliGuard } from '../../src/cli/motion-cli-guard.js';
@@ -55,6 +56,10 @@ import {
   encodeAgentInvocation,
 } from '../../src/foundation/command-tool/index.js';
 import { describeAgentExecutionAccess } from '../../src/assembly/index.js';
+
+vi.mock('../../src/foundation/version-store/index.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/foundation/version-store/index.js')>()),
+}));
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -128,6 +133,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
     delete process.env.CHESTNUT_CALLER_AGENT_ID;
     delete process.env.CHESTNUT_AGENT_INVOCATION;
@@ -313,7 +319,6 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
 
   it('busy：CAS 锁注入耗尽 → 退出码 4 + kind=busy；解锁后同命令续作发布', async () => {
     seedDispatchSkill('alpha', '# Alpha orig\n');
-    const realExec = (await import('../../src/foundation/process-exec/index.js')).exec;
     const lock = { held: true };
     const lockExec = (async (file: string, args: string[], opts: unknown) => {
       if (lock.held && args.includes('update-ref') && args.includes('refs/version/published')) {
@@ -324,8 +329,10 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       }
       return realExec(file as 'git', args, opts as never);
     }) as typeof realExec;
-    const lockingFactory: typeof createSkillVersions = (opts: SkillVersionsOptions) =>
-      createSkillVersions({ ...opts, exec: lockExec });
+    const lockingFactory: typeof createSkillVersions = (opts: SkillVersionsOptions) => {
+      interceptVersionStoreExec(opts.repositoryDir, lockExec);
+      return createSkillVersions(opts);
+    };
 
     const { editId, workspace } = await beginEdit('alpha', 'busy path');
     writeWs(workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha busy\n'));
