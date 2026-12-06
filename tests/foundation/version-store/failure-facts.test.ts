@@ -91,7 +91,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     }) as ProcessExecError & { stdout?: string };
     cause.stdout = `stdout:${large}`;
     const logFailure: Exec = (async (cmd: string, args: string[], opts: unknown) => {
-      if (cmd === 'git' && args.includes('log')) throw cause;
+      if (cmd === 'git' && args.includes('rev-list')) throw cause;
       return realExec(cmd, args, opts as never);
     }) as Exec;
     const store = await createGitVersionStore({

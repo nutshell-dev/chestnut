@@ -160,13 +160,13 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     expect(twinPub.kind).toBe('published');
     const publishedV1 = f.published();
 
-    // 降级本地记录为 prepared/无 attempts（模拟 twin 窗口）
+    // 降级本地完成记录为 prepared，保留选定 attempts 作为恢复事实
     const completed = await readOperationFact(f.repositoryDir, 'op-twin');
     expect(completed.record.kind === 'publish' && completed.record.data.status).toBe('completed');
     if (completed.record.kind !== 'publish') throw new Error('publish fixture expected');
     await replaceOperationFact(f.repositoryDir, completed, {
       ...completed.record,
-      data: { ...completed.record.data, status: 'prepared', attempts: [], result: undefined },
+      data: { ...completed.record.data, status: 'prepared', result: undefined },
     });
 
     // 警告注入下重放：恢复既有 published（twin 胜），不写 conflict
@@ -179,13 +179,13 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     expect(recAfter.record.kind === 'publish' && recAfter.record.data.result?.kind).toBe('published');
   });
 
-  it('真正 git log 非零继续 backend_failure，不据 stderr 文案伪造 absent', async () => {
+  it('真正 rev-list 非零继续 backend_failure，不据 stderr 文案伪造 absent', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'logfail', { 'skills/b/SKILL.md': 'b1\n' });
     const logFailExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
-      if (cmd === 'git' && args.includes('log')) {
-        throw new ProcessExecError({ message: 'git log failed', output: 'fatal: unable to read log', exitCode: 128, stderr: 'fatal: unable to read log' });
+      if (cmd === 'git' && args.includes('rev-list')) {
+        throw new ProcessExecError({ message: 'git rev-list failed', output: 'fatal: unable to read revision', exitCode: 128, stderr: 'fatal: unable to read revision' });
       }
       return realExec(cmd, args, opts as never);
     }) as Exec;
@@ -202,7 +202,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     const edit = await f.beginEdit(base, 'spawn', { 'skills/c/SKILL.md': 'c1\n' });
     const spawnErr = new Error('spawn git ENOENT');
     const spawnFailExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
-      if (cmd === 'git' && args.includes('log')) throw spawnErr;
+      if (cmd === 'git' && args.includes('rev-list')) throw spawnErr;
       return realExec(cmd, args, opts as never);
     }) as Exec;
 

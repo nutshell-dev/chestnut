@@ -283,23 +283,12 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
 
   it('busy 持久呈现为待重试（saved + publishOperationId），不伪装冲突；解锁续作发布', async () => {
     seedBaseline();
-    // 故障注入：published ref 的 CAS（update-ref）持续失败 → 有界重试耗尽 → busy。
-    // open() 初始化也用 published CAS——beginEdit 完成后再持有锁
-    const lock = { held: false };
-    const lockExec = (async (file: string, args: string[], opts: unknown) => {
-      if (lock.held && args.includes('update-ref') && args.includes('refs/version/published')) {
-        const err = new Error('simulated ref lock contention') as Error & { exitCode: number; output: string };
-        err.exitCode = 1;
-        err.output = 'cannot lock ref: simulated contention';
-        throw err;
-      }
-      return realExec(file as 'git', args, opts as never);
-    }) as typeof realExec;
-
-    const svc1 = await makeService({ exec: lockExec });
+    // 使用真实 Git ref 锁；普通错误文本不再冒充 busy。
+    const lockPath = path.join(repositoryDir(), '.git', 'refs', 'version', 'published.lock');
+    const svc1 = await makeService();
     const edit = await svc1.beginEdit({ skillName: 'alpha', requestId: 'req-busy', basis });
     writeWsFile(edit, 'SKILL.md', SKILL_MD('alpha', '# Alpha busy\n'));
-    lock.held = true;
+    fsSync.writeFileSync(lockPath, 'real Git ref lock\n');
     const r = await svc1.submitEdit(edit.editId);
     expect(r.kind).toBe('busy');
     if (r.kind !== 'busy') return;
@@ -313,11 +302,11 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
     expect(git(repositoryDir(), 'show', `${info1.candidate}:alpha/SKILL.md`)).toContain('# Alpha busy');
 
     // 重启查询不误报：Snapshot 记录 prepared 未完成，业务状态保持 saved
-    const svc2 = await makeService({ exec: lockExec });
+    const svc2 = await makeService();
     expect((await svc2.editStatus(edit.editId)).status).toBe('saved');
 
     // 解锁后重提续作：同一 publishOperationId 恢复发布
-    lock.held = false;
+    fsSync.rmSync(lockPath);
     const svc3 = await makeService();
     const r2 = await svc3.submitEdit(edit.editId);
     expect(r2.kind).toBe('published');

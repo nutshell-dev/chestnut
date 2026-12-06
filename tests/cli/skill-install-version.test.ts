@@ -131,6 +131,7 @@ describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）
     await publishDispatch('a', 'v1');
     expect(fs.existsSync(path.join(dispatchRepositoryDir(), '.git'))).toBe(true);
     const v1 = (await (await dispatchVersions()).readPublished('myskill')).sourceVersion;
+    expect(v1).toMatch(/^[0-9a-f]{40}$/);
     makeClaw('bob');
     const { audit, events } = makeAudit();
 

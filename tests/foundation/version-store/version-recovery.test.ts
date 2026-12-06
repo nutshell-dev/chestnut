@@ -3,7 +3,7 @@
  *
  * 真实 Git 验证：
  * - readPublished/pathRevision/history 只消费持久事实（Git ref 权威，不借投影）
- * - 恢复 prepare→CAS→receipt：CAS 已成功但回执丢失 → 重启按 ref 历史识别已提交，
+ * - 恢复 prepare→CAS→receipt：CAS 已成功但回执丢失 → 重启按全部 attempts 祖先识别已提交，
  *   不再次发布、不改版本身份；CAS 未发生 → 保持待重试可续作
  * - inspectOperation 只暴露持久事实；history 不将冲突候选混为已发布版本
  */
@@ -126,7 +126,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     expect(await store.history('skills/never')).toEqual([]);
   });
 
-  it('CAS 后回执丢失：重启（新实例）按 ref 历史识别已提交，不重发、不改版本身份', async () => {
+  it('CAS 后回执丢失：重启（新实例）按 attempt 祖先识别已提交，不重发、不改版本身份', async () => {
     const holder = { events: [] as Array<[string, ...(string | number)[]]> };
     // 第一实例：注入 fs 故障——completed 结果记录写入失败（模拟 CAS 成功后崩溃）
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
@@ -145,9 +145,14 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     const attemptCommit = git(repositoryDir(), 'rev-parse', 'refs/version/published');
     expect(attemptCommit).not.toBe(v0);
     const inspBefore = await store1.inspectOperation('pub-rec');
-    expect(inspBefore.kind === 'publish' && inspBefore.status).toBe('prepared');
+    expect(inspBefore.kind === 'publish' && inspBefore.status).toBe('completed');
+    expect(inspBefore.kind === 'publish' && inspBefore.result).toEqual({
+      kind: 'published', version: attemptCommit,
+    });
+    const stalled = await readOperationFact(repositoryDir(), 'pub-rec');
+    expect(stalled.record.kind === 'publish' && stalled.record.data.status).toBe('prepared');
 
-    // 重启：全新实例（无注入），同 operationId 重试 → 识别已提交，不再次发布
+    // 重启：全新实例（无注入），同 operationId 重试 → 识别全部 attempts 中已提交者，不再次发布
     failCompleted.value = false;
     const store2 = await makeStore(holder);
     const healed = await store2.publish({ operationId: 'pub-rec', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' });
@@ -166,26 +171,13 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
 
   it('CAS 未发生（prepared 停滞）：新实例续作发布成功', async () => {
     const holder = { events: [] as Array<[string, ...(string | number)[]]> };
-    const realExec = (await import('../../../src/foundation/process-exec/index.js')).exec;
-    const lockExec = (async (file: string, args: string[], opts: unknown) => {
-      if (args.includes('update-ref') && args.includes('refs/version/published')) {
-        const e = new Error('fatal: cannot lock ref') as Error & { exitCode: number; output: string };
-        e.exitCode = 128;
-        e.output = "fatal: cannot lock ref 'refs/version/published': Unable to create lock File exists";
-        throw e;
-      }
-      return realExec(file as 'git', args, opts as never);
-    }) as typeof realExec;
-
-    fsSync.mkdirSync(repositoryDir(), { recursive: true });
-    // 先用正常 exec 完成库 init（lock 注入也会命中 init 的 published create-only CAS）
-    await makeStore();
-    const fs = new NodeFileSystem({ baseDir: repositoryDir() });
-    const { audit } = makeAudit();
-    const store1 = await createGitVersionStore({ repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), fs, audit, openMode: 'create-if-absent' }, lockExec);
+    const store1 = await makeStore();
+    const lockPath = path.join(repositoryDir(), '.git', 'refs', 'version', 'published.lock');
     const v0 = await store1.readPublished();
     const candidate = await beginEdit(store1, v0, 'stale', { 'skills/a/SKILL.md': 'v1\n' });
+    fsSync.writeFileSync(lockPath, 'held by a real Git ref lock\n');
     const busy = await store1.publish({ operationId: 'pub-stale', candidate, prefix: 'skills/a', expectedPathRevision: null, metadata: 'm' });
+    fsSync.rmSync(lockPath);
     expect(busy.kind).toBe('busy');
     expect(git(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(v0);
     const insp = await store1.inspectOperation('pub-stale');

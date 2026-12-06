@@ -30,12 +30,9 @@ import {
 } from '../../src/cli/commands/skill-edit.js';
 import { CliError } from '../../src/cli/errors.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { captureOwnedProcessRef, exec as realExec } from '../../src/foundation/process-exec/index.js';
+import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
-import {
-  createSkillVersions,
-  type SkillVersionsOptions,
-} from '../../src/foundation/skill-system/index.js';
+import { createSkillVersions } from '../../src/foundation/skill-system/index.js';
 import {
   deriveShortIdFromTaskId,
   makeFullTaskId,
@@ -45,7 +42,6 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../src/core/evolution-system/index.js';
 import { makeAudit } from '../helpers/audit.js';
 import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';
-import { interceptVersionStoreExec } from '../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { Command } from 'commander';
 import { captureCliCallerIdentity, registerMotionCliGuard } from '../../src/cli/motion-cli-guard.js';
@@ -319,31 +315,18 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
 
   it('busy：CAS 锁注入耗尽 → 退出码 4 + kind=busy；解锁后同命令续作发布', async () => {
     seedDispatchSkill('alpha', '# Alpha orig\n');
-    const lock = { held: true };
-    const lockExec = (async (file: string, args: string[], opts: unknown) => {
-      if (lock.held && args.includes('update-ref') && args.includes('refs/version/published')) {
-        const err = new Error('simulated ref lock') as Error & { exitCode: number; output: string };
-        err.exitCode = 1;
-        err.output = 'cannot lock ref: simulated';
-        throw err;
-      }
-      return realExec(file as 'git', args, opts as never);
-    }) as typeof realExec;
-    const lockingFactory: typeof createSkillVersions = (opts: SkillVersionsOptions) => {
-      interceptVersionStoreExec(opts.repositoryDir, lockExec);
-      return createSkillVersions(opts);
-    };
-
     const { editId, workspace } = await beginEdit('alpha', 'busy path');
     writeWs(workspace, 'SKILL.md', SKILL_MD('alpha', '# Alpha busy\n'));
-    const err = await skillEditSubmitCommand(deps, editId, { createSkillVersions: lockingFactory }).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(CliError);
+    const lockPath = path.join(dispatchDir(), '.git', 'refs', 'version', 'published.lock');
+    fsSync.writeFileSync(lockPath, 'real Git ref lock\n');
+    const err = await skillEditSubmitCommand(deps, editId).catch((e: unknown) => e);
+    expect(err, err instanceof Error ? err.message : String(err)).toBeInstanceOf(CliError);
     expect((err as CliError).code).toBe(EXIT_EDIT_BUSY);
     expect((err as CliError).message).toContain('kind=busy');
     expect((err as CliError).message).toContain(`chestnut dispatch-skill edit submit ${editId}`);
 
     // 解锁续作（服务侧幂等恢复）
-    lock.held = false;
+    fsSync.rmSync(lockPath);
     const cap = captureOutput();
     try {
       await skillEditSubmitCommand(deps, editId);

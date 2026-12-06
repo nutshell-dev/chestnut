@@ -2,10 +2,10 @@
  * Phase 1934 Step F（F-10）：Snapshot 发布对账——历史查询未知与未找到分离。
  *
  * 覆盖：
- * ① 发布已生效但本地记录未完成（prepared/无 attempts，twin 窗口）时 git log 非零：
+ * ① 发布已生效但本地记录未完成（prepared attempts）时祖先查询非零：
  *    必须抛 backend_failure，ref/候选/记录不变，绝不写 completed conflict
- * ② 撤销故障后同 operationId 重放恢复既有 published（twin 胜）
- * ③ git log 成功但未命中（无 twin）正常走路径基准比对（新 operation 可发布）
+ * ② 撤销故障后同 operationId 重放恢复既有 published（attempt 祖先）
+ * ③ 无已应用 attempt 时正常走路径基准比对（新 operation 可发布）
  * ④ spawn 级故障（无 exitCode）包装 backend_failure，保留原 cause 与 unknown 提交事实
  * ⑤ git log 成功但输出非法（无可解析条目）拒绝，不按「未找到」继续
  * 反向三项：
@@ -95,17 +95,17 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     return fixture;
   }
 
-  /** git log 故障注入 exec 包装：armed 时对 log 子命令抛非零退出。 */
+  /** 祖先对账故障注入：armed 时对 published 的 merge-base 抛非零退出。 */
   function logFailExec(armed: { value: boolean }): Exec {
     return (async (cmd: string, args: string[], opts: unknown) => {
-      if (armed.value && cmd === 'git' && args.includes('log')) {
+      if (armed.value && cmd === 'git' && args.includes('merge-base') && args.includes('refs/version/published')) {
         throw new ProcessExecError({ message: 'git log failed', output: 'fatal: unable to read log', exitCode: 128 });
       }
       return realExec(cmd, args, opts as never);
     }) as Exec;
   }
 
-  it('①② 发布已生效但记录未完成 + git log 非零 → backend_failure、零 completed conflict；故障撤销后重放恢复 published', async () => {
+  it('①② 发布已生效但记录未完成 + 祖先查询非零 → backend_failure、零 completed conflict；故障撤销后重放恢复 published', async () => {
     const f = await makeFixture();
     // seed：prefix 首次发布
     const seedBase = f.published() as VersionId;
@@ -127,16 +127,16 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     expect(twinResult.kind).toBe('published');
     const publishedV1 = f.published();
 
-    // 模拟「发布已生效但本地记录未完成」：prepared 且无 attempts（twin 窗口合法状态）
+    // 模拟「发布已生效但本地完成记录未完成」：prepared 且保留全部 attempts
     const completed = await readOperationFact(f.repositoryDir, 'op-twin');
     expect(completed.record.kind === 'publish' && completed.record.data.status).toBe('completed');
     if (completed.record.kind !== 'publish') throw new Error('publish fixture expected');
     await replaceOperationFact(f.repositoryDir, completed, {
       ...completed.record,
-      data: { ...completed.record.data, status: 'prepared', attempts: [], result: undefined },
+      data: { ...completed.record.data, status: 'prepared', result: undefined },
     });
 
-    // 重放时 git log 非零 → 必须 backend_failure；旧行为 fall through 写 completed conflict
+    // 重放时祖先查询非零 → 必须 backend_failure，不得 fall through 写 completed conflict
     const armed = { value: true };
     await expect(f.publish(logFailExec(armed), twinInput)).rejects.toSatisfy(
       (e) => e instanceof VersionStoreError && e.kind === 'backend_failure' &&
@@ -153,7 +153,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     // R3：候选 commit 与历史均未清理
     expect(git(f.repositoryDir, 'cat-file', '-t', twinEdit.candidate)).toBe('commit');
 
-    // ② 撤销故障：同 operationId 重放恢复既有 published（twin 胜），版本即首次发布
+    // ② 撤销故障：同 operationId 重放恢复既有 published（attempt 祖先），版本即首次发布
     armed.value = false;
     const recovered = await f.publish(undefined, twinInput);
     expect(recovered).toEqual({ kind: 'published', version: publishedV1 });
@@ -164,7 +164,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     });
   });
 
-  it('③ git log 成功但未命中（无 twin）→ 正常按路径基准发布新 operation', async () => {
+  it('③ 无已应用 attempt → 正常按路径基准发布新 operation', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'fresh', { 'skills/b/SKILL.md': 'b1\n' });
@@ -181,7 +181,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     const edit = await f.beginEdit(base, 'spawn', { 'skills/c/SKILL.md': 'c1\n' });
     const spawnErr = new Error('spawn git ENOENT');
     const spawnFailExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
-      if (cmd === 'git' && args.includes('log')) throw spawnErr;
+      if (cmd === 'git' && args.includes('rev-list')) throw spawnErr;
       return realExec(cmd, args, opts as never);
     }) as Exec;
 
@@ -195,10 +195,15 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     expect(rec.record.kind === 'publish' && rec.record.data.status).toBe('prepared');
   });
 
-  it('⑤ git log 成功但输出非法 → observation_failed，不按「未找到」继续', async () => {
+  it('⑤ history 的 git log 成功但输出非法 → observation_failed，不按空历史继续', async () => {
     const f = await makeFixture();
     const base = f.published() as VersionId;
     const edit = await f.beginEdit(base, 'garbage', { 'skills/d/SKILL.md': 'd1\n' });
+    const published = await f.publish(undefined, {
+      operationId: 'op-garbage', candidate: edit.candidate, prefix: 'skills/d',
+      expectedPathRevision: null, metadata: 'garbage',
+    });
+    expect(published.kind).toBe('published');
     const garbageExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
       if (cmd === 'git' && args.includes('log')) {
         return { output: '\0not-a-sha\0broken\0', stdout: '\0not-a-sha\0broken\0', stderr: '' };
@@ -206,19 +211,15 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       return realExec(cmd, args, opts as never);
     }) as Exec;
 
-    await expect(f.publish(garbageExec, {
-      operationId: 'op-garbage', candidate: edit.candidate, prefix: 'skills/d',
-      expectedPathRevision: null, metadata: 'garbage',
-    })).rejects.toSatisfy(
+    const store = await f.makeStore(garbageExec);
+    await expect(store.history('skills/d')).rejects.toSatisfy(
       (e) => e instanceof VersionStoreError && e.kind === 'observation_failed' &&
-        e.context.stage === 'observe' && e.context.commit.kind === 'unknown' &&
+        e.context.stage === 'observe' && e.context.commit.kind === 'not_applied' &&
         e.context.evidence.some(line => line.includes('not-a-sha')),
     );
-    const rec = await readOperationFact(f.repositoryDir, 'op-garbage');
-    expect(rec.record.kind === 'publish' && rec.record.data.status).toBe('prepared');
   });
 
-  it('R1 真正路径冲突（git log 健康）仍 conflict', async () => {
+  it('R1 真正路径冲突（祖先查询健康）仍 conflict', async () => {
     const f = await makeFixture();
     // 先推进 prefix skills/a 的 pathRevision
     const base = f.published() as VersionId;
