@@ -37,6 +37,7 @@ import {
   type ExecutionIdentity,
 } from '../../../src/foundation/process-exec/index.js';
 import { runPublishCase, type PublishCase } from '../snapshot/publish-case.js';
+import { readOperationFact } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -698,8 +699,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     expect(r2.kind).toBe('published');
     expect(git(f.repositoryDir, 'show', `${f.published()}:skills/a/SKILL.md`)).toBe('v2');
     // 全部尝试 commit 均可达
-    const attemptRefs = git(f.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/');
-    expect(attemptRefs).toContain('refs/version/attempts/publish-');
+    const attemptRefs = git(f.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/');
+    expect(attemptRefs).toContain('refs/version/candidates/');
   });
 
   it('expectedPathRevision=null 但 prefix 已有发布历史 → conflict（首发语义不覆盖既有版本）', async () => {
@@ -834,13 +835,10 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     const head = f.published();
     const expectedSha = createHash('sha256').update(metadata, 'utf8').digest('hex');
     expect(git(f.repositoryDir, 'log', '-1', '--format=%B', head)).toContain(`metadata-sha256: ${expectedSha}`);
-    const dir = path.join(f.repositoryDir, '.git', 'version-store', 'publishes');
-    const file = fsSync.readdirSync(dir).filter(n => n.endsWith('.json'))
-      .map(n => JSON.parse(fsSync.readFileSync(path.join(dir, n), 'utf8')) as Record<string, unknown>)
-      .find(rec => rec.operationId === 'pub-mrec');
-    expect(file).toBeDefined();
-    expect(file?.metadata).toBe(metadata);
-    expect(file?.metadataSha256).toBe(expectedSha);
+    const fact = await readOperationFact(f.repositoryDir, 'pub-mrec');
+    expect(fact.record.kind).toBe('publish');
+    expect(fact.record.kind === 'publish' && fact.record.input.metadata).toBe(metadata);
+    expect(fact.record.kind === 'publish' && fact.record.input.metadataSha256).toBe(expectedSha);
 
     // 重放逐字校验原文：同 hash 不可能构造（hash 已含原文），不同原文 typed 拒绝
     await expect(

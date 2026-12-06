@@ -294,7 +294,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     const descriptor = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as {
       schema: number; repositoryId: string; backend: string; state: string; storageFormat: number;
     };
-    expect(descriptor).toMatchObject({ schema: 1, backend: 'git', state: 'ready', storageFormat: 1 });
+    expect(descriptor).toMatchObject({ schema: 1, backend: 'git', state: 'ready', storageFormat: 2 });
     expect(descriptor.repositoryId).toMatch(/^[0-9a-f-]{36}$/);
     const published = git(dir, 'rev-parse', 'refs/version/published');
     expect(git(dir, 'cat-file', '-t', published)).toBe('commit');

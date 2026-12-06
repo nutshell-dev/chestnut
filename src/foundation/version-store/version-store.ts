@@ -11,18 +11,18 @@
  *
  * 磁盘事实布局（fs.baseDir 必须等于 repositoryDir，caller 装配责任，同 Snapshot）：
  *   <repositoryDir>/.git                     版本库（HEAD → refs/version/published）
- *   <repositoryDir>/.git/version-store/
- *     workspaces/<wsId>.json                 工作区记录（begin 幂等）
- *     saves/<wsId>/<opHash>.json             保存记录（save 幂等；prepared→completed 分阶段事实）
+ *   <repositoryDir>/.git/version-store/      旧 format1 JSON 迁移证据与私有 index
+ *   refs/version/operations/<sha256(opId)>    format2 操作日志（record.json 提交链）
  *   refs/version/published                   已发布 ref（Step C 唯一提交点）
  *   refs/version/workspaces/<wsId>           候选分支（失败候选保留可达，不靠 reflog）
- *   refs/version/attempts/save-<wsId>-<h>    save 孤儿提交留存 ref
+ *   refs/version/attempts/                   旧 save/publish 候选留存 ref（迁移兼容）
+ *   refs/version/candidates/<opHash>/<phase> 新内容候选 create-only 留存 ref
  */
 
 import * as path from 'path';
-import { formatErr, sha256Hex, sha256ShortHex } from '../node-utils/index.js';
+import { sha256Hex, sha256ShortHex } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import type { FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
 import {
   emitVersionStoreExported,
@@ -53,6 +53,17 @@ import {
   type VersionStoreOptions,
 } from './version-types.js';
 import { openGitVersionRepository } from './repository.js';
+import { GitOperationJournal } from './operation-journal.js';
+import {
+  OPERATION_RECORD_MAX_ATTEMPTS,
+  type OperationHead,
+  type OperationInput,
+  type OperationRecord,
+  type PublishRecord,
+  type PublishRecordResult,
+  type SaveRecord,
+  type WorkspaceRecord,
+} from './operation-records.js';
 
 // Node.js child_process / exec 抛错时未声明的 dynamic property（同 snapshot.ts 形态）
 type NodeExecError = Error & Partial<ProcessExecError> & { stdout?: string };
@@ -60,7 +71,7 @@ type NodeExecError = Error & Partial<ProcessExecError> & { stdout?: string };
 const PUBLISHED_REF = 'refs/version/published';
 const WORKSPACE_REF_PREFIX = 'refs/version/workspaces/';
 const SAVE_ATTEMPT_REF_PREFIX = 'refs/version/attempts/save-';
-const PUBLISH_ATTEMPT_REF_PREFIX = 'refs/version/attempts/publish-';
+const CANDIDATE_REF_PREFIX = 'refs/version/candidates/';
 const STATE_DIR = '.git/version-store';
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA1_RE = /^[0-9a-f]{40}$/;
@@ -72,62 +83,6 @@ const MAX_METADATA_CHARS = 16_000;
 const PUBLISH_MAX_ATTEMPTS = 3;
 /** 孪生胜检测：published 首父链回扫深度上限 */
 const TWIN_SCAN_DEPTH = 32;
-
-interface WorkspaceRecord {
-  schema: 1;
-  kind: 'workspace';
-  workspaceId: string;
-  operationId: string;
-  base: string;
-  branch: string;
-  path: string;
-  gitDir: string;
-}
-
-interface SaveRecord {
-  schema: 1;
-  kind: 'save';
-  operationId: string;
-  workspaceId: string;
-  messageSha256: string;
-  /**
-   * phase 1920：分阶段持久事实。旧记录（pre-1920）无此字段 ⟺ completed（旧实现只在
-   * 完成时落记录）。prepared 期间 tree/baseTip/candidate 按写入先后逐步补全：
-   * 每个不可逆步骤（捕获/建提交/CAS）之前先把足以恢复的事实落盘。
-   */
-  status?: 'prepared' | 'completed';
-  /** prepared：已捕获 tree（重试绝不重新 add 可变工作区） */
-  tree?: string;
-  /** 候选 CAS 的旧值（捕获/建提交时的分支尖） */
-  baseTip?: string;
-  /** prepared：已建提交（确定性 attempt ref 亦可达），CAS 结果未定 */
-  candidate?: string;
-  /** completed：首次保存版本（唯一事实出口，重试只能返回它） */
-  version?: string;
-  noChange?: boolean;
-}
-
-type PublishRecordResult =
-  | { kind: 'published'; version: string }
-  | { kind: 'conflict'; current: string; retainedCandidate: string };
-
-interface PublishRecord {
-  schema: 1;
-  kind: 'publish';
-  operationId: string;
-  candidate: string;
-  prefix: string;
-  expectedPathRevision: string | null;
-  metadataSha256: string;
-  /**
-   * phase 1920：metadata 原文持久化（大小上限校验同输入）。旧记录（pre-1920）无此字段：
-   * 原文不可完整恢复，重放只能比 hash，inspectOperation 以 null 显式标记，绝不伪造依据。
-   */
-  metadata?: string;
-  status: 'prepared' | 'completed';
-  attempts: Array<{ commit: string; base: string }>;
-  result?: PublishRecordResult;
-}
 
 interface GitFailure {
   ok: false;
@@ -222,7 +177,7 @@ function asVersionId(sha: string): VersionId {
 }
 
 function validateOperationId(operationId: string): void {
-  if (typeof operationId !== 'string' || operationId.length === 0) {
+  if (typeof operationId !== 'string' || operationId.length === 0 || operationId.includes('\0')) {
     throw structuredFailure(
       'invalid_argument',
       'operationId must be a non-empty string',
@@ -279,6 +234,7 @@ class GitVersionStore implements VersionStore {
   private readonly execImpl: typeof defaultExec;
   /** fs.realpath('.git') 解析出的物理 git dir；open() 归属验证后设置 */
   private realGitDir = '';
+  private journal!: GitOperationJournal;
 
   constructor(options: VersionStoreOptions, execute: typeof defaultExec) {
     this.repositoryDir = options.repositoryDir;
@@ -387,127 +343,69 @@ class GitVersionStore implements VersionStore {
       openMode: this.openMode,
     }, this.execImpl);
     this.realGitDir = opened.realGitDir;
-  }
-
-  // ========================================================================
-  // 记录持久化（操作事实唯一权威，FileSystem writeAtomic）
-  // ========================================================================
-
-  private async readRecord(rel: string, context: VersionFailureContext): Promise<unknown | undefined> {
-    let raw: string;
-    try {
-      raw = await this.fs.read(rel);
-    } catch (e) {
-      if (isFileNotFound(e)) return undefined;
-      throw structuredFailure(
-        'observation_failed',
-        `failed to read record ${rel}: ${formatErr(e)}`,
-        withEvidence(context, [`record=${rel}`, formatErr(e)]),
-        e,
-      );
-    }
-    try {
-      return JSON.parse(raw) as unknown;
-    } catch (e) {
-      throw structuredFailure(
-        'record_corrupt',
-        `corrupt record ${rel}: ${formatErr(e)}`,
-        withEvidence(context, [`record=${rel}`, raw]),
-        e,
-      );
-    }
-  }
-
-  private async writeRecord(rel: string, value: unknown, context: VersionFailureContext): Promise<void> {
-    try {
-      await this.fs.ensureDir(path.dirname(rel));
-      const receipt = await this.fs.writeAtomic(rel, JSON.stringify(value));
-      if (receipt.kind !== 'durable') {
-        throw structuredFailure(
-          'persistence_unconfirmed',
-          `record ${rel} is visible but not durable (${receipt.kind})`,
-          withEvidence(context, [`record=${rel}`, `receipt=${receipt.kind}`, formatErr(receipt.error)]),
-          receipt.error,
-        );
-      }
-    } catch (e) {
-      if (e instanceof VersionStoreError) throw e;
-      throw structuredFailure(
-        'persistence_unconfirmed',
-        `failed to confirm record ${rel}: ${formatErr(e)}`,
-        withEvidence(context, [`record=${rel}`, formatErr(e)]),
-        e,
-      );
-    }
-  }
-
-  private workspaceRecordPath(workspaceId: string): string {
-    return path.join(STATE_DIR, 'workspaces', `${workspaceId}.json`);
-  }
-
-  private saveRecordPath(workspaceId: string, opHash: string): string {
-    return path.join(STATE_DIR, 'saves', workspaceId, `${opHash}.json`);
+    this.journal = new GitOperationJournal({
+      repositoryDir: this.repositoryDir,
+      realGitDir: this.realGitDir,
+      fs: this.fs,
+      execute: this.execImpl,
+    });
   }
 
   // ========================================================================
   // 版本 / 工作区校验
   // ========================================================================
 
-  /** 版本标识只能由库内验证过的对象解析：40-hex + cat-file 证实为 commit */
+  /** Only commits reachable from content refs are public VersionIds; operation logs never qualify. */
   private async requireCommit(sha: string, what: string, context: VersionFailureContext): Promise<VersionId> {
     if (typeof sha !== 'string' || !SHA1_RE.test(sha)) {
       throw structuredFailure('invalid_argument', `${what} must be a 40-hex sha1: ${String(sha)}`, context);
     }
-    const r = await this.gitExec(['cat-file', '-t', sha], { failure: context });
-    if (!r.ok) {
+    const type = await this.gitExec(['cat-file', '-t', sha], { failure: context });
+    if (!type.ok || type.stdout !== 'commit') {
       throw structuredFailure(
-        'unknown_version',
-        `${what} does not resolve to a commit: ${sha}`,
-        withEvidence(context, gitFailureEvidence(r)),
-        r.cause,
+        'unknown_version', `${what} does not resolve to a commit: ${sha}`, context,
+        type.ok ? undefined : type.cause,
       );
     }
-    if (r.stdout !== 'commit') {
-      throw structuredFailure(
-        'unknown_version',
-        `${what} does not resolve to a commit: ${sha}`,
-        withEvidence(context, [`objectType=${r.stdout}`]),
-      );
+    const refs = await this.gitExec([
+      'for-each-ref', '--format=%(refname) %(objectname)',
+      PUBLISHED_REF, WORKSPACE_REF_PREFIX, 'refs/version/attempts/', CANDIDATE_REF_PREFIX,
+    ], { failure: context });
+    if (!refs.ok) throw gitBackendFailure('failed to enumerate content version refs', refs, context);
+    for (const line of refs.stdout.split('\n').filter(Boolean)) {
+      const match = line.match(/^(refs\/version\/(?:published|workspaces\/|attempts\/|candidates\/).*) ([0-9a-f]{40})$/);
+      if (match === null) {
+        throw structuredFailure('observation_failed', 'malformed content ref listing', withEvidence(context, [line]));
+      }
+      const reachable = await this.gitExec(['merge-base', '--is-ancestor', sha, match[2]], { failure: context });
+      if (reachable.ok) return asVersionId(sha);
+      if (reachable.exitCode !== 1) throw gitBackendFailure('failed to validate content version reachability', reachable, context);
     }
-    return asVersionId(sha);
+    throw structuredFailure(
+      'unknown_version', `${what} is not reachable from a content version ref: ${sha}`,
+      withEvidence(context, ['operation journal refs are explicitly excluded']),
+    );
   }
 
   private worktreesPrefix(): string {
     return this.realGitDir + path.sep + 'worktrees' + path.sep;
   }
 
-  private assertWorkspaceRecord(raw: unknown, workspaceId: string, context: VersionFailureContext): WorkspaceRecord {
-    const r = raw as Partial<WorkspaceRecord> | undefined;
-    if (
-      r === null || typeof r !== 'object' ||
-      r.schema !== 1 || r.kind !== 'workspace' ||
-      r.workspaceId !== workspaceId ||
-      typeof r.operationId !== 'string' ||
-      typeof r.base !== 'string' || !SHA1_RE.test(r.base) ||
-      r.branch !== WORKSPACE_REF_PREFIX + workspaceId ||
-      typeof r.path !== 'string' ||
-      typeof r.gitDir !== 'string' || !r.gitDir.startsWith(this.worktreesPrefix())
-    ) {
+  private assertWorkspaceRecord(record: WorkspaceRecord, workspaceId: string, context: VersionFailureContext): WorkspaceRecord {
+    if (record.workspaceId !== workspaceId || record.branch !== WORKSPACE_REF_PREFIX + workspaceId ||
+      !record.gitDir.startsWith(this.worktreesPrefix())) {
       throw structuredFailure(
-        'record_corrupt',
-        `workspace record invalid: ${workspaceId}`,
+        'record_corrupt', `workspace record invalid: ${workspaceId}`,
         withEvidence(context, [`workspaceId=${workspaceId}`]),
       );
     }
-    return r as WorkspaceRecord;
+    return record;
   }
 
   private async loadWorkspaceRecord(workspaceId: string, context: VersionFailureContext): Promise<WorkspaceRecord> {
-    const raw = await this.readRecord(this.workspaceRecordPath(workspaceId), context);
-    if (raw === undefined) {
-      throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
-    }
-    return this.assertWorkspaceRecord(raw, workspaceId, context);
+    const record = await this.journal.findWorkspace(workspaceId);
+    if (record === null) throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
+    return this.assertWorkspaceRecord(record, workspaceId, context);
   }
 
   /**
@@ -529,536 +427,355 @@ class GitVersionStore implements VersionStore {
   // begin：开启（或幂等重开）分支工作区
   // ========================================================================
 
+  private async readyBeginResult(record: WorkspaceRecord): Promise<EditWorkspace> {
+    const context = failureContext('observe', notApplied(), record.operationId);
+    this.assertWorkspaceRecord(record, record.workspaceId, context);
+    const tip = await this.gitExec(['rev-parse', '--verify', '--quiet', `${record.branch}^{commit}`], {
+      failure: context,
+    });
+    if (!tip.ok) {
+      throw structuredFailure('record_corrupt', `workspace branch missing: ${record.branch}`,
+        withEvidence(context, gitFailureEvidence(tip)), tip.cause);
+    }
+    return { id: record.workspaceId, base: asVersionId(record.base), path: record.path };
+  }
+
   async begin(input: { operationId: OperationId; base: VersionId }): Promise<EditWorkspace> {
     validateOperationId(input.operationId);
-    const base = await this.requireCommit(
-      input.base,
-      'base',
-      failureContext('validate', notApplied(), input.operationId),
-    );
+    const base = await this.requireCommit(input.base, 'base', failureContext('validate', notApplied(), input.operationId));
     const workspaceId = `ws-${sha256ShortHex(`begin:${input.operationId}`, 24)}`;
-
-    // 幂等重开：记录在场 → 逐字段校验 operationId 绑定输入未漂移（phase 1920：含 base）→
-    // 校验分支仍解析 → 原样返回（不触碰工作区目录，保留未保存编辑）
-    const existing = await this.readRecord(
-      this.workspaceRecordPath(workspaceId),
-      failureContext('observe', notApplied(), input.operationId),
-    );
-    if (existing !== undefined) {
-      const rec = this.assertWorkspaceRecord(
-        existing,
-        workspaceId,
-        failureContext('observe', notApplied(), input.operationId),
-      );
-      if (rec.operationId !== input.operationId || rec.base !== base) {
-        // 输入漂移 = 调用方契约错误：不覆盖旧工作区、不静默采用新基准
-        throw structuredFailure(
-          'invalid_argument',
-          'operationId replayed with different begin inputs',
-          failureContext('validate', notApplied(), input.operationId),
-        );
-      }
-      const tip = await this.gitExec(['rev-parse', '--verify', '--quiet', `${rec.branch}^{commit}`], {
-        failure: failureContext('observe', notApplied(), input.operationId),
-      });
-      if (!tip.ok) {
-        throw structuredFailure(
-          'record_corrupt',
-          `workspace branch missing: ${rec.branch}`,
-          withEvidence(failureContext('observe', notApplied(), input.operationId), gitFailureEvidence(tip)),
-          tip.cause,
-        );
-      }
-      return { id: rec.workspaceId, base: asVersionId(rec.base), path: rec.path };
-    }
+    const wsPath = path.join(this.workspaceParent, workspaceId);
+    const operationInput: OperationInput = { kind: 'begin', operationId: input.operationId, base };
+    const planned: OperationRecord = {
+      schema: 2, kind: 'begin', operationId: input.operationId, input: operationInput,
+      state: 'planned', workspaceId, path: wsPath,
+    };
+    // Claim is the first mutation. A different kind/input loser creates no branch or worktree.
+    let head = await this.journal.claim(operationInput, planned);
+    if (head.record.kind !== 'begin') throw new Error('journal kind invariant');
+    if (head.record.state === 'ready') return this.readyBeginResult(head.record.data);
 
     const branch = WORKSPACE_REF_PREFIX + workspaceId;
-    // 分支：create-only CAS；并发孪生已建则采纳（重启不新建重复分支）
     const tipProbe = await this.gitExec(['rev-parse', '--verify', '--quiet', `${branch}^{commit}`], {
       failure: failureContext('begin', notApplied(), input.operationId),
     });
+    if (tipProbe.ok && tipProbe.stdout !== base) {
+      throw structuredFailure('record_corrupt', 'planned workspace branch does not match its begin base',
+        failureContext('observe', notApplied(), input.operationId,
+          [`branch=${branch}`, `base=${base}`, `tip=${tipProbe.stdout}`]));
+    }
     if (!tipProbe.ok) {
       const cas = await this.gitExec(['update-ref', branch, base, ZERO_SHA], {
         failure: failureContext('begin', notApplied(), input.operationId),
       });
       if (!cas.ok) {
-        await this.git(['rev-parse', '--verify', `${branch}^{commit}`], {
+        const adopted = await this.git(['rev-parse', '--verify', `${branch}^{commit}`], {
           failure: failureContext('observe', unknownCommit(), input.operationId),
         });
+        if (adopted.stdout !== base) {
+          throw structuredFailure('record_corrupt', 'concurrent workspace branch has a different base',
+            failureContext('observe', notApplied(), input.operationId,
+              [`branch=${branch}`, `base=${base}`, `tip=${adopted.stdout}`]));
+        }
       }
     }
 
-    const wsPath = path.join(this.workspaceParent, workspaceId);
-    // 工作区：已注册则采纳；否则 --detach add（分支 ref 由本模块独立持有，
-    // 工作区 HEAD 游离不影响 save 的 commit-tree + CAS 协议）
     let gitDir = await this.probeWorktreeGitDir(wsPath);
     if (gitDir === null) {
       const add = await this.gitExec(['worktree', 'add', '--detach', wsPath, base], {
         failure: failureContext('begin', notApplied(), input.operationId),
       });
       if (!add.ok) {
-        // 并发孪生可能已注册：重探一次，仍无 → 真实失败
         gitDir = await this.probeWorktreeGitDir(wsPath);
         if (gitDir === null) {
-          throw gitBackendFailure(
-            `git worktree add failed: ${add.output.slice(0, 300)}`,
-            add,
-            failureContext('begin', notApplied(), input.operationId),
-          );
+          throw gitBackendFailure(`git worktree add failed: ${add.output.slice(0, 300)}`, add,
+            failureContext('begin', notApplied(), input.operationId));
         }
       }
     }
+    if (gitDir === null) gitDir = await this.probeWorktreeGitDir(wsPath);
     if (gitDir === null) {
-      gitDir = await this.probeWorktreeGitDir(wsPath);
+      throw structuredFailure('observation_failed', `worktree registration probe failed: ${wsPath}`,
+        failureContext('observe', notApplied(), input.operationId, [`workspacePath=${wsPath}`]));
     }
-    if (gitDir === null) {
-      throw structuredFailure(
-        'observation_failed',
-        `worktree registration probe failed: ${wsPath}`,
-        failureContext('observe', notApplied(), input.operationId, [`workspacePath=${wsPath}`]),
-      );
+    const worktreeHead = await this.gitExec(['-C', wsPath, 'rev-parse', '--verify', 'HEAD^{commit}'], {
+      discovery: true, failure: failureContext('observe', notApplied(), input.operationId),
+    });
+    if (!worktreeHead.ok || worktreeHead.stdout !== base) {
+      throw structuredFailure('observation_failed', 'registered worktree does not match the planned begin base',
+        failureContext('observe', notApplied(), input.operationId,
+          [`workspacePath=${wsPath}`, `base=${base}`, `head=${worktreeHead.ok ? worktreeHead.stdout : '<unreadable>'}`]));
     }
 
-    const record: WorkspaceRecord = {
-      schema: 1,
-      kind: 'workspace',
-      workspaceId,
-      operationId: input.operationId,
-      base,
-      branch,
-      path: wsPath,
-      gitDir,
-    };
-    await this.writeRecord(
-      this.workspaceRecordPath(workspaceId),
-      record,
-      failureContext('begin', notApplied(), input.operationId),
-    );
-    await emitVersionStoreAuditChecked(this.fs, {
-      event: 'snapshot_version_workspace_began',
-      detail: { dir: this.repositoryDir, workspace: workspaceId, base, branch, operationId: input.operationId },
-    }, failureContext('begin', notApplied(), input.operationId), () => emitVersionStoreWorkspaceBegan(this.audit, {
-      dir: this.repositoryDir,
-      workspace: workspaceId,
-      base,
-      branch,
-      operationId: input.operationId,
-    }));
-    return { id: workspaceId, base, path: wsPath };
+    for (let attempt = 0; attempt < OPERATION_RECORD_MAX_ATTEMPTS; attempt++) {
+      if (head.record.kind !== 'begin') throw new Error('journal kind invariant');
+      if (head.record.state === 'ready') return this.readyBeginResult(head.record.data);
+      const data: WorkspaceRecord = {
+        schema: 1, kind: 'workspace', workspaceId, operationId: input.operationId,
+        base, branch, path: head.record.path, gitDir,
+      };
+      const next: OperationRecord = {
+        schema: 2, kind: 'begin', operationId: input.operationId, input: operationInput, state: 'ready', data,
+      };
+      const result = await this.journal.replace(head, next);
+      head = result.head;
+      if (result.kind === 'advanced') continue;
+      const ready = head.record.kind === 'begin' && head.record.state === 'ready' ? head.record.data : data;
+      await emitVersionStoreAuditChecked(this.fs, {
+        event: 'snapshot_version_workspace_began',
+        detail: { dir: this.repositoryDir, workspace: workspaceId, base, branch, operationId: input.operationId },
+      }, failureContext('begin', notApplied(), input.operationId), () => emitVersionStoreWorkspaceBegan(this.audit, {
+        dir: this.repositoryDir, workspace: workspaceId, base, branch, operationId: input.operationId,
+      }));
+      return this.readyBeginResult(ready);
+    }
+    throw structuredFailure('backend_failure', 'begin operation record advanced too many times',
+      failureContext('begin', notApplied(), input.operationId, [`workspaceId=${workspaceId}`]));
   }
 
   // ========================================================================
   // save：无节流持久保存完整候选内容（独立 index + commit-tree + 分支 CAS）
   // ========================================================================
 
-  /** save 记录形态校验：旧记录（无 status）按 completed 判读；prepared 各阶段字段完整性强校验 */
-  private assertSaveRecordShape(
-    raw: unknown,
-    savePath: string,
-    rec: WorkspaceRecord,
-    operationId: string,
-    context: VersionFailureContext,
-  ): SaveRecord {
-    const r = raw as Partial<SaveRecord> | undefined;
-    if (
-      r === null || typeof r !== 'object' ||
-      r.schema !== 1 || r.kind !== 'save' ||
-      r.operationId !== operationId ||
-      r.workspaceId !== rec.workspaceId ||
-      typeof r.messageSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.messageSha256)
-    ) {
-      throw structuredFailure('record_corrupt', `save record invalid: ${savePath}`, context);
-    }
-    const status = r.status ?? 'completed';
-    if (status === 'completed') {
-      if (typeof r.version !== 'string' || !SHA1_RE.test(r.version)) {
-        throw structuredFailure('record_corrupt', `save record completed without version: ${savePath}`, context);
-      }
-    } else if (status === 'prepared') {
-      const badTree = r.tree !== undefined && (typeof r.tree !== 'string' || !SHA1_RE.test(r.tree));
-      const badBaseTip = r.baseTip !== undefined && (typeof r.baseTip !== 'string' || !SHA1_RE.test(r.baseTip));
-      const badCandidate = r.candidate !== undefined &&
-        (typeof r.candidate !== 'string' || !SHA1_RE.test(r.candidate) || r.baseTip === undefined);
-      if (r.version !== undefined || badTree || badBaseTip || badCandidate) {
-        throw structuredFailure('record_corrupt', `save record prepared shape invalid: ${savePath}`, context);
-      }
-    } else {
-      throw structuredFailure('record_corrupt', `save record unknown status: ${savePath}`, context);
-    }
-    return r as SaveRecord;
+  private saveData(head: OperationHead): SaveRecord {
+    if (head.record.kind !== 'save') throw new Error('journal kind invariant');
+    return head.record.data;
   }
 
-  /** completed 结果落盘是唯一事实出口；重放与恢复亦走此路径 */
-  private async completeSave(savePath: string, record: SaveRecord, version: string, noChange: boolean): Promise<VersionId> {
-    record.status = 'completed';
-    record.version = version;
-    record.noChange = noChange;
-    await this.writeRecord(
-      savePath,
-      record,
-      failureContext('save_receipt', applied(version), record.operationId),
-    );
+  private async replaceSave(
+    head: OperationHead,
+    data: SaveRecord,
+    message: string,
+    fact?: { stage: string; commit: CommitFact },
+  ): Promise<{ kind: 'written' | 'advanced'; head: OperationHead }> {
+    if (head.record.kind !== 'save') throw new Error('journal kind invariant');
+    const input = head.record.input.message === null
+      ? { ...head.record.input, message, messageSha256: sha256Hex(message) }
+      : head.record.input;
+    return this.journal.replace(head, {
+      schema: 2, kind: 'save', operationId: data.operationId, input, data,
+    }, fact);
+  }
+
+  private saveContentionFailure(operationId: string): VersionStoreError {
+    return structuredFailure('backend_failure', 'save operation record advanced too many times',
+      failureContext('save_receipt', unknownCommit(), operationId));
+  }
+
+  /** Create-only retention for a new content candidate; a concurrent twin's OID is adopted. */
+  private async retainCandidate(
+    ref: string,
+    commit: string,
+    operationId: string,
+    stage: 'save_commit' | 'publish_commit' = 'save_commit',
+  ): Promise<string> {
+    const cas = await this.gitExec(['update-ref', ref, commit, ZERO_SHA], {
+      failure: failureContext(stage, notApplied(), operationId),
+    });
+    if (cas.ok) return commit;
+    const current = await this.git(['rev-parse', '--verify', `${ref}^{commit}`], {
+      failure: failureContext('observe', unknownCommit(), operationId),
+    });
+    return current.stdout;
+  }
+
+  private async completeSave(
+    head: OperationHead,
+    version: string,
+    noChange: boolean,
+    message: string,
+  ): Promise<{ kind: 'done'; version: VersionId } | { kind: 'advanced'; head: OperationHead }> {
+    const previous = this.saveData(head);
+    const data: SaveRecord = { ...previous, status: 'completed', version, noChange };
+    const result = await this.replaceSave(head, data, message, {
+      stage: 'save_receipt', commit: applied(version),
+    });
+    if (result.kind === 'advanced') return { kind: 'advanced', head: result.head };
     await emitVersionStoreAuditChecked(this.fs, {
       event: 'snapshot_version_saved',
-      detail: { dir: this.repositoryDir, workspace: record.workspaceId, version, operationId: record.operationId, noChange },
-    }, failureContext('save_receipt', applied(version), record.operationId), () => emitVersionStoreSaved(this.audit, {
-      dir: this.repositoryDir,
-      workspace: record.workspaceId,
-      version,
-      operationId: record.operationId,
-      outcome: noChange ? 'no_change' : undefined,
+      detail: { dir: this.repositoryDir, workspace: data.workspaceId, version, operationId: data.operationId, noChange },
+    }, failureContext('save_receipt', applied(version), data.operationId), () => emitVersionStoreSaved(this.audit, {
+      dir: this.repositoryDir, workspace: data.workspaceId, version,
+      operationId: data.operationId, outcome: noChange ? 'no_change' : undefined,
     }));
-    return asVersionId(version);
+    return { kind: 'done', version: asVersionId(version) };
   }
 
-  /**
-   * phase 1920：prepared 记录的可恢复续作。不变量：同一 operationId 只能返回首次保存
-   * 版本——候选（或捕获 tree）一旦持久化，重试绝不重新 add 可变工作区；CAS 后回执
-   * 丢失按分支祖先关系识别已提交（线性分支历史下 祖先 ⟺ 曾 CAS 成功）。
-   */
   private async resumeSave(
-    savePath: string,
-    record: SaveRecord,
+    initialHead: OperationHead,
     rec: WorkspaceRecord,
     opHash: string,
     message: string,
   ): Promise<VersionId> {
-    const attemptRef = `${SAVE_ATTEMPT_REF_PREFIX}${rec.workspaceId}-${opHash.slice(0, 16)}`;
+    let head = initialHead;
+    let contention = 0;
+    const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(initialHead.record.operationId)}/save`;
+    const legacyAttemptRef = `${SAVE_ATTEMPT_REF_PREFIX}${rec.workspaceId}-${opHash.slice(0, 16)}`;
 
-    // (a) 候选已建立（记录或确定性 attempt ref 可达）→ 判定 CAS 结果，绝不重新捕获
-    let candidate = record.candidate;
-    if (candidate === undefined) {
-      const probe = await this.gitExec(['rev-parse', '--verify', '--quiet', attemptRef], {
-        failure: failureContext('observe', unknownCommit(), record.operationId),
-      });
-      if (probe.ok && SHA1_RE.test(probe.stdout)) {
-        // 崩溃发生在建提交之后、记录补全之前：候选由 attempt ref 恢复并先落盘
-        candidate = probe.stdout;
-        record.candidate = candidate;
-        if (record.baseTip === undefined) {
-          throw structuredFailure(
-          'record_corrupt',
-          `save record candidate without baseTip: ${savePath}`,
-          failureContext('observe', unknownCommit(), record.operationId, [`candidate=${candidate}`]),
-        );
+    for (;;) {
+      const record = this.saveData(head);
+      if (record.status === 'completed') return asVersionId(record.version as string);
+      let candidate = record.candidate;
+      if (candidate === undefined) {
+        let probe = await this.gitExec(['rev-parse', '--verify', '--quiet', candidateRef], {
+          failure: failureContext('observe', unknownCommit(), record.operationId),
+        });
+        if (!probe.ok) {
+          probe = await this.gitExec(['rev-parse', '--verify', '--quiet', legacyAttemptRef], {
+            failure: failureContext('observe', unknownCommit(), record.operationId),
+          });
         }
-        await this.writeRecord(
-          savePath,
-          record,
-          failureContext('save_receipt', unknownCommit(), record.operationId),
-        );
+        if (probe.ok && SHA1_RE.test(probe.stdout)) {
+          if (record.baseTip === undefined) {
+            throw structuredFailure('record_corrupt', 'save candidate has no baseTip',
+              failureContext('observe', unknownCommit(), record.operationId, [`candidate=${probe.stdout}`]));
+          }
+          const result = await this.replaceSave(head, { ...record, candidate: probe.stdout }, message);
+          head = result.head;
+          if (result.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
+            throw this.saveContentionFailure(record.operationId);
+          }
+          continue;
+        }
       }
-    }
-    if (candidate !== undefined) {
-      const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, rec.branch], {
-        failure: failureContext('observe', unknownCommit(), record.operationId),
-      });
-      if (won.ok) {
-        return this.completeSave(savePath, record, candidate, false);
-      }
-      if (won.exitCode !== 1) {
-        throw gitBackendFailure(
-          `git merge-base failed: ${won.output.slice(0, 300)}`,
-          won,
-          failureContext('observe', unknownCommit(), record.operationId),
-        );
-      }
-      // CAS 从未成功：以记录的 baseTip 重试同一 CAS（候选身份不变，不产生第二次捕获）
-      const cas = await this.gitExec(['update-ref', rec.branch, candidate, record.baseTip as string], {
-        failure: failureContext('save_commit', unknownCommit(), record.operationId),
-        successCommit: applied(candidate),
-      });
-      if (cas.ok) {
-        return this.completeSave(savePath, record, candidate, false);
-      }
-      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
-        failure: failureContext('observe', unknownCommit(), record.operationId),
-      });
-      if (now.ok && now.stdout !== record.baseTip) {
-        const failure = structuredFailure(
-          'save_conflict',
-          `workspace branch advanced concurrently: ${rec.branch}`,
-          failureContext('save_commit', unknownCommit(), record.operationId, [
-            `baseTip=${String(record.baseTip)}`,
-            `currentTip=${now.stdout}`,
-            `candidate=${candidate}`,
-          ]),
-        );
-        return this.failAudited(failure, 'snapshot_version_save_failed', {
-          dir: this.repositoryDir,
-          reason: `branch advanced concurrently: ${record.baseTip as string} -> ${now.stdout}`,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
-        }, () => emitVersionStoreSaveFailed(this.audit, {
-          dir: this.repositoryDir,
-          reason: `branch advanced concurrently: ${record.baseTip as string} -> ${now.stdout}`,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
-        }));
-      }
-      const failure = gitBackendFailure(
-        `branch update failed: ${cas.output.slice(0, 300)}`,
-        cas,
-        failureContext('save_commit', unknownCommit(), record.operationId),
-      );
-      return this.failAudited(failure, 'snapshot_version_save_failed', {
-        dir: this.repositoryDir,
-        reason: cas.output,
-        workspace: rec.workspaceId,
-        operationId: record.operationId,
-      }, () => emitVersionStoreSaveFailed(this.audit, {
-        dir: this.repositoryDir,
-        reason: cas.output,
-        workspace: rec.workspaceId,
-        operationId: record.operationId,
-      }));
-    }
 
-    // (b) 捕获（或复用已持久 tree）：tree+baseTip 先落盘，再建提交，再 CAS
-    let tree = record.tree;
-    if (tree === undefined) {
-      // 完整捕获：-f 覆盖 ignore 规则，候选内容不静默缺字节（独立 index 在工作区 admin dir 内）
-      const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], {
-        cwd: rec.path,
-        gitDir: rec.gitDir,
-        failure: failureContext('capture', notApplied(), record.operationId),
-      });
-      if (!add.ok) {
-        const failure = gitBackendFailure(
-          `git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`,
-          add,
-          failureContext('capture', notApplied(), record.operationId),
-        );
+      if (candidate !== undefined) {
+        const baseTip = record.baseTip as string;
+        const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, rec.branch], {
+          failure: failureContext('observe', unknownCommit(), record.operationId),
+        });
+        if (won.ok) {
+          const completed = await this.completeSave(head, candidate, false, message);
+          if (completed.kind === 'done') return completed.version;
+          head = completed.head;
+          if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
+          continue;
+        }
+        if (won.exitCode !== 1) {
+          throw gitBackendFailure(`git merge-base failed: ${won.output.slice(0, 300)}`, won,
+            failureContext('observe', unknownCommit(), record.operationId));
+        }
+        const cas = await this.gitExec(['update-ref', rec.branch, candidate, baseTip], {
+          failure: failureContext('save_commit', unknownCommit(), record.operationId), successCommit: applied(candidate),
+        });
+        if (cas.ok) {
+          const completed = await this.completeSave(head, candidate, false, message);
+          if (completed.kind === 'done') return completed.version;
+          head = completed.head;
+          if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
+          continue;
+        }
+        const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
+          failure: failureContext('observe', unknownCommit(), record.operationId),
+        });
+        if (now.ok && now.stdout !== baseTip) {
+          const failure = structuredFailure('save_conflict', `workspace branch advanced concurrently: ${rec.branch}`,
+            failureContext('save_commit', unknownCommit(), record.operationId,
+              [`baseTip=${baseTip}`, `currentTip=${now.stdout}`, `candidate=${candidate}`]));
+          return this.failAudited(failure, 'snapshot_version_save_failed', {
+            dir: this.repositoryDir, reason: `branch advanced concurrently: ${baseTip} -> ${now.stdout}`,
+            workspace: rec.workspaceId, operationId: record.operationId,
+          }, () => emitVersionStoreSaveFailed(this.audit, {
+            dir: this.repositoryDir, reason: `branch advanced concurrently: ${baseTip} -> ${now.stdout}`,
+            workspace: rec.workspaceId, operationId: record.operationId,
+          }));
+        }
+        const failure = gitBackendFailure(`branch update failed: ${cas.output.slice(0, 300)}`, cas,
+          failureContext('save_commit', unknownCommit(), record.operationId));
         return this.failAudited(failure, 'snapshot_version_save_failed', {
-          dir: this.repositoryDir,
-          reason: add.output,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
+          dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
         }, () => emitVersionStoreSaveFailed(this.audit, {
-          dir: this.repositoryDir,
-          reason: add.output,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
+          dir: this.repositoryDir, reason: cas.output, workspace: rec.workspaceId, operationId: record.operationId,
         }));
       }
-      tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
-        cwd: rec.path,
-        gitDir: rec.gitDir,
-        failure: failureContext('capture', notApplied(), record.operationId),
+
+      let tree = record.tree;
+      if (tree === undefined) {
+        const add = await this.gitExec(['--work-tree', rec.path, 'add', '-A', '-f'], {
+          cwd: rec.path, gitDir: rec.gitDir, failure: failureContext('capture', notApplied(), record.operationId),
+        });
+        if (!add.ok) {
+          const failure = gitBackendFailure(`git add failed (exit ${add.exitCode}): ${add.output.slice(0, 300)}`, add,
+            failureContext('capture', notApplied(), record.operationId));
+          return this.failAudited(failure, 'snapshot_version_save_failed', {
+            dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
+          }, () => emitVersionStoreSaveFailed(this.audit, {
+            dir: this.repositoryDir, reason: add.output, workspace: rec.workspaceId, operationId: record.operationId,
+          }));
+        }
+        tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
+          cwd: rec.path, gitDir: rec.gitDir, failure: failureContext('capture', notApplied(), record.operationId),
+        })).stdout;
+        const baseTip = (await this.git(['rev-parse', '--verify', rec.branch], {
+          failure: failureContext('capture', notApplied(), record.operationId),
+        })).stdout;
+        const result = await this.replaceSave(head, { ...record, tree, baseTip }, message);
+        head = result.head;
+        if (result.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
+          throw this.saveContentionFailure(record.operationId);
+        }
+        continue;
+      }
+
+      const tip = (await this.git(['rev-parse', '--verify', rec.branch], {
+        failure: failureContext('save_commit', notApplied(), record.operationId),
       })).stdout;
-      record.tree = tree;
-      record.baseTip = (await this.git(['rev-parse', '--verify', rec.branch], {
-        failure: failureContext('capture', notApplied(), record.operationId),
+      const tipTree = (await this.git(['rev-parse', `${tip}^{tree}`], {
+        failure: failureContext('save_commit', notApplied(), record.operationId),
       })).stdout;
-      await this.writeRecord(
-        savePath,
-        record,
-        failureContext('capture', notApplied(), record.operationId),
-      );
-    }
-
-    const tip = (await this.git(['rev-parse', '--verify', rec.branch], {
-      failure: failureContext('save_commit', notApplied(), record.operationId),
-    })).stdout;
-    const tipTree = (await this.git(['rev-parse', `${tip}^{tree}`], {
-      failure: failureContext('save_commit', notApplied(), record.operationId),
-    })).stdout;
-    if (tree === tipTree) {
-      // 空修改：稳定提交身份（当前分支尖），不制造新提交
-      return this.completeSave(savePath, record, tip, true);
-    }
-
-    const commitMessage = `${message}\n\nworkspace: ${rec.workspaceId}\noperation-id: ${record.operationId}\n`;
-    const newCommit = (await this.git(['commit-tree', tree, '-p', tip, '-m', commitMessage], {
-      failure: failureContext('save_commit', notApplied(), record.operationId),
-    })).stdout;
-    // 孤儿留存：分支 CAS 失败也不丢提交（确定性 attempt ref 可达，不靠 reflog）
-    await this.git(['update-ref', attemptRef, newCommit], {
-      failure: failureContext('save_commit', notApplied(), record.operationId),
-    });
-    record.candidate = newCommit;
-    record.baseTip = tip;
-    await this.writeRecord(
-      savePath,
-      record,
-      failureContext('save_commit', notApplied(), record.operationId),
-    );
-
-    const cas = await this.gitExec(['update-ref', rec.branch, newCommit, tip], {
-      failure: failureContext('save_commit', unknownCommit(), record.operationId),
-      successCommit: applied(newCommit),
-    });
-    if (!cas.ok) {
-      const now = await this.gitExec(['rev-parse', '--verify', '--quiet', rec.branch], {
-        failure: failureContext('observe', unknownCommit(), record.operationId),
-      });
-      if (now.ok && now.stdout !== tip) {
-        const failure = structuredFailure(
-          'save_conflict',
-          `workspace branch advanced concurrently: ${rec.branch}`,
-          failureContext('save_commit', unknownCommit(), record.operationId, [
-            `baseTip=${tip}`,
-            `currentTip=${now.stdout}`,
-            `candidate=${newCommit}`,
-          ]),
-        );
-        return this.failAudited(failure, 'snapshot_version_save_failed', {
-          dir: this.repositoryDir,
-          reason: `branch advanced concurrently: ${tip} -> ${now.stdout}`,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
-        }, () => emitVersionStoreSaveFailed(this.audit, {
-          dir: this.repositoryDir,
-          reason: `branch advanced concurrently: ${tip} -> ${now.stdout}`,
-          workspace: rec.workspaceId,
-          operationId: record.operationId,
-        }));
+      if (tree === tipTree) {
+        const completed = await this.completeSave(head, tip, true, message);
+        if (completed.kind === 'done') return completed.version;
+        head = completed.head;
+        if (++contention >= OPERATION_RECORD_MAX_ATTEMPTS) throw this.saveContentionFailure(record.operationId);
+        continue;
       }
-      const failure = gitBackendFailure(
-        `branch update failed: ${cas.output.slice(0, 300)}`,
-        cas,
-        failureContext('save_commit', unknownCommit(), record.operationId),
-      );
-      return this.failAudited(failure, 'snapshot_version_save_failed', {
-        dir: this.repositoryDir,
-        reason: cas.output,
-        workspace: rec.workspaceId,
-        operationId: record.operationId,
-      }, () => emitVersionStoreSaveFailed(this.audit, {
-        dir: this.repositoryDir,
-        reason: cas.output,
-        workspace: rec.workspaceId,
-        operationId: record.operationId,
-      }));
+
+      const commitMessage = `${message}
+
+workspace: ${rec.workspaceId}
+operation-id: ${record.operationId}
+`;
+      const newCommit = (await this.git(['commit-tree', tree, '-p', tip, '-m', commitMessage], {
+        failure: failureContext('save_commit', notApplied(), record.operationId),
+      })).stdout;
+      candidate = await this.retainCandidate(candidateRef, newCommit, record.operationId);
+      const prepared = await this.replaceSave(head, { ...record, candidate, baseTip: tip }, message);
+      head = prepared.head;
+      if (prepared.kind === 'advanced' && ++contention >= OPERATION_RECORD_MAX_ATTEMPTS) {
+        throw this.saveContentionFailure(record.operationId);
+      }
+      // Re-read the winner before the branch CAS; never reuse stale prepared data.
     }
-    return this.completeSave(savePath, record, newCommit, false);
   }
 
   async save(input: { workspaceId: string; operationId: OperationId; message: string }): Promise<VersionId> {
     validateOperationId(input.operationId);
-    if (typeof input.message !== 'string' || input.message.length === 0) {
-      throw structuredFailure(
-        'invalid_argument',
-        'message must be a non-empty string',
-        failureContext('validate', notApplied(), input.operationId),
-      );
+    if (typeof input.message !== 'string' || input.message.length === 0 || input.message.length > MAX_MESSAGE_CHARS) {
+      throw structuredFailure('invalid_argument', `message must be a non-empty string of at most ${MAX_MESSAGE_CHARS} chars`,
+        failureContext('validate', notApplied(), input.operationId));
     }
-    if (input.message.length > MAX_MESSAGE_CHARS) {
-      throw structuredFailure(
-        'invalid_argument',
-        `message exceeds ${MAX_MESSAGE_CHARS} chars`,
-        failureContext('validate', notApplied(), input.operationId),
-      );
-    }
-    const rec = await this.loadWorkspaceRecord(
-      input.workspaceId,
-      failureContext('observe', unknownCommit(), input.operationId),
-    );
+    const rec = await this.loadWorkspaceRecord(input.workspaceId,
+      failureContext('observe', unknownCommit(), input.operationId));
     const opHash = sha256Hex(`save:${rec.workspaceId}:${input.operationId}`);
-    const savePath = this.saveRecordPath(rec.workspaceId, opHash);
-    const messageSha = sha256Hex(input.message);
-
-    // 幂等重放/恢复：记录在场 → 校验输入未漂移 → 完成态直接返回首次版本，prepared 续作
-    const existing = await this.readRecord(
-      savePath,
-      failureContext('observe', unknownCommit(), input.operationId),
-    );
-    if (existing !== undefined) {
-      const record = this.assertSaveRecordShape(
-        existing,
-        savePath,
-        rec,
-        input.operationId,
-        failureContext('observe', unknownCommit(), input.operationId),
-      );
-      if (record.messageSha256 !== messageSha) {
-        throw structuredFailure(
-          'invalid_argument',
-          'operationId replayed with a different message',
-          failureContext('validate', unknownCommit(), input.operationId),
-        );
-      }
-      if (record.status !== 'prepared') {
-        return asVersionId(record.version as string);
-      }
-      return this.resumeSave(savePath, record, rec, opHash, input.message);
-    }
-
-    // 首次调用：先把 operationId 绑定的输入落盘（prepared），再进入捕获/CAS 流程
-    const prepared: SaveRecord = {
-      schema: 1,
-      kind: 'save',
-      operationId: input.operationId,
-      workspaceId: rec.workspaceId,
-      messageSha256: messageSha,
-      status: 'prepared',
+    const operationInput: OperationInput = {
+      kind: 'save', operationId: input.operationId, workspaceId: rec.workspaceId,
+      message: input.message, messageSha256: sha256Hex(input.message),
     };
-    await this.writeRecord(
-      savePath,
-      prepared,
-      failureContext('save_receipt', notApplied(), input.operationId),
-    );
-    return this.resumeSave(savePath, prepared, rec, opHash, input.message);
+    const data: SaveRecord = {
+      schema: 1, kind: 'save', operationId: input.operationId, workspaceId: rec.workspaceId,
+      messageSha256: sha256Hex(input.message), status: 'prepared',
+    };
+    const initial: OperationRecord = {
+      schema: 2, kind: 'save', operationId: input.operationId, input: operationInput, data,
+    };
+    const head = await this.journal.claim(operationInput, initial);
+    return this.resumeSave(head, rec, opHash, input.message);
   }
 
   // ========================================================================
   // publish（phase 1918 Step C）：按路径条件发布，CAS 是唯一提交点
   // ========================================================================
-
-  private publishRecordPath(opHash: string): string {
-    return path.join(STATE_DIR, 'publishes', `${opHash}.json`);
-  }
-
-  private assertPublishRecordShape(raw: unknown, opHash: string, context: VersionFailureContext): PublishRecord {
-    const r = raw as Partial<PublishRecord> | undefined;
-    if (
-      r === null || typeof r !== 'object' ||
-      r.schema !== 1 || r.kind !== 'publish' ||
-      typeof r.operationId !== 'string' ||
-      typeof r.candidate !== 'string' || !SHA1_RE.test(r.candidate) ||
-      typeof r.prefix !== 'string' ||
-      (r.expectedPathRevision !== null && (typeof r.expectedPathRevision !== 'string' || !SHA1_RE.test(r.expectedPathRevision))) ||
-      typeof r.metadataSha256 !== 'string' || !/^[0-9a-f]{64}$/.test(r.metadataSha256) ||
-      (r.status !== 'prepared' && r.status !== 'completed') ||
-      !Array.isArray(r.attempts) ||
-      !r.attempts.every(a => typeof a?.commit === 'string' && SHA1_RE.test(a.commit) && typeof a?.base === 'string' && SHA1_RE.test(a.base))
-    ) {
-      throw structuredFailure('record_corrupt', `publish record invalid: ${opHash}`, context);
-    }
-    if (r.status === 'completed') {
-      const res = r.result as Partial<PublishRecordResult> | undefined;
-      const validPublished = res?.kind === 'published' && typeof res.version === 'string' && SHA1_RE.test(res.version);
-      const validConflict = res?.kind === 'conflict' && typeof res.current === 'string' && SHA1_RE.test(res.current)
-        && typeof (res as { retainedCandidate?: unknown }).retainedCandidate === 'string';
-      if (!validPublished && !validConflict) {
-        throw structuredFailure('record_corrupt', `publish record result invalid: ${opHash}`, context);
-      }
-    }
-    // metadata 原文持久化后必须与记录 hash 自洽（防记录篡改/半截写入被当作合法依据）
-    if (r.metadata !== undefined && (typeof r.metadata !== 'string' || sha256Hex(r.metadata) !== r.metadataSha256)) {
-      throw structuredFailure('record_corrupt', `publish record metadata inconsistent with its hash: ${opHash}`, context);
-    }
-    return r as PublishRecord;
-  }
-
-  /** 幂等键输入漂移 = 调用方契约错误（重放必须带相同输入；原文在场时逐字比较，不只比 hash） */
-  private assertPublishInputsMatch(
-    rec: PublishRecord,
-    input: PublishInput,
-    metadataSha: string,
-    context: VersionFailureContext,
-  ): void {
-    if (
-      rec.operationId !== input.operationId ||
-      rec.candidate !== input.candidate ||
-      rec.prefix !== input.prefix ||
-      rec.expectedPathRevision !== (input.expectedPathRevision as string | null) ||
-      rec.metadataSha256 !== metadataSha ||
-      (rec.metadata !== undefined && rec.metadata !== input.metadata)
-    ) {
-      throw structuredFailure('invalid_argument', 'operationId replayed with different publish inputs', context);
-    }
-  }
 
   /** 该 prefix 最近一次发布变更的版本身份（TREESAME 简化，改后改回仍产生新身份） */
   private async pathRevisionOf(
@@ -1128,267 +845,234 @@ class GitVersionStore implements VersionStore {
     return (await this.git(['write-tree'], { indexFile, failure: context })).stdout;
   }
 
-  /** 完整结果记录后返回（成功 CAS 之外的唯一事实出口）；replay 亦走此路径 */
+  private publishData(head: OperationHead): PublishRecord {
+    if (head.record.kind !== 'publish') throw new Error('journal kind invariant');
+    return head.record.data;
+  }
+
+  private publishResult(record: PublishRecord): PublishResult {
+    const result = record.result as PublishRecordResult;
+    return result.kind === 'published'
+      ? { kind: 'published', version: asVersionId(result.version) }
+      : {
+          kind: 'conflict', current: asVersionId(result.current),
+          retainedCandidate: asVersionId(result.retainedCandidate),
+        };
+  }
+
+  private async replacePublish(
+    head: OperationHead,
+    data: PublishRecord,
+    metadata: string,
+    fact?: { stage: string; commit: CommitFact },
+  ): Promise<{ kind: 'written' | 'advanced'; head: OperationHead }> {
+    if (head.record.kind !== 'publish') throw new Error('journal kind invariant');
+    const input = head.record.input.metadata === null
+      ? { ...head.record.input, metadata, metadataSha256: sha256Hex(metadata) }
+      : head.record.input;
+    return this.journal.replace(head, {
+      schema: 2, kind: 'publish', operationId: data.operationId, input, data,
+    }, fact);
+  }
+
   private async completePublish(
-    recPath: string,
-    rec: PublishRecord,
+    head: OperationHead,
     result: PublishRecordResult,
+    metadata: string,
     outcome?: 'recovered',
-  ): Promise<PublishResult> {
-    rec.status = 'completed';
-    rec.result = result;
+  ): Promise<{ kind: 'done'; result: PublishResult } | { kind: 'advanced'; head: OperationHead }> {
+    const previous = this.publishData(head);
+    const data: PublishRecord = { ...previous, status: 'completed', result };
+    const written = await this.replacePublish(head, data, metadata, {
+      stage: 'publish_receipt', commit: result.kind === 'published' ? applied(result.version) : notApplied(),
+    });
+    if (written.kind === 'advanced') return { kind: 'advanced', head: written.head };
     const commit = result.kind === 'published' ? applied(result.version) : notApplied();
-    const context = failureContext('publish_receipt', commit, rec.operationId);
-    await this.writeRecord(recPath, rec, context);
+    const context = failureContext('publish_receipt', commit, data.operationId);
     if (result.kind === 'published') {
       await emitVersionStoreAuditChecked(this.fs, {
         event: 'snapshot_version_published',
-        detail: { dir: this.repositoryDir, prefix: rec.prefix, version: result.version, operationId: rec.operationId, outcome },
+        detail: {
+          dir: this.repositoryDir, prefix: data.prefix, version: result.version,
+          operationId: data.operationId, outcome,
+        },
       }, context, () => emitVersionStorePublished(this.audit, {
-        dir: this.repositoryDir,
-        prefix: rec.prefix,
-        version: result.version,
-        operationId: rec.operationId,
-        outcome,
+        dir: this.repositoryDir, prefix: data.prefix, version: result.version,
+        operationId: data.operationId, outcome,
       }));
-      return { kind: 'published', version: asVersionId(result.version) };
+    } else {
+      await emitVersionStoreAuditChecked(this.fs, {
+        event: 'snapshot_version_publish_conflict',
+        detail: {
+          dir: this.repositoryDir, prefix: data.prefix, current: result.current,
+          candidate: result.retainedCandidate, operationId: data.operationId,
+        },
+      }, context, () => emitVersionStorePublishConflict(this.audit, {
+        dir: this.repositoryDir, prefix: data.prefix, current: result.current,
+        candidate: result.retainedCandidate, operationId: data.operationId,
+      }));
     }
-    await emitVersionStoreAuditChecked(this.fs, {
-      event: 'snapshot_version_publish_conflict',
-      detail: {
-        dir: this.repositoryDir,
-        prefix: rec.prefix,
-        current: result.current,
-        candidate: result.retainedCandidate,
-        operationId: rec.operationId,
-      },
-    }, context, () => emitVersionStorePublishConflict(this.audit, {
-      dir: this.repositoryDir,
-      prefix: rec.prefix,
-      current: result.current,
-      candidate: result.retainedCandidate,
-      operationId: rec.operationId,
-    }));
-    return {
-      kind: 'conflict',
-      current: asVersionId(result.current),
-      retainedCandidate: asVersionId(result.retainedCandidate),
-    };
+    return { kind: 'done', result: this.publishResult(data) };
   }
 
   async publish(input: PublishInput): Promise<PublishResult> {
     validateOperationId(input.operationId);
     const prefix = validatePrefix(input.prefix);
-    const candidate = await this.requireCommit(
-      input.candidate,
-      'candidate',
-      failureContext('validate', notApplied(), input.operationId),
-    );
+    const candidate = await this.requireCommit(input.candidate, 'candidate',
+      failureContext('validate', notApplied(), input.operationId));
     if (input.expectedPathRevision !== null) {
-      await this.requireCommit(
-        input.expectedPathRevision,
-        'expectedPathRevision',
-        failureContext('validate', notApplied(), input.operationId),
-      );
+      await this.requireCommit(input.expectedPathRevision, 'expectedPathRevision',
+        failureContext('validate', notApplied(), input.operationId));
     }
     if (typeof input.metadata !== 'string' || input.metadata.length > MAX_METADATA_CHARS) {
-      throw structuredFailure(
-        'invalid_argument',
-        `metadata must be a string of at most ${MAX_METADATA_CHARS} chars`,
-        failureContext('validate', notApplied(), input.operationId),
-      );
+      throw structuredFailure('invalid_argument', `metadata must be a string of at most ${MAX_METADATA_CHARS} chars`,
+        failureContext('validate', notApplied(), input.operationId));
     }
-    const metadataSha = sha256Hex(input.metadata);
+    const operationInput: OperationInput = {
+      kind: 'publish', operationId: input.operationId, candidate, prefix,
+      expectedPathRevision: input.expectedPathRevision as string | null,
+      metadata: input.metadata, metadataSha256: sha256Hex(input.metadata),
+    };
+    const prepared: PublishRecord = {
+      schema: 1, kind: 'publish', operationId: input.operationId, candidate, prefix,
+      expectedPathRevision: input.expectedPathRevision as string | null,
+      metadataSha256: sha256Hex(input.metadata), metadata: input.metadata, status: 'prepared', attempts: [],
+    };
+    let operationHead = await this.journal.claim(operationInput, {
+      schema: 2, kind: 'publish', operationId: input.operationId, input: operationInput, data: prepared,
+    });
     const opHash = sha256Hex(`publish:${input.operationId}`);
-    const recPath = this.publishRecordPath(opHash);
+    let publishAttempts = 0;
+    let recordContention = 0;
 
-    let rec: PublishRecord;
-    const existing = await this.readRecord(
-      recPath,
-      failureContext('observe', unknownCommit(), input.operationId),
-    );
-    if (existing !== undefined) {
-      rec = this.assertPublishRecordShape(
-        existing,
-        opHash,
-        failureContext('observe', unknownCommit(), input.operationId),
-      );
-      this.assertPublishInputsMatch(
-        rec,
-        input,
-        metadataSha,
-        failureContext('validate', unknownCommit(), input.operationId),
-      );
-      if (rec.status === 'completed') {
-        // 反复提交同 operationId 重放相同持久结果
-        const res = rec.result as PublishRecordResult;
-        if (res.kind === 'published') return { kind: 'published', version: asVersionId(res.version) };
-        return {
-          kind: 'conflict',
-          current: asVersionId(res.current),
-          retainedCandidate: asVersionId(res.retainedCandidate),
-        };
-      }
-      // 恢复：最近尝试已赢得 CAS（线性 CAS 历史下 祖先 ⟺ 曾 published 充要）→
-      // 按 ref 历史识别已提交，不再次发布；未赢则保持待重试进入新尝试
-      const last = rec.attempts[rec.attempts.length - 1];
+    const advanced = (head: OperationHead): boolean => {
+      operationHead = head;
+      recordContention++;
+      return recordContention >= OPERATION_RECORD_MAX_ATTEMPTS;
+    };
+
+    while (publishAttempts < PUBLISH_MAX_ATTEMPTS && recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
+      const record = this.publishData(operationHead);
+      if (record.status === 'completed') return this.publishResult(record);
+      const last = record.attempts[record.attempts.length - 1];
       if (last !== undefined) {
         const won = await this.gitExec(['merge-base', '--is-ancestor', last.commit, PUBLISHED_REF], {
           failure: failureContext('observe', unknownCommit(), input.operationId),
         });
         if (won.ok) {
-          return this.completePublish(recPath, rec, { kind: 'published', version: last.commit }, 'recovered');
+          const completed = await this.completePublish(operationHead,
+            { kind: 'published', version: last.commit }, input.metadata, 'recovered');
+          if (completed.kind === 'done') return completed.result;
+          if (advanced(completed.head)) break;
+          continue;
         }
         if (won.exitCode !== 1) {
-          throw gitBackendFailure(
-            `git merge-base failed: ${won.output.slice(0, 300)}`,
-            won,
-            failureContext('observe', unknownCommit(), input.operationId),
-          );
+          throw gitBackendFailure(`git merge-base failed: ${won.output.slice(0, 300)}`, won,
+            failureContext('observe', unknownCommit(), input.operationId));
         }
       }
-    } else {
-      // 先持久化分支候选及通用 operation 记录，再进入尝试（prepare→CAS→receipt）
-      rec = {
-        schema: 1,
-        kind: 'publish',
-        operationId: input.operationId,
-        candidate,
-        prefix,
-        expectedPathRevision: input.expectedPathRevision as string | null,
-        metadataSha256: metadataSha,
-        // 原文随 prepare 一并持久化：回执丢失/重启后依据仍可恢复，重放逐字校验
-        metadata: input.metadata,
-        status: 'prepared',
-        attempts: [],
-      };
-      await this.writeRecord(
-        recPath,
-        rec,
-        failureContext('publish_receipt', notApplied(), input.operationId),
-      );
-    }
 
-    for (let attempt = 0; attempt < PUBLISH_MAX_ATTEMPTS; attempt++) {
-      const head = (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
+      const publishedHead = (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
         failure: failureContext('observe', unknownCommit(), input.operationId),
       })).stdout;
-
-      // 孪生胜：同 operationId 的发布提交已在 published 首父链 → 重放其结果
-      const twin = await this.findOperationCommit(
-        head,
-        input.operationId,
-        failureContext('observe', unknownCommit(), input.operationId),
-      );
+      const twin = await this.findOperationCommit(publishedHead, input.operationId,
+        failureContext('observe', unknownCommit(), input.operationId));
       if (twin !== null) {
-        return this.completePublish(recPath, rec, { kind: 'published', version: twin });
+        const completed = await this.completePublish(operationHead,
+          { kind: 'published', version: twin }, input.metadata);
+        if (completed.kind === 'done') return completed.result;
+        if (advanced(completed.head)) break;
+        continue;
       }
 
-      // 路径基准：该 prefix 最近一次发布变更的版本身份（非 tree hash，改后改回仍过期）
-      const currentRevision = await this.pathRevisionOf(
-        head,
-        prefix,
-        failureContext('observe', unknownCommit(), input.operationId),
-      );
+      const currentRevision = await this.pathRevisionOf(publishedHead, prefix,
+        failureContext('observe', unknownCommit(), input.operationId));
       if (currentRevision !== input.expectedPathRevision) {
-        return this.completePublish(recPath, rec, {
-          kind: 'conflict',
-          current: head,
-          retainedCandidate: candidate,
-        });
+        const completed = await this.completePublish(operationHead, {
+          kind: 'conflict', current: publishedHead, retainedCandidate: record.candidate,
+        }, input.metadata);
+        if (completed.kind === 'done') return completed.result;
+        if (advanced(completed.head)) break;
+        continue;
       }
 
-      // 候选范围：相对其与其与 published 的分叉点，候选只许修改 prefix 子树
-      const forkPoint = (await this.git(['merge-base', candidate, head], {
+      const forkPoint = (await this.git(['merge-base', record.candidate, publishedHead], {
         failure: failureContext('publish_commit', notApplied(), input.operationId),
       })).stdout;
-      const diff = await this.git(['diff', '--name-only', '-z', forkPoint, candidate], {
+      const diff = await this.git(['diff', '--name-only', '-z', forkPoint, record.candidate], {
         failure: failureContext('publish_commit', notApplied(), input.operationId),
       });
-      const changedPaths = diff.stdout.split('\0').filter(s => s.length > 0);
-      for (const p of changedPaths) {
-        if (p !== prefix && !p.startsWith(`${prefix}/`)) {
-          // 拒绝并保留候选（工作区分支 ref 可达，绝不删除分支清理失败尝试）
-          const failure = structuredFailure(
-            'candidate_out_of_scope',
-            `candidate modifies path outside prefix: ${p}`,
-            failureContext('validate', notApplied(), input.operationId, [`path=${p}`, `candidate=${candidate}`]),
-          );
+      for (const changed of diff.stdout.split(' ').filter(Boolean)) {
+        if (changed !== prefix && !changed.startsWith(`${prefix}/`)) {
+          const failure = structuredFailure('candidate_out_of_scope',
+            `candidate modifies path outside prefix: ${changed}`,
+            failureContext('validate', notApplied(), input.operationId,
+              [`path=${changed}`, `candidate=${record.candidate}`]));
           return this.failAudited(failure, 'snapshot_version_publish_failed', {
-            dir: this.repositoryDir,
-            reason: `candidate modifies path outside prefix: ${p}`,
-            prefix,
-            operationId: input.operationId,
+            dir: this.repositoryDir, reason: `candidate modifies path outside prefix: ${changed}`,
+            prefix, operationId: input.operationId,
           }, () => emitVersionStorePublishFailed(this.audit, {
-            dir: this.repositoryDir,
-            reason: `candidate modifies path outside prefix: ${p}`,
-            prefix,
-            operationId: input.operationId,
+            dir: this.repositoryDir, reason: `candidate modifies path outside prefix: ${changed}`,
+            prefix, operationId: input.operationId,
           }));
         }
       }
 
-      const indexFile = path.join(
-        this.realGitDir, 'version-store', 'index', `publish-${opHash.slice(0, 16)}-${rec.attempts.length}.index`,
-      );
+      const indexFile = path.join(this.realGitDir, 'version-store', 'index',
+        `publish-${opHash.slice(0, 16)}-${record.attempts.length}.index`);
       await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
-      const newTree = await this.composeTree(
-        head,
-        candidate,
-        prefix,
-        indexFile,
-        failureContext('publish_commit', notApplied(), input.operationId),
-      );
-
-      const headTree = (await this.git(['rev-parse', `${head}^{tree}`], {
+      const newTree = await this.composeTree(publishedHead, record.candidate, prefix, indexFile,
+        failureContext('publish_commit', notApplied(), input.operationId));
+      const headTree = (await this.git(['rev-parse', `${publishedHead}^{tree}`], {
         failure: failureContext('publish_commit', notApplied(), input.operationId),
       })).stdout;
       if (newTree === headTree) {
-        // 候选内容已完整反映在当前 published：真实结果即 published(head)，无需推进 ref
-        return this.completePublish(recPath, rec, { kind: 'published', version: head });
+        const completed = await this.completePublish(operationHead,
+          { kind: 'published', version: publishedHead }, input.metadata);
+        if (completed.kind === 'done') return completed.result;
+        if (advanced(completed.head)) break;
+        continue;
       }
 
-      // 提交消息携带 metadata hash：版本历史中的发布提交可与操作记录中的原文互证
-      const commit = (await this.git([
-        'commit-tree', newTree, '-p', head, '-m',
-        `publish ${prefix}\n\noperation-id: ${input.operationId}\nmetadata-sha256: ${metadataSha}\n`,
-      ], {
-        failure: failureContext('publish_commit', notApplied(), input.operationId),
-      })).stdout;
-      // 每次发布尝试均以 refs 保持可达；prepare 记录候选、旧 ref、目标 commit、operationId
-      await this.git(['update-ref', `${PUBLISH_ATTEMPT_REF_PREFIX}${opHash.slice(0, 16)}-${rec.attempts.length}`, commit], {
-        failure: failureContext('publish_commit', notApplied(), input.operationId),
-      });
-      rec.attempts.push({ commit, base: head });
-      await this.writeRecord(
-        recPath,
-        rec,
-        failureContext('publish_commit', notApplied(), input.operationId),
-      );
+      const newCommit = (await this.git([
+        'commit-tree', newTree, '-p', publishedHead, '-m',
+        `publish ${prefix}
 
-      // 唯一提交点：带旧值的 update-ref 原子推进（无默认无条件 force）
-      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, head], {
-        failure: failureContext('publish_commit', unknownCommit(), input.operationId),
-        successCommit: applied(commit),
+operation-id: ${input.operationId}
+metadata-sha256: ${record.metadataSha256}
+`,
+      ], { failure: failureContext('publish_commit', notApplied(), input.operationId) })).stdout;
+      const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/publish-${record.attempts.length}`;
+      const commit = await this.retainCandidate(candidateRef, newCommit, input.operationId, 'publish_commit');
+      const data: PublishRecord = {
+        ...record, attempts: [...record.attempts, { commit, base: publishedHead }],
+      };
+      const written = await this.replacePublish(operationHead, data, input.metadata);
+      operationHead = written.head;
+      if (written.kind === 'advanced') {
+        if (advanced(operationHead)) break;
+        continue;
+      }
+      publishAttempts++;
+
+      const cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, publishedHead], {
+        failure: failureContext('publish_commit', unknownCommit(), input.operationId), successCommit: applied(commit),
       });
       if (cas.ok) {
-        return this.completePublish(recPath, rec, { kind: 'published', version: commit });
+        const completed = await this.completePublish(operationHead,
+          { kind: 'published', version: commit }, input.metadata);
+        if (completed.kind === 'done') return completed.result;
+        if (advanced(completed.head)) break;
       }
-      // CAS 失败：下轮循环顶部重读 head 并重新判路径基准（路径未变可系统重试，
-      // 已变返回 conflict）；ref 未动的 transient lock/IO 占用一次有界额度，
-      // 不归为语义冲突
     }
 
+    const record = this.publishData(operationHead);
     await emitVersionStoreAuditChecked(this.fs, {
       event: 'snapshot_version_publish_busy',
-      detail: { dir: this.repositoryDir, prefix, operationId: input.operationId, attempts: rec.attempts.length },
+      detail: { dir: this.repositoryDir, prefix, operationId: input.operationId, attempts: record.attempts.length },
     }, failureContext('publish_commit', unknownCommit(), input.operationId), () => emitVersionStorePublishBusy(this.audit, {
-      dir: this.repositoryDir,
-      prefix,
-      operationId: input.operationId,
-      attempts: rec.attempts.length,
+      dir: this.repositoryDir, prefix, operationId: input.operationId, attempts: record.attempts.length,
     }));
-    // 有界耗尽返回 busy；记录保持 prepared，同 operationId 重试可续作
     return { kind: 'busy', operationId: input.operationId };
   }
 
@@ -1626,53 +1310,31 @@ class GitVersionStore implements VersionStore {
 
   async inspectOperation(operationId: string): Promise<OperationInspection> {
     validateOperationId(operationId);
-    const workspaceId = `ws-${sha256ShortHex(`begin:${operationId}`, 24)}`;
-    const wsRaw = await this.readRecord(
-      this.workspaceRecordPath(workspaceId),
-      failureContext('observe', notApplied(), operationId),
-    );
-    if (wsRaw !== undefined) {
-      const rec = this.assertWorkspaceRecord(
-        wsRaw,
-        workspaceId,
-        failureContext('observe', notApplied(), operationId),
-      );
-      return {
-        kind: 'workspace',
-        operationId: rec.operationId,
-        workspaceId: rec.workspaceId,
-        path: rec.path,
-        base: asVersionId(rec.base),
-      };
-    }
-    const opHash = sha256Hex(`publish:${operationId}`);
-    const pubRaw = await this.readRecord(
-      this.publishRecordPath(opHash),
-      failureContext('observe', notApplied(), operationId),
-    );
-    if (pubRaw !== undefined) {
-      const rec = this.assertPublishRecordShape(
-        pubRaw,
-        opHash,
-        failureContext('observe', notApplied(), operationId),
-      );
-      let result: PublishResult | undefined;
-      if (rec.status === 'completed') {
-        const res = rec.result as PublishRecordResult;
-        result = res.kind === 'published'
-          ? { kind: 'published', version: asVersionId(res.version) }
-          : { kind: 'conflict', current: asVersionId(res.current), retainedCandidate: asVersionId(res.retainedCandidate) };
+    const head = await this.journal.read(operationId);
+    if (head === null) return { kind: 'unknown', operationId };
+    const record = head.record;
+    if (record.kind === 'begin') {
+      if (record.state === 'planned') {
+        throw structuredFailure('observation_failed', 'begin operation is planned but has no ready workspace',
+          failureContext('observe', notApplied(), operationId,
+            [`state=planned`, `workspaceId=${record.workspaceId}`, `path=${record.path}`, `revision=${head.revision}`]));
       }
       return {
-        kind: 'publish',
-        operationId: rec.operationId,
-        status: rec.status,
-        result,
-        // 旧记录无原文：null 显式标记不可完整恢复，绝不伪造依据
-        metadata: rec.metadata ?? null,
+        kind: 'workspace', operationId, workspaceId: record.data.workspaceId,
+        path: record.data.path, base: asVersionId(record.data.base),
       };
     }
-    return { kind: 'unknown', operationId };
+    if (record.kind === 'save') {
+      return {
+        kind: 'save', operationId, status: record.data.status, workspaceId: record.data.workspaceId,
+        version: record.data.status === 'completed' ? asVersionId(record.data.version as string) : null,
+      };
+    }
+    return {
+      kind: 'publish', operationId, status: record.data.status,
+      result: record.data.status === 'completed' ? this.publishResult(record.data) : undefined,
+      metadata: record.input.metadata,
+    };
   }
 }
 

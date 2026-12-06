@@ -71,7 +71,7 @@ export interface VersionStore {
    * 顶层普通文件/gitlink 不是 prefix，不列入。
    */
   listPrefixes(version: VersionId): Promise<string[]>;
-  /** 操作持久事实查询（恢复判读）：unknown / workspace / publish prepared|completed */
+  /** 操作持久事实查询（恢复判读）：unknown / workspace / save / publish prepared|completed */
   inspectOperation(operationId: string): Promise<OperationInspection>;
 }
 
@@ -111,6 +111,13 @@ export type OperationInspection =
       workspaceId: string;
       path: string;
       base: VersionId;
+    }
+  | {
+      kind: 'save';
+      operationId: string;
+      status: 'prepared' | 'completed';
+      workspaceId: string;
+      version: VersionId | null;
     }
   | {
       kind: 'publish';

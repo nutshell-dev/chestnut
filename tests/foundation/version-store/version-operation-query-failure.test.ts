@@ -16,7 +16,6 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
-import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
@@ -26,6 +25,7 @@ import { exec as realExec, ProcessExecError } from '../../../src/foundation/proc
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { readOperationFact, replaceOperationFact } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -38,12 +38,6 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 type Exec = typeof realExec;
-
-/** publish 记录相对 repositoryDir 的稳定路径（与 version-store STATE_DIR 布局一致）。 */
-function publishRecordAbsPath(repositoryDir: string, operationId: string): string {
-  const opHash = createHash('sha256').update(`publish:${operationId}`).digest('hex');
-  return path.join(repositoryDir, '.git', 'version-store', 'publishes', `${opHash}.json`);
-}
 
 describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1934 Step F）', () => {
   let tmpDir: string;
@@ -134,10 +128,13 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     const publishedV1 = f.published();
 
     // 模拟「发布已生效但本地记录未完成」：prepared 且无 attempts（twin 窗口合法状态）
-    const recPath = publishRecordAbsPath(f.repositoryDir, 'op-twin');
-    const completedRec = JSON.parse(fsSync.readFileSync(recPath, 'utf8'));
-    expect(completedRec.status).toBe('completed');
-    fsSync.writeFileSync(recPath, JSON.stringify({ ...completedRec, status: 'prepared', attempts: [], result: undefined }));
+    const completed = await readOperationFact(f.repositoryDir, 'op-twin');
+    expect(completed.record.kind === 'publish' && completed.record.data.status).toBe('completed');
+    if (completed.record.kind !== 'publish') throw new Error('publish fixture expected');
+    await replaceOperationFact(f.repositoryDir, completed, {
+      ...completed.record,
+      data: { ...completed.record.data, status: 'prepared', attempts: [], result: undefined },
+    });
 
     // 重放时 git log 非零 → 必须 backend_failure；旧行为 fall through 写 completed conflict
     const armed = { value: true };
@@ -148,9 +145,9 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
 
     // 断言事实不变：ref 未动、记录仍 prepared、无 conflict 审计、无 completed 记录
     expect(f.published()).toBe(publishedV1);
-    const recAfterFail = JSON.parse(fsSync.readFileSync(recPath, 'utf8'));
-    expect(recAfterFail.status).toBe('prepared');
-    expect(recAfterFail.result).toBeUndefined();
+    const recAfterFail = await readOperationFact(f.repositoryDir, 'op-twin');
+    expect(recAfterFail.record.kind === 'publish' && recAfterFail.record.data.status).toBe('prepared');
+    expect(recAfterFail.record.kind === 'publish' && recAfterFail.record.data.result).toBeUndefined();
     expect(f.events.filter(e => e[0] === 'snapshot_version_publish_conflict')).toHaveLength(0);
 
     // R3：候选 commit 与历史均未清理
@@ -160,10 +157,11 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     armed.value = false;
     const recovered = await f.publish(undefined, twinInput);
     expect(recovered).toEqual({ kind: 'published', version: publishedV1 });
-    const recAfterRecovery = JSON.parse(fsSync.readFileSync(recPath, 'utf8'));
-    expect(recAfterRecovery.status).toBe('completed');
-    expect(recAfterRecovery.result.kind).toBe('published');
-    expect(recAfterRecovery.result.version).toBe(publishedV1);
+    const recAfterRecovery = await readOperationFact(f.repositoryDir, 'op-twin');
+    expect(recAfterRecovery.record.kind === 'publish' && recAfterRecovery.record.data.status).toBe('completed');
+    expect(recAfterRecovery.record.kind === 'publish' && recAfterRecovery.record.data.result).toMatchObject({
+      kind: 'published', version: publishedV1,
+    });
   });
 
   it('③ git log 成功但未命中（无 twin）→ 正常按路径基准发布新 operation', async () => {
@@ -193,8 +191,8 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     })).rejects.toSatisfy((e) => e instanceof VersionStoreError &&
       e.kind === 'backend_failure' && e.cause === spawnErr && e.context.commit.kind === 'unknown');
     // 记录保持 prepared（查询失败不完成任何方向）
-    const rec = JSON.parse(fsSync.readFileSync(publishRecordAbsPath(f.repositoryDir, 'op-spawn'), 'utf8'));
-    expect(rec.status).toBe('prepared');
+    const rec = await readOperationFact(f.repositoryDir, 'op-spawn');
+    expect(rec.record.kind === 'publish' && rec.record.data.status).toBe('prepared');
   });
 
   it('⑤ git log 成功但输出非法 → observation_failed，不按「未找到」继续', async () => {
@@ -216,8 +214,8 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
         e.context.stage === 'observe' && e.context.commit.kind === 'unknown' &&
         e.context.evidence.some(line => line.includes('not-a-sha')),
     );
-    const rec = JSON.parse(fsSync.readFileSync(publishRecordAbsPath(f.repositoryDir, 'op-garbage'), 'utf8'));
-    expect(rec.status).toBe('prepared');
+    const rec = await readOperationFact(f.repositoryDir, 'op-garbage');
+    expect(rec.record.kind === 'publish' && rec.record.data.status).toBe('prepared');
   });
 
   it('R1 真正路径冲突（git log 健康）仍 conflict', async () => {

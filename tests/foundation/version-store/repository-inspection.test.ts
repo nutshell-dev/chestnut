@@ -135,7 +135,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     for (const [name, descriptor] of [
       ['schema', { schema: 2, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 1 }],
       ['backend', { schema: 1, repositoryId: 'x', backend: 'other', state: 'ready', storageFormat: 1 }],
-      ['format', { schema: 1, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 2 }],
+      ['format', { schema: 1, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 3 }],
     ] as const) {
       const dir = path.join(tmpDir, name);
       fsSync.mkdirSync(dir, { recursive: true });

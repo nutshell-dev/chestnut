@@ -235,18 +235,23 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     expect((error.cause as AggregateError).errors).toEqual([business, auditError, diskError]);
   });
 
-  it('完成记录 writeAtomic 非 durable 不静默：persistence_unconfirmed 仍带已提交 version', async () => {
+  it('完成记录 fsync 非 durable 不静默：persistence_unconfirmed 仍带已提交 version', async () => {
     const durabilityError = new Error('directory fsync failed') as NodeJS.ErrnoException;
     const f = await fixture({
       wrapFs: fs => new Proxy(fs, {
         get(target, property, receiver) {
-          if (property === 'writeAtomic') {
-            return async (rel: string, content: string) => {
-              const receipt = await target.writeAtomic(rel, content);
-              if (rel.includes(`${path.sep}saves${path.sep}`) && content.includes('"status":"completed"')) {
-                return { kind: 'committed_durability_unknown', error: durabilityError };
+          if (property === 'syncSync') {
+            return (rel: string) => {
+              if (path.dirname(rel).endsWith(`${path.sep}operations`)) {
+                const revision = target.readSync(rel).trim();
+                const raw = execFileSync('git', [
+                  '--git-dir', target.resolve('.git'),
+                  'cat-file', 'blob', `${revision}:record.json`,
+                ], { encoding: 'utf8', env: GIT_ENV });
+                const record = JSON.parse(raw) as { kind?: string; data?: { status?: string } };
+                if (record.kind === 'save' && record.data?.status === 'completed') throw durabilityError;
               }
-              return receipt;
+              target.syncSync(rel);
             };
           }
           const value = Reflect.get(target, property, receiver) as unknown;
