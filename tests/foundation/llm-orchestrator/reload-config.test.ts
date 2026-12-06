@@ -6,16 +6,24 @@ import { mockProviderFactory } from './provider-test-fixtures.js';
 
 import { describe, it, expect } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createProviderFromInput } from '../../../src/foundation/llm-provider/provider-factory.js';
+import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 import { resolveLLMConfig } from '../../../src/core/llm-configuration/index.js';
 import { createGlobalConfigSchema } from '../../../src/assembly/config/compose-config.js';
 import { toOrchestratorConfig } from '../../../src/assembly/llm-orchestrator-config.js';
 import type {
   LLMEventSink,
   LLMEvent,
+  LLMOrchestratorConfig,
   LLMResponse,
   LLMCallOptions,
 } from '../../../src/foundation/llm-orchestrator/types.js';
 import { internalsOf, providerStatesOf, replaceProviderStates, lastSuccessProviderOf } from './test-internals.js';
+import { createTrackedTempDirSync } from '../../utils/temp.js';
+
+type ProviderFactory = llmProviderCall.ProviderFactory;
+type ProviderInput = llmProviderCall.ProviderInput;
 
 /** Explicit reload fixtures; custom values verify round-trip rather than production defaults. */
 const RELOAD_RESET_TIMEOUT_MS = 1_000;
@@ -684,6 +692,88 @@ describe('Phase 2272 Step B complete-candidate management probes', () => {
     ]);
     expect(owner.getProviderInfo()).toEqual({ name: 'Entry B', model: 'shared-model', isFallback: false });
     expect(owner.snapshot().providers.map(provider => provider.provider)).toEqual(['Entry B', 'Entry A']);
+    await owner.close();
+  });
+});
+
+describe('Phase 2318 durable omitted-identity credential rotation', () => {
+  it('persists the operational identity change and does not inherit old credential health', async () => {
+    const dir = createTrackedTempDirSync('chestnut-phase2318-durable-');
+    const fs = new NodeFileSystem({ baseDir: dir });
+    const { sink } = createSink();
+    const calls: string[] = [];
+    const providerFactory: ProviderFactory = {
+      create(input) {
+        const handle = createProviderFromInput(input);
+        return {
+          descriptor: handle.descriptor,
+          provider: {
+            ...handle.provider,
+            call: async () => {
+              calls.push(input.authentication.value);
+              return { content: [], stop_reason: 'end_turn' } as LLMResponse;
+            },
+          },
+        };
+      },
+    };
+    const entryId = providerEntryId('phase2318-durable-default-identity');
+    const inputFor = (value: string): ProviderInput => ({
+      baseUrl: 'https://same-endpoint.test/v1',
+      model: 'same-model',
+      protocol: 'openai',
+      authentication: { kind: 'api_key', value },
+    });
+    const configFor = (value: string): LLMOrchestratorConfig => ({
+      primary: { entryId, input: inputFor(value), callDefaults: {} },
+      maxAttempts: 1,
+      retryDelayMs: 0, // 禁用重试等待；本 fixture 只测持久化身份变化与健康隔离。
+      events: sink,
+      providerFactory,
+      lifecycle: { mode: 'durable', fs },
+    });
+
+    const owner = new LLMOrchestratorImpl(configFor('durable-key-a'));
+    const providerId = owner.getProviderIdentities()[0]!;
+    const oldIdentity = internalsOf(owner).providerRuntime.operationalIdentities()[0]!;
+    await owner.call({ messages: [] });
+    expect(calls).toEqual(['durable-key-a']);
+
+    const ledger = internalsOf(owner).recoveryController;
+    ledger.noteFailure({ kind: 'management', view: ledger.currentView() }, [{
+      providerId,
+      providerLabel: 'primary',
+      errorClass: 'transient',
+      message: 'old credential health',
+      occurredAtMs: Date.now(),
+    }]);
+    const oldState = structuredClone(providerStatesOf(owner)[0]!);
+    expect(oldState).toMatchObject({
+      providerId,
+      operationalIdentity: oldIdentity,
+      status: 'waiting',
+      lastError: { message: 'old credential health' },
+    });
+    const oldViewId = internalsOf(owner).providerRuntime.currentView().viewId;
+
+    owner.reloadConfig(configFor('durable-key-b'));
+
+    const newIdentity = internalsOf(owner).providerRuntime.operationalIdentities()[0]!;
+    expect(newIdentity).not.toBe(oldIdentity);
+    expect(providerStatesOf(owner)[0]).toEqual({
+      providerId,
+      operationalIdentity: newIdentity,
+      status: 'available',
+      previousOperationalIdentity: oldIdentity,
+      operationalChangeReason: 'operational_identity_changed',
+    });
+    expect(providerStatesOf(owner)[0]).not.toHaveProperty('lastError');
+    expect(providerStatesOf(owner)[0]).not.toHaveProperty('lastSuccessAt');
+    const evidence = internalsOf(owner).instanceStateStore.state.configurationEvidence;
+    expect(evidence.retiredHealth.find(entry => entry.viewId === oldViewId)?.providers).toEqual([oldState]);
+
+    await owner.call({ messages: [] });
+    expect(calls).toEqual(['durable-key-a', 'durable-key-b']);
     await owner.close();
   });
 });

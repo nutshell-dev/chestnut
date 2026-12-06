@@ -211,6 +211,18 @@ function authenticationIdentity(authentication: ProviderAuthentication, length?:
   return length === undefined ? identity : identity.slice(0, length);
 }
 
+/**
+ * L1-only credential revision component for the adapter reuse key. An explicit
+ * non-secret identity keeps the historical two-part cache-key shape; a missing
+ * identity is distinguished by the complete SHA-256 of the actual API key so
+ * distinct credentials can never share one adapter. The digest is secret-safe
+ * and stays inside L1's descriptor; it never enters stable recovery identity.
+ */
+function credentialReuseSuffix(authentication: ProviderAuthentication): string {
+  if (authentication.kind !== 'api_key' || authentication.identity) return '';
+  return `:credential-sha256:${sha256Hex(authentication.value)}`;
+}
+
 function descriptorFromResolvedConfig(
   config: ProviderConfig,
   authenticationOverride?: ProviderAuthentication,
@@ -294,10 +306,12 @@ function descriptorFromInput(input: ProviderInput): ProviderDescriptor {
   const identity = sha256ShortHex(JSON.stringify(recovery), 12);
   // Adapter reuse additionally includes credential revision and only wire behavior.
   // Candidate call defaults are delivered per invocation and never pollute this key.
+  // Explicit identity keeps its historical shape; an omitted identity appends the
+  // full SHA-256 fingerprint of the actual key (never a sentinel or truncation).
   const cacheKey = `${identity}:${sha256ShortHex(JSON.stringify({
     ...recovery,
     credential: authenticationIdentity(authentication),
-  }), 16)}`;
+  }), 16)}${credentialReuseSuffix(authentication)}`;
   return {
     providerId,
     model: input.model,
