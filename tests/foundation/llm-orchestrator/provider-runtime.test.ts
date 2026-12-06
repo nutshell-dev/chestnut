@@ -308,24 +308,40 @@ describe('ProviderRuntime cache and reload lifecycle', () => {
 });
 
 describe('Phase 2318 omitted-identity credential reuse', () => {
-  it('reloads to the new credential adapter through real L1 descriptors and keeps same-key reuse', async () => {
+  it('sends A then B credentials through real adapters across reload and keeps same-key reuse', async () => {
     const eventSink = sink();
-    const calls: Array<{ readonly key: string; readonly handle: ProviderHandle }> = [];
+    const requests: Array<{ url: string; authorization: string | null; body: unknown }> = [];
+    const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      requests.push({
+        url: input instanceof Request ? input.url : String(input),
+        authorization: new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+          .get('authorization'),
+        body: JSON.parse(String(init?.body)),
+      });
+      const frames = [
+        {
+          id: 'credential-reload', object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: { role: 'assistant', content: `reply-${requests.length}` }, finish_reason: null }],
+        },
+        {
+          id: 'credential-reload', object: 'chat.completion.chunk',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
+          usage: { prompt_tokens: 11, completion_tokens: 7, total_tokens: 18 },
+        },
+      ];
+      return new Response(
+        [...frames.map(frame => `data: ${JSON.stringify(frame)}`), 'data: [DONE]']
+          .map(line => `${line}\n\n`).join(''),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } },
+      );
+    });
     const handles: ProviderHandle[] = [];
     const providerFactory: ProviderFactory = {
       create(input) {
         const handle = createProviderFromInput(input);
         handles.push(handle);
-        return {
-          descriptor: handle.descriptor,
-          provider: {
-            ...handle.provider,
-            call: async () => {
-              calls.push({ key: input.authentication.value, handle });
-              return { content: [], stop_reason: 'end_turn' };
-            },
-          },
-        };
+        // Preserve the real adapter and call: only the HTTP transport is synthetic.
+        return handle;
       },
     };
     const inputFor = (value: string): ProviderInput => ({
@@ -342,41 +358,62 @@ describe('Phase 2318 omitted-identity credential reuse', () => {
       providerFactory,
     });
 
-    const runtime = new LLMProviderRuntime(runtimeConfig('runtime-key-a'));
-    const keyAProvider = runtime.primary();
-    const keyADescriptor = runtime.descriptors()[0]!;
-    expect(handles).toHaveLength(1);
-    expect(keyADescriptor).toBe(handles[0]!.descriptor);
-    expect(keyADescriptor.cacheKey).not.toContain('runtime-key-a');
+    let runtime: LLMProviderRuntime | undefined;
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      runtime = new LLMProviderRuntime(runtimeConfig('runtime-key-a'));
+      const callActive = async (replyNumber: number) => {
+        const result = await runtime!.primary().call({ messages: [{ role: 'user', content: 'hi' }] });
+        expect(result.content).toEqual([{ type: 'text', text: `reply-${replyNumber}` }]);
+        expect(result.stop_reason).toBe('end_turn');
+      };
+      const keyAProvider = runtime.primary();
+      const keyADescriptor = runtime.descriptors()[0]!;
+      expect(handles).toHaveLength(1);
+      expect(keyADescriptor).toBe(handles[0]!.descriptor);
+      expect(keyADescriptor.cacheKey).not.toContain('runtime-key-a');
+      await callActive(1);
+      expect(requests.map(request => request.authorization)).toEqual(['Bearer runtime-key-a']);
 
-    const prepared = runtime.prepareReload(runtimeConfig('runtime-key-b'));
-    expect(runtime.primary()).toBe(keyAProvider);
-    expect(prepared.descriptors[0]!.cacheKey).not.toBe(keyADescriptor.cacheKey);
-    runtime.commitReload(prepared);
+      const prepared = runtime.prepareReload(runtimeConfig('runtime-key-b'));
+      expect(runtime.primary()).toBe(keyAProvider);
+      expect(prepared.descriptors[0]!.cacheKey).not.toBe(keyADescriptor.cacheKey);
+      runtime.commitReload(prepared);
 
-    const keyBProvider = runtime.primary();
-    expect(keyBProvider).not.toBe(keyAProvider);
-    expect(keyBProvider).toBe(prepared.primary);
-    expect(runtime.currentView().candidates[0]!.adapter).toBe(keyBProvider);
-    expect(runtime.descriptors()[0]!.cacheKey).toBe(prepared.descriptors[0]!.cacheKey);
-    expect(runtime.clientCache.size).toBe(1);
-    expect([...runtime.clientCache.values()].map(handle => handle.provider)).toEqual([keyBProvider]);
-    expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_miss')).toHaveLength(2);
+      const keyBProvider = runtime.primary();
+      expect(keyBProvider).not.toBe(keyAProvider);
+      expect(keyBProvider).toBe(handles[1]!.provider);
+      expect(keyBProvider).toBe(prepared.primary);
+      expect(runtime.currentView().candidates[0]!.adapter).toBe(keyBProvider);
+      expect(runtime.descriptors()[0]!.cacheKey).toBe(prepared.descriptors[0]!.cacheKey);
+      expect(runtime.clientCache.size).toBe(1);
+      expect([...runtime.clientCache.values()].map(handle => handle.provider)).toEqual([keyBProvider]);
+      expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_miss')).toHaveLength(2);
+      await callActive(2);
+      expect(requests.map(request => request.authorization)).toEqual([
+        'Bearer runtime-key-a', 'Bearer runtime-key-b',
+      ]);
 
-    await keyBProvider.call({ messages: [] });
-    expect(calls).toHaveLength(1);
-    expect(calls[0]!.key).toBe('runtime-key-b');
-    expect(calls[0]!.handle).toBe(handles[1]);
-    expect(calls.some(call => call.key === 'runtime-key-a')).toBe(false);
-
-    const reused = runtime.prepareReload(runtimeConfig('runtime-key-b'));
-    expect(reused.primary).toBe(keyBProvider);
-    runtime.commitReload(reused);
-    await runtime.primary().call({ messages: [] });
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.key).toBe('runtime-key-b');
-    expect(calls[1]!.handle).toBe(handles[1]);
-    expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_hit')).toHaveLength(1);
-    await runtime.close();
+      const reused = runtime.prepareReload(runtimeConfig('runtime-key-b'));
+      expect(reused.primary).toBe(keyBProvider);
+      runtime.commitReload(reused);
+      expect(runtime.primary()).toBe(keyBProvider);
+      await callActive(3);
+      expect(requests.map(request => request.authorization)).toEqual([
+        'Bearer runtime-key-a', 'Bearer runtime-key-b', 'Bearer runtime-key-b',
+      ]);
+      expect(requests.map(request => request.url)).toEqual(Array(3).fill('https://same-endpoint.test/v1/chat/completions'));
+      for (const request of requests) {
+        expect(request.body).toMatchObject({ model: 'same-model', stream: true });
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(3);
+      expect(eventSink.events.filter(event => event.type === 'sdk_client_cache_hit')).toHaveLength(1);
+    } finally {
+      try {
+        await runtime?.close();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
   });
 });
