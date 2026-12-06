@@ -86,11 +86,15 @@ function killHolder(claimFile: string): void {
   fs.writeFileSync(claimFile, JSON.stringify(claim, null, 2));
 }
 
+function dispatchRepositoryDir(): string {
+  return path.join(testDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
+}
+
 /** dispatch 版本服务（测试视角只读/发布入口，与 CLI 装配同路径）。 */
 async function dispatchVersions() {
   const clawspace = path.join(testDir, '.chestnut', 'motion', 'clawspace');
   return createSkillVersions({
-    repositoryDir: path.join(clawspace, 'dispatch-skills'),
+    repositoryDir: dispatchRepositoryDir(),
     workspaceParent: path.join(clawspace, '.dispatch-workspaces'),
     stateDir: path.join(clawspace, '.dispatch-version-state'),
     fsFactory,
@@ -121,8 +125,11 @@ function manifestOf(dirAbs: string): { path: string; size: number; sha256: strin
 }
 
 describe('Phase 1919 Step F: 安装来源版本固定（sourceVersion pinning）', () => {
-  it('fresh 安装固定 begin 选定的 commit，成功 audit 记录来源 commit', async () => {
+  it('fresh 安装固定 begin 选定的 commit，真实新建/重启后成功 audit 记录来源 commit', async () => {
+    // Phase 2319 Step E：夹具不预建库；首次创建与后续新实例都走生产观察/打开顺序。
+    expect(fs.existsSync(dispatchRepositoryDir())).toBe(false);
     await publishDispatch('a', 'v1');
+    expect(fs.existsSync(path.join(dispatchRepositoryDir(), '.git'))).toBe(true);
     const v1 = (await (await dispatchVersions()).readPublished('myskill')).sourceVersion;
     makeClaw('bob');
     const { audit, events } = makeAudit();

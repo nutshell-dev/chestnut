@@ -59,7 +59,6 @@ describe.skipIf(!gitAvailable)('SkillVersions 多实例索引一致性（Phase 1
   async function makeService(opts?: {
     fsFactory?: (baseDir: string) => FileSystem;
   }): Promise<SkillVersions> {
-    fsSync.mkdirSync(repositoryDir(), { recursive: true });
     return createSkillVersions({
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),

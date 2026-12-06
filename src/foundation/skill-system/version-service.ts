@@ -21,10 +21,13 @@ import type { AuditLog } from '../audit/index.js';
 import { formatErr, newUuid, sha256Hex } from '../node-utils/index.js';
 import {
   createVersionStore,
+  inspectVersionRepository,
   VersionStoreError,
   type PublishResult,
+  type RepositoryInspection,
   type VersionId,
   type VersionStore,
+  type VersionStoreOptions,
 } from '../version-store/index.js';
 import { parseFrontmatterFrame } from '../messaging/index.js';
 import { SkillSystem } from './registry.js';
@@ -199,23 +202,33 @@ export class SkillVersionService implements SkillVersions {
     await stateFs.ensureDir(TRASH_DIR);
 
     const repoFs = opts.fsFactory(opts.repositoryDir);
-    await repoFs.ensureDir('.');
-
-    const state = await SkillVersionService.openState(opts, stateFs, repoFs);
+    let inspected: RepositoryInspection;
+    try {
+      inspected = await inspectVersionRepository({ repositoryDir: opts.repositoryDir, fs: repoFs });
+    } catch (e) {
+      throw new SkillVersionError(
+        'store_error',
+        `version repository observation failed: ${formatErr(e)}`,
+        {
+          cause: e,
+          evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
+        },
+      );
+    }
+    const opened = await SkillVersionService.openState(opts, stateFs, repoFs, inspected);
     const store = await createVersionStore({
       repositoryDir: opts.repositoryDir,
       workspaceParent: opts.workspaceParent,
       fs: repoFs,
       audit: opts.audit,
-      // Step D retains the original migration behavior; Step E replaces the .git probe above.
-      openMode: 'create-if-absent',
+      openMode: opened.openMode,
     });
     const service = new SkillVersionService(
       opts,
       store,
       stateFs,
       createSkillEditStore(stateFs, opts.repositoryDir),
-      state,
+      opened.state,
     );
     await service.finishBaselineIfNeeded();
     await service.syncProjection();
@@ -260,26 +273,53 @@ export class SkillVersionService implements SkillVersions {
     opts: SkillVersionsOptions,
     stateFs: FileSystem,
     repoFs: FileSystem,
-  ): Promise<ServiceState> {
-    const hasGit = await repoFs.exists('.git');
+    inspected: RepositoryInspection,
+  ): Promise<{ state: ServiceState; openMode: VersionStoreOptions['openMode'] }> {
     const existing = await SkillVersionService.readState(stateFs);
-    if (existing !== null) {
-      if (existing.migration !== null && existing.migration.phase === 'migrating') return existing; // 断点续迁（op id 确定性重放）
-      if (!hasGit) {
-        throw new SkillVersionError(
-          'baseline_failed',
-          'version service state exists but repository .git is missing; manual recovery required (not overwriting)',
-        );
-      }
-      return existing; // 已有库只验证不覆盖
-    }
-    if (hasGit) {
-      // 版本库在场但无本服务迁移状态：非本服务创建/状态丢失——loud 拒绝，不覆盖
+    if (inspected.kind === 'incompatible') {
       throw new SkillVersionError(
         'baseline_failed',
-        'version repository .git exists without migration state; manual recovery required (not overwriting)',
+        `version repository is incompatible: ${inspected.reason}; manual recovery required (not overwriting)`,
+        { cause: new Error(inspected.reason), evidence: inspected.evidence },
       );
     }
+    if (existing !== null) {
+      const migrating = existing.migration !== null && existing.migration.phase === 'migrating';
+      if (inspected.kind === 'absent') {
+        if (!migrating) {
+          throw new SkillVersionError(
+            'baseline_failed',
+            'version service state exists but repository is absent; manual recovery required (not overwriting)',
+          );
+        }
+        // A prior non-durable first-state receipt must be confirmed before Git creation.
+        // Reuse the persisted migrationId and backup; never replace either with a new baseline.
+        try {
+          stateFs.syncSync(STATE_FILE);
+          stateFs.syncSync('.');
+        } catch (e) {
+          throw new SkillVersionError(
+            'store_error',
+            `migrating version service state durability confirmation failed: ${formatErr(e)}`,
+            { cause: e, evidence: [`state=${STATE_FILE}`, formatErr(e)] },
+          );
+        }
+        await repoFs.ensureDir('.');
+        return { state: existing, openMode: 'create-if-absent' };
+      }
+      return { state: existing, openMode: 'existing' };
+    }
+    if (inspected.kind !== 'absent') {
+      // Repository facts without this service's migration basis are never adopted as a fresh baseline.
+      throw new SkillVersionError(
+        'baseline_failed',
+        `version repository is ${inspected.kind} without migration state; manual recovery required (not overwriting)`,
+        { evidence: 'evidence' in inspected ? inspected.evidence : [] },
+      );
+    }
+
+    // Observation is complete and write-free; only the fresh-absent path may create the root.
+    await repoFs.ensureDir('.');
 
     // ---- 全新 baseline：发现旧活动工件则阻断（不能绕过，先恢复旧事务） ----
     const blocked = await SkillVersionService.scanLegacyArtifacts(repoFs);
@@ -325,9 +365,19 @@ export class SkillVersionService implements SkillVersions {
       migration: { schema: 1, phase: 'migrating', migrationId, contentSha256, at: new Date().toISOString(), skills },
       skills,
     };
-    // 状态先于 createVersionStore 落盘：.git 在场 + 状态缺席的组合永远不出现
-    await stateFs.writeAtomic(STATE_FILE, JSON.stringify(state, null, 2));
-    return state;
+    // 状态先于 createVersionStore 落盘且必须确认 durable：未确认时当轮不得建库。
+    const receipt = await stateFs.writeAtomic(STATE_FILE, JSON.stringify(state, null, 2));
+    if (receipt.kind !== 'durable') {
+      throw new SkillVersionError(
+        'store_error',
+        `initial migration state is visible but not durable (${receipt.kind})`,
+        {
+          cause: receipt.error,
+          evidence: [`state=${STATE_FILE}`, `receipt=${receipt.kind}`, formatErr(receipt.error)],
+        },
+      );
+    }
+    return { state, openMode: 'create-if-absent' };
   }
 
   /** 旧活动工件扫描：staging/trash/srcsnap 隐藏目录、claim、技能内 marker/proof */
