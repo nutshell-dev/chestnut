@@ -93,11 +93,9 @@ export function createProbeProviderFactory(
   const credentialStore = authentication === undefined
     ? undefined
     : llmProviderCredentialRuntime.createStore(authentication);
-  return {
-    create: input => llmProviderCall.createProviderFromInput(input, {
-      ...(credentialStore !== undefined ? { credentialStore } : {}),
-    }),
-  };
+  return llmProviderCredentialRuntime.createProviderInputFactory({
+    ...(credentialStore !== undefined ? { credentialStore } : {}),
+  });
 }
 
 function probeProviderFactory(options?: LLMProbeOptions): ProviderFactory {

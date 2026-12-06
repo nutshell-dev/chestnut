@@ -3,7 +3,7 @@ import { llmProviderConfigSchema } from '../../../src/foundation/llm-provider/ll
 import { toProviderConfig, toProviderInput } from '../../../src/foundation/llm-provider/config-adapter.js';
 import {
   createLLMProvider,
-  createProviderFromInput,
+  createProviderInputFactory,
 } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { LLMAuthError, LLMError } from '../../../src/foundation/llm-provider/errors.js';
 import { API_FORMAT_TO_PI_AI_API } from '../../../src/foundation/llm-provider/catalog-strategy.js';
@@ -77,7 +77,7 @@ function definitions(): ToolDefinition[] {
 function createProvider(document: Record<string, unknown>, entry: Entry) {
   const parsed = llmProviderConfigSchema.parse(document);
   return entry === 'public'
-    ? createProviderFromInput(toProviderInput(parsed), { credentialStore }).provider
+    ? createProviderInputFactory({ credentialStore }).create(toProviderInput(parsed)).provider
     : createLLMProvider(toProviderConfig(parsed), { credentialStore });
 }
 

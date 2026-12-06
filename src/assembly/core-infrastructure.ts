@@ -315,12 +315,11 @@ export async function createCoreInfrastructure(input: CoreInfraInput): Promise<C
       // setup/assembly 组合闭包内固定创建一次 raw store；公共输出只保留中性 ProviderFactory。
       const authentication = createAuthenticationSetup({ fsFactory });
       const credentialStore = llmProviderCredentialRuntime.createStore(authentication);
-      const providerFactory: llmProviderCall.ProviderFactory = {
-        create: input => llmProviderCall.createProviderFromInput(input, {
-          credentialStore,
-          auditLog,
-        }),
-      };
+      const providerFactory: llmProviderCall.ProviderFactory =
+        llmProviderCredentialRuntime.createProviderInputFactory(
+          { credentialStore },
+          { auditLog },
+        );
       llmApplication = assembleConfigApplication(llmSnapshot, {
         providerFactory,
         events: llmEvents,

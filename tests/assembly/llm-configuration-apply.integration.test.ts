@@ -143,96 +143,111 @@ vi.mock('../../src/foundation/llm-orchestrator/index.js', async (importOriginal)
 // metering still come from the real L1 factory; no L2/Runtime/Assembly code is faked.
 vi.mock('../../src/foundation/llm-provider/index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/foundation/llm-provider/index.js')>();
+  const wrapProviderHandle = (
+    input: ProviderInput,
+    real: ReturnType<typeof actual.llmProviderCall.createProviderFromInput>,
+  ): ReturnType<typeof actual.llmProviderCall.createProviderFromInput> => {
+    const providerInput = {
+      ...input,
+      authentication: { ...input.authentication },
+    };
+    state.providerInputs.push(providerInput);
+    if (state.failPrepare) throw new Error('phase2267 injected L2 prepare rejection');
+    const descriptor = actual.llmProviderCall.describeProviderInput(input);
+    state.providerReceipts.push({ input: providerInput, descriptor });
+    let latestMeter: llmProviderModelMeasurement.ModelInputMeter | undefined;
+    const provider: llmProviderCall.LLMProvider = {
+      name: real.provider.name,
+      model: real.provider.model,
+      prepareInputMeter: async options => {
+        latestMeter = await real.provider.prepareInputMeter(options);
+        return latestMeter;
+      },
+      call: async (options) => {
+        state.callRecords.push(options);
+        const marker = messageMarker(options);
+        const bound = state.boundCall;
+        const boundMarker = bound && (marker === bound.oldMarker || marker === bound.newMarker)
+          ? marker
+          : undefined;
+        const role = boundMarker === undefined
+          ? undefined
+          : descriptor.providerId === bound.oldPrimaryProviderId
+            ? 'old-primary'
+            : descriptor.providerId === bound.newPrimaryProviderId
+              ? 'new-primary'
+              : boundMarker === bound.oldMarker ? 'old-fallback' : 'new-fallback';
+        const requestId = role === undefined ? undefined : `phase2267-${role}-request`;
+        state.callReceipts.push({ input: providerInput, descriptor, options, marker, ...(requestId ? { requestId } : {}) });
+
+        let measurement: llmProviderModelMeasurement.InputMeasurement | undefined;
+        if (requestId !== undefined) {
+          if (!latestMeter) throw new Error('phase2267 S6 provider call missing its real L1 meter');
+          measurement = latestMeter.measure(options);
+          options.onInputMeasurement?.({
+            kind: 'prepared', requestId, provider: real.provider.name, model: real.provider.model,
+            descriptor: latestMeter.descriptor, measurement,
+            inputHash: 'e'.repeat(64), inputSource: 'unlinked',
+          });
+        }
+
+        let failure = state.callFailures.shift();
+        if (role === 'old-primary') {
+          if (!bound) throw new Error('phase2267 S6 old primary missing its gate control');
+          bound.oldPrimaryReached.resolve();
+          await bound.oldPrimaryRelease.promise;
+          failure = 'transient';
+        } else if (role === 'new-primary') {
+          failure = 'transient';
+        } else if (role !== undefined) {
+          failure = undefined;
+        }
+        if (failure === 'transient' || failure === 'rate_limit') {
+          if (requestId !== undefined && latestMeter && measurement) {
+            options.onInputMeasurement?.({
+              kind: 'failed', requestId, provider: real.provider.name, model: real.provider.model,
+              descriptorRevision: latestMeter.descriptor.revision,
+              inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
+              reason: 'phase2267 controlled provider failure',
+            });
+          }
+          if (failure === 'transient') {
+            throw new actual.llmProviderCall.LLMNetworkError(descriptor.providerId, new Error('fixture offline'));
+          }
+          throw new actual.llmProviderCall.LLMRateLimitError(descriptor.providerId);
+        }
+        if (requestId !== undefined && latestMeter && measurement) {
+          options.onInputMeasurement?.({
+            kind: 'completed', requestId, provider: real.provider.name, model: real.provider.model,
+            descriptorRevision: latestMeter.descriptor.revision,
+            inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
+            reconciliation: 'no_usage',
+          });
+        }
+        return {
+          content: [{ type: 'text', text: boundMarker ? `phase2267-${role}-ok` : 'phase2267-ok' }],
+          stop_reason: 'end_turn',
+        };
+      },
+    };
+    return { provider, descriptor };
+  };
   return {
     ...actual,
     llmProviderCall: {
       ...actual.llmProviderCall,
-      createProviderFromInput: (input: ProviderInput) => {
-        const providerInput = {
-          ...input,
-          authentication: { ...input.authentication },
+      createProviderFromInput: (input: ProviderInput) =>
+        wrapProviderHandle(input, actual.llmProviderCall.createProviderFromInput(input)),
+    },
+    llmProviderCredentialRuntime: {
+      ...actual.llmProviderCredentialRuntime,
+      createProviderInputFactory: (
+        ...args: Parameters<typeof actual.llmProviderCredentialRuntime.createProviderInputFactory>
+      ) => {
+        const ownerFactory = actual.llmProviderCredentialRuntime.createProviderInputFactory(...args);
+        return {
+          create: (input: ProviderInput) => wrapProviderHandle(input, ownerFactory.create(input)),
         };
-        state.providerInputs.push(providerInput);
-        if (state.failPrepare) throw new Error('phase2267 injected L2 prepare rejection');
-        const real = actual.llmProviderCall.createProviderFromInput(input);
-        const descriptor = actual.llmProviderCall.describeProviderInput(input);
-        state.providerReceipts.push({ input: providerInput, descriptor });
-        let latestMeter: llmProviderModelMeasurement.ModelInputMeter | undefined;
-        const provider: llmProviderCall.LLMProvider = {
-          name: real.provider.name,
-          model: real.provider.model,
-          prepareInputMeter: async options => {
-            latestMeter = await real.provider.prepareInputMeter(options);
-            return latestMeter;
-          },
-          call: async (options) => {
-            state.callRecords.push(options);
-            const marker = messageMarker(options);
-            const bound = state.boundCall;
-            const boundMarker = bound && (marker === bound.oldMarker || marker === bound.newMarker)
-              ? marker
-              : undefined;
-            const role = boundMarker === undefined
-              ? undefined
-              : descriptor.providerId === bound.oldPrimaryProviderId
-                ? 'old-primary'
-                : descriptor.providerId === bound.newPrimaryProviderId
-                  ? 'new-primary'
-                  : boundMarker === bound.oldMarker ? 'old-fallback' : 'new-fallback';
-            const requestId = role === undefined ? undefined : `phase2267-${role}-request`;
-            state.callReceipts.push({ input: providerInput, descriptor, options, marker, ...(requestId ? { requestId } : {}) });
-
-            let measurement: llmProviderModelMeasurement.InputMeasurement | undefined;
-            if (requestId !== undefined) {
-              if (!latestMeter) throw new Error('phase2267 S6 provider call missing its real L1 meter');
-              measurement = latestMeter.measure(options);
-              options.onInputMeasurement?.({
-                kind: 'prepared', requestId, provider: real.provider.name, model: real.provider.model,
-                descriptor: latestMeter.descriptor, measurement,
-                inputHash: 'e'.repeat(64), inputSource: 'unlinked',
-              });
-            }
-
-            let failure = state.callFailures.shift();
-            if (role === 'old-primary') {
-              if (!bound) throw new Error('phase2267 S6 old primary missing its gate control');
-              bound.oldPrimaryReached.resolve();
-              await bound.oldPrimaryRelease.promise;
-              failure = 'transient';
-            } else if (role === 'new-primary') {
-              failure = 'transient';
-            } else if (role !== undefined) {
-              failure = undefined;
-            }
-            if (failure === 'transient' || failure === 'rate_limit') {
-              if (requestId !== undefined && latestMeter && measurement) {
-                options.onInputMeasurement?.({
-                  kind: 'failed', requestId, provider: real.provider.name, model: real.provider.model,
-                  descriptorRevision: latestMeter.descriptor.revision,
-                  inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
-                  reason: 'phase2267 controlled provider failure',
-                });
-              }
-              if (failure === 'transient') {
-                throw new actual.llmProviderCall.LLMNetworkError(descriptor.providerId, new Error('fixture offline'));
-              }
-              throw new actual.llmProviderCall.LLMRateLimitError(descriptor.providerId);
-            }
-            if (requestId !== undefined && latestMeter && measurement) {
-              options.onInputMeasurement?.({
-                kind: 'completed', requestId, provider: real.provider.name, model: real.provider.model,
-                descriptorRevision: latestMeter.descriptor.revision,
-                inputHash: 'e'.repeat(64), inputSource: 'unlinked', measurement,
-                reconciliation: 'no_usage',
-              });
-            }
-            return {
-              content: [{ type: 'text', text: boundMarker ? `phase2267-${role}-ok` : 'phase2267-ok' }],
-              stop_reason: 'end_turn',
-            };
-          },
-        };
-        return { provider, descriptor };
       },
     },
   };
