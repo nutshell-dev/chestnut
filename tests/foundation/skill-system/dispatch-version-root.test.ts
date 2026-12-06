@@ -80,6 +80,18 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     return dir;
   }
 
+  function readImportCandidate(operationId: string): string | undefined {
+    const dir = path.join(stateDir(), 'imports');
+    for (const file of fsSync.readdirSync(dir)) {
+      const record = JSON.parse(fsSync.readFileSync(path.join(dir, file), 'utf8')) as {
+        operationId: string;
+        candidate: string;
+      };
+      if (record.operationId === operationId) return record.candidate;
+    }
+    return undefined;
+  }
+
   const basis = { actor: 'test', reason: 'unit test import', sourceRefs: ['test://fixture'] };
 
   it('空目录 baseline：版本库建立、无技能、重复启动不重建', async () => {
@@ -99,7 +111,8 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
 
     const svc = await makeService();
     const a = await svc.readPublished('alpha');
-    expect(a.sourceVersion).toMatch(/^[0-9a-f]{40}$/);
+    expect((await svc.skillHistory('alpha')).find(entry => entry.status === 'published')?.version)
+      .toBe(a.sourceVersion);
     expect(await svc.loadPublished('alpha')).toContain('# Alpha v1');
     const formatted = await svc.formatPublishedForContext();
     expect(formatted).toContain('alpha');
@@ -293,8 +306,8 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     const rB = await svcB.importSkill({ name: 'eta', source: srcB, operationId: 'imp-eta-B', basis });
     expect(rB.kind).toBe('conflict');
     if (rB.kind === 'conflict') {
-      expect(rB.current).toMatch(/^[0-9a-f]{40}$/);
-      expect(rB.retainedCandidate).toMatch(/^[0-9a-f]{40}$/);
+      expect(rB.current).toBe((await svcB.readPublished('eta')).sourceVersion);
+      expect(rB.retainedCandidate).toBe(readImportCandidate('imp-eta-B'));
       // 候选保留可达：内容仍可读（不删除 loser 分支）
       expect(git(repositoryDir(), 'show', `${rB.retainedCandidate}:eta/SKILL.md`)).toContain('# Eta from B');
     }

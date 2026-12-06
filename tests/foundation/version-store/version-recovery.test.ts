@@ -29,6 +29,10 @@ function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
+function workspaceRef(workspaceId: string): string {
+  return `refs/version/workspaces/${workspaceId}`;
+}
+
 describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phase 1918 Step D）', () => {
   let tmpDir: string;
 
@@ -182,7 +186,9 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     expect(git(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(v0);
     const insp = await store1.inspectOperation('pub-stale');
     expect(insp.kind === 'publish' && insp.status).toBe('prepared');
-    expect(insp.kind === 'publish' && insp.attempts.length).toBeGreaterThan(0);
+    expect(insp.kind === 'publish' && 'attempts' in insp).toBe(false);
+    expect(git(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/attempts/'))
+      .toContain('refs/version/attempts/publish-');
 
     // 重启：全新实例（无注入）续作 → prepared 记录 + 尝试 ref 保留 → 发布成功
     const store2 = await makeStore(holder);
@@ -212,7 +218,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     await expect(store1.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'm' }))
       .rejects.toThrow('injected: crash after CAS before save receipt');
     // CAS 已真实发生：分支尖 = 首次提交
-    const firstTip = git(repositoryDir(), 'rev-parse', ws.branch);
+    const firstTip = git(repositoryDir(), 'rev-parse', workspaceRef(ws.id));
     expect(firstTip).not.toBe(v0);
 
     // 重启：全新实例（无注入）；工作区在崩溃后继续被改写
@@ -222,7 +228,7 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     const healed = await store2.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'm' });
     expect(healed).toBe(firstTip);
     // 不二次捕获：分支历史仍是 init + 首次提交两个提交
-    expect(git(repositoryDir(), 'rev-list', '--count', ws.branch)).toBe('2');
+    expect(git(repositoryDir(), 'rev-list', '--count', workspaceRef(ws.id))).toBe('2');
     expect(git(repositoryDir(), 'show', `${healed}:a.txt`)).toBe('v1');
     // 重放稳定；消息漂移仍 typed 拒绝
     const replay = await store2.save({ workspaceId: ws.id, operationId: 'rec-save', message: 'm' });
@@ -295,7 +301,6 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
       operationId: 'op-insp-ws',
       workspaceId: ws.id,
       path: ws.path,
-      branch: ws.branch,
       base: v0,
     });
 

@@ -87,7 +87,6 @@ describe.skipIf(!gitAvailable)('SkillVersions 依据准入与补依据重提（P
 
     expect(r.kind).toBe('basis_required');
     if (r.kind !== 'basis_required') throw new Error('unreachable');
-    expect(r.candidate).toMatch(/^[0-9a-f]{40}$/);
 
     // published 未推进；事务保留 saved + 候选；发布幂等键未占用（准入先于落盘）
     expect((await svc.readPublished('alpha')).sourceVersion).toBe(before.sourceVersion);

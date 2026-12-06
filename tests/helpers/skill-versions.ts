@@ -15,7 +15,7 @@ export function makeMockSkillVersions(overrides?: Partial<SkillVersions>): Skill
       throw new Error(`dispatch skill "${name}" has no published version`);
     }),
     formatPublishedForContext: vi.fn(async () => 'No skills loaded'),
-    importSkill: vi.fn(async () => ({ kind: 'published', version: '0'.repeat(40) }) as const),
+    importSkill: vi.fn(async () => ({ kind: 'published', version: 'revision:mock' }) as const),
     // Phase 1919 Step C: 分支编辑事务（默认无事务：begin 拒绝、查询 not_found）
     beginEdit: vi.fn(async () => {
       throw new Error('mock skill versions: beginEdit not configured');

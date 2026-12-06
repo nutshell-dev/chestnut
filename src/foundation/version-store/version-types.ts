@@ -9,8 +9,8 @@
  */
 
 /**
- * 版本标识（git commit oid）。只能由 VersionStore 内部验证过的对象解析产生，
- * 调用方不得自行拼造；跨重启可持久保存并按字符串原样回传。
+ * 不透明版本标识。只能由 VersionStore 内部验证过的对象解析产生，
+ * 调用方不得自行拼造或假设其编码格式；跨重启可持久保存并按字符串原样回传。
  */
 export type VersionId = string & { readonly __brand: 'VersionId' };
 
@@ -20,12 +20,11 @@ export type VersionId = string & { readonly __brand: 'VersionId' };
  */
 export type OperationId = string;
 
-/** 分支工作区句柄。path 为绝对路径；branch 为库内持有的持久候选 ref。 */
+/** 编辑工作区句柄。path 为绝对路径；后端候选引用不进入公开数据合同。 */
 export interface EditWorkspace {
   id: string;
   base: VersionId;
   path: string;
-  branch: string;
 }
 
 export interface VersionStore {
@@ -90,14 +89,12 @@ export type OperationInspection =
       operationId: string;
       workspaceId: string;
       path: string;
-      branch: string;
       base: VersionId;
     }
   | {
       kind: 'publish';
       operationId: string;
       status: 'prepared' | 'completed';
-      attempts: readonly string[];
       result?: PublishResult;
       /** 发布依据原文；null = 旧记录（pre-1920）无持久原文，不可完整恢复（不伪造） */
       metadata: string | null;
