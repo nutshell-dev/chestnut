@@ -21,7 +21,7 @@ import { execFileSync, spawn, type ChildProcess } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { exec as defaultExec } from '../../../src/foundation/process-exec/index.js';
-import { createVersionStore, VersionStoreError } from '../../../src/foundation/snapshot/index.js';
+import { createVersionStore, VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -165,7 +165,7 @@ function controlledFs(baseDir: string, hooks: FsHooks = {}): FsControl {
 
 /* ---------- 跨进程 smoke 基础设施（esbuild 临时 bundle + spawn + IPC） ---------- */
 
-const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/foundation/snapshot/fixtures/version-open-child.ts');
+const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/foundation/version-store/fixtures/version-open-child.ts');
 
 /** 定位 pnpm 隔离布局下的 esbuild bin（tsup 的传递依赖，不新增直接依赖）。 */
 function resolveEsbuildBin(): string {

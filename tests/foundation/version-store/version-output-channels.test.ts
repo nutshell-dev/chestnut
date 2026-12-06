@@ -4,7 +4,7 @@
  * 命题：gitExec 成功数据仅取纯 stdout；注入 exec 包装把 warning 混进
  * output/stderr 而保持 r.stdout 不变，全链（create→begin→save→publish→
  * history/listPrefixes→export）必须正常；真实失败（git log 非零 / spawn 失败）
- * 语义不变；诊断经 GIT_STDERR 观察、审计失败时 fallback 留证且不覆盖 Git 结果。
+ * 语义不变；诊断经 BACKEND_DIAGNOSTIC 观察、审计失败时 fallback 留证且不覆盖 Git 结果。
  *
  * 不用 mock 固定 SHA 冒充真实 ref 更新：所有发布都走真实 Git 提交。
  */
@@ -14,11 +14,11 @@ import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { createVersionStore, VersionStoreError } from '../../../src/foundation/snapshot/index.js';
-import type { VersionId, VersionStore } from '../../../src/foundation/snapshot/index.js';
+import { createVersionStore, VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -136,8 +136,8 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
     await store.exportVersion(f.published() as VersionId, 'skills/a', dest);
     expect(fsSync.readFileSync(path.join(dest, 'SKILL.md'), 'utf8')).toBe(blobContent);
 
-    // 诊断不静默丢弃：至少一条 GIT_STDERR 事件且保留 warning 原文
-    const stderrEvents = f.events.filter((e) => e[0] === SNAPSHOT_AUDIT_EVENTS.GIT_STDERR);
+    // 诊断不静默丢弃：至少一条 BACKEND_DIAGNOSTIC 事件且保留 warning 原文
+    const stderrEvents = f.events.filter((e) => e[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC);
     expect(stderrEvents.length).toBeGreaterThan(0);
     expect(stderrEvents.some((e) => String(e[2]).includes(WARNING.trim()))).toBe(true);
   });
@@ -233,7 +233,7 @@ describe.skipIf(!gitAvailable)('version-store stdout/stderr 通道分离（phase
 
       const fallbackLines = stderrSpy.mock.calls
         .map((c) => String(c[0]))
-        .filter((s) => s.includes('snapshot_git_stderr_audit_failed'));
+        .filter((s) => s.includes('directory_version_backend_diagnostic_audit_failed'));
       expect(fallbackLines.length).toBeGreaterThan(0);
       const payload = JSON.parse(fallbackLines[0]) as { dir: string; stderr: string; error: string };
       expect(payload.dir).toBe(repositoryDir);

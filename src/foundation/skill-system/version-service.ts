@@ -5,7 +5,7 @@
  * - 本服务 own：技能名校验、迁移/baseline、固定版本物化投影、import 与分支编辑
  *   事务（begin/submit/retry/cancel/status/history）的编排、迁移状态/技能清单/
  *   事务记录持久化（stateDir）。
- * - Snapshot VersionStore own：git 分支/提交/CAS/导出/操作记录（发布结果唯一权威；
+ * - VersionStore own：git 分支/提交/CAS/导出/操作记录（发布结果唯一权威；
  *   业务事务的 saved 未决状态经稳定 publishOperationId + inspectOperation 对账重建）。
  * - edit-store own：编辑事务记录的持久化/校验（editId 由 requestId 确定性派生）。
  * - 既有 registry own：SKILL.md 元信息解析与上下文格式化（本服务固定版本后调用）。
@@ -25,7 +25,7 @@ import {
   type PublishResult,
   type VersionId,
   type VersionStore,
-} from '../snapshot/index.js';
+} from '../version-store/index.js';
 import { exec as defaultExec } from '../process-exec/index.js';
 import { parseFrontmatterFrame } from '../messaging/index.js';
 import { SkillSystem } from './registry.js';
@@ -57,7 +57,7 @@ import {
 
 /** dispatch 技能名：扁平 kebab 目录名（版本库顶层前缀，不含嵌套/命名空间段） */
 const SKILL_DIR_NAME_PATTERN = /^[a-z0-9-]+$/;
-/** publish metadata 上限与 Snapshot 对齐（basis 序列化后不得超过） */
+/** publish metadata 上限与 VersionStore 对齐（basis 序列化后不得超过） */
 const MAX_BASIS_CHARS = 16_000;
 
 /**
@@ -685,7 +685,7 @@ export class SkillVersionService implements SkillVersions {
 
   // ========================================================================
   // Phase 1919 Step C：技能分支编辑事务
-  // （业务事务记录 own 状态机；发布权威唯一 = Snapshot 操作记录，
+  // （业务事务记录 own 状态机；发布权威唯一 = VersionStore 操作记录，
   //   saved 未决经稳定 publishOperationId + inspectOperation 对账重建）
   // ========================================================================
 
@@ -914,7 +914,7 @@ export class SkillVersionService implements SkillVersions {
       return { kind: 'basis_required', editId: record.editId, candidate: record.candidate as string };
     }
 
-    // 4. 条件发布（稳定 publishOperationId 先落盘：业务状态可经 Snapshot 记录重建）
+    // 4. 条件发布（稳定 publishOperationId 先落盘：业务状态可经 VersionStore 记录重建）
     if (record.publishOperationId === null) {
       record.publishOperationId = `edit-publish-${record.editId}`;
       record.updatedAt = new Date().toISOString();
@@ -1025,7 +1025,7 @@ export class SkillVersionService implements SkillVersions {
 
   /**
    * Phase 1923 Step C：原地补依据。只更新 saved（依据不可归因、发布未决）编辑的
-   * 依据记录并派生新 publishOperationId——与旧失败尝试区分，避免 Snapshot 幂等键
+   * 依据记录并派生新 publishOperationId——与旧失败尝试区分，避免 VersionStore 幂等键
    * 输入漂移（同 operationId 不同 metadata = 调用方契约错误）。候选内容不变、
    * 不重新捕获、不覆盖旧尝试；补依据不等于自动发布，随后经 submitEdit 从已保存
    * candidate 继续。同 requestId 重放返回首次补充事实（含已发布后的重放）。
@@ -1124,7 +1124,7 @@ export class SkillVersionService implements SkillVersions {
   }
 
   /**
-   * 对账：saved + publishOperationId（busy/崩溃窗口）经稳定幂等键查询 Snapshot
+   * 对账：saved + publishOperationId（busy/崩溃窗口）经稳定幂等键查询 VersionStore
    * 操作记录，以发布权威结果重建业务状态（completed published/conflict → 迁移
    * 事务记录）；prepared/unknown 保持 saved 待重试，不误报。
    */
@@ -1159,11 +1159,11 @@ export class SkillVersionService implements SkillVersions {
   }
 
   // ========================================================================
-  // Phase 1923 Step B：技能版本提交历史（Snapshot 发布事实 × 编辑事务对账）
+  // Phase 1923 Step B：技能版本提交历史（VersionStore 发布事实 × 编辑事务对账）
   // ========================================================================
 
   /**
-   * Snapshot publish metadata 原文 → SkillBasis（1920 起持久化的均为 basis JSON）。
+   * VersionStore publish metadata 原文 → SkillBasis（1920 起持久化的均为 basis JSON）。
    * 解析失败 = 记录损坏/非本服务依据格式：loud store_error，不静默降级为缺失。
    */
   private static parseBasisMetadata(metadata: string, operationId: string): SkillBasis {
@@ -1194,7 +1194,7 @@ export class SkillVersionService implements SkillVersions {
     const entries: SkillHistoryEntry[] = [];
     const publishedOperationIds = new Set<string>();
 
-    // 事实源 1：Snapshot 已发布历史（新→旧）+ 操作记录中的依据原文。
+    // 事实源 1：VersionStore 已发布历史（新→旧）+ 操作记录中的依据原文。
     // metadata null（pre-1920 旧记录/记录丢失）→ basis null 显式缺失，不伪造。
     for (const h of await this.store.history(name)) {
       let basis: SkillBasis | null = null;
@@ -1251,7 +1251,7 @@ export class SkillVersionService implements SkillVersions {
 
   /**
    * 安装 pinning 导出：commit 缺失/损坏/子树缺席 typed 失败（fail-closed，
-   * 绝不回退 live 字节）；destination 独占性/库外约束由 Snapshot owner 强制。
+   * 绝不回退 live 字节）；destination 独占性/库外约束由 VersionStore owner 强制。
    */
   async exportSkillVersion(input: ExportSkillVersionInput): Promise<void> {
     const name = validateSkillName(input.name);

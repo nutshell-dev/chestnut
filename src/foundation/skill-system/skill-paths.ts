@@ -65,7 +65,7 @@ export const BUNDLED_SKILLS_DIR_NAME = 'skills' as const;
 /**
  * dispatch 版本库候选编辑工作区 parent 目录名（Phase 1919 Step B）。
  * owner = 本模块；位于 Motion clawspace 内（`.` 前缀：registry 不扫描、
- * 快照 ignore 由 Assembly 组合）。内容 = Snapshot VersionStore 管理的
+ * 快照 ignore 由 Assembly 组合）。内容 = VersionStore 管理的
  * git worktree，绝不当作技能目录消费。
  */
 export const DISPATCH_WORKSPACES_DIR_NAME = '.dispatch-workspaces' as const;

@@ -20,7 +20,7 @@ import {
 } from '../../../src/foundation/skill-system/index.js';
 import type { SkillVersionsOptions } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { createVersionStore } from '../../../src/foundation/snapshot/index.js';
+import { createVersionStore } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 

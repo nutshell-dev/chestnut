@@ -8,7 +8,7 @@ import type {
 } from '../../../src/foundation/process-exec/index.js';
 import type { ExecResult } from '../../../src/foundation/process-exec/types.js';
 import { execWithHandle } from '../../../src/foundation/process-exec/index.js';
-import type { PublishResult } from '../../../src/foundation/snapshot/index.js';
+import type { PublishResult } from '../../../src/foundation/version-store/index.js';
 import {
   RETENTION_RECORD_FILENAME,
   RetentionWriteError,

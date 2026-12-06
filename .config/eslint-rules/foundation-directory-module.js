@@ -29,6 +29,7 @@ const DIRECTORY_MODULES = new Map([
   ['process-manager', 'L2a.ProcessManager'],
   ['skill-system', 'L2c.SkillSystem'],
   ['snapshot', 'L2a.Snapshot'],
+  ['version-store', 'L2a.VersionStore'],
   ['stream', 'L2b.Stream'],
   ['supervision', 'L1.Supervision'],
   ['tool-protocol', 'L2b.ToolProtocol'],

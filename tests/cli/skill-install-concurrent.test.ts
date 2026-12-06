@@ -22,7 +22,7 @@ import { skillInstallUserCommand, skillInstallClawCommand } from '../../src/cli/
 import { SkillSystem, SkillInstallationError, createSkillVersions } from '../../src/foundation/skill-system/index.js';
 import { SKILL_PUBLISH_MARKER, SKILL_COMMIT_PROOF } from '../../src/foundation/skill-system/skill-paths.js';
 import { CliError } from '../../src/cli/errors.js';
-import { VersionStoreError } from '../../src/foundation/snapshot/index.js';
+import { VersionStoreError } from '../../src/foundation/version-store/index.js';
 import {
   decodeProcessRef,
   inspectProcessRef,
