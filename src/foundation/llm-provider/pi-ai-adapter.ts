@@ -67,6 +67,7 @@ import {
   type SuccessContextSignal,
 } from './pi-ai-errors.js';
 import { LLM_PROVIDER_AUDIT_EVENTS } from './audit-events.js';
+import { createRequestEvidence, type RequestEvidence } from './response-evidence.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
   emitInputMeasurement,
@@ -235,21 +236,46 @@ export class PiAiAdapter implements ProviderAdapter {
   }
 
   private async callOnce(options: LLMCallOptions, maxTokensOverride: number | undefined): Promise<LLMResponse> {
-    let finalMessage: PiAi.AssistantMessage | undefined;
-    for await (const event of this.runEvents('call', options, maxTokensOverride)) {
-      if (event.type === 'done') {
-        finalMessage = event.message;
+    let evidence!: RequestEvidence;
+    let outcome: 'completed' | 'failed' = 'failed';
+    let failure: unknown;
+    try {
+      let finalMessage: PiAi.AssistantMessage | undefined;
+      for await (const event of this.runEvents('call', options, maxTokensOverride, value => { evidence = value; })) {
+        if (event.type === 'done') {
+          finalMessage = event.message;
+        }
       }
+      if (!finalMessage) {
+        evidence.record('adapter', 'final_missing', { reason: 'sdk_stream_ended_without_done' });
+        throw new LLMEmptyResponseError(this.name);
+      }
+      // context overflow 先于空响应检查：output=0 的 provider 截断必须进 reactive trim
+      try {
+        await this.guardSuccessfulContext(finalMessage, options, maxTokensOverride);
+      } catch (error) {
+        evidence.record('adapter', 'guard_failed', { error });
+        throw error;
+      }
+      if (finalMessage.content.length === 0) {
+        evidence.record('adapter', 'empty_content', { stopReason: finalMessage.stopReason });
+        throw new LLMEmptyResponseError(this.name);
+      }
+      const response = assistantMessageToLLMResponse(finalMessage);
+      evidence.record('adapter', 'call_result', response);
+      outcome = 'completed';
+      return response;
+    } catch (error) {
+      failure = error;
+      evidence.record('adapter', 'call_failed', { error });
+      throw error;
+    } finally {
+      evidence.finishRequest({
+        outcome,
+        path: outcome === 'completed' ? 'call_returned' : 'call_threw',
+        ...(failure !== undefined ? { error: failure } : {}),
+      });
     }
-    if (!finalMessage) {
-      throw new LLMEmptyResponseError(this.name);
-    }
-    // context overflow 先于空响应检查：output=0 的 provider 截断必须进 reactive trim
-    await this.guardSuccessfulContext(finalMessage, options, maxTokensOverride);
-    if (finalMessage.content.length === 0) {
-      throw new LLMEmptyResponseError(this.name);
-    }
-    return assistantMessageToLLMResponse(finalMessage);
   }
 
   /** silent overflow：只写 audit observation；调用方随后抛 typed error。 */
@@ -271,17 +297,43 @@ export class PiAiAdapter implements ProviderAdapter {
     maxTokensOverride: number | undefined,
     markYielded: () => void,
   ): AsyncIterableIterator<ProviderStreamChunk> {
+    let evidence!: RequestEvidence;
     const state = createEventTranslationState();
-    for await (const event of this.runEvents('stream', options, maxTokensOverride)) {
-      if (event.type === 'done') {
-        await this.guardSuccessfulContext(event.message, options, maxTokensOverride);
+    let outcome: 'completed' | 'failed' | 'consumer_closed' = 'consumer_closed';
+    let failure: unknown;
+    try {
+      for await (const event of this.runEvents('stream', options, maxTokensOverride, value => { evidence = value; })) {
+        if (event.type === 'done') {
+          await this.guardSuccessfulContext(event.message, options, maxTokensOverride);
+        }
+        const chunks = translatePiAiEvent(event, state);
+        evidence.record('adapter', 'translation', {
+          eventType: event.type,
+          translated: chunks !== undefined,
+          outputCount: chunks?.length ?? 0,
+        });
+        if (!chunks) continue; // error 事件已由 runEvents 抛错
+        for (const chunk of chunks) {
+          evidence.record('adapter', 'chunk', { chunk });
+          markYielded();
+          yield chunk;
+        }
       }
-      const chunks = translatePiAiEvent(event, state);
-      if (!chunks) continue; // error 事件已由 runEvents 抛错
-      for (const chunk of chunks) {
-        markYielded();
-        yield chunk;
+      outcome = 'completed';
+    } catch (error) {
+      failure = error;
+      outcome = 'failed';
+      evidence.record('adapter', 'stream_failed', { error });
+      throw error;
+    } finally {
+      if (outcome === 'consumer_closed') {
+        evidence.record('lifecycle', 'consumer_closed', { path: 'consumer_return' });
       }
+      evidence.finishRequest({
+        outcome,
+        path: outcome === 'completed' ? 'sdk_stream_finished' : outcome === 'failed' ? 'stream_threw' : 'consumer_return',
+        ...(failure !== undefined ? { error: failure } : {}),
+      });
     }
   }
 
@@ -300,160 +352,226 @@ export class PiAiAdapter implements ProviderAdapter {
     mode: 'call' | 'stream',
     options: LLMCallOptions,
     maxTokensOverride: number | undefined,
+    onEvidence?: (evidence: RequestEvidence) => void,
   ): AsyncGenerator<PiAi.AssistantMessageEvent> {
-    const { models, model } = await this.endpoint();
-    const context = buildPiAiContext(options.callDefaults === undefined ? this.config : {
-      ...this.config,
-      dropThinkingBlocks: options.callDefaults.dropThinkingBlocks,
-    }, options, model);
-    const inputBudget = await this.inputBudgetEvidence(
-      undefined,
-      maxTokensOverride ?? options.maxTokens,
-      options.temperature,
-      options.callDefaults,
-    );
     const requestId = newUuid();
+    const evidence = createRequestEvidence(this.config.auditLog, {
+      requestId,
+      provider: this.name,
+      model: this.model,
+      api: this.config.apiFormat ?? 'unknown',
+    });
+    onEvidence?.(evidence);
+    const timeout = options.timeoutMs ?? options.callDefaults?.timeoutMs ?? this.config.timeoutMs;
+    evidence.record('lifecycle', 'begin', {
+      mode,
+      configuredModel: this.model,
+      configuredApi: this.config.apiFormat ?? 'unknown',
+      timeoutMs: timeout,
+      transport: evidence.facts().transport,
+    });
+
     let measuredInputTokens: number | undefined;
     let measurement: InputMeasurement | undefined;
     let descriptorRevision: string | undefined;
     let inputHash: string | undefined;
     let artifactRef: InputArtifactRef = unavailableInputArtifact(requestId, 'artifact_projection_unavailable');
     let inputSource: 'unlinked' | 'artifact' = 'unlinked';
-    try {
-      const meter = await this.prepareInputMeter({
-        maxTokens: maxTokensOverride ?? options.maxTokens,
-        temperature: options.temperature,
-        callDefaults: options.callDefaults,
-      });
-      descriptorRevision = meter.descriptor.revision;
-      inputHash = inputProjectionHash(context);
-      measurement = meter.measure(options);
-      measuredInputTokens = measurement.kind === 'estimated' ? measurement.tokens : undefined;
-      artifactRef = await captureInputArtifact(this.options?.inputArtifactOwner, {
-        requestId,
-        provider: this.name,
-        model: model.id,
-        input: context,
-        ...(options.inputArtifactPolicy !== undefined ? { policy: options.inputArtifactPolicy } : {}),
-      });
-      inputSource = artifactRef.status === 'available' ? 'artifact' : 'unlinked';
-      emitInputMeasurement(options.onInputMeasurement, {
-        kind: 'prepared',
-        requestId,
-        provider: this.name,
-        model: model.id,
-        descriptor: meter.descriptor,
-        measurement,
-        ...(inputHash !== undefined ? { inputHash } : {}),
-        inputSource,
-        artifactRef,
-      });
-    } catch (error) {
-      // silent: retained as unavailable measurement on the eventual SDK terminal.
-      // Meter setup is not an SDK terminal. Defer its fact to the SDK result so a
-      // later done/error produces exactly one terminal observation for this request.
-      measurement = {
-        kind: 'unavailable',
-        reason: error instanceof Error ? error.message : 'input_meter_failed',
-      };
-    }
-    const timeout = options.timeoutMs ?? options.callDefaults?.timeoutMs ?? this.config.timeoutMs;
-    const capture: HttpErrorCapture = {};
+    let model: PiAi.Model<PiAi.Api> | undefined;
+    let models: PiAi.Models | undefined;
+    let context: PiAi.Context | undefined;
+    let inputBudget: InputBudgetEvidence | undefined;
+    let sdkStarted = false;
     let terminalObserved = false;
     let failureObserved = false;
-    // Google 退化族：pi-ai 适配器拒绝注入 fetch（G1）——不注入，错误面走文本判定
-    const googleFamily = isGoogleFamilyApi(model.api);
-    const [abortHandle, cleanup] = withCombinedAbortSignal(options.signal, timeout);
+    const capture: HttpErrorCapture = {};
 
     try {
-      const requestApiKey = await this.requestApiKey();
-      const stream = models.streamSimple(model, context, {
-        signal: abortHandle.signal,
-        apiKey: requestApiKey,
-        ...(googleFamily ? {} : { fetch: createCapturingFetch(capture) }),
-        ...(this.config.extraHeaders && { headers: this.config.extraHeaders }),
-        ...buildEffectiveCallOptions(this.config, options, maxTokensOverride),
-      });
+      try {
+        const endpoint = await this.endpoint();
+        model = endpoint.model;
+        models = endpoint.models;
+        evidence.record('lifecycle', 'identity_resolved', {
+          wireModel: model.id,
+          wireApi: model.api,
+          fromCatalog: endpoint.fromCatalog,
+        });
+        context = buildPiAiContext(options.callDefaults === undefined ? this.config : {
+          ...this.config,
+          dropThinkingBlocks: options.callDefaults.dropThinkingBlocks,
+        }, options, model);
+        inputBudget = await this.inputBudgetEvidence(
+          undefined,
+          maxTokensOverride ?? options.maxTokens,
+          options.temperature,
+          options.callDefaults,
+        );
+      } catch (error) {
+        evidence.record('lifecycle', 'prepare_failed', { stage: 'endpoint_or_context', error });
+        throw error;
+      }
 
-      let firstEventPending = mode === 'stream';
-      for await (const event of stream) {
-        // Phase 1941 (D1)：stream 首个内容/终止事件到达 → 内部总时长 timer 职责
-        // 终止；此后不得再作为流式总时长触发 abort。'start' 仅表示响应头到达，
-        // 不算 provider 产出。
-        if (firstEventPending && event.type !== 'start') {
-          firstEventPending = false;
-          abortHandle.clearInternalTimeout();
+      if (model === undefined || models === undefined || context === undefined) {
+        // Unreachable: the endpoint/context block above either assigns all three or rethrows.
+        throw new Error('LLM request preparation did not produce an endpoint/context');
+      }
+
+      try {
+        const meter = await this.prepareInputMeter({
+          maxTokens: maxTokensOverride ?? options.maxTokens,
+          temperature: options.temperature,
+          callDefaults: options.callDefaults,
+        });
+        descriptorRevision = meter.descriptor.revision;
+        inputHash = inputProjectionHash(context);
+        measurement = meter.measure(options);
+        measuredInputTokens = measurement.kind === 'estimated' ? measurement.tokens : undefined;
+        artifactRef = await captureInputArtifact(this.options?.inputArtifactOwner, {
+          requestId,
+          provider: this.name,
+          model: model.id,
+          input: context,
+          ...(options.inputArtifactPolicy !== undefined ? { policy: options.inputArtifactPolicy } : {}),
+        });
+        inputSource = artifactRef.status === 'available' ? 'artifact' : 'unlinked';
+        emitInputMeasurement(options.onInputMeasurement, {
+          kind: 'prepared',
+          requestId,
+          provider: this.name,
+          model: model.id,
+          descriptor: meter.descriptor,
+          measurement,
+          ...(inputHash !== undefined ? { inputHash } : {}),
+          inputSource,
+          artifactRef,
+        });
+      } catch (error) {
+        // silent: meter setup is not an SDK terminal; the request keeps going with
+        // unavailable measurement while the failure is retained as explicit evidence.
+        evidence.record('lifecycle', 'prepare_failed', { stage: 'measurement', error });
+        measurement = {
+          kind: 'unavailable',
+          reason: error instanceof Error ? error.message : 'input_meter_failed',
+        };
+      }
+
+      const resolvedModel = model;
+      const resolvedModels = models;
+      const resolvedContext = context;
+
+      // Google 退化族：pi-ai 适配器拒绝注入 fetch（G1）——不注入，错误面走文本判定
+      const googleFamily = isGoogleFamilyApi(resolvedModel.api);
+      const [abortHandle, cleanupFn] = withCombinedAbortSignal(options.signal, timeout);
+
+      try {
+        const requestApiKey = await this.requestApiKey();
+        evidence.setSecret(requestApiKey);
+        const stream = resolvedModels.streamSimple(resolvedModel, resolvedContext, {
+          signal: abortHandle.signal,
+          apiKey: requestApiKey,
+          ...(googleFamily ? {} : { fetch: createCapturingFetch(capture) }),
+          ...(this.config.extraHeaders && { headers: this.config.extraHeaders }),
+          ...buildEffectiveCallOptions(this.config, options, maxTokensOverride),
+        });
+        sdkStarted = true;
+        evidence.noteSdkStarted();
+
+        let firstEventPending = mode === 'stream';
+        for await (const event of stream) {
+          // Record the raw SDK event before any interpretation, await or error classification.
+          evidence.record('sdk', event.type, event);
+          if (event.type === 'done') evidence.noteSdkTerminal();
+          // Phase 1941 (D1)：stream 首个内容/终止事件到达 → 内部总时长 timer 职责
+          // 终止；此后不得再作为流式总时长触发 abort。'start' 仅表示响应头到达，
+          // 不算 provider 产出。
+          if (firstEventPending && event.type !== 'start') {
+            firstEventPending = false;
+            abortHandle.clearInternalTimeout();
+          }
+          if (event.type === 'error') {
+            evidence.record('lifecycle', 'sdk_error', { error: event.error, capture });
+            throw await this.constructStreamError(event, capture, options.signal, timeout, inputBudget);
+          }
+          if (event.type === 'done' && !terminalObserved) {
+            terminalObserved = true;
+            const usage = rawMeasurementUsage(event.message.usage);
+            const { effectiveInputTokens, invalidFields } = normalizeProviderUsageForMeasurement(usage);
+            emitInputMeasurement(options.onInputMeasurement, {
+              kind: 'completed',
+              requestId,
+              provider: this.name,
+              model: resolvedModel.id,
+              ...(descriptorRevision !== undefined ? { descriptorRevision } : {}),
+              ...(inputHash !== undefined ? { inputHash } : {}),
+              inputSource,
+              artifactRef,
+              ...(measurement !== undefined ? { measurement } : {}),
+              ...(usage !== undefined ? { usage } : {}),
+              ...(effectiveInputTokens !== undefined ? {
+                effectiveInputTokens,
+                normalizedUsageInputTokens: effectiveInputTokens,
+              } : {}),
+              ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
+              ...(effectiveInputTokens !== undefined && measuredInputTokens !== undefined
+                ? { deltaTokens: effectiveInputTokens - measuredInputTokens } : {}),
+              reconciliation: usage === undefined || invalidFields.length > 0
+                ? 'no_usage'
+                : measuredInputTokens === undefined
+                  ? 'unavailable'
+                  : effectiveInputTokens === measuredInputTokens ? 'matched' : 'mismatch',
+              ...(invalidFields.length > 0 ? { reason: `invalid_usage:${invalidFields.join(',')}` } : {}),
+            });
+          }
+          yield event;
         }
-        if (event.type === 'error') {
-          throw await this.constructStreamError(event, capture, options.signal, timeout, inputBudget);
-        }
-        if (event.type === 'done' && !terminalObserved) {
-          terminalObserved = true;
-          const usage = rawMeasurementUsage(event.message.usage);
-          const { effectiveInputTokens, invalidFields } = normalizeProviderUsageForMeasurement(usage);
+      } catch (err) {
+        if (!failureObserved && !terminalObserved) {
+          failureObserved = true;
           emitInputMeasurement(options.onInputMeasurement, {
-            kind: 'completed',
+            kind: 'failed',
             requestId,
             provider: this.name,
-            model: model.id,
+            model: resolvedModel.id,
+            reason: formatErr(err),
             ...(descriptorRevision !== undefined ? { descriptorRevision } : {}),
             ...(inputHash !== undefined ? { inputHash } : {}),
             inputSource,
             artifactRef,
             ...(measurement !== undefined ? { measurement } : {}),
-            ...(usage !== undefined ? { usage } : {}),
-            ...(effectiveInputTokens !== undefined ? {
-              effectiveInputTokens,
-              normalizedUsageInputTokens: effectiveInputTokens,
-            } : {}),
             ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
-            ...(effectiveInputTokens !== undefined && measuredInputTokens !== undefined
-              ? { deltaTokens: effectiveInputTokens - measuredInputTokens } : {}),
-            reconciliation: usage === undefined || invalidFields.length > 0
-              ? 'no_usage'
-              : measuredInputTokens === undefined
-                ? 'unavailable'
-                : effectiveInputTokens === measuredInputTokens ? 'matched' : 'mismatch',
-            ...(invalidFields.length > 0 ? { reason: `invalid_usage:${invalidFields.join(',')}` } : {}),
           });
         }
-        yield event;
+        evidence.record('lifecycle', 'thrown_error', { error: err, capture, sdkStarted });
+        throw await this.constructThrownError(err, capture, options.signal, timeout, inputBudget);
+      } finally {
+        if (!terminalObserved && !failureObserved) {
+          emitInputMeasurement(options.onInputMeasurement, {
+            kind: 'failed',
+            requestId,
+            provider: this.name,
+            model: resolvedModel.id,
+            reason: 'stream_ended_without_done',
+            ...(descriptorRevision !== undefined ? { descriptorRevision } : {}),
+            ...(inputHash !== undefined ? { inputHash } : {}),
+            inputSource,
+            artifactRef,
+            ...(measurement !== undefined ? { measurement } : {}),
+            ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
+          });
+        }
+        cleanupFn();
       }
-    } catch (err) {
-      if (!failureObserved && !terminalObserved) {
-        failureObserved = true;
-        emitInputMeasurement(options.onInputMeasurement, {
-          kind: 'failed',
-          requestId,
-          provider: this.name,
-          model: model.id,
-          reason: formatErr(err),
-          ...(descriptorRevision !== undefined ? { descriptorRevision } : {}),
-          ...(inputHash !== undefined ? { inputHash } : {}),
-          inputSource,
-          artifactRef,
-          ...(measurement !== undefined ? { measurement } : {}),
-          ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
-        });
-      }
-      throw await this.constructThrownError(err, capture, options.signal, timeout, inputBudget);
     } finally {
-      if (!terminalObserved && !failureObserved) {
-        emitInputMeasurement(options.onInputMeasurement, {
-          kind: 'failed',
-          requestId,
-          provider: this.name,
-          model: model.id,
-          reason: 'stream_ended_without_done',
-          ...(descriptorRevision !== undefined ? { descriptorRevision } : {}),
-          ...(inputHash !== undefined ? { inputHash } : {}),
-          inputSource,
-          artifactRef,
-          ...(measurement !== undefined ? { measurement } : {}),
-          ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
-        });
-      }
-      cleanup();
+      const facts = evidence.facts();
+      evidence.record('lifecycle', 'sdk_closed', {
+        sdkStarted,
+        sdkTerminal: terminalObserved,
+        sdkFailure: failureObserved,
+        events: facts.events,
+        transport: facts.transport,
+        wireModel: model?.id ?? 'unresolved',
+        wireApi: model?.api ?? 'unresolved',
+      });
     }
   }
 

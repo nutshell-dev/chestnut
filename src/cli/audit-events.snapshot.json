@@ -160,6 +160,61 @@
             "required": true
           }
         ]
+      },
+      {
+        "type": "llm_response_evidence",
+        "cols": [
+          {
+            "name": "schema",
+            "type": "number",
+            "required": true
+          },
+          {
+            "name": "request",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "provider",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "model",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "api",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "evidence_seq",
+            "type": "number",
+            "required": true
+          },
+          {
+            "name": "layer",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "kind",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "payload_encoding",
+            "type": "string",
+            "required": true
+          },
+          {
+            "name": "payload",
+            "type": "string",
+            "required": true
+          }
+        ]
       }
     ],
     "cli_audit-events": [

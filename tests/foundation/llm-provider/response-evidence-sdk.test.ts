@@ -1,0 +1,366 @@
+/**
+ * Phase 2321 Step B: real pi-ai SDK over synthetic HTTP, real AuditWriter and
+ * real disk read-back. The assertions compare SDK terminal facts, Chestnut
+ * adapter translation facts and the on-disk evidence rows; no parsed-object-only
+ * shortcut is used for the raw rows.
+ */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import { createAuditWriter } from '../../../src/foundation/audit/factory.js';
+import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { LLMError, LLMEmptyResponseError, LLMNetworkError, LLMAuthError } from '../../../src/foundation/llm-provider/errors.js';
+import { createTrackedTempDirSync } from '../../utils/temp.js';
+
+const END_ONLY_TEXT = 'only the terminal event carries this text';
+const DELTA_TEXT = 'normal delta text';
+const SECOND_TEXT = 'second concurrent response';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+interface Harness {
+  dir: string;
+  fs: NodeFileSystem;
+  writer: ReturnType<typeof createAuditWriter>;
+  create: ReturnType<typeof createProviderInputFactory>['create'];
+}
+
+function harness(sink?: { write(event: string, ...details: string[]): void }): Harness {
+  const dir = createTrackedTempDirSync('chestnut-phase2321-b-');
+  const fs = new NodeFileSystem({ baseDir: dir });
+  const writer = createAuditWriter(fs, 'audit.tsv');
+  const factory = createProviderInputFactory({}, { auditLog: sink ?? writer });
+  return { dir, fs, writer, create: factory.create };
+}
+
+function providerFor(factory: Harness['create'], baseUrl = 'https://sdk.test/v1', apiKey = 'sk-test-key') {
+  return factory({
+    model: 'probe-model',
+    protocol: 'openai-responses',
+    baseUrl,
+    authentication: { kind: 'api_key', value: apiKey },
+  }).provider;
+}
+
+function sse(frames: unknown[]): Response {
+  const wire = frames.map(frame => `event: ${(frame as { type: string }).type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+  return new Response(wire, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+}
+
+function outputItem(text: string): Record<string, unknown> {
+  return {
+    type: 'message',
+    id: 'msg_1',
+    role: 'assistant',
+    status: 'completed',
+    content: [{ type: 'output_text', text, annotations: [] }],
+  };
+}
+
+function framesEndOnly(text: string): unknown[] {
+  const item = outputItem(text);
+  return [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 7454, output_tokens: 4, total_tokens: 7458 } } },
+  ];
+}
+
+function framesDelta(text: string): unknown[] {
+  const item = outputItem(text);
+  return [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.output_item.added', output_index: 0, item: { ...item, content: [], status: 'in_progress' } },
+    { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta: text },
+    { type: 'response.output_item.done', output_index: 0, item },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } },
+  ];
+}
+
+function framesEmpty(): unknown[] {
+  return [
+    { type: 'response.created', response: { id: 'r_1' } },
+    { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [], usage: { input_tokens: 7454, output_tokens: 4, total_tokens: 7458 } } },
+  ];
+}
+
+async function readRows(fs: NodeFileSystem): Promise<AuditRecord[]> {
+  const reader = createAuditReader(fs, 'audit.tsv');
+  const rows: AuditRecord[] = [];
+  try {
+    for await (const row of reader.read()) rows.push(row);
+  } finally {
+    reader.close();
+  }
+  return rows;
+}
+
+function col(row: AuditRecord, name: string): string | undefined {
+  return row.cols.find(value => value.startsWith(`${name}=`))?.slice(name.length + 1);
+}
+
+function requestOf(row: AuditRecord): string {
+  return col(row, 'request') ?? '';
+}
+
+function payloadOf(row: AuditRecord): Record<string, unknown> {
+  const raw = col(row, 'payload');
+  expect(raw).toBeDefined();
+  const parsed = JSON.parse(raw!) as { $encoding: string; value: Record<string, unknown> };
+  expect(parsed.$encoding).toBe('tagged-json-v1');
+  return parsed.value;
+}
+
+function rowsByRequest(rows: AuditRecord[]): Map<string, AuditRecord[]> {
+  const grouped = new Map<string, AuditRecord[]>();
+  for (const row of rows) {
+    const request = requestOf(row);
+    const existing = grouped.get(request) ?? [];
+    existing.push(row);
+    grouped.set(request, existing);
+  }
+  return grouped;
+}
+
+function findKind(rows: AuditRecord[], kind: string): AuditRecord | undefined {
+  return rows.find(row => col(row, 'kind') === kind);
+}
+
+function textOfSdkDone(row: AuditRecord): string {
+  const value = payloadOf(row);
+  const message = value.message as { content?: Array<{ text?: string }> } | undefined;
+  return (message?.content ?? []).map(block => block.text ?? '').join('');
+}
+
+async function collect(provider: { stream: (options: object) => AsyncIterableIterator<unknown> }) {
+  const chunks: Array<Record<string, unknown>> = [];
+  for await (const chunk of provider.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+    chunks.push(chunk as Record<string, unknown>);
+  }
+  return chunks;
+}
+
+describe('Phase 2321 B — real SDK response evidence on disk', () => {
+  it('R01: an empty Responses terminal is retained as SDK content=[] while the adapter still fails empty', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(framesEmpty())));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    await expect(provider.call({ messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toBeInstanceOf(LLMEmptyResponseError);
+
+    const rows = await readRows(h.fs);
+    const groups = rowsByRequest(rows);
+    expect(groups.size).toBe(1);
+    const requestRows = [...groups.values()][0]!;
+    const done = findKind(requestRows, 'done')!;
+    expect(done).toBeDefined();
+    expect(textOfSdkDone(done)).toBe('');
+    expect(col(done, 'layer')).toBe('sdk');
+    const empty = findKind(requestRows, 'empty_content')!;
+    expect(empty).toBeDefined();
+    const close = findKind(requestRows, 'request_closed')!;
+    expect(payloadOf(close)).toMatchObject({ outcome: 'failed', sdkTerminal: true, events: expect.any(Number) });
+    expect((payloadOf(close).error as Record<string, unknown>).name).toBe('LLMEmptyResponseError');
+  });
+
+  it('R02: terminal-only text is fully on disk in the SDK event, while adapter emits no text_delta', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(framesEndOnly(END_ONLY_TEXT))));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const chunks = await collect(provider);
+    expect(chunks.some(chunk => chunk.type === 'text_delta')).toBe(false);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const done = findKind(requestRows, 'done')!;
+    expect(textOfSdkDone(done)).toBe(END_ONLY_TEXT);
+    const textEnd = requestRows.find(row => col(row, 'layer') === 'sdk' && col(row, 'kind') === 'text_end');
+    expect(textEnd).toBeDefined();
+    expect(JSON.stringify(payloadOf(textEnd!))).toContain(END_ONLY_TEXT);
+    const translations = requestRows.filter(row => col(row, 'kind') === 'translation');
+    expect(translations.some(row => payloadOf(row).eventType === 'text_end' && payloadOf(row).outputCount === 0)).toBe(true);
+    const chunkRows = requestRows.filter(row => col(row, 'kind') === 'chunk');
+    expect(chunkRows.some(row => (payloadOf(row).chunk as Record<string, unknown>).type === 'text_delta')).toBe(false);
+    const close = findKind(requestRows, 'request_closed')!;
+    expect(payloadOf(close)).toMatchObject({ outcome: 'completed', path: 'sdk_stream_finished', sdkTerminal: true });
+  });
+
+  it('R03: normal delta is delivered unchanged and every SDK event plus translation is retained', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(framesDelta(DELTA_TEXT))));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const chunks = await collect(provider);
+    expect(chunks).toContainEqual({ type: 'text_delta', delta: DELTA_TEXT });
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const sdkKinds = requestRows.filter(row => col(row, 'layer') === 'sdk').map(row => col(row, 'kind'));
+    expect(sdkKinds).toEqual(['start', 'text_start', 'text_delta', 'text_end', 'done']);
+    const translations = requestRows.filter(row => col(row, 'kind') === 'translation');
+    expect(translations.some(row => payloadOf(row).eventType === 'text_delta' && payloadOf(row).outputCount === 1)).toBe(true);
+    const chunkRow = requestRows.find(row => col(row, 'kind') === 'chunk' && (payloadOf(row).chunk as Record<string, unknown>).type === 'text_delta')!;
+    expect(payloadOf(chunkRow).chunk).toEqual({ type: 'text_delta', delta: DELTA_TEXT });
+    const close = findKind(requestRows, 'request_closed')!;
+    expect(payloadOf(close)).toMatchObject({ outcome: 'completed', sdkTerminal: true });
+  });
+
+  it('R10: two concurrent requests each own an isolated request id and sentinel', async () => {
+    const entered: string[] = [];
+    const gates = new Map<string, () => void>();
+    vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      const name = url.includes('one.test') ? 'one' : 'two';
+      entered.push(name);
+      await new Promise<void>(resolve => { gates.set(name, resolve); });
+      return sse(framesEndOnly(name === 'one' ? END_ONLY_TEXT : SECOND_TEXT));
+    }));
+    const h = harness();
+    const first = providerFor(h.create, 'https://one.test/v1');
+    const second = providerFor(h.create, 'https://two.test/v1');
+
+    const firstTask = collect(first);
+    const secondTask = collect(second);
+    await vi.waitFor(() => expect(entered).toHaveLength(2));
+    gates.get('two')?.();
+    gates.get('one')?.();
+
+    await Promise.all([firstTask, secondTask]);
+    const rows = await readRows(h.fs);
+    const groups = rowsByRequest(rows);
+    expect(groups.size).toBe(2);
+    const serialized = [...groups.entries()].map(([request, requestRows]) => ({
+      request,
+      text: textOfSdkDone(findKind(requestRows, 'done')!),
+      close: payloadOf(findKind(requestRows, 'request_closed')!),
+    }));
+    expect(serialized.map(entry => entry.text).sort()).toEqual([END_ONLY_TEXT, SECOND_TEXT].sort());
+    expect(serialized.every(entry => entry.close.outcome === 'completed')).toBe(true);
+    expect(new Set(serialized.map(entry => entry.request)).size).toBe(2);
+  });
+
+  it('R10: output-budget retry creates a new request id instead of reusing evidence', async () => {
+    const budgetMessage = 'maximum context length is 8192 tokens. requested 9000 tokens (8000 in the messages, 1000 in the completion)';
+    vi.stubGlobal('fetch', vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify({ error: { message: budgetMessage } }), {
+        status: 400,
+        headers: { 'content-type': 'application/json' },
+      }))
+      .mockResolvedValueOnce(sse(framesDelta('retry succeeded'))));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const response = await provider.call({ messages: [{ role: 'user', content: 'hi' }], maxTokens: 9000 });
+    expect(response.content).toEqual([{ type: 'text', text: 'retry succeeded' }]);
+
+    const rows = await readRows(h.fs);
+    const groups = rowsByRequest(rows);
+    expect(groups.size).toBe(2);
+    const closed = [...groups.values()].map(requestRows => payloadOf(findKind(requestRows, 'request_closed')!));
+    expect(closed.map(value => value.outcome).sort()).toEqual(['completed', 'failed']);
+    expect(new Set([...groups.keys()]).size).toBe(2);
+  });
+
+  it('R06: consumer return after the first chunk records consumer_closed without claiming SDK completion', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(framesDelta(DELTA_TEXT))));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const iterator = provider.stream({ messages: [{ role: 'user', content: 'hi' }] });
+    const first = await iterator.next();
+    expect(first.done).toBe(false);
+    await iterator.return?.(undefined);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const consumer = findKind(requestRows, 'consumer_closed')!;
+    expect(consumer).toBeDefined();
+    expect(payloadOf(consumer).path).toBe('consumer_return');
+    const close = findKind(requestRows, 'request_closed')!;
+    expect(payloadOf(close)).toMatchObject({ outcome: 'consumer_closed', path: 'consumer_return', sdkTerminal: false });
+    expect(requestRows.some(row => col(row, 'kind') === 'done')).toBe(false);
+  });
+
+  it('R05: 401 keeps the original capture status/body and the final typed error unchanged', async () => {
+    const body = JSON.stringify({ error: { message: 'invalid api key' } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(body, {
+      status: 401,
+      headers: { 'content-type': 'application/json' },
+    })));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    await expect(provider.call({ messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toBeInstanceOf(LLMAuthError);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const errorRow = requestRows.find(row => {
+      const kind = col(row, 'kind');
+      return kind === 'sdk_error' || kind === 'thrown_error';
+    })!;
+    expect(errorRow).toBeDefined();
+    const value = payloadOf(errorRow);
+    const capture = (value.capture ?? (value.event as Record<string, unknown> | undefined)) as Record<string, unknown> | undefined;
+    expect(JSON.stringify(capture)).toContain('401');
+    expect(findKind(requestRows, 'request_closed')).toBeDefined();
+  });
+
+  it('R05: fetch throw keeps the original cause and does not leak the resolved credential', async () => {
+    const secret = 'sk-live-super-secret';
+    const cause = new Error('dns lookup failed');
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error(`upstream rejected ${secret}`, { cause })));
+    const h = harness();
+    const provider = providerFor(h.create, 'https://sdk.test/v1', secret);
+
+    await expect(provider.call({ messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toBeInstanceOf(LLMNetworkError);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const thrown = findKind(requestRows, 'thrown_error')!;
+    const raw = col(thrown, 'payload')!;
+    expect(raw).not.toContain(secret);
+    expect(raw).toContain('credential-exclusion-v1');
+    const value = payloadOf(thrown);
+    const error = value.error as Record<string, unknown>;
+    expect(JSON.stringify(error.cause)).toContain('dns lookup failed');
+  });
+
+  it('R12: a throwing sink cannot change a successful provider result and keeps the pending row on stderr', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const h = harness({ write(): void { throw new Error('sink exploded'); } });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(framesDelta('provider still succeeded'))));
+    const provider = providerFor(h.create);
+
+    const response = await provider.call({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(response.content).toEqual([{ type: 'text', text: 'provider still succeeded' }]);
+
+    const written = stderr.mock.calls.map(call => String(call[0])).join('');
+    expect(written).toContain('sink exploded');
+    expect(written).toContain('[pending-row]');
+  });
+
+  it('R02 guard: an SDK throw before any event still records not-started lifecycle evidence', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('connect ECONNREFUSED')));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    await expect(provider.call({ messages: [{ role: 'user', content: 'hi' }] }))
+      .rejects.toBeInstanceOf(LLMError);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const begin = findKind(requestRows, 'begin')!;
+    expect(payloadOf(begin).mode).toBe('call');
+    const close = findKind(requestRows, 'request_closed')!;
+    expect(payloadOf(close)).toMatchObject({ outcome: 'failed', sdkTerminal: false });
+  });
+});
