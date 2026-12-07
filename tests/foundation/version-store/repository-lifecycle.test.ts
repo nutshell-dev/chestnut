@@ -4,6 +4,7 @@ import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import {
@@ -66,10 +67,12 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
   async function open(
     openMode: 'existing' | 'create-if-absent' = 'create-if-absent',
     fs: FileSystem = repoFs(),
+    execute: typeof realExec = realExec,
+    audit: AuditLog = makeAudit().audit,
   ): Promise<VersionStore> {
     return createGitVersionStore({
-      repositoryDir, workspaceParent, fs, audit: makeAudit().audit, openMode,
-    }, realExec);
+      repositoryDir, workspaceParent, fs, audit, openMode,
+    }, execute);
   }
 
   it('existing + absent fails with repository_absent and creates no root, descriptor, lock or Git files', async () => {
@@ -105,6 +108,126 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     }, realExec).catch((e: unknown) => e);
     expect(unknownError).toMatchObject({ kind: 'repository_incompatible' });
     expect(treeFact(unknownDir)).toBe(unknownBefore);
+  });
+
+  for (const openMode of ['existing', 'create-if-absent'] as const) {
+    for (const fault of [
+      'missing-backend', 'missing-published', 'published-is-blob', 'wrong-HEAD',
+      'broken-config', 'git-EIO', 'git-signal',
+    ] as const) {
+      it(`ready ${fault} is rejected with zero writes in ${openMode} mode`, async () => {
+        fsSync.mkdirSync(repositoryDir, { recursive: true });
+        await open();
+        const published = git(repositoryDir, 'rev-parse', 'refs/version/published');
+        const preservePublished = (): void => {
+          git(repositoryDir, 'update-ref', 'refs/version/published-backup', published);
+        };
+        switch (fault) {
+          case 'missing-backend':
+            fsSync.renameSync(path.join(repositoryDir, '.git'), path.join(tmpDir, 'git-backend-backup'));
+            break;
+          case 'missing-published':
+            preservePublished();
+            git(repositoryDir, 'update-ref', '-d', 'refs/version/published');
+            break;
+          case 'published-is-blob': {
+            preservePublished();
+            const blobSource = path.join(tmpDir, 'published-blob.txt');
+            fsSync.writeFileSync(blobSource, 'a blob is not a published commit\n');
+            const blob = git(repositoryDir, 'hash-object', '-w', blobSource);
+            git(repositoryDir, 'update-ref', 'refs/version/published', blob);
+            break;
+          }
+          case 'wrong-HEAD':
+            git(repositoryDir, 'symbolic-ref', 'HEAD', 'refs/heads/not-published');
+            break;
+          case 'broken-config':
+            git(repositoryDir, 'config', 'user.name', 'corrupted-user');
+            break;
+          case 'git-EIO':
+          case 'git-signal':
+            break;
+        }
+        const before = treeFact(tmpDir);
+        const calls: string[][] = [];
+        let injections = 0;
+        let fileWrites = 0;
+        const inner = repoFs();
+        const writeMethods = new Set(['writeAtomic', 'writeAtomicExisting', 'writeExclusive', 'append', 'ensureDir']);
+        const countedFs = new Proxy(inner, {
+          get(target, property) {
+            const value = Reflect.get(target, property, target);
+            if (writeMethods.has(String(property))) {
+              return async (...args: unknown[]) => {
+                fileWrites++;
+                return (value as (...args: unknown[]) => unknown).apply(target, args);
+              };
+            }
+            return typeof value === 'function'
+              ? (value as (...args: unknown[]) => unknown).bind(target)
+              : value;
+          },
+        }) as FileSystem;
+        const execute: typeof realExec = async (command, args, options) => {
+          calls.push(args);
+          if (
+            (fault === 'git-EIO' || fault === 'git-signal') &&
+            args.includes('symbolic-ref') && args.includes('HEAD')
+          ) {
+            injections++;
+            if (fault === 'git-EIO') {
+              throw Object.assign(new Error('injected Git EIO'), { code: 'EIO' });
+            }
+            throw Object.assign(new Error('injected Git signal'), {
+              exitCode: null, signal: 'SIGTERM', killed: true, output: 'injected Git signal',
+            });
+          }
+          return realExec(command, args, options);
+        };
+
+        const rejectedAudit = makeAudit();
+        let auditAttempts = 0;
+        rejectedAudit.audit.write = () => {
+          auditAttempts++;
+          throw new Error('audit failure must not trigger diagnostics before admission');
+        };
+        const error = await open(openMode, countedFs, execute, rejectedAudit.audit).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(VersionStoreError);
+        expect((error as VersionStoreError).kind).toBe(
+          fault === 'git-EIO' || fault === 'git-signal' ? 'observation_failed' : 'repository_incompatible',
+        );
+        if (fault === 'git-EIO' || fault === 'git-signal') expect(injections).toBe(1);
+        expect(auditAttempts).toBe(0);
+        const gitWrites = calls.filter(args =>
+          args.includes('init') ||
+          (args.includes('config') && !args.includes('--get')) ||
+          (args.includes('symbolic-ref') && args.includes('refs/version/published')) ||
+          args.includes('update-ref'));
+        expect(gitWrites).toEqual([]);
+        expect(fileWrites).toBe(0);
+        expect(treeFact(tmpDir)).toBe(before);
+      });
+    }
+  }
+
+  it('initializing resume does not create published when another ref disproves first emptiness', async () => {
+    fsSync.mkdirSync(repositoryDir, { recursive: true });
+    await open();
+    const published = git(repositoryDir, 'rev-parse', 'refs/version/published');
+    git(repositoryDir, 'update-ref', 'refs/version/pre-existing-fact', published);
+    git(repositoryDir, 'update-ref', '-d', 'refs/version/published');
+    const descriptorPath = path.join(repositoryDir, DESCRIPTOR);
+    const interrupted = { ...descriptor(repositoryDir), state: 'initializing', storageFormat: 1 };
+    fsSync.writeFileSync(descriptorPath, JSON.stringify(interrupted));
+    const configBefore = fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'), 'utf8');
+    const refsBefore = git(repositoryDir, 'for-each-ref', '--format=%(refname)');
+
+    const error = await open('existing').catch((e: unknown) => e);
+    expect(error).toMatchObject({ kind: 'repository_incompatible' });
+    expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'), 'utf8')).toBe(configBefore);
+    expect(git(repositoryDir, 'for-each-ref', '--format=%(refname)')).toBe(refsBefore);
+    expect(refsBefore).not.toContain('refs/version/published\n');
+    expect(fsSync.readFileSync(descriptorPath, 'utf8')).toBe(JSON.stringify(interrupted));
   });
 
   it('ready open bypasses a preplaced init lock and preserves all repository bytes and mtimes', async () => {

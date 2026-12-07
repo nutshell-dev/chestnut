@@ -12,6 +12,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import {
@@ -43,6 +44,22 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 const SKILL_MD = (name: string, desc: string, body: string) => `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
+
+function treeFact(root: string): string {
+  if (!fsSync.existsSync(root)) return '<absent>';
+  const lines: string[] = [];
+  function visit(abs: string, rel: string): void {
+    const stat = fsSync.lstatSync(abs);
+    if (stat.isDirectory()) {
+      lines.push(`d:${rel}:${stat.mtimeMs}`);
+      for (const name of fsSync.readdirSync(abs).sort()) visit(path.join(abs, name), `${rel}/${name}`);
+    } else {
+      lines.push(`f:${rel}:${stat.mtimeMs}:${createHash('sha256').update(fsSync.readFileSync(abs)).digest('hex')}`);
+    }
+  }
+  visit(root, '.');
+  return lines.join('\n');
+}
 
 describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 1919 Step B）', () => {
   let tmpDir: string;
@@ -301,6 +318,35 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
     expect(fsSync.readFileSync(statePath, 'utf8')).toBe(stateBefore);
     expect(fsSync.readdirSync(stateDir()).filter(name => name.startsWith('migration-backup-'))).toHaveLength(1);
     await expect(svc1.readPublished('alpha')).resolves.toEqual(await svc2.readPublished('alpha'));
+  });
+
+  it('existing 打开 ready 缺后端：store_error，state/投影与备份引用零写且不建空库', async () => {
+    const svc = await makeService();
+    const imported = await svc.importSkill({
+      name: 'alpha', source: writeSource('alpha', '# Alpha imported\n'),
+      operationId: 'import-alpha-before-backend-loss', basis,
+    });
+    expect(imported.kind).toBe('published');
+    const published = git(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const stateBefore = treeFact(stateDir());
+    const backup = path.join(tmpDir, 'ready-backend-backup');
+    fsSync.renameSync(path.join(repositoryDir(), '.git'), backup);
+    const repositoryBefore = treeFact(repositoryDir());
+    const backupBefore = treeFact(backup);
+
+    const error = await makeService().catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(SkillVersionError);
+    expect(error).toMatchObject({
+      kind: 'store_error',
+      cause: { kind: 'repository_incompatible' },
+    });
+    expect(treeFact(stateDir())).toBe(stateBefore);
+    expect(treeFact(repositoryDir())).toBe(repositoryBefore);
+    expect(treeFact(backup)).toBe(backupBefore);
+    expect(fsSync.existsSync(path.join(repositoryDir(), '.git'))).toBe(false);
+    expect(execFileSync('git', ['--git-dir', backup, 'rev-parse', 'refs/version/published'], {
+      env: GIT_ENV, encoding: 'utf8',
+    }).trim()).toBe(published);
   });
 
   it('状态表：migration=null + ready 库 → existing，不重跑业务 baseline', async () => {

@@ -52,10 +52,16 @@ interface GitProbe {
   config: Readonly<Record<string, string | undefined>>;
 }
 
+type WriteIntent = 'create' | 'resume' | 'adopt' | 'upgrade';
+
 interface ObservationDetails {
   inspection: RepositoryInspection;
   descriptor?: Partial<RepositoryDescriptor>;
   realGitDir?: string;
+  /** Private proof produced by observation; never inferred from public evidence. */
+  writeIntent?: Exclude<WriteIntent, 'create'>;
+  /** A creator owns the lock but has not published its descriptor yet. */
+  waitOnly?: true;
 }
 
 interface GitFailure {
@@ -360,6 +366,7 @@ async function operationalEvidence(
 async function observeRepository(
   options: RepositoryInspectionOptions,
   execute: Exec,
+  { ownsInitLock }: { ownsInitLock?: true } = {},
 ): Promise<ObservationDetails> {
   const coordinateFailure = validateCoordinates(options);
   if (coordinateFailure !== undefined) return { inspection: coordinateFailure };
@@ -376,13 +383,19 @@ async function observeRepository(
         descriptor: descriptor.complete,
       };
     }
-    if (descriptor.value !== undefined || lockStat !== undefined) {
+    if (descriptor.value !== undefined || (lockStat !== undefined && ownsInitLock !== true)) {
+      const resumable = descriptor.complete?.state === 'initializing' &&
+        descriptor.complete.storageFormat === 1;
       return {
         inspection: descriptor.inspection ?? incomplete([
           ...(descriptor.value !== undefined ? ['initializing-repository-descriptor'] : []),
-          ...(lockStat !== undefined ? ['initialization-lock-present'] : []),
+          ...(lockStat !== undefined && ownsInitLock !== true ? ['initialization-lock-present'] : []),
         ]),
         descriptor: descriptor.value,
+        ...(resumable ? { writeIntent: 'resume' as const } : {}),
+        ...(descriptor.value === undefined && lockStat !== undefined && ownsInitLock !== true
+          ? { waitOnly: true as const }
+          : {}),
       };
     }
     return { inspection: { kind: 'absent' } };
@@ -395,12 +408,14 @@ async function observeRepository(
     // git init. Only that owned, transient shape waits for lock-holder revalidation;
     // pointers, external roots and all descriptor-less foreign Git remain incompatible.
     if (
-      descriptor.complete?.state === 'initializing' && failure.kind === 'incompatible' &&
+      descriptor.complete?.state === 'initializing' && descriptor.complete.storageFormat === 1 &&
+      failure.kind === 'incompatible' &&
       failure.reason === 'repository is not a valid local Git repository'
     ) {
       return {
         inspection: incomplete(['repository-initialization-in-progress', failure.reason, ...failure.evidence]),
         descriptor: descriptor.complete,
+        writeIntent: 'resume',
       };
     }
     return { inspection: failure, descriptor: descriptor.value };
@@ -429,6 +444,7 @@ async function observeRepository(
         ? ['legacy-adoption-required']
         : ['version-store-marker-present', ...evidence]),
       realGitDir: probe.realGitDir,
+      ...(evidence.length === 0 ? { writeIntent: 'adopt' as const } : {}),
     };
   }
 
@@ -437,6 +453,7 @@ async function observeRepository(
       inspection: incomplete(['repository-initialization-in-progress']),
       descriptor: descriptor.complete,
       realGitDir: probe.realGitDir,
+      ...(descriptor.complete.storageFormat === 1 ? { writeIntent: 'resume' as const } : {}),
     };
   }
   const evidence = await operationalEvidence(options, execute, probe, true, descriptor.complete.storageFormat);
@@ -452,6 +469,7 @@ async function observeRepository(
       inspection: incomplete(['operation-record-upgrade-required']),
       descriptor: descriptor.complete,
       realGitDir: probe.realGitDir,
+      writeIntent: 'upgrade',
     };
   }
   return {
@@ -478,6 +496,27 @@ function openFailure(
     cause,
     context: { stage: 'open', evidence, commit: { kind: 'not_applied' } },
   });
+}
+
+function admitWrite(
+  observation: ObservationDetails,
+  mode: 'existing' | 'create-if-absent',
+): WriteIntent {
+  if (observation.inspection.kind === 'absent') {
+    if (mode === 'create-if-absent') return 'create';
+    throw openFailure('repository_absent', 'version repository is absent');
+  }
+  if (observation.writeIntent !== undefined) return observation.writeIntent;
+  const evidence = observation.inspection.kind === 'incomplete' ||
+    observation.inspection.kind === 'incompatible'
+    ? observation.inspection.evidence
+    : [];
+  throw openFailure(
+    'repository_incompatible',
+    'repository has no proven initialization or upgrade path',
+    undefined,
+    evidence,
+  );
 }
 
 class GitRepositoryLifecycle {
@@ -643,38 +682,154 @@ class GitRepositoryLifecycle {
     }
   }
 
-  private async initializeLocked(observation: ObservationDetails): Promise<string> {
+  /** Return a valid published commit, or undefined only when the raw ref is proven absent. */
+  private async publishedCommit(realGitDir: string): Promise<string | undefined> {
+    const gitArgs = [realGitDir, path.dirname(realGitDir)] as const;
+    const raw = await observationGit(
+      this.execute, this.options.repositoryDir, ...gitArgs,
+      ['show-ref', '--verify', '--quiet', PUBLISHED_REF],
+    );
+    if (!raw.ok) {
+      if (raw.exitCode === 1) return undefined;
+      throw observationFailed(
+        'failed to establish whether the raw published ref exists',
+        raw.cause,
+        gitFailureEvidence(raw),
+      );
+    }
+    const published = await observationGit(
+      this.execute, this.options.repositoryDir, ...gitArgs,
+      ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
+    );
+    if (
+      !published.ok || !SHA1_RE.test(published.stdout) ||
+      !(await objectType(this.options, this.execute, { realGitDir, config: {} }, published.stdout, 'commit'))
+    ) {
+      throw openFailure(
+        'repository_incompatible',
+        'published ref exists but is not a valid commit; site preserved',
+        undefined,
+        published.ok ? [`published=${published.stdout}`] : gitFailureEvidence(published),
+      );
+    }
+    return published.stdout;
+  }
+
+  /**
+   * Prove that creating the first empty published commit cannot overwrite any
+   * existing repository fact. Objects alone are intentionally not evidence.
+   */
+  private async firstEmptyRepositoryEvidence(realGitDir: string): Promise<readonly string[]> {
+    const evidence: string[] = [];
+    const gitArgs = [realGitDir, path.dirname(realGitDir)] as const;
+    const refs = await observationGit(
+      this.execute, this.options.repositoryDir, ...gitArgs,
+      ['for-each-ref', '--format=%(refname)'],
+    );
+    if (!refs.ok) {
+      throw observationFailed('failed to prove that the repository has no refs', refs.cause, gitFailureEvidence(refs));
+    }
+    const names = refs.stdout.split('\n').filter(Boolean);
+    if (names.length > 0) evidence.push(`existing-refs=${names.join(',')}`);
+    if (names.some(name => name.startsWith('refs/version/operations/'))) {
+      evidence.push('operation-refs-present');
+    }
+
+    const worktrees = '.git/worktrees';
+    const worktreeStat = await statOptional(this.options.fs, worktrees);
+    if (worktreeStat !== undefined) {
+      if (!worktreeStat.isDirectory) {
+        evidence.push('worktree-admin-path-not-a-directory');
+      } else {
+        try {
+          const entries = await this.options.fs.list(worktrees, { recursive: true, includeDirs: true });
+          if (entries.length > 0) evidence.push('worktree-admin-records-present');
+        } catch (error) {
+          throw observationFailed(`failed to list ${worktrees}: ${formatErr(error)}`, error, [`path=${worktrees}`]);
+        }
+      }
+    }
+    for (const rel of [
+      '.git/version-store/workspaces',
+      '.git/version-store/saves',
+      '.git/version-store/publishes',
+    ]) {
+      const stat = await statOptional(this.options.fs, rel);
+      if (stat === undefined) continue;
+      if (!stat.isDirectory) {
+        evidence.push(`legacy-record-path-not-a-directory=${rel}`);
+        continue;
+      }
+      try {
+        const files = await this.options.fs.list(rel, { recursive: true });
+        if (files.length > 0) evidence.push(`legacy-records-present=${rel}`);
+      } catch (error) {
+        throw observationFailed(`failed to list ${rel}: ${formatErr(error)}`, error, [`path=${rel}`]);
+      }
+    }
+
+    const head = await observationGit(
+      this.execute, this.options.repositoryDir, ...gitArgs, ['symbolic-ref', 'HEAD'],
+    );
+    if (
+      !head.ok ||
+      (head.stdout !== PUBLISHED_REF && !head.stdout.startsWith('refs/heads/'))
+    ) {
+      evidence.push('HEAD-not-an-empty-init-symbolic-ref');
+    }
+    return evidence;
+  }
+
+  private async initializeLocked(observation: ObservationDetails, intent: WriteIntent): Promise<string> {
     let descriptor: RepositoryDescriptor;
     const existing = observation.descriptor;
-    if (
-      existing?.schema === 1 && existing.backend === 'git' &&
+    const complete = existing?.schema === 1 && existing.backend === 'git' &&
       (existing.storageFormat === 1 || existing.storageFormat === 2) &&
       (existing.state === 'initializing' || existing.state === 'ready') &&
       typeof existing.repositoryId === 'string' && existing.repositoryId.length > 0
+      ? existing as RepositoryDescriptor
+      : undefined;
+    if (
+      intent === 'resume' &&
+      (complete?.state !== 'initializing' || complete.storageFormat !== 1)
     ) {
-      // A prior non-durable receipt may have made the descriptor visible. Confirm
-      // the original file and parent before any further irreversible Git stage.
-      await this.confirmDescriptor();
-      descriptor = { ...existing, repositoryId: existing.repositoryId } as RepositoryDescriptor;
-      if (descriptor.state !== 'initializing') {
-        descriptor = { ...descriptor, state: 'initializing' };
-        await this.writeDescriptor(descriptor);
+      throw openFailure('repository_incompatible', 'resume admission does not match its descriptor');
+    }
+    if (intent === 'upgrade' && (complete?.state !== 'ready' || complete.storageFormat !== 1)) {
+      throw openFailure('repository_incompatible', 'upgrade admission does not match its descriptor');
+    }
+
+    if (intent === 'create' || intent === 'adopt') {
+      if (existing !== undefined) {
+        throw openFailure('repository_incompatible', `${intent} admission unexpectedly has a descriptor`);
       }
-    } else {
       descriptor = {
         schema: 1,
-        repositoryId: typeof existing?.repositoryId === 'string' && existing.repositoryId.length > 0
-          ? existing.repositoryId
-          : newUuid(),
+        repositoryId: newUuid(),
         backend: 'git',
         state: 'initializing',
         storageFormat: 1,
       };
       // The identity is generated exactly once inside the initialization lock.
       await this.writeDescriptor(descriptor);
+    } else {
+      if (complete === undefined) {
+        throw openFailure('repository_incompatible', 'initialization requires a complete admitted descriptor');
+      }
+      // A prior non-durable receipt may have made the descriptor visible. Confirm
+      // the original file and parent before any further irreversible Git stage.
+      await this.confirmDescriptor();
+      descriptor = { ...complete, repositoryId: complete.repositoryId };
+      if (intent === 'upgrade') {
+        descriptor = { ...descriptor, state: 'initializing' };
+        await this.writeDescriptor(descriptor);
+      }
     }
 
     if (!(await this.options.fs.exists('.git'))) {
+      if (intent === 'adopt' || intent === 'upgrade') {
+        throw openFailure('repository_incompatible', 'adopt/upgrade backend disappeared; git init is forbidden');
+      }
       const initialized = await this.gitExec(['init']);
       if (!initialized.ok) {
         const failure = openFailure(
@@ -699,6 +854,26 @@ class GitRepositoryLifecycle {
     }
     const realGitDir = probed.probe.realGitDir;
 
+    // Establish whether published exists before any config, HEAD or ref write.
+    // Adopt/upgrade can only consume a valid existing commit. Create/resume may
+    // create one solely after the complete first-empty-repository proof.
+    let createPublished = false;
+    if ((await this.publishedCommit(realGitDir)) === undefined) {
+      if (intent === 'adopt' || intent === 'upgrade') {
+        throw openFailure('repository_incompatible', 'adopt/upgrade requires the original published ref');
+      }
+      const emptyEvidence = await this.firstEmptyRepositoryEvidence(realGitDir);
+      if (emptyEvidence.length > 0) {
+        throw openFailure(
+          'repository_incompatible',
+          'repository is not a proven first-empty initialization site; published was not created',
+          undefined,
+          emptyEvidence,
+        );
+      }
+      createPublished = true;
+    }
+
     for (const [key, value] of [
       ['user.name', 'chestnut'],
       ['user.email', 'chestnut@local'],
@@ -708,6 +883,22 @@ class GitRepositoryLifecycle {
     ] as const) {
       const current = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
       if (current.ok && current.stdout === value) continue;
+      if (intent === 'upgrade') {
+        throw openFailure(
+          'repository_incompatible',
+          `upgrade requires valid existing config ${key}; no repair was written`,
+          current.ok ? undefined : current.cause,
+          current.ok ? [`${key}=${current.stdout}`] : gitFailureEvidence(current),
+        );
+      }
+      if (!current.ok && current.exitCode !== 1) {
+        throw openFailure(
+          'repo_init_failed',
+          `git config ${key} read failed; site preserved`,
+          current.cause,
+          gitFailureEvidence(current),
+        );
+      }
       const set = await this.gitExec(['config', '--local', key, value], { gitDir: realGitDir });
       if (!set.ok) {
         const recheck = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
@@ -722,11 +913,7 @@ class GitRepositoryLifecycle {
       }
     }
 
-    const published = await this.gitExec(
-      ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
-      { gitDir: realGitDir },
-    );
-    if (!published.ok) {
+    if (createPublished) {
       const emptyTree = (await this.git(['mktree'], { gitDir: realGitDir, stdin: '' })).stdout;
       const initialCommit = (await this.git(
         ['commit-tree', emptyTree, '-m', 'version-store init'],
@@ -737,19 +924,27 @@ class GitRepositoryLifecycle {
         { gitDir: realGitDir, commit: initialCommit },
       );
       if (!cas.ok) {
-        const recheck = await this.gitExec(
-          ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
-          { gitDir: realGitDir },
-        );
-        if (!recheck.ok) {
+        let recheckFailure: unknown;
+        try {
+          if ((await this.publishedCommit(realGitDir)) === undefined) {
+            throw new Error('published recheck proved that the ref is still absent');
+          }
+        } catch (error) {
+          // silent: the observation failure is rethrown together with the original CAS failure below.
+          recheckFailure = error;
+        }
+        if (recheckFailure !== undefined) {
           const failure = new VersionStoreError(
             'repo_init_failed',
             `published ref init failed: ${cas.output.slice(0, 300)}`,
             {
-              cause: cas.cause,
+              cause: new AggregateError(
+                [cas.cause, recheckFailure],
+                'published CAS and subsequent observation both failed',
+              ),
               context: {
                 stage: 'open',
-                evidence: gitFailureEvidence(cas),
+                evidence: [...gitFailureEvidence(cas), `recheck=${formatErr(recheckFailure)}`],
                 commit: { kind: 'unknown' },
               },
             },
@@ -758,7 +953,9 @@ class GitRepositoryLifecycle {
         }
       }
     }
-    await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF], { gitDir: realGitDir });
+    if (intent === 'create' || intent === 'resume') {
+      await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF], { gitDir: realGitDir });
+    }
     const finalProbe = await probeGit(this.options, this.execute);
     if (finalProbe.probe === undefined) {
       throw openFailure('repository_incompatible', 'Git backend disappeared during initialization');
@@ -805,7 +1002,20 @@ class GitRepositoryLifecycle {
   }
 
   async open(): Promise<{ realGitDir: string }> {
-    const initial = await observeRepository(this.options, this.execute);
+    let initial = await observeRepository(this.options, this.execute);
+    const observationDeadline = Date.now() + VERSION_OPEN_WAIT_MS;
+    while (initial.waitOnly === true) {
+      if (Date.now() >= observationDeadline) {
+        throw openFailure(
+          'repo_init_failed',
+          'initialization ownership remains unconfirmed; site preserved',
+          undefined,
+          [`lock=${VERSION_INIT_LOCK}`],
+        );
+      }
+      await new Promise(resolve => setTimeout(resolve, VERSION_OPEN_POLL_MS));
+      initial = await observeRepository(this.options, this.execute);
+    }
     if (initial.inspection.kind === 'ready' && initial.descriptor?.storageFormat === 2) {
       if (initial.realGitDir === undefined) {
         throw observationFailed('ready repository observation did not retain its Git root');
@@ -815,19 +1025,10 @@ class GitRepositoryLifecycle {
       await this.confirmDescriptor();
       return { realGitDir: initial.realGitDir };
     }
-    if (initial.inspection.kind === 'incompatible') {
-      const failure = openFailure(
-        'repository_incompatible',
-        initial.inspection.reason,
-        undefined,
-        initial.inspection.evidence,
-      );
-      return this.failAudited(failure, initial.inspection.reason);
-    }
-    if (initial.inspection.kind === 'absent') {
-      if (this.options.openMode === 'existing') {
-        throw openFailure('repository_absent', `version repository is absent: ${this.options.repositoryDir}`);
-      }
+
+    // Admission precedes every root, lock, descriptor, Git or diagnostic write.
+    const intent = admitWrite(initial, this.options.openMode);
+    if (intent === 'create') {
       try {
         await this.options.fs.ensureDir('.');
         this.options.fs.syncSync('.');
@@ -845,25 +1046,17 @@ class GitRepositoryLifecycle {
     let primary: unknown;
     let realGitDir = '';
     try {
-      const current = await observeRepository(this.options, this.execute);
+      // Ignore only the lock acquired by this instance. Every other fact is reread.
+      const current = await observeRepository(this.options, this.execute, { ownsInitLock: true });
       if (current.inspection.kind === 'ready' && current.descriptor?.storageFormat === 2) {
         if (current.realGitDir === undefined) {
           throw observationFailed('ready repository observation did not retain its Git root');
         }
         await this.confirmDescriptor();
         realGitDir = current.realGitDir;
-      } else if (current.inspection.kind === 'incompatible') {
-        const failure = openFailure(
-          'repository_incompatible',
-          current.inspection.reason,
-          undefined,
-          current.inspection.evidence,
-        );
-        await this.failAudited(failure, current.inspection.reason);
-      } else if (current.inspection.kind === 'absent' && this.options.openMode === 'existing') {
-        throw openFailure('repository_absent', `version repository is absent: ${this.options.repositoryDir}`);
       } else {
-        realGitDir = await this.initializeLocked(current);
+        const currentIntent = admitWrite(current, this.options.openMode);
+        realGitDir = await this.initializeLocked(current, currentIntent);
       }
     } catch (error) {
       // silent: primary is rethrown after release; dual failure is preserved by AggregateError.
