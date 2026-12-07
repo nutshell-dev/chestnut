@@ -369,6 +369,8 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     expect(git(f.repositoryDir, 'show', `${head}:skills/a/SKILL.md`)).toBe('v1');
     expect(git(f.repositoryDir, 'log', '-1', '--format=%B', head)).toContain('operation-id: pub-first');
     expect(f.pathRev('skills/a')).toBe(head);
+    const fact = await readOperationFact(f.repositoryDir, 'pub-first');
+    expect(fact.record.kind === 'publish' && fact.record.data.attempts).toEqual([{ commit: head, base }]);
     expect(f.events.some(([t]) => t === 'snapshot_version_published')).toBe(true);
   });
 
@@ -690,6 +692,14 @@ describe.skipIf(!gitAvailable)('version-store 按路径条件发布（phase 1918
     // 全部尝试 commit 均可达
     const attemptRefs = git(f.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/');
     expect(attemptRefs).toContain('refs/version/candidates/');
+    const fact = await readOperationFact(f.repositoryDir, 'pub-busy');
+    if (fact.record.kind !== 'publish') throw new Error('publish fixture expected');
+    // 三次真实锁竞争各保留一个候选；解除后第四次基于同一真实 base 发布。
+    expect(fact.record.data.attempts).toHaveLength(4);
+    for (const attempt of fact.record.data.attempts) {
+      expect(git(f.repositoryDir, 'rev-list', '--parents', '-n', '1', attempt.commit).split(/\s+/))
+        .toEqual([attempt.commit, attempt.base]);
+    }
   });
 
   it('expectedPathRevision=null 但 prefix 已有发布历史 → conflict（首发语义不覆盖既有版本）', async () => {

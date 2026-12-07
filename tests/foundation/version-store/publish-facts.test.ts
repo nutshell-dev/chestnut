@@ -1,14 +1,16 @@
-/** Phase 2319 Step H：发布事实、CAS 分类与只读恢复。 */
+/** Phase 2319 Steps H/M：发布事实、真实父版本、CAS 分类与只读恢复。 */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
-import type { OperationRecord } from '../../../src/foundation/version-store/operation-records.js';
+import type { OperationRecord, PublishRecord } from '../../../src/foundation/version-store/operation-records.js';
 import {
   VersionStoreError,
   type PublishInput,
+  type PublishResult,
   type VersionId,
   type VersionStore,
 } from '../../../src/foundation/version-store/index.js';
@@ -26,6 +28,11 @@ function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
   const promise = new Promise<void>(done => { resolve = done; });
   return { promise, resolve };
+}
+
+function publishCandidateRef(operationId: string): string {
+  const opHash = createHash('sha256').update(operationId, 'utf8').digest('hex');
+  return `refs/version/candidates/${opHash}/publish-0`;
 }
 
 function operationRecordForUpdate(args: readonly string[]): OperationRecord | undefined {
@@ -71,6 +78,44 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
 
   function published(): string {
     return versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+  }
+
+  function actualParents(commit: string): string[] {
+    return versionGit(repositoryDir(), 'rev-list', '--parents', '-n', '1', commit).split(/\s+/);
+  }
+
+  async function readPublishData(operationId: string): Promise<PublishRecord> {
+    const fact = await readOperationFact(repositoryDir(), operationId);
+    if (fact.record.kind !== 'publish') throw new Error('publish fixture expected');
+    return fact.record.data;
+  }
+
+  function expectRealAttemptBases(record: PublishRecord): void {
+    for (const attempt of record.attempts) {
+      expect(actualParents(attempt.commit)).toEqual([attempt.commit, attempt.base]);
+    }
+  }
+
+  /** The real create-only update succeeds, then this process fails before the attempt journal CAS. */
+  function crashAfterCandidateRetention(operationId: string): {
+    exec: Exec; injections: () => number; retained: () => string;
+  } {
+    const ref = publishCandidateRef(operationId);
+    let injections = 0;
+    const exec: Exec = async (file, args, options) => {
+      const update = args.indexOf('update-ref');
+      if (injections === 0 && update >= 0 && args[update + 1] === ref) {
+        await realExec(file, args, options);
+        injections++;
+        throw new Error(`injected after retained publish candidate: ${operationId}`);
+      }
+      return realExec(file, args, options);
+    };
+    return {
+      exec,
+      injections: () => injections,
+      retained: () => versionGit(repositoryDir(), 'rev-parse', ref),
+    };
   }
 
   function advancePadding(tag: string): string {
@@ -324,6 +369,280 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     expect(versionGit(repositoryDir(), 'show', `${published()}:skills/b/SKILL.md`)).toBe('race-b');
     const fact = await readOperationFact(repositoryDir(), 'race-b-publish');
     expect(fact.record.kind === 'publish' && fact.record.data.attempts).toHaveLength(2);
+  });
+
+  it('M：真实保留后/记录前故障，无并发时采用原候选并记录真实父', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'retained-solo');
+    const operation = 'retained-solo-publish';
+    const fault = crashAfterCandidateRetention(operation);
+    const crashing = await makeStore(fault.exec);
+
+    await expect(crashing.publish(input(operation, candidateVersion))).rejects.toBeDefined();
+    expect(fault.injections()).toBe(1);
+    const retained = fault.retained();
+    expect(actualParents(retained)).toEqual([retained, base]);
+    expect((await readPublishData(operation)).attempts).toEqual([]);
+    expect(published()).toBe(base);
+
+    const replayed = await store.publish(input(operation, candidateVersion));
+    expect(replayed).toEqual({ kind: 'published', version: retained as VersionId });
+    expect(published()).toBe(retained);
+    expect(versionGit(repositoryDir(), 'show', `${retained}:skills/a/SKILL.md`)).toBe('retained-solo');
+    const record = await readPublishData(operation);
+    expect(record).toMatchObject({
+      status: 'completed', attempts: [{ commit: retained, base }], result: replayed,
+    });
+    expectRealAttemptBases(record);
+    expect(versionGit(repositoryDir(), 'rev-parse', publishCandidateRef(operation))).toBe(retained);
+  });
+
+  it('M：真实保留后/记录前故障，beta 先发布则旧 attempt 仅记录，重组后保留双字节', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateA = await candidate(store, base, 'retained-alpha', 'skills/a');
+    const candidateB = await candidate(store, base, 'retained-beta', 'skills/b');
+    const operation = 'retained-alpha-publish';
+    const fault = crashAfterCandidateRetention(operation);
+    const crashing = await makeStore(fault.exec);
+    await expect(crashing.publish(input(operation, candidateA, 'skills/a'))).rejects.toBeDefined();
+    expect(fault.injections()).toBe(1);
+    const retained = fault.retained();
+    expect(actualParents(retained)).toEqual([retained, base]);
+
+    const beta = await store.publish(input('retained-beta-publish', candidateB, 'skills/b'));
+    expect(beta.kind).toBe('published');
+    const betaHead = published();
+    expect(betaHead).not.toBe(base);
+    const replayed = await store.publish(input(operation, candidateA, 'skills/a'));
+
+    expect(replayed.kind).toBe('published');
+    expect(replayed.kind === 'published' && replayed.version).not.toBe(retained);
+    const finalHead = published();
+    expect(actualParents(finalHead)).toEqual([finalHead, betaHead]);
+    expect(versionGit(repositoryDir(), 'show', `${finalHead}:skills/a/SKILL.md`)).toBe('retained-alpha');
+    expect(versionGit(repositoryDir(), 'show', `${finalHead}:skills/b/SKILL.md`)).toBe('retained-beta');
+    expect(versionGit(repositoryDir(), 'show', `${retained}:skills/a/SKILL.md`)).toBe('retained-alpha');
+    const record = await readPublishData(operation);
+    expect(record.attempts).toHaveLength(2);
+    expect(record.attempts[0]).toEqual({ commit: retained, base });
+    expect(record.attempts[1]).toEqual({ commit: finalHead, base: betaHead });
+    expectRealAttemptBases(record);
+    expect(actualParents(retained)).toEqual([retained, base]);
+  });
+
+  it('M：真实保留后/记录前故障，另一操作先发布 alpha 则冲突且原候选可读', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const original = await candidate(store, base, 'retained-original', 'skills/a');
+    const winner = await candidate(store, base, 'retained-winner', 'skills/a');
+    const operation = 'retained-original-publish';
+    const fault = crashAfterCandidateRetention(operation);
+    const crashing = await makeStore(fault.exec);
+    await expect(crashing.publish(input(operation, original))).rejects.toBeDefined();
+    expect(fault.injections()).toBe(1);
+    const retained = fault.retained();
+
+    const other = await store.publish(input('retained-winner-publish', winner));
+    expect(other.kind).toBe('published');
+    const winnerHead = published();
+    const replayed = await store.publish(input(operation, original));
+
+    expect(replayed).toEqual({
+      kind: 'conflict', current: winnerHead as VersionId, retainedCandidate: original,
+    });
+    expect(published()).toBe(winnerHead);
+    expect(versionGit(repositoryDir(), 'show', `${winnerHead}:skills/a/SKILL.md`)).toBe('retained-winner');
+    expect(versionGit(repositoryDir(), 'show', `${retained}:skills/a/SKILL.md`)).toBe('retained-original');
+    expect(versionGit(repositoryDir(), 'rev-parse', publishCandidateRef(operation))).toBe(retained);
+    expect(actualParents(retained)).toEqual([retained, base]);
+    expect((await readPublishData(operation)).attempts).toEqual([]);
+  });
+
+  it('M：同 ID 双实例采用真实保留候选，只发布日志选定 attempt', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'retained-twin');
+    const operation = 'retained-twin-publish';
+    const fault = crashAfterCandidateRetention(operation);
+    const crashing = await makeStore(fault.exec);
+    await expect(crashing.publish(input(operation, candidateVersion))).rejects.toBeDefined();
+    expect(fault.injections()).toBe(1);
+    const retained = fault.retained();
+
+    const entered = deferred();
+    const release = deferred();
+    let aPublishedCas = 0;
+    let aAdoptions = 0;
+    let bAdoptions = 0;
+    const ref = publishCandidateRef(operation);
+    const execA: Exec = async (file, args, options) => {
+      if (args.includes(ref)) aAdoptions++;
+      const updated = operationRecordForUpdate(args);
+      if (updated?.kind === 'publish' && updated.operationId === operation
+        && updated.data.status === 'prepared' && updated.data.attempts.length === 1) {
+        entered.resolve();
+        await release.promise;
+      }
+      if (args.includes('update-ref') && args.includes('refs/version/published')) aPublishedCas++;
+      return realExec(file, args, options);
+    };
+    const execB: Exec = async (file, args, options) => {
+      if (args.includes(ref)) bAdoptions++;
+      return realExec(file, args, options);
+    };
+    const a = await makeStore(execA);
+    const b = await makeStore(execB);
+    const pendingA = a.publish(input(operation, candidateVersion));
+    let resultB: PublishResult;
+    try {
+      await entered.promise;
+      resultB = await b.publish(input(operation, candidateVersion));
+    } finally {
+      release.resolve();
+    }
+    const resultA = await pendingA;
+
+    expect(resultA).toEqual(resultB);
+    expect(resultA).toEqual({ kind: 'published', version: retained as VersionId });
+    expect(aPublishedCas).toBe(0);
+    expect(aAdoptions).toBe(1);
+    expect(bAdoptions).toBe(1);
+    expect(published()).toBe(retained);
+    const record = await readPublishData(operation);
+    expect(record.attempts).toEqual([{ commit: retained, base }]);
+    expectRealAttemptBases(record);
+    expect(versionGit(repositoryDir(), 'show', `${retained}:skills/a/SKILL.md`)).toBe('retained-twin');
+  });
+
+  it('M：多父真实保留候选在记录前判 record_corrupt，不删除或改写候选', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'corrupt-multiple-parents');
+    const operation = 'corrupt-multiple-parents-publish';
+    const tree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+    const otherParent = versionGit(repositoryDir(), 'commit-tree', tree, '-p', base, '-m', 'other parent');
+    const corrupt = versionGit(repositoryDir(), 'commit-tree', tree,
+      '-p', base, '-p', otherParent, '-m', 'corrupt retained candidate');
+    versionGit(repositoryDir(), 'update-ref', publishCandidateRef(operation), corrupt,
+      '0000000000000000000000000000000000000000');
+
+    const error = await store.publish(input(operation, candidateVersion)).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: 'record_corrupt' });
+    expect((error as VersionStoreError).context.evidence.join('\n')).toContain(`commit=${corrupt}`);
+    expect(published()).toBe(base);
+    expect((await readPublishData(operation)).attempts).toEqual([]);
+    expect(versionGit(repositoryDir(), 'rev-parse', publishCandidateRef(operation))).toBe(corrupt);
+    expect(actualParents(corrupt)).toEqual([corrupt, base, otherParent]);
+    expect(versionGit(repositoryDir(), 'cat-file', '-t', corrupt)).toBe('commit');
+  });
+
+  it('M：错树真实保留候选按真实 base 重组核对并拒绝', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'corrupt-wrong-tree');
+    const operation = 'corrupt-wrong-tree-publish';
+    const baseTree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+    const corrupt = versionGit(repositoryDir(), 'commit-tree', baseTree,
+      '-p', base, '-m', 'wrong tree retained candidate');
+    versionGit(repositoryDir(), 'update-ref', publishCandidateRef(operation), corrupt,
+      '0000000000000000000000000000000000000000');
+
+    const error = await store.publish(input(operation, candidateVersion)).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: 'record_corrupt' });
+    const evidence = (error as VersionStoreError).context.evidence.join('\n');
+    expect(evidence).toContain(`commit=${corrupt}`);
+    expect(evidence).toContain(`base=${base}`);
+    expect(evidence).toContain(`actualTree=${baseTree}`);
+    expect(published()).toBe(base);
+    expect((await readPublishData(operation)).attempts).toEqual([]);
+    expect(versionGit(repositoryDir(), 'rev-parse', publishCandidateRef(operation))).toBe(corrupt);
+    expect(versionGit(repositoryDir(), 'cat-file', '-t', corrupt)).toBe('commit');
+  });
+
+  it('M：已有 attempt 记录 base 与真实父不符时拒绝且不自动修正', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'corrupt-attempt-base');
+    const operation = 'corrupt-attempt-base-publish';
+    expect((await store.publish(input(operation, candidateVersion))).kind).toBe('published');
+    const appliedCommit = published();
+    const fact = await readOperationFact(repositoryDir(), operation);
+    if (fact.record.kind !== 'publish') throw new Error('publish fixture expected');
+    await replaceOperationFact(repositoryDir(), fact, {
+      ...fact.record,
+      data: {
+        ...fact.record.data, status: 'prepared', result: undefined,
+        attempts: [{ commit: appliedCommit, base: candidateVersion }],
+      },
+    });
+
+    const error = await store.inspectOperation(operation).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: 'record_corrupt' });
+    const evidence = (error as VersionStoreError).context.evidence.join('\n');
+    expect(evidence).toContain(`commit=${appliedCommit}`);
+    expect(evidence).toContain(`recordedBase=${candidateVersion}`);
+    expect(evidence).toContain(`actualBase=${base}`);
+    expect((await readPublishData(operation)).attempts).toEqual([
+      { commit: appliedCommit, base: candidateVersion },
+    ]);
+    expect(published()).toBe(appliedCommit);
+  });
+
+  it('M：已有 attempt 多父拒绝，先前已知 applied 事实保留在错误上下文', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'corrupt-attempt-parents');
+    const operation = 'corrupt-attempt-parents-publish';
+    expect((await store.publish(input(operation, candidateVersion))).kind).toBe('published');
+    const appliedCommit = published();
+    const tree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+    const otherParent = versionGit(repositoryDir(), 'commit-tree', tree, '-p', base, '-m', 'other parent');
+    const multiple = versionGit(repositoryDir(), 'commit-tree', tree,
+      '-p', base, '-p', otherParent, '-m', 'multiple parents');
+    const fact = await readOperationFact(repositoryDir(), operation);
+    if (fact.record.kind !== 'publish') throw new Error('publish fixture expected');
+    await replaceOperationFact(repositoryDir(), fact, {
+      ...fact.record,
+      data: {
+        ...fact.record.data, status: 'prepared', result: undefined,
+        attempts: [{ commit: appliedCommit, base }, { commit: multiple, base }],
+      },
+    });
+
+    const error = await store.inspectOperation(operation).catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      kind: 'record_corrupt', context: { commit: { kind: 'applied', version: appliedCommit } },
+    });
+    expect((error as VersionStoreError).context.evidence.join('\n')).toContain(`commit=${multiple}`);
+    expect(published()).toBe(appliedCommit);
+  });
+
+  it('M：candidate prefix 查询非确定缺席时保留原错误，不静默删除目录', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'prefix-io');
+    const cause = new ProcessExecError({
+      message: 'prefix I/O failed', output: 'fatal: prefix I/O failed', exitCode: 128,
+    });
+    let injections = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('rev-parse') && args.includes(`${candidateVersion}:skills/a`)) {
+        injections++;
+        throw cause;
+      }
+      return realExec(file, args, options);
+    };
+    const failing = await makeStore(exec);
+    const operation = 'prefix-io-publish';
+
+    const error = await failing.publish(input(operation, candidateVersion)).catch((caught: unknown) => caught);
+    expect(injections).toBe(1);
+    expect(error).toMatchObject({ kind: 'backend_failure', cause });
+    expect(published()).toBe(base);
+    expect((await readPublishData(operation)).attempts).toEqual([]);
+    expect(versionGit(repositoryDir(), 'show', `${candidateVersion}:skills/a/SKILL.md`)).toBe('prefix-io');
   });
 
   it('noChange 由日志 CAS 选定，后续 head 推进不改变已完成结果', async () => {

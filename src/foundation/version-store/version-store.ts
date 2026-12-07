@@ -1043,10 +1043,39 @@ operation-id: ${record.operationId}
     const sub = await this.gitExec(['rev-parse', '--verify', '--quiet', `${candidate}:${prefix}`], {
       failure: context,
     });
-    if (sub.ok && sub.stdout !== '') {
+    if (sub.ok) {
+      if (sub.stdout === '') {
+        throw structuredFailure('backend_failure', 'candidate prefix resolved to an empty object id', context);
+      }
       await this.git(['read-tree', `--prefix=${prefix}/`, sub.stdout], { indexFile, failure: context });
+    } else if (sub.exitCode !== 1 || (sub.stdout ?? '') !== '' || (sub.stderr ?? '') !== '') {
+      // Only rev-parse's quiet, empty exit-1 result proves that the prefix is absent.
+      throw gitBackendFailure('failed to resolve candidate prefix without deleting it', sub, context);
     }
     return (await this.git(['write-tree'], { indexFile, failure: context })).stdout;
+  }
+
+  private async validatePublishCandidate(
+    commit: string, record: PublishRecord, indexFile: string,
+  ): Promise<{ commit: string; base: string }> {
+    const context = failureContext('publish_commit', unknownCommit(), record.operationId);
+    const parents = (await this.git(['rev-list', '--parents', '-n', '1', commit],
+      { failure: context })).stdout.split(/\s+/);
+    if (parents.length !== 2 || parents[0] !== commit || !SHA1_RE.test(parents[1])) {
+      throw structuredFailure('record_corrupt', 'retained publish candidate must have one parent',
+        withEvidence(context, [`commit=${commit}`, `parents=${parents.join(' ')}`]));
+    }
+    const base = parents[1];
+    const expectedTree = await this.composeTree(base, record.candidate,
+      record.prefix, indexFile, context);
+    const actualTree = (await this.git(['rev-parse', `${commit}^{tree}`],
+      { failure: context })).stdout;
+    if (actualTree !== expectedTree) {
+      throw structuredFailure('record_corrupt', 'retained publish candidate has an unexpected tree',
+        withEvidence(context, [`commit=${commit}`, `base=${base}`,
+          `expectedTree=${expectedTree}`, `actualTree=${actualTree}`]));
+    }
+    return { commit, base };
   }
 
   private publishData(head: OperationHead): PublishRecord {
@@ -1098,9 +1127,22 @@ operation-id: ${record.operationId}
   private async inspectKnownPublication(record: PublishRecord): Promise<VersionId | null> {
     let appliedVersion: VersionId | null = null;
     for (const attempt of record.attempts) {
-      const context = failureContext('observe', unknownCommit(), record.operationId, [
-        `attempt=${attempt.commit}`, `base=${attempt.base}`,
-      ]);
+      const context = failureContext(
+        'observe', appliedVersion === null ? unknownCommit() : applied(appliedVersion), record.operationId,
+        [`attempt=${attempt.commit}`, `base=${attempt.base}`],
+      );
+      const parents = (await this.git(['rev-list', '--parents', '-n', '1', attempt.commit], {
+        failure: context,
+      })).stdout.split(/\s+/);
+      if (parents.length !== 2 || parents[0] !== attempt.commit || !SHA1_RE.test(parents[1])
+        || parents[1] !== attempt.base) {
+        const actualBase = parents.length === 2 && SHA1_RE.test(parents[1]) ? parents[1] : '<not-unique>';
+        throw structuredFailure('record_corrupt', 'publish attempt base does not match its real parent',
+          withEvidence(context, [
+            `commit=${attempt.commit}`, `recordedBase=${attempt.base}`, `actualBase=${actualBase}`,
+            `parents=${parents.join(' ')}`,
+          ]));
+      }
       const ancestor = await this.gitExec(['merge-base', '--is-ancestor', attempt.commit, PUBLISHED_REF], {
         failure: context,
       });
@@ -1341,8 +1383,9 @@ metadata-sha256: ${record.metadataSha256}
       ], { failure: failureContext('publish_commit', notApplied(), input.operationId) })).stdout;
       const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/publish-${record.attempts.length}`;
       const commit = await this.retainCandidate(candidateRef, newCommit, input.operationId, 'publish_commit');
+      const attempt = await this.validatePublishCandidate(commit, record, indexFile);
       const selected: PublishRecord = {
-        ...record, attempts: [...record.attempts, { commit, base: publishedHead }],
+        ...record, attempts: [...record.attempts, attempt],
       };
       const written = await this.replacePublish(operationHead, selected, input.metadata);
       operationHead = written.head;
@@ -1351,10 +1394,15 @@ metadata-sha256: ${record.metadataSha256}
         if (advanced(operationHead)) break;
         continue;
       }
+      if (attempt.base !== publishedHead) {
+        // The retained candidate is valid on its real base, but stale for this round.
+        publishAttempts++;
+        continue;
+      }
 
       let cas: GitResult;
       try {
-        cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, publishedHead], {
+        cas = await this.gitExec(['update-ref', PUBLISHED_REF, commit, attempt.base], {
           failure: failureContext('publish_commit', unknownCommit(), input.operationId), successCommit: applied(commit),
         });
       } catch (error) {
