@@ -16,16 +16,20 @@
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { execFileSync, execSync } from 'child_process';
+import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
+import type { OperationHead, OperationRecord } from '../../../src/foundation/version-store/operation-records.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { readOperationFact, replaceOperationFact } from './operation-test-helper.js';
+import { makeOperationJournal, readOperationFact, replaceOperationFact } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -38,6 +42,143 @@ function git(cwd: string, ...args: string[]): string {
 }
 
 type Exec = typeof realExec;
+
+function gitInput(repositoryDir: string, input: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd: repositoryDir, env: GIT_ENV, encoding: 'utf8', input }).trim();
+}
+
+function treeFact(root: string): string {
+  const lines: string[] = [];
+  function visit(abs: string, rel: string): void {
+    const stat = fsSync.lstatSync(abs);
+    if (stat.isDirectory()) {
+      lines.push(`d:${rel}:${stat.mtimeMs}`);
+      for (const name of fsSync.readdirSync(abs).sort()) visit(path.join(abs, name), `${rel}/${name}`);
+    } else if (stat.isSymbolicLink()) {
+      lines.push(`l:${rel}:${stat.mtimeMs}:${fsSync.readlinkSync(abs)}`);
+    } else {
+      lines.push(`f:${rel}:${stat.mtimeMs}:${createHash('sha256').update(fsSync.readFileSync(abs)).digest('hex')}`);
+    }
+  }
+  visit(root, '.');
+  return lines.join('\n');
+}
+
+const FS_WRITE_METHODS = new Set([
+  'writeAtomic', 'writeAtomicExisting', 'writeAtomicSync', 'writeExclusive', 'writeExclusiveSync',
+  'append', 'appendSync', 'delete', 'deleteSync', 'move', 'moveSync', 'moveDir', 'moveDirSync',
+  'ensureDir', 'ensureDirSync', 'removeDir', 'removeDirSync', 'linkExclusiveSync', 'mkdirExclusiveSync',
+  'chmodSync', 'utimes', 'utimesSync',
+]);
+
+function observedFileSystem(baseDir: string): { fs: FileSystem; counts: { writes: number; syncs: number } } {
+  const target = new NodeFileSystem({ baseDir });
+  const counts = { writes: 0, syncs: 0 };
+  const fs = new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        if (property === 'syncSync') counts.syncs++;
+        if (FS_WRITE_METHODS.has(String(property))) counts.writes++;
+        return Reflect.apply(value, object, args) as unknown;
+      };
+    },
+  });
+  return { fs, counts };
+}
+
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+async function seedSaveOperation(repositoryDir: string, operationId: string): Promise<OperationHead> {
+  const message = `record for ${operationId}`;
+  const input = {
+    kind: 'save' as const, operationId, workspaceId: 'ws-phase2319-j', message,
+    messageSha256: createHash('sha256').update(message).digest('hex'),
+  };
+  const record: OperationRecord = {
+    schema: 2, kind: 'save', operationId, input,
+    data: {
+      schema: 1, kind: 'save', operationId, workspaceId: input.workspaceId,
+      messageSha256: input.messageSha256, status: 'prepared',
+    },
+  };
+  return makeOperationJournal(repositoryDir).claim(input, record);
+}
+
+const CORRUPT_CASES = [
+  { name: 'blob', kind: 'record_corrupt' },
+  { name: 'tree', kind: 'record_corrupt' },
+  { name: 'tag', kind: 'record_corrupt' },
+  { name: 'symbolic-valid', kind: 'record_corrupt' },
+  { name: 'symbolic-dangling', kind: 'record_corrupt' },
+  { name: 'object-missing', kind: 'observation_failed' },
+  { name: 'malformed', kind: 'observation_failed' },
+  { name: 'multi-file', kind: 'record_corrupt' },
+  { name: 'wrong-mode', kind: 'record_corrupt' },
+  { name: 'bad-json', kind: 'record_corrupt' },
+  { name: 'wrong-operation-id', kind: 'record_corrupt' },
+] as const;
+type CorruptCase = typeof CORRUPT_CASES[number]['name'];
+const BACKUP_REF = 'refs/version/operation-journal-test/public-original';
+
+function installCorruption(
+  repositoryDir: string,
+  operationId: string,
+  head: OperationHead,
+  name: CorruptCase,
+): void {
+  const ref = operationRef(operationId);
+  git(repositoryDir, 'update-ref', BACKUP_REF, head.revision);
+  const recordBlob = () => git(repositoryDir, 'rev-parse', `${head.revision}:record.json`);
+  const update = (revision: string) => git(repositoryDir, 'update-ref', ref, revision);
+  const commit = (entries: string) => {
+    const tree = gitInput(repositoryDir, entries, 'mktree');
+    return git(repositoryDir, 'commit-tree', tree, '-m', 'phase 2319 J corrupt operation record');
+  };
+  if (name === 'blob') {
+    update(gitInput(repositoryDir, 'not an operation record\n', 'hash-object', '-w', '--stdin'));
+  } else if (name === 'tree') {
+    update(git(repositoryDir, 'rev-parse', `${head.revision}^{tree}`));
+  } else if (name === 'tag') {
+    git(repositoryDir, 'tag', '-a', 'phase2319-j-public-target', head.revision, '-m', 'operation tag');
+    update(git(repositoryDir, 'rev-parse', 'refs/tags/phase2319-j-public-target'));
+  } else if (name === 'symbolic-valid') {
+    git(repositoryDir, 'symbolic-ref', ref, BACKUP_REF);
+  } else if (name === 'symbolic-dangling') {
+    git(repositoryDir, 'symbolic-ref', ref, 'refs/version/operation-journal-test/missing');
+  } else if (name === 'object-missing' || name === 'malformed') {
+    const value = name === 'malformed'
+      ? 'not-an-object-id'
+      : createHash('sha256').update(`missing:${operationId}`).digest('hex');
+    fsSync.writeFileSync(path.join(repositoryDir, '.git', ...ref.split('/')), `${value}\n`);
+  } else {
+    let blob = recordBlob();
+    if (name === 'bad-json') blob = gitInput(repositoryDir, '{broken', 'hash-object', '-w', '--stdin');
+    if (name === 'wrong-operation-id') {
+      const raw = git(repositoryDir, 'cat-file', 'blob', `${head.revision}:record.json`);
+      const changed = raw.replaceAll(`"operationId":"${operationId}"`, '"operationId":"phase2319-wrong-id"');
+      expect(changed).not.toBe(raw);
+      blob = gitInput(repositoryDir, changed, 'hash-object', '-w', '--stdin');
+    }
+    const mode = name === 'wrong-mode' ? '100755' : '100644';
+    const extra = name === 'multi-file'
+      ? `100644 blob ${gitInput(repositoryDir, 'extra\n', 'hash-object', '-w', '--stdin')}\textra.txt\n`
+      : '';
+    update(commit(`${mode} blob ${blob}\trecord.json\n${extra}`));
+  }
+}
+
+function isExpectedReadError(value: unknown, kind: string, cause?: unknown, diagnostic?: string): boolean {
+  if (!(value instanceof VersionStoreError) || value.kind !== kind) return false;
+  if (kind !== 'record_corrupt' && (value.cause === undefined || value.context.evidence.length === 0)) return false;
+  if (cause !== undefined && value.cause !== cause) return false;
+  return diagnostic === undefined || value.context.evidence.some(line => line.includes(diagnostic));
+}
 
 describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1934 Step F）', () => {
   let tmpDir: string;
@@ -57,8 +198,8 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     const { audit, events } = makeAudit();
     let counter = 0;
 
-    async function makeStore(exec?: Exec): Promise<VersionStore> {
-      const fs = new NodeFileSystem({ baseDir: repositoryDir });
+    async function makeStore(exec?: Exec, fileSystem?: FileSystem): Promise<VersionStore> {
+      const fs = fileSystem ?? new NodeFileSystem({ baseDir: repositoryDir });
       return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, exec ?? realExec);
     }
 
@@ -256,4 +397,116 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       (e) => e instanceof VersionStoreError && e.kind === 'invalid_argument',
     );
   });
+
+  it('J public: absent is unknown; loose/packed records retain their stage with zero writes/syncs', async () => {
+    const f = await makeFixture();
+    const observed = observedFileSystem(f.repositoryDir);
+    const store = await f.makeStore(undefined, observed.fs);
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+    let before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation('phase2319-j-public-absent')).resolves.toEqual({
+      kind: 'unknown', operationId: 'phase2319-j-public-absent',
+    });
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+
+    const operationId = 'phase2319-j-public-valid';
+    const head = await seedSaveOperation(f.repositoryDir, operationId);
+    git(f.repositoryDir, 'update-ref', BACKUP_REF, head.revision);
+    const expected = {
+      kind: 'save', operationId, status: 'prepared', workspaceId: 'ws-phase2319-j', version: null,
+    };
+    before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation(operationId)).resolves.toEqual(expected);
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    expect(git(f.repositoryDir, 'rev-parse', BACKUP_REF)).toBe(head.revision);
+
+    git(f.repositoryDir, 'pack-refs', '--all');
+    expect(fsSync.existsSync(path.join(f.repositoryDir, '.git', ...operationRef(operationId).split('/')))).toBe(false);
+    before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation(operationId)).resolves.toEqual(expected);
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    expect(git(f.repositoryDir, 'rev-parse', BACKUP_REF)).toBe(head.revision);
+  });
+
+  for (const item of CORRUPT_CASES) {
+    it(`J public: real ${item.name} ref is ${item.kind}, never unknown, with zero writes/syncs`, async () => {
+      const f = await makeFixture();
+      const operationId = `phase2319-j-public-${item.name}`;
+      const head = await seedSaveOperation(f.repositoryDir, operationId);
+      const observed = observedFileSystem(f.repositoryDir);
+      const store = await f.makeStore(undefined, observed.fs);
+      installCorruption(f.repositoryDir, operationId, head, item.name);
+      observed.counts.writes = 0;
+      observed.counts.syncs = 0;
+      const before = treeFact(f.repositoryDir);
+      await expect(store.inspectOperation(operationId)).rejects.toSatisfy(
+        value => isExpectedReadError(value, item.kind),
+      );
+      expect(treeFact(f.repositoryDir)).toBe(before);
+      expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+      expect(git(f.repositoryDir, 'rev-parse', BACKUP_REF)).toBe(head.revision);
+    });
+  }
+
+  const faults = [
+    { name: 'EACCES', command: 'rev-parse', kind: 'backend_failure' },
+    { name: 'exit128', command: 'rev-parse', kind: 'observation_failed' },
+    { name: 'exit1-diagnostic', command: 'rev-parse', kind: 'observation_failed' },
+    { name: 'symbolic-exit1-diagnostic', command: 'symbolic-ref', kind: 'observation_failed' },
+    { name: 'signal-with-exit1', command: 'rev-parse', kind: 'backend_failure' },
+    { name: 'killed-with-exit1', command: 'rev-parse', kind: 'backend_failure' },
+  ] as const;
+
+  for (const fault of faults) {
+    it(`J public: injected ${fault.name} on the raw ref preserves its cause and never becomes unknown`, async () => {
+      const f = await makeFixture();
+      const operationId = `phase2319-j-public-${fault.name}`;
+      const head = await seedSaveOperation(f.repositoryDir, operationId);
+      git(f.repositoryDir, 'update-ref', BACKUP_REF, head.revision);
+      const ref = operationRef(operationId);
+      const diagnostic = `phase2319-public-${fault.name}-diagnostic`;
+      const cause = new ProcessExecError({
+        message: diagnostic, output: diagnostic, stderr: diagnostic,
+        ...(fault.name === 'EACCES' ? { code: 'EACCES' } : { exitCode: fault.name === 'exit128' ? 128 : 1 }),
+        ...(fault.name === 'signal-with-exit1' ? { signal: 'SIGTERM' } : {}),
+        ...(fault.name === 'killed-with-exit1' ? { killed: true } : {}),
+      });
+      const entered = deferred();
+      const release = deferred();
+      let hits = 0;
+      const refArgs: string[] = [];
+      const failing: Exec = (async (cmd: string, args: string[], opts: unknown) => {
+        if (cmd === 'git' && (args.includes('symbolic-ref') || args.includes('rev-parse'))) {
+          refArgs.push(...args.filter(value => value.startsWith('refs/version/operations/')));
+          if (args.includes(fault.command) && args.includes(ref)) {
+            hits++;
+            entered.resolve();
+            await release.promise;
+            throw cause;
+          }
+        }
+        return realExec(cmd, args, opts as never);
+      }) as Exec;
+      const observed = observedFileSystem(f.repositoryDir);
+      const store = await f.makeStore(failing, observed.fs);
+      observed.counts.writes = 0;
+      observed.counts.syncs = 0;
+      const before = treeFact(f.repositoryDir);
+      const rejection = expect(store.inspectOperation(operationId)).rejects.toSatisfy(
+        value => isExpectedReadError(value, fault.kind, cause, diagnostic),
+      );
+      try { await entered.promise; } finally { release.resolve(); }
+      await rejection;
+      expect(hits).toBe(1);
+      expect(refArgs.length).toBeGreaterThan(0);
+      expect(refArgs.every(value => value === ref)).toBe(true);
+      expect(treeFact(f.repositoryDir)).toBe(before);
+      expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+      expect(git(f.repositoryDir, 'rev-parse', BACKUP_REF)).toBe(head.revision);
+    });
+  }
 });
