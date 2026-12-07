@@ -1,6 +1,6 @@
 /** @module L1.LLMProvider.QwenTextMeter */
-import { Tokenizer } from '@huggingface/tokenizers';
-import qwenTokenizerSpec from './tokenizers/qwen3.8.tokenizer.json' with { type: 'json' };
+import type { Tokenizer } from '@huggingface/tokenizers';
+import { loadHuggingfaceTokenizer, loadQwenSpec } from './tokenizer-resource.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -23,9 +23,6 @@ const PROJECTION_CONTROL_IDS: Readonly<Record<string, number>> = Object.freeze({
   '<|im_start|>': 248045,
   '<|im_end|>': 248046,
 });
-const PLAIN_TEXT_CONFLICTS = Object.freeze(
-  qwenTokenizerSpec.added_tokens.map(token => token.content),
-);
 type QwenTextEncoder = Pick<InstanceType<typeof Tokenizer>, 'encode'>;
 type QwenTextEncoderFactory = () => QwenTextEncoder;
 
@@ -79,7 +76,8 @@ function stableReason(error: unknown): string {
 
 function defaultEncoderFactory(): QwenTextEncoder {
   // Added tokens are disabled so their textual spellings are never wire syntax.
-  return new Tokenizer({ ...qwenTokenizerSpec, added_tokens: [] }, {});
+  const TokenizerConstructor = loadHuggingfaceTokenizer();
+  return new TokenizerConstructor({ ...loadQwenSpec(), added_tokens: [] }, {});
 }
 
 /** Local common-input estimate; never a provider usage or final-wire count. */
@@ -94,23 +92,28 @@ export function createQwenTextMeter(
     encoderFactory,
   );
   let assetError: unknown;
+  let plainTextConflicts: readonly string[] | undefined;
 
   function getEncoder(): QwenTextEncoder {
     if (assetError !== undefined) throw new QwenTextEstimateUnsupported('asset_initialization_failed');
-    if (!asset.encoder) {
-      try {
-        for (const token of PROJECTION_CONTROLS) {
-          const added = qwenTokenizerSpec.added_tokens.find(candidate => candidate.content === token);
-          if (added?.id !== PROJECTION_CONTROL_IDS[token] || !added.special) {
-            throw new Error(`Invalid Qwen control token: ${token}`);
+    try {
+      if (plainTextConflicts === undefined || !asset.encoder) {
+        const tokenizerSpec = loadQwenSpec();
+        plainTextConflicts ??= Object.freeze(tokenizerSpec.added_tokens.map(token => token.content));
+        if (!asset.encoder) {
+          for (const token of PROJECTION_CONTROLS) {
+            const added = tokenizerSpec.added_tokens.find(candidate => candidate.content === token);
+            if (added?.id !== PROJECTION_CONTROL_IDS[token] || !added.special) {
+              throw new Error(`Invalid Qwen control token: ${token}`);
+            }
           }
+          asset.encoder = encoderFactory();
         }
-        asset.encoder = encoderFactory();
-      } catch (error) {
-        // silent: retained as meter-local state and exposed as typed unavailable on every measure.
-        assetError = error;
-        throw new QwenTextEstimateUnsupported('asset_initialization_failed');
       }
+    } catch (error) {
+      // silent: retained as meter-local state and exposed as typed unavailable on every measure.
+      assetError = error;
+      throw new QwenTextEstimateUnsupported('asset_initialization_failed');
     }
     return asset.encoder;
   }
@@ -119,7 +122,7 @@ export function createQwenTextMeter(
     if (!textValue) return 0;
     const hit = asset.textCache.read(textValue);
     if (hit !== undefined) return hit;
-    const controlInText = PLAIN_TEXT_CONFLICTS.find(token => textValue.includes(token));
+    const controlInText = plainTextConflicts?.find(token => textValue.includes(token));
     if (controlInText) unsupported(`control_token_in_text:${controlInText}`);
     const activeEncoder = getEncoder();
     let count = 0;

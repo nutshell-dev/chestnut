@@ -212,6 +212,7 @@ const VI_MOCK_FILES = [
   // 'tests/foundation/llm.test.ts',
   // 'tests/foundation/llm-provider/anthropic-adapter.test.ts',
   'tests/foundation/llm-provider/deepseek-input-meter-asset.test.ts',
+  'tests/foundation/llm-provider/tokenizer-resource.test.ts',
   'tests/foundation/messaging/inbox-reader-race.test.ts',
   'tests/foundation/messaging/claim-process-observation.test.ts',
   'tests/foundation/messaging/claim-record-store.test.ts',
@@ -368,6 +369,8 @@ const RESOURCE_FILES = [
 const INTEGRATION_PROCESS_FILES = [
   // Phase 2321 Step D: real built CLI subprocess queries durable response evidence.
   'tests/cli/audit-query-response-evidence.test.ts',
+  // Phase 2322: real built ESM/CJS tokenizer demand loading and private asset failures.
+  'tests/foundation/llm-provider/tokenizer-distribution.test.ts',
   // Phase 2312: real Node compilation cache and independent process state.
   'tests/utils/node-compile-cache.integration.test.ts',
   'tests/core/memory/task-completion-owner.test.ts',

@@ -1,7 +1,7 @@
 /** @module L1.LLMProvider.KimiK3TextMeter */
-import { Tiktoken, type TiktokenBPE } from 'js-tiktoken/lite';
-import kimiK3Bpe from './tokenizers/kimi-k3.tiktoken.json' with { type: 'json' };
+import type { Tiktoken } from 'js-tiktoken/lite';
 import provenance from './tokenizers/kimi-k3.provenance.json' with { type: 'json' };
+import { loadKimiBpe, loadTiktoken } from './tokenizer-resource.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -75,7 +75,8 @@ function stableReason(error: unknown): string {
 }
 
 function defaultEncoderFactory(): KimiK3Encoder {
-  return new Tiktoken(kimiK3Bpe as TiktokenBPE);
+  const TiktokenConstructor = loadTiktoken();
+  return new TiktokenConstructor(loadKimiBpe());
 }
 
 /** Local common-input estimate; never a provider usage or final-wire count. */

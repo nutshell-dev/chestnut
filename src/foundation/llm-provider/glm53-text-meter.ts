@@ -1,6 +1,6 @@
 /** @module L1.LLMProvider.Glm53TextMeter */
-import { Tokenizer } from '@huggingface/tokenizers';
-import glmTokenizerSpec from './tokenizers/glm53.tokenizer.json' with { type: 'json' };
+import type { Tokenizer } from '@huggingface/tokenizers';
+import { loadGlmSpec, loadHuggingfaceTokenizer } from './tokenizer-resource.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -26,9 +26,6 @@ const PROJECTION_CONTROL_IDS: Readonly<Record<string, number>> = Object.freeze({
   '<|user|>': 154827,
   '<|assistant|>': 154828,
 });
-const PLAIN_TEXT_CONFLICTS = Object.freeze(
-  glmTokenizerSpec.added_tokens.map(token => token.content),
-);
 type Glm53TextEncoder = Pick<InstanceType<typeof Tokenizer>, 'encode'>;
 type Glm53TextEncoderFactory = () => Glm53TextEncoder;
 
@@ -82,7 +79,8 @@ function stableReason(error: unknown): string {
 
 function defaultEncoderFactory(): Glm53TextEncoder {
   // Added tokens are disabled so their textual spellings are never wire syntax.
-  return new Tokenizer({ ...glmTokenizerSpec, added_tokens: [] }, {});
+  const TokenizerConstructor = loadHuggingfaceTokenizer();
+  return new TokenizerConstructor({ ...loadGlmSpec(), added_tokens: [] }, {});
 }
 
 /** Local common-input estimate; never a provider usage or final-wire count. */
@@ -97,23 +95,28 @@ export function createGlm53TextMeter(
     encoderFactory,
   );
   let assetError: unknown;
+  let plainTextConflicts: readonly string[] | undefined;
 
   function getEncoder(): Glm53TextEncoder {
     if (assetError !== undefined) throw new Glm53TextEstimateUnsupported('asset_initialization_failed');
-    if (!asset.encoder) {
-      try {
-        for (const token of PROJECTION_CONTROLS) {
-          const added = glmTokenizerSpec.added_tokens.find(candidate => candidate.content === token);
-          if (added?.id !== PROJECTION_CONTROL_IDS[token] || !added.special) {
-            throw new Error(`Invalid Glm53 control token: ${token}`);
+    try {
+      if (plainTextConflicts === undefined || !asset.encoder) {
+        const tokenizerSpec = loadGlmSpec();
+        plainTextConflicts ??= Object.freeze(tokenizerSpec.added_tokens.map(token => token.content));
+        if (!asset.encoder) {
+          for (const token of PROJECTION_CONTROLS) {
+            const added = tokenizerSpec.added_tokens.find(candidate => candidate.content === token);
+            if (added?.id !== PROJECTION_CONTROL_IDS[token] || !added.special) {
+              throw new Error(`Invalid Glm53 control token: ${token}`);
+            }
           }
+          asset.encoder = encoderFactory();
         }
-        asset.encoder = encoderFactory();
-      } catch (error) {
-        // silent: retained as meter-local state and exposed as typed unavailable on every measure.
-        assetError = error;
-        throw new Glm53TextEstimateUnsupported('asset_initialization_failed');
       }
+    } catch (error) {
+      // silent: retained as meter-local state and exposed as typed unavailable on every measure.
+      assetError = error;
+      throw new Glm53TextEstimateUnsupported('asset_initialization_failed');
     }
     return asset.encoder;
   }
@@ -122,7 +125,7 @@ export function createGlm53TextMeter(
     if (!textValue) return 0;
     const hit = asset.textCache.read(textValue);
     if (hit !== undefined) return hit;
-    const controlInText = PLAIN_TEXT_CONFLICTS.find(token => textValue.includes(token));
+    const controlInText = plainTextConflicts?.find(token => textValue.includes(token));
     if (controlInText) unsupported(`control_token_in_text:${controlInText}`);
     const activeEncoder = getEncoder();
     let count = 0;

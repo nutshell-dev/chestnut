@@ -1,7 +1,7 @@
 /** @module L1.LLMProvider.DeepseekV41Meter */
-import { Tokenizer } from '@huggingface/tokenizers';
-import tokenizerSpec from './tokenizers/deepseek-v41.tokenizer.json' with { type: 'json' };
+import type { Tokenizer } from '@huggingface/tokenizers';
 import provenance from './tokenizers/provenance.json' with { type: 'json' };
+import { loadDeepseekSpec, loadHuggingfaceTokenizer } from './tokenizer-resource.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -19,10 +19,6 @@ export const DEEPSEEK_V41_ASSET_REVISION = [
   `hf-tokenizers@${provenance.hfTokenizer}`,
 ].join('+');
 
-const PLAIN_TEXT_CONFLICTS = Object.freeze(
-  tokenizerSpec.added_tokens.map(token => token.content),
-);
-
 class DeepseekV41EstimateUnsupported extends Error {
   constructor(readonly reason: string) {
     super(reason);
@@ -38,8 +34,9 @@ function unsupported(reason: string): never {
 const textSegments = commonInputTextSegments;
 
 function makePlainTokenizer(): InstanceType<typeof Tokenizer> {
-  const plain = { ...tokenizerSpec, added_tokens: [] };
-  return new Tokenizer(plain, {});
+  const TokenizerConstructor = loadHuggingfaceTokenizer();
+  const plain = { ...loadDeepseekSpec(), added_tokens: [] };
+  return new TokenizerConstructor(plain, {});
 }
 
 function stableReason(error: unknown): string {
@@ -60,16 +57,16 @@ export function createDeepseekV41Meter(
     tokenizerFactory,
   );
   let assetError: unknown;
+  let plainTextConflicts: readonly string[] | undefined;
   const getTokenizer = (): InstanceType<typeof Tokenizer> => {
     if (assetError !== undefined) throw new DeepseekV41EstimateUnsupported('asset_initialization_failed');
-    if (!asset.encoder) {
-      try {
-        asset.encoder = tokenizerFactory();
-      } catch (error) {
-        // silent: retained as stable typed unavailable on every measurement.
-        assetError = error;
-        throw new DeepseekV41EstimateUnsupported('asset_initialization_failed');
-      }
+    try {
+      plainTextConflicts ??= Object.freeze(loadDeepseekSpec().added_tokens.map(token => token.content));
+      if (!asset.encoder) asset.encoder = tokenizerFactory();
+    } catch (error) {
+      // silent: retained as stable typed unavailable on every measurement.
+      assetError = error;
+      throw new DeepseekV41EstimateUnsupported('asset_initialization_failed');
     }
     return asset.encoder;
   };
@@ -79,7 +76,7 @@ export function createDeepseekV41Meter(
     // Successful writes below prove this exact text passed validation with the same asset.
     const hit = asset.textCache.read(text);
     if (hit !== undefined) return hit;
-    const conflict = PLAIN_TEXT_CONFLICTS.find(token => text.includes(token));
+    const conflict = plainTextConflicts?.find(token => text.includes(token));
     if (conflict) unsupported(`control_token_in_text:${conflict}`);
     const count = activeTokenizer.encode(text, { add_special_tokens: false }).ids.length;
     asset.textCache.write(text, count);
