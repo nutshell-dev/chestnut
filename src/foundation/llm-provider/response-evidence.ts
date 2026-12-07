@@ -46,6 +46,7 @@ export type TransportEvidenceState =
   | 'observed_eof'
   | 'cancelled'
   | 'read_failed'
+  | 'fetch_failed'
   | 'unavailable';
 
 export interface TransportEvidence {
