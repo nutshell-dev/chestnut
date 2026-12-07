@@ -472,6 +472,58 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     },
   );
 
+  it('E: public publish does not downgrade an unknown completed-record CAS after its publication was applied', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const candidateVersion = await candidate(store, base, 'unknown-public-receipt');
+    const operation = 'unknown-public-receipt-publish';
+    const failure = makeSignalFailure('unknown-public-receipt');
+    let publishedCas = 0;
+    let receiptCalls = 0;
+    let receiptInjections = 0;
+    let appliedVersion = '';
+    let revisionAtInjection = '';
+    const exec: Exec = async (file, args, options) => {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) publishedCas++;
+      const updated = operationRecordForUpdate(args, options?.stdin);
+      if (updated?.kind === 'publish' && updated.operationId === operation && updated.data.status === 'completed') {
+        receiptCalls++;
+        if (receiptInjections === 0) {
+          receiptInjections++;
+          revisionAtInjection = versionGit(repositoryDir(), 'rev-parse', operationRef(operation));
+          appliedVersion = published();
+          advancePadding('real writer after public publication');
+          throw failure.cause;
+        }
+      }
+      return realExec(file, args, options);
+    };
+    const failing = await makeStore(exec);
+
+    const error = await failing.publish(input(operation, candidateVersion)).catch((caught: unknown) => caught);
+
+    expect(publishedCas).toBe(1);
+    expect(receiptCalls).toBe(1);
+    expect(receiptInjections).toBe(1);
+    expect(appliedVersion).not.toBe('');
+    expect(error).toBeInstanceOf(VersionStoreError);
+    if (!(error instanceof VersionStoreError)) throw new Error('public publish must reject the unknown receipt CAS');
+    expect(error).toMatchObject({
+      kind: 'backend_failure',
+      context: {
+        stage: 'publish_receipt', operationId: operation,
+        commit: { kind: 'applied', version: appliedVersion },
+      },
+    });
+    expectRawSignalFailure(error, failure);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operation))).toBe(revisionAtInjection);
+    expect((await readPublishData(operation)).status).toBe('prepared');
+    const current = published();
+    expect(current).not.toBe(appliedVersion);
+    expect(actualParents(current)).toEqual([current, appliedVersion]);
+  });
+
   it.each(['EIO', 'bad object', 'broad lock text'])('正常非零 %s 且 head 未变是 backend_failure/not_applied', async diagnostic => {
     const store = await makeStore();
     const base = await store.readPublished();

@@ -94,6 +94,35 @@ async function seedSaveOperation(repositoryDir: string, operationId: string): Pr
   });
 }
 
+async function seedPublishOperation(
+  repositoryDir: string,
+  operationId: string,
+  version: string,
+): Promise<{ prepared: OperationHead; completed: OperationRecord }> {
+  const metadata = `metadata for ${operationId}`;
+  const metadataSha256 = createHash('sha256').update(metadata).digest('hex');
+  const input = {
+    kind: 'publish' as const, operationId, candidate: version, prefix: 'skills/a',
+    expectedPathRevision: null, metadata, metadataSha256,
+  };
+  const prepared = await makeOperationJournal(repositoryDir).claim(input, {
+    schema: 2, kind: 'publish', operationId, input,
+    data: {
+      schema: 1, kind: 'publish', operationId, candidate: version, prefix: input.prefix,
+      expectedPathRevision: null, metadataSha256, metadata, status: 'prepared', attempts: [],
+    },
+  });
+  if (prepared.record.kind !== 'publish') throw new Error('publish fixture expected');
+  const completed: OperationRecord = {
+    ...prepared.record,
+    data: {
+      ...prepared.record.data, status: 'completed',
+      result: { kind: 'conflict', current: version, retainedCandidate: version },
+    },
+  };
+  return { prepared, completed };
+}
+
 async function seedCompletedSaveOperation(
   repositoryDir: string,
   operationId: string,
@@ -322,6 +351,205 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     });
     expect(written.kind).toBe('written');
     expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(written.head.revision);
+  });
+
+  const unknownUpdateCases = [
+    { name: 'signal-exit', options: { exitCode: 1, signal: 'SIGTERM' } },
+    { name: 'spawn-no-exit', options: { code: 'ENOENT' } },
+    {
+      name: 'killed-termination',
+      options: {
+        exitCode: 1, killed: true,
+        termination: {
+          status: 'indeterminate', trigger: 'timeout', termSent: true, killSent: true,
+          reason: 'termination outcome remains unknown',
+        },
+      },
+    },
+    { name: 'max-buffer', options: { exitCode: 1, maxBufferExceeded: true } },
+  ] as const;
+
+  for (const variant of unknownUpdateCases) {
+    it(`E: ${variant.name} unknown operation CAS precedes a changed guard and preserves all output`, async () => {
+      await makeStore();
+      const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+      const operationId = `phase2323-e-${variant.name}`;
+      const fixture = await seedPublishOperation(repositoryDir(), operationId, base);
+      const marker = `phase2323-e-${variant.name}`;
+      const message = `message:${marker}`;
+      const stdout = `stdout:${marker}`;
+      const stderr = `stderr:${marker}`;
+      const output = `output:${marker}`;
+      const cause = Object.assign(new ProcessExecError({
+        message, stderr, output, ...variant.options,
+      }), { stdout });
+      let hits = 0;
+      let moved = '';
+      const exec: Exec = async (file, args, options) => {
+        if (args.includes('--stdin') && decodeRefCommands(args, options?.stdin).some(command =>
+          command.kind === 'update' && command.ref === operationRef(operationId))) {
+          hits++;
+          const tree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+          moved = versionGit(repositoryDir(), 'commit-tree', tree, '-p', base, '-m', `other writer ${variant.name}`);
+          versionGit(repositoryDir(), 'update-ref', 'refs/version/published', moved, base);
+          throw cause;
+        }
+        return realExec(file, args, options);
+      };
+
+      const error = await makeReader(exec).replaceIfRef(fixture.prepared, fixture.completed, {
+        ref: 'refs/version/published', expected: base,
+      }, { stage: 'publish_receipt', commit: { kind: 'not_applied' } })
+        .catch((caught: unknown) => caught);
+
+      expect(hits).toBe(1);
+      expect(error).toBeInstanceOf(VersionStoreError);
+      if (!(error instanceof VersionStoreError)) throw new Error('unknown CAS must reject');
+      expect(error.kind).toBe('backend_failure');
+      expect(error.cause).toBe(cause);
+      expect(error.message).toContain(message);
+      expect(error.context).toMatchObject({
+        stage: 'publish_receipt', operationId, commit: { kind: 'not_applied' },
+      });
+      const evidence = error.context.evidence.join('\n');
+      expect(evidence).toContain(`stdout=${stdout}`);
+      expect(evidence).toContain(`stderr=${stderr}`);
+      expect(evidence).toContain(`output=${output}`);
+      expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.prepared.revision);
+      expect(versionGit(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(moved);
+    });
+  }
+
+  it('E: an ordinary nonzero CAS with a changed guard still retries', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2323-e-ordinary-guard-race';
+    const fixture = await seedPublishOperation(repositoryDir(), operationId, base);
+    const cause = new ProcessExecError({
+      message: 'ordinary operation CAS failure', output: 'ordinary operation CAS failure', exitCode: 1,
+    });
+    let hits = 0;
+    let moved = '';
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('--stdin') && decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === operationRef(operationId))) {
+        hits++;
+        const tree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+        moved = versionGit(repositoryDir(), 'commit-tree', tree, '-p', base, '-m', 'ordinary other writer');
+        versionGit(repositoryDir(), 'update-ref', 'refs/version/published', moved, base);
+        throw cause;
+      }
+      return realExec(file, args, options);
+    };
+
+    await expect(makeReader(exec).replaceIfRef(fixture.prepared, fixture.completed, {
+      ref: 'refs/version/published', expected: base,
+    })).resolves.toEqual({ kind: 'retry', head: fixture.prepared, reason: 'guard_changed' });
+    expect(hits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.prepared.revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(moved);
+  });
+
+  it('E: an exact operation ref lock still retries with an unchanged guard', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2323-e-exact-lock';
+    const fixture = await seedPublishOperation(repositoryDir(), operationId, base);
+    const lockPath = path.join(repositoryDir(), '.git', ...`${operationRef(operationId)}.lock`.split('/'));
+    fsSync.writeFileSync(lockPath, 'real operation ref lock\n');
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('--stdin') && decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === operationRef(operationId))) hits++;
+      return realExec(file, args, options);
+    };
+
+    try {
+      await expect(makeReader(exec).replaceIfRef(fixture.prepared, fixture.completed, {
+        ref: 'refs/version/published', expected: base,
+      })).resolves.toEqual({ kind: 'retry', head: fixture.prepared, reason: 'ref_locked' });
+    } finally {
+      fsSync.rmSync(lockPath, { force: true });
+    }
+    expect(hits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.prepared.revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(base);
+  });
+
+  it('E: an unknown CAS already proven to contain this commit still recovers as written', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2323-e-own-commit-recovery';
+    const fixture = await seedPublishOperation(repositoryDir(), operationId, base);
+    const cause = new ProcessExecError({
+      message: 'unknown after real operation CAS', output: 'unknown after real operation CAS',
+      exitCode: 1, signal: 'SIGTERM',
+    });
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('--stdin') && decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === operationRef(operationId))) {
+        hits++;
+        await realExec(file, args, options);
+        throw cause;
+      }
+      return realExec(file, args, options);
+    };
+
+    const written = await makeReader(exec).replaceIfRef(fixture.prepared, fixture.completed, {
+      ref: 'refs/version/published', expected: base,
+    });
+    expect(written.kind).toBe('written');
+    if (written.kind !== 'written') throw new Error('own commit should be recovered');
+    expect(hits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(written.head.revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(base);
+    expect(await readOperationFact(repositoryDir(), operationId)).toEqual(written.head);
+  });
+
+  it('E: an unknown CAS adopts a real successor only through durability confirmation', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2323-e-successor-confirmation';
+    const fixture = await seedPublishOperation(repositoryDir(), operationId, base);
+    const guard = { ref: 'refs/version/published', expected: base };
+    const winner = await makeReader().replaceIfRef(fixture.prepared, fixture.completed, guard);
+    if (winner.kind !== 'written') throw new Error('winner fixture was not written');
+    const failure = failingConfirmation(operationId);
+    const cause = new ProcessExecError({
+      message: 'unknown before successor adoption', output: 'unknown before successor adoption',
+      exitCode: 1, signal: 'SIGTERM',
+    });
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('--stdin') && decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === operationRef(operationId))) {
+        hits++;
+        throw cause;
+      }
+      return realExec(file, args, options);
+    };
+
+    const error = await makeReader(exec, failure.observed.fs).replaceIfRef(
+      fixture.prepared, fixture.prepared.record, guard,
+      { stage: 'publish_receipt', commit: { kind: 'not_applied' } },
+    ).catch((caught: unknown) => caught);
+
+    expect(hits).toBe(1);
+    expect(error).toMatchObject({
+      kind: 'persistence_unconfirmed',
+      context: { stage: 'publish_receipt', operationId, commit: { kind: 'not_applied' } },
+    });
+    const aggregate = (error as VersionStoreError).cause;
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    const reasons = (aggregate as AggregateError).errors as unknown[];
+    expect(reasons).toHaveLength(2);
+    expect(reasons[0]).toBeInstanceOf(VersionStoreError);
+    expect((reasons[0] as VersionStoreError).cause).toBe(cause);
+    expect(reasons[1]).toBeInstanceOf(VersionStoreError);
+    expect((reasons[1] as VersionStoreError).cause).toBe(failure.cause);
+    expect(failure.state.hits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(winner.head.revision);
   });
 
   it('save-only inspection returns its persisted version and operation commits are not public versions', async () => {

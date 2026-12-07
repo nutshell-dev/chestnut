@@ -501,6 +501,9 @@ export class GitOperationJournal implements OperationJournal {
       return { kind: 'advanced', head: observed };
     }
 
+    // An unchanged ref cannot prove that a signal/spawn outcome was not applied.
+    if (original instanceof VersionStoreError) throw original;
+
     if (observed !== null && expected !== null && observed.revision === expected.revision && guard !== undefined) {
       let guardRevision: string;
       try {
@@ -520,14 +523,11 @@ export class GitOperationJournal implements OperationJournal {
       if (guardRevision !== guard.expected) {
         return { kind: 'retry', head: expected, reason: 'guard_changed' };
       }
-      if (!(original instanceof VersionStoreError) &&
-          isExactRefLock(original, this.options.realGitDir, [operationRef(next.operationId), guard.ref])) {
+      if (isExactRefLock(original, this.options.realGitDir, [operationRef(next.operationId), guard.ref])) {
         return { kind: 'retry', head: expected, reason: 'ref_locked' };
       }
     }
 
-    // An unchanged ref cannot prove that a signal/spawn outcome was not applied.
-    if (original instanceof VersionStoreError) throw original;
     const evidence = [
       ...gitEvidence(original), `expected=${expectedRevision}`, `unadoptedCommit=${commit}`,
       `observed=${observed?.revision ?? '<absent>'}`,
