@@ -28,6 +28,7 @@ import {
   expectRawSignalFailure,
   injectGitFaultOnce,
   makeSignalFailure,
+  readOperationFact,
 } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
@@ -72,7 +73,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       options?.exec ?? realExec,
     );
     const base = await store.readPublished();
-    return { repositoryDir, workspaceParent, store, base };
+    return { repositoryDir, workspaceParent, store, base, fs };
   }
 
   async function candidate(store: VersionStore, base: VersionId, tag: string) {
@@ -280,6 +281,184 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       context: { stage: 'save_receipt', operationId: 'non-durable-save', commit: { kind: 'applied', version } },
     });
   });
+
+  it('L: begin ready 重放在新实例持续确认原记录，恢复后零新对象/CAS/worktree', async () => {
+    const operationId = 'durable-replay-begin';
+    const durabilityError = Object.assign(new Error('injected begin ready fsync failure'), { code: 'EIO' });
+    const state = { enabled: true, hits: 0 };
+    const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+    const f = await fixture({
+      wrapFs: target => new Proxy(target, {
+        get(object, property, receiver) {
+          if (property === 'syncSync') {
+            return (rel: string): void => {
+              if (state.enabled && rel === refPath) {
+                const revision = object.readSync(rel).trim();
+                const raw = execFileSync('git', [
+                  '--git-dir', object.resolve('.git'), 'cat-file', 'blob', `${revision}:record.json`,
+                ], { encoding: 'utf8', env: GIT_ENV });
+                const record = JSON.parse(raw) as { kind?: string; state?: string };
+                if (record.kind === 'begin' && record.state === 'ready') {
+                  state.hits++;
+                  throw durabilityError;
+                }
+              }
+              object.syncSync(rel);
+            };
+          }
+          const value = Reflect.get(object, property, receiver) as unknown;
+          return typeof value === 'function' ? value.bind(object) : value;
+        },
+      }),
+    });
+    const input = { operationId, base: f.base };
+    const firstError = await f.store.begin(input).catch((caught: unknown) => caught);
+    expect(firstError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: durabilityError,
+      context: { operationId, commit: { kind: 'unknown' } },
+    });
+    expect(state.hits).toBe(1);
+    const original = await readOperationFact(f.repositoryDir, operationId);
+    expect(original.record.kind === 'begin' && original.record.state).toBe('ready');
+
+    const failingAgain = await createGitVersionStore({
+      repositoryDir: f.repositoryDir,
+      workspaceParent: f.workspaceParent,
+      fs: f.fs,
+      audit: makeAudit().audit,
+      openMode: 'create-if-absent',
+    }, realExec);
+    const secondError = await failingAgain.begin(input).catch((caught: unknown) => caught);
+    expect(secondError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: durabilityError,
+      context: { operationId, commit: { kind: 'unknown' } },
+    });
+    expect(state.hits).toBe(2);
+    expect(await readOperationFact(f.repositoryDir, operationId)).toEqual(original);
+
+    state.enabled = false;
+    const mutations = { hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0 };
+    const replayExec: Exec = async (file, args, options) => {
+      if (args.includes('hash-object')) mutations.hashObject++;
+      if (args.includes('mktree')) mutations.mktree++;
+      if (args.includes('commit-tree')) mutations.commitTree++;
+      if (args.includes('update-ref')) mutations.updateRef++;
+      if (args.includes('worktree') && args.includes('add')) mutations.worktreeAdd++;
+      return realExec(file, args, options);
+    };
+    const replayed = await createGitVersionStore({
+      repositoryDir: f.repositoryDir,
+      workspaceParent: f.workspaceParent,
+      fs: f.fs,
+      audit: makeAudit().audit,
+      openMode: 'create-if-absent',
+    }, replayExec);
+    const workspace = await replayed.begin(input);
+    if (original.record.kind !== 'begin' || original.record.state !== 'ready') throw new Error('ready begin fixture expected');
+    expect(workspace).toEqual({ id: original.record.data.workspaceId, base: f.base, path: original.record.data.path });
+    expect(mutations).toEqual({ hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0 });
+    expect(await readOperationFact(f.repositoryDir, operationId)).toEqual(original);
+  });
+
+  it.each(['published', 'noChange', 'conflict'] as const)(
+    'L: publish %s completed 重放持续确认原记录，恢复后返回原结果且零重写',
+    async variant => {
+      const operationId = `durable-replay-publish-${variant}`;
+      const durabilityError = Object.assign(new Error(`injected publish ${variant} receipt fsync failure`), { code: 'EIO' });
+      const state = { enabled: true, hits: 0 };
+      const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+      const f = await fixture({
+        wrapFs: target => new Proxy(target, {
+          get(object, property, receiver) {
+            if (property === 'syncSync') {
+              return (rel: string): void => {
+                if (state.enabled && rel === refPath) {
+                  const revision = object.readSync(rel).trim();
+                  const raw = execFileSync('git', [
+                    '--git-dir', object.resolve('.git'), 'cat-file', 'blob', `${revision}:record.json`,
+                  ], { encoding: 'utf8', env: GIT_ENV });
+                  const record = JSON.parse(raw) as { kind?: string; data?: { status?: string } };
+                  if (record.kind === 'publish' && record.data?.status === 'completed') {
+                    state.hits++;
+                    throw durabilityError;
+                  }
+                }
+                object.syncSync(rel);
+              };
+            }
+            const value = Reflect.get(object, property, receiver) as unknown;
+            return typeof value === 'function' ? value.bind(object) : value;
+          },
+        }),
+      });
+      let candidateVersion = f.base;
+      if (variant !== 'noChange') {
+        candidateVersion = (await candidate(f.store, f.base, `durable-${variant}`)).version;
+      }
+      if (variant === 'conflict') {
+        await f.store.publish({
+          operationId: 'durable-replay-publish-conflict-setup', candidate: candidateVersion,
+          prefix: 'skills/a', expectedPathRevision: null, metadata: 'setup',
+        });
+        candidateVersion = f.base;
+      }
+      const input = {
+        operationId, candidate: candidateVersion, prefix: 'skills/a', expectedPathRevision: null,
+        metadata: 'durable replay',
+      };
+      const firstError = await f.store.publish(input).catch((caught: unknown) => caught);
+      const original = await readOperationFact(f.repositoryDir, operationId);
+      if (original.record.kind !== 'publish' || original.record.data.status !== 'completed' ||
+        original.record.data.result === undefined) throw new Error('completed publish fixture expected');
+      const recorded = original.record.data.result;
+      const expected = recorded.kind === 'published'
+        ? { kind: 'published' as const, version: recorded.version as VersionId }
+        : {
+            kind: 'conflict' as const, current: recorded.current as VersionId,
+            retainedCandidate: recorded.retainedCandidate as VersionId,
+          };
+      const commit = recorded.kind === 'published'
+        ? { kind: 'applied' as const, version: recorded.version as VersionId }
+        : { kind: 'not_applied' as const };
+      expect(firstError).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: durabilityError,
+        context: { stage: 'publish_receipt', operationId, commit },
+      });
+      expect(state.hits).toBe(1);
+      expect(recorded.kind).toBe(variant === 'conflict' ? 'conflict' : 'published');
+      if (variant === 'noChange') expect(expected).toEqual({ kind: 'published', version: f.base });
+
+      const failingAgain = await createGitVersionStore({
+        repositoryDir: f.repositoryDir, workspaceParent: f.workspaceParent, fs: f.fs,
+        audit: makeAudit().audit, openMode: 'create-if-absent',
+      }, realExec);
+      const secondError = await failingAgain.publish(input).catch((caught: unknown) => caught);
+      expect(secondError).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: durabilityError,
+        context: { stage: 'publish_receipt', operationId, commit },
+      });
+      expect(state.hits).toBe(2);
+      expect(await readOperationFact(f.repositoryDir, operationId)).toEqual(original);
+
+      state.enabled = false;
+      const mutations = { hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0 };
+      const replayExec: Exec = async (file, args, options) => {
+        if (args.includes('hash-object')) mutations.hashObject++;
+        if (args.includes('mktree')) mutations.mktree++;
+        if (args.includes('commit-tree')) mutations.commitTree++;
+        if (args.includes('update-ref')) mutations.updateRef++;
+        if (args.includes('worktree') && args.includes('add')) mutations.worktreeAdd++;
+        return realExec(file, args, options);
+      };
+      const replayed = await createGitVersionStore({
+        repositoryDir: f.repositoryDir, workspaceParent: f.workspaceParent, fs: f.fs,
+        audit: makeAudit().audit, openMode: 'create-if-absent',
+      }, replayExec);
+      await expect(replayed.publish(input)).resolves.toEqual(expected);
+      expect(mutations).toEqual({ hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0 });
+      expect(await readOperationFact(f.repositoryDir, operationId)).toEqual(original);
+    },
+  );
 
   it('K: journal hash-object 成功 warning 原文进入 audit，begin 正常完成', async () => {
     const warning = 'warning: journal-hash-object-unique\n';

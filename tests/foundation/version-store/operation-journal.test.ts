@@ -50,7 +50,10 @@ const FS_WRITE_METHODS = new Set([
   'chmodSync', 'utimes', 'utimesSync',
 ]);
 
-function observedFileSystem(baseDir: string): { fs: FileSystem; counts: { writes: number; syncs: number } } {
+function observedFileSystem(
+  baseDir: string,
+  beforeSync?: (path: string) => void,
+): { fs: FileSystem; counts: { writes: number; syncs: number } } {
   const target = new NodeFileSystem({ baseDir });
   const counts = { writes: 0, syncs: 0 };
   const fs = new Proxy(target, {
@@ -58,7 +61,10 @@ function observedFileSystem(baseDir: string): { fs: FileSystem; counts: { writes
       const value = Reflect.get(object, property, receiver) as unknown;
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) => {
-        if (property === 'syncSync') counts.syncs++;
+        if (property === 'syncSync') {
+          counts.syncs++;
+          beforeSync?.(args[0] as string);
+        }
         if (FS_WRITE_METHODS.has(String(property))) counts.writes++;
         return Reflect.apply(value, object, args) as unknown;
       };
@@ -86,6 +92,22 @@ async function seedSaveOperation(repositoryDir: string, operationId: string): Pr
       messageSha256: input.messageSha256, status: 'prepared',
     },
   });
+}
+
+async function seedCompletedSaveOperation(
+  repositoryDir: string,
+  operationId: string,
+  version: string,
+): Promise<{ prepared: OperationHead; completed: OperationRecord; head: OperationHead }> {
+  const prepared = await seedSaveOperation(repositoryDir, operationId);
+  if (prepared.record.kind !== 'save') throw new Error('save fixture expected');
+  const completed: OperationRecord = {
+    ...prepared.record,
+    data: { ...prepared.record.data, status: 'completed', version, noChange: true },
+  };
+  const result = await makeOperationJournal(repositoryDir).replace(prepared, completed);
+  if (result.kind !== 'written') throw new Error('completed save fixture was not written');
+  return { prepared, completed, head: result.head };
 }
 
 const CORRUPT_CASES = [
@@ -166,12 +188,12 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
 
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
-  async function makeStore(exec = realExec): Promise<VersionStore> {
+  async function makeStore(exec = realExec, fs?: FileSystem): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     const { audit } = makeAudit();
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
-      fs: new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
+      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
     }, exec);
   }
 
@@ -185,6 +207,19 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
   function expectReadUnchanged(before: string, counts: { writes: number; syncs: number }): void {
     expect(treeFact(repositoryDir())).toBe(before);
     expect(counts).toEqual({ writes: 0, syncs: 0 });
+  }
+
+  function failingConfirmation(operationId: string) {
+    const cause = Object.assign(new Error(`injected replay confirmation failure: ${operationId}`), { code: 'EIO' });
+    const state = { enabled: true, hits: 0 };
+    const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+    const observed = observedFileSystem(repositoryDir(), rel => {
+      if (state.enabled && rel === refPath) {
+        state.hits++;
+        throw cause;
+      }
+    });
+    return { cause, state, observed };
   }
 
   it('two independent stores converge identical claims and reject cross-kind reuse before business writes', async () => {
@@ -284,6 +319,258 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     }) as typeof realExec;
     const injected = await makeStore(failing);
     await expect(injected.inspectOperation('planned')).rejects.toMatchObject({ kind: 'observation_failed' });
+  });
+
+  it('L: create-only CAS loser and subsequent existing claim both re-confirm the adopted completion', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2319-l-create-only-adoption';
+    const prepared = await seedSaveOperation(repositoryDir(), operationId);
+    if (prepared.record.kind !== 'save') throw new Error('save fixture expected');
+    // Recreate the pre-claim state; the concurrent winner will complete this record.
+    versionGit(repositoryDir(), 'update-ref', '-d', operationRef(operationId));
+    const failure = failingConfirmation(operationId);
+    const entered = deferred();
+    const release = deferred();
+    const losingExec: Exec = async (file, args, options) => {
+      if (args.includes('update-ref') && args.includes(operationRef(operationId))) {
+        entered.resolve();
+        await release.promise;
+      }
+      return realExec(file, args, options);
+    };
+    const loser = makeReader(losingExec, failure.observed.fs);
+    const winner = makeReader();
+    const pending = loser.claim(prepared.record.input, prepared.record).catch((caught: unknown) => caught);
+    await entered.promise;
+    let completedHead: OperationHead;
+    try {
+      const claimed = await winner.claim(prepared.record.input, prepared.record);
+      const completed: OperationRecord = {
+        ...prepared.record,
+        data: { ...prepared.record.data, status: 'completed', version: base, noChange: true },
+      };
+      const written = await winner.replace(claimed, completed);
+      if (written.kind !== 'written') throw new Error('winner fixture did not complete');
+      completedHead = written.head;
+    } finally {
+      release.resolve();
+    }
+    const firstError = await pending;
+    expect(firstError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: failure.cause,
+      context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: base } },
+    });
+    expect(failure.state.hits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(completedHead.revision);
+
+    const secondError = await loser.claim(prepared.record.input, prepared.record).catch((caught: unknown) => caught);
+    expect(secondError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: failure.cause,
+      context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: base } },
+    });
+    expect(failure.state.hits).toBe(2);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(completedHead.revision);
+
+    failure.state.enabled = false;
+    await expect(loser.claim(prepared.record.input, prepared.record)).resolves.toEqual(completedHead);
+    expect(failure.state.hits).toBe(2);
+  });
+
+  it('L: successor CAS adoption keeps failing until the original completed record is durable', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2319-l-successor-adoption';
+    const fixture = await seedCompletedSaveOperation(repositoryDir(), operationId, base);
+    const failure = failingConfirmation(operationId);
+    const reader = makeReader(realExec, failure.observed.fs);
+    const fact = { stage: 'save_receipt', commit: { kind: 'applied', version: base as VersionId } } as const;
+
+    for (const expectedHits of [1, 2]) {
+      const error = await reader.replace(fixture.prepared, fixture.prepared.record, fact)
+        .catch((caught: unknown) => caught);
+      expect(error).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: failure.cause,
+        context: { stage: 'save_receipt', operationId, commit: fact.commit },
+      });
+      expect(failure.state.hits).toBe(expectedHits);
+      expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.head.revision);
+    }
+    failure.state.enabled = false;
+    const adopted = await reader.replace(fixture.prepared, fixture.prepared.record, fact);
+    expect(adopted).toEqual({ kind: 'advanced', head: fixture.head });
+    expect(failure.state.hits).toBe(2);
+  });
+
+  it('L: an adopted different completed version contradicts a known applied fact before syncing', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2319-l-contradictory-adoption';
+    const fixture = await seedCompletedSaveOperation(repositoryDir(), operationId, base);
+    const observed = observedFileSystem(repositoryDir());
+    const reader = makeReader(realExec, observed.fs);
+    const known = fixture.prepared.revision as VersionId;
+    expect(known).not.toBe(base);
+
+    const error = await reader.replace(fixture.prepared, fixture.prepared.record, {
+      stage: 'save_receipt', commit: { kind: 'applied', version: known },
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      kind: 'record_corrupt',
+      context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: known } },
+    });
+    expect(observed.counts.syncs).toBe(0);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.head.revision);
+  });
+
+  it('L: object identity resolution failure retains the adopted applied fact', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2319-l-resolution-fact';
+    const fixture = await seedCompletedSaveOperation(repositoryDir(), operationId, base);
+    const cause = new ProcessExecError({
+      message: 'injected adopted tree resolution failure', exitCode: 128, output: 'resolve failed',
+    });
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('rev-parse') && args.includes(`${fixture.head.revision}^{tree}`)) {
+        hits++;
+        throw cause;
+      }
+      return realExec(file, args, options);
+    };
+    const observed = observedFileSystem(repositoryDir());
+    const reader = makeReader(exec, observed.fs);
+
+    const error = await reader.replace(fixture.prepared, fixture.prepared.record, {
+      stage: 'save_receipt', commit: { kind: 'applied', version: base as VersionId },
+    }).catch((caught: unknown) => caught);
+
+    expect(error).toMatchObject({
+      kind: 'observation_failed', cause,
+      context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: base } },
+    });
+    expect(hits).toBe(1);
+    expect(observed.counts.syncs).toBe(0);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.head.revision);
+  });
+
+  it.each(['packed-refs', 'gc'] as const)(
+    'L: %s existing record confirmation syncs the actual ref/object storage without writes',
+    async storage => {
+      await makeStore();
+      const operationId = `phase2319-l-${storage}`;
+      const head = await seedSaveOperation(repositoryDir(), operationId);
+      if (storage === 'packed-refs') versionGit(repositoryDir(), 'pack-refs', '--all');
+      else versionGit(repositoryDir(), 'gc', '--prune=now');
+      const synced: string[] = [];
+      const observed = observedFileSystem(repositoryDir(), rel => synced.push(rel));
+      const reader = makeReader(realExec, observed.fs);
+
+      await expect(reader.claim(head.record.input, head.record)).resolves.toEqual(head);
+
+      expect(observed.counts.writes).toBe(0);
+      expect(observed.counts.syncs).toBeGreaterThan(0);
+      if (storage === 'packed-refs') {
+        expect(fsSync.existsSync(path.join(repositoryDir(), '.git', ...operationRef(operationId).split('/')))).toBe(false);
+        expect(synced).toContain(path.join('.git', 'packed-refs'));
+        expect(synced).toContain('.git');
+      } else {
+        expect(synced.some(rel => rel.startsWith(path.join('.git', 'objects', 'pack') + path.sep) &&
+          rel.endsWith('.pack'))).toBe(true);
+        expect(synced.some(rel => rel.startsWith(path.join('.git', 'objects', 'pack') + path.sep) &&
+          rel.endsWith('.idx'))).toBe(true);
+        expect(synced).toContain(path.join('.git', 'objects', 'pack'));
+        expect(synced).toContain(path.join('.git', 'objects'));
+      }
+      expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(head.revision);
+    },
+  );
+
+  it('L: a missing packed object cannot be confirmed by skipping absent paths', async () => {
+    await makeStore();
+    const operationId = 'phase2319-l-missing-pack';
+    const head = await seedSaveOperation(repositoryDir(), operationId);
+    versionGit(repositoryDir(), 'gc', '--prune=now');
+    const target = new NodeFileSystem({ baseDir: repositoryDir() });
+    const packPath = path.join('.git', 'objects', 'pack');
+    let listHits = 0;
+    const fs = new Proxy(target, {
+      get(object, property, receiver) {
+        if (property === 'list') {
+          return async (rel: string) => {
+            if (rel === packPath) {
+              listHits++;
+              return [];
+            }
+            return object.list(rel);
+          };
+        }
+        const value = Reflect.get(object, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(object) : value;
+      },
+    });
+
+    const error = await makeReader(realExec, fs).claim(head.record.input, head.record)
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: 'persistence_unconfirmed', context: { operationId } });
+    expect(listHits).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(head.revision);
+  });
+
+  it('L: loose ref disappearance without packed-refs is loud instead of a successful skip', async () => {
+    await makeStore();
+    const operationId = 'phase2319-l-disappearing-ref';
+    const head = await seedSaveOperation(repositoryDir(), operationId);
+    versionGit(repositoryDir(), 'update-ref', BACKUP_REF, head.revision);
+    const target = new NodeFileSystem({ baseDir: repositoryDir() });
+    const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+    let probes = 0;
+    const fs = new Proxy(target, {
+      get(object, property, receiver) {
+        if (property === 'exists') {
+          return async (rel: string) => {
+            if (rel === refPath) {
+              probes++;
+              fsSync.rmSync(object.resolve(rel));
+              return false;
+            }
+            return object.exists(rel);
+          };
+        }
+        const value = Reflect.get(object, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(object) : value;
+      },
+    });
+
+    const error = await makeReader(realExec, fs).claim(head.record.input, head.record)
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({ kind: 'persistence_unconfirmed', context: { operationId } });
+    expect(probes).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', BACKUP_REF)).toBe(head.revision);
+  });
+
+  it('L: completed read and inspect remain zero-write zero-sync', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const ws = await store.begin({ operationId: 'phase2319-l-readonly-begin', base });
+    await store.save({ workspaceId: ws.id, operationId: 'phase2319-l-readonly-save', message: 'readonly' });
+    const observed = observedFileSystem(repositoryDir());
+    const before = treeFact(repositoryDir());
+    const reader = makeReader(realExec, observed.fs);
+    const reopened = await makeStore(realExec, observed.fs);
+    // Opening a ready store confirms its descriptor; the read/inspect calls below do not.
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+
+    await expect(reader.read('phase2319-l-readonly-save')).resolves.toMatchObject({
+      record: { kind: 'save', data: { status: 'completed' } },
+    });
+    await expect(reopened.inspectOperation('phase2319-l-readonly-save')).resolves.toMatchObject({
+      kind: 'save', status: 'completed', version: base,
+    });
+    expectReadUnchanged(before, observed.counts);
   });
 
   it('J: only an absent direct ref is null; loose and packed commits retain the same record with zero writes/syncs', async () => {

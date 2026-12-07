@@ -10,8 +10,10 @@ import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import type { OperationRecord } from '../../../src/foundation/version-store/operation-records.js';
 import {
   VersionStoreError,
@@ -72,11 +74,11 @@ describe.skipIf(!gitAvailable)('VersionStore 保存事实（Phase 2319 Step G）
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
 
-  async function makeStore(exec: Exec = realExec, audit?: Audit): Promise<VersionStore> {
+  async function makeStore(exec: Exec = realExec, audit?: Audit, fs?: FileSystem): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
-      fs: new NodeFileSystem({ baseDir: repositoryDir() }),
+      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }),
       audit: audit ?? makeAudit().audit,
       openMode: 'create-if-absent',
     }, exec);
@@ -115,6 +117,93 @@ describe.skipIf(!gitAvailable)('VersionStore 保存事实（Phase 2319 Step G）
     });
     expect(versionGit(repositoryDir(), 'rev-parse', workspaceRef(ws.id))).toBe(first);
   });
+
+  it.each([
+    { name: 'changed', noChange: false, initial: 'captured bytes\n' },
+    { name: 'noChange', noChange: true, initial: '' },
+  ] as const)(
+    'L: $name completed save 重放持续确认原记录，恢复后零重写且不捕获新字节',
+    async variant => {
+      const { base, ws, file } = await beginWorkspace(variant.initial);
+      if (variant.noChange) fsSync.rmSync(file);
+      const operationId = `durable-replay-save-${variant.name}`;
+      const input = { workspaceId: ws.id, operationId, message: 'durable replay' };
+      const durabilityError = Object.assign(new Error(`injected ${variant.name} receipt fsync failure`), { code: 'EIO' });
+      const state = { enabled: true, hits: 0 };
+      const target = new NodeFileSystem({ baseDir: repositoryDir() });
+      const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+      const failingFs = new Proxy(target, {
+        get(object, property, receiver) {
+          if (property === 'syncSync') {
+            return (rel: string): void => {
+              if (state.enabled && rel === refPath) {
+                const revision = object.readSync(rel).trim();
+                const raw = versionGit(repositoryDir(), 'cat-file', 'blob', `${revision}:record.json`);
+                const record = JSON.parse(raw) as OperationRecord;
+                if (record.kind === 'save' && record.data.status === 'completed') {
+                  state.hits++;
+                  throw durabilityError;
+                }
+              }
+              object.syncSync(rel);
+            };
+          }
+          const value = Reflect.get(object, property, receiver) as unknown;
+          return typeof value === 'function' ? value.bind(object) : value;
+        },
+      });
+      const failing = await makeStore(realExec, undefined, failingFs);
+      const firstError = await failing.save(input).catch((caught: unknown) => caught);
+      const version = versionGit(repositoryDir(), 'rev-parse', workspaceRef(ws.id)) as VersionId;
+      const original = await readOperationFact(repositoryDir(), operationId);
+
+      expect(firstError).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: durabilityError,
+        context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version } },
+      });
+      expect(state.hits).toBe(1);
+      expect(original.record.kind === 'save' && original.record.data).toMatchObject({
+        status: 'completed', version, noChange: variant.noChange,
+      });
+      fsSync.writeFileSync(file, 'late bytes must not be recaptured\n');
+
+      const stillFailing = await makeStore(realExec, undefined, failingFs);
+      const secondError = await stillFailing.save(input).catch((caught: unknown) => caught);
+      expect(secondError).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: durabilityError,
+        context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version } },
+      });
+      expect(state.hits).toBe(2);
+      expect(await readOperationFact(repositoryDir(), operationId)).toEqual(original);
+
+      state.enabled = false;
+      const mutations = { hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0, captureAdd: 0 };
+      const replayExec: Exec = async (fileToRun, args, options) => {
+        if (args.includes('hash-object')) mutations.hashObject++;
+        if (args.includes('mktree')) mutations.mktree++;
+        if (args.includes('commit-tree')) mutations.commitTree++;
+        if (args.includes('update-ref')) mutations.updateRef++;
+        if (args.includes('worktree') && args.includes('add')) mutations.worktreeAdd++;
+        if (saveIndex(options, ws.id) !== undefined && args.includes('add')) mutations.captureAdd++;
+        return realExec(fileToRun, args, options);
+      };
+      const replayed = await makeStore(replayExec, undefined, failingFs);
+      await expect(replayed.save(input)).resolves.toBe(version);
+
+      expect(mutations).toEqual({
+        hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0, captureAdd: 0,
+      });
+      expect(state.hits).toBe(2);
+      expect(await readOperationFact(repositoryDir(), operationId)).toEqual(original);
+      expect(versionGit(repositoryDir(), 'rev-parse', workspaceRef(ws.id))).toBe(version);
+      if (variant.noChange) {
+        expect(version).toBe(base);
+      } else {
+        expect((await exportedBytes(replayed, version, `durable-replay-${variant.name}`)).toString('utf8'))
+          .toBe(variant.initial);
+      }
+    },
+  );
 
   for (const barrier of ['capture', 'workspace', 'receipt'] as const) {
     it(`同 ID 双实例 ${barrier} 屏障：采用同一事实且 prepared 不覆盖 completed`, async () => {
