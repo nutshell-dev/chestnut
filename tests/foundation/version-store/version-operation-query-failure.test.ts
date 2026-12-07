@@ -27,9 +27,18 @@ import { createGitVersionStore } from '../../../src/foundation/version-store/ver
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { makeOperationJournal, readOperationFact, replaceOperationFact } from './operation-test-helper.js';
+import {
+  deterministicGate,
+  expectRawSignalFailure,
+  injectGitFaultOnce,
+  makeOperationJournal,
+  makeSignalFailure,
+  readOperationFact,
+  replaceOperationFact,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -198,9 +207,15 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     const { audit, events } = makeAudit();
     let counter = 0;
 
-    async function makeStore(exec?: Exec, fileSystem?: FileSystem): Promise<VersionStore> {
+    async function makeStore(
+      exec?: Exec,
+      fileSystem?: FileSystem,
+      auditOverride?: ReturnType<typeof makeAudit>['audit'],
+    ): Promise<VersionStore> {
       const fs = fileSystem ?? new NodeFileSystem({ baseDir: repositoryDir });
-      return createGitVersionStore({ repositoryDir, workspaceParent, fs, audit, openMode: 'create-if-absent' }, exec ?? realExec);
+      return createGitVersionStore({
+        repositoryDir, workspaceParent, fs, audit: auditOverride ?? audit, openMode: 'create-if-absent',
+      }, exec ?? realExec);
     }
 
     const fixture = {
@@ -518,4 +533,459 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       expect(git(f.repositoryDir, 'rev-parse', BACKUP_REF)).toBe(head.revision);
     });
   }
+
+  // Phase 2323 Step C: every helper below inspectOperation inherits the
+  // per-call readonly diagnostic policy, rather than the instance-owned policy.
+  type Fixture = Awaited<ReturnType<typeof makeFixture>>;
+  type QueryTarget = {
+    name: string;
+    predicate: (args: readonly string[]) => boolean;
+    /** merge-base --is-ancestor 的未应用分支真实返回 1；warning 随该非零原文注入。 */
+    warningExitCode?: 1;
+  };
+  const ALL_QUERY_FAULTS = ['warning', 'exit', 'signal'] as const;
+
+  function countedAudit() {
+    const { audit } = makeAudit();
+    let calls = 0;
+    return {
+      audit: {
+        ...audit,
+        write: (type: string, ...cols: (string | number)[]) => {
+          calls++;
+          audit.write(type, ...cols);
+        },
+      },
+      calls: () => calls,
+      reset: () => { calls = 0; },
+    };
+  }
+
+  async function expectReadonlySuccess(f: Fixture, operationId: string, expected: unknown): Promise<void> {
+    const observed = observedFileSystem(f.repositoryDir);
+    const audit = countedAudit();
+    const store = await f.makeStore(undefined, observed.fs, audit.audit);
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+    audit.reset();
+    const before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation(operationId)).resolves.toEqual(expected);
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    expect(audit.calls()).toBe(0);
+  }
+
+  async function expectReadonlyFaults(
+    f: Fixture,
+    operationId: string,
+    targets: readonly QueryTarget[],
+  ): Promise<void> {
+    for (const target of targets) {
+      for (const fault of ALL_QUERY_FAULTS) {
+        const tag = `phase2323-${target.name}-${fault}`;
+        const warning = `warning: ${tag}\n`;
+        const warningFailure = new ProcessExecError({
+          message: tag, exitCode: target.warningExitCode ?? 1, output: warning, stderr: warning,
+        });
+        const ordinary = new ProcessExecError({
+          message: tag, exitCode: 128,
+          output: `output:${tag}`, stderr: `stderr:${tag}`,
+        }) as ProcessExecError & { stdout?: string };
+        ordinary.stdout = `stdout:${tag}`;
+        const signal = makeSignalFailure(tag);
+        const gate = deterministicGate();
+        const injected = injectGitFaultOnce(
+          target.predicate,
+          gate,
+          fault === 'warning'
+            ? target.warningExitCode === undefined ? { warning } : { cause: warningFailure }
+            : { cause: fault === 'exit' ? ordinary : signal.cause },
+        );
+        let armed = false;
+        const exec: Exec = (async (cmd: string, args: string[], opts: unknown) => armed
+          ? injected.execute(cmd, args, opts as never)
+          : realExec(cmd, args, opts as never)) as Exec;
+        const observed = observedFileSystem(f.repositoryDir);
+        const audit = countedAudit();
+        const store = await f.makeStore(exec, observed.fs, audit.audit);
+        armed = true;
+        observed.counts.writes = 0;
+        observed.counts.syncs = 0;
+        audit.reset();
+        const before = treeFact(f.repositoryDir);
+        const pending = store.inspectOperation(operationId).catch((cause: unknown) => cause);
+        try { await gate.entered; } finally { gate.release(); }
+        const error = await pending;
+
+        expect(injected.hits()).toBe(1);
+        expect(error).toMatchObject({ context: { stage: 'observe', operationId } });
+        if (fault === 'warning') {
+          expect(error).toMatchObject({ kind: 'observation_failed' });
+          expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
+          if (target.warningExitCode !== undefined) expect((error as VersionStoreError).cause).toBe(warningFailure);
+        } else if (fault === 'exit') {
+          expect(isExpectedReadError(error, 'observation_failed', ordinary, tag)).toBe(true);
+        } else {
+          expect(error).toMatchObject({ kind: 'backend_failure' });
+          expectRawSignalFailure(error, signal);
+        }
+        expect(treeFact(f.repositoryDir)).toBe(before);
+        expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+        expect(audit.calls()).toBe(0);
+      }
+    }
+  }
+
+  async function saveCandidateFixture(f: Fixture, tag: string, applied: boolean) {
+    const base = f.published() as VersionId;
+    await f.beginEdit(base, tag, { 'skills/a/SKILL.md': `${tag}\n` });
+    const operationId = `${tag}-save`;
+    const completed = await readOperationFact(f.repositoryDir, operationId);
+    if (completed.record.kind !== 'save' || completed.record.data.candidate === undefined ||
+      completed.record.data.baseTip === undefined) throw new Error('completed save candidate fixture expected');
+    const data = completed.record.data;
+    await replaceOperationFact(f.repositoryDir, completed, {
+      ...completed.record,
+      data: { ...data, status: 'candidate', version: undefined, noChange: undefined },
+    });
+    const branch = `refs/version/workspaces/${data.workspaceId}`;
+    if (!applied) git(f.repositoryDir, 'update-ref', branch, data.baseTip, data.candidate);
+    return {
+      operationId,
+      workspaceId: data.workspaceId,
+      candidate: data.candidate,
+      branch,
+      tip: applied ? data.candidate : data.baseTip,
+    };
+  }
+
+  async function publishQueryFixture(
+    f: Fixture,
+    tag: string,
+    variant: 'prepared-applied' | 'prepared-unapplied' | 'completed-published' | 'completed-conflict' | 'completed-noChange',
+  ) {
+    const operationId = `${tag}-publish`;
+    const metadata = `metadata:${tag}`;
+    if (variant === 'completed-conflict') {
+      const seedBase = f.published() as VersionId;
+      const seed = await f.beginEdit(seedBase, `${tag}-seed`, { 'skills/a/SKILL.md': `${tag}-seed\n` });
+      await f.publish(undefined, {
+        operationId: `${tag}-seed-publish`, candidate: seed.candidate, prefix: 'skills/a',
+        expectedPathRevision: null, metadata: 'conflict seed',
+      });
+      await f.publish(undefined, {
+        operationId, candidate: seedBase, prefix: 'skills/a', expectedPathRevision: null, metadata,
+      });
+    } else {
+      if (variant === 'completed-noChange') {
+        const initial = f.published() as VersionId;
+        const seed = await f.beginEdit(initial, `${tag}-seed`, { 'skills/a/SKILL.md': `${tag}-seed\n` });
+        await f.publish(undefined, {
+          operationId: `${tag}-seed-publish`, candidate: seed.candidate, prefix: 'skills/a',
+          expectedPathRevision: null, metadata: 'noChange seed',
+        });
+      }
+      const base = f.published() as VersionId;
+      const edit = variant === 'completed-noChange'
+        ? { candidate: git(f.repositoryDir, 'commit-tree', `${base}^{tree}`, '-p', base, '-m', `${tag}-nochange`) as VersionId }
+        : await f.beginEdit(base, `${tag}-edit`, { 'skills/a/SKILL.md': `${tag}-published\n` });
+      if (variant === 'completed-noChange') {
+        git(f.repositoryDir, 'update-ref', `refs/version/candidates/${tag}`, edit.candidate);
+      }
+      await f.publish(undefined, {
+        operationId, candidate: edit.candidate, prefix: 'skills/a',
+        expectedPathRevision: variant === 'completed-noChange' ? base : null, metadata,
+      });
+      if (variant === 'prepared-applied' || variant === 'prepared-unapplied') {
+        const completed = await readOperationFact(f.repositoryDir, operationId);
+        if (completed.record.kind !== 'publish') throw new Error('publish fixture expected');
+        await replaceOperationFact(f.repositoryDir, completed, {
+          ...completed.record,
+          data: { ...completed.record.data, status: 'prepared', result: undefined },
+        });
+        if (variant === 'prepared-unapplied') {
+          const attempt = completed.record.data.attempts[0];
+          if (attempt === undefined) throw new Error('unapplied publish attempt fixture expected');
+          git(f.repositoryDir, 'update-ref', 'refs/version/published', attempt.base, attempt.commit);
+        }
+      }
+    }
+    const current = await readOperationFact(f.repositoryDir, operationId);
+    if (current.record.kind !== 'publish') throw new Error('publish query fixture expected');
+    return {
+      operationId,
+      metadata,
+      record: current.record.data,
+      publishedHead: f.published(),
+    };
+  }
+
+  it('Phase2323 C: begin planned/ready and completed save are read-only without Git helper faults', async () => {
+    const f = await makeFixture();
+    const setup = await f.makeStore();
+    const base = f.published() as VersionId;
+    const operationId = 'phase2323-readonly-begin';
+    const workspace = await setup.begin({ operationId, base });
+    await expectReadonlySuccess(f, operationId, {
+      kind: 'workspace', operationId, workspaceId: workspace.id, path: workspace.path, base,
+    });
+
+    const saveOperation = 'phase2323-readonly-save';
+    fsSync.mkdirSync(path.join(workspace.path, 'skills', 'a'), { recursive: true });
+    fsSync.writeFileSync(path.join(workspace.path, 'skills', 'a', 'SKILL.md'), 'completed save\n');
+    const version = await setup.save({ workspaceId: workspace.id, operationId: saveOperation, message: 'completed' });
+    await expectReadonlySuccess(f, saveOperation, {
+      kind: 'save', operationId: saveOperation, status: 'completed', workspaceId: workspace.id, version,
+    });
+
+    const ready = await readOperationFact(f.repositoryDir, operationId);
+    if (ready.record.kind !== 'begin' || ready.record.state !== 'ready') throw new Error('ready begin fixture expected');
+    await replaceOperationFact(f.repositoryDir, ready, {
+      schema: 2, kind: 'begin', operationId, input: ready.record.input,
+      state: 'planned', workspaceId: ready.record.data.workspaceId, path: ready.record.data.path,
+    });
+    const observed = observedFileSystem(f.repositoryDir);
+    const audit = countedAudit();
+    const store = await f.makeStore(undefined, observed.fs, audit.audit);
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+    audit.reset();
+    const before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation(operationId)).rejects.toMatchObject({
+      kind: 'observation_failed', context: { stage: 'observe', operationId },
+    });
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    expect(audit.calls()).toBe(0);
+  });
+
+  it('Phase2323 C: applied save candidate tip/ancestry diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await saveCandidateFixture(f, 'phase2323-save-applied', true);
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'save', operationId: fixture.operationId, status: 'completed',
+      workspaceId: fixture.workspaceId, version: fixture.candidate,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [
+      {
+        name: 'save-applied-tip',
+        predicate: args => args.includes('rev-parse') && args.at(-1) === `${fixture.branch}^{commit}`,
+      },
+      {
+        name: 'save-applied-ancestor',
+        predicate: args => args.includes('merge-base') && args.at(-2) === fixture.candidate && args.at(-1) === fixture.tip,
+      },
+    ]);
+  });
+
+  it('Phase2323 C: unapplied save candidate diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await saveCandidateFixture(f, 'phase2323-save-unapplied', false);
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'save', operationId: fixture.operationId, status: 'prepared',
+      workspaceId: fixture.workspaceId, version: null,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [
+      {
+        name: 'save-unapplied-tip',
+        predicate: args => args.includes('rev-parse') && args.at(-1) === `${fixture.branch}^{commit}`,
+      },
+      {
+        name: 'save-unapplied-ancestor',
+        predicate: args => args.includes('merge-base') && args.at(-2) === fixture.candidate && args.at(-1) === fixture.tip,
+        warningExitCode: 1,
+      },
+    ]);
+  });
+
+  it('Phase2323 C: applied prepared publish attempt diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await publishQueryFixture(f, 'phase2323-publish-prepared-applied', 'prepared-applied');
+    const attempt = fixture.record.attempts[0];
+    if (attempt === undefined) throw new Error('applied publish attempt expected');
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'publish', operationId: fixture.operationId, status: 'completed',
+      result: { kind: 'published', version: attempt.commit }, metadata: fixture.metadata,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [
+      {
+        name: 'publish-prepared-applied-rev-list',
+        predicate: args => args.includes('rev-list') && args.includes('--parents') && args.at(-1) === attempt.commit,
+      },
+      {
+        name: 'publish-prepared-applied-ancestor',
+        predicate: args => args.includes('merge-base') && args.at(-2) === attempt.commit &&
+          args.at(-1) === fixture.publishedHead,
+      },
+    ]);
+  });
+
+  it('Phase2323 C: unapplied prepared publish attempt diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await publishQueryFixture(f, 'phase2323-publish-prepared-unapplied', 'prepared-unapplied');
+    const attempt = fixture.record.attempts[0];
+    if (attempt === undefined) throw new Error('unapplied publish attempt expected');
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'publish', operationId: fixture.operationId, status: 'prepared',
+      result: undefined, metadata: fixture.metadata,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [
+      {
+        name: 'publish-prepared-unapplied-rev-list',
+        predicate: args => args.includes('rev-list') && args.includes('--parents') && args.at(-1) === attempt.commit,
+      },
+      {
+        name: 'publish-prepared-unapplied-ancestor',
+        predicate: args => args.includes('merge-base') && args.at(-2) === attempt.commit &&
+          args.at(-1) === fixture.publishedHead,
+        warningExitCode: 1,
+      },
+    ]);
+  });
+
+  it('Phase2323 C: completed published validation diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await publishQueryFixture(f, 'phase2323-publish-completed', 'completed-published');
+    const attempt = fixture.record.attempts[0];
+    if (attempt === undefined) throw new Error('completed publish attempt expected');
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'publish', operationId: fixture.operationId, status: 'completed',
+      result: { kind: 'published', version: attempt.commit }, metadata: fixture.metadata,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [{
+      name: 'publish-completed-attempt-ancestor',
+      predicate: args => args.includes('merge-base') && args.at(-2) === attempt.commit &&
+        args.at(-1) === fixture.publishedHead,
+    }]);
+  });
+
+  it('Phase2323 C: completed conflict published-head diagnostics stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await publishQueryFixture(f, 'phase2323-conflict-completed', 'completed-conflict');
+    if (fixture.record.result?.kind !== 'conflict') throw new Error('completed conflict fixture expected');
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'publish', operationId: fixture.operationId, status: 'completed',
+      result: fixture.record.result, metadata: fixture.metadata,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [{
+      name: 'publish-completed-conflict-head',
+      predicate: args => args.includes('rev-parse') && args.at(-1) === 'refs/version/published^{commit}',
+    }]);
+  });
+
+  it('Phase2323 C: completed noChange ancestry and both prefix helpers stay readonly', async () => {
+    const f = await makeFixture();
+    const fixture = await publishQueryFixture(f, 'phase2323-nochange-completed', 'completed-noChange');
+    if (fixture.record.result?.kind !== 'published') throw new Error('completed noChange fixture expected');
+    const recorded = fixture.record.result.version;
+    expect(recorded).not.toBe(fixture.record.candidate);
+    await expectReadonlySuccess(f, fixture.operationId, {
+      kind: 'publish', operationId: fixture.operationId, status: 'completed',
+      result: { kind: 'published', version: recorded }, metadata: fixture.metadata,
+    });
+    await expectReadonlyFaults(f, fixture.operationId, [
+      {
+        name: 'publish-nochange-version-ancestor',
+        predicate: args => args.includes('merge-base') && args.at(-2) === recorded &&
+          args.at(-1) === fixture.publishedHead,
+      },
+      {
+        name: 'publish-nochange-recorded-prefix',
+        predicate: args => args.includes('rev-parse') && args.at(-1) === `${recorded}:skills/a`,
+      },
+      {
+        name: 'publish-nochange-candidate-prefix',
+        predicate: args => args.includes('rev-parse') && args.at(-1) === `${fixture.record.candidate}:skills/a`,
+      },
+    ]);
+  });
+
+  it('Phase2323 C: gated query and owned action on one instance keep separate diagnostic policies', async () => {
+    const f = await makeFixture();
+    const fixture = await saveCandidateFixture(f, 'phase2323-concurrent-query', true);
+    const queryWarning = 'warning: phase2323-concurrent-query-readonly\n';
+    const actionWarning = 'warning: phase2323-concurrent-action-owned\n';
+    const actionBase = f.published() as VersionId;
+    const auditError = new Error('phase2323 concurrent owned audit unavailable');
+    const queryGate = deterministicGate();
+    const actionGate = deterministicGate();
+    let queryHits = 0;
+    let actionHits = 0;
+    let actionArmed = false;
+    const exec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
+      if (cmd === 'git' && queryHits === 0 && args.includes('rev-parse') &&
+        args.at(-1) === `${fixture.branch}^{commit}`) {
+        queryHits++;
+        queryGate.arrive();
+        await queryGate.released;
+        const result = await realExec(cmd, args, opts as never);
+        return { ...result, stderr: (result.stderr ?? '') + queryWarning };
+      }
+      if (cmd === 'git' && actionArmed && actionHits === 0 && args.includes('cat-file') &&
+        args.includes('-t') && args.at(-1) === actionBase) {
+        actionHits++;
+        actionGate.arrive();
+        await actionGate.released;
+        const result = await realExec(cmd, args, opts as never);
+        return { ...result, stderr: (result.stderr ?? '') + actionWarning };
+      }
+      return realExec(cmd, args, opts as never);
+    }) as Exec;
+    const observed = observedFileSystem(f.repositoryDir);
+    const { audit: baseAudit } = makeAudit();
+    let auditCalls = 0;
+    const audit = {
+      ...baseAudit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        auditCalls++;
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) throw auditError;
+        baseAudit.write(type, ...cols);
+      },
+    };
+    const store = await f.makeStore(exec, observed.fs, audit);
+    const queryPending = store.inspectOperation(fixture.operationId).catch((cause: unknown) => cause);
+    try {
+      await queryGate.entered;
+      actionArmed = true;
+      const actionPending = store.begin({
+        operationId: 'phase2323-concurrent-owned-action', base: actionBase,
+      }).catch((cause: unknown) => cause);
+      try { await actionGate.entered; } finally { actionGate.release(); }
+      const actionError = await actionPending;
+      expect(actionHits).toBe(1);
+      expect(actionError).toMatchObject({
+        kind: 'backend_failure', cause: auditError,
+        context: { stage: 'audit', operationId: 'phase2323-concurrent-owned-action' },
+      });
+      expect(auditCalls).toBe(1);
+      const diagnosticDir = path.join(f.repositoryDir, '.git', 'version-store', 'diagnostics');
+      const files = fsSync.readdirSync(diagnosticDir).filter(name => name.endsWith('.json'));
+      expect(files).toHaveLength(1);
+      const diagnostic = JSON.parse(fsSync.readFileSync(path.join(diagnosticDir, files[0]), 'utf8')) as {
+        diagnostic: { stderr: string };
+        auditError: { message: string };
+      };
+      expect(diagnostic.diagnostic.stderr).toBe(actionWarning);
+      expect(diagnostic.auditError.message).toBe(auditError.message);
+
+      observed.counts.writes = 0;
+      observed.counts.syncs = 0;
+      auditCalls = 0;
+      const beforeQueryRelease = treeFact(f.repositoryDir);
+      queryGate.release();
+      const queryError = await queryPending;
+      expect(queryHits).toBe(1);
+      expect(queryError).toMatchObject({
+        kind: 'observation_failed', context: { stage: 'observe', operationId: fixture.operationId },
+      });
+      expect((queryError as VersionStoreError).context.evidence).toContain(`stderr=${queryWarning}`);
+      expect(auditCalls).toBe(0);
+      expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+      expect(treeFact(f.repositoryDir)).toBe(beforeQueryRelease);
+    } finally {
+      actionGate.release();
+      queryGate.release();
+      await queryPending;
+    }
+  });
 });
