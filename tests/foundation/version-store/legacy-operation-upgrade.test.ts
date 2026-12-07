@@ -4,8 +4,11 @@ import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
+import type { OperationRecord } from '../../../src/foundation/version-store/operation-records.js';
 import {
   inspectVersionRepository,
   VersionStoreError,
@@ -61,11 +64,11 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
 
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
-  async function makeStore(exec: Exec = realExec, audit = makeAudit().audit): Promise<VersionStore> {
+  async function makeStore(exec: Exec = realExec, audit = makeAudit().audit, fs?: FileSystem): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
-      fs: new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
+      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
     }, exec);
   }
   function descriptor(): Record<string, unknown> {
@@ -149,6 +152,65 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     const after = versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')
       .split('\n').filter(Boolean);
     expect(after).toHaveLength(3);
+  });
+
+  it('L: create-only import of an existing record re-confirms it across reopened upgrades', async () => {
+    await completedFacts();
+    convertOperationsToLegacyFixture(repositoryDir());
+    await importOneLegacyFact(repositoryDir());
+    const ref = versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/').trim();
+    const revision = versionGit(repositoryDir(), 'rev-parse', ref);
+    const existing = JSON.parse(versionGit(repositoryDir(), 'cat-file', 'blob', `${revision}:record.json`)) as OperationRecord;
+    const operationId = existing.operationId;
+    const durabilityError = Object.assign(new Error('injected existing legacy import fsync failure'), { code: 'EIO' });
+    const state = { enabled: true, hits: 0 };
+    const target = new NodeFileSystem({ baseDir: repositoryDir() });
+    const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+    const fs = new Proxy(target, {
+      get(object, property, receiver) {
+        if (property === 'syncSync') {
+          return (rel: string): void => {
+            if (state.enabled && rel === refPath) {
+              state.hits++;
+              throw durabilityError;
+            }
+            object.syncSync(rel);
+          };
+        }
+        const value = Reflect.get(object, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(object) : value;
+      },
+    });
+
+    const firstError = await makeStore(realExec, makeAudit().audit, fs).catch((caught: unknown) => caught);
+    expect(firstError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: durabilityError, context: { operationId },
+    });
+    expect(state.hits).toBe(1);
+    expect(descriptor().storageFormat).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', ref)).toBe(revision);
+
+    const mutations = { hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0 };
+    const replayExec: Exec = async (file, args, options) => {
+      if (args.includes('hash-object')) mutations.hashObject++;
+      if (args.includes('mktree')) mutations.mktree++;
+      if (args.includes('commit-tree')) mutations.commitTree++;
+      if (args.includes('update-ref')) mutations.updateRef++;
+      return realExec(file, args, options);
+    };
+    const secondError = await makeStore(replayExec, makeAudit().audit, fs).catch((caught: unknown) => caught);
+    expect(secondError).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: durabilityError, context: { operationId },
+    });
+    expect(state.hits).toBe(2);
+    expect(mutations).toEqual({ hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0 });
+    expect(descriptor().storageFormat).toBe(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', ref)).toBe(revision);
+
+    state.enabled = false;
+    await makeStore(realExec, makeAudit().audit, fs);
+    expect(descriptor().storageFormat).toBe(2);
+    expect(versionGit(repositoryDir(), 'rev-parse', ref)).toBe(revision);
   });
 
   it('corrupt legacy JSON fails before import or format switching', async () => {

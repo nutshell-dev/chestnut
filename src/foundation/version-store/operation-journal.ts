@@ -28,6 +28,7 @@ import {
   type CommitFact,
   type VersionFailureContext,
   type VersionStoreErrorKind,
+  type VersionId,
 } from './version-types.js';
 
 export const OPERATION_REF_PREFIX = 'refs/version/operations/';
@@ -169,12 +170,20 @@ export class GitOperationJournal implements OperationJournal {
     operationId?: string,
     stdin?: string,
     raw = false,
+    fact?: OperationWriteFact,
   ): Promise<string> {
-    const result = await this.gitExec(args, policy, { stdin, raw }, operationId);
+    const result = await this.gitExec(args, policy, { stdin, raw }, operationId, fact);
     if (!result.ok) {
+      const evidence = gitEvidence(result);
+      if (fact !== undefined) {
+        throw new VersionStoreError(
+          'observation_failed', `git ${args[0]} failed while observing operation journal`,
+          { cause: result.cause, context: { ...this.diagnosticContext(operationId, fact), evidence } },
+        );
+      }
       throw error(
         'observation_failed', `git ${args[0]} failed while observing operation journal`, operationId,
-        result.cause, gitEvidence(result),
+        result.cause, evidence,
       );
     }
     return result.stdout;
@@ -254,7 +263,7 @@ export class GitOperationJournal implements OperationJournal {
     return path.join(path.relative(path.dirname(this.options.realGitDir), this.options.realGitDir), ...segments);
   }
 
-  /** Confirm the ref, its parent directories and all newly written loose objects. */
+  /** Confirm exactly this record's ref and objects, whether loose or packed. */
   private async confirmDurability(
     operationId: string,
     objectIds: readonly string[],
@@ -262,22 +271,51 @@ export class GitOperationJournal implements OperationJournal {
   ): Promise<void> {
     const ref = operationRef(operationId);
     const refPath = this.relativeGitPath(...ref.split('/'));
-    const paths = new Set<string>([
-      refPath,
-      path.dirname(refPath),
-      path.dirname(path.dirname(refPath)),
-      this.relativeGitPath('refs'),
-      this.relativeGitPath('objects'),
-      this.relativeGitPath('objects', 'pack'),
-    ]);
-    for (const oid of objectIds) {
-      paths.add(this.relativeGitPath('objects', oid.slice(0, 2), oid.slice(2)));
-      paths.add(this.relativeGitPath('objects', oid.slice(0, 2)));
-    }
+    const gitPath = this.relativeGitPath();
+    const objectsPath = this.relativeGitPath('objects');
+    const packPath = this.relativeGitPath('objects', 'pack');
     try {
-      for (const target of paths) {
-        if (await this.options.fs.exists(target)) this.options.fs.syncSync(target);
+      if (await this.options.fs.exists(refPath)) {
+        this.options.fs.syncSync(refPath);
+        for (const parent of [
+          path.dirname(refPath), path.dirname(path.dirname(refPath)),
+          this.relativeGitPath('refs'), gitPath,
+        ]) this.options.fs.syncSync(parent);
+      } else {
+        const packedRefs = this.relativeGitPath('packed-refs');
+        if (!await this.options.fs.exists(packedRefs)) {
+          const missing = new Error(`operation ref is neither loose nor present in packed-refs: ${ref}`) as NodeJS.ErrnoException;
+          missing.code = 'ENOENT';
+          throw missing;
+        }
+        this.options.fs.syncSync(packedRefs);
+        this.options.fs.syncSync(gitPath);
       }
+
+      const looseDirectories = new Set<string>();
+      let needsPack = false;
+      for (const oid of objectIds) {
+        const loose = this.relativeGitPath('objects', oid.slice(0, 2), oid.slice(2));
+        if (await this.options.fs.exists(loose)) {
+          this.options.fs.syncSync(loose);
+          looseDirectories.add(path.dirname(loose));
+        } else {
+          needsPack = true;
+        }
+      }
+      for (const directory of looseDirectories) this.options.fs.syncSync(directory);
+      if (needsPack) {
+        const entries = await this.options.fs.list(packPath);
+        const files = entries.filter(entry => entry.isFile && /\.(?:pack|idx)$/.test(entry.name));
+        const packs = new Set(files.filter(entry => entry.name.endsWith('.pack')).map(entry => entry.name.slice(0, -5)));
+        const indexes = new Set(files.filter(entry => entry.name.endsWith('.idx')).map(entry => entry.name.slice(0, -4)));
+        if (![...packs].some(name => indexes.has(name))) {
+          throw new Error('packed operation object has no complete .pack/.idx pair');
+        }
+        for (const entry of files) this.options.fs.syncSync(path.join(packPath, entry.name));
+        this.options.fs.syncSync(packPath);
+      }
+      this.options.fs.syncSync(objectsPath);
     } catch (cause) {
       const evidence = [`ref=${ref}`, ...objectIds.map(oid => `object=${oid}`), formatErr(cause)];
       if (fact !== undefined) {
@@ -292,6 +330,58 @@ export class GitOperationJournal implements OperationJournal {
         operationId, cause, evidence,
       );
     }
+  }
+
+  private async confirmExisting(head: OperationHead, fact?: OperationWriteFact): Promise<void> {
+    const record = head.record;
+    const recordedFact: OperationWriteFact | undefined =
+      record.kind === 'save' && record.data.status === 'completed' && record.data.version !== undefined
+        ? {
+            stage: 'save_receipt',
+            commit: { kind: 'applied', version: record.data.version as VersionId },
+          }
+        : record.kind === 'publish' && record.data.status === 'completed'
+          ? record.data.result?.kind === 'published'
+            ? {
+                stage: 'publish_receipt',
+                commit: { kind: 'applied', version: record.data.result.version as VersionId },
+              }
+            : { stage: 'publish_receipt', commit: { kind: 'not_applied' } }
+          : undefined;
+    if (fact?.commit.kind === 'applied') {
+      const completedConflict = record.kind === 'publish' && record.data.status === 'completed' &&
+        record.data.result?.kind === 'conflict';
+      if ((recordedFact !== undefined && recordedFact.commit.kind === 'applied' &&
+          recordedFact.commit.version !== fact.commit.version) || completedConflict) {
+        throw new VersionStoreError(
+          'record_corrupt', 'adopted operation record contradicts the known applied fact',
+          {
+            context: {
+              ...this.diagnosticContext(record.operationId, fact),
+              evidence: [`revision=${head.revision}`, `knownApplied=${fact.commit.version}`],
+            },
+          },
+        );
+      }
+    }
+    const effective = recordedFact ?? fact;
+    const tree = await this.git(
+      ['rev-parse', `${head.revision}^{tree}`], this.ownedPolicy(), record.operationId, undefined, false, effective,
+    );
+    const blob = await this.git(
+      ['rev-parse', `${head.revision}:record.json`], this.ownedPolicy(), record.operationId, undefined, false, effective,
+    );
+    if (!SHA1_RE.test(tree) || !SHA1_RE.test(blob)) {
+      const message = 'operation record object identities are invalid';
+      const evidence = [`tree=${tree}`, `blob=${blob}`];
+      if (effective !== undefined) {
+        throw new VersionStoreError('record_corrupt', message, {
+          context: { ...this.diagnosticContext(record.operationId, effective), evidence },
+        });
+      }
+      throw error('record_corrupt', message, record.operationId, undefined, evidence);
+    }
+    await this.confirmDurability(record.operationId, [head.revision, tree, blob], effective);
   }
 
   private async write(
@@ -347,7 +437,10 @@ export class GitOperationJournal implements OperationJournal {
         ['merge-base', '--is-ancestor', expected.revision, observed.revision],
         this.ownedPolicy(), {}, next.operationId, fact,
       );
-      if (ancestor.ok) return { kind: 'advanced', head: observed };
+      if (ancestor.ok) {
+        await this.confirmExisting(observed, fact);
+        return { kind: 'advanced', head: observed };
+      }
       if (ancestor.exitCode !== 1 || (ancestor.stdout ?? '') !== '' || (ancestor.stderr ?? '') !== '') {
         throw error(
           'observation_failed', 'failed to validate operation journal successor', next.operationId,
@@ -355,6 +448,7 @@ export class GitOperationJournal implements OperationJournal {
         );
       }
     } else if (observed !== null) {
+      await this.confirmExisting(observed, fact);
       return { kind: 'advanced', head: observed };
     }
     throw error(
@@ -374,6 +468,7 @@ export class GitOperationJournal implements OperationJournal {
       if (!operationInputsMatch(existing.record.input, input)) {
         throw error('invalid_argument', 'operationId replayed with different kind or inputs', input.operationId);
       }
+      await this.confirmExisting(existing);
       return existing;
     }
     const result = await this.write(null, initial);
@@ -401,6 +496,7 @@ export class GitOperationJournal implements OperationJournal {
       if (canonicalOperationRecord(existing.record) !== canonicalOperationRecord(checked)) {
         throw error('record_corrupt', 'imported operation does not match the existing journal fact', checked.operationId);
       }
+      await this.confirmExisting(existing);
       return existing;
     }
     const result = await this.write(null, checked);
