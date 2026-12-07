@@ -271,10 +271,11 @@ describe('Qwen local text meter', () => {
     }
   });
 
-  it('bundles the pinned tokenizer into the built ESM artifact', () => {
+  it('ships the pinned tokenizer beside the built ESM artifact', () => {
     const artifact = fs.readFileSync(new URL('../../../dist/index.js', import.meta.url), 'utf8');
+    const distributedAsset = fs.readFileSync(new URL('../../../dist/tokenizers/qwen3.8.tokenizer.json', import.meta.url), 'utf8');
     expect(artifact).toContain(QWEN3_8_TEXT_ASSET_REVISION);
     expect(artifact).toContain('<|im_start|>');
-    expect(artifact).toContain('248044');
+    expect(distributedAsset).toContain('248044');
   });
 });

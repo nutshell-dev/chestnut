@@ -1,26 +1,30 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { Tokenizer } from '@huggingface/tokenizers';
 
 const tokenizerAsset = vi.hoisted(() => ({
   fail: false,
   encode: vi.fn((text: string) => ({ ids: [text] })),
 }));
 
-vi.mock('@huggingface/tokenizers', () => ({
-  Tokenizer: class {
-    constructor() {
-      if (tokenizerAsset.fail) throw new Error('tokenizer asset unavailable');
-    }
+vi.mock('../../../src/foundation/llm-provider/tokenizer-resource.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../../../src/foundation/llm-provider/tokenizer-resource.js')>();
+  return {
+    ...actual,
+    loadHuggingfaceTokenizer: () => class {
+      constructor() {
+        if (tokenizerAsset.fail) throw new Error('tokenizer asset unavailable');
+      }
 
-    encode(text: string): { ids: string[] } {
-      return tokenizerAsset.encode(text);
-    }
-  },
-}));
+      encode(text: string): { ids: string[] } {
+        return tokenizerAsset.encode(text);
+      }
+    },
+  };
+});
 
 import { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { createDeepseekV41Meter } from '../../../src/foundation/llm-provider/deepseek-v41-meter.js';
+import { loadHuggingfaceTokenizer } from '../../../src/foundation/llm-provider/tokenizer-resource.js';
 import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.js';
 
 /** Offline asset fixture only needs a short, positive provider timeout. */
@@ -55,7 +59,10 @@ describe('DeepSeek V4.1 tokenizer assets and cache', () => {
 
   it('reuses tokenizer initialization and exact text counts across meter views', async () => {
     const prepared = await createLLMProvider(config).prepareInputMeter();
-    const factory = vi.fn(() => new Tokenizer({}));
+    const factory = vi.fn(() => {
+      const Tokenizer = loadHuggingfaceTokenizer();
+      return new Tokenizer({});
+    });
     const first = createDeepseekV41Meter(prepared.descriptor, factory);
     const second = createDeepseekV41Meter({ ...prepared.descriptor, revision: 'other-generation' }, factory);
     const input = { messages: [{ role: 'user' as const, content: 'shared deepseek view' }] };

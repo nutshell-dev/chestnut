@@ -1,4 +1,5 @@
 import { defineConfig } from 'tsup';
+import { copyTokenizerAssets } from '../scripts/copy-tokenizer-assets.mjs';
 
 export default defineConfig([
   // Library build
@@ -10,6 +11,7 @@ export default defineConfig([
     clean: true,
     splitting: false,
     target: 'node18',
+    onSuccess: async () => { await copyTokenizerAssets(); },
   },
   // CLI build
   {
