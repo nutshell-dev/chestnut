@@ -36,7 +36,7 @@ import {
   emitVersionStoreWorkspaceBegan,
   emitVersionStoreAuditChecked,
 } from './audit-emit.js';
-import { preserveGitDiagnostic } from './git-diagnostics.js';
+import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -114,6 +114,8 @@ type GitOptions = {
   failure: VersionFailureContext;
   /** 成功命令本身已确认提交时，成功 stderr 审计失败也必须携带该事实。 */
   successCommit?: CommitFact;
+  /** 查询与动作逐调用选择诊断政策，不共享实例级模式。 */
+  diagnostics?: GitDiagnosticPolicy;
 };
 
 function notApplied(): CommitFact {
@@ -270,7 +272,12 @@ class GitVersionStore implements VersionStore {
    *                  调用前必须已确认目标目录自身持有 .git，不会向上发现外来 repo）
    * @param raw true 时 stdout 不 trim（blob 等字节内容读取专用）
    */
+  private ownedDiagnostics(): GitDiagnosticPolicy {
+    return { kind: 'owned', fs: this.fs, audit: this.audit };
+  }
+
   private async gitExec(args: string[], opts: GitOptions): Promise<GitResult> {
+    const policy = opts.diagnostics ?? this.ownedDiagnostics();
     const env: Record<string, string> = {
       GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C',
     };
@@ -288,7 +295,7 @@ class GitVersionStore implements VersionStore {
         stdin: opts.stdin,
       });
       // 成功数据仅取纯 stdout；stderr 原文独立观察，审计失败也不伪装提交事实。
-      await preserveGitDiagnostic({ kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, r.stderr, {
+      await preserveGitDiagnostic(policy, this.repositoryDir, r.stderr, {
         ...opts.failure,
         commit: opts.successCommit ?? opts.failure.commit,
       });
@@ -317,7 +324,7 @@ class GitVersionStore implements VersionStore {
         cause: e,
       };
       await preserveGitDiagnostic(
-        { kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, failure.stderr, opts.failure, failure.cause,
+        policy, this.repositoryDir, failure.stderr, opts.failure, failure.cause,
       );
       return failure;
     }
@@ -745,9 +752,14 @@ class GitVersionStore implements VersionStore {
     }
   }
 
-  private async saveCandidateApplied(candidate: string, tip: string, operationId: string): Promise<boolean> {
+  private async saveCandidateApplied(
+    candidate: string,
+    tip: string,
+    operationId: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<boolean> {
     const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, tip], {
-      failure: failureContext('observe', unknownCommit(), operationId),
+      failure: failureContext('observe', unknownCommit(), operationId), diagnostics,
     });
     if (won.ok) return true;
     if (won.exitCode === 1) return false;
@@ -811,7 +823,7 @@ class GitVersionStore implements VersionStore {
     }
     let won: boolean;
     try {
-      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId);
+      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId, this.ownedDiagnostics());
     } catch (error) {
       throw this.saveCasObservationFailure(
         'failed to reconcile candidate ancestry after save CAS failure',
@@ -843,7 +855,7 @@ class GitVersionStore implements VersionStore {
     const tip = (await this.git(['rev-parse', '--verify', `${rec.branch}^{commit}`], {
       failure: failureContext('observe', unknownCommit(), record.operationId),
     })).stdout;
-    if (await this.saveCandidateApplied(candidate, tip, record.operationId)) {
+    if (await this.saveCandidateApplied(candidate, tip, record.operationId, this.ownedDiagnostics())) {
       return this.completeSave(head, candidate, false, message);
     }
     if (tip !== baseTip) return this.saveConflict(record, baseTip, tip, candidate);
@@ -875,7 +887,7 @@ class GitVersionStore implements VersionStore {
     }
     let won: boolean;
     try {
-      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId);
+      won = await this.saveCandidateApplied(candidate, now.stdout, record.operationId, this.ownedDiagnostics());
     } catch (error) {
       throw this.saveCasObservationFailure(
         'failed to reconcile candidate ancestry after save CAS rejection',
@@ -1131,7 +1143,11 @@ operation-id: ${record.operationId}
   }
 
   /** Reconcile every selected attempt; commit messages and bounded history scans are not facts. */
-  private async inspectKnownPublication(record: PublishRecord, publishedHead: string): Promise<VersionId | null> {
+  private async inspectKnownPublication(
+    record: PublishRecord,
+    publishedHead: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<VersionId | null> {
     let appliedVersion: VersionId | null = null;
     for (const attempt of record.attempts) {
       const context = failureContext(
@@ -1139,7 +1155,7 @@ operation-id: ${record.operationId}
         [`attempt=${attempt.commit}`, `base=${attempt.base}`],
       );
       const parents = (await this.git(['rev-list', '--parents', '-n', '1', attempt.commit], {
-        failure: context,
+        failure: context, diagnostics,
       })).stdout.split(/\s+/);
       if (parents.length !== 2 || parents[0] !== attempt.commit || !SHA1_RE.test(parents[1])
         || parents[1] !== attempt.base) {
@@ -1151,7 +1167,7 @@ operation-id: ${record.operationId}
           ]));
       }
       const ancestor = await this.gitExec(['merge-base', '--is-ancestor', attempt.commit, publishedHead], {
-        failure: context,
+        failure: context, diagnostics,
       });
       if (ancestor.ok) {
         if (appliedVersion !== null && appliedVersion !== attempt.commit) {
@@ -1227,7 +1243,7 @@ operation-id: ${record.operationId}
     original: unknown,
   ): Promise<VersionId | null> {
     try {
-      return await this.inspectKnownPublication(record, publishedHead);
+      return await this.inspectKnownPublication(record, publishedHead, this.ownedDiagnostics());
     } catch (error) {
       if (error instanceof VersionStoreError && error.kind === 'record_corrupt') throw error;
       throw this.publishObservationFailure(
@@ -1236,9 +1252,12 @@ operation-id: ${record.operationId}
     }
   }
 
-  private async readPublishedHead(operationId: string): Promise<string> {
+  private async readPublishedHead(
+    operationId: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<string> {
     return (await this.git(['rev-parse', '--verify', `${PUBLISHED_REF}^{commit}`], {
-      failure: failureContext('observe', unknownCommit(), operationId),
+      failure: failureContext('observe', unknownCommit(), operationId), diagnostics,
     })).stdout;
   }
 
@@ -1246,10 +1265,13 @@ operation-id: ${record.operationId}
     version: string,
     publishedHead: string,
     operationId: string,
+    diagnostics: GitDiagnosticPolicy,
   ): Promise<boolean> {
     const context = failureContext('observe', unknownCommit(), operationId,
       [`version=${version}`, `publishedHead=${publishedHead}`]);
-    const ancestor = await this.gitExec(['merge-base', '--is-ancestor', version, publishedHead], { failure: context });
+    const ancestor = await this.gitExec(
+      ['merge-base', '--is-ancestor', version, publishedHead], { failure: context, diagnostics },
+    );
     if (ancestor.ok) return true;
     if (ancestor.exitCode === 1) return false;
     throw gitBackendFailure('failed to validate completed publish ancestry', ancestor, context);
@@ -1259,11 +1281,12 @@ operation-id: ${record.operationId}
     version: string,
     prefix: string,
     operationId: string,
+    diagnostics: GitDiagnosticPolicy,
   ): Promise<string | null> {
     const context = failureContext('observe', unknownCommit(), operationId,
       [`version=${version}`, `prefix=${prefix}`]);
     const object = await this.gitExec(['rev-parse', '--verify', '--quiet', `${version}:${prefix}`], {
-      failure: context,
+      failure: context, diagnostics,
     });
     if (object.ok) {
       if (object.stdout === '') throw structuredFailure('observation_failed', 'prefix resolved to an empty object id', context);
@@ -1274,9 +1297,13 @@ operation-id: ${record.operationId}
   }
 
   /** A persisted terminal result must agree with the attempts against one immutable head. */
-  private async validateCompletedPublication(record: PublishRecord, publishedHead: string): Promise<void> {
+  private async validateCompletedPublication(
+    record: PublishRecord,
+    publishedHead: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<void> {
     const result = record.result as PublishRecordResult;
-    const known = await this.inspectKnownPublication(record, publishedHead);
+    const known = await this.inspectKnownPublication(record, publishedHead, diagnostics);
     if (result.kind === 'conflict') {
       if (known !== null) {
         throw structuredFailure(
@@ -1307,15 +1334,15 @@ operation-id: ${record.operationId}
 
     // A noChange result may name the base rather than an attempt. It remains
     // valid only at an ancestor whose selected prefix equals the candidate.
-    if (!await this.publishVersionAncestor(result.version, publishedHead, record.operationId)) {
+    if (!await this.publishVersionAncestor(result.version, publishedHead, record.operationId, diagnostics)) {
       throw structuredFailure(
         'record_corrupt', 'completed noChange result is not an ancestor of the observed head',
         failureContext('observe', unknownCommit(), record.operationId,
           [`publishedHead=${publishedHead}`, `recorded=${result.version}`]),
       );
     }
-    const publishedPrefix = await this.prefixObject(result.version, record.prefix, record.operationId);
-    const candidatePrefix = await this.prefixObject(record.candidate, record.prefix, record.operationId);
+    const publishedPrefix = await this.prefixObject(result.version, record.prefix, record.operationId, diagnostics);
+    const candidatePrefix = await this.prefixObject(record.candidate, record.prefix, record.operationId, diagnostics);
     if (publishedPrefix !== candidatePrefix) {
       throw structuredFailure(
         'record_corrupt', 'completed noChange result does not match candidate prefix content',
@@ -1418,16 +1445,16 @@ operation-id: ${record.operationId}
 
     while (publishAttempts < PUBLISH_MAX_ATTEMPTS && recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
       // Every read/composition/terminal guard in this round uses this one SHA.
-      const publishedHead = await this.readPublishedHead(input.operationId);
+      const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
       const record = this.publishData(operationHead);
       if (record.status === 'completed') {
-        await this.validateCompletedPublication(record, publishedHead);
+        await this.validateCompletedPublication(record, publishedHead, this.ownedDiagnostics());
         return this.publishResult(record);
       }
 
       // Journal-bound attempts are the only recovery identity. Check all of them
       // against the frozen head before constructing another candidate.
-      const known = await this.inspectKnownPublication(record, publishedHead);
+      const known = await this.inspectKnownPublication(record, publishedHead, this.ownedDiagnostics());
       if (known !== null) {
         const finished = await finish({ kind: 'published', version: known }, publishedHead, 'recovered');
         if (finished === 'continue') continue;
@@ -1585,13 +1612,13 @@ metadata-sha256: ${record.metadataSha256}
         failureContext('observe', unknownCommit(), input.operationId));
     }
     operationHead = exhaustedHead;
-    const publishedHead = await this.readPublishedHead(input.operationId);
+    const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
     const record = this.publishData(operationHead);
     if (record.status === 'completed') {
-      await this.validateCompletedPublication(record, publishedHead);
+      await this.validateCompletedPublication(record, publishedHead, this.ownedDiagnostics());
       return this.publishResult(record);
     }
-    const appliedAtExhaustion = await this.inspectKnownPublication(record, publishedHead);
+    const appliedAtExhaustion = await this.inspectKnownPublication(record, publishedHead, this.ownedDiagnostics());
     if (appliedAtExhaustion !== null) {
       throw structuredFailure(
         'backend_failure',
@@ -1842,6 +1869,7 @@ metadata-sha256: ${record.metadataSha256}
 
   async inspectOperation(operationId: string): Promise<OperationInspection> {
     validateOperationId(operationId);
+    const diagnostics = { kind: 'readonly' } as const;
     const head = await this.journal.read(operationId);
     if (head === null) return { kind: 'unknown', operationId };
     const record = head.record;
@@ -1870,9 +1898,9 @@ metadata-sha256: ${record.metadataSha256}
           false,
         );
         const tip = (await this.git(['rev-parse', '--verify', `${workspace.branch}^{commit}`], {
-          failure: failureContext('observe', unknownCommit(), operationId),
+          failure: failureContext('observe', unknownCommit(), operationId), diagnostics,
         })).stdout;
-        if (await this.saveCandidateApplied(record.data.candidate, tip, operationId)) {
+        if (await this.saveCandidateApplied(record.data.candidate, tip, operationId, diagnostics)) {
           // Read-only reconciliation: later saves may have advanced the branch,
           // so ancestry rather than tip equality proves the candidate was applied.
           return {
@@ -1885,11 +1913,11 @@ metadata-sha256: ${record.metadataSha256}
         kind: 'save', operationId, status: 'prepared', workspaceId: record.data.workspaceId, version: null,
       };
     }
-    const publishedHead = await this.readPublishedHead(operationId);
+    const publishedHead = await this.readPublishedHead(operationId, diagnostics);
     if (record.data.status === 'completed') {
-      await this.validateCompletedPublication(record.data, publishedHead);
+      await this.validateCompletedPublication(record.data, publishedHead, diagnostics);
     } else {
-      const known = await this.inspectKnownPublication(record.data, publishedHead);
+      const known = await this.inspectKnownPublication(record.data, publishedHead, diagnostics);
       if (known !== null) {
         // Read-only recovery: expose the Git fact without requiring a receipt write.
         return {
