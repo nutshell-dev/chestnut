@@ -14,6 +14,8 @@
  */
 
 import type * as PiAi from '@earendil-works/pi-ai';
+import type { RequestEvidence } from './response-evidence.js';
+import { observeResponseBody } from './response-evidence-fetch.js';
 
 /** 注入 fetch 的截获结果（每请求一份）。 */
 export interface HttpErrorCapture {
@@ -29,26 +31,72 @@ export interface HttpErrorCapture {
  * Response 原样返回不扰流）；传输层抛错记录 networkError 后原样上抛。
  * Google 族不得使用（pi-ai 适配器拒绝 custom fetch）——caller 按 api 族跳过。
  */
-export function createCapturingFetch(capture: HttpErrorCapture): typeof globalThis.fetch {
+export function createCapturingFetch(
+  capture: HttpErrorCapture,
+  evidence?: RequestEvidence,
+): typeof globalThis.fetch {
+  let exchangeSeq = 0;
   return async (input, init) => {
+    const currentExchange = ++exchangeSeq;
+    evidence?.noteExchange(currentExchange);
     try {
       const response = await globalThis.fetch(input, init);
+      const observed = evidence !== undefined
+        ? await observeResponseBody(response, evidence, currentExchange)
+        : response;
       if (!response.ok) {
         capture.status = response.status;
         capture.retryAfter = response.headers.get('retry-after');
         try {
-          capture.body = await response.clone().text();
+          // Wrap first, then clone: the clone reads through the observed body once, so
+          // the error-classification path and the SDK share one upstream read.
+          capture.body = await observed.clone().text();
         } catch (error) {
           // silent: body 读取失败不阻断错误分类；原始异常保留在 bodyReadError。
           capture.bodyReadError = error;
         }
       }
-      return response;
+      return observed;
     } catch (err) {
       capture.networkError = err;
+      evidence?.record('transport', 'fetch_error', { exchange_seq: currentExchange, error: err });
+      evidence?.noteTransport('fetch_failed', { exchangeSeq: currentExchange, reason: 'fetch_rejected' });
       throw err;
     }
   };
+}
+
+/** Fetch capability facts for the pi-ai APIs verified in this repository. */
+export type PiAiFetchCapability =
+  | { kind: 'supported' }
+  | { kind: 'unsupported'; reason: 'sdk_fetch_not_supported' }
+  | { kind: 'unverified'; reason: 'api_fetch_capability_unverified' };
+
+/** APIs whose implementations read `options.fetch` (verified against pi-ai 1.4.0). */
+const FETCH_SUPPORTED_APIS: ReadonlySet<string> = new Set([
+  'openai-completions',
+  'openai-responses',
+  'azure-openai-responses',
+  'openai-codex-responses',
+  'anthropic-messages',
+  'mistral-conversations',
+  'pi-messages',
+]);
+
+/** Google rejects custom fetch; Bedrock's client has no fetch option at all. */
+const FETCH_UNSUPPORTED_APIS: ReadonlySet<string> = new Set([
+  'google-generative-ai',
+  'google-vertex',
+  'bedrock-converse-stream',
+]);
+
+export function piAiFetchCapability(api: PiAi.Api | string): PiAiFetchCapability {
+  const value = String(api);
+  if (FETCH_SUPPORTED_APIS.has(value)) return { kind: 'supported' };
+  if (value.startsWith('google') || FETCH_UNSUPPORTED_APIS.has(value)) {
+    return { kind: 'unsupported', reason: 'sdk_fetch_not_supported' };
+  }
+  return { kind: 'unverified', reason: 'api_fetch_capability_unverified' };
 }
 
 /** 该 model 的 api 是否 Google 退化族（注入 fetch 不可用）。 */

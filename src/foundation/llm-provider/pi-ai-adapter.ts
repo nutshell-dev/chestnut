@@ -61,8 +61,8 @@ import {
   classifyTextualError,
   createCapturingFetch,
   inspectSuccessfulMessage,
-  isGoogleFamilyApi,
   isPiAiContextOverflowText,
+  piAiFetchCapability,
   type HttpErrorCapture,
   type SuccessContextSignal,
 } from './pi-ai-errors.js';
@@ -459,8 +459,17 @@ export class PiAiAdapter implements ProviderAdapter {
       const resolvedModels = models;
       const resolvedContext = context;
 
-      // Google 退化族：pi-ai 适配器拒绝注入 fetch（G1）——不注入，错误面走文本判定
-      const googleFamily = isGoogleFamilyApi(resolvedModel.api);
+      // Transport capability is explicit: Google rejects custom fetch and Bedrock has
+      // no fetch option; unverified APIs are not silently treated as observed.
+      const fetchCapability = piAiFetchCapability(resolvedModel.api);
+      if (fetchCapability.kind !== 'supported') {
+        evidence.record('transport', 'unavailable', {
+          api: String(resolvedModel.api),
+          reason: fetchCapability.reason,
+          fetch_injected: false,
+        });
+        evidence.noteTransport('unavailable', { reason: fetchCapability.reason });
+      }
       const [abortHandle, cleanupFn] = withCombinedAbortSignal(options.signal, timeout);
 
       try {
@@ -469,7 +478,7 @@ export class PiAiAdapter implements ProviderAdapter {
         const stream = resolvedModels.streamSimple(resolvedModel, resolvedContext, {
           signal: abortHandle.signal,
           apiKey: requestApiKey,
-          ...(googleFamily ? {} : { fetch: createCapturingFetch(capture) }),
+          ...(fetchCapability.kind === 'supported' ? { fetch: createCapturingFetch(capture, evidence) } : {}),
           ...(this.config.extraHeaders && { headers: this.config.extraHeaders }),
           ...buildEffectiveCallOptions(this.config, options, maxTokensOverride),
         });

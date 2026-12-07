@@ -190,6 +190,7 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     expect(chunkRows.some(row => (payloadOf(row).chunk as Record<string, unknown>).type === 'text_delta')).toBe(false);
     const close = findKind(requestRows, 'request_closed')!;
     expect(payloadOf(close)).toMatchObject({ outcome: 'completed', path: 'sdk_stream_finished', sdkTerminal: true });
+    expect(payloadOf(close).transport).toMatchObject({ state: 'observed_eof', bytes: expect.any(Number) });
   });
 
   it('R03: normal delta is delivered unchanged and every SDK event plus translation is retained', async () => {
@@ -210,6 +211,64 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     expect(payloadOf(chunkRow).chunk).toEqual({ type: 'text_delta', delta: DELTA_TEXT });
     const close = findKind(requestRows, 'request_closed')!;
     expect(payloadOf(close)).toMatchObject({ outcome: 'completed', sdkTerminal: true });
+  });
+
+
+  it('R07: unknown SSE event bytes are retained verbatim while the SDK result is unchanged', async () => {
+    const frames = framesDelta(DELTA_TEXT);
+    frames.splice(1, 0, {
+      type: 'response.future_event',
+      future_field: 'preserved-unknown-field',
+      payload: { nested: true },
+    });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(sse(frames)));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const chunks = await collect(provider);
+    expect(chunks).toContainEqual({ type: 'text_delta', delta: DELTA_TEXT });
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const body = Buffer.concat(requestRows
+      .filter(row => col(row, 'kind') === 'body_chunk')
+      .map(row => Buffer.from(String(payloadOf(row).base64), 'base64')));
+    expect(body.toString('utf8')).toContain('event: response.future_event');
+    expect(body.toString('utf8')).toContain('preserved-unknown-field');
+    expect(requestRows.some(row => col(row, 'layer') === 'sdk' && col(row, 'kind') === 'response.future_event')).toBe(false);
+    expect(payloadOf(findKind(requestRows, 'request_closed')!).transport).toMatchObject({ state: 'observed_eof' });
+  });
+
+  it('R11: Google custom-fetch rejection is recorded as unavailable while SDK evidence remains', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(
+      JSON.stringify({ error: { code: 429, message: 'slow down', status: 'RESOURCE_EXHAUSTED' } }),
+      { status: 429, headers: { 'content-type': 'application/json' } },
+    )));
+    const h = harness();
+    const provider = h.create({
+      model: 'gemini-2.5-pro',
+      protocol: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      authentication: { kind: 'api_key', value: 'sk-test-key' },
+    }).provider;
+
+    await expect(provider.call({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toBeInstanceOf(LLMError);
+
+    const rows = await readRows(h.fs);
+    const requestRows = [...rowsByRequest(rows).values()][0]!;
+    const unavailable = findKind(requestRows, 'unavailable')!;
+    expect(unavailable).toBeDefined();
+    expect(payloadOf(unavailable)).toMatchObject({
+      api: 'google-generative-ai',
+      reason: 'sdk_fetch_not_supported',
+      fetch_injected: false,
+    });
+    expect(requestRows.some(row => col(row, 'layer') === 'sdk')).toBe(true);
+    expect(payloadOf(findKind(requestRows, 'request_closed')!).transport).toMatchObject({
+      state: 'unavailable',
+      reason: 'sdk_fetch_not_supported',
+    });
+    expect(requestRows.some(row => col(row, 'kind') === 'body_chunk')).toBe(false);
   });
 
   it('R10: two concurrent requests each own an isolated request id and sentinel', async () => {
