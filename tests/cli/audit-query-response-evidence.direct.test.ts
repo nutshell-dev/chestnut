@@ -11,6 +11,7 @@ import * as fsNative from 'node:fs';
 import * as path from 'node:path';
 import { auditQueryCommand } from '../../src/cli/commands/audit-query.js';
 import { createProviderInputFactory } from '../../src/foundation/llm-provider/provider-factory.js';
+import { createRequestEvidence } from '../../src/foundation/llm-provider/response-evidence.js';
 import { createAuditWriter } from '../../src/foundation/audit/factory.js';
 import { createAuditReader, type AuditRecord } from '../../src/foundation/audit/reader.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
@@ -152,6 +153,56 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
       }));
     expect(reconstructedBytes).toEqual(expectedBytes);
     expect(reconstructedBytes.toString('utf8')).toContain(TEXT);
+  });
+
+  it('[P2321-F06] real CLI returns v2 response content verbatim and leaves historical v1 payload untouched', async () => {
+    const fixture = makeFixture();
+    const token = 'sk-f06-synthetic-token';
+    const responsePayload = { chunk: { type: 'tool_result', content: `returned ${token}`, apiKey: 'tool-owned-f06-key' } };
+    const evidence = createRequestEvidence(fixture.writer, {
+      requestId: 'req-f06-response', provider: 'cli-provider', model: 'cli-model', api: 'openai',
+    });
+    evidence.setSecret(token);
+    evidence.recordResponse('adapter', 'chunk', responsePayload);
+    evidence.finishRequest({ outcome: 'completed', path: 'fixture_complete' });
+    const legacyPayload = JSON.stringify({
+      $encoding: 'tagged-json-v1',
+      value: { historical: 'legacy-value-must-not-be-rewritten' },
+      redactions: { policy: 'credential-exclusion-v1', key_paths: [], key_count: 0, secret_paths: [], secret_count: 0, total_count: 0 },
+    });
+    fixture.writer.write(
+      'llm_response_evidence', 'schema=1', 'request=req-f06-legacy', 'provider=cli-provider',
+      'model=cli-model', 'api=openai', 'evidence_seq=1', 'layer=sdk', 'kind=legacy',
+      'payload_encoding=tagged-json-v1', `payload=${legacyPayload}`,
+    );
+    const diskRows = await readRows(fixture.fs);
+
+    process.env.CHESTNUT_ROOT = fixture.tempDir;
+    await auditQueryCommand(
+      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: 'req-f06-response' }, json: true },
+    );
+    const responseOutput = parseStdoutLines();
+    const outputChunk = responseOutput.find(row => (row.cols as string[]).includes('kind=chunk'))!;
+    const outputRaw = (outputChunk.cols as string[]).find(value => value.startsWith('payload='))!.slice('payload='.length);
+    const diskChunk = diskRows.find(row => col(row, 'request') === 'req-f06-response' && col(row, 'kind') === 'chunk')!;
+    expect(outputRaw).toBe(col(diskChunk, 'payload'));
+    expect(JSON.parse(outputRaw)).toMatchObject({
+      $encoding: 'tagged-json-v2', policy: 'response-verbatim-v1', value: responsePayload,
+    });
+    expect(outputRaw).toContain(token);
+    expect(outputRaw).toContain('tool-owned-f06-key');
+
+    stdoutSpy.mockClear();
+    await auditQueryCommand(
+      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: 'req-f06-legacy' }, json: true },
+    );
+    const legacyOutput = parseStdoutLines();
+    expect(legacyOutput).toHaveLength(1);
+    const legacyRaw = (legacyOutput[0]!.cols as string[]).find(value => value.startsWith('payload='))!.slice('payload='.length);
+    expect(legacyRaw).toBe(legacyPayload);
+    expect(JSON.parse(legacyRaw)).toEqual(JSON.parse(legacyPayload));
   });
 
   it('R13: --all-files reads rotated evidence files and filters by type', async () => {

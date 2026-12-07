@@ -8,16 +8,17 @@
  * exactly one audit row; mutable partial objects are therefore snapshotted at
  * the observation point instead of being referenced until the request ends.
  *
- * Payloads use the private tagged-json-v2 encoder. Step E records diagnostic
- * evidence only; response-content policy is intentionally left to Step F.
+ * Payloads use the private tagged-json-v2 encoder. Diagnostic views exclude
+ * credentials; explicit response views preserve the returned content verbatim.
  */
 
 import type { AuditSink } from './types.js';
 import { LLM_PROVIDER_AUDIT_EVENTS } from './audit-events.js';
-import { encodeEvidencePayload } from './response-evidence-encoding.js';
+import { encodeEvidencePayload, type EvidenceContentPolicy } from './response-evidence-encoding.js';
 
 export const RESPONSE_EVIDENCE_PAYLOAD_ENCODING = 'tagged-json-v2';
 export const RESPONSE_EVIDENCE_REDACTION_POLICY = 'diagnostic-credential-exclusion-v2';
+export const RESPONSE_EVIDENCE_RESPONSE_POLICY = 'response-verbatim-v1';
 
 export type EvidenceLayer = 'lifecycle' | 'sdk' | 'adapter' | 'transport';
 
@@ -65,6 +66,7 @@ export interface RequestEvidenceCloseDetails {
 export interface RequestEvidence {
   readonly requestId: string;
   record(layer: EvidenceLayer, kind: string, payload: unknown): void;
+  recordResponse(layer: 'sdk' | 'adapter' | 'transport', kind: string, payload: unknown): void;
   /** Resolved per-request token; only kept in this request's private redactor. */
   setSecret(secret: string | undefined): void;
   noteSdkStarted(): void;
@@ -113,12 +115,10 @@ export function createRequestEvidence(
 
   if (!sink) diagnoseUnconfigured(identity);
 
-  const record = (layer: EvidenceLayer, kind: string, payload: unknown): void => {
+  const recordWithPolicy = (policy: EvidenceContentPolicy, layer: EvidenceLayer, kind: string, payload: unknown): void => {
     if (layer === 'sdk') events += 1;
     if (layer === 'adapter' && kind === 'chunk') chunks += 1;
-    // Step E is diagnostic-only. Do not add a response-mode call here; Step F
-    // owns that policy decision and its call sites.
-    const encoded = encodeEvidencePayload(payload, { policy: 'diagnostic', secret });
+    const encoded = encodeEvidencePayload(payload, { policy, secret });
     const evidenceSeq = ++sequence;
     const cols = [
       'schema=1',
@@ -147,9 +147,16 @@ export function createRequestEvidence(
     }
   };
 
+  const record = (layer: EvidenceLayer, kind: string, payload: unknown): void => {
+    recordWithPolicy('diagnostic', layer, kind, payload);
+  };
+
   return {
     requestId: identity.requestId,
     record,
+    recordResponse(layer: 'sdk' | 'adapter' | 'transport', kind: string, payload: unknown): void {
+      recordWithPolicy('response', layer, kind, payload);
+    },
     setSecret(value: string | undefined): void {
       secret = value && value.length > 0 ? value : undefined;
     },

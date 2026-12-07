@@ -115,6 +115,30 @@ describe('Step C response body observation', () => {
     expect(Buffer.concat(kind(rows, 'body_chunk').map(row => Buffer.from(String(payload(row).base64), 'base64')))).toEqual(source);
   });
 
+  it('[P2321-F03] preserves a token and UTF-8 characters split across HTTP chunks byte for byte', async () => {
+    const token = 'sk-f03-split-token';
+    const source = Buffer.from(`prefix 汉${token} 中文 suffix`, 'utf8');
+    const cuts = [source.indexOf(Buffer.from('汉')) + 1, source.indexOf(Buffer.from(token)) + 4].sort((a, b) => a - b);
+    const parts = [source.subarray(0, cuts[0]), source.subarray(cuts[0], cuts[1]), source.subarray(cuts[1])];
+    let index = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index === parts.length) controller.close();
+        else controller.enqueue(parts[index++]);
+      },
+    }, { highWaterMark: 0 });
+    const { rows, evidence } = fixture();
+    evidence.setSecret(token);
+    const observed = await observeResponseBody(responseWithStream(stream), evidence, 1);
+
+    expect(Buffer.from(await observed.arrayBuffer())).toEqual(source);
+    const chunks = kind(rows, 'body_chunk');
+    expect(chunks.length).toBe(parts.length);
+    expect(decodeChunks(rows)).toEqual(source);
+    expect(chunks.every(row => col(row, 'payload')!.includes('response-verbatim-v1'))).toBe(true);
+    expect(chunks.every(row => (JSON.parse(col(row, 'payload')!) as { redactions: { total_count: number } }).redactions.total_count === 0)).toBe(true);
+  });
+
   it('is demand driven: no source pull happens before the consumer reads', async () => {
     const source = Buffer.from('demand');
     let pulls = 0;
@@ -180,7 +204,7 @@ describe('Step C response body observation', () => {
     expect(evidence.facts().transport).toMatchObject({ state: 'observed_eof', bytes: 0, chunks: 0, reason: 'body_absent' });
   });
 
-  it('applies the fixed response header policy and never stores credential values', async () => {
+  it('[P2321-F05] applies fixed response header exclusions without archiving request headers or exposing diagnostic credentials', async () => {
     const { rows, evidence } = fixture();
     const original = new Response('x', {
       status: 200,
@@ -205,6 +229,19 @@ describe('Step C response body observation', () => {
     expect(data.header_policy).toBe(RESPONSE_HEADER_POLICY);
     expect(data.excluded_headers).toEqual(expect.arrayContaining(['authorization', 'proxy-authorization', 'cookie', 'set-cookie']));
     expect(data.excluded_count).toBe(4);
+    expect(raw).not.toContain('request');
+    expect(raw).not.toContain('request-headers');
+
+    evidence.setSecret('secret-diagnostic-token');
+    evidence.record('lifecycle', 'diagnostic_error', {
+      error: new Error('failed with secret-diagnostic-token'),
+      authorization: 'request-secret-authorization',
+      apiKey: 'request-secret-api-key',
+    });
+    const diagnosticRaw = col(kind(rows, 'diagnostic_error')[0]!, 'payload')!;
+    expect(diagnosticRaw).not.toContain('secret-diagnostic-token');
+    expect(diagnosticRaw).not.toContain('request-secret-authorization');
+    expect(diagnosticRaw).not.toContain('request-secret-api-key');
   });
 
   it('keeps header filtering case-insensitive', () => {
