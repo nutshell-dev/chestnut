@@ -110,9 +110,15 @@ export async function observeResponseBody(
   }
 
   let finished = false;
+  let cancelled = false;
+  let armed = false;
+  let abandoned = false;
+  let released = false;
   let bytes = 0;
   let chunks = 0;
   const release = (): void => {
+    if (released) return;
+    released = true;
     try {
       reader.releaseLock();
     } catch (error) {
@@ -123,10 +129,23 @@ export async function observeResponseBody(
 
   const observed = new ReadableStream<Uint8Array>({
     async pull(controller): Promise<void> {
+      if (!armed) {
+        if (abandoned) controller.close();
+        return;
+      }
       let next: Awaited<ReturnType<typeof reader.read>>;
       try {
         next = await reader.read();
       } catch (error) {
+        if (cancelled) {
+          evidence.record('transport', 'body_read_error_after_cancel', {
+            exchange_seq: exchangeSeq,
+            error,
+            bytes,
+            chunks,
+          });
+          return;
+        }
         if (finished) return;
         finished = true;
         evidence.record('transport', 'body_read_error', {
@@ -138,6 +157,22 @@ export async function observeResponseBody(
         finishTransport(evidence, 'read_failed', exchangeSeq, bytes, chunks, 'body_read_error');
         release();
         controller.error(error);
+        return;
+      }
+      if (cancelled) {
+        if (!next.done) {
+          const source = next.value;
+          const copy = new Uint8Array(source);
+          bytes += copy.byteLength;
+          chunks += 1;
+          evidence.recordResponse('transport', 'body_chunk', {
+            exchange_seq: exchangeSeq,
+            chunk_seq: chunks,
+            bytes: copy.byteLength,
+            base64: Buffer.from(copy).toString('base64'),
+            delivery: 'not_delivered_after_cancel',
+          });
+        }
         return;
       }
       if (finished) return;
@@ -162,13 +197,34 @@ export async function observeResponseBody(
       try {
         controller.enqueue(copy);
       } catch (error) {
-        // silent: downstream enqueue failure is recorded as transport/body_enqueue_error.
-        evidence.record('transport', 'body_enqueue_error', { exchange_seq: exchangeSeq, error });
+        finished = true;
+        evidence.record('transport', 'body_enqueue_error', {
+          exchange_seq: exchangeSeq,
+          stage: 'enqueue',
+          error,
+          bytes,
+          chunks,
+        });
+        finishTransport(evidence, 'read_failed', exchangeSeq, bytes, chunks, 'body_enqueue_error');
+        try {
+          await reader.cancel(error);
+        } catch (cancelError) {
+          // silent: the secondary cancel failure is retained; the enqueue error remains primary.
+          evidence.record('transport', 'body_cancel_failed', {
+            exchange_seq: exchangeSeq,
+            stage: 'enqueue_error',
+            error: cancelError,
+          });
+        } finally {
+          release();
+        }
+        throw error;
       }
     },
     async cancel(reason): Promise<void> {
-      if (finished) return;
+      if (finished || abandoned) return;
       finished = true;
+      cancelled = true;
       evidence.record('transport', 'body_cancel', {
         exchange_seq: exchangeSeq,
         reason,
@@ -179,8 +235,8 @@ export async function observeResponseBody(
       try {
         await reader.cancel(reason);
       } catch (error) {
-        // silent: cancel failure is recorded as transport/body_cancel_failed.
         evidence.record('transport', 'body_cancel_failed', { exchange_seq: exchangeSeq, error });
+        throw error;
       } finally {
         release();
       }
@@ -198,17 +254,16 @@ export async function observeResponseBody(
       redirected: { value: response.redirected, enumerable: true },
       type: { value: response.type, enumerable: true },
     });
+    armed = true;
     return wrapped;
   } catch (error) {
+    // silent: wrapping failure is audited and the original response remains usable.
+    abandoned = true;
     evidence.record('transport', 'wrap_error', { exchange_seq: exchangeSeq, stage: 'constructor', error });
     evidence.noteTransport('read_failed', { exchangeSeq, reason: 'wrap_constructor_failed' });
-    try {
-      await reader.cancel(error);
-    } catch {
-      // silent: cancellation failure after a failed wrap is secondary; wrap_error is the primary fact.
-    } finally {
-      release();
-    }
+    // The caller receives the original response: release our reader lock without
+    // cancelling or otherwise changing the source body.
+    release();
     return response;
   }
 }

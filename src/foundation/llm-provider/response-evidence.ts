@@ -56,11 +56,15 @@ export interface RequestEvidenceFacts {
   transport: TransportEvidence;
 }
 
+export type SdkEndKind = 'done' | 'error' | 'exhausted_without_terminal' | 'not_started' | 'cleanup_failed';
+
 export interface RequestEvidenceCloseDetails {
   outcome: 'completed' | 'failed' | 'consumer_closed';
   error?: unknown;
   /** Explicit end path, e.g. sdk_stream_finished / consumer_return / prepare_failed. */
   path: string;
+  cleanupStatus?: 'complete' | 'failed';
+  sdkEndKind?: SdkEndKind;
 }
 
 export interface RequestEvidence {
@@ -180,6 +184,8 @@ export function createRequestEvidence(
       record('lifecycle', 'request_closed', {
         outcome: details.outcome,
         path: details.path,
+        ...(details.cleanupStatus !== undefined ? { cleanupStatus: details.cleanupStatus } : {}),
+        ...(details.sdkEndKind !== undefined ? { sdkEndKind: details.sdkEndKind } : {}),
         ...facts,
         ...(details.error !== undefined ? { error: details.error } : {}),
       });

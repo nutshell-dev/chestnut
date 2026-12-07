@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createRequestEvidence,
   type RequestEvidence,
@@ -10,6 +10,11 @@ import {
 } from '../../../src/foundation/llm-provider/response-evidence-fetch.js';
 import { piAiFetchCapability } from '../../../src/foundation/llm-provider/pi-ai-capture.js';
 import type { AuditSink } from '../../../src/foundation/llm-provider/types.js';
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 interface Row {
   event: string;
@@ -154,7 +159,7 @@ describe('Step C response body observation', () => {
     await reader.cancel('test done');
   });
 
-  it('forwards cancellation with the same reason exactly once and never records EOF', async () => {
+  it('[P2321-G02] cancel success preserves one terminal and releases the original body lock', async () => {
     const reason = { kind: 'consumer_done' };
     const cancelled: unknown[] = [];
     const stream = new ReadableStream<Uint8Array>({
@@ -162,7 +167,8 @@ describe('Step C response body observation', () => {
       cancel(value) { cancelled.push(value); },
     }, { highWaterMark: 0 });
     const { rows, evidence } = fixture();
-    const observed = await observeResponseBody(responseWithStream(stream), evidence, 1);
+    const original = responseWithStream(stream);
+    const observed = await observeResponseBody(original, evidence, 1);
 
     await observed.body!.cancel(reason);
 
@@ -172,16 +178,19 @@ describe('Step C response body observation', () => {
     expect(kind(rows, 'body_eof')).toHaveLength(0);
     expect(kind(rows, 'body_read_error')).toHaveLength(0);
     expect(evidence.facts().transport.state).toBe('cancelled');
+    expect(original.body!.locked).toBe(false);
+    expect(kind(rows, 'body_cancel')).toHaveLength(1);
   });
 
-  it('rethrows the exact source error and records its cause, bytes and chunks', async () => {
+  it('[P2321-G02] read error keeps one terminal and releases the original body lock', async () => {
     const cause = new Error('socket reset');
     const error = new Error('body read failed', { cause });
     const stream = new ReadableStream<Uint8Array>({
       pull(controller) { controller.error(error); },
     }, { highWaterMark: 0 });
     const { rows, evidence } = fixture();
-    const observed = await observeResponseBody(responseWithStream(stream), evidence, 1);
+    const original = responseWithStream(stream);
+    const observed = await observeResponseBody(original, evidence, 1);
 
     await expect(observed.text()).rejects.toBe(error);
 
@@ -192,9 +201,11 @@ describe('Step C response body observation', () => {
     expect((encoded.cause as Record<string, unknown>).message).toBe('socket reset');
     expect(kind(rows, 'body_eof')).toHaveLength(0);
     expect(evidence.facts().transport.state).toBe('read_failed');
+    expect(original.body!.locked).toBe(false);
+    expect(kind(rows, 'body_read_error')).toHaveLength(1);
   });
 
-  it('returns the original response and records body_absent when there is no body', async () => {
+  it('[P2321-G02] no body preserves one EOF fact without acquiring a reader', async () => {
     const { rows, evidence } = fixture();
     const original = new Response(null, { status: 204 });
     const observed = await observeResponseBody(original, evidence, 3);
@@ -202,6 +213,127 @@ describe('Step C response body observation', () => {
     expect(observed).toBe(original);
     expect(kind(rows, 'body_absent')).toHaveLength(1);
     expect(evidence.facts().transport).toMatchObject({ state: 'observed_eof', bytes: 0, chunks: 0, reason: 'body_absent' });
+  });
+
+  it('[P2321-G01] wrapped cancel rejects with the exact source error and preserves reason and count', async () => {
+    const reason = { kind: 'g01_cancel' };
+    const failure = new Error('G01 source cancel rejected');
+    const makeResponse = (cancelled: unknown[]): Response => responseWithStream(new ReadableStream<Uint8Array>({
+      pull() { /* cancellation is the only terminal path */ },
+      cancel(value) { cancelled.push(value); throw failure; },
+    }, { highWaterMark: 0 }));
+    const unwrappedCancelled: unknown[] = [];
+    const unwrapped = makeResponse(unwrappedCancelled);
+    await expect(unwrapped.body!.cancel(reason)).rejects.toBe(failure);
+
+    const wrappedCancelled: unknown[] = [];
+    const { rows, evidence } = fixture();
+    const original = makeResponse(wrappedCancelled);
+    const observed = await observeResponseBody(original, evidence, 1);
+    await expect(observed.body!.cancel(reason)).rejects.toBe(failure);
+
+    expect(unwrappedCancelled).toEqual([reason]);
+    expect(wrappedCancelled).toEqual([reason]);
+    expect(kind(rows, 'body_cancel_failed')).toHaveLength(1);
+    expect(payload(kind(rows, 'body_cancel_failed')[0]!).error).toMatchObject({ message: failure.message });
+    expect(kind(rows, 'body_eof')).toHaveLength(0);
+    expect(original.body!.locked).toBe(false);
+  });
+
+  it('[P2321-G03] wrapper construction failure returns the readable original response without cancelling it', async () => {
+    const source = Buffer.from('G03 original body remains readable');
+    let cancels = 0;
+    const original = responseWithStream(new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(source); controller.close(); },
+      cancel() { cancels += 1; },
+    }));
+    const { rows, evidence } = fixture();
+    const failure = new Error('G03 Response constructor failed');
+    vi.stubGlobal('Response', class { constructor() { throw failure; } });
+
+    const observed = await observeResponseBody(original, evidence, 1);
+    expect(observed).toBe(original);
+    expect(cancels).toBe(0);
+    expect(original.body!.locked).toBe(false);
+    expect(await original.text()).toBe(source.toString('utf8'));
+    expect(kind(rows, 'wrap_error')).toHaveLength(1);
+    expect(payload(kind(rows, 'wrap_error')[0]!).error).toMatchObject({ message: failure.message });
+  });
+
+  it('[P2321-G04] late read results after cancel are recorded without EOF, redelivery or duplicate release', async () => {
+    for (const outcome of ['bytes', 'done', 'error'] as const) {
+      const { rows, evidence } = fixture();
+      const original = responseWithStream(byteStream(Buffer.from('unused')));
+      let settle!: (result: { done: false; value: Uint8Array } | { done: true; value?: undefined }) => void;
+      let fail!: (error: Error) => void;
+      const readPromise = new Promise<{ done: false; value: Uint8Array } | { done: true; value?: undefined }>((resolve, reject) => {
+        settle = resolve;
+        fail = reject;
+      });
+      const lateBytes = new TextEncoder().encode(`late-${outcome}`);
+      const lateError = new Error(`G04 late ${outcome}`);
+      const fakeReader = {
+        read: vi.fn(() => readPromise),
+        cancel: vi.fn(async () => undefined),
+        releaseLock: vi.fn(),
+      };
+      Object.defineProperty(original.body, 'getReader', { value: () => fakeReader });
+      const observed = await observeResponseBody(original, evidence, 1);
+      const consumer = observed.body!.getReader();
+      const pending = consumer.read();
+      await vi.waitFor(() => expect(fakeReader.read).toHaveBeenCalledTimes(1));
+      await consumer.cancel('G04 cancel');
+      await pending;
+
+      if (outcome === 'bytes') settle({ done: false, value: lateBytes });
+      else if (outcome === 'done') settle({ done: true });
+      else fail(lateError);
+      if (outcome === 'bytes') await vi.waitFor(() => expect(kind(rows, 'body_chunk')).toHaveLength(1));
+      if (outcome === 'error') await vi.waitFor(() => expect(kind(rows, 'body_read_error_after_cancel')).toHaveLength(1));
+
+      expect(fakeReader.cancel).toHaveBeenCalledTimes(1);
+      expect(fakeReader.releaseLock).toHaveBeenCalledTimes(1);
+      expect(kind(rows, 'body_cancel')).toHaveLength(1);
+      expect(kind(rows, 'body_eof')).toHaveLength(0);
+      if (outcome === 'bytes') {
+        expect(payload(kind(rows, 'body_chunk')[0]!)).toMatchObject({
+          base64: Buffer.from(lateBytes).toString('base64'),
+          delivery: 'not_delivered_after_cancel',
+        });
+      } else expect(kind(rows, 'body_chunk')).toHaveLength(0);
+    }
+  });
+
+  it('[P2321-G05] enqueue failure remains primary over source cancel failure and stops further reads', async () => {
+    const primary = new Error('G05 enqueue failed');
+    const secondary = new Error('G05 source cancel failed');
+    const RealReadableStream = ReadableStream;
+    vi.stubGlobal('ReadableStream', class extends RealReadableStream<Uint8Array> {
+      constructor(source: { pull: (controller: { enqueue: (chunk: Uint8Array) => void }) => void }, strategy: { highWaterMark: number }) {
+        super({
+          pull: controller => source.pull({ enqueue: () => { throw primary; } }),
+          cancel: reason => source.cancel?.(reason),
+        } as UnderlyingByteSource, strategy);
+      }
+    });
+    const original = responseWithStream(byteStream(Buffer.from('unused')));
+    const fakeReader = {
+      read: vi.fn(async () => ({ done: false as const, value: new TextEncoder().encode('first') })),
+      cancel: vi.fn(async () => { throw secondary; }),
+      releaseLock: vi.fn(),
+    };
+    Object.defineProperty(original.body, 'getReader', { value: () => fakeReader });
+    const { rows, evidence } = fixture();
+    const observed = await observeResponseBody(original, evidence, 1);
+
+    await expect(observed.text()).rejects.toBe(primary);
+    expect(fakeReader.read).toHaveBeenCalledTimes(1);
+    expect(fakeReader.cancel).toHaveBeenCalledWith(primary);
+    expect(fakeReader.releaseLock).toHaveBeenCalledTimes(1);
+    expect(kind(rows, 'body_enqueue_error')).toHaveLength(1);
+    expect(kind(rows, 'body_cancel_failed')).toHaveLength(1);
+    expect(payload(kind(rows, 'body_cancel_failed')[0]!).error).toMatchObject({ message: secondary.message });
+    expect(kind(rows, 'body_eof')).toHaveLength(0);
   });
 
   it('[P2321-F05] applies fixed response header exclusions without archiving request headers or exposing diagnostic credentials', async () => {
