@@ -1,20 +1,28 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import * as processExec from '../../../src/foundation/process-exec/index.js';
 import {
   inspectVersionRepository,
   VersionStoreError,
 } from '../../../src/foundation/version-store/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import {
+  deterministicGate,
+  expectRawSignalFailure,
+  injectGitFaultOnce,
+  makeSignalFailure,
+} from './operation-test-helper.js';
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' };
 const DESCRIPTOR = '.version-store-repository.json';
+const realExec = processExec.exec;
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
@@ -50,6 +58,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     await cleanupTempDir(tmpDir);
   });
 
@@ -158,6 +167,165 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     const error = await inspectVersionRepository({ repositoryDir, fs: repoFs() }).catch((e: unknown) => e);
     expect(error).toBeInstanceOf(VersionStoreError);
     expect((error as VersionStoreError).kind).toBe('observation_failed');
+    expect(treeFact(repositoryDir)).toBe(before);
+  });
+
+  it('K: factory 准入前 observationGit rev-parse 成功 warning 进入 audit-only', async () => {
+    await makeReady();
+    const warning = 'warning: observation-rev-parse-factory-unique\n';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('rev-parse') && args.includes('--git-dir'), gate, { warning },
+    );
+    const { audit, events } = makeAudit();
+
+    const pending = createGitVersionStore({
+      repositoryDir,
+      workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(),
+      audit,
+      openMode: 'create-if-absent',
+    }, injected.execute);
+    try { await gate.entered; } finally { gate.release(); }
+    await expect(pending).resolves.toBeDefined();
+
+    expect(injected.hits()).toBe(1);
+    expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+      event[2] === `stderr=${warning}`)).toBe(true);
+  });
+
+  it('K: public inspect 的 observationGit rev-parse warning 抛原文且零写', async () => {
+    await makeReady();
+    const warning = 'warning: observation-rev-parse-public-unique\n';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('rev-parse') && args.includes('--git-dir'), gate, { warning },
+    );
+    vi.spyOn(processExec, 'exec').mockImplementation(injected.execute);
+    const before = treeFact(repositoryDir);
+
+    const pending = inspectVersionRepository({ repositoryDir, fs: repoFs() }).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toMatchObject({
+      kind: 'observation_failed',
+      context: { stage: 'observe', commit: { kind: 'unknown' } },
+    });
+    expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
+    expect(injected.hits()).toBe(1);
+    expect(treeFact(repositoryDir)).toBe(before);
+  });
+
+  it('K: 准入前 warning+audit 双失败保留两原因，库哈希不变且不创建 diagnostics', async () => {
+    await makeReady();
+    const warning = 'warning: pre-admission-dual-failure-unique\n';
+    const auditError = new Error('pre-admission audit unavailable');
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) throw auditError;
+        audit.write(type, ...cols);
+      },
+    };
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('rev-parse') && args.includes('--git-dir'), gate, { warning },
+    );
+    const before = treeFact(repositoryDir);
+
+    const pending = createGitVersionStore({
+      repositoryDir,
+      workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(),
+      audit: failingAudit,
+      openMode: 'create-if-absent',
+    }, injected.execute).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toMatchObject({
+      kind: 'observation_failed',
+      context: { stage: 'open', commit: { kind: 'unknown' } },
+    });
+    expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
+    const cause = (error as VersionStoreError).cause;
+    expect(cause).toBeInstanceOf(AggregateError);
+    const reasons = (cause as AggregateError).errors as unknown[];
+    expect(reasons).toHaveLength(2);
+    expect(reasons[0]).toBeInstanceOf(VersionStoreError);
+    expect((reasons[0] as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
+    expect(reasons[1]).toBe(auditError);
+    expect(injected.hits()).toBe(1);
+    expect(treeFact(repositoryDir)).toBe(before);
+    expect(fsSync.existsSync(path.join(repositoryDir, '.git', 'version-store', 'diagnostics'))).toBe(false);
+  });
+
+  it.each(['config', 'published', 'objectType'] as const)(
+    'K: repository %s 普通非零保留原因与诊断，绝不吞成配置缺席或无效事实',
+    async pathUnderTest => {
+      await makeReady();
+      const diagnostic = `repository-${pathUnderTest}-nonzero-diagnostic`;
+      const cause = new processExec.ProcessExecError({
+        message: `injected ${pathUnderTest} failure`,
+        exitCode: 128,
+        output: `output:${diagnostic}`,
+        stderr: `stderr:${diagnostic}`,
+      }) as processExec.ProcessExecError & { stdout?: string };
+      cause.stdout = `stdout:${diagnostic}`;
+      const gate = deterministicGate();
+      const injected = injectGitFaultOnce(args => {
+        if (pathUnderTest === 'config') return args.includes('config') && args.includes('user.name');
+        if (pathUnderTest === 'published') {
+          return args.includes('rev-parse') && args.includes('refs/version/published^{commit}');
+        }
+        return args.includes('cat-file');
+      }, gate, { cause });
+      const { audit, events } = makeAudit();
+      const before = treeFact(repositoryDir);
+
+      const pending = createGitVersionStore({
+        repositoryDir,
+        workspaceParent: path.join(tmpDir, 'workspaces'),
+        fs: repoFs(),
+        audit,
+        openMode: 'create-if-absent',
+      }, injected.execute).catch((error: unknown) => error);
+      try { await gate.entered; } finally { gate.release(); }
+      const error = await pending;
+
+      expect(error).toBeInstanceOf(VersionStoreError);
+      expect(error).toMatchObject({ kind: 'observation_failed', cause });
+      const evidence = (error as VersionStoreError).context.evidence.join('\n');
+      expect(evidence).toContain('exitCode=128');
+      expect(evidence).toContain(`stdout=stdout:${diagnostic}`);
+      expect(evidence).toContain(`stderr=stderr:${diagnostic}`);
+      expect(evidence).toContain(`output=output:${diagnostic}`);
+      expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+        event[2] === `stderr=stderr:${diagnostic}`)).toBe(true);
+      expect(injected.hits()).toBe(1);
+      expect(treeFact(repositoryDir)).toBe(before);
+    },
+  );
+
+  it('K: observationGit signal+exitCode 保留完整 stdout/stderr/output 且只读零写', async () => {
+    await makeReady();
+    const failure = makeSignalFailure('observation-wrapper-signal');
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('rev-parse') && args.includes('--git-dir'), gate, { cause: failure.cause },
+    );
+    vi.spyOn(processExec, 'exec').mockImplementation(injected.execute);
+    const before = treeFact(repositoryDir);
+
+    const pending = inspectVersionRepository({ repositoryDir, fs: repoFs() }).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toMatchObject({ kind: 'observation_failed', context: { stage: 'observe' } });
+    expectRawSignalFailure(error, failure);
+    expect(injected.hits()).toBe(1);
     expect(treeFact(repositoryDir)).toBe(before);
   });
 });

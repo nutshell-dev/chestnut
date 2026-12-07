@@ -7,12 +7,46 @@
 
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
-import type { VersionFailureContext } from './version-types.js';
+import { VersionStoreError, type VersionFailureContext } from './version-types.js';
 import {
   emitVersionStoreAuditChecked,
   emitVersionStoreBackendDiagnostic,
 } from './audit-emit.js';
 import { VERSION_STORE_AUDIT_EVENTS } from './audit-events.js';
+
+export type GitDiagnosticPolicy =
+  | { kind: 'readonly' }
+  | { kind: 'audit-only'; audit: AuditLog }
+  | { kind: 'owned'; fs: FileSystem; audit: AuditLog };
+
+/** Preserve the original stderr before any caller trims or classifies the result. */
+export async function preserveGitDiagnostic(
+  policy: GitDiagnosticPolicy,
+  dir: string,
+  stderr: string | undefined,
+  context: VersionFailureContext,
+): Promise<void> {
+  if (stderr === undefined || stderr.length === 0) return;
+  if (policy.kind === 'owned') {
+    await observeVersionStoreGitStderr(policy.fs, policy.audit, dir, stderr, context);
+    return;
+  }
+  const diagnostic = new VersionStoreError('observation_failed',
+    'Git diagnostic requires an observation channel', {
+      context: { ...context, evidence: [...context.evidence, `stderr=${stderr}`] },
+    });
+  if (policy.kind === 'readonly') throw diagnostic;
+  try {
+    await emitVersionStoreBackendDiagnostic(policy.audit,
+      { dir, stderr: policy.audit.message(stderr) });
+  } catch (cause) {
+    throw new VersionStoreError('observation_failed',
+      'Git diagnostic audit failed before repository write admission', {
+        cause: new AggregateError([diagnostic, cause], 'diagnostic and audit failure'),
+        context: diagnostic.context,
+      });
+  }
+}
 
 export async function observeVersionStoreGitStderr(
   fs: FileSystem,

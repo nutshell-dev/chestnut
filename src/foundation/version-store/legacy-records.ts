@@ -14,6 +14,7 @@ import {
   type WorkspaceRecord,
 } from './operation-records.js';
 import type { OperationJournal } from './operation-journal.js';
+import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import { VersionStoreError } from './version-types.js';
 
 const STATE_DIR = '.git/version-store';
@@ -30,13 +31,55 @@ interface LegacyOptions {
   realGitDir: string;
   fs: FileSystem;
   execute: Exec;
+  diagnostics: GitDiagnosticPolicy;
 }
 
-function observationFailed(message: string, cause?: unknown): VersionStoreError {
+interface GitFailure {
+  ok: false;
+  exitCode: number;
+  output: string;
+  stdout?: string;
+  stderr?: string;
+  cause: unknown;
+}
+
+type GitResult = { ok: true; stdout: string; stderr: string } | GitFailure;
+
+function observationFailed(
+  message: string, cause?: unknown, evidence: readonly string[] = [],
+): VersionStoreError {
   return new VersionStoreError('observation_failed', message, {
     cause,
-    context: { stage: 'observe', evidence: cause === undefined ? [] : [formatErr(cause)], commit: { kind: 'unknown' } },
+    context: {
+      stage: 'observe',
+      evidence: [...evidence, ...(cause === undefined ? [] : [formatErr(cause)])],
+      commit: { kind: 'unknown' },
+    },
   });
+}
+
+function processEvidence(error: NodeExecError): string[] {
+  return [
+    `exitCode=${String(error.exitCode)}`, `signal=${String(error.signal)}`,
+    `killed=${String(error.killed)}`, `termination=${String(error.termination)}`,
+    `stdout=${error.stdout ?? '<unavailable>'}`, `stderr=${error.stderr ?? '<unavailable>'}`,
+    `output=${error.output ?? '<unavailable>'}`,
+  ];
+}
+
+function gitEvidence(result: GitFailure): string[] {
+  return [
+    `exitCode=${result.exitCode}`, `stdout=${result.stdout ?? '<unavailable>'}`,
+    `stderr=${result.stderr ?? '<unavailable>'}`, `output=${result.output}`,
+  ];
+}
+
+function diagnosticContext(options: LegacyOptions) {
+  return {
+    stage: options.diagnostics.kind === 'readonly' ? 'observe' : 'open',
+    evidence: [] as readonly string[],
+    commit: { kind: 'unknown' } as const,
+  };
 }
 
 async function listOptional(fs: FileSystem, rel: string, options?: { includeDirs: boolean }) {
@@ -61,7 +104,7 @@ function validOperationId(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0 && !value.includes('\0');
 }
 
-async function git(options: LegacyOptions, args: readonly string[]): Promise<{ ok: boolean; stdout: string; exitCode?: number }> {
+async function git(options: LegacyOptions, args: readonly string[]): Promise<GitResult> {
   try {
     const result = await options.execute('git', [
       '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync', '--git-dir', options.realGitDir, ...args,
@@ -69,33 +112,55 @@ async function git(options: LegacyOptions, args: readonly string[]): Promise<{ o
       cwd: options.repositoryDir,
       env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' },
     });
-    return { ok: true, stdout: result.stdout.trim() };
+    await preserveGitDiagnostic(
+      options.diagnostics, options.repositoryDir, result.stderr, diagnosticContext(options),
+    );
+    return { ok: true, stdout: result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };
   } catch (cause) {
+    if (cause instanceof VersionStoreError) throw cause;
     const error = cause as NodeExecError;
     if (typeof error.exitCode !== 'number' || error.killed === true || error.maxBufferExceeded === true ||
       error.termination !== undefined || (typeof error.signal === 'string' && error.signal.length > 0)) {
-      throw observationFailed(`legacy Git observation failed: git ${args[0]}`, cause);
+      throw observationFailed(`legacy Git observation failed: git ${args[0]}`, cause, processEvidence(error));
     }
-    return { ok: false, stdout: error.stdout?.trim() ?? '', exitCode: error.exitCode };
+    const failure: GitFailure = {
+      ok: false,
+      exitCode: error.exitCode,
+      output: error.output ?? error.message,
+      stdout: error.stdout,
+      stderr: error.stderr,
+      cause,
+    };
+    await preserveGitDiagnostic(
+      options.diagnostics, options.repositoryDir, failure.stderr, diagnosticContext(options),
+    );
+    return failure;
   }
 }
 
 async function objectType(options: LegacyOptions, oid: unknown, type: 'commit' | 'tree'): Promise<boolean> {
   if (typeof oid !== 'string' || !SHA1_RE.test(oid)) return false;
   const result = await git(options, ['cat-file', '-t', oid]);
-  return result.ok && result.stdout === type;
+  if (!result.ok) {
+    throw observationFailed(`failed to inspect legacy Git object type: ${oid}`, result.cause, gitEvidence(result));
+  }
+  return result.stdout === type;
 }
 
 async function refValue(options: LegacyOptions, ref: string): Promise<string | null> {
   const result = await git(options, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]);
-  return result.ok && SHA1_RE.test(result.stdout) ? result.stdout : null;
+  if (result.ok) return SHA1_RE.test(result.stdout) ? result.stdout : null;
+  if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') return null;
+  throw observationFailed(`failed to resolve legacy Git ref: ${ref}`, result.cause, gitEvidence(result));
 }
 
 async function isAncestor(options: LegacyOptions, ancestor: string, descendant: string): Promise<boolean> {
   const result = await git(options, ['merge-base', '--is-ancestor', ancestor, descendant]);
   if (result.ok) return true;
-  if (result.exitCode === 1) return false;
-  throw observationFailed(`failed to check legacy version ancestry: ${ancestor} -> ${descendant}`);
+  if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') return false;
+  throw observationFailed(
+    `failed to check legacy version ancestry: ${ancestor} -> ${descendant}`, result.cause, gitEvidence(result),
+  );
 }
 
 function workspaceIdFor(operationId: string): string {
@@ -292,7 +357,7 @@ export async function importLegacyOperationRecords(
   if (facts.evidence.length > 0) throw new Error('legacy import requires a fully validated record set');
   for (const record of facts.records) await journal.importCreateOnly(record);
   for (const record of facts.records) {
-    const observed = await journal.read(record.operationId);
+    const observed = await journal.readForAction(record.operationId);
     if (observed === null || canonicalOperationRecord(observed.record) !== canonicalOperationRecord(record)) {
       throw new VersionStoreError('record_corrupt', 'legacy operation import verification failed', {
         context: {

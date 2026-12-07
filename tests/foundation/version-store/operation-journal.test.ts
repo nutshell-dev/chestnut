@@ -154,7 +154,7 @@ function installCorruption(
 
 function isExpectedReadError(value: unknown, kind: string, cause?: unknown, diagnostic?: string): boolean {
   if (!(value instanceof VersionStoreError) || value.kind !== kind) return false;
-  if (kind !== 'record_corrupt' && (value.cause === undefined || value.context.evidence.length === 0)) return false;
+  if (kind !== 'record_corrupt' && value.context.evidence.length === 0) return false;
   if (cause !== undefined && value.cause !== cause) return false;
   return diagnostic === undefined || value.context.evidence.some(line => line.includes(diagnostic));
 }
@@ -178,7 +178,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
   function makeReader(execute: Exec = realExec, fs?: FileSystem): GitOperationJournal {
     return new GitOperationJournal({
       repositoryDir: repositoryDir(), realGitDir: fsSync.realpathSync(path.join(repositoryDir(), '.git')),
-      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), execute,
+      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), audit: makeAudit().audit, execute,
     });
   }
 
@@ -380,8 +380,10 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
       const observed = observedFileSystem(repositoryDir());
       const reader = makeReader(failing, observed.fs);
       const before = treeFact(repositoryDir());
+      const directCause = fault.name === 'EACCES' || fault.name === 'signal-with-exit1' ||
+        fault.name === 'killed-with-exit1' ? cause : undefined;
       const rejection = expect(reader.read(operationId)).rejects.toSatisfy(
-        value => isExpectedReadError(value, fault.kind, cause, diagnostic),
+        value => isExpectedReadError(value, fault.kind, directCause, diagnostic),
       );
       try { await entered.promise; } finally { release.resolve(); }
       await rejection;

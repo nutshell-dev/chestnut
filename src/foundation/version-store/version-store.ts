@@ -36,7 +36,7 @@ import {
   emitVersionStoreWorkspaceBegan,
   emitVersionStoreAuditChecked,
 } from './audit-emit.js';
-import { observeVersionStoreGitStderr } from './git-diagnostics.js';
+import { preserveGitDiagnostic } from './git-diagnostics.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -285,7 +285,7 @@ class GitVersionStore implements VersionStore {
         stdin: opts.stdin,
       });
       // 成功数据仅取纯 stdout；stderr 原文独立观察，审计失败也不伪装提交事实。
-      await observeVersionStoreGitStderr(this.fs, this.audit, this.repositoryDir, r.stderr, {
+      await preserveGitDiagnostic({ kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, r.stderr, {
         ...opts.failure,
         commit: opts.successCommit ?? opts.failure.commit,
       });
@@ -305,7 +305,7 @@ class GitVersionStore implements VersionStore {
           e,
         );
       }
-      return {
+      const failure: GitFailure = {
         ok: false,
         exitCode: ne.exitCode,
         output: ne.output ?? ne.message,
@@ -313,6 +313,10 @@ class GitVersionStore implements VersionStore {
         stderr: ne.stderr,
         cause: e,
       };
+      await preserveGitDiagnostic(
+        { kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, failure.stderr, opts.failure,
+      );
+      return failure;
     }
   }
 
@@ -352,6 +356,7 @@ class GitVersionStore implements VersionStore {
       repositoryDir: this.repositoryDir,
       realGitDir: this.realGitDir,
       fs: this.fs,
+      audit: this.audit,
       execute: this.execImpl,
     });
   }
@@ -407,8 +412,12 @@ class GitVersionStore implements VersionStore {
     return record;
   }
 
-  private async loadWorkspaceRecord(workspaceId: string, context: VersionFailureContext): Promise<WorkspaceRecord> {
-    const record = await this.journal.findWorkspace(workspaceId);
+  private async loadWorkspaceRecord(
+    workspaceId: string, context: VersionFailureContext, action: boolean,
+  ): Promise<WorkspaceRecord> {
+    const record = action
+      ? await this.journal.findWorkspaceForAction(workspaceId)
+      : await this.journal.findWorkspace(workspaceId);
     if (record === null) throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
     return this.assertWorkspaceRecord(record, workspaceId, context);
   }
@@ -985,7 +994,7 @@ operation-id: ${record.operationId}
         failureContext('validate', notApplied(), input.operationId));
     }
     const rec = await this.loadWorkspaceRecord(input.workspaceId,
-      failureContext('observe', unknownCommit(), input.operationId));
+      failureContext('observe', unknownCommit(), input.operationId), true);
     const opHash = sha256Hex(`save:${rec.workspaceId}:${input.operationId}`);
     const operationInput: OperationInput = {
       kind: 'save', operationId: input.operationId, workspaceId: rec.workspaceId,
@@ -1668,6 +1677,7 @@ metadata-sha256: ${record.metadataSha256}
         const workspace = await this.loadWorkspaceRecord(
           record.data.workspaceId,
           failureContext('observe', unknownCommit(), operationId),
+          false,
         );
         const tip = (await this.git(['rev-parse', '--verify', `${workspace.branch}^{commit}`], {
           failure: failureContext('observe', unknownCommit(), operationId),
