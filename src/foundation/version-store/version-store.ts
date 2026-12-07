@@ -317,7 +317,7 @@ class GitVersionStore implements VersionStore {
         cause: e,
       };
       await preserveGitDiagnostic(
-        { kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, failure.stderr, opts.failure,
+        { kind: 'owned', fs: this.fs, audit: this.audit }, this.repositoryDir, failure.stderr, opts.failure, failure.cause,
       );
       return failure;
     }

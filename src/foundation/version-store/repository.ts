@@ -167,7 +167,7 @@ async function observationGit(
       stderr: execError.stderr,
       cause: error,
     };
-    await preserveGitDiagnostic(policy, repositoryDir, failure.stderr, diagnosticContext());
+    await preserveGitDiagnostic(policy, repositoryDir, failure.stderr, diagnosticContext(), failure.cause);
     return failure;
   }
 }
@@ -627,7 +627,7 @@ class GitRepositoryLifecycle {
         stage: 'open',
         evidence: [`command=git ${args[0]}`],
         commit: { kind: opts.commit === undefined ? 'not_applied' : 'unknown' },
-      });
+      }, failure.cause);
       return failure;
     }
   }

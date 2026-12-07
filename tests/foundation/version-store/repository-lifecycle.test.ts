@@ -6,16 +6,21 @@ import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
-import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import {
   inspectVersionRepository,
   VersionStoreError,
   type VersionStore,
 } from '../../../src/foundation/version-store/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { convertOperationsToLegacyFixture } from './operation-test-helper.js';
+import {
+  convertOperationsToLegacyFixture,
+  deterministicGate,
+  injectGitFaultOnce,
+} from './operation-test-helper.js';
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' };
 const DESCRIPTOR = '.version-store-repository.json';
@@ -43,6 +48,16 @@ function treeFact(root: string): string {
 
 function descriptor(dir: string): { repositoryId: string; state: string } {
   return JSON.parse(fsSync.readFileSync(path.join(dir, DESCRIPTOR), 'utf8')) as { repositoryId: string; state: string };
+}
+
+function nestedCauses(error: unknown): unknown[] {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return [error];
+  const cause = (error as { cause?: unknown }).cause;
+  return [
+    error,
+    ...(error instanceof AggregateError ? error.errors.flatMap(nestedCauses) : []),
+    ...(cause === undefined ? [] : nestedCauses(cause)),
+  ];
 }
 
 describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
@@ -307,6 +322,71 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     await open('existing');
     expect(descriptor(repositoryDir).repositoryId).toBe(identity);
     expect(fsSync.readFileSync(path.join(repositoryDir, LOCK), 'utf8')).toBe('ready-fast-path-must-ignore');
+  });
+
+  it('B: owned config 写命令普通非零+audit 失败保留原 ProcessExec 与真实 businessError', async () => {
+    fsSync.mkdirSync(repositoryDir, { recursive: true });
+    const fields = {
+      message: 'owned-config-nonzero-message',
+      stdout: 'owned-config-nonzero-stdout',
+      stderr: 'owned-config-nonzero-stderr',
+      output: 'owned-config-nonzero-output',
+    };
+    const cause = new ProcessExecError({
+      message: fields.message, exitCode: 128, stderr: fields.stderr, output: fields.output,
+    }) as ProcessExecError & { stdout?: string };
+    cause.stdout = fields.stdout;
+    const auditError = new Error('owned config diagnostic audit unavailable');
+    let auditHits = 0;
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+          cols.some(col => String(col).includes(fields.stderr))) {
+          auditHits++;
+          throw auditError;
+        }
+        audit.write(type, ...cols);
+      },
+    };
+    let hits = 0;
+    const execute = (async (file: string, args: string[], options: unknown) => {
+      if (file === 'git' && hits === 0 && args.includes('config') && args.includes('--local') &&
+        !args.includes('--get') && args.includes('user.name') && args.includes('chestnut')) {
+        hits++;
+        throw cause;
+      }
+      return realExec(file as 'git', args, options as never);
+    }) as typeof realExec;
+
+    const error = await open('create-if-absent', repoFs(), execute, failingAudit)
+      .catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'backend_failure', context: { stage: 'audit', commit: { kind: 'not_applied' } },
+    });
+    const retained = nestedCauses(error).find(candidate => candidate === cause);
+    expect(retained).toBe(cause);
+    expect(retained).toMatchObject({ ...fields, exitCode: 128 });
+    expect(nestedCauses(error)).toContain(auditError);
+    expect(hits).toBe(1);
+    expect(auditHits).toBe(1);
+    expect(fsSync.existsSync(path.join(repositoryDir, LOCK))).toBe(false);
+    expect(descriptor(repositoryDir)).toMatchObject({ state: 'initializing' });
+    const diagnosticDir = path.join(repositoryDir, '.git', 'version-store', 'diagnostics');
+    const files = fsSync.readdirSync(diagnosticDir).filter(name => name.endsWith('.json'));
+    expect(files).toHaveLength(1);
+    const diagnostic = JSON.parse(fsSync.readFileSync(path.join(diagnosticDir, files[0]), 'utf8')) as {
+      businessError: unknown;
+      auditError: { message: string };
+      originalStage: string;
+      commit: { kind: string };
+    };
+    expect(diagnostic.businessError).toMatchObject(fields);
+    expect(diagnostic.auditError.message).toBe(auditError.message);
+    expect(diagnostic).toMatchObject({ originalStage: 'open', commit: { kind: 'not_applied' } });
   });
 
   it('legacy adoption preserves published version, candidate refs, records and unsaved workspace bytes', async () => {

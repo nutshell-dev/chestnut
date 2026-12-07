@@ -29,7 +29,7 @@ export async function preserveGitDiagnostic(
 ): Promise<void> {
   if (stderr === undefined || stderr.length === 0) return;
   if (policy.kind === 'owned') {
-    await observeVersionStoreGitStderr(policy.fs, policy.audit, dir, stderr, context);
+    await observeVersionStoreGitStderr(policy.fs, policy.audit, dir, stderr, context, cause);
     return;
   }
   const diagnostic = new VersionStoreError('observation_failed',
@@ -56,6 +56,7 @@ export async function observeVersionStoreGitStderr(
   dir: string,
   stderr: string | undefined,
   context: VersionFailureContext,
+  cause?: unknown,
 ): Promise<void> {
   if (!stderr) return;
   await emitVersionStoreAuditChecked(
@@ -66,5 +67,6 @@ export async function observeVersionStoreGitStderr(
     },
     context,
     () => emitVersionStoreBackendDiagnostic(audit, { dir, stderr: audit.message(stderr) }),
+    cause,
   );
 }
