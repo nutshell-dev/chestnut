@@ -895,6 +895,104 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     expect(versionGit(repositoryDir(), 'rev-parse', BACKUP_REF)).toBe(head.revision);
   });
 
+  it.each([1, 4, 12])('B: findWorkspace reads each of %i immutable records once per fresh query', async count => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const targetOperation = `phase2324-b-work-${count}`;
+    const workspace = await store.begin({ operationId: targetOperation, base });
+    const revisions = [versionGit(repositoryDir(), 'rev-parse', operationRef(targetOperation))];
+    for (let index = 1; index < count; index++) {
+      const operationId = `phase2324-b-work-${count}-${index}`;
+      const head = index % 3 === 0
+        ? (await seedPublishOperation(repositoryDir(), operationId, base)).prepared
+        : await seedSaveOperation(repositoryDir(), operationId);
+      revisions.push(head.revision);
+    }
+    const commands: string[][] = [];
+    const exec: Exec = async (file, args, options) => {
+      commands.push([...args]);
+      return realExec(file, args, options);
+    };
+    const reader = makeReader(exec);
+
+    for (const workspaceId of [workspace.id, 'phase2324-b-absent']) {
+      commands.length = 0;
+      if (workspaceId === workspace.id) {
+        await expect(reader.findWorkspace(workspaceId)).resolves.toMatchObject({ workspaceId });
+      } else {
+        await expect(reader.findWorkspace(workspaceId)).resolves.toBeNull();
+      }
+      expect(commands).toHaveLength(1 + 3 * count);
+      expect(commands.filter(args => args.includes('for-each-ref'))).toHaveLength(1);
+      expect(commands.filter(args => args.includes('ls-tree'))).toHaveLength(count);
+      const types = commands.filter(args => args.includes('cat-file') && args.includes('-t'));
+      const blobs = commands.filter(args => args.includes('cat-file') && args.includes('blob'));
+      expect(types).toHaveLength(count);
+      expect(blobs).toHaveLength(count);
+      for (const revision of revisions) {
+        expect(types.filter(args => args.at(-1) === revision)).toHaveLength(1);
+        expect(blobs.filter(args => args.at(-1) === `${revision}:record.json`)).toHaveLength(1);
+      }
+    }
+  });
+
+  it('B: duplicate refs to one ready begin still fail after a single immutable read', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2324-b-duplicate-ref';
+    const workspace = await store.begin({ operationId, base });
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    versionGit(repositoryDir(), 'update-ref', `refs/version/operations/${'f'.repeat(64)}`, revision);
+    const commands: string[][] = [];
+    const exec: Exec = async (file, args, options) => {
+      commands.push([...args]);
+      return realExec(file, args, options);
+    };
+
+    await expect(makeReader(exec).findWorkspace(workspace.id)).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'multiple ready begin records name the same workspace',
+    });
+    expect(commands).toHaveLength(4);
+    expect(commands.filter(args => args.includes('cat-file') && args.includes('-t') && args.at(-1) === revision))
+      .toHaveLength(1);
+    expect(commands.filter(args => args.includes('cat-file') && args.includes('blob') &&
+      args.at(-1) === `${revision}:record.json`)).toHaveLength(1);
+  });
+
+  it('B: a corrupt record after the matching ready begin still fails the whole query', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2324-b-late-corruption-target';
+    const workspace = await store.begin({ operationId, base });
+    const badOperation = 'phase2324-b-late-corruption-record';
+    const head = await seedSaveOperation(repositoryDir(), badOperation);
+    installCorruption(repositoryDir(), badOperation, head, 'bad-json');
+    const corrupt = versionGit(repositoryDir(), 'rev-parse', operationRef(badOperation));
+    const lateRef = `refs/version/operations/${'f'.repeat(64)}`;
+    versionGit(repositoryDir(), 'update-ref', lateRef, corrupt);
+    versionGit(repositoryDir(), 'update-ref', '-d', operationRef(badOperation));
+
+    await expect(makeReader().findWorkspace(workspace.id)).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'operation record.json is not valid JSON',
+    });
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).not.toBe(corrupt);
+    expect(versionGit(repositoryDir(), 'rev-parse', lateRef)).toBe(corrupt);
+  });
+
+  it('B: the same reader enumerates and returns a record added after its previous query', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2324-b-fresh-ref';
+    const workspaceId = `ws-${createHash('sha256').update(`begin:${operationId}`).digest('hex').slice(0, 24)}`;
+    const reader = makeReader();
+    await expect(reader.findWorkspace(workspaceId)).resolves.toBeNull();
+
+    const workspace = await store.begin({ operationId, base });
+    await expect(reader.findWorkspace(workspaceId)).resolves.toMatchObject({
+      operationId, workspaceId: workspace.id, base,
+    });
+  });
+
   const faults = [
     { name: 'EACCES', command: 'rev-parse', kind: 'backend_failure' },
     { name: 'exit128', command: 'rev-parse', kind: 'observation_failed' },
