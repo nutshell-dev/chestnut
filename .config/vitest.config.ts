@@ -366,6 +366,8 @@ const RESOURCE_FILES = [
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
 const INTEGRATION_PROCESS_FILES = [
+  // Phase 2321 Step D: real built CLI subprocess queries durable response evidence.
+  'tests/cli/audit-query-response-evidence.test.ts',
   // Phase 2312: real Node compilation cache and independent process state.
   'tests/utils/node-compile-cache.integration.test.ts',
   'tests/core/memory/task-completion-owner.test.ts',
@@ -447,6 +449,8 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  // Phase 2321 Step D: real Orchestrator/factory/SDK/event sink/AuditWriter to disk.
+  'tests/integration/llm-response-evidence.test.ts',
   'tests/core/async-task-system/completion-owner-retry.test.ts',
   'tests/core/async-task-system/production-completion-lifecycle.test.ts',
   // Phase 2296 Step L: A01-A25 matrix over real FS, Messaging and ATS owners.
@@ -518,6 +522,11 @@ const ARCH_COMPILE_FILES = [
  * Keep this list in sync with tests/design/invariants.test.ts's process-output audit.
  */
 const PROCESS_OUTPUT_FILES = [
+  // Phase 2321: response evidence tests capture the explicit stderr fallback.
+  'tests/foundation/llm-provider/response-evidence.test.ts',
+  'tests/foundation/llm-provider/response-evidence-sdk.test.ts',
+  // Phase 2321 Step D: direct auditQueryCommand assertions replace stdout/stderr.
+  'tests/cli/audit-query-response-evidence.direct.test.ts',
   'tests/cli-protocol/claw-command-catalog.test.ts',
   'tests/cli/clawspace-command-root-config.test.ts',
   'tests/cli/commands/claw-ls.test.ts',
