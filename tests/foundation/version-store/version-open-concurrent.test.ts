@@ -65,7 +65,9 @@ function isConfigWriteOf(args: string[], key: string, value: string): boolean {
 
 /** 归属验证后 gitExec 会给参数加 `--git-dir <dir>` 前缀 → 按包含关系识别 symbolic-ref */
 const failSymbolicRef = (args: string[]): { exitCode: number; output: string } | undefined =>
-  args.includes('symbolic-ref') ? { exitCode: 1, output: 'symbolic-ref boom' } : undefined;
+  args.includes('symbolic-ref') && args.includes('refs/version/published')
+    ? { exitCode: 1, output: 'symbolic-ref boom' }
+    : undefined;
 
 /* ---------- exec 注入缝（只观测/暂停，其余原样转发生产 exec） ---------- */
 
@@ -94,8 +96,9 @@ function hookedExec(hook: ExecHook): typeof defaultExec {
 
 interface FsHooks {
   onLockAttempt?: (attempt: number) => void;
-  onLockAcquired?: () => void;
+  onLockAcquired?: () => void | Promise<void>;
   onLockEexist?: (attempt: number) => void;
+  onLockStat?: () => void;
   /** 返回非 undefined 时模拟取锁失败（例如非 EEXIST 的 EACCES） */
   lockAcquireError?: () => Error | undefined;
   /** 返回非 undefined 时模拟释放失败 */
@@ -137,8 +140,14 @@ function controlledFs(baseDir: string, hooks: FsHooks = {}): FsControl {
           }
           if (rel === INIT_LOCK) {
             acquisitions += 1;
-            hooks.onLockAcquired?.();
+            await hooks.onLockAcquired?.();
           }
+        };
+      }
+      if (prop === 'stat') {
+        return async (rel: string) => {
+          if (rel === INIT_LOCK) hooks.onLockStat?.();
+          return target.stat(rel);
         };
       }
       if (prop === 'delete') {
@@ -363,6 +372,60 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expect(bControl.lockAcquisitions()).toBe(1);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
+  it('屏障：创建者持锁但未写描述时，B 有界只读等待且不抢锁，放行后共享原发布事实', async () => {
+    const dir = repositoryDir();
+    fsSync.mkdirSync(dir, { recursive: true });
+    const entered = deferred();
+    const releaseA = deferred();
+    const bWaiting = deferred();
+    const aControl = controlledFs(dir, {
+      onLockAcquired: async () => {
+        entered.resolve();
+        await releaseA.promise;
+      },
+    });
+    const aPromise = createGitVersionStore({
+      repositoryDir: dir,
+      workspaceParent: workspaceParent(),
+      fs: aControl.fs,
+      audit: makeAudit().audit,
+      openMode: 'create-if-absent',
+    }, defaultExec);
+    let bPromise: ReturnType<typeof createGitVersionStore> | undefined;
+    try {
+      await entered.promise;
+      expect(fsSync.existsSync(initLockPath())).toBe(true);
+      expect(fsSync.existsSync(path.join(dir, '.version-store-repository.json'))).toBe(false);
+
+      const bCalls: string[][] = [];
+      const bControl = controlledFs(dir, { onLockStat: () => bWaiting.resolve() });
+      bPromise = createGitVersionStore({
+        repositoryDir: dir,
+        workspaceParent: workspaceParent(),
+        fs: bControl.fs,
+        audit: makeAudit().audit,
+        openMode: 'create-if-absent',
+      }, hookedExec({ onCall: args => bCalls.push(args) }));
+      await bWaiting.promise;
+      expect(bControl.lockAttempts()).toBe(0);
+      expect(bCalls).toEqual([]);
+      expect(fsSync.existsSync(path.join(dir, '.version-store-repository.json'))).toBe(false);
+      expect(fsSync.existsSync(initLockPath())).toBe(true);
+
+      releaseA.resolve();
+      const [aOpened, bOpened] = await Promise.all([aPromise, bPromise]);
+      const [aPublished, bPublished] = await Promise.all([
+        aOpened.readPublished(), bOpened.readPublished(),
+      ]);
+      expect(aPublished).toBe(bPublished);
+      expect(git(dir, 'rev-parse', 'refs/version/published')).toBe(aPublished);
+      expectConsistentRepo(dir);
+    } finally {
+      releaseA.resolve();
+      await Promise.allSettled([aPromise, ...(bPromise === undefined ? [] : [bPromise])]);
+    }
+  }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
+
   it('屏障：已存在 .git 但配置待修时，B 同样不得绕过锁（readiness 探针不能放行）', async () => {
     const dir = repositoryDir();
     fsSync.mkdirSync(dir, { recursive: true });
@@ -479,7 +542,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expectConsistentRepo(dir);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
-  it('等待超时：有界失败、不删持有者锁、审计只记一次（可控时钟，不用真实 10s sleep）', async () => {
+  it('waitOnly 等待超时：有界失败、不抢锁、不写诊断（可控时钟，不用真实 10s sleep）', async () => {
     const dir = repositoryDir();
     fsSync.mkdirSync(dir, { recursive: true });
     // 模拟另一个存活持有者留下的锁
@@ -511,24 +574,21 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
       expect(result).toBe('failed');
       expect(outcome).toBeInstanceOf(VersionStoreError);
       expect((outcome as VersionStoreError).kind).toBe('repo_init_failed');
-      expect((outcome as VersionStoreError).message).toMatch(/timed out/);
-      // 最后一次 EEXIST 作为 cause 保留
-      expect((((outcome as VersionStoreError).cause) as NodeJS.ErrnoException | undefined)?.code).toBe('EEXIST');
-      // 未误删持有者的锁、内容未变
+      expect((outcome as VersionStoreError).message).toMatch(/ownership remains unconfirmed/);
+      expect((outcome as VersionStoreError).cause).toBeUndefined();
+      // 未误删持有者的锁、内容未变；waitOnly 不进入取锁协议。
       expect(fsSync.readFileSync(initLockPath(dir), 'utf8')).toBe('4242');
-      // 有界重试（> 1 次）且没有进入任何 git 写区（.git 未被创建）
-      expect(control.lockAttempts()).toBeGreaterThan(1);
+      expect(control.lockAttempts()).toBe(0);
       expect(fsSync.existsSync(path.join(dir, '.git'))).toBe(false);
-      // 超时只记一条审计
-      const initFailed = audit.events.filter(([type]) => type === 'snapshot_version_init_failed');
-      expect(initFailed).toHaveLength(1);
-      expect(initFailed[0]!.join(' ')).toMatch(/timed out/);
+      expect(fsSync.existsSync(path.join(dir, '.version-store-repository.json'))).toBe(false);
+      // 准入尚未成立，不能为了报告拒绝而写诊断。
+      expect(audit.events.filter(([type]) => type === 'snapshot_version_init_failed')).toEqual([]);
     } finally {
       vi.useRealTimers();
     }
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
-  it('反向：损坏 .git 保留现场，本次失败仍释放自己取得的锁', async () => {
+  it('反向：损坏 .git 在准入前零写拒绝，不取锁、不写诊断并保留现场', async () => {
     const dir = repositoryDir();
     fsSync.mkdirSync(path.join(dir, '.git'), { recursive: true });
     fsSync.writeFileSync(path.join(dir, '.git', ' garbage'), 'junk');
@@ -545,9 +605,9 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expect((err as VersionStoreError).kind).toBe('repository_incompatible');
     // 现场保留：损坏的 .git 内容原样在场
     expect(fsSync.readFileSync(path.join(dir, '.git', ' garbage'), 'utf8')).toBe('junk');
-    // 本次已取得的锁必须释放（否则好库也会被自己的失败锁死）
     expect(fsSync.existsSync(initLockPath(dir))).toBe(false);
-    expect(audit.events.some(([type, , kind]) => type === 'snapshot_version_init_failed' && kind === 'kind=repository_incompatible')).toBe(true);
+    expect(fsSync.existsSync(path.join(dir, '.version-store-repository.json'))).toBe(false);
+    expect(audit.events.filter(([type]) => type === 'snapshot_version_init_failed')).toEqual([]);
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
   it('失败保全：释放单独失败时拒绝成功，cause 为释放错误且锁现场保留', async () => {

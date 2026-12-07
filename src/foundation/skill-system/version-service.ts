@@ -216,13 +216,25 @@ export class SkillVersionService implements SkillVersions {
       );
     }
     const opened = await SkillVersionService.openState(opts, stateFs, repoFs, inspected);
-    const store = await createVersionStore({
-      repositoryDir: opts.repositoryDir,
-      workspaceParent: opts.workspaceParent,
-      fs: repoFs,
-      audit: opts.audit,
-      openMode: opened.openMode,
-    });
+    let store: VersionStore;
+    try {
+      store = await createVersionStore({
+        repositoryDir: opts.repositoryDir,
+        workspaceParent: opts.workspaceParent,
+        fs: repoFs,
+        audit: opts.audit,
+        openMode: opened.openMode,
+      });
+    } catch (e) {
+      throw new SkillVersionError(
+        'store_error',
+        `version repository open failed: ${formatErr(e)}`,
+        {
+          cause: e,
+          evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
+        },
+      );
+    }
     const service = new SkillVersionService(
       opts,
       store,
