@@ -14,6 +14,7 @@ import {
   emitVersionStoreAuditChecked,
   emitVersionStoreInitFailed,
 } from './audit-emit.js';
+import { parseObservedConfig } from './config-observation.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import { GitOperationJournal } from './operation-journal.js';
 import { importLegacyOperationRecords, scanLegacyOperationRecords } from './legacy-records.js';
@@ -127,6 +128,7 @@ async function observationGit(
   realRoot: string,
   policy: GitDiagnosticPolicy,
   args: readonly string[],
+  raw = false,
 ): Promise<GitResult> {
   const diagnosticContext = (): VersionFailureContext => ({
     stage: policy.kind === 'readonly' ? 'observe' : 'open',
@@ -142,7 +144,7 @@ async function observationGit(
     await preserveGitDiagnostic(policy, repositoryDir, result.stderr, diagnosticContext());
     return {
       ok: true,
-      stdout: result.stdout.trim(),
+      stdout: raw ? result.stdout : result.stdout.trim(),
       stderr: result.stderr?.trim() ?? '',
     };
   } catch (error) {
@@ -307,19 +309,23 @@ async function probeGit(
       ]),
     };
   }
+  const result = await observationGit(
+    execute, repositoryDir, realGitDir, realRoot, policy,
+    [
+      'config', '--local', '--null', '--get-regexp',
+      '^(user\\.(name|email)|chestnut\\.versionstore|core\\.(fsync|fsyncmethod))$',
+    ],
+    true,
+  );
   const config: Record<string, string | undefined> = {};
-  for (const key of [
-    'user.name', 'user.email', 'chestnut.versionstore', 'core.fsync', 'core.fsyncMethod',
-  ]) {
-    const result = await observationGit(
-      execute, repositoryDir, realGitDir, realRoot, policy, ['config', '--local', '--get', key],
-    );
-    if (result.ok) config[key] = result.stdout;
-    else if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
-      config[key] = undefined;
-    } else {
-      throw observationFailed(`failed to read Git config ${key}`, result.cause, gitFailureEvidence(result));
-    }
+  const keys = ['user.name', 'user.email', 'chestnut.versionstore', 'core.fsync', 'core.fsyncMethod'] as const;
+  if (result.ok) {
+    const values = parseObservedConfig(result.stdout);
+    for (const key of keys) config[key] = values[key];
+  } else if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
+    for (const key of keys) config[key] = undefined;
+  } else {
+    throw observationFailed('failed to read Git config', result.cause, gitFailureEvidence(result));
   }
   return { probe: { realGitDir, config } };
 }
