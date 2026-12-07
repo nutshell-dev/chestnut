@@ -1227,10 +1227,16 @@ operation-id: ${record.operationId}
     original: unknown,
   ): Promise<OperationHead> {
     try {
-      const observed = await this.journal.readForAction(current.record.operationId);
+      const observed = await this.journal.readConfirmedForAction(current.record.operationId);
       if (observed === null) throw new Error('operation ref disappeared during publish CAS reconciliation');
       return observed;
     } catch (error) {
+      if (error instanceof VersionStoreError) {
+        throw new VersionStoreError(error.kind, error.message, {
+          cause: new AggregateError([original, error], 'publish CAS and operation adoption failed'),
+          context: error.context,
+        });
+      }
       throw this.publishObservationFailure(
         'failed to read operation record after publish CAS failure', error, original, current.record.operationId,
       );
@@ -1606,7 +1612,7 @@ metadata-sha256: ${record.metadataSha256}
       );
     }
 
-    const exhaustedHead = await this.journal.readForAction(input.operationId);
+    const exhaustedHead = await this.journal.readConfirmedForAction(input.operationId);
     if (exhaustedHead === null) {
       throw structuredFailure('observation_failed', 'operation ref disappeared at publish budget exhaustion',
         failureContext('observe', unknownCommit(), input.operationId));

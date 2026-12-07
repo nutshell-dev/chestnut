@@ -54,6 +54,8 @@ export interface OperationJournal {
   read(operationId: string): Promise<OperationHead | null>;
   /** Internal owned read used only by an admitted mutation/import action. */
   readForAction(operationId: string): Promise<OperationHead | null>;
+  /** Confirm a record before an action adopts it as its current state. */
+  readConfirmedForAction(operationId: string, fact?: OperationWriteFact): Promise<OperationHead | null>;
   claim(input: OperationInput, initial: OperationRecord): Promise<OperationHead>;
   replace(expected: OperationHead, next: OperationRecord, fact?: OperationWriteFact): Promise<ReplaceResult>;
   replaceIfRef(
@@ -262,6 +264,12 @@ export class GitOperationJournal implements OperationJournal {
 
   async readForAction(operationId: string): Promise<OperationHead | null> {
     return this.readWithPolicy(operationId, this.ownedPolicy());
+  }
+
+  async readConfirmedForAction(operationId: string, fact?: OperationWriteFact): Promise<OperationHead | null> {
+    const head = await this.readForAction(operationId);
+    if (head !== null) await this.confirmExisting(head, fact);
+    return head;
   }
 
   private relativeGitPath(...segments: string[]): string {
