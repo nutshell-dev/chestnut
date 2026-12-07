@@ -215,7 +215,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
         expect(auditAttempts).toBe(0);
         const gitWrites = calls.filter(args =>
           args.includes('init') ||
-          (args.includes('config') && !args.includes('--get')) ||
+          (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp')) ||
           (args.includes('symbolic-ref') && args.includes('refs/version/published')) ||
           args.includes('update-ref'));
         expect(gitWrites).toEqual([]);
