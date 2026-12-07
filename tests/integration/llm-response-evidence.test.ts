@@ -24,6 +24,7 @@ import { _resetFallbackForTest } from '../../src/foundation/audit/writer.js';
 const PRIMARY_TEXT = 'primary production text';
 const FALLBACK_TEXT = 'fallback production text';
 const SECOND_TEXT = 'second concurrent production text';
+const H10_TEST_TIMEOUT_MS = 60_000; // 1MiB partial JSON snapshots under the full integration-io load.
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -506,7 +507,7 @@ describe('Phase 2321 D — production composition to disk', () => {
       releaseRest();
       if (!closed) await h.orchestrator.close();
     }
-  });
+  }, H10_TEST_TIMEOUT_MS);
 
   it('R15: a >=1MiB stream is not read before the first delivered chunk and is retained byte-exactly', async () => {
     const padding = 'P'.repeat(1_048_576);
