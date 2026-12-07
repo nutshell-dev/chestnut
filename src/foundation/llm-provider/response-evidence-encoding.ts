@@ -40,7 +40,7 @@ type DescriptorResult =
 
 const ENCODING = 'tagged-json-v2';
 const DIAGNOSTIC_POLICY = 'diagnostic-credential-exclusion-v2';
-const RESPONSE_POLICY = 'response-v2';
+const RESPONSE_POLICY = 'response-verbatim-v1';
 const CREDENTIAL_KEY_MARKER = `[credential-excluded:${DIAGNOSTIC_POLICY}]`;
 
 const CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
@@ -789,7 +789,20 @@ export function encodeEvidencePayload(payload: unknown, options: EncodingOptions
     // silent: the caller receives an explicit non-throwing inspection failure.
       // Last-resort fixed data: no input value, error string or dynamic key is
       // interpolated here, so even a failed failure description cannot escape.
-      return '{"$encoding":"tagged-json-v2","policy":"diagnostic-credential-exclusion-v2","completeness":"partial","value":{"$type":"serialization_failure","stage":"stringify","error":{"$type":"inspection-failure","stage":"stringify","valueType":"unknown","reason":"error_description_failed"}},"redactions":{"policy":"diagnostic-credential-exclusion-v2","key_paths":[],"key_count":0,"secret_paths":[],"secret_count":0,"total_count":0}}';
+      return JSON.stringify({
+        $encoding: ENCODING,
+        policy: context.policy === 'diagnostic' ? DIAGNOSTIC_POLICY : RESPONSE_POLICY,
+        completeness: 'partial',
+        value: {
+          $type: 'serialization_failure',
+          stage: 'stringify',
+          error: { $type: 'inspection-failure', stage: 'stringify', valueType: 'unknown', reason: 'error_description_failed' },
+        },
+        redactions: {
+          policy: context.policy === 'diagnostic' ? DIAGNOSTIC_POLICY : RESPONSE_POLICY,
+          key_paths: [], key_count: 0, secret_paths: [], secret_count: 0, total_count: 0,
+        },
+      });
     }
   }
 }

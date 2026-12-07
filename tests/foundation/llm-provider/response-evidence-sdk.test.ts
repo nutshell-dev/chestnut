@@ -36,10 +36,15 @@ function harness(sink?: { write(event: string, ...details: string[]): void }): H
   return { dir, fs, writer, create: factory.create };
 }
 
-function providerFor(factory: Harness['create'], baseUrl = 'https://sdk.test/v1', apiKey = 'sk-test-key') {
+function providerFor(
+  factory: Harness['create'],
+  baseUrl = 'https://sdk.test/v1',
+  apiKey = 'sk-test-key',
+  protocol: 'openai' | 'openai-responses' | 'anthropic' = 'openai-responses',
+) {
   return factory({
     model: 'probe-model',
-    protocol: 'openai-responses',
+    protocol,
     baseUrl,
     authentication: { kind: 'api_key', value: apiKey },
   }).provider;
@@ -80,6 +85,28 @@ function framesDelta(text: string): unknown[] {
     { type: 'response.output_item.done', output_index: 0, item },
     { type: 'response.completed', response: { id: 'r_1', status: 'completed', output: [item], usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } },
   ];
+}
+
+function textWire(protocol: 'openai' | 'openai-responses' | 'anthropic', text: string): string {
+  if (protocol === 'openai-responses') {
+    return framesDelta(text).map(frame => `event: ${(frame as { type: string }).type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+  }
+  if (protocol === 'openai') {
+    const frames = [
+      { id: 'chat_1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { content: text }, finish_reason: null }] },
+      { id: 'chat_1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } },
+    ];
+    return `${frames.map(frame => `data: ${JSON.stringify(frame)}\n\n`).join('')}data: [DONE]\n\n`;
+  }
+  const frames = [
+    { type: 'message_start', message: { id: 'msg_1', type: 'message', role: 'assistant', model: 'probe-model', content: [], usage: { input_tokens: 1, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: 'end_turn', stop_sequence: null }, usage: { output_tokens: 1 } },
+    { type: 'message_stop' },
+  ];
+  return frames.map(frame => `event: ${frame.type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
 }
 
 function framesEmpty(): unknown[] {
@@ -405,6 +432,61 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     const written = stderr.mock.calls.map(call => String(call[0])).join('');
     expect(written).toContain('sink exploded');
     expect(written).toContain('[pending-row]');
+  });
+
+  it.each(['openai', 'openai-responses', 'anthropic'] as const)('[P2321-F02] %s preserves the response token in SDK, adapter and HTTP evidence', async protocol => {
+    const token = `sk-f02-${protocol}-synthetic`;
+    const source = textWire(protocol, `response body ${token}`);
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(source, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })));
+    const h = harness();
+    const provider = providerFor(h.create, 'https://sdk.test/v1', token, protocol);
+
+    const response = await provider.call({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(response.content).toEqual([{ type: 'text', text: `response body ${token}` }]);
+
+    const requestRows = [...rowsByRequest(await readRows(h.fs)).values()][0]!;
+    const done = findKind(requestRows, 'done')!;
+    const callResult = findKind(requestRows, 'call_result')!;
+    expect(textOfSdkDone(done)).toBe(`response body ${token}`);
+    expect(col(done, 'payload')).toContain(token);
+    expect(col(done, 'payload')).toContain('response-verbatim-v1');
+    expect(payloadOf(callResult).content).toEqual([{ type: 'text', text: `response body ${token}` }]);
+    expect(col(callResult, 'payload')).toContain(token);
+    const body = Buffer.concat(requestRows
+      .filter(row => col(row, 'kind') === 'body_chunk')
+      .map(row => Buffer.from(String(payloadOf(row).base64), 'base64')));
+    expect(body).toEqual(Buffer.from(source, 'utf8'));
+  });
+
+  it('[P2321-F04] throwing sink diagnostics exclude the token while pending response rows keep it verbatim', async () => {
+    const token = 'sk-f04-synthetic-token';
+    const text = `pending response ${token}`;
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const h = harness({ write(_event: string, ...cols: string[]): void {
+      const kind = cols.find(column => column.startsWith('kind='))?.slice('kind='.length);
+      throw new Error(kind === 'done' || kind === 'call_result' ? `sink rejected ${token}` : 'sink rejected before authentication resolution');
+    } });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(textWire('openai-responses', text), {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    })));
+    const provider = providerFor(h.create, 'https://sdk.test/v1', token);
+
+    const response = await provider.call({ messages: [{ role: 'user', content: 'hi' }] });
+    expect(response.content).toEqual([{ type: 'text', text }]);
+    const writes = stderr.mock.calls.map(call => String(call[0])).join('');
+    const diagnosticLines = writes.split('\n').filter(line => line.includes('error={"$encoding"'));
+    expect(diagnosticLines.length).toBeGreaterThan(0);
+    expect(diagnosticLines.every(line => !line.includes(token))).toBe(true);
+    const pendingLines = writes.split('\n').filter(line => line.startsWith('[pending-row] '));
+    const pendingDone = pendingLines.find(line => line.split('\t').includes('kind=done'))!;
+    const pendingResult = pendingLines.find(line => line.split('\t').includes('kind=call_result'))!;
+    expect(pendingDone).toContain(token);
+    expect(pendingResult).toContain(token);
+    expect(pendingResult).toContain('response-verbatim-v1');
   });
 
   it('[P2321-E09] real SDK success and 401 keep provider outcomes and complete pending rows across healthy and throwing sinks', async () => {

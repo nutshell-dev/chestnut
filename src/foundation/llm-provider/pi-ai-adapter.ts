@@ -262,7 +262,7 @@ export class PiAiAdapter implements ProviderAdapter {
         throw new LLMEmptyResponseError(this.name);
       }
       const response = assistantMessageToLLMResponse(finalMessage);
-      evidence.record('adapter', 'call_result', response);
+      evidence.recordResponse('adapter', 'call_result', response);
       outcome = 'completed';
       return response;
     } catch (error) {
@@ -314,7 +314,7 @@ export class PiAiAdapter implements ProviderAdapter {
         });
         if (!chunks) continue; // error 事件已由 runEvents 抛错
         for (const chunk of chunks) {
-          evidence.record('adapter', 'chunk', { chunk });
+          evidence.recordResponse('adapter', 'chunk', { chunk });
           markYielded();
           yield chunk;
         }
@@ -488,7 +488,7 @@ export class PiAiAdapter implements ProviderAdapter {
         let firstEventPending = mode === 'stream';
         for await (const event of stream) {
           // Record the raw SDK event before any interpretation, await or error classification.
-          evidence.record('sdk', event.type, event);
+          evidence.recordResponse('sdk', event.type, event);
           if (event.type === 'done') evidence.noteSdkTerminal();
           // Phase 1941 (D1)：stream 首个内容/终止事件到达 → 内部总时长 timer 职责
           // 终止；此后不得再作为流式总时长触发 abort。'start' 仅表示响应头到达，

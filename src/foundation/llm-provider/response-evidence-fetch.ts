@@ -153,7 +153,7 @@ export async function observeResponseBody(
       const copy = new Uint8Array(source);
       bytes += copy.byteLength;
       chunks += 1;
-      evidence.record('transport', 'body_chunk', {
+      evidence.recordResponse('transport', 'body_chunk', {
         exchange_seq: exchangeSeq,
         chunk_seq: chunks,
         bytes: copy.byteLength,

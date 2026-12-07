@@ -426,6 +426,33 @@ describe('Phase 2321 Step E inspection failures and collections', () => {
   });
 });
 
+describe('Phase 2321 Step F response content policy', () => {
+  it('[P2321-F01] preserves response token and tool apiKey data while the diagnostic twin excludes them', () => {
+    const { rows, sink } = memorySink();
+    const evidence = evidenceFor(sink);
+    const secret = 'sk-f01-synthetic-token';
+    const payload = { text: `returned ${secret}`, toolResult: { apiKey: 'tool-owned-key', nested: { accessToken: secret } } };
+    evidence.setSecret(secret);
+
+    evidence.recordResponse('sdk', 'done', payload);
+    evidence.record('lifecycle', 'diagnostic', payload);
+
+    const response = decoded(rows[0]!);
+    const diagnostic = decoded(rows[1]!);
+    expect(response.policy).toBe('response-verbatim-v1');
+    expect(response.value).toEqual(payload);
+    expect(response.redactions).toMatchObject({ key_count: 0, secret_count: 0, total_count: 0 });
+    expect(col(rows[0]!, 'payload')).toContain(secret);
+    expect(diagnostic.policy).toBe(RESPONSE_EVIDENCE_REDACTION_POLICY);
+    expect(col(rows[1]!, 'payload')).not.toContain(secret);
+    expect(col(rows[1]!, 'payload')).not.toContain('tool-owned-key');
+    expect(diagnostic.redactions.key_count).toBe(2);
+    expect(diagnostic.redactions.secret_count).toBeGreaterThan(0);
+    expect(Number(col(rows[0]!, 'evidence_seq'))).toBe(1);
+    expect(Number(col(rows[1]!, 'evidence_seq'))).toBe(2);
+  });
+});
+
 describe('response evidence credential exclusion', () => {
   it('drops credential-key values and masks a resolved token anywhere in the payload', () => {
     const { rows, sink } = memorySink();
