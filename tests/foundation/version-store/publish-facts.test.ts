@@ -4,6 +4,7 @@ import { execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import type { OperationRecord, PublishRecord } from '../../../src/foundation/version-store/operation-records.js';
@@ -19,7 +20,8 @@ import { createGitVersionStore } from '../../../src/foundation/version-store/ver
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import {
-  decodeRefCommands, makeOperationJournal, readOperationFact, replaceOperationFact, versionGit,
+  decodeRefCommands, deterministicGate, expectRawSignalFailure, makeOperationJournal, makeSignalFailure,
+  readOperationFact, replaceOperationFact, versionGit,
 } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
@@ -47,6 +49,37 @@ function operationRecordForUpdate(args: readonly string[], stdin?: string): Oper
   return JSON.parse(raw) as OperationRecord;
 }
 
+function failingOperationConfirmation(
+  repositoryDir: string,
+  operationId: string,
+  tag: string,
+  armed: { value: boolean },
+): { fs: FileSystem; cause: Error; hits: () => number; syncs: () => number } {
+  const target = new NodeFileSystem({ baseDir: repositoryDir });
+  const cause = Object.assign(new Error(`injected completed operation confirmation EIO: ${tag}`), { code: 'EIO' });
+  const refPath = path.join('.git', ...operationRef(operationId).split('/'));
+  const packedRefs = path.join('.git', 'packed-refs');
+  let hits = 0;
+  let syncs = 0;
+  const fs = new Proxy(target, {
+    get(object, property, receiver) {
+      if (property === 'syncSync') {
+        return (rel: string) => {
+          syncs++;
+          if (armed.value && (rel === refPath || rel === packedRefs)) {
+            hits++;
+            throw cause;
+          }
+          object.syncSync(rel);
+        };
+      }
+      const value = Reflect.get(object, property, receiver) as unknown;
+      return typeof value === 'function' ? value.bind(object) : value;
+    },
+  });
+  return { fs, cause, hits: () => hits, syncs: () => syncs };
+}
+
 const PUBLISH_FACTS_RUNNER_TIMEOUT_MS = 120_000;
 
 describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）', { timeout: PUBLISH_FACTS_RUNNER_TIMEOUT_MS }, () => {
@@ -57,11 +90,11 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
 
-  async function makeStore(exec: Exec = realExec): Promise<VersionStore> {
+  async function makeStore(exec: Exec = realExec, fs?: FileSystem): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
-      fs: new NodeFileSystem({ baseDir: repositoryDir() }), audit: makeAudit().audit,
+      fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), audit: makeAudit().audit,
       openMode: 'create-if-absent',
     }, exec);
   }
@@ -279,6 +312,165 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     expect((await readPublishData(operation)).status).toBe('prepared');
     expect((await readPublishData(operation)).result).toBeUndefined();
   });
+
+  it('D: twin publishers both retain the applied version while completed-record confirmation keeps failing', async () => {
+    const setup = await makeStore();
+    const base = await setup.readPublished();
+    const candidateVersion = await candidate(setup, base, 'confirmed-twin');
+    const operation = 'confirmed-twin-publish';
+    const request = input(operation, candidateVersion);
+    const armed = { value: false };
+    const aFailure = failingOperationConfirmation(repositoryDir(), operation, 'A', armed);
+    const bFailure = failingOperationConfirmation(repositoryDir(), operation, 'B', armed);
+    const gate = deterministicGate();
+    let aPublishedCas = 0;
+    let bPublishedCas = 0;
+    let bReceipts = 0;
+    const execA: Exec = async (file, args, options) => {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
+        aPublishedCas++;
+        gate.arrive();
+        await gate.released;
+      }
+      return realExec(file, args, options);
+    };
+    const execB: Exec = async (file, args, options) => {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) bPublishedCas++;
+      const updated = operationRecordForUpdate(args, options?.stdin);
+      if (updated?.kind === 'publish' && updated.operationId === operation && updated.data.status === 'completed') {
+        const result = await realExec(file, args, options);
+        bReceipts++;
+        armed.value = true;
+        return result;
+      }
+      return realExec(file, args, options);
+    };
+    const a = await makeStore(execA, aFailure.fs);
+    const b = await makeStore(execB, bFailure.fs);
+    const pendingA = a.publish(request).catch((caught: unknown) => caught);
+    let bOutcome: unknown;
+    try {
+      await gate.entered;
+      bOutcome = await b.publish(request).catch((caught: unknown) => caught);
+    } finally {
+      gate.release();
+    }
+    const aOutcome = await pendingA;
+    const version = published();
+
+    expect(version).not.toBe(base);
+    expect(aPublishedCas).toBe(1);
+    expect(bPublishedCas).toBe(1);
+    expect(bReceipts).toBe(1);
+    expect(bOutcome).toMatchObject({
+      kind: 'persistence_unconfirmed', cause: bFailure.cause,
+      context: { stage: 'publish_receipt', operationId: operation, commit: { kind: 'applied', version } },
+    });
+    expect(bFailure.hits()).toBeGreaterThan(0);
+    expect(aOutcome).toBeInstanceOf(VersionStoreError);
+    if (!(aOutcome instanceof VersionStoreError)) throw new Error('A must retain its confirmation failure');
+    expect(aOutcome).toMatchObject({
+      kind: 'persistence_unconfirmed',
+      context: { stage: 'publish_receipt', operationId: operation, commit: { kind: 'applied', version } },
+    });
+    const aggregate = aOutcome.cause;
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    const reasons = (aggregate as AggregateError).errors as unknown[];
+    expect(reasons).toHaveLength(2);
+    expect(reasons[0]).toBeInstanceOf(ProcessExecError);
+    expect(reasons[1]).toBeInstanceOf(VersionStoreError);
+    expect((reasons[1] as VersionStoreError).cause).toBe(aFailure.cause);
+    expect(aFailure.hits()).toBeGreaterThan(0);
+    expect(published()).toBe(version);
+
+    const beforeReadonlySyncs = aFailure.syncs();
+    await expect(a.inspectOperation(operation)).resolves.toEqual({
+      kind: 'publish', operationId: operation, status: 'completed',
+      result: { kind: 'published', version }, metadata: `meta:${operation}`,
+    });
+    expect(aFailure.syncs()).toBe(beforeReadonlySyncs);
+
+    armed.value = false;
+    let replayPublishedCas = 0;
+    const replayExec: Exec = async (file, args, options) => {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) replayPublishedCas++;
+      return realExec(file, args, options);
+    };
+    const reopened = await makeStore(replayExec);
+    await expect(reopened.publish(request)).resolves.toEqual({ kind: 'published', version });
+    expect(replayPublishedCas).toBe(0);
+    expect(published()).toBe(version);
+    expect(versionGit(repositoryDir(), 'show', `${version}:skills/a/SKILL.md`)).toBe('confirmed-twin');
+  });
+
+  it.each(['loose', 'packed-refs', 'gc'] as const)(
+    'D: %s budget exhaustion confirms a concurrently completed record before adopting it',
+    async storage => {
+      const setup = await makeStore();
+      const base = await setup.readPublished();
+      const candidateVersion = await candidate(setup, base, `exhausted-${storage}`);
+      const operation = `exhausted-${storage}-publish`;
+      const request = input(operation, candidateVersion);
+      const armed = { value: false };
+      const failure = failingOperationConfirmation(repositoryDir(), operation, storage, armed);
+      const gate = deterministicGate();
+      const lockPath = path.join(repositoryDir(), '.git', 'refs', 'version', 'published.lock');
+      fsSync.writeFileSync(lockPath, 'held published lock for budget exhaustion\n');
+      let publishedCas = 0;
+      let gateHits = 0;
+      let gateUsed = false;
+      const execA: Exec = async (file, args, options) => {
+        if (decodeRefCommands(args, options?.stdin).some(command =>
+          command.kind === 'update' && command.ref === 'refs/version/published')) publishedCas++;
+        if (!gateUsed && publishedCas === 3 && args.includes('merge-base') && args.includes('--is-ancestor')) {
+          gateUsed = true;
+          try {
+            return await realExec(file, args, options);
+          } catch (cause) {
+            gateHits++;
+            gate.arrive();
+            await gate.released;
+            throw cause;
+          }
+        }
+        return realExec(file, args, options);
+      };
+      const a = await makeStore(execA, failure.fs);
+      const pendingA = a.publish(request).catch((caught: unknown) => caught);
+      let bOutcome: PublishResult | undefined;
+      try {
+        await gate.entered;
+        fsSync.rmSync(lockPath);
+        bOutcome = await (await makeStore()).publish(request);
+        if (storage === 'packed-refs') versionGit(repositoryDir(), 'pack-refs', '--all');
+        if (storage === 'gc') versionGit(repositoryDir(), 'gc', '--prune=now');
+        armed.value = true;
+      } finally {
+        gate.release();
+        fsSync.rmSync(lockPath, { force: true });
+      }
+      const aOutcome = await pendingA;
+      const version = published();
+
+      expect(publishedCas).toBe(3);
+      expect(gateHits).toBe(1);
+      expect(bOutcome).toEqual({ kind: 'published', version });
+      expect(aOutcome).toMatchObject({
+        kind: 'persistence_unconfirmed', cause: failure.cause,
+        context: { stage: 'publish_receipt', operationId: operation, commit: { kind: 'applied', version } },
+      });
+      expect(failure.hits()).toBeGreaterThan(0);
+      expect((await readPublishData(operation)).result).toEqual({ kind: 'published', version });
+      const beforeReadonlySyncs = failure.syncs();
+      await expect(a.inspectOperation(operation)).resolves.toMatchObject({
+        kind: 'publish', status: 'completed', result: { kind: 'published', version },
+      });
+      expect(failure.syncs()).toBe(beforeReadonlySyncs);
+    },
+  );
 
   it.each(['EIO', 'bad object', 'broad lock text'])('正常非零 %s 且 head 未变是 backend_failure/not_applied', async diagnostic => {
     const store = await makeStore();
