@@ -48,6 +48,16 @@ function treeFact(root: string): string {
   return lines.join('\n');
 }
 
+function nestedCauses(error: unknown): unknown[] {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return [error];
+  const cause = (error as { cause?: unknown }).cause;
+  return [
+    error,
+    ...(error instanceof AggregateError ? error.errors.flatMap(nestedCauses) : []),
+    ...(cause === undefined ? [] : nestedCauses(cause)),
+  ];
+}
+
 describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
   let tmpDir: string;
   let repositoryDir: string;
@@ -258,6 +268,64 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     expect((reasons[0] as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
     expect(reasons[1]).toBe(auditError);
     expect(injected.hits()).toBe(1);
+    expect(treeFact(repositoryDir)).toBe(before);
+    expect(fsSync.existsSync(path.join(repositoryDir, '.git', 'version-store', 'diagnostics'))).toBe(false);
+  });
+
+  it('B: observationGit config 普通非零+audit 失败保留原 ProcessExec 两原因且零写', async () => {
+    await makeReady();
+    const fields = {
+      message: 'observation-config-nonzero-message',
+      stdout: 'observation-config-nonzero-stdout',
+      stderr: 'observation-config-nonzero-stderr',
+      output: 'observation-config-nonzero-output',
+    };
+    const cause = new processExec.ProcessExecError({
+      message: fields.message, exitCode: 128, stderr: fields.stderr, output: fields.output,
+    }) as processExec.ProcessExecError & { stdout?: string };
+    cause.stdout = fields.stdout;
+    const auditError = new Error('observation config diagnostic audit unavailable');
+    let auditHits = 0;
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) {
+          auditHits++;
+          throw auditError;
+        }
+        audit.write(type, ...cols);
+      },
+    };
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('config') && args.includes('user.name'), gate, { cause },
+    );
+    const before = treeFact(repositoryDir);
+
+    const pending = createGitVersionStore({
+      repositoryDir,
+      workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(),
+      audit: failingAudit,
+      openMode: 'create-if-absent',
+    }, injected.execute).catch((caught: unknown) => caught);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'observation_failed', context: { stage: 'open', commit: { kind: 'unknown' } },
+    });
+    const aggregate = (error as VersionStoreError).cause;
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    expect((aggregate as AggregateError).errors).toHaveLength(2);
+    const retained = nestedCauses(error).find(candidate => candidate === cause);
+    expect(retained).toBe(cause);
+    expect(retained).toMatchObject({ ...fields, exitCode: 128 });
+    expect(nestedCauses(error)).toContain(auditError);
+    expect(injected.hits()).toBe(1);
+    expect(auditHits).toBe(1);
     expect(treeFact(repositoryDir)).toBe(before);
     expect(fsSync.existsSync(path.join(repositoryDir, '.git', 'version-store', 'diagnostics'))).toBe(false);
   });

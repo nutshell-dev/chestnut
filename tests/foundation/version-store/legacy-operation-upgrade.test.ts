@@ -54,6 +54,16 @@ function treeFact(root: string): string {
   return lines.join('\n');
 }
 
+function nestedCauses(error: unknown): unknown[] {
+  if (error === null || (typeof error !== 'object' && typeof error !== 'function')) return [error];
+  const cause = (error as { cause?: unknown }).cause;
+  return [
+    error,
+    ...(error instanceof AggregateError ? error.errors.flatMap(nestedCauses) : []),
+    ...(cause === undefined ? [] : nestedCauses(cause)),
+  ];
+}
+
 describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
   let tmpDir: string;
   beforeEach(async () => { tmpDir = await createTrackedTempDir('version-legacy-upgrade-'); });
@@ -285,6 +295,60 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
     expect(injected.hits()).toBe(1);
     expect(treeFact(repositoryDir())).toBe(before);
+  });
+
+  it('B: legacy cat-file 普通非零+audit 失败保留原 ProcessExec 两原因且准入前零写', async () => {
+    const facts = await completedFacts();
+    convertOperationsToLegacyFixture(repositoryDir());
+    const fields = {
+      message: 'legacy-cat-file-nonzero-message',
+      stdout: 'legacy-cat-file-nonzero-stdout',
+      stderr: 'legacy-cat-file-nonzero-stderr',
+      output: 'legacy-cat-file-nonzero-output',
+    };
+    const cause = new processExec.ProcessExecError({
+      message: fields.message, exitCode: 128, stderr: fields.stderr, output: fields.output,
+    }) as processExec.ProcessExecError & { stdout?: string };
+    cause.stdout = fields.stdout;
+    const auditError = new Error('legacy cat-file diagnostic audit unavailable');
+    let auditHits = 0;
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) {
+          auditHits++;
+          throw auditError;
+        }
+        audit.write(type, ...cols);
+      },
+    };
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('cat-file') && args.includes(facts.version), gate, { cause },
+    );
+    const before = treeFact(repositoryDir());
+
+    const pending = makeStore(injected.execute, failingAudit).catch((caught: unknown) => caught);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'observation_failed', context: { stage: 'open', commit: { kind: 'unknown' } },
+    });
+    const aggregate = (error as VersionStoreError).cause;
+    expect(aggregate).toBeInstanceOf(AggregateError);
+    expect((aggregate as AggregateError).errors).toHaveLength(2);
+    const retained = nestedCauses(error).find(candidate => candidate === cause);
+    expect(retained).toBe(cause);
+    expect(retained).toMatchObject({ ...fields, exitCode: 128 });
+    expect(nestedCauses(error)).toContain(auditError);
+    expect(injected.hits()).toBe(1);
+    expect(auditHits).toBe(1);
+    expect(treeFact(repositoryDir())).toBe(before);
+    expect(descriptor().storageFormat).toBe(1);
+    expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')).toBe('');
   });
 
   it.each(['objectType', 'refValue', 'isAncestor'] as const)(

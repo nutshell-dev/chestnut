@@ -132,7 +132,7 @@ async function git(options: LegacyOptions, args: readonly string[]): Promise<Git
       cause,
     };
     await preserveGitDiagnostic(
-      options.diagnostics, options.repositoryDir, failure.stderr, diagnosticContext(options),
+      options.diagnostics, options.repositoryDir, failure.stderr, diagnosticContext(options), failure.cause,
     );
     return failure;
   }
