@@ -13,6 +13,7 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import {
   VersionStoreError,
   type VersionId,
@@ -22,6 +23,12 @@ import { createVersionStoreAuditFailure } from '../../../src/foundation/version-
 import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import {
+  deterministicGate,
+  expectRawSignalFailure,
+  injectGitFaultOnce,
+  makeSignalFailure,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -125,13 +132,8 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     const f = await fixture();
     const edit = await candidate(f.store, f.base, 'signal-cas');
     const published = git(f.repositoryDir, 'rev-parse', 'refs/version/published');
-    const cause = new ProcessExecError({
-      message: 'killed after possible ref update',
-      exitCode: 1,
-      signal: 'SIGTERM',
-      output: 'combined-signal-evidence',
-      stderr: 'stderr-signal-evidence',
-    });
+    const signalFailure = makeSignalFailure('main-wrapper-signal');
+    const cause = signalFailure.cause;
     let casCalls = 0;
     const signalExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
       if (cmd === 'git' && args.includes('update-ref') && args.includes('refs/version/published')) {
@@ -162,6 +164,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       cause,
       context: { stage: 'publish_commit', operationId: 'signal-cas-publish', commit: { kind: 'unknown' } },
     });
+    expectRawSignalFailure(error, signalFailure);
     expect(git(f.repositoryDir, 'rev-parse', 'refs/version/published')).toBe(published);
   });
 
@@ -277,4 +280,234 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       context: { stage: 'save_receipt', operationId: 'non-durable-save', commit: { kind: 'applied', version } },
     });
   });
+
+  it('K: journal hash-object 成功 warning 原文进入 audit，begin 正常完成', async () => {
+    const warning = 'warning: journal-hash-object-unique\n';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(args => args.includes('hash-object'), gate, { warning });
+    const { audit, events } = makeAudit();
+    const f = await fixture({ exec: injected.execute, audit });
+
+    const pending = f.store.begin({ operationId: 'journal-warning-begin', base: f.base });
+    try { await gate.entered; } finally { gate.release(); }
+    const workspace = await pending;
+
+    expect(workspace.id).toMatch(/^ws-/);
+    expect(injected.hits()).toBe(1);
+    expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+      event[2] === `stderr=${warning}`)).toBe(true);
+  });
+
+  it('K: owned journal 诊断 audit 故障落盘并 loud，保留原 warning', async () => {
+    const f = await fixture();
+    const warning = 'warning: owned-audit-fallback-unique\n';
+    const auditError = new Error('owned diagnostic audit failed');
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) throw auditError;
+        audit.write(type, ...cols);
+      },
+    };
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(args => args.includes('hash-object'), gate, { warning });
+    const store = await createGitVersionStore({
+      repositoryDir: f.repositoryDir,
+      workspaceParent: f.workspaceParent,
+      fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
+      audit: failingAudit,
+      openMode: 'create-if-absent',
+    }, injected.execute);
+
+    const pending = store.begin({ operationId: 'owned-audit-failure-begin', base: f.base });
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending.catch((cause: unknown) => cause);
+
+    expect(error).toMatchObject({
+      kind: 'backend_failure',
+      cause: auditError,
+      context: { stage: 'audit', operationId: 'owned-audit-failure-begin' },
+    });
+    expect(injected.hits()).toBe(1);
+    const files = diagnosticFiles(f.repositoryDir);
+    expect(files).toHaveLength(1);
+    const diagnostic = JSON.parse(fsSync.readFileSync(files[0], 'utf8')) as {
+      diagnostic: { stderr: string };
+      auditError: { message: string };
+    };
+    expect(diagnostic.diagnostic.stderr).toBe(warning);
+    expect(diagnostic.auditError.message).toBe(auditError.message);
+  });
+
+  it('K: owned audit 与诊断写双失败时 AggregateError 同时保留两个原因', async () => {
+    const warning = 'warning: owned-dual-failure-unique\n';
+    const auditError = new Error('owned audit unavailable');
+    const diskError = new Error('owned diagnostic disk unavailable');
+    const { audit } = makeAudit();
+    const failingAudit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) throw auditError;
+        audit.write(type, ...cols);
+      },
+    };
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(args => args.includes('hash-object'), gate, { warning });
+    const f = await fixture();
+    const nodeFs = new NodeFileSystem({ baseDir: f.repositoryDir });
+    const fs = new Proxy(nodeFs, {
+      get(target, property, receiver) {
+        if (property === 'writeAtomic') {
+          return (rel: string, body: string) => {
+            if (rel.startsWith('.git/version-store/diagnostics/')) throw diskError;
+            return target.writeAtomic(rel, body);
+          };
+        }
+        const value = Reflect.get(target, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(target) : value;
+      },
+    });
+    const store = await createGitVersionStore({
+      repositoryDir: f.repositoryDir,
+      workspaceParent: f.workspaceParent,
+      fs,
+      audit: failingAudit,
+      openMode: 'create-if-absent',
+    }, injected.execute);
+
+    const pending = store.begin({ operationId: 'owned-dual-failure-begin', base: f.base });
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending.catch((cause: unknown) => cause);
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({ kind: 'persistence_unconfirmed', context: { stage: 'audit' } });
+    const cause = (error as VersionStoreError).cause;
+    expect(cause).toBeInstanceOf(AggregateError);
+    expect((cause as AggregateError).errors).toEqual([auditError, diskError]);
+    expect(injected.hits()).toBe(1);
+    expect(diagnosticFiles(f.repositoryDir)).toEqual([]);
+  });
+
+  it('K: journal signal+exitCode 保留完整 stdout/stderr/output，且不缩成 message 头', async () => {
+    const f = await fixture();
+    const failure = makeSignalFailure('journal-wrapper-signal');
+    const operationId = 'journal-signal-inspection';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('rev-parse') && args.includes(operationRef(operationId)),
+      gate,
+      { cause: failure.cause },
+    );
+    const store = await createGitVersionStore({
+      repositoryDir: f.repositoryDir,
+      workspaceParent: f.workspaceParent,
+      fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
+      audit: makeAudit().audit,
+      openMode: 'create-if-absent',
+    }, injected.execute);
+
+    const pending = store.inspectOperation(operationId).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toMatchObject({ kind: 'backend_failure', context: { operationId, commit: { kind: 'unknown' } } });
+    expectRawSignalFailure(error, failure);
+    expect(injected.hits()).toBe(1);
+  });
+
+  it.each(['journal', 'git'] as const)(
+    'K: published 已应用后 %s 诊断故障仍为 applied 原版本，不写 conflict 且重试不重发',
+    async channel => {
+      const f = await fixture();
+      const edit = await candidate(f.store, f.base, `applied-${channel}-diagnostic`);
+      const operationId = `applied-${channel}-diagnostic-publish`;
+      const warning = `warning: applied-${channel}-diagnostic-unique\n`;
+      const auditError = new Error(`applied ${channel} diagnostic audit failed`);
+      const { audit, events } = makeAudit();
+      const failingAudit = {
+        ...audit,
+        write: (type: string, ...cols: (string | number)[]) => {
+          if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) throw auditError;
+          audit.write(type, ...cols);
+        },
+      };
+      const gate = deterministicGate();
+      let publishedApplied = false;
+      let publishedUpdates = 0;
+      const injected = injectGitFaultOnce(args => channel === 'git'
+        ? args.includes('update-ref') && args.includes('refs/version/published')
+        : publishedApplied && args.includes('hash-object'), gate, { warning });
+      const exec = (async (file: string, args: string[], opts: unknown) => {
+        const publishedUpdate = file === 'git' && args.includes('update-ref') &&
+          args.includes('refs/version/published');
+        if (publishedUpdate) publishedUpdates++;
+        if (channel === 'journal' && publishedUpdate) {
+          const result = await realExec(file as 'git', args, opts as never);
+          publishedApplied = true;
+          return result;
+        }
+        return injected.execute(file as 'git', args, opts as never);
+      }) as Exec;
+      const store = await createGitVersionStore({
+        repositoryDir: f.repositoryDir,
+        workspaceParent: f.workspaceParent,
+        fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
+        audit: failingAudit,
+        openMode: 'create-if-absent',
+      }, exec);
+      const input = {
+        operationId,
+        candidate: edit.version,
+        prefix: 'skills/a',
+        expectedPathRevision: null,
+        metadata: 'applied diagnostic',
+      };
+
+      const pending = store.publish(input).catch((cause: unknown) => cause);
+      try { await gate.entered; } finally { gate.release(); }
+      const error = await pending;
+      const appliedVersion = git(f.repositoryDir, 'rev-parse', 'refs/version/published');
+
+      expect(appliedVersion).not.toBe(f.base);
+      expect(error).toMatchObject({
+        kind: 'backend_failure',
+        cause: auditError,
+        context: {
+          stage: 'audit',
+          operationId,
+          commit: { kind: 'applied', version: appliedVersion },
+        },
+      });
+      expect(events.filter(event => event[0] === VERSION_STORE_AUDIT_EVENTS.PUBLISH_CONFLICT)).toEqual([]);
+      expect(publishedUpdates).toBe(1);
+      expect(injected.hits()).toBe(1);
+      const files = diagnosticFiles(f.repositoryDir);
+      expect(files).toHaveLength(1);
+      const diagnostic = JSON.parse(fsSync.readFileSync(files[0], 'utf8')) as {
+        diagnostic: { stderr: string };
+        commit: { kind: string; version: string };
+      };
+      expect(diagnostic.diagnostic.stderr).toBe(warning);
+      expect(diagnostic.commit).toEqual({ kind: 'applied', version: appliedVersion });
+
+      let replayPublishedUpdates = 0;
+      const replayExec = (async (file: string, args: string[], opts: unknown) => {
+        if (file === 'git' && args.includes('update-ref') && args.includes('refs/version/published')) {
+          replayPublishedUpdates++;
+        }
+        return realExec(file as 'git', args, opts as never);
+      }) as Exec;
+      const replayStore = await createGitVersionStore({
+        repositoryDir: f.repositoryDir,
+        workspaceParent: f.workspaceParent,
+        fs: new NodeFileSystem({ baseDir: f.repositoryDir }),
+        audit: makeAudit().audit,
+        openMode: 'create-if-absent',
+      }, replayExec);
+      await expect(replayStore.publish(input)).resolves.toEqual({ kind: 'published', version: appliedVersion });
+      expect(replayPublishedUpdates).toBe(0);
+      expect(git(f.repositoryDir, 'rev-parse', 'refs/version/published')).toBe(appliedVersion);
+    },
+  );
 });

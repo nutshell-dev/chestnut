@@ -6,6 +6,7 @@
  * content commits. Every mutation is an update-ref CAS with an expected old OID.
  */
 import * as path from 'path';
+import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { formatErr, sha256Hex } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
@@ -21,6 +22,7 @@ import {
   type ReplaceResult,
   type WorkspaceRecord,
 } from './operation-records.js';
+import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -46,6 +48,8 @@ export interface OperationWriteFact {
 
 export interface OperationJournal {
   read(operationId: string): Promise<OperationHead | null>;
+  /** Internal owned read used only by an admitted mutation/import action. */
+  readForAction(operationId: string): Promise<OperationHead | null>;
   claim(input: OperationInput, initial: OperationRecord): Promise<OperationHead>;
   replace(expected: OperationHead, next: OperationRecord, fact?: OperationWriteFact): Promise<ReplaceResult>;
   importCreateOnly(record: OperationRecord): Promise<OperationHead>;
@@ -56,6 +60,7 @@ interface JournalOptions {
   repositoryDir: string;
   realGitDir: string;
   fs: FileSystem;
+  audit: AuditLog;
   execute: Exec;
 }
 
@@ -96,7 +101,26 @@ export function operationRef(operationId: string): string {
 export class GitOperationJournal implements OperationJournal {
   constructor(private readonly options: JournalOptions) {}
 
-  private async gitExec(args: readonly string[], opts: { stdin?: string; raw?: boolean } = {}): Promise<GitResult> {
+  private ownedPolicy(): GitDiagnosticPolicy {
+    return { kind: 'owned', fs: this.options.fs, audit: this.options.audit };
+  }
+
+  private diagnosticContext(operationId?: string, fact?: OperationWriteFact): VersionFailureContext {
+    return {
+      stage: fact?.stage ?? 'operation_record',
+      operationId,
+      evidence: [],
+      commit: fact?.commit ?? { kind: 'unknown' },
+    };
+  }
+
+  private async gitExec(
+    args: readonly string[],
+    policy: GitDiagnosticPolicy,
+    opts: { stdin?: string; raw?: boolean } = {},
+    operationId?: string,
+    fact?: OperationWriteFact,
+  ): Promise<GitResult> {
     try {
       const result = await this.options.execute('git', [
         '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync',
@@ -106,30 +130,47 @@ export class GitOperationJournal implements OperationJournal {
         env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
         stdin: opts.stdin,
       });
+      const diagnostic = this.diagnosticContext(operationId, fact);
+      await preserveGitDiagnostic(
+        policy, this.options.repositoryDir, result.stderr,
+        policy.kind === 'readonly' ? { ...diagnostic, stage: 'observe' } : diagnostic,
+      );
       return { ok: true, stdout: opts.raw ? result.stdout : result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };
     } catch (cause) {
+      if (cause instanceof VersionStoreError) throw cause;
       const execError = cause as NodeExecError;
       const unknown = typeof execError.exitCode !== 'number' ||
         (typeof execError.signal === 'string' && execError.signal.length > 0) ||
         execError.killed === true || execError.maxBufferExceeded === true || execError.termination !== undefined;
       if (unknown) {
-        throw error(
+        const diagnostic = this.diagnosticContext(operationId, fact);
+        throw new VersionStoreError(
           'backend_failure',
           `git ${args[0]} execution outcome unknown: ${execError.message.slice(0, 300)}`,
-          undefined,
-          cause,
-          processEvidence(execError),
+          { cause, context: { ...diagnostic, evidence: processEvidence(execError) } },
         );
       }
-      return {
+      const failure: GitFailure = {
         ok: false, exitCode: execError.exitCode as number, output: execError.output ?? execError.message,
         stdout: execError.stdout, stderr: execError.stderr, cause,
       };
+      const diagnostic = this.diagnosticContext(operationId, fact);
+      await preserveGitDiagnostic(
+        policy, this.options.repositoryDir, failure.stderr,
+        policy.kind === 'readonly' ? { ...diagnostic, stage: 'observe' } : diagnostic,
+      );
+      return failure;
     }
   }
 
-  private async git(args: readonly string[], operationId?: string, stdin?: string, raw = false): Promise<string> {
-    const result = await this.gitExec(args, { stdin, raw });
+  private async git(
+    args: readonly string[],
+    policy: GitDiagnosticPolicy,
+    operationId?: string,
+    stdin?: string,
+    raw = false,
+  ): Promise<string> {
+    const result = await this.gitExec(args, policy, { stdin, raw }, operationId);
     if (!result.ok) {
       throw error(
         'observation_failed', `git ${args[0]} failed while observing operation journal`, operationId,
@@ -139,29 +180,34 @@ export class GitOperationJournal implements OperationJournal {
     return result.stdout;
   }
 
-  private async gitWrite(args: readonly string[], operationId: string, stdin?: string): Promise<string> {
-    const result = await this.gitExec(args, { stdin });
+  private async gitWrite(
+    args: readonly string[], operationId: string, fact?: OperationWriteFact, stdin?: string,
+  ): Promise<string> {
+    const result = await this.gitExec(args, this.ownedPolicy(), { stdin }, operationId, fact);
     if (!result.ok) {
-      throw error(
-        'backend_failure', `git ${args[0]} failed while writing operation journal`, operationId,
-        result.cause, gitEvidence(result),
+      const diagnostic = this.diagnosticContext(operationId, fact);
+      throw new VersionStoreError(
+        'backend_failure', `git ${args[0]} failed while writing operation journal`,
+        { cause: result.cause, context: { ...diagnostic, evidence: gitEvidence(result) } },
       );
     }
     return result.stdout;
   }
 
-  private async readRevision(revision: string, operationId: string): Promise<OperationHead> {
+  private async readRevision(
+    revision: string, operationId: string, policy: GitDiagnosticPolicy,
+  ): Promise<OperationHead> {
     if (!SHA1_RE.test(revision)) {
       throw error('record_corrupt', 'operation ref does not contain a commit OID', operationId, undefined, [`revision=${revision}`]);
     }
-    const type = await this.git(['cat-file', '-t', revision], operationId);
+    const type = await this.git(['cat-file', '-t', revision], policy, operationId);
     if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit', operationId);
-    const listing = await this.git(['ls-tree', '-z', revision], operationId, undefined, true);
+    const listing = await this.git(['ls-tree', '-z', revision], policy, operationId, undefined, true);
     const entries = listing.split('\0').filter(value => value.length > 0);
     if (entries.length !== 1 || !/^100644 blob [0-9a-f]{40}\trecord\.json$/.test(entries[0])) {
       throw error('record_corrupt', 'operation commit tree must contain only record.json', operationId, undefined, entries);
     }
-    const raw = await this.git(['cat-file', 'blob', `${revision}:record.json`], operationId, undefined, true);
+    const raw = await this.git(['cat-file', 'blob', `${revision}:record.json`], policy, operationId, undefined, true);
     let parsed: unknown;
     try {
       parsed = JSON.parse(raw);
@@ -171,10 +217,10 @@ export class GitOperationJournal implements OperationJournal {
     return { revision, record: assertOperationRecord(parsed, operationId) };
   }
 
-  async read(operationId: string): Promise<OperationHead | null> {
+  private async readWithPolicy(operationId: string, policy: GitDiagnosticPolicy): Promise<OperationHead | null> {
     validateOperationIdentity(operationId);
     const ref = operationRef(operationId);
-    const symbolic = await this.gitExec(['symbolic-ref', '--quiet', ref]);
+    const symbolic = await this.gitExec(['symbolic-ref', '--quiet', ref], policy, {}, operationId);
     if (symbolic.ok) {
       throw error('record_corrupt', 'operation ref must be a direct ref',
         operationId, undefined, [`ref=${ref}`, `target=${symbolic.stdout}`]);
@@ -184,14 +230,22 @@ export class GitOperationJournal implements OperationJournal {
       throw error('observation_failed', 'failed to inspect operation ref kind',
         operationId, symbolic.cause, gitEvidence(symbolic));
     }
-    const result = await this.gitExec(['rev-parse', '--verify', '--quiet', ref]);
+    const result = await this.gitExec(['rev-parse', '--verify', '--quiet', ref], policy, {}, operationId);
     if (!result.ok) {
       if (result.exitCode === 1 && (result.stdout ?? '') === '' &&
           (result.stderr ?? '') === '') return null;
       throw error('observation_failed', 'failed to resolve operation ref',
         operationId, result.cause, gitEvidence(result));
     }
-    return this.readRevision(result.stdout, operationId);
+    return this.readRevision(result.stdout, operationId, policy);
+  }
+
+  async read(operationId: string): Promise<OperationHead | null> {
+    return this.readWithPolicy(operationId, { kind: 'readonly' });
+  }
+
+  async readForAction(operationId: string): Promise<OperationHead | null> {
+    return this.readWithPolicy(operationId, this.ownedPolicy());
   }
 
   private relativeGitPath(...segments: string[]): string {
@@ -249,8 +303,10 @@ export class GitOperationJournal implements OperationJournal {
     if (expected !== null && !operationInputsMatch(expected.record.input, checked.input)) {
       throw error('invalid_argument', 'operation record update changed its bound input', next.operationId);
     }
-    const blob = await this.gitWrite(['hash-object', '-w', '--stdin'], next.operationId, canonicalOperationRecord(checked));
-    const tree = await this.gitWrite(['mktree'], next.operationId, `100644 blob ${blob}\trecord.json\n`);
+    const blob = await this.gitWrite(
+      ['hash-object', '-w', '--stdin'], next.operationId, fact, canonicalOperationRecord(checked),
+    );
+    const tree = await this.gitWrite(['mktree'], next.operationId, fact, `100644 blob ${blob}\trecord.json\n`);
     const previouslyRetained = expected === null ? [] : retainedContentVersions(expected.record);
     const retained = retainedContentVersions(checked)
       .filter(version => !previouslyRetained.includes(version));
@@ -258,18 +314,21 @@ export class GitOperationJournal implements OperationJournal {
       .filter((value, index, all) => all.indexOf(value) === index);
     const commit = await this.gitWrite([
       'commit-tree', tree, ...parents.flatMap(parent => ['-p', parent]), '-m', 'version operation record',
-    ], next.operationId);
+    ], next.operationId, fact);
     const expectedRevision = expected?.revision ?? ZERO_SHA;
-    const cas = await this.gitExec(['update-ref', operationRef(next.operationId), commit, expectedRevision]);
+    const cas = await this.gitExec(
+      ['update-ref', operationRef(next.operationId), commit, expectedRevision],
+      this.ownedPolicy(), {}, next.operationId, fact,
+    );
     if (cas.ok) {
       const head = { revision: commit, record: checked };
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
       return { kind: 'written', head };
     }
 
-    // A non-zero update-ref is not automatically contention. Read the authority
-    // and classify the exact outcome before allowing any caller to continue.
-    const observed = await this.read(next.operationId);
+    // A non-zero update-ref is not automatically contention. Its diagnostic was
+    // preserved by gitExec before reconciliation may adopt a concurrent result.
+    const observed = await this.readForAction(next.operationId);
     if (observed?.revision === commit) {
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
       return { kind: 'written', head: observed };
@@ -284,9 +343,12 @@ export class GitOperationJournal implements OperationJournal {
       );
     }
     if (observed !== null && expected !== null) {
-      const ancestor = await this.gitExec(['merge-base', '--is-ancestor', expected.revision, observed.revision]);
+      const ancestor = await this.gitExec(
+        ['merge-base', '--is-ancestor', expected.revision, observed.revision],
+        this.ownedPolicy(), {}, next.operationId, fact,
+      );
       if (ancestor.ok) return { kind: 'advanced', head: observed };
-      if (ancestor.exitCode !== 1) {
+      if (ancestor.exitCode !== 1 || (ancestor.stdout ?? '') !== '' || (ancestor.stderr ?? '') !== '') {
         throw error(
           'observation_failed', 'failed to validate operation journal successor', next.operationId,
           ancestor.cause, [...gitEvidence(cas), ...gitEvidence(ancestor), `unadoptedCommit=${commit}`],
@@ -307,7 +369,7 @@ export class GitOperationJournal implements OperationJournal {
     if (!operationInputsMatch(initial.input, input)) {
       throw error('invalid_argument', 'initial operation record does not match claim input', input.operationId);
     }
-    const existing = await this.read(input.operationId);
+    const existing = await this.readForAction(input.operationId);
     if (existing !== null) {
       if (!operationInputsMatch(existing.record.input, input)) {
         throw error('invalid_argument', 'operationId replayed with different kind or inputs', input.operationId);
@@ -334,7 +396,7 @@ export class GitOperationJournal implements OperationJournal {
 
   async importCreateOnly(record: OperationRecord): Promise<OperationHead> {
     const checked = assertOperationRecord(record);
-    const existing = await this.read(checked.operationId);
+    const existing = await this.readForAction(checked.operationId);
     if (existing !== null) {
       if (canonicalOperationRecord(existing.record) !== canonicalOperationRecord(checked)) {
         throw error('record_corrupt', 'imported operation does not match the existing journal fact', checked.operationId);
@@ -348,8 +410,12 @@ export class GitOperationJournal implements OperationJournal {
     return result.head;
   }
 
-  async findWorkspace(workspaceId: string): Promise<WorkspaceRecord | null> {
-    const refs = await this.gitExec(['for-each-ref', '--format=%(refname) %(objectname)', OPERATION_REF_PREFIX]);
+  private async findWorkspaceWithPolicy(
+    workspaceId: string, policy: GitDiagnosticPolicy,
+  ): Promise<WorkspaceRecord | null> {
+    const refs = await this.gitExec(
+      ['for-each-ref', '--format=%(refname) %(objectname)', OPERATION_REF_PREFIX], policy,
+    );
     if (!refs.ok) {
       throw error('observation_failed', 'failed to list operation journal refs', undefined, refs.cause, gitEvidence(refs));
     }
@@ -361,9 +427,9 @@ export class GitOperationJournal implements OperationJournal {
         throw error('record_corrupt', 'malformed operation ref listing', undefined, undefined, [item]);
       }
       const revision = match[1];
-      const type = await this.git(['cat-file', '-t', revision]);
+      const type = await this.git(['cat-file', '-t', revision], policy);
       if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit');
-      const probe = await this.git(['cat-file', 'blob', `${revision}:record.json`], undefined, undefined, true);
+      const probe = await this.git(['cat-file', 'blob', `${revision}:record.json`], policy, undefined, undefined, true);
       let parsed: unknown;
       try { parsed = JSON.parse(probe); } catch (cause) {
         throw error('record_corrupt', 'operation record.json is not valid JSON', undefined, cause);
@@ -371,11 +437,19 @@ export class GitOperationJournal implements OperationJournal {
       if (!parsed || typeof parsed !== 'object' || !('operationId' in parsed) || typeof parsed.operationId !== 'string') {
         throw error('record_corrupt', 'operation record has no identity');
       }
-      const head = await this.readRevision(revision, parsed.operationId);
+      const head = await this.readRevision(revision, parsed.operationId, policy);
       if (head.record.kind !== 'begin' || head.record.state !== 'ready' || head.record.data.workspaceId !== workspaceId) continue;
       if (found !== null) throw error('record_corrupt', 'multiple ready begin records name the same workspace', workspaceId);
       found = head.record.data;
     }
     return found;
+  }
+
+  async findWorkspace(workspaceId: string): Promise<WorkspaceRecord | null> {
+    return this.findWorkspaceWithPolicy(workspaceId, { kind: 'readonly' });
+  }
+
+  async findWorkspaceForAction(workspaceId: string): Promise<WorkspaceRecord | null> {
+    return this.findWorkspaceWithPolicy(workspaceId, this.ownedPolicy());
   }
 }

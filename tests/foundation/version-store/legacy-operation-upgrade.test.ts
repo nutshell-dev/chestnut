@@ -1,12 +1,17 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import * as processExec from '../../../src/foundation/process-exec/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
-import type { VersionStore } from '../../../src/foundation/version-store/index.js';
+import {
+  inspectVersionRepository,
+  VersionStoreError,
+  type VersionStore,
+} from '../../../src/foundation/version-store/index.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import {
@@ -16,26 +21,52 @@ import {
   readOperationFact,
   replaceOperationFact,
   versionGit,
+  deterministicGate,
+  expectRawSignalFailure,
+  injectGitFaultOnce,
+  makeSignalFailure,
 } from './operation-test-helper.js';
+
+const realExec = processExec.exec;
+type Exec = typeof realExec;
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
 })();
 
+function treeFact(root: string): string {
+  const lines: string[] = [];
+  function visit(abs: string, rel: string): void {
+    const stat = fsSync.lstatSync(abs);
+    if (stat.isDirectory()) {
+      lines.push(`d:${rel}:${stat.mtimeMs}`);
+      for (const name of fsSync.readdirSync(abs).sort()) visit(path.join(abs, name), `${rel}/${name}`);
+    } else if (stat.isSymbolicLink()) {
+      lines.push(`l:${rel}:${stat.mtimeMs}:${fsSync.readlinkSync(abs)}`);
+    } else {
+      lines.push(`f:${rel}:${stat.mtimeMs}:${createHash('sha256').update(fsSync.readFileSync(abs)).digest('hex')}`);
+    }
+  }
+  visit(root, '.');
+  return lines.join('\n');
+}
+
 describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
   let tmpDir: string;
   beforeEach(async () => { tmpDir = await createTrackedTempDir('version-legacy-upgrade-'); });
-  afterEach(async () => { await cleanupTempDir(tmpDir); });
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await cleanupTempDir(tmpDir);
+  });
 
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
-  async function makeStore(): Promise<VersionStore> {
+  async function makeStore(exec: Exec = realExec, audit = makeAudit().audit): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
-    const { audit } = makeAudit();
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
       fs: new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
-    }, realExec);
+    }, exec);
   }
   function descriptor(): Record<string, unknown> {
     return JSON.parse(fsSync.readFileSync(path.join(repositoryDir(), '.version-store-repository.json'), 'utf8'));
@@ -124,7 +155,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     await completedFacts();
     convertOperationsToLegacyFixture(repositoryDir());
     const corrupt = corruptLegacySave(repositoryDir());
-    await expect(makeStore()).rejects.toMatchObject({ kind: 'repo_init_failed' });
+    await expect(makeStore()).rejects.toMatchObject({ kind: 'repository_incompatible' });
     expect(descriptor().storageFormat).toBe(1);
     expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')).toBe('');
     expect(fsSync.existsSync(corrupt)).toBe(true);
@@ -141,8 +172,116 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     const collisionName = `${createHash('sha256').update(`save:${facts.ws.id}:legacy-begin`).digest('hex')}.json`;
     fsSync.renameSync(oldPath, path.join(saveDir, collisionName));
     fsSync.writeFileSync(path.join(saveDir, collisionName), JSON.stringify(save));
-    await expect(makeStore()).rejects.toMatchObject({ kind: 'repo_init_failed' });
+    await expect(makeStore()).rejects.toMatchObject({ kind: 'repository_incompatible' });
     expect(descriptor().storageFormat).toBe(1);
     expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')).toBe('');
+  });
+
+  it('K: legacy cat-file 成功 warning 经 factory audit-only 收录且升级完成', async () => {
+    const facts = await completedFacts();
+    convertOperationsToLegacyFixture(repositoryDir());
+    const warning = 'warning: legacy-cat-file-factory-unique\n';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('cat-file') && args.includes(facts.version), gate, { warning },
+    );
+    const { audit, events } = makeAudit();
+
+    const pending = makeStore(injected.execute, audit);
+    try { await gate.entered; } finally { gate.release(); }
+    await expect(pending).resolves.toBeDefined();
+
+    expect(injected.hits()).toBe(1);
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 2 });
+    expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+      event[2] === `stderr=${warning}`)).toBe(true);
+  });
+
+  it('K: public inspect 的 legacy cat-file warning 抛 observation_failed 原文且零写', async () => {
+    const facts = await completedFacts();
+    convertOperationsToLegacyFixture(repositoryDir());
+    const warning = 'warning: legacy-cat-file-public-unique\n';
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('cat-file') && args.includes(facts.version), gate, { warning },
+    );
+    vi.spyOn(processExec, 'exec').mockImplementation(injected.execute);
+    const before = treeFact(repositoryDir());
+
+    const pending = inspectVersionRepository({
+      repositoryDir: repositoryDir(),
+      fs: new NodeFileSystem({ baseDir: repositoryDir() }),
+    }).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'observation_failed',
+      context: { stage: 'observe', commit: { kind: 'unknown' } },
+    });
+    expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
+    expect(injected.hits()).toBe(1);
+    expect(treeFact(repositoryDir())).toBe(before);
+  });
+
+  it.each(['objectType', 'refValue', 'isAncestor'] as const)(
+    'K: legacy %s 普通非零是 observation_failed，绝不吞成无效对象、缺席或 false',
+    async pathUnderTest => {
+      const facts = await completedFacts();
+      convertOperationsToLegacyFixture(repositoryDir());
+      const diagnostic = `legacy-${pathUnderTest}-nonzero-diagnostic`;
+      const cause = new processExec.ProcessExecError({
+        message: `injected legacy ${pathUnderTest} failure`,
+        exitCode: 128,
+        output: `output:${diagnostic}`,
+        stderr: `stderr:${diagnostic}`,
+      }) as processExec.ProcessExecError & { stdout?: string };
+      cause.stdout = `stdout:${diagnostic}`;
+      const gate = deterministicGate();
+      const injected = injectGitFaultOnce(args => {
+        if (pathUnderTest === 'objectType') return args.includes('cat-file') && args.includes(facts.version);
+        if (pathUnderTest === 'refValue') {
+          return args.includes('rev-parse') && args.includes(`refs/version/workspaces/${facts.ws.id}^{commit}`);
+        }
+        return args.includes('merge-base') && args.includes(facts.version);
+      }, gate, { cause });
+      const { audit, events } = makeAudit();
+
+      const pending = makeStore(injected.execute, audit).catch((error: unknown) => error);
+      try { await gate.entered; } finally { gate.release(); }
+      const error = await pending;
+
+      expect(error).toBeInstanceOf(VersionStoreError);
+      expect(error).toMatchObject({ kind: 'observation_failed', cause });
+      const evidence = (error as VersionStoreError).context.evidence.join('\n');
+      expect(evidence).toContain('exitCode=128');
+      expect(evidence).toContain(`stdout=stdout:${diagnostic}`);
+      expect(evidence).toContain(`stderr=stderr:${diagnostic}`);
+      expect(evidence).toContain(`output=output:${diagnostic}`);
+      expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
+        event[2] === `stderr=stderr:${diagnostic}`)).toBe(true);
+      expect(injected.hits()).toBe(1);
+      expect(descriptor().storageFormat).toBe(1);
+      expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')).toBe('');
+    },
+  );
+
+  it('K: legacy signal+exitCode 保留完整 stdout/stderr/output，不缩成 message 头', async () => {
+    const facts = await completedFacts();
+    convertOperationsToLegacyFixture(repositoryDir());
+    const failure = makeSignalFailure('legacy-wrapper-signal');
+    const gate = deterministicGate();
+    const injected = injectGitFaultOnce(
+      args => args.includes('cat-file') && args.includes(facts.version), gate, { cause: failure.cause },
+    );
+
+    const pending = makeStore(injected.execute).catch((cause: unknown) => cause);
+    try { await gate.entered; } finally { gate.release(); }
+    const error = await pending;
+
+    expect(error).toMatchObject({ kind: 'observation_failed', context: { stage: 'observe' } });
+    expectRawSignalFailure(error, failure);
+    expect(injected.hits()).toBe(1);
   });
 });

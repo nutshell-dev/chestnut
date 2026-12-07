@@ -14,7 +14,7 @@ import {
   emitVersionStoreAuditChecked,
   emitVersionStoreInitFailed,
 } from './audit-emit.js';
-import { observeVersionStoreGitStderr } from './git-diagnostics.js';
+import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import { GitOperationJournal } from './operation-journal.js';
 import { importLegacyOperationRecords, scanLegacyOperationRecords } from './legacy-records.js';
 import {
@@ -125,20 +125,28 @@ async function observationGit(
   repositoryDir: string,
   realGitDir: string,
   realRoot: string,
+  policy: GitDiagnosticPolicy,
   args: readonly string[],
 ): Promise<GitResult> {
+  const diagnosticContext = (): VersionFailureContext => ({
+    stage: policy.kind === 'readonly' ? 'observe' : 'open',
+    evidence: [`command=git ${args[0]}`],
+    commit: { kind: 'unknown' },
+  });
   try {
     const result = await execute('git', [
       '--git-dir', realGitDir,
       '--work-tree', realRoot,
       ...args,
     ], { cwd: repositoryDir, env: OBSERVATION_ENV });
+    await preserveGitDiagnostic(policy, repositoryDir, result.stderr, diagnosticContext());
     return {
       ok: true,
       stdout: result.stdout.trim(),
       stderr: result.stderr?.trim() ?? '',
     };
   } catch (error) {
+    if (error instanceof VersionStoreError) throw error;
     const execError = error as NodeExecError;
     const unknown = typeof execError.exitCode !== 'number' ||
       (typeof execError.signal === 'string' && execError.signal.length > 0) ||
@@ -151,7 +159,7 @@ async function observationGit(
         processEvidence(execError),
       );
     }
-    return {
+    const failure: GitFailure = {
       ok: false,
       exitCode: execError.exitCode as number,
       output: execError.output ?? execError.message,
@@ -159,6 +167,8 @@ async function observationGit(
       stderr: execError.stderr,
       cause: error,
     };
+    await preserveGitDiagnostic(policy, repositoryDir, failure.stderr, diagnosticContext());
+    return failure;
   }
 }
 
@@ -240,6 +250,7 @@ async function readDescriptor(fs: FileSystem): Promise<DescriptorObservation> {
 async function probeGit(
   options: RepositoryInspectionOptions,
   execute: Exec,
+  policy: GitDiagnosticPolicy,
 ): Promise<{ probe?: GitProbe; inspection?: RepositoryInspection }> {
   const { fs, repositoryDir } = options;
   const gitStat = await statOptional(fs, '.git');
@@ -263,7 +274,7 @@ async function probeGit(
     };
   }
   const gitDir = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot,
+    execute, repositoryDir, realGitDir, realRoot, policy,
     ['rev-parse', '--path-format=absolute', '--git-dir'],
   );
   if (!gitDir.ok || gitDir.stdout !== realGitDir) {
@@ -275,7 +286,7 @@ async function probeGit(
     };
   }
   const top = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot,
+    execute, repositoryDir, realGitDir, realRoot, policy,
     ['rev-parse', '--path-format=absolute', '--show-toplevel'],
   );
   if (!top.ok || top.stdout !== realRoot) {
@@ -287,7 +298,7 @@ async function probeGit(
     };
   }
   const format = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot, ['rev-parse', '--show-object-format'],
+    execute, repositoryDir, realGitDir, realRoot, policy, ['rev-parse', '--show-object-format'],
   );
   if (!format.ok || format.stdout !== 'sha1') {
     return {
@@ -301,9 +312,14 @@ async function probeGit(
     'user.name', 'user.email', 'chestnut.versionstore', 'core.fsync', 'core.fsyncMethod',
   ]) {
     const result = await observationGit(
-      execute, repositoryDir, realGitDir, realRoot, ['config', '--local', '--get', key],
+      execute, repositoryDir, realGitDir, realRoot, policy, ['config', '--local', '--get', key],
     );
-    config[key] = result.ok ? result.stdout : undefined;
+    if (result.ok) config[key] = result.stdout;
+    else if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
+      config[key] = undefined;
+    } else {
+      throw observationFailed(`failed to read Git config ${key}`, result.cause, gitFailureEvidence(result));
+    }
   }
   return { probe: { realGitDir, config } };
 }
@@ -311,6 +327,7 @@ async function probeGit(
 async function objectType(
   options: RepositoryInspectionOptions,
   execute: Exec,
+  policy: GitDiagnosticPolicy,
   probe: GitProbe,
   oid: string,
   expected: 'commit' | 'tree',
@@ -318,14 +335,18 @@ async function objectType(
   if (!SHA1_RE.test(oid)) return false;
   const realRoot = path.dirname(probe.realGitDir);
   const result = await observationGit(
-    execute, options.repositoryDir, probe.realGitDir, realRoot, ['cat-file', '-t', oid],
+    execute, options.repositoryDir, probe.realGitDir, realRoot, policy, ['cat-file', '-t', oid],
   );
-  return result.ok && result.stdout === expected;
+  if (!result.ok) {
+    throw observationFailed(`failed to inspect Git object type: ${oid}`, result.cause, gitFailureEvidence(result));
+  }
+  return result.stdout === expected;
 }
 
 async function operationalEvidence(
   options: RepositoryInspectionOptions,
   execute: Exec,
+  policy: GitDiagnosticPolicy,
   probe: GitProbe,
   requireCurrentConfig: boolean,
   storageFormat: 1 | 2 = 1,
@@ -340,15 +361,19 @@ async function operationalEvidence(
   }
   const gitArgs = [probe.realGitDir, path.dirname(probe.realGitDir)] as const;
   const head = await observationGit(
-    execute, options.repositoryDir, ...gitArgs, ['symbolic-ref', 'HEAD'],
+    execute, options.repositoryDir, ...gitArgs, policy, ['symbolic-ref', 'HEAD'],
   );
   if (!head.ok || head.stdout !== PUBLISHED_REF) evidence.push('HEAD-not-bound-to-published');
   const published = await observationGit(
-    execute, options.repositoryDir, ...gitArgs,
+    execute, options.repositoryDir, ...gitArgs, policy,
     ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
   );
+  if (!published.ok && (published.exitCode !== 1 ||
+    (published.stdout ?? '') !== '' || (published.stderr ?? '') !== '')) {
+    throw observationFailed('failed to resolve the published ref', published.cause, gitFailureEvidence(published));
+  }
   if (!published.ok || !SHA1_RE.test(published.stdout) ||
-    !(await objectType(options, execute, probe, published.stdout, 'commit'))) {
+    !(await objectType(options, execute, policy, probe, published.stdout, 'commit'))) {
     evidence.push('published-ref-not-a-valid-commit');
   }
   if (storageFormat === 1) {
@@ -357,6 +382,7 @@ async function operationalEvidence(
       realGitDir: probe.realGitDir,
       fs: options.fs,
       execute,
+      diagnostics: policy,
     });
     evidence.push(...legacy.evidence);
   }
@@ -366,6 +392,7 @@ async function operationalEvidence(
 async function observeRepository(
   options: RepositoryInspectionOptions,
   execute: Exec,
+  policy: GitDiagnosticPolicy,
   { ownsInitLock }: { ownsInitLock?: true } = {},
 ): Promise<ObservationDetails> {
   const coordinateFailure = validateCoordinates(options);
@@ -401,7 +428,7 @@ async function observeRepository(
     return { inspection: { kind: 'absent' } };
   }
 
-  const probed = await probeGit(options, execute);
+  const probed = await probeGit(options, execute, policy);
   if (probed.inspection !== undefined || probed.probe === undefined) {
     const failure = probed.inspection ?? incompatible('Git backend observation failed');
     // A creator may have published its initializing descriptor and still be inside
@@ -438,7 +465,7 @@ async function observeRepository(
         realGitDir: probe.realGitDir,
       };
     }
-    const evidence = await operationalEvidence(options, execute, probe, false);
+    const evidence = await operationalEvidence(options, execute, policy, probe, false);
     return {
       inspection: incomplete(evidence.length === 0
         ? ['legacy-adoption-required']
@@ -456,7 +483,7 @@ async function observeRepository(
       ...(descriptor.complete.storageFormat === 1 ? { writeIntent: 'resume' as const } : {}),
     };
   }
-  const evidence = await operationalEvidence(options, execute, probe, true, descriptor.complete.storageFormat);
+  const evidence = await operationalEvidence(options, execute, policy, probe, true, descriptor.complete.storageFormat);
   if (evidence.length > 0) {
     return {
       inspection: incomplete(['ready-descriptor-backend-incomplete', ...evidence]),
@@ -483,7 +510,7 @@ async function observeRepository(
 export async function inspectVersionRepository(
   options: RepositoryInspectionOptions,
 ): Promise<RepositoryInspection> {
-  return (await observeRepository(options, defaultExec)).inspection;
+  return (await observeRepository(options, defaultExec, { kind: 'readonly' })).inspection;
 }
 
 function openFailure(
@@ -525,6 +552,14 @@ class GitRepositoryLifecycle {
     private readonly execute: Exec,
   ) {}
 
+  private auditOnlyPolicy(): GitDiagnosticPolicy {
+    return { kind: 'audit-only', audit: this.options.audit };
+  }
+
+  private ownedPolicy(): GitDiagnosticPolicy {
+    return { kind: 'owned', fs: this.options.fs, audit: this.options.audit };
+  }
+
   private async failAudited(error: VersionStoreError, reason: string): Promise<never> {
     await emitVersionStoreAuditChecked(this.options.fs, {
       event: 'snapshot_version_init_failed',
@@ -548,8 +583,8 @@ class GitRepositoryLifecycle {
         env: OBSERVATION_ENV,
         stdin: opts.stdin,
       });
-      await observeVersionStoreGitStderr(
-        this.options.fs, this.options.audit, this.options.repositoryDir, result.stderr,
+      await preserveGitDiagnostic(
+        this.ownedPolicy(), this.options.repositoryDir, result.stderr,
         {
           stage: 'open',
           evidence: [`command=git ${args[0]}`],
@@ -580,7 +615,7 @@ class GitRepositoryLifecycle {
           },
         );
       }
-      return {
+      const failure: GitFailure = {
         ok: false,
         exitCode: execError.exitCode as number,
         output: execError.output ?? execError.message,
@@ -588,6 +623,12 @@ class GitRepositoryLifecycle {
         stderr: execError.stderr,
         cause: error,
       };
+      await preserveGitDiagnostic(this.ownedPolicy(), this.options.repositoryDir, failure.stderr, {
+        stage: 'open',
+        evidence: [`command=git ${args[0]}`],
+        commit: { kind: opts.commit === undefined ? 'not_applied' : 'unknown' },
+      });
+      return failure;
     }
   }
 
@@ -686,11 +727,11 @@ class GitRepositoryLifecycle {
   private async publishedCommit(realGitDir: string): Promise<string | undefined> {
     const gitArgs = [realGitDir, path.dirname(realGitDir)] as const;
     const raw = await observationGit(
-      this.execute, this.options.repositoryDir, ...gitArgs,
+      this.execute, this.options.repositoryDir, ...gitArgs, this.ownedPolicy(),
       ['show-ref', '--verify', '--quiet', PUBLISHED_REF],
     );
     if (!raw.ok) {
-      if (raw.exitCode === 1) return undefined;
+      if (raw.exitCode === 1 && (raw.stdout ?? '') === '' && (raw.stderr ?? '') === '') return undefined;
       throw observationFailed(
         'failed to establish whether the raw published ref exists',
         raw.cause,
@@ -698,12 +739,18 @@ class GitRepositoryLifecycle {
       );
     }
     const published = await observationGit(
-      this.execute, this.options.repositoryDir, ...gitArgs,
+      this.execute, this.options.repositoryDir, ...gitArgs, this.ownedPolicy(),
       ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
     );
+    if (!published.ok && (published.exitCode !== 1 ||
+      (published.stdout ?? '') !== '' || (published.stderr ?? '') !== '')) {
+      throw observationFailed('failed to resolve the raw published ref', published.cause, gitFailureEvidence(published));
+    }
     if (
       !published.ok || !SHA1_RE.test(published.stdout) ||
-      !(await objectType(this.options, this.execute, { realGitDir, config: {} }, published.stdout, 'commit'))
+      !(await objectType(
+        this.options, this.execute, this.ownedPolicy(), { realGitDir, config: {} }, published.stdout, 'commit',
+      ))
     ) {
       throw openFailure(
         'repository_incompatible',
@@ -723,7 +770,7 @@ class GitRepositoryLifecycle {
     const evidence: string[] = [];
     const gitArgs = [realGitDir, path.dirname(realGitDir)] as const;
     const refs = await observationGit(
-      this.execute, this.options.repositoryDir, ...gitArgs,
+      this.execute, this.options.repositoryDir, ...gitArgs, this.ownedPolicy(),
       ['for-each-ref', '--format=%(refname)'],
     );
     if (!refs.ok) {
@@ -769,7 +816,7 @@ class GitRepositoryLifecycle {
     }
 
     const head = await observationGit(
-      this.execute, this.options.repositoryDir, ...gitArgs, ['symbolic-ref', 'HEAD'],
+      this.execute, this.options.repositoryDir, ...gitArgs, this.ownedPolicy(), ['symbolic-ref', 'HEAD'],
     );
     if (
       !head.ok ||
@@ -842,7 +889,7 @@ class GitRepositoryLifecycle {
       }
     }
 
-    const probed = await probeGit(this.options, this.execute);
+    const probed = await probeGit(this.options, this.execute, this.ownedPolicy());
     if (probed.probe === undefined) {
       const inspection = probed.inspection;
       const reason = inspection?.kind === 'incompatible'
@@ -956,12 +1003,12 @@ class GitRepositoryLifecycle {
     if (intent === 'create' || intent === 'resume') {
       await this.git(['symbolic-ref', 'HEAD', PUBLISHED_REF], { gitDir: realGitDir });
     }
-    const finalProbe = await probeGit(this.options, this.execute);
+    const finalProbe = await probeGit(this.options, this.execute, this.ownedPolicy());
     if (finalProbe.probe === undefined) {
       throw openFailure('repository_incompatible', 'Git backend disappeared during initialization');
     }
     const finalEvidence = await operationalEvidence(
-      this.options, this.execute, finalProbe.probe, true, descriptor.storageFormat,
+      this.options, this.execute, this.ownedPolicy(), finalProbe.probe, true, descriptor.storageFormat,
     );
     if (finalEvidence.length > 0) {
       throw openFailure(
@@ -979,6 +1026,7 @@ class GitRepositoryLifecycle {
         realGitDir,
         fs: this.options.fs,
         execute: this.execute,
+        diagnostics: this.ownedPolicy(),
       });
       if (legacy.evidence.length > 0) {
         throw openFailure(
@@ -992,6 +1040,7 @@ class GitRepositoryLifecycle {
         repositoryDir: this.options.repositoryDir,
         realGitDir,
         fs: this.options.fs,
+        audit: this.options.audit,
         execute: this.execute,
       });
       await importLegacyOperationRecords(journal, legacy);
@@ -1002,7 +1051,7 @@ class GitRepositoryLifecycle {
   }
 
   async open(): Promise<{ realGitDir: string }> {
-    let initial = await observeRepository(this.options, this.execute);
+    let initial = await observeRepository(this.options, this.execute, this.auditOnlyPolicy());
     const observationDeadline = Date.now() + VERSION_OPEN_WAIT_MS;
     while (initial.waitOnly === true) {
       if (Date.now() >= observationDeadline) {
@@ -1014,7 +1063,7 @@ class GitRepositoryLifecycle {
         );
       }
       await new Promise(resolve => setTimeout(resolve, VERSION_OPEN_POLL_MS));
-      initial = await observeRepository(this.options, this.execute);
+      initial = await observeRepository(this.options, this.execute, this.auditOnlyPolicy());
     }
     if (initial.inspection.kind === 'ready' && initial.descriptor?.storageFormat === 2) {
       if (initial.realGitDir === undefined) {
@@ -1047,7 +1096,9 @@ class GitRepositoryLifecycle {
     let realGitDir = '';
     try {
       // Ignore only the lock acquired by this instance. Every other fact is reread.
-      const current = await observeRepository(this.options, this.execute, { ownsInitLock: true });
+      const current = await observeRepository(
+        this.options, this.execute, this.ownedPolicy(), { ownsInitLock: true },
+      );
       if (current.inspection.kind === 'ready' && current.descriptor?.storageFormat === 2) {
         if (current.realGitDir === undefined) {
           throw observationFailed('ready repository observation did not retain its Git root');

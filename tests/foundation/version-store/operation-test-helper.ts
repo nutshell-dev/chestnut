@@ -1,12 +1,15 @@
 /** Version-store test-only facts. Private ref paths and legacy fixtures live only here. */
+import { expect } from 'vitest';
 import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { GitOperationJournal } from '../../../src/foundation/version-store/operation-journal.js';
 import { scanLegacyOperationRecords } from '../../../src/foundation/version-store/legacy-records.js';
+import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
+import { makeAudit } from '../../helpers/audit.js';
 import type {
   OperationHead,
   OperationRecord,
@@ -15,6 +18,82 @@ import type {
 } from '../../../src/foundation/version-store/operation-records.js';
 
 const GIT_ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1' };
+const REAL_EXEC = realExec;
+
+export interface DeterministicGate {
+  entered: Promise<void>;
+  released: Promise<void>;
+  arrive: () => void;
+  release: () => void;
+}
+
+export function deterministicGate(): DeterministicGate {
+  let arrive!: () => void;
+  let release!: () => void;
+  return {
+    entered: new Promise<void>(resolve => { arrive = resolve; }),
+    released: new Promise<void>(resolve => { release = resolve; }),
+    arrive: () => arrive(),
+    release: () => release(),
+  };
+}
+
+/** Hit one real Git call at a deterministic barrier, then inject exactly one fault. */
+export function injectGitFaultOnce(
+  predicate: (args: readonly string[]) => boolean,
+  gate: DeterministicGate,
+  fault: { warning: string } | { cause: unknown },
+): { execute: typeof realExec; hits: () => number } {
+  let hits = 0;
+  const execute = (async (file: string, args: string[], options: unknown) => {
+    if (file === 'git' && hits === 0 && predicate(args)) {
+      hits++;
+      gate.arrive();
+      await gate.released;
+      if ('cause' in fault) throw fault.cause;
+      const result = await REAL_EXEC(file as 'git', args, options as never);
+      return { ...result, stderr: (result.stderr ?? '') + fault.warning };
+    }
+    return REAL_EXEC(file as 'git', args, options as never);
+  }) as typeof realExec;
+  return { execute, hits: () => hits };
+}
+
+export interface SignalFailureFixture {
+  cause: ProcessExecError & { stdout?: string };
+  stdout: string;
+  stderr: string;
+  output: string;
+}
+
+export function makeSignalFailure(tag: string): SignalFailureFixture {
+  const unique = `${tag}-${'完整诊断'.repeat(300)}-end`;
+  const stdout = `stdout:${unique}`;
+  const stderr = `stderr:${unique}`;
+  const output = `output:${unique}`;
+  const cause = new ProcessExecError({
+    message: `${tag}:${'m'.repeat(400)}`,
+    exitCode: 1,
+    signal: 'SIGTERM',
+    output,
+    stderr,
+  }) as SignalFailureFixture['cause'];
+  cause.stdout = stdout;
+  return { cause, stdout, stderr, output };
+}
+
+export function expectRawSignalFailure(error: unknown, fixture: SignalFailureFixture): void {
+  expect(error).toBeInstanceOf(VersionStoreError);
+  const typed = error as VersionStoreError;
+  expect(typed.cause).toBe(fixture.cause);
+  const evidence = typed.context.evidence.join('\n');
+  expect(evidence).toContain('signal=SIGTERM');
+  expect(evidence).toContain('exitCode=1');
+  expect(evidence).toContain(`stdout=${fixture.stdout}`);
+  expect(evidence).toContain(`stderr=${fixture.stderr}`);
+  expect(evidence).toContain(`output=${fixture.output}`);
+  expect(typed.message.length).toBeLessThan(500);
+}
 
 export function versionGit(repositoryDir: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd: repositoryDir, env: GIT_ENV, encoding: 'utf8' }).trim();
@@ -25,6 +104,7 @@ export function makeOperationJournal(repositoryDir: string): GitOperationJournal
     repositoryDir,
     realGitDir: fsSync.realpathSync(path.join(repositoryDir, '.git')),
     fs: new NodeFileSystem({ baseDir: repositoryDir }),
+    audit: makeAudit().audit,
     execute: realExec,
   });
 }
@@ -146,6 +226,7 @@ export async function importOneLegacyFact(repositoryDir: string): Promise<void> 
     realGitDir: fsSync.realpathSync(path.join(repositoryDir, '.git')),
     fs: new NodeFileSystem({ baseDir: repositoryDir }),
     execute: realExec,
+    diagnostics: { kind: 'readonly' },
   });
   expectValidLegacyFacts(facts.evidence);
   const first = facts.records[0];
