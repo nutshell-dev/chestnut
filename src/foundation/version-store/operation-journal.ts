@@ -154,13 +154,13 @@ export class GitOperationJournal implements OperationJournal {
     if (!SHA1_RE.test(revision)) {
       throw error('record_corrupt', 'operation ref does not contain a commit OID', operationId, undefined, [`revision=${revision}`]);
     }
+    const type = await this.git(['cat-file', '-t', revision], operationId);
+    if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit', operationId);
     const listing = await this.git(['ls-tree', '-z', revision], operationId, undefined, true);
     const entries = listing.split('\0').filter(value => value.length > 0);
     if (entries.length !== 1 || !/^100644 blob [0-9a-f]{40}\trecord\.json$/.test(entries[0])) {
       throw error('record_corrupt', 'operation commit tree must contain only record.json', operationId, undefined, entries);
     }
-    const type = await this.git(['cat-file', '-t', revision], operationId);
-    if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit', operationId);
     const raw = await this.git(['cat-file', 'blob', `${revision}:record.json`], operationId, undefined, true);
     let parsed: unknown;
     try {
@@ -173,12 +173,23 @@ export class GitOperationJournal implements OperationJournal {
 
   async read(operationId: string): Promise<OperationHead | null> {
     validateOperationIdentity(operationId);
-    const result = await this.gitExec(['rev-parse', '--verify', '--quiet', `${operationRef(operationId)}^{commit}`]);
+    const ref = operationRef(operationId);
+    const symbolic = await this.gitExec(['symbolic-ref', '--quiet', ref]);
+    if (symbolic.ok) {
+      throw error('record_corrupt', 'operation ref must be a direct ref',
+        operationId, undefined, [`ref=${ref}`, `target=${symbolic.stdout}`]);
+    }
+    if (symbolic.exitCode !== 1 || (symbolic.stdout ?? '') !== '' ||
+        (symbolic.stderr ?? '') !== '') {
+      throw error('observation_failed', 'failed to inspect operation ref kind',
+        operationId, symbolic.cause, gitEvidence(symbolic));
+    }
+    const result = await this.gitExec(['rev-parse', '--verify', '--quiet', ref]);
     if (!result.ok) {
-      if (result.exitCode === 1) return null;
-      throw error(
-        'observation_failed', 'failed to resolve operation ref', operationId, result.cause, gitEvidence(result),
-      );
+      if (result.exitCode === 1 && (result.stdout ?? '') === '' &&
+          (result.stderr ?? '') === '') return null;
+      throw error('observation_failed', 'failed to resolve operation ref',
+        operationId, result.cause, gitEvidence(result));
     }
     return this.readRevision(result.stdout, operationId);
   }
@@ -350,6 +361,8 @@ export class GitOperationJournal implements OperationJournal {
         throw error('record_corrupt', 'malformed operation ref listing', undefined, undefined, [item]);
       }
       const revision = match[1];
+      const type = await this.git(['cat-file', '-t', revision]);
+      if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit');
       const probe = await this.git(['cat-file', 'blob', `${revision}:record.json`], undefined, undefined, true);
       let parsed: unknown;
       try { parsed = JSON.parse(probe); } catch (cause) {
