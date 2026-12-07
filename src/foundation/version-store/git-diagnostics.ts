@@ -25,6 +25,7 @@ export async function preserveGitDiagnostic(
   dir: string,
   stderr: string | undefined,
   context: VersionFailureContext,
+  cause?: unknown,
 ): Promise<void> {
   if (stderr === undefined || stderr.length === 0) return;
   if (policy.kind === 'owned') {
@@ -33,6 +34,7 @@ export async function preserveGitDiagnostic(
   }
   const diagnostic = new VersionStoreError('observation_failed',
     'Git diagnostic requires an observation channel', {
+      cause,
       context: { ...context, evidence: [...context.evidence, `stderr=${stderr}`] },
     });
   if (policy.kind === 'readonly') throw diagnostic;

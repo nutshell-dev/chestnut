@@ -16,13 +16,16 @@ import {
   operationInputsMatch,
   retainedContentVersions,
   validateOperationIdentity,
+  type GuardedReplaceResult,
   type OperationHead,
   type OperationInput,
   type OperationRecord,
+  type RefGuard,
   type ReplaceResult,
   type WorkspaceRecord,
 } from './operation-records.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
+import { guardedRefTransaction, isExactRefLock } from './git-ref-transaction.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -53,6 +56,9 @@ export interface OperationJournal {
   readForAction(operationId: string): Promise<OperationHead | null>;
   claim(input: OperationInput, initial: OperationRecord): Promise<OperationHead>;
   replace(expected: OperationHead, next: OperationRecord, fact?: OperationWriteFact): Promise<ReplaceResult>;
+  replaceIfRef(
+    expected: OperationHead, next: OperationRecord, guard: RefGuard, fact?: OperationWriteFact,
+  ): Promise<GuardedReplaceResult>;
   importCreateOnly(record: OperationRecord): Promise<OperationHead>;
   findWorkspace(workspaceId: string): Promise<WorkspaceRecord | null>;
 }
@@ -159,6 +165,7 @@ export class GitOperationJournal implements OperationJournal {
       await preserveGitDiagnostic(
         policy, this.options.repositoryDir, failure.stderr,
         policy.kind === 'readonly' ? { ...diagnostic, stage: 'observe' } : diagnostic,
+        cause,
       );
       return failure;
     }
@@ -384,11 +391,157 @@ export class GitOperationJournal implements OperationJournal {
     await this.confirmDurability(record.operationId, [head.revision, tree, blob], effective);
   }
 
+  private reconciliationFailure(
+    message: string,
+    original: GitFailure | VersionStoreError,
+    observation: unknown,
+    next: OperationRecord,
+    fact: OperationWriteFact | undefined,
+    expectedRevision: string,
+    commit: string,
+  ): VersionStoreError {
+    const originalCause = original instanceof VersionStoreError ? original : original.cause;
+    const evidence = original instanceof VersionStoreError ? original.context.evidence : gitEvidence(original);
+    return new VersionStoreError(
+      observation instanceof VersionStoreError ? observation.kind : 'observation_failed', message, {
+      cause: new AggregateError([originalCause, observation], 'operation ref CAS and reconciliation both failed'),
+      context: {
+        ...(observation instanceof VersionStoreError
+          ? observation.context
+          : this.diagnosticContext(next.operationId, fact)),
+        evidence: [...evidence, `expected=${expectedRevision}`, `unadoptedCommit=${commit}`],
+      },
+    });
+  }
+
+  private isUnknownUpdateFailure(cause: unknown): cause is VersionStoreError {
+    return cause instanceof VersionStoreError && cause.kind === 'backend_failure' &&
+      cause.message.startsWith('git update-ref execution outcome unknown:');
+  }
+
+  /** Reconcile in proof order: own commit, valid successor, changed guard, exact lock. */
+  private async reconcileFailedWrite(
+    expected: OperationHead | null,
+    next: OperationRecord,
+    blob: string,
+    tree: string,
+    commit: string,
+    fact: OperationWriteFact | undefined,
+    guard: RefGuard | undefined,
+    original: GitFailure | VersionStoreError,
+  ): Promise<GuardedReplaceResult> {
+    const expectedRevision = expected?.revision ?? ZERO_SHA;
+    let observed: OperationHead | null;
+    try {
+      observed = await this.readForAction(next.operationId);
+    } catch (observation) {
+      throw this.reconciliationFailure(
+        'failed to read operation ref after CAS failure', original, observation, next, fact, expectedRevision, commit,
+      );
+    }
+    if (observed?.revision === commit) {
+      try {
+        await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
+      } catch (observation) {
+        throw this.reconciliationFailure(
+          'failed to confirm the applied operation commit after CAS failure',
+          original, observation, next, fact, expectedRevision, commit,
+        );
+      }
+      return { kind: 'written', head: observed };
+    }
+
+    if (observed !== null && expected !== null && observed.revision !== expected.revision) {
+      let ancestor: GitResult;
+      try {
+        ancestor = await this.gitExec(
+          ['merge-base', '--is-ancestor', expected.revision, observed.revision],
+          this.ownedPolicy(), {}, next.operationId, fact,
+        );
+      } catch (observation) {
+        throw this.reconciliationFailure(
+          'failed to validate operation journal successor', original, observation, next, fact, expectedRevision, commit,
+        );
+      }
+      if (ancestor.ok) {
+        try {
+          await this.confirmExisting(observed, fact);
+        } catch (observation) {
+          throw this.reconciliationFailure(
+            'failed to confirm the observed operation successor', original, observation, next, fact, expectedRevision, commit,
+          );
+        }
+        return { kind: 'advanced', head: observed };
+      }
+      if (ancestor.exitCode !== 1 || (ancestor.stdout ?? '') !== '' || (ancestor.stderr ?? '') !== '') {
+        const observation = error(
+          'observation_failed', 'failed to validate operation journal successor', next.operationId,
+          ancestor.cause, gitEvidence(ancestor),
+        );
+        throw this.reconciliationFailure(
+          'failed to validate operation journal successor', original, observation, next, fact, expectedRevision, commit,
+        );
+      }
+    } else if (observed !== null && expected === null) {
+      try {
+        await this.confirmExisting(observed, fact);
+      } catch (observation) {
+        throw this.reconciliationFailure(
+          'failed to confirm the observed operation successor', original, observation, next, fact, expectedRevision, commit,
+        );
+      }
+      return { kind: 'advanced', head: observed };
+    }
+
+    if (observed !== null && expected !== null && observed.revision === expected.revision && guard !== undefined) {
+      let guardRevision: string;
+      try {
+        guardRevision = await this.git(
+          ['rev-parse', '--verify', `${guard.ref}^{commit}`], this.ownedPolicy(), next.operationId,
+          undefined, false, fact,
+        );
+        if (!SHA1_RE.test(guardRevision)) {
+          throw error('record_corrupt', 'guarded ref does not contain a commit OID', next.operationId,
+            undefined, [`ref=${guard.ref}`, `revision=${guardRevision}`]);
+        }
+      } catch (observation) {
+        throw this.reconciliationFailure(
+          'failed to read guard ref after operation CAS failure', original, observation, next, fact, expectedRevision, commit,
+        );
+      }
+      if (guardRevision !== guard.expected) {
+        return { kind: 'retry', head: expected, reason: 'guard_changed' };
+      }
+      if (!(original instanceof VersionStoreError) &&
+          isExactRefLock(original, this.options.realGitDir, [operationRef(next.operationId), guard.ref])) {
+        return { kind: 'retry', head: expected, reason: 'ref_locked' };
+      }
+    }
+
+    // An unchanged ref cannot prove that a signal/spawn outcome was not applied.
+    if (original instanceof VersionStoreError) throw original;
+    const evidence = [
+      ...gitEvidence(original), `expected=${expectedRevision}`, `unadoptedCommit=${commit}`,
+      `observed=${observed?.revision ?? '<absent>'}`,
+    ];
+    if (observed !== null && expected !== null && observed.revision === expected.revision) {
+      throw error(
+        'backend_failure', 'operation ref CAS failed without advancing the record', next.operationId,
+        original.cause, evidence,
+      );
+    }
+    throw error(
+      'backend_failure', 'operation ref CAS failed without a valid observed successor', next.operationId,
+      original.cause, evidence,
+    );
+  }
+
   private async write(
     expected: OperationHead | null,
     next: OperationRecord,
     fact?: OperationWriteFact,
-  ): Promise<ReplaceResult> {
+    guard?: RefGuard,
+  ): Promise<GuardedReplaceResult> {
     const checked = assertOperationRecord(next, next.operationId);
     if (expected !== null && !operationInputsMatch(expected.record.input, checked.input)) {
       throw error('invalid_argument', 'operation record update changed its bound input', next.operationId);
@@ -406,56 +559,34 @@ export class GitOperationJournal implements OperationJournal {
       'commit-tree', tree, ...parents.flatMap(parent => ['-p', parent]), '-m', 'version operation record',
     ], next.operationId, fact);
     const expectedRevision = expected?.revision ?? ZERO_SHA;
-    const cas = await this.gitExec(
-      ['update-ref', operationRef(next.operationId), commit, expectedRevision],
-      this.ownedPolicy(), {}, next.operationId, fact,
-    );
+    let cas: GitResult;
+    try {
+      cas = await this.gitExec(
+        guard === undefined
+          ? ['update-ref', operationRef(next.operationId), commit, expectedRevision]
+          : ['update-ref', '--stdin'],
+        this.ownedPolicy(),
+        guard === undefined ? {} : { stdin: guardedRefTransaction({
+          ref: operationRef(next.operationId), next: commit, expected: expectedRevision,
+        }, guard) },
+        next.operationId, fact,
+      );
+    } catch (cause) {
+      if (cause instanceof VersionStoreError && cause.context.commit.kind === 'applied') throw cause;
+      if (!this.isUnknownUpdateFailure(cause)) throw cause;
+      return this.reconcileFailedWrite(expected, next, blob, tree, commit, fact, guard, cause);
+    }
     if (cas.ok) {
       const head = { revision: commit, record: checked };
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
       return { kind: 'written', head };
     }
+    return this.reconcileFailedWrite(expected, next, blob, tree, commit, fact, guard, cas);
+  }
 
-    // A non-zero update-ref is not automatically contention. Its diagnostic was
-    // preserved by gitExec before reconciliation may adopt a concurrent result.
-    const observed = await this.readForAction(next.operationId);
-    if (observed?.revision === commit) {
-      await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
-      return { kind: 'written', head: observed };
-    }
-    if (observed !== null && expected !== null && observed.revision === expected.revision) {
-      // An unchanged authority is not a winner. Treating expected as its own
-      // successor would make save recapture/retry after an ordinary CAS failure.
-      throw error(
-        'backend_failure', 'operation ref CAS failed without advancing the record', next.operationId,
-        cas.cause, [...gitEvidence(cas), `expected=${expectedRevision}`, `unadoptedCommit=${commit}`,
-          `observed=${observed.revision}`],
-      );
-    }
-    if (observed !== null && expected !== null) {
-      const ancestor = await this.gitExec(
-        ['merge-base', '--is-ancestor', expected.revision, observed.revision],
-        this.ownedPolicy(), {}, next.operationId, fact,
-      );
-      if (ancestor.ok) {
-        await this.confirmExisting(observed, fact);
-        return { kind: 'advanced', head: observed };
-      }
-      if (ancestor.exitCode !== 1 || (ancestor.stdout ?? '') !== '' || (ancestor.stderr ?? '') !== '') {
-        throw error(
-          'observation_failed', 'failed to validate operation journal successor', next.operationId,
-          ancestor.cause, [...gitEvidence(cas), ...gitEvidence(ancestor), `unadoptedCommit=${commit}`],
-        );
-      }
-    } else if (observed !== null) {
-      await this.confirmExisting(observed, fact);
-      return { kind: 'advanced', head: observed };
-    }
-    throw error(
-      'backend_failure', 'operation ref CAS failed without a valid observed successor', next.operationId,
-      cas.cause, [...gitEvidence(cas), `expected=${expectedRevision}`, `unadoptedCommit=${commit}`,
-        `observed=${observed?.revision ?? '<absent>'}`],
-    );
+  private withoutRetry(result: GuardedReplaceResult): ReplaceResult {
+    if (result.kind === 'retry') throw new Error('journal retry without a guard invariant');
+    return result;
   }
 
   async claim(input: OperationInput, initial: OperationRecord): Promise<OperationHead> {
@@ -471,7 +602,7 @@ export class GitOperationJournal implements OperationJournal {
       await this.confirmExisting(existing);
       return existing;
     }
-    const result = await this.write(null, initial);
+    const result = this.withoutRetry(await this.write(null, initial));
     if (!operationInputsMatch(result.head.record.input, input)) {
       throw error('invalid_argument', 'operationId replayed with different kind or inputs', input.operationId);
     }
@@ -486,7 +617,19 @@ export class GitOperationJournal implements OperationJournal {
     if (expected.record.operationId !== next.operationId) {
       throw error('invalid_argument', 'operation replacement changed operationId', next.operationId);
     }
-    return this.write(expected, next, fact);
+    return this.withoutRetry(await this.write(expected, next, fact));
+  }
+
+  async replaceIfRef(
+    expected: OperationHead,
+    next: OperationRecord,
+    guard: RefGuard,
+    fact?: OperationWriteFact,
+  ): Promise<GuardedReplaceResult> {
+    if (expected.record.operationId !== next.operationId) {
+      throw error('invalid_argument', 'operation replacement changed operationId', next.operationId);
+    }
+    return this.write(expected, next, fact, guard);
   }
 
   async importCreateOnly(record: OperationRecord): Promise<OperationHead> {
@@ -499,7 +642,7 @@ export class GitOperationJournal implements OperationJournal {
       await this.confirmExisting(existing);
       return existing;
     }
-    const result = await this.write(null, checked);
+    const result = this.withoutRetry(await this.write(null, checked));
     if (canonicalOperationRecord(result.head.record) !== canonicalOperationRecord(checked)) {
       throw error('record_corrupt', 'operation import lost the legacy fact during CAS contention', checked.operationId);
     }

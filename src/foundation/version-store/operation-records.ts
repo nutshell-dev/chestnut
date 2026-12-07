@@ -8,6 +8,8 @@ import * as path from 'path';
 import { sha256Hex } from '../node-utils/index.js';
 import { VersionStoreError } from './version-types.js';
 
+export type { RefGuard } from './git-ref-transaction.js';
+
 export const OPERATION_RECORD_MAX_ATTEMPTS = 3;
 export const SHA1_RE = /^[0-9a-f]{40}$/;
 export const SHA256_RE = /^[0-9a-f]{64}$/;
@@ -105,6 +107,11 @@ export interface OperationHead<T = OperationRecord> {
 export type ReplaceResult<T = OperationRecord> =
   | { kind: 'written'; head: OperationHead<T> }
   | { kind: 'advanced'; head: OperationHead<T> };
+
+export type GuardedReplaceResult<T = OperationRecord> = ReplaceResult<T> | {
+  kind: 'retry'; head: OperationHead<T>;
+  reason: 'guard_changed' | 'ref_locked';
+};
 
 function failure(message: string, operationId?: string, evidence: readonly string[] = []): VersionStoreError {
   return new VersionStoreError('record_corrupt', message, {

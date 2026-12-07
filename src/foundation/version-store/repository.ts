@@ -366,7 +366,7 @@ async function operationalEvidence(
   if (!head.ok || head.stdout !== PUBLISHED_REF) evidence.push('HEAD-not-bound-to-published');
   const published = await observationGit(
     execute, options.repositoryDir, ...gitArgs, policy,
-    ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
+    ['rev-parse', '--verify', '--quiet', PUBLISHED_REF],
   );
   if (!published.ok && (published.exitCode !== 1 ||
     (published.stdout ?? '') !== '' || (published.stderr ?? '') !== '')) {

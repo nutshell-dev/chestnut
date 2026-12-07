@@ -13,7 +13,7 @@ import { createGitVersionStore } from '../../../src/foundation/version-store/ver
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { makeOperationJournal, readOperationFact, versionGit } from './operation-test-helper.js';
+import { decodeRefCommands, makeOperationJournal, readOperationFact, versionGit } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -174,6 +174,16 @@ function installCorruption(
   }
 }
 
+function expectReconciliationObservation(error: unknown, cause: unknown): void {
+  const aggregate = (error as VersionStoreError).cause;
+  expect(aggregate).toBeInstanceOf(AggregateError);
+  const reasons = (aggregate as AggregateError).errors as unknown[];
+  expect(reasons).toHaveLength(2);
+  expect(reasons[0]).toBeInstanceOf(ProcessExecError);
+  expect(reasons[1]).toBeInstanceOf(VersionStoreError);
+  expect((reasons[1] as VersionStoreError).cause).toBe(cause);
+}
+
 function isExpectedReadError(value: unknown, kind: string, cause?: unknown, diagnostic?: string): boolean {
   if (!(value instanceof VersionStoreError) || value.kind !== kind) return false;
   if (kind !== 'record_corrupt' && value.context.evidence.length === 0) return false;
@@ -286,6 +296,34 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     expect(persisted.record).toMatchObject({ data: { status: 'completed', version: base } });
   });
 
+  it('N: guarded terminal write retries on a changed published guard before adopting another record', async () => {
+    await makeStore();
+    const base = versionGit(repositoryDir(), 'rev-parse', 'refs/version/published');
+    const operationId = 'phase2319-n-guard-changed';
+    const prepared = await seedSaveOperation(repositoryDir(), operationId);
+    if (prepared.record.kind !== 'save') throw new Error('save fixture expected');
+    const completed: OperationRecord = {
+      ...prepared.record,
+      data: { ...prepared.record.data, status: 'completed', version: base, noChange: true },
+    };
+    const tree = versionGit(repositoryDir(), 'rev-parse', `${base}^{tree}`);
+    const published = versionGit(repositoryDir(), 'commit-tree', tree, '-p', base, '-m', 'advance guard');
+    versionGit(repositoryDir(), 'update-ref', 'refs/version/published', published, base);
+
+    const reader = makeReader();
+    await expect(reader.replaceIfRef(prepared, completed, {
+      ref: 'refs/version/published', expected: base,
+    })).resolves.toEqual({ kind: 'retry', head: prepared, reason: 'guard_changed' });
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(prepared.revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', 'refs/version/published')).toBe(published);
+
+    const written = await reader.replaceIfRef(prepared, completed, {
+      ref: 'refs/version/published', expected: published,
+    });
+    expect(written.kind).toBe('written');
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(written.head.revision);
+  });
+
   it('save-only inspection returns its persisted version and operation commits are not public versions', async () => {
     const store = await makeStore();
     const base = await store.readPublished();
@@ -333,7 +371,8 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     const entered = deferred();
     const release = deferred();
     const losingExec: Exec = async (file, args, options) => {
-      if (args.includes('update-ref') && args.includes(operationRef(operationId))) {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === operationRef(operationId))) {
         entered.resolve();
         await release.promise;
       }
@@ -358,9 +397,10 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     }
     const firstError = await pending;
     expect(firstError).toMatchObject({
-      kind: 'persistence_unconfirmed', cause: failure.cause,
+      kind: 'persistence_unconfirmed',
       context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: base } },
     });
+    expectReconciliationObservation(firstError, failure.cause);
     expect(failure.state.hits).toBe(1);
     expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(completedHead.revision);
 
@@ -390,9 +430,10 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
       const error = await reader.replace(fixture.prepared, fixture.prepared.record, fact)
         .catch((caught: unknown) => caught);
       expect(error).toMatchObject({
-        kind: 'persistence_unconfirmed', cause: failure.cause,
+        kind: 'persistence_unconfirmed',
         context: { stage: 'save_receipt', operationId, commit: fact.commit },
       });
+      expectReconciliationObservation(error, failure.cause);
       expect(failure.state.hits).toBe(expectedHits);
       expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.head.revision);
     }
@@ -448,9 +489,10 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     }).catch((caught: unknown) => caught);
 
     expect(error).toMatchObject({
-      kind: 'observation_failed', cause,
+      kind: 'observation_failed',
       context: { stage: 'save_receipt', operationId, commit: { kind: 'applied', version: base } },
     });
+    expectReconciliationObservation(error, cause);
     expect(hits).toBe(1);
     expect(observed.counts.syncs).toBe(0);
     expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(fixture.head.revision);

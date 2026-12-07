@@ -236,14 +236,20 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     return fixture;
   }
 
-  /** 祖先对账故障注入：armed 时对 published 的 merge-base 抛非零退出。 */
-  function logFailExec(armed: { value: boolean }): Exec {
-    return (async (cmd: string, args: string[], opts: unknown) => {
-      if (armed.value && cmd === 'git' && args.includes('merge-base') && args.includes('refs/version/published')) {
+  /** 祖先对账故障注入：只命中固定 attempt 与本轮冻结 head 的查询。 */
+  function logFailExec(armed: { value: boolean }, attempt: string, publishedHead: string): {
+    exec: Exec; hits: () => number;
+  } {
+    let hits = 0;
+    const exec = (async (cmd: string, args: string[], opts: unknown) => {
+      if (armed.value && cmd === 'git' && args.includes('merge-base') &&
+          args.includes('--is-ancestor') && args.at(-2) === attempt && args.at(-1) === publishedHead) {
+        hits++;
         throw new ProcessExecError({ message: 'git log failed', output: 'fatal: unable to read log', exitCode: 128 });
       }
       return realExec(cmd, args, opts as never);
     }) as Exec;
+    return { exec, hits: () => hits };
   }
 
   it('①② 发布已生效但记录未完成 + 祖先查询非零 → backend_failure、零 completed conflict；故障撤销后重放恢复 published', async () => {
@@ -279,10 +285,13 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
 
     // 重放时祖先查询非零 → 必须 backend_failure，不得 fall through 写 completed conflict
     const armed = { value: true };
-    await expect(f.publish(logFailExec(armed), twinInput)).rejects.toSatisfy(
+    const frozenHead = f.published();
+    const injected = logFailExec(armed, publishedV1, frozenHead);
+    await expect(f.publish(injected.exec, twinInput)).rejects.toSatisfy(
       (e) => e instanceof VersionStoreError && e.kind === 'backend_failure' &&
         e.context.stage === 'observe' && e.context.commit.kind === 'unknown',
     );
+    expect(injected.hits()).toBe(1);
 
     // 断言事实不变：ref 未动、记录仍 prepared、无 conflict 审计、无 completed 记录
     expect(f.published()).toBe(publishedV1);

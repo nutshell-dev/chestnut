@@ -278,7 +278,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
       const injected = injectGitFaultOnce(args => {
         if (pathUnderTest === 'config') return args.includes('config') && args.includes('user.name');
         if (pathUnderTest === 'published') {
-          return args.includes('rev-parse') && args.includes('refs/version/published^{commit}');
+          return args.includes('rev-parse') && args.includes('refs/version/published');
         }
         return args.includes('cat-file');
       }, gate, { cause });
