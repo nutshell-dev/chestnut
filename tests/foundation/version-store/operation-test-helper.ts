@@ -40,13 +40,13 @@ export function deterministicGate(): DeterministicGate {
 
 /** Hit one real Git call at a deterministic barrier, then inject exactly one fault. */
 export function injectGitFaultOnce(
-  predicate: (args: readonly string[]) => boolean,
+  predicate: (args: readonly string[], stdin?: string) => boolean,
   gate: DeterministicGate,
   fault: { warning: string } | { cause: unknown },
 ): { execute: typeof realExec; hits: () => number } {
   let hits = 0;
   const execute = (async (file: string, args: string[], options: unknown) => {
-    if (file === 'git' && hits === 0 && predicate(args)) {
+    if (file === 'git' && hits === 0 && predicate(args, (options as { stdin?: string } | undefined)?.stdin)) {
       hits++;
       gate.arrive();
       await gate.released;
@@ -125,20 +125,39 @@ export async function replaceOperationFact(
   return result.head;
 }
 
+export function decodeRefCommands(args: readonly string[], stdin?: string): Array<{
+  kind: 'update' | 'verify'; ref: string; next?: string; expected?: string;
+}> {
+  const at = args.indexOf('update-ref');
+  if (at < 0) return [];
+  if (!args.slice(at + 1).includes('--stdin')) {
+    if (args[at + 1]?.startsWith('-')) return [];
+    return [{ kind: 'update', ref: args[at + 1], next: args[at + 2], expected: args[at + 3] }];
+  }
+  return (stdin ?? '').split('\n').flatMap<{ kind: 'update' | 'verify'; ref: string; next?: string; expected?: string }>(line => {
+    const [kind, ref, first, second] = line.split(' ');
+    if (kind === 'update') return [{ kind, ref, next: first, expected: second }];
+    if (kind === 'verify') return [{ kind, ref, expected: first }];
+    return [];
+  });
+}
+
 /** Inject a failure immediately before a matching operation-record CAS. */
 export function failOperationRecordExec(
   armed: { value: boolean },
   predicate: (record: OperationRecord) => boolean,
 ): typeof realExec {
   return (async (file: string, args: string[], options: unknown) => {
-    const update = args.indexOf('update-ref');
-    const ref = update < 0 ? undefined : args[update + 1];
-    if (armed.value && file === 'git' && ref?.startsWith('refs/version/operations/')) {
-      const revision = args[update + 2];
+    const updates = file === 'git'
+      ? decodeRefCommands(args, (options as { stdin?: string } | undefined)?.stdin)
+        .filter(command => command.kind === 'update' && command.ref.startsWith('refs/version/operations/'))
+      : [];
+    for (const update of updates) {
+      if (!armed.value || update.next === undefined) continue;
       const gitDirIndex = args.indexOf('--git-dir');
       const gitDir = args[gitDirIndex + 1];
       const raw = execFileSync('git', [
-        '--git-dir', gitDir, 'cat-file', 'blob', `${revision}:record.json`,
+        '--git-dir', gitDir, 'cat-file', 'blob', `${update.next}:record.json`,
       ], { env: GIT_ENV, encoding: 'utf8' });
       const record = JSON.parse(raw) as OperationRecord;
       if (predicate(record)) throw new Error(`injected operation record failure: ${record.kind}`);

@@ -7,6 +7,7 @@ import * as path from 'path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import type { OperationRecord, PublishRecord } from '../../../src/foundation/version-store/operation-records.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import {
   VersionStoreError,
   type PublishInput,
@@ -17,7 +18,9 @@ import {
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { readOperationFact, replaceOperationFact, versionGit } from './operation-test-helper.js';
+import {
+  decodeRefCommands, makeOperationJournal, readOperationFact, replaceOperationFact, versionGit,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -35,13 +38,12 @@ function publishCandidateRef(operationId: string): string {
   return `refs/version/candidates/${opHash}/publish-0`;
 }
 
-function operationRecordForUpdate(args: readonly string[]): OperationRecord | undefined {
-  const update = args.indexOf('update-ref');
-  const ref = update < 0 ? undefined : args[update + 1];
-  if (!ref?.startsWith('refs/version/operations/')) return undefined;
+function operationRecordForUpdate(args: readonly string[], stdin?: string): OperationRecord | undefined {
+  const update = decodeRefCommands(args, stdin).find(command =>
+    command.kind === 'update' && command.ref.startsWith('refs/version/operations/'));
+  if (update?.next === undefined) return undefined;
   const gitDir = args[args.indexOf('--git-dir') + 1];
-  const revision = args[update + 2];
-  const raw = versionGit(gitDir, '--git-dir', gitDir, 'cat-file', 'blob', `${revision}:record.json`);
+  const raw = versionGit(gitDir, '--git-dir', gitDir, 'cat-file', 'blob', `${update.next}:record.json`);
   return JSON.parse(raw) as OperationRecord;
 }
 
@@ -103,8 +105,8 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const ref = publishCandidateRef(operationId);
     let injections = 0;
     const exec: Exec = async (file, args, options) => {
-      const update = args.indexOf('update-ref');
-      if (injections === 0 && update >= 0 && args[update + 1] === ref) {
+      const updates = decodeRefCommands(args, options?.stdin);
+      if (injections === 0 && updates.some(command => command.kind === 'update' && command.ref === ref)) {
         await realExec(file, args, options);
         injections++;
         throw new Error(`injected after retained publish candidate: ${operationId}`);
@@ -133,7 +135,8 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const cause = new Error('injected after successful published CAS');
     let injections = 0;
     const exec: Exec = async (file, args, options) => {
-      if (args.includes('update-ref') && args.includes('refs/version/published')) {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
         injections++;
         await realExec(file, args, options);
         throw cause;
@@ -159,7 +162,7 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const cause = new ProcessExecError({ message: 'receipt failed', output: 'receipt failed', exitCode: 128 });
     let failReceipt = true;
     const exec: Exec = async (file, args, options) => {
-      const updated = operationRecordForUpdate(args);
+      const updated = operationRecordForUpdate(args, options?.stdin);
       if (failReceipt && updated?.kind === 'publish' && updated.operationId === 'deep-recovery-publish'
         && updated.data.status === 'completed') throw cause;
       return realExec(file, args, options);
@@ -250,6 +253,33 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     expect(attempt).not.toBe('');
   });
 
+  it('真实 operation.lock 的 noChange 终态重试有界且不虚构 conflict', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const ws = await store.begin({ operationId: 'operation-lock-begin', base });
+    const saved = await store.save({ workspaceId: ws.id, operationId: 'operation-lock-save', message: 'no change' });
+    const operation = 'operation-lock-publish';
+    const ref = operationRef(operation);
+    const lockPath = path.join(repositoryDir(), '.git', ...`${ref}.lock`.split('/'));
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      const updated = operationRecordForUpdate(args, options?.stdin);
+      if (updated?.kind === 'publish' && updated.operationId === operation &&
+          updated.data.status === 'completed') {
+        hits++;
+        if (hits === 1) fsSync.writeFileSync(lockPath, 'held operation receipt lock\n');
+      }
+      return realExec(file, args, options);
+    };
+    const failing = await makeStore(exec);
+
+    await expect(failing.publish(input(operation, saved))).resolves.toEqual({ kind: 'busy', operationId: operation });
+    expect(hits).toBe(3);
+    expect(published()).toBe(base);
+    expect((await readPublishData(operation)).status).toBe('prepared');
+    expect((await readPublishData(operation)).result).toBeUndefined();
+  });
+
   it.each(['EIO', 'bad object', 'broad lock text'])('正常非零 %s 且 head 未变是 backend_failure/not_applied', async diagnostic => {
     const store = await makeStore();
     const base = await store.readPublished();
@@ -260,7 +290,8 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const cause = new ProcessExecError({ message: output, output, exitCode: 128 });
     let injections = 0;
     const exec: Exec = async (file, args, options) => {
-      if (args.includes('update-ref') && args.includes('refs/version/published')) {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
         injections++;
         throw cause;
       }
@@ -291,9 +322,11 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
       message: 'bad object during reconciliation', output: 'fatal: bad object', exitCode: 128,
     });
     const exec: Exec = async (file, args, options) => {
-      if (args.includes('update-ref') && args.includes('refs/version/published')) throw original;
-      if (args.includes('merge-base') && args.includes('--is-ancestor')
-        && args.includes('refs/version/published')) throw observation;
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) throw original;
+      if (args.includes('merge-base') && args.includes('--is-ancestor') && args.at(-1) === base) {
+        throw observation;
+      }
       return realExec(file, args, options);
     };
     const failing = await makeStore(exec);
@@ -316,7 +349,7 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const candidateVersion = await candidate(store, base, 'applied-receipt');
     const cause = new Error('publish receipt unavailable');
     const exec: Exec = async (file, args, options) => {
-      const updated = operationRecordForUpdate(args);
+      const updated = operationRecordForUpdate(args, options?.stdin);
       if (updated?.kind === 'publish' && updated.operationId === 'applied-receipt-publish'
         && updated.data.status === 'completed') throw cause;
       return realExec(file, args, options);
@@ -348,7 +381,8 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const release = deferred();
     let firstCas = true;
     const execB: Exec = async (file, args, options) => {
-      if (firstCas && args.includes('update-ref') && args.includes('refs/version/published')) {
+      if (firstCas && decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
         firstCas = false;
         entered.resolve();
         await release.promise;
@@ -479,13 +513,14 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const ref = publishCandidateRef(operation);
     const execA: Exec = async (file, args, options) => {
       if (args.includes(ref)) aAdoptions++;
-      const updated = operationRecordForUpdate(args);
+      const updated = operationRecordForUpdate(args, options?.stdin);
       if (updated?.kind === 'publish' && updated.operationId === operation
         && updated.data.status === 'prepared' && updated.data.attempts.length === 1) {
         entered.resolve();
         await release.promise;
       }
-      if (args.includes('update-ref') && args.includes('refs/version/published')) aPublishedCas++;
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) aPublishedCas++;
       return realExec(file, args, options);
     };
     const execB: Exec = async (file, args, options) => {
@@ -645,6 +680,154 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     expect(versionGit(repositoryDir(), 'show', `${candidateVersion}:skills/a/SKILL.md`)).toBe('prefix-io');
   });
 
+  it('同操作发布已生效，旧观察者不能写成完成冲突', async () => {
+    const setup = await makeStore();
+    const base = await setup.readPublished();
+    const version = await candidate(setup, base, 'guard-race');
+    const request = input('guard-race-publish', version);
+    const beforeCas = deferred(), allowCas = deferred();
+    const afterCas = deferred(), allowReceipt = deferred();
+    const sawOld = deferred(), allowOld = deferred();
+    let aHits = 0, bHits = 0, bArmed = true;
+    const execA: Exec = async (file, args, options) => {
+      const commands = decodeRefCommands(args, options?.stdin);
+      if (commands.some(command => command.kind === 'update' &&
+          command.ref === 'refs/version/published')) {
+        aHits++;
+        beforeCas.resolve();
+        await allowCas.promise;
+        const result = await realExec(file, args, options);
+        afterCas.resolve();
+        await allowReceipt.promise;
+        return result;
+      }
+      return realExec(file, args, options);
+    };
+    const execB: Exec = async (file, args, options) => {
+      if (bArmed && args.includes('merge-base') && args.includes('--is-ancestor') &&
+          args.at(-1) === base) {
+        bArmed = false;
+        try { return await realExec(file, args, options); }
+        catch (cause) {
+          if (!(cause instanceof ProcessExecError) || cause.exitCode !== 1) throw cause;
+          bHits++;
+          sawOld.resolve();
+          await allowOld.promise;
+          throw cause;
+        }
+      }
+      return realExec(file, args, options);
+    };
+    const a = await makeStore(execA), b = await makeStore(execB);
+    let pendingA: ReturnType<VersionStore['publish']> | undefined;
+    let pendingB: ReturnType<VersionStore['publish']> | undefined;
+    try {
+      pendingA = a.publish(request);
+      await beforeCas.promise;
+      pendingB = b.publish(request);
+      await sawOld.promise;
+      allowCas.resolve();
+      await afterCas.promise;
+      const applied = published();
+      allowOld.resolve();
+      const resultB = await pendingB;
+      allowReceipt.resolve();
+      const resultA = await pendingA;
+      expect(aHits).toBe(1);
+      expect(bHits).toBe(1);
+      expect(resultA).toEqual({ kind: 'published', version: applied });
+      expect(resultB).toEqual(resultA);
+      const fact = await readOperationFact(repositoryDir(), request.operationId);
+      expect(fact.record).toMatchObject({ kind: 'publish', data: {
+        status: 'completed', result: { kind: 'published', version: applied },
+      } });
+      expect(published()).toBe(applied);
+      expect(versionGit(repositoryDir(), 'show', `${applied}:skills/a/SKILL.md`))
+        .toBe('guard-race');
+    } finally {
+      allowCas.resolve(); allowReceipt.resolve(); allowOld.resolve();
+      await Promise.allSettled([pendingA, pendingB]);
+    }
+  });
+
+  it('终态先选定时，持旧 operation revision 的发布不能应用', async () => {
+    const setup = await makeStore();
+    const base = await setup.readPublished();
+    const version = await candidate(setup, base, 'terminal-first');
+    const request = input('terminal-first-publish', version);
+    const beforeCas = deferred(), allowCas = deferred();
+    let hits = 0;
+    const execA: Exec = async (file, args, options) => {
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
+        hits++;
+        beforeCas.resolve();
+        await allowCas.promise;
+      }
+      return realExec(file, args, options);
+    };
+    const a = await makeStore(execA);
+    let pending: ReturnType<VersionStore['publish']> | undefined;
+    try {
+      pending = a.publish(request);
+      await beforeCas.promise;
+      const selected = await readOperationFact(repositoryDir(), request.operationId);
+      if (selected.record.kind !== 'publish') throw new Error('publish fixture expected');
+      const terminal = await makeOperationJournal(repositoryDir()).replaceIfRef(selected, {
+        ...selected.record,
+        data: {
+          ...selected.record.data, status: 'completed',
+          result: { kind: 'conflict', current: base, retainedCandidate: version },
+        },
+      }, { ref: 'refs/version/published', expected: base });
+      expect(terminal.kind).toBe('written');
+      allowCas.resolve();
+      await expect(pending).resolves.toEqual({
+        kind: 'conflict', current: base, retainedCandidate: version,
+      });
+      expect(hits).toBe(1);
+      expect(published()).toBe(base);
+      expect(await readOperationFact(repositoryDir(), request.operationId)).toEqual(terminal.head);
+      expect(versionGit(repositoryDir(), 'cat-file', '-t', version)).toBe('commit');
+    } finally {
+      allowCas.resolve();
+      if (pending !== undefined) await Promise.allSettled([pending]);
+    }
+  });
+
+  it('completed conflict 与已应用 attempt 矛盾时拒绝且不改写历史', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const version = await candidate(store, base, 'completed-conflict-applied');
+    const operation = 'completed-conflict-applied-publish';
+    await store.publish(input(operation, version));
+    const applied = published();
+    const fact = await readOperationFact(repositoryDir(), operation);
+    if (fact.record.kind !== 'publish') throw new Error('publish fixture expected');
+    await replaceOperationFact(repositoryDir(), fact, {
+      ...fact.record,
+      data: {
+        ...fact.record.data, status: 'completed',
+        result: { kind: 'conflict', current: base, retainedCandidate: version },
+      },
+    });
+
+    for (const observed of [
+      await store.inspectOperation(operation).catch((cause: unknown) => cause),
+      await store.publish(input(operation, version)).catch((cause: unknown) => cause),
+    ]) {
+      expect(observed).toMatchObject({
+        kind: 'record_corrupt', context: { commit: { kind: 'applied', version: applied } },
+      });
+    }
+    expect(published()).toBe(applied);
+    expect((await readPublishData(operation)).result).toEqual({
+      kind: 'conflict', current: base, retainedCandidate: version,
+    });
+    expect(versionGit(repositoryDir(), 'show', `${applied}:skills/a/SKILL.md`))
+      .toBe('completed-conflict-applied');
+  });
+
   it('noChange 由日志 CAS 选定，后续 head 推进不改变已完成结果', async () => {
     const store = await makeStore();
     const base = await store.readPublished();
@@ -672,13 +855,14 @@ describe.skipIf(!gitAvailable)('VersionStore 发布事实（Phase 2319 Step H）
     const release = deferred();
     let aPublishedCas = 0;
     const execA: Exec = async (file, args, options) => {
-      const updated = operationRecordForUpdate(args);
+      const updated = operationRecordForUpdate(args, options?.stdin);
       if (updated?.kind === 'publish' && updated.operationId === operation
         && updated.data.status === 'prepared' && updated.data.attempts.length === 1) {
         entered.resolve();
         await release.promise;
       }
-      if (args.includes('update-ref') && args.includes('refs/version/published')) aPublishedCas++;
+      if (decodeRefCommands(args, options?.stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) aPublishedCas++;
       return realExec(file, args, options);
     };
     const a = await makeStore(execA);

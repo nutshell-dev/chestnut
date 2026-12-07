@@ -24,6 +24,7 @@ import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-stor
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import {
+  decodeRefCommands,
   deterministicGate,
   expectRawSignalFailure,
   injectGitFaultOnce,
@@ -137,7 +138,8 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     const cause = signalFailure.cause;
     let casCalls = 0;
     const signalExec: Exec = (async (cmd: string, args: string[], opts: unknown) => {
-      if (cmd === 'git' && args.includes('update-ref') && args.includes('refs/version/published')) {
+      if (cmd === 'git' && decodeRefCommands(args, (opts as { stdin?: string }).stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
         casCalls++;
         throw cause;
       }
@@ -614,12 +616,14 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
       const gate = deterministicGate();
       let publishedApplied = false;
       let publishedUpdates = 0;
-      const injected = injectGitFaultOnce(args => channel === 'git'
-        ? args.includes('update-ref') && args.includes('refs/version/published')
+      const injected = injectGitFaultOnce((args, stdin) => channel === 'git'
+        ? decodeRefCommands(args, stdin).some(command =>
+          command.kind === 'update' && command.ref === 'refs/version/published')
         : publishedApplied && args.includes('hash-object'), gate, { warning });
       const exec = (async (file: string, args: string[], opts: unknown) => {
-        const publishedUpdate = file === 'git' && args.includes('update-ref') &&
-          args.includes('refs/version/published');
+        const publishedUpdate = file === 'git' && decodeRefCommands(
+          args, (opts as { stdin?: string }).stdin,
+        ).some(command => command.kind === 'update' && command.ref === 'refs/version/published');
         if (publishedUpdate) publishedUpdates++;
         if (channel === 'journal' && publishedUpdate) {
           const result = await realExec(file as 'git', args, opts as never);
@@ -672,7 +676,8 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
 
       let replayPublishedUpdates = 0;
       const replayExec = (async (file: string, args: string[], opts: unknown) => {
-        if (file === 'git' && args.includes('update-ref') && args.includes('refs/version/published')) {
+        if (file === 'git' && decodeRefCommands(args, (opts as { stdin?: string }).stdin).some(command =>
+        command.kind === 'update' && command.ref === 'refs/version/published')) {
           replayPublishedUpdates++;
         }
         return realExec(file as 'git', args, opts as never);

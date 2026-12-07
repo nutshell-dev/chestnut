@@ -24,6 +24,7 @@ import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import {
   convertOperationsToLegacyFixture,
+  decodeRefCommands,
   failOperationRecordExec,
   readOperationFact,
 } from './operation-test-helper.js';
@@ -318,9 +319,9 @@ describe.skipIf(!gitAvailable)('version-store 分支工作区（phase 1918 Step 
     const injectExec = (async (file: string, args: string[], opts: unknown) => {
       // 只拦截工作区分支的推进 CAS（保留 begin 的 create-only 与 attempt ref 更新）
       if (
-        failCas && args.includes('update-ref') &&
-        args.some(a => a.startsWith('refs/version/workspaces/')) &&
-        !args.includes('0000000000000000000000000000000000000000')
+        failCas && decodeRefCommands(args, (opts as { stdin?: string }).stdin).some(command =>
+          command.kind === 'update' && command.ref.startsWith('refs/version/workspaces/') &&
+          command.expected !== '0000000000000000000000000000000000000000')
       ) {
         const e = new Error('fatal: cannot lock ref') as Error & { exitCode: number; output: string };
         e.exitCode = 128;

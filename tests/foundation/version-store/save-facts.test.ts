@@ -24,7 +24,7 @@ import {
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { readOperationFact, versionGit } from './operation-test-helper.js';
+import { decodeRefCommands, readOperationFact, versionGit } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -53,14 +53,13 @@ function saveIndex(options: ExecOptions, workspaceId: string): string | undefine
   return index?.includes(`${path.sep}save-${workspaceId}-`) ? index : undefined;
 }
 
-function operationRecordForUpdate(args: readonly string[]): OperationRecord | undefined {
-  const update = args.indexOf('update-ref');
-  const ref = update < 0 ? undefined : args[update + 1];
-  if (!ref?.startsWith('refs/version/operations/')) return undefined;
+function operationRecordForUpdate(args: readonly string[], stdin?: string): OperationRecord | undefined {
+  const update = decodeRefCommands(args, stdin).find(command =>
+    command.kind === 'update' && command.ref.startsWith('refs/version/operations/'));
+  if (update?.next === undefined) return undefined;
   const gitDir = args[args.indexOf('--git-dir') + 1];
-  const revision = args[update + 2];
   const raw = execFileSync('git', [
-    '--git-dir', gitDir, 'cat-file', 'blob', `${revision}:record.json`,
+    '--git-dir', gitDir, 'cat-file', 'blob', `${update.next}:record.json`,
   ], { encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } });
   return JSON.parse(raw) as OperationRecord;
 }
@@ -222,11 +221,12 @@ describe.skipIf(!gitAvailable)('VersionStore 保存事实（Phase 2319 Step G）
           await release.promise;
           return result;
         }
-        if (barrier === 'workspace' && args.includes('update-ref') && args.includes(workspaceRef(ws.id))) {
+        if (barrier === 'workspace' && decodeRefCommands(args, options?.stdin).some(command =>
+          command.kind === 'update' && command.ref === workspaceRef(ws.id))) {
           entered.resolve();
           await release.promise;
         }
-        const updated = barrier === 'receipt' ? operationRecordForUpdate(args) : undefined;
+        const updated = barrier === 'receipt' ? operationRecordForUpdate(args, options?.stdin) : undefined;
         if (updated?.kind === 'save' && updated.data.status === 'completed') {
           entered.resolve();
           await release.promise;
@@ -309,7 +309,7 @@ describe.skipIf(!gitAvailable)('VersionStore 保存事实（Phase 2319 Step G）
     const entered = deferred();
     const release = deferred();
     const blockReceipt: Exec = async (fileToRun, args, options) => {
-      const updated = operationRecordForUpdate(args);
+      const updated = operationRecordForUpdate(args, options?.stdin);
       if (updated?.kind === 'save' && updated.operationId === 'noop-save' &&
         updated.data.status === 'completed') {
         entered.resolve();
@@ -372,8 +372,9 @@ describe.skipIf(!gitAvailable)('VersionStore 保存事实（Phase 2319 Step G）
       };
       const injectedExec: Exec = async (fileToRun, args, options) => {
         const index = saveIndex(options, ws.id);
-        const updated = operationRecordForUpdate(args);
-        const branchCas = args.includes('update-ref') && args.includes(workspaceRef(ws.id));
+        const updated = operationRecordForUpdate(args, options?.stdin);
+        const branchCas = decodeRefCommands(args, options?.stdin).some(command =>
+          command.kind === 'update' && command.ref === workspaceRef(ws.id));
         const matches =
           (window.name === 'capture' && index !== undefined && args.includes('add')) ||
           (window.name === 'captured-record' && updated?.kind === 'save' && updated.data.status === 'captured') ||

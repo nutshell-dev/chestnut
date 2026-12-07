@@ -500,6 +500,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/foundation/skill-system/skill-basis-required.test.ts',
     'tests/foundation/version-store/version-export.test.ts',
     'tests/foundation/version-store/failure-facts.test.ts',
+    'tests/foundation/version-store/ref-transaction.test.ts',
     'tests/foundation/version-store/save-facts.test.ts',
     'tests/foundation/version-store/repository-inspection.test.ts',
     'tests/foundation/version-store/repository-lifecycle.test.ts',
