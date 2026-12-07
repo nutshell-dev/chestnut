@@ -6,6 +6,8 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createProviderInputFactory } from '../../../src/foundation/llm-provider/provider-factory.js';
+import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-support.js';
+import { ExternalAbortError } from '../../../src/foundation/llm-provider/abort-helper.js';
 import { createAuditWriter } from '../../../src/foundation/audit/factory.js';
 import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -370,8 +372,10 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     expect(consumer).toBeDefined();
     expect(payloadOf(consumer).path).toBe('consumer_return');
     const close = findKind(requestRows, 'request_closed')!;
-    expect(payloadOf(close)).toMatchObject({ outcome: 'consumer_closed', path: 'consumer_return', sdkTerminal: false });
-    expect(requestRows.some(row => col(row, 'kind') === 'done')).toBe(false);
+    expect(payloadOf(close)).toMatchObject({ outcome: 'consumer_closed', path: 'consumer_return', cleanupStatus: 'complete' });
+    expect(findKind(requestRows, 'sdk_stop_requested')).toBeDefined();
+    expect(payloadOf(findKind(requestRows, 'sdk_closed')!).sdkTerminal).toBe(requestRows.some(row => col(row, 'kind') === 'done'));
+    expect(['done', 'error']).toContain(payloadOf(close).sdkEndKind);
   });
 
   it('R05: 401 keeps the original capture status/body and the final typed error unchanged', async () => {
@@ -432,6 +436,161 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     const written = stderr.mock.calls.map(call => String(call[0])).join('');
     expect(written).toContain('sink exploded');
     expect(written).toContain('[pending-row]');
+  });
+
+  it('[P2321-G07] SDK error, external abort and guard failure preserve business errors over cleanup outcomes', async () => {
+    const cleanupFailure = new Error('G07 cleanup drain failed');
+    const runtime = await loadPiAiRuntime();
+    const realCreate = runtime.createModels;
+    vi.spyOn(runtime, 'createModels').mockImplementation((...args) => {
+      const models = realCreate(...args);
+      const realStream = models.streamSimple.bind(models);
+      vi.spyOn(models, 'streamSimple').mockImplementation((model, context, options) => {
+        const sdkStream = realStream(model, context, options);
+        const realIterator = sdkStream[Symbol.asyncIterator].bind(sdkStream);
+        sdkStream[Symbol.asyncIterator] = () => {
+          const iterator = realIterator();
+          let errorDelivered = false;
+          return {
+            next: async () => {
+              if (errorDelivered) throw cleanupFailure;
+              const next = await iterator.next();
+              if (!next.done && next.value.type === 'error') errorDelivered = true;
+              return next;
+            },
+            return: iterator.return?.bind(iterator),
+          };
+        };
+        return sdkStream;
+      });
+      return models;
+    });
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ error: { message: 'G07 auth' } }), {
+      status: 401, headers: { 'content-type': 'application/json' },
+    })));
+    const sdkFailureHarness = harness();
+    const sdkFailureProvider = providerFor(sdkFailureHarness.create);
+    await expect(sdkFailureProvider.call({ messages: [{ role: 'user', content: 'hi' }] })).rejects.toBeInstanceOf(LLMAuthError);
+    const sdkFailureRows = [...rowsByRequest(await readRows(sdkFailureHarness.fs)).values()][0]!;
+    expect(findKind(sdkFailureRows, 'sdk_cleanup_failed')).toBeDefined();
+    expect(payloadOf(findKind(sdkFailureRows, 'request_closed')!)).toMatchObject({
+      outcome: 'failed', cleanupStatus: 'failed', sdkEndKind: 'cleanup_failed',
+    });
+
+    vi.restoreAllMocks();
+    const external = new AbortController();
+    const prefix = `${textWire('openai-responses', 'G07 external').split('\n\n').slice(0, 4).join('\n\n')}\n\n`;
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: { signal?: AbortSignal }) => {
+      let controller!: ReadableStreamDefaultController<Uint8Array>;
+      const stream = new ReadableStream<Uint8Array>({
+        start(value) { controller = value; value.enqueue(new TextEncoder().encode(prefix)); },
+        pull() { /* wait for external abort */ },
+      }, { highWaterMark: 0 });
+      init?.signal?.addEventListener('abort', () => controller.error(init.signal!.reason), { once: true });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    }));
+    const abortHarness = harness();
+    const abortProvider = providerFor(abortHarness.create);
+    const abortIterator = abortProvider.stream({ messages: [{ role: 'user', content: 'hi' }], signal: external.signal });
+    expect((await abortIterator.next()).done).toBe(false);
+    external.abort(new Error('G07 external reason'));
+    await expect(abortIterator.next()).rejects.toBeInstanceOf(ExternalAbortError);
+    const abortRows = [...rowsByRequest(await readRows(abortHarness.fs)).values()][0]!;
+    expect(payloadOf(findKind(abortRows, 'request_closed')!)).toMatchObject({ outcome: 'failed', cleanupStatus: 'complete' });
+    expect(abortRows.filter(row => col(row, 'kind') === 'request_closed')).toHaveLength(1);
+
+    const guardHarness = harness();
+    const guardProvider = providerFor(guardHarness.create);
+    const guardFailure = new Error('G07 guard rejected');
+    vi.spyOn(guardProvider as unknown as { guardSuccessfulContext: (...args: unknown[]) => Promise<void> }, 'guardSuccessfulContext')
+      .mockRejectedValue(guardFailure);
+    vi.stubGlobal('fetch', vi.fn(async () => sse(framesDelta('G07 guard'))));
+    await expect(collect(guardProvider)).rejects.toBe(guardFailure);
+    const guardRows = [...rowsByRequest(await readRows(guardHarness.fs)).values()][0]!;
+    expect(payloadOf(findKind(guardRows, 'request_closed')!)).toMatchObject({
+      outcome: 'failed', cleanupStatus: 'complete', sdkEndKind: 'done',
+    });
+    expect(guardRows.filter(row => col(row, 'kind') === 'done')).toHaveLength(1);
+    expect(guardRows.filter(row => col(row, 'kind') === 'request_closed')).toHaveLength(1);
+  });
+
+  it.each(['openai', 'openai-responses', 'anthropic'] as const)('[P2321-G06] %s consumer.return aborts and drains real SDK production before request close', async protocol => {
+    const frameCount = protocol === 'openai' ? 1 : protocol === 'anthropic' ? 3 : 4;
+    const prefix = `${textWire(protocol, `G06 ${protocol}`).split('\n\n').slice(0, frameCount).join('\n\n')}\n\n`;
+    let sourceController!: ReadableStreamDefaultController<Uint8Array>;
+    let signal: AbortSignal | undefined;
+    let aborted = false;
+    let sourceErrors = 0;
+    let enqueues = 0;
+    let abortObserved!: () => void;
+    const abortBarrier = new Promise<void>(resolve => { abortObserved = resolve; });
+    const fetchMock = vi.fn(async (_input: string | URL | Request, init?: { signal?: AbortSignal }) => {
+      signal = init?.signal;
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          sourceController = controller;
+          controller.enqueue(new TextEncoder().encode(prefix));
+          enqueues += 1;
+        },
+        pull() { /* hold the response open until the fetch signal aborts */ },
+      }, { highWaterMark: 0 });
+      signal?.addEventListener('abort', () => {
+        aborted = true;
+        sourceErrors += 1;
+        sourceController.error(signal!.reason);
+        abortObserved();
+      }, { once: true });
+      return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const h = harness();
+    const provider = providerFor(h.create, 'https://sdk.test/v1', 'sk-test-key', protocol);
+
+    const iterator = provider.stream({ messages: [{ role: 'user', content: 'hi' }] });
+    const first = await iterator.next();
+    expect(first).toEqual({ done: false, value: { type: 'text_delta', delta: `G06 ${protocol}` } });
+    await iterator.return?.(undefined);
+    await abortBarrier;
+
+    expect(aborted).toBe(true);
+    expect(signal?.aborted).toBe(true);
+    expect(sourceErrors).toBe(1);
+    expect(enqueues).toBe(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    const requestRows = [...rowsByRequest(await readRows(h.fs)).values()][0]!;
+    expect(requestRows.filter(row => col(row, 'kind') === 'sdk_stop_requested')).toHaveLength(1);
+    const cleanup = requestRows.filter(row => col(row, 'kind') === 'sdk_event_observed' && payloadOf(row).phase === 'cleanup');
+    expect(cleanup.length).toBeGreaterThan(0);
+    expect(cleanup.some(row => payloadOf(row).eventType === 'error')).toBe(true);
+    const sdkClosed = findKind(requestRows, 'sdk_closed')!;
+    const requestClosed = findKind(requestRows, 'request_closed')!;
+    expect(Number(col(sdkClosed, 'evidence_seq'))).toBeLessThan(Number(col(requestClosed, 'evidence_seq')));
+    expect(payloadOf(requestClosed)).toMatchObject({
+      outcome: 'consumer_closed', cleanupStatus: 'complete', sdkEndKind: 'error',
+    });
+    expect(requestRows.filter(row => col(row, 'kind') === 'chunk')).toHaveLength(1);
+    expect(requestRows.filter(row => col(row, 'kind') === 'request_closed')).toHaveLength(1);
+  });
+
+  it('[P2321-G08] natural SDK exhaustion does not abort and closes exactly once with complete cleanup', async () => {
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', vi.fn(async (_input: string | URL | Request, init?: { signal?: AbortSignal }) => {
+      signal = init?.signal;
+      return sse(framesDelta(DELTA_TEXT));
+    }));
+    const h = harness();
+    const provider = providerFor(h.create);
+
+    const chunks = await collect(provider);
+    expect(chunks).toContainEqual({ type: 'text_delta', delta: DELTA_TEXT });
+    expect(signal?.aborted).toBe(false);
+    const requestRows = [...rowsByRequest(await readRows(h.fs)).values()][0]!;
+    expect(requestRows.filter(row => col(row, 'kind') === 'sdk_stop_requested')).toHaveLength(0);
+    expect(requestRows.filter(row => col(row, 'kind') === 'request_closed')).toHaveLength(1);
+    expect(payloadOf(findKind(requestRows, 'request_closed')!)).toMatchObject({
+      outcome: 'completed', cleanupStatus: 'complete', sdkEndKind: 'done', sdkTerminal: true,
+    });
+    expect(payloadOf(findKind(requestRows, 'sdk_closed')!)).toMatchObject({ cleanupStatus: 'complete', sdkEndKind: 'done' });
   });
 
   it.each(['openai', 'openai-responses', 'anthropic'] as const)('[P2321-F02] %s preserves the response token in SDK, adapter and HTTP evidence', async protocol => {

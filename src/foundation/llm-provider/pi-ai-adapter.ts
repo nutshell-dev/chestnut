@@ -67,7 +67,7 @@ import {
   type SuccessContextSignal,
 } from './pi-ai-errors.js';
 import { LLM_PROVIDER_AUDIT_EVENTS } from './audit-events.js';
-import { createRequestEvidence, type RequestEvidence } from './response-evidence.js';
+import { createRequestEvidence, type RequestEvidence, type SdkEndKind } from './response-evidence.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
   emitInputMeasurement,
@@ -89,6 +89,11 @@ export interface PiAiAdapterOptions {
   inputArtifactOwner?: InputArtifactOwner;
   /** @internal Handle-bound neutral-connection authentication; not a legacy config field. */
   authentication?: Extract<ProviderAuthentication, { kind: 'capability' }>;
+}
+
+interface SdkClosureFacts {
+  cleanupStatus: 'complete' | 'failed';
+  sdkEndKind: SdkEndKind;
 }
 
 export class PiAiAdapter implements ProviderAdapter {
@@ -238,10 +243,11 @@ export class PiAiAdapter implements ProviderAdapter {
   private async callOnce(options: LLMCallOptions, maxTokensOverride: number | undefined): Promise<LLMResponse> {
     let evidence!: RequestEvidence;
     let outcome: 'completed' | 'failed' = 'failed';
+    let closure: SdkClosureFacts = { cleanupStatus: 'complete', sdkEndKind: 'not_started' };
     let failure: unknown;
     try {
       let finalMessage: PiAi.AssistantMessage | undefined;
-      for await (const event of this.runEvents('call', options, maxTokensOverride, value => { evidence = value; })) {
+      for await (const event of this.runEvents('call', options, maxTokensOverride, value => { evidence = value; }, value => { closure = value; })) {
         if (event.type === 'done') {
           finalMessage = event.message;
         }
@@ -273,6 +279,7 @@ export class PiAiAdapter implements ProviderAdapter {
       evidence.finishRequest({
         outcome,
         path: outcome === 'completed' ? 'call_returned' : 'call_threw',
+        ...closure,
         ...(failure !== undefined ? { error: failure } : {}),
       });
     }
@@ -300,9 +307,10 @@ export class PiAiAdapter implements ProviderAdapter {
     let evidence!: RequestEvidence;
     const state = createEventTranslationState();
     let outcome: 'completed' | 'failed' | 'consumer_closed' = 'consumer_closed';
+    let closure: SdkClosureFacts = { cleanupStatus: 'complete', sdkEndKind: 'not_started' };
     let failure: unknown;
     try {
-      for await (const event of this.runEvents('stream', options, maxTokensOverride, value => { evidence = value; })) {
+      for await (const event of this.runEvents('stream', options, maxTokensOverride, value => { evidence = value; }, value => { closure = value; })) {
         if (event.type === 'done') {
           await this.guardSuccessfulContext(event.message, options, maxTokensOverride);
         }
@@ -332,6 +340,7 @@ export class PiAiAdapter implements ProviderAdapter {
       evidence.finishRequest({
         outcome,
         path: outcome === 'completed' ? 'sdk_stream_finished' : outcome === 'failed' ? 'stream_threw' : 'consumer_return',
+        ...closure,
         ...(failure !== undefined ? { error: failure } : {}),
       });
     }
@@ -353,6 +362,7 @@ export class PiAiAdapter implements ProviderAdapter {
     options: LLMCallOptions,
     maxTokensOverride: number | undefined,
     onEvidence?: (evidence: RequestEvidence) => void,
+    onClosed?: (facts: SdkClosureFacts) => void,
   ): AsyncGenerator<PiAi.AssistantMessageEvent> {
     const requestId = newUuid();
     const evidence = createRequestEvidence(this.config.auditLog, {
@@ -384,6 +394,10 @@ export class PiAiAdapter implements ProviderAdapter {
     let sdkStarted = false;
     let terminalObserved = false;
     let failureObserved = false;
+    let sdkEndKind: SdkEndKind = 'not_started';
+    let cleanupStatus: SdkClosureFacts['cleanupStatus'] = 'complete';
+    let sdkIterator: AsyncIterator<PiAi.AssistantMessageEvent> | undefined;
+    let sdkExhausted = false;
     const capture: HttpErrorCapture = {};
 
     try {
@@ -471,25 +485,42 @@ export class PiAiAdapter implements ProviderAdapter {
         evidence.noteTransport('unavailable', { reason: fetchCapability.reason });
       }
       const [abortHandle, cleanupFn] = withCombinedAbortSignal(options.signal, timeout);
+      const observeSdkEvent = (event: PiAi.AssistantMessageEvent, phase: 'delivery' | 'cleanup'): void => {
+        evidence.recordResponse('sdk', event.type, event);
+        evidence.record('lifecycle', 'sdk_event_observed', { phase, eventType: event.type });
+        if (event.type === 'done') {
+          evidence.noteSdkTerminal();
+          sdkEndKind = 'done';
+        } else if (event.type === 'error') {
+          sdkEndKind = 'error';
+        }
+      };
 
       try {
         const requestApiKey = await this.requestApiKey();
         evidence.setSecret(requestApiKey);
-        const stream = resolvedModels.streamSimple(resolvedModel, resolvedContext, {
+        const sdkStream = resolvedModels.streamSimple(resolvedModel, resolvedContext, {
           signal: abortHandle.signal,
           apiKey: requestApiKey,
           ...(fetchCapability.kind === 'supported' ? { fetch: createCapturingFetch(capture, evidence) } : {}),
           ...(this.config.extraHeaders && { headers: this.config.extraHeaders }),
           ...buildEffectiveCallOptions(this.config, options, maxTokensOverride),
         });
+        sdkIterator = sdkStream[Symbol.asyncIterator]();
         sdkStarted = true;
         evidence.noteSdkStarted();
 
         let firstEventPending = mode === 'stream';
-        for await (const event of stream) {
+        for (;;) {
+          const next = await sdkIterator.next();
+          if (next.done) {
+            sdkExhausted = true;
+            if (sdkEndKind === 'not_started') sdkEndKind = 'exhausted_without_terminal';
+            break;
+          }
+          const event = next.value;
           // Record the raw SDK event before any interpretation, await or error classification.
-          evidence.recordResponse('sdk', event.type, event);
-          if (event.type === 'done') evidence.noteSdkTerminal();
+          observeSdkEvent(event, 'delivery');
           // Phase 1941 (D1)：stream 首个内容/终止事件到达 → 内部总时长 timer 职责
           // 终止；此后不得再作为流式总时长触发 abort。'start' 仅表示响应头到达，
           // 不算 provider 产出。
@@ -568,19 +599,51 @@ export class PiAiAdapter implements ProviderAdapter {
             ...(measuredInputTokens !== undefined ? { measuredInputTokens } : {}),
           });
         }
-        cleanupFn();
+        if (sdkIterator && !sdkExhausted) {
+          evidence.record('lifecycle', 'sdk_stop_requested', { reason: 'consumer_or_adapter_closed' });
+          try {
+            abortHandle.abort();
+            for (;;) {
+              const next = await sdkIterator.next();
+              if (next.done) {
+                sdkExhausted = true;
+                if (sdkEndKind === 'not_started') sdkEndKind = 'exhausted_without_terminal';
+                break;
+              }
+              observeSdkEvent(next.value, 'cleanup');
+            }
+          } catch (error) {
+            // silent: cleanup failure is audited and never replaces the business result.
+            cleanupStatus = 'failed';
+            sdkEndKind = 'cleanup_failed';
+            evidence.record('lifecycle', 'sdk_cleanup_failed', { stage: 'drain', error });
+          }
+        }
+        try {
+          await sdkIterator?.return?.();
+        } catch (error) {
+          // silent: iterator release failure is audited and never replaces the business result.
+          cleanupStatus = 'failed';
+          sdkEndKind = 'cleanup_failed';
+          evidence.record('lifecycle', 'sdk_cleanup_failed', { stage: 'return', error });
+        } finally {
+          cleanupFn();
+        }
       }
     } finally {
       const facts = evidence.facts();
       evidence.record('lifecycle', 'sdk_closed', {
         sdkStarted,
-        sdkTerminal: terminalObserved,
+        sdkTerminal: facts.sdkTerminal,
         sdkFailure: failureObserved,
+        sdkEndKind,
+        cleanupStatus,
         events: facts.events,
         transport: facts.transport,
         wireModel: model?.id ?? 'unresolved',
         wireApi: model?.api ?? 'unresolved',
       });
+      onClosed?.({ cleanupStatus, sdkEndKind });
     }
   }
 
