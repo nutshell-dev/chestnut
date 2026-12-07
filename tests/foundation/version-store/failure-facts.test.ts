@@ -620,72 +620,86 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     });
   });
 
-  it('B: owned journal 非零+audit+诊断写失败以三原因保留原错误和提交事实', async () => {
-    const f = await fixture();
-    const { cause, fields } = ordinaryProcessFailure('journal-nonzero-audit-disk');
-    const auditError = new Error('journal audit and disk audit unavailable');
-    const diskError = new Error('journal diagnostic write unavailable');
-    let auditHits = 0;
-    let diskHits = 0;
-    const { audit } = makeAudit();
-    const failingAudit = {
-      ...audit,
-      write: (type: string, ...cols: (string | number)[]) => {
-        if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) {
-          auditHits++;
-          throw auditError;
-        }
-        audit.write(type, ...cols);
-      },
-    };
-    const gate = deterministicGate();
-    const injected = injectGitFaultOnce(args => args.includes('hash-object'), gate, { cause });
-    const nodeFs = new NodeFileSystem({ baseDir: f.repositoryDir });
-    const fs = new Proxy(nodeFs, {
-      get(target, property, receiver) {
-        if (property === 'writeAtomic') {
-          return (rel: string, body: string) => {
-            if (rel.startsWith('.git/version-store/diagnostics/')) {
-              diskHits++;
-              throw diskError;
-            }
-            return target.writeAtomic(rel, body);
-          };
-        }
-        const value = Reflect.get(target, property, receiver) as unknown;
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    const store = await createGitVersionStore({
-      repositoryDir: f.repositoryDir,
-      workspaceParent: f.workspaceParent,
-      fs,
-      audit: failingAudit,
-      openMode: 'create-if-absent',
-    }, injected.execute);
+  it.each(['throw', 'committed_durability_unknown', 'committed_platform_limited'] as const)(
+    'B: owned journal 非零+audit+诊断介质失败保留原错误和提交事实 (%s)',
+    async mode => {
+      const f = await fixture();
+      const { cause, fields } = ordinaryProcessFailure('journal-nonzero-audit-disk');
+      const auditError = new Error('journal audit and disk audit unavailable');
+      const diskError = new Error('journal diagnostic write unavailable');
+      let auditHits = 0;
+      let diskHits = 0;
+      const { audit } = makeAudit();
+      const failingAudit = {
+        ...audit,
+        write: (type: string, ...cols: (string | number)[]) => {
+          if (type === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC) {
+            auditHits++;
+            throw auditError;
+          }
+          audit.write(type, ...cols);
+        },
+      };
+      const gate = deterministicGate();
+      const injected = injectGitFaultOnce(args => args.includes('hash-object'), gate, { cause });
+      const nodeFs = new NodeFileSystem({ baseDir: f.repositoryDir });
+      const fs = new Proxy(nodeFs, {
+        get(target, property, receiver) {
+          if (property === 'writeAtomic') {
+            return async (rel: string, body: string) => {
+              if (rel.startsWith('.git/version-store/diagnostics/')) {
+                diskHits++;
+                if (mode === 'throw') throw diskError;
+                await target.writeAtomic(rel, body);
+                return { kind: mode, error: diskError };
+              }
+              return target.writeAtomic(rel, body);
+            };
+          }
+          const value = Reflect.get(target, property, receiver) as unknown;
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      });
+      const store = await createGitVersionStore({
+        repositoryDir: f.repositoryDir,
+        workspaceParent: f.workspaceParent,
+        fs,
+        audit: failingAudit,
+        openMode: 'create-if-absent',
+      }, injected.execute);
 
-    const pending = store.begin({ operationId: 'journal-nonzero-audit-disk-begin', base: f.base });
-    try { await gate.entered; } finally { gate.release(); }
-    const error = await pending.catch((caught: unknown) => caught);
+      const pending = store.begin({ operationId: 'journal-nonzero-audit-disk-begin', base: f.base });
+      try { await gate.entered; } finally { gate.release(); }
+      const error = await pending.catch((caught: unknown) => caught);
 
-    expect(error).toBeInstanceOf(VersionStoreError);
-    expect(error).toMatchObject({
-      kind: 'persistence_unconfirmed',
-      context: {
-        stage: 'audit', operationId: 'journal-nonzero-audit-disk-begin', commit: { kind: 'unknown' },
-      },
-    });
-    const aggregate = (error as VersionStoreError).cause;
-    expect(aggregate).toBeInstanceOf(AggregateError);
-    expect((aggregate as AggregateError).errors).toEqual([cause, auditError, diskError]);
-    expectNestedProcessFailure(error, cause, fields);
-    expect(nestedCauses(error)).toContain(auditError);
-    expect(nestedCauses(error)).toContain(diskError);
-    expect(injected.hits()).toBe(1);
-    expect(auditHits).toBe(1);
-    expect(diskHits).toBe(1);
-    expect(diagnosticFiles(f.repositoryDir)).toEqual([]);
-  });
+      expect(error).toBeInstanceOf(VersionStoreError);
+      expect(error).toMatchObject({
+        kind: 'persistence_unconfirmed',
+        context: {
+          stage: 'audit', operationId: 'journal-nonzero-audit-disk-begin', commit: { kind: 'unknown' },
+        },
+      });
+      const aggregate = (error as VersionStoreError).cause;
+      expect(aggregate).toBeInstanceOf(AggregateError);
+      expect((aggregate as AggregateError).errors).toEqual([cause, auditError, diskError]);
+      expectNestedProcessFailure(error, cause, fields);
+      expect(nestedCauses(error)).toContain(auditError);
+      expect(nestedCauses(error)).toContain(diskError);
+      expect(injected.hits()).toBe(1);
+      expect(auditHits).toBe(1);
+      expect(diskHits).toBe(1);
+      if (mode === 'throw') {
+        expect(diagnosticFiles(f.repositoryDir)).toEqual([]);
+      } else {
+        const diagnostic = readSingleDiagnostic(f.repositoryDir);
+        expect(diagnostic.businessError).toMatchObject(fields);
+        expect(diagnostic.auditError.message).toBe(auditError.message);
+        expect(diagnostic.commit).toEqual({ kind: 'unknown' });
+        expect((error as VersionStoreError).context.evidence)
+          .toContain(`diagnosticReceipt=${mode}`);
+      }
+    },
+  );
 
   it('K: journal hash-object 成功 warning 原文进入 audit，begin 正常完成', async () => {
     const warning = 'warning: journal-hash-object-unique\n';
