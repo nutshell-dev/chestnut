@@ -213,7 +213,7 @@ export class GitOperationJournal implements OperationJournal {
   }
 
   private async readRevision(
-    revision: string, operationId: string, policy: GitDiagnosticPolicy,
+    revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
   ): Promise<OperationHead> {
     if (!SHA1_RE.test(revision)) {
       throw error('record_corrupt', 'operation ref does not contain a commit OID', operationId, undefined, [`revision=${revision}`]);
@@ -666,7 +666,7 @@ export class GitOperationJournal implements OperationJournal {
     if (!refs.ok) {
       throw error('observation_failed', 'failed to list operation journal refs', undefined, refs.cause, gitEvidence(refs));
     }
-    let found: WorkspaceRecord | null = null;
+    const occurrences = new Map<string, number>();
     for (const item of refs.stdout.split('\n')) {
       if (item.length === 0) continue;
       const match = item.match(/^refs\/version\/operations\/[0-9a-f]{64} ([0-9a-f]{40})$/);
@@ -674,20 +674,17 @@ export class GitOperationJournal implements OperationJournal {
         throw error('record_corrupt', 'malformed operation ref listing', undefined, undefined, [item]);
       }
       const revision = match[1];
-      const type = await this.git(['cat-file', '-t', revision], policy);
-      if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit');
-      const probe = await this.git(['cat-file', 'blob', `${revision}:record.json`], policy, undefined, undefined, true);
-      let parsed: unknown;
-      try { parsed = JSON.parse(probe); } catch (cause) {
-        throw error('record_corrupt', 'operation record.json is not valid JSON', undefined, cause);
+      occurrences.set(revision, (occurrences.get(revision) ?? 0) + 1);
+    }
+    let found: WorkspaceRecord | null = null;
+    for (const [revision, count] of occurrences) {
+      const head = await this.readRevision(revision, undefined, policy);
+      const record = head.record;
+      if (record.kind !== 'begin' || record.state !== 'ready' || record.data.workspaceId !== workspaceId) continue;
+      if (found !== null || count > 1) {
+        throw error('record_corrupt', 'multiple ready begin records name the same workspace', workspaceId);
       }
-      if (!parsed || typeof parsed !== 'object' || !('operationId' in parsed) || typeof parsed.operationId !== 'string') {
-        throw error('record_corrupt', 'operation record has no identity');
-      }
-      const head = await this.readRevision(revision, parsed.operationId, policy);
-      if (head.record.kind !== 'begin' || head.record.state !== 'ready' || head.record.data.workspaceId !== workspaceId) continue;
-      if (found !== null) throw error('record_corrupt', 'multiple ready begin records name the same workspace', workspaceId);
-      found = head.record.data;
+      found = record.data;
     }
     return found;
   }
