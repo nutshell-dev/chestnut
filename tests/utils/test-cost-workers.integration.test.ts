@@ -320,7 +320,7 @@ describe('test-cost resolved worker facts', () => {
     },
     {
       project: 'resource',
-      filter: 'tests/foundation/version-store/version-export.test.ts',
+      filter: 'tests/utils/resource-retention.test.ts',
       requestedWorkers: 4,
       actualWorkers: 2,
       groupOrder: 1,
