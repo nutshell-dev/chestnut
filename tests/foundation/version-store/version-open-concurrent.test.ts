@@ -358,7 +358,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     expect(reached).toBe('eexist');
     // 锁外只允许只读观察；不得进入 config/ref/HEAD 写区。
     expect(bWriteCalls.filter(args =>
-      (args.includes('config') && !args.includes('--get')) ||
+      (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp')) ||
       args.includes('update-ref') || args.includes('symbolic-ref') || args.includes('init')))
       .toEqual([]);
     // A 仍持锁：B 只是等待，锁文件未被删/接管
@@ -471,7 +471,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     ]);
     expect(reached).toBe('eexist');
     expect(bWriteCalls.filter(args =>
-      (args.includes('config') && !args.includes('--get')) ||
+      (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp')) ||
       args.includes('update-ref') || args.includes('symbolic-ref') || args.includes('init')))
       .toEqual([]);
     expect(git(dir, 'config', 'user.name')).toBe('stale-name');
