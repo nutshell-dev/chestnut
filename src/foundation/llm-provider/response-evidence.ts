@@ -138,7 +138,19 @@ export function createRequestEvidence(
     ];
     if (!sink) return;
     try {
-      sink.write(LLM_PROVIDER_AUDIT_EVENTS.RESPONSE_EVIDENCE, ...cols);
+      sink.write(
+        LLM_PROVIDER_AUDIT_EVENTS.RESPONSE_EVIDENCE,
+        'schema=1',
+        `request=${identity.requestId}`,
+        `provider=${identity.provider}`,
+        `model=${identity.model}`,
+        `api=${identity.api}`,
+        `evidence_seq=${evidenceSeq}`,
+        `layer=${layer}`,
+        `kind=${kind}`,
+        `payload_encoding=${RESPONSE_EVIDENCE_PAYLOAD_ENCODING}`,
+        `payload=${encoded}`,
+      );
     } catch (error) {
       // Do not recurse into the broken sink; keep the full pending row and a
       // separately redacted diagnostic envelope on the existing stderr channel.
