@@ -112,7 +112,7 @@ function payloadOf(row: AuditRecord): Record<string, unknown> {
   const raw = col(row, 'payload');
   expect(raw).toBeDefined();
   const parsed = JSON.parse(raw!) as { $encoding: string; value: Record<string, unknown> };
-  expect(parsed.$encoding).toBe('tagged-json-v1');
+  expect(parsed.$encoding).toBe('tagged-json-v2');
   return parsed.value;
 }
 
@@ -387,7 +387,7 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     const thrown = findKind(requestRows, 'thrown_error')!;
     const raw = col(thrown, 'payload')!;
     expect(raw).not.toContain(secret);
-    expect(raw).toContain('credential-exclusion-v1');
+    expect(raw).toContain('diagnostic-credential-exclusion-v2');
     const value = payloadOf(thrown);
     const error = value.error as Record<string, unknown>;
     expect(JSON.stringify(error.cause)).toContain('dns lookup failed');
@@ -405,6 +405,67 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     const written = stderr.mock.calls.map(call => String(call[0])).join('');
     expect(written).toContain('sink exploded');
     expect(written).toContain('[pending-row]');
+  });
+
+  it('[P2321-E09] real SDK success and 401 keep provider outcomes and complete pending rows across healthy and throwing sinks', async () => {
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    const successText = 'E09 provider success';
+
+    for (const scenario of ['success', 'auth'] as const) {
+      vi.stubGlobal('fetch', vi.fn(async () => scenario === 'success'
+        ? sse(framesDelta(successText))
+        : new Response(JSON.stringify({ error: { message: 'E09 invalid key' } }), {
+          status: 401,
+          headers: { 'content-type': 'application/json' },
+        })));
+
+      const healthy = harness();
+      const healthyProvider = providerFor(healthy.create);
+      const healthyOutcome = await healthyProvider.call({ messages: [{ role: 'user', content: 'hi' }] })
+        .then(value => ({ value, error: undefined }), error => ({ value: undefined, error: error as unknown }));
+      const healthyRows = [...rowsByRequest(await readRows(healthy.fs)).values()][0]!;
+
+      stderr.mockClear();
+      const broken = harness({ write(): void { throw new Error('E09 sink rejected'); } });
+      const brokenProvider = providerFor(broken.create);
+      const brokenOutcome = await brokenProvider.call({ messages: [{ role: 'user', content: 'hi' }] })
+        .then(value => ({ value, error: undefined }), error => ({ value: undefined, error: error as unknown }));
+
+      const written = stderr.mock.calls.map(call => String(call[0])).join('');
+      const pendingRows = written.split('\n')
+        .filter(line => line.startsWith('[pending-row] '))
+        .map(line => line.slice('[pending-row] '.length));
+      expect(pendingRows.length).toBeGreaterThan(0);
+      expect(written).toContain('E09 sink rejected');
+      const pendingOf = (kind: string): { raw: string; value: Record<string, unknown> } => {
+        const raw = pendingRows.find(row => row.split('\t').includes(`kind=${kind}`));
+        expect(raw).toBeDefined();
+        const columns = raw!.split('\t');
+        expect(columns[0]).toBe('llm_response_evidence');
+        for (const name of ['schema', 'request', 'provider', 'model', 'api', 'evidence_seq', 'layer', 'kind', 'payload_encoding', 'payload']) {
+          expect(columns.some(column => column.startsWith(`${name}=`))).toBe(true);
+        }
+        return { raw: raw!, value: payloadOf({ cols: columns } as AuditRecord) };
+      };
+
+      if (scenario === 'success') {
+        expect(healthyOutcome.error).toBeUndefined();
+        expect(brokenOutcome.error).toBeUndefined();
+        expect(brokenOutcome.value).toEqual(healthyOutcome.value);
+        expect(brokenOutcome.value?.content).toEqual([{ type: 'text', text: successText }]);
+        const pendingDone = pendingOf('done');
+        expect(textOfSdkDone({ cols: pendingDone.raw.split('\t') } as AuditRecord)).toBe(successText);
+        expect(pendingDone.value).toMatchObject({ type: 'done', reason: 'stop' });
+        expect(textOfSdkDone(findKind(healthyRows, 'done')!)).toBe(successText);
+      } else {
+        expect(healthyOutcome.error).toBeInstanceOf(LLMAuthError);
+        expect(brokenOutcome.error).toBeInstanceOf(LLMAuthError);
+        expect((brokenOutcome.error as Error).name).toBe((healthyOutcome.error as Error).name);
+        const pendingThrown = pendingOf('thrown_error');
+        expect(JSON.stringify(pendingThrown.value.capture)).toContain('401');
+        expect(findKind(healthyRows, 'thrown_error')).toBeDefined();
+      }
+    }
   });
 
   it('R02 guard: an SDK throw before any event still records not-started lifecycle evidence', async () => {

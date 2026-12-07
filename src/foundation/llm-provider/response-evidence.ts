@@ -1,41 +1,23 @@
 /**
  * @module L1.LLMProvider.ResponseEvidence
  *
- * Request-local response evidence (Phase 2321 Step B).
+ * Request-local response evidence (Phase 2321 Step B/E).
  *
  * Every request owns one monotonically ordered evidence stream written through
  * the existing L1 AuditSink. Each `record` call serializes immediately and emits
- * exactly one audit row; mutable partial objects are therefore snapshotted at the
- * observation point instead of being referenced until the request ends.
+ * exactly one audit row; mutable partial objects are therefore snapshotted at
+ * the observation point instead of being referenced until the request ends.
  *
- * The payload encoding is a self-describing tagged JSON envelope
- * (`tagged-json-v1`) that preserves undefined, bigint, non-finite numbers,
- * bytes, Error facts (including cause) and circular references. Credential
- * exclusion is a fixed, visible policy (`credential-exclusion-v1`): values of
- * authorization/proxy-authorization/cookie/set-cookie/apiKey/accessToken/
- * refreshToken keys are replaced, and resolved authentication tokens are masked
- * wherever they appear in a string.
+ * Payloads use the private tagged-json-v2 encoder. Step E records diagnostic
+ * evidence only; response-content policy is intentionally left to Step F.
  */
 
-import { formatErr } from '../node-utils/index.js';
 import type { AuditSink } from './types.js';
 import { LLM_PROVIDER_AUDIT_EVENTS } from './audit-events.js';
+import { encodeEvidencePayload } from './response-evidence-encoding.js';
 
-export const RESPONSE_EVIDENCE_PAYLOAD_ENCODING = 'tagged-json-v1';
-export const RESPONSE_EVIDENCE_REDACTION_POLICY = 'credential-exclusion-v1';
-
-const CREDENTIAL_KEY_MARKER = `[credential-excluded:${RESPONSE_EVIDENCE_REDACTION_POLICY}]`;
-
-/** Fixed credential-exclusion key set, matched case-insensitively. */
-const CREDENTIAL_KEYS: ReadonlySet<string> = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'apikey',
-  'accesstoken',
-  'refreshtoken',
-]);
+export const RESPONSE_EVIDENCE_PAYLOAD_ENCODING = 'tagged-json-v2';
+export const RESPONSE_EVIDENCE_REDACTION_POLICY = 'diagnostic-credential-exclusion-v2';
 
 export type EvidenceLayer = 'lifecycle' | 'sdk' | 'adapter' | 'transport';
 
@@ -93,20 +75,6 @@ export interface RequestEvidence {
   finishRequest(details: RequestEvidenceCloseDetails): void;
 }
 
-interface RedactionReport {
-  policy: string;
-  key_paths: string[];
-  key_count: number;
-  secret_paths: string[];
-  secret_count: number;
-  total_count: number;
-}
-
-interface EncodeContext {
-  secrets: readonly string[];
-  redactions: RedactionReport;
-}
-
 let diagnosedUnconfiguredProviders = new Set<string>();
 
 function writeStderr(message: string): void {
@@ -122,179 +90,8 @@ function diagnoseUnconfigured(identity: ResponseEvidenceIdentity): void {
   diagnosedUnconfiguredProviders.add(identity.provider);
   writeStderr(
     `[llm-response-evidence] audit sink unconfigured provider=${identity.provider} request=${identity.requestId}; ` +
-    'response evidence is retained in-process only and is not durable\n',
+    'response evidence is not persisted\n',
   );
-}
-
-function isCredentialKey(key: string): boolean {
-  return CREDENTIAL_KEYS.has(key.toLowerCase());
-}
-
-function redactSecrets(value: string, path: string, context: EncodeContext): string {
-  let result = value;
-  for (const secret of context.secrets) {
-    if (!secret || !result.includes(secret)) continue;
-    result = result.split(secret).join(CREDENTIAL_KEY_MARKER);
-    context.redactions.secret_paths.push(path);
-    context.redactions.secret_count += 1;
-  }
-  return result;
-}
-
-function describeErrorForFallback(error: unknown): Record<string, unknown> {
-  if (error instanceof Error) {
-    return { name: error.name, message: error.message, stack: error.stack };
-  }
-  return { value: String(error) };
-}
-
-/**
- * Encode one value into the tagged-json-v1 shape. Getters are never invoked;
- * property descriptors are recorded instead. Cycles become refs to a path
- * inside this payload.
- */
-function encodeValue(
-  value: unknown,
-  path: string,
-  seen: Map<object, string>,
-  context: EncodeContext,
-): unknown {
-  if (value === undefined) return { $type: 'undefined' };
-  if (value === null) return null;
-
-  switch (typeof value) {
-    case 'string':
-      return redactSecrets(value, path, context);
-    case 'boolean':
-      return value;
-    case 'number':
-      if (Number.isFinite(value)) return value;
-      return { $type: 'number', value: Number.isNaN(value) ? 'NaN' : value > 0 ? 'Infinity' : '-Infinity' };
-    case 'bigint':
-      return { $type: 'bigint', value: value.toString() };
-    case 'symbol':
-      return { $type: 'symbol', description: value.description ?? null };
-    case 'function':
-      return { $type: 'function', name: value.name || '(anonymous)' };
-    case 'object':
-      break;
-  }
-
-  if (value instanceof Error) {
-    return encodeError(value, path, seen, context);
-  }
-  if (value instanceof Uint8Array) {
-    return { $type: 'bytes', encoding: 'base64', value: Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64') };
-  }
-  if (value instanceof ArrayBuffer) {
-    return { $type: 'bytes', encoding: 'base64', value: Buffer.from(value).toString('base64') };
-  }
-  if (value instanceof Date) {
-    return { $type: 'date', iso: Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString() };
-  }
-  if (value instanceof Map) {
-    return { $type: 'unsupported', ctor: 'Map', size: value.size };
-  }
-  if (value instanceof Set) {
-    return { $type: 'unsupported', ctor: 'Set', size: value.size };
-  }
-
-  const object = value as object;
-  const existing = seen.get(object);
-  if (existing !== undefined) return { $type: 'ref', path: existing };
-  seen.set(object, path);
-
-  if (Array.isArray(value)) {
-    return value.map((entry, index) => encodeValue(entry, `${path}[${index}]`, seen, context));
-  }
-
-  const encoded: Record<string, unknown> = {};
-  for (const key of Object.getOwnPropertyNames(object)) {
-    const descriptor = Object.getOwnPropertyDescriptor(object, key);
-    if (!descriptor) continue;
-    if (isCredentialKey(key)) {
-      encoded[key] = CREDENTIAL_KEY_MARKER;
-      context.redactions.key_paths.push(`${path}.${key}`);
-      context.redactions.key_count += 1;
-      continue;
-    }
-    if (descriptor.get || descriptor.set) {
-      if (descriptor.enumerable) {
-        encoded[key] = { $type: 'accessor-not-evaluated', enumerable: true };
-      } else {
-        encoded[key] = { $type: 'accessor-not-evaluated', enumerable: false };
-      }
-      continue;
-    }
-    if (!descriptor.enumerable) continue;
-    encoded[key] = encodeValue(descriptor.value, `${path}.${key}`, seen, context);
-  }
-  return encoded;
-}
-
-function encodeError(
-  error: Error,
-  path: string,
-  seen: Map<object, string>,
-  context: EncodeContext,
-): Record<string, unknown> {
-  const existing = seen.get(error);
-  if (existing !== undefined) return { $type: 'ref', path: existing };
-  seen.set(error, path);
-
-  const encoded: Record<string, unknown> = {
-    $type: 'error',
-    name: error.name,
-    message: redactSecrets(error.message, `${path}.message`, context),
-    ...(error.stack !== undefined ? { stack: redactSecrets(error.stack, `${path}.stack`, context) } : {}),
-  };
-  if ('cause' in error && error.cause !== undefined) {
-    encoded.cause = encodeValue(error.cause, `${path}.cause`, seen, context);
-  }
-  const fields: Record<string, unknown> = {};
-  for (const key of Object.getOwnPropertyNames(error)) {
-    if (key === 'name' || key === 'message' || key === 'stack' || key === 'cause') continue;
-    const descriptor = Object.getOwnPropertyDescriptor(error, key);
-    if (!descriptor || !descriptor.enumerable) continue;
-    if (isCredentialKey(key)) {
-      fields[key] = CREDENTIAL_KEY_MARKER;
-      context.redactions.key_paths.push(`${path}.${key}`);
-      context.redactions.key_count += 1;
-      continue;
-    }
-    if (descriptor.get || descriptor.set) {
-      fields[key] = { $type: 'accessor-not-evaluated', enumerable: true };
-      continue;
-    }
-    fields[key] = encodeValue(descriptor.value, `${path}.${key}`, seen, context);
-  }
-  if (Object.keys(fields).length > 0) encoded.fields = fields;
-  return encoded;
-}
-
-function encodePayload(payload: unknown, context: EncodeContext): string {
-  try {
-    const value = encodeValue(payload, '$', new Map(), context);
-    context.redactions.total_count = context.redactions.key_count + context.redactions.secret_count;
-    return JSON.stringify({
-      $encoding: RESPONSE_EVIDENCE_PAYLOAD_ENCODING,
-      value,
-      redactions: context.redactions,
-    });
-  } catch (error) {
-    return JSON.stringify({
-      $encoding: RESPONSE_EVIDENCE_PAYLOAD_ENCODING,
-      value: {
-        $type: 'serialization_failure',
-        stage: 'encode',
-        error: describeErrorForFallback(error),
-      },
-      redactions: {
-        ...context.redactions,
-        total_count: context.redactions.key_count + context.redactions.secret_count,
-      },
-    });
-  }
 }
 
 /**
@@ -319,18 +116,9 @@ export function createRequestEvidence(
   const record = (layer: EvidenceLayer, kind: string, payload: unknown): void => {
     if (layer === 'sdk') events += 1;
     if (layer === 'adapter' && kind === 'chunk') chunks += 1;
-    const context: EncodeContext = {
-      secrets: secret ? [secret] : [],
-      redactions: {
-        policy: RESPONSE_EVIDENCE_REDACTION_POLICY,
-        key_paths: [],
-        key_count: 0,
-        secret_paths: [],
-        secret_count: 0,
-        total_count: 0,
-      },
-    };
-    const encoded = encodePayload(payload, context);
+    // Step E is diagnostic-only. Do not add a response-mode call here; Step F
+    // owns that policy decision and its call sites.
+    const encoded = encodeEvidencePayload(payload, { policy: 'diagnostic', secret });
     const evidenceSeq = ++sequence;
     const cols = [
       'schema=1',
@@ -346,14 +134,15 @@ export function createRequestEvidence(
     ];
     if (!sink) return;
     try {
-      sink.write(LLM_PROVIDER_AUDIT_EVENTS.RESPONSE_EVIDENCE, 'schema=1', `request=${identity.requestId}`, `provider=${identity.provider}`, `model=${identity.model}`, `api=${identity.api}`, `evidence_seq=${evidenceSeq}`, `layer=${layer}`, `kind=${kind}`, `payload_encoding=${RESPONSE_EVIDENCE_PAYLOAD_ENCODING}`, `payload=${encoded}`);
+      sink.write(LLM_PROVIDER_AUDIT_EVENTS.RESPONSE_EVIDENCE, ...cols);
     } catch (error) {
-      // Do not recurse into the broken sink; keep the full pending row and the
-      // sink failure on the existing OS stderr channel. This does not claim durability.
+      // Do not recurse into the broken sink; keep the full pending row and a
+      // separately redacted diagnostic envelope on the existing stderr channel.
       const pending = [LLM_PROVIDER_AUDIT_EVENTS.RESPONSE_EVIDENCE, ...cols].join('\t');
+      const diagnostic = encodeEvidencePayload(error, { policy: 'diagnostic', secret });
       writeStderr(
         `[llm-response-evidence] audit sink write failed request=${identity.requestId} seq=${evidenceSeq} ` +
-        `error=${formatErr(error)}\n[pending-row] ${pending}\n`,
+        `error=${diagnostic}\n[pending-row] ${pending}\n`,
       );
     }
   };
