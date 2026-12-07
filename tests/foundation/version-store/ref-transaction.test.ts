@@ -96,4 +96,3 @@ describe.skipIf(!gitAvailable)('private VersionStore ref transactions', () => {
     expect(git(repositoryDir, 'rev-parse', OPERATION)).toBe(O);
   });
 });
-
