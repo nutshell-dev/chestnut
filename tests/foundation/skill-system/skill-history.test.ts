@@ -19,13 +19,12 @@ import {
   SkillVersionError,
   type SkillBasis,
   type SkillEditHandle,
-  type SkillHistoryEntry,
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { convertOperationsToLegacyFixture } from '../version-store/operation-test-helper.js';
+import { seedLegacyHistoryRepository } from '../version-store/legacy-history-fixture.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -147,29 +146,40 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     expect(await svc.skillHistory('never')).toEqual([]);
   });
 
-  it('旧记录（无持久 metadata 原文）依据显式 null 缺失，不伪造；损坏记录 loud', async () => {
-    seedBaseline();
-    let svc = await makeService();
-    const imp = await svc.importSkill({ name: 'beta', source: skillSrc('beta', '# Beta v1\n'), operationId: 'imp-beta-legacy', basis: importBasis });
-    expect(imp.kind).toBe('published');
+  async function openLegacyHistory(metadata: string | undefined) {
+    const fixture = seedLegacyHistoryRepository(repositoryDir(), metadata);
+    fsSync.mkdirSync(stateDir(), { recursive: true });
+    fsSync.writeFileSync(path.join(stateDir(), 'state.json'), JSON.stringify({
+      schema: 1,
+      migration: null,
+      skills: ['alpha'],
+    }));
+    const svc = await makeService();
+    const descriptor = JSON.parse(fsSync.readFileSync(
+      path.join(repositoryDir(), '.version-store-repository.json'), 'utf8',
+    ));
+    expect(descriptor.storageFormat).toBe(2);
+    expect(fsSync.readFileSync(fixture.legacyRecordPath, 'utf8')).toBe(fixture.legacyRecordBytes);
+    return { fixture, svc };
+  }
 
-    // 通过模块测试 helper 降级为真实 format1 旧记录；业务测试不读取私有 ref 协议。
-    convertOperationsToLegacyFixture(repositoryDir(), { publishWithoutMetadata: true });
-    svc = await makeService();
+  it('旧记录缺失 metadata：真实升级后依据显式 null，版本和发布字节不变', async () => {
+    const { fixture, svc } = await openLegacyHistory(undefined);
+    const history = await svc.skillHistory('alpha');
+    expect(history).toHaveLength(1);
+    expect(history[0]).toMatchObject({
+      status: 'published',
+      operationId: fixture.operationId,
+      version: fixture.version,
+      basis: null,
+    });
+    expect((await svc.readPublished('alpha')).sourceVersion).toBe(fixture.version);
+    expect(await svc.loadPublished('alpha')).toBe(fixture.bytes);
+  });
 
-    const history = await svc.skillHistory('beta');
-    expect(history.length).toBe(1);
-    const entry: SkillHistoryEntry = history[0];
-    expect(entry.status).toBe('published');
-    expect(entry.operationId).toBe('imp-beta-legacy');
-    expect(entry.version).toBe(imp.kind === 'published' ? imp.version : null);
-    expect(entry.version).toBe((await svc.readPublished('beta')).sourceVersion);
-    expect(entry.basis).toBeNull(); // 缺失事实显式呈现，绝不伪造依据
-
-    // 损坏的持久依据（无法解析为 basis）→ loud store_error，不静默降级为缺失
-    convertOperationsToLegacyFixture(repositoryDir(), { publishMetadata: 'not-a-basis-json' });
-    svc = await makeService();
-    await expect(svc.skillHistory('beta')).rejects.toMatchObject({
+  it('旧记录 metadata 损坏：真实升级后 loud store_error，不静默降级', async () => {
+    const { svc } = await openLegacyHistory('not-a-basis-json');
+    await expect(svc.skillHistory('alpha')).rejects.toMatchObject({
       name: 'SkillVersionError',
       kind: 'store_error',
     } satisfies Partial<SkillVersionError>);
