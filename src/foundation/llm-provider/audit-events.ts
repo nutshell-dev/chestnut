@@ -7,4 +7,6 @@
  */
 export const LLM_PROVIDER_AUDIT_EVENTS = {
   CONTEXT_OVERFLOW_OBSERVED: 'llm_context_overflow_observed',
+  /** Phase 2321 Step B: request-local SDK/adapter/transport response evidence. */
+  RESPONSE_EVIDENCE: 'llm_response_evidence',
 } as const;

@@ -504,6 +504,11 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     return { write: vi.fn() };
   }
 
+  /** Phase 2321: response evidence also writes to the same L1 sink; assert the owner event only. */
+  function contextOverflowCalls(auditLog: ReturnType<typeof auditSink>) {
+    return auditLog.write.mock.calls.filter(call => call[0] === 'llm_context_overflow_observed');
+  }
+
   function openaiFramesWithUsage(
     text: string | null,
     finish: string,
@@ -540,8 +545,9 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     expect(err.inputBudget?.inputTokens).toBe(CONTEXT_WINDOW + 44_000);
     expect(err.inputBudget).not.toHaveProperty('measurement');
     expect(err.inputBudget).not.toHaveProperty('tokens');
-    expect(auditLog.write).toHaveBeenCalledTimes(1);
-    const [event, ...details] = auditLog.write.mock.calls[0];
+    const overflowCalls = contextOverflowCalls(auditLog);
+    expect(overflowCalls).toHaveLength(1);
+    const [event, ...details] = overflowCalls[0];
     expect(event).toBe('llm_context_overflow_observed');
     expect(details).toEqual(expect.arrayContaining([
       'provider=test-provider',
@@ -562,8 +568,9 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     const err = await collectChunks(adapter).catch((e) => e);
 
     expect(err).toBeInstanceOf(LLMContextExceededError);
-    expect(auditLog.write).toHaveBeenCalledTimes(1);
-    expect(auditLog.write.mock.calls[0][0]).toBe('llm_context_overflow_observed');
+    const overflowCalls = contextOverflowCalls(auditLog);
+    expect(overflowCalls).toHaveLength(1);
+    expect(overflowCalls[0][0]).toBe('llm_context_overflow_observed');
   });
 
   it('stream toolUse overflow → LLMContextExceededError，audit 保留真实 stopReason', async () => {
@@ -577,8 +584,9 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     const err = await collectChunks(adapter).catch((e) => e);
 
     expect(err).toBeInstanceOf(LLMContextExceededError);
-    expect(auditLog.write).toHaveBeenCalledTimes(1);
-    const [event, ...details] = auditLog.write.mock.calls[0];
+    const overflowCalls = contextOverflowCalls(auditLog);
+    expect(overflowCalls).toHaveLength(1);
+    const [event, ...details] = overflowCalls[0];
     expect(event).toBe('llm_context_overflow_observed');
     expect(details).toContain('stop_reason=toolUse');
   });
@@ -597,7 +605,7 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
       { type: 'tool_use', id: 'call_ok', name: 'search', input: { q: 'x' } },
     ]);
     expect(response.stop_reason).toBe('tool_use');
-    expect(auditLog.write).not.toHaveBeenCalled();
+    expect(contextOverflowCalls(auditLog)).toHaveLength(0);
   });
 
   it('silent 边界：输入 == window 不写 audit', async () => {
@@ -607,7 +615,7 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     const auditLog = auditSink();
     const adapter = createLLMProvider(baseConfig({ auditLog }));
     await adapter.call({ messages: [{ role: 'user', content: 'hi' }] });
-    expect(auditLog.write).not.toHaveBeenCalled();
+    expect(contextOverflowCalls(auditLog)).toHaveLength(0);
   });
 
   it('call length-stop（output=0 + 输入≥99%）→ LLMContextExceededError', async () => {
@@ -620,7 +628,7 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
 
     expect(err).toBeInstanceOf(LLMContextExceededError);
     expect((err as InstanceType<typeof LLMContextExceededError>).status).toBe(0);
-    expect(auditLog.write).not.toHaveBeenCalled();
+    expect(contextOverflowCalls(auditLog)).toHaveLength(0);
   });
 
   it('stream length-stop（output=0 + 输入≥99%）→ LLMContextExceededError（done 未交付）', async () => {
@@ -642,7 +650,7 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
     const response = await adapter.call({ messages: [{ role: 'user', content: 'hi' }] });
 
     expect(response.stop_reason).toBe('max_tokens');
-    expect(auditLog.write).not.toHaveBeenCalled();
+    expect(contextOverflowCalls(auditLog)).toHaveLength(0);
   });
 
   it('length + output=0 + 输入<99% → 不判 context（落 empty response）', async () => {
