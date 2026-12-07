@@ -7,6 +7,9 @@
  * input_measurement/call_attempt_result rows on disk by request ID only.
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import * as fsNative from 'node:fs';
+import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { createLLMOrchestrator } from '../../src/foundation/llm-orchestrator/index.js';
 import { createProviderInputFactory } from '../../src/foundation/llm-provider/provider-factory.js';
 import type { ProviderInput } from '../../src/foundation/llm-provider/provider-connection.js';
@@ -384,6 +387,125 @@ describe('Phase 2321 D — production composition to disk', () => {
     expect(rows.some(row => row.type === 'phase2321_sync_probe')).toBe(true);
     const messages = consoleError.mock.calls.map(call => String(call[0])).join('\n');
     expect(messages).toContain('[AUDIT WARNING] sync failed: type=llm_response_evidence');
+  });
+
+  it('[P2321-H10] sixteen growing partial snapshots precede upstream completion and retain the full 1MiB text', async () => {
+    const deltas = Array.from({ length: 16 }, (_, index) => {
+      const marker = `P2321-H10-CHUNK-${String(index).padStart(2, '0')}:`;
+      return marker + 'x'.repeat(65_536 - Buffer.byteLength(marker));
+    });
+    const fullText = deltas.join('');
+    expect(Buffer.byteLength(fullText)).toBe(1_048_576);
+    const head = [
+      { type: 'response.created', response: { id: 'h10' } },
+      { type: 'response.output_item.added', output_index: 0, item: { ...outputItem(''), content: [], status: 'in_progress' } },
+      { type: 'response.content_part.added', output_index: 0, content_index: 0, item_id: 'msg_1', part: { type: 'output_text', text: '', annotations: [] } },
+    ];
+    const deltaFrames = deltas.map(delta => ({ type: 'response.output_text.delta', output_index: 0, content_index: 0, item_id: 'msg_1', delta }));
+    const tail = [
+      { type: 'response.output_item.done', output_index: 0, item: outputItem(fullText) },
+      { type: 'response.completed', response: { id: 'h10', status: 'completed', output: [outputItem(fullText)], usage: { input_tokens: 11, output_tokens: 7, total_tokens: 18 } } },
+    ];
+    const encodeFrames = (frames: unknown[]): string => frames
+      .map(frame => `event: ${(frame as { type: string }).type}\ndata: ${JSON.stringify(frame)}\n\n`).join('');
+    const prefixWire = encodeFrames([...head, deltaFrames[0]!]);
+    const restWire = encodeFrames([...deltaFrames.slice(1), ...tail]);
+    const sourceWireBytes = Buffer.byteLength(prefixWire) + Buffer.byteLength(restWire);
+    const encoder = new TextEncoder();
+    let releaseRest!: () => void;
+    const restGate = new Promise<void>(resolve => { releaseRest = resolve; });
+    let restReleased = false;
+    let upstreamClosed = false;
+    let enqueuedBytes = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        const prefix = encoder.encode(prefixWire);
+        enqueuedBytes += prefix.byteLength;
+        controller.enqueue(prefix);
+        await restGate;
+        restReleased = true;
+        const rest = encoder.encode(restWire);
+        enqueuedBytes += rest.byteLength;
+        controller.enqueue(rest);
+        upstreamClosed = true;
+        controller.close();
+      },
+    }, { highWaterMark: 0 });
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(stream, {
+      status: 200, headers: { 'content-type': 'text/event-stream' },
+    })));
+    const h = harness(candidate('primary-model', 'https://primary.test/v1'));
+    const startedAt = performance.now();
+    const iterator = h.orchestrator.stream({ messages: [{ role: 'user', content: 'H10' }] });
+    let firstChunkMs = 0;
+    let closed = false;
+    try {
+      const first = await iterator.next();
+      firstChunkMs = performance.now() - startedAt;
+      expect(first.done).toBe(false);
+      expect((first.value as { delta?: string }).delta).toBe(deltas[0]);
+      expect(restReleased).toBe(false);
+      expect(upstreamClosed).toBe(false);
+      expect(enqueuedBytes).toBeLessThan(sourceWireBytes);
+
+      releaseRest();
+      let deliveredText = deltas[0]!;
+      let deliveredDeltaCount = 1;
+      for await (const chunk of iterator) {
+        const value = chunk as { type: string; delta?: string };
+        if (value.type === 'text_delta') {
+          deliveredText += value.delta ?? '';
+          deliveredDeltaCount += 1;
+        }
+      }
+      expect(deliveredDeltaCount).toBe(16);
+      expect(deliveredText).toBe(fullText);
+      await h.orchestrator.close();
+      closed = true;
+      const wallMs = performance.now() - startedAt;
+
+      const rows = await readRows(h.fs);
+      const requestRows = [...l1Requests(rows).values()][0]!;
+      const partialRows = requestRows.filter(row => col(row, 'layer') === 'sdk' && col(row, 'kind') === 'text_delta');
+      expect(partialRows.length).toBeGreaterThan(0);
+      expect(partialRows.length).toBeLessThanOrEqual(16);
+      const partialTexts = partialRows.map(row => {
+        const partial = payloadOf(row).partial as { content: Array<{ text?: string }> };
+        return partial.content.map(block => block.text ?? '').join('');
+      });
+      partialTexts.forEach((text, index) => {
+        expect(Buffer.byteLength(text) % 65_536).toBe(0);
+        if (index > 0) expect(Buffer.byteLength(text)).toBeGreaterThanOrEqual(Buffer.byteLength(partialTexts[index - 1]!));
+      });
+      expect(partialTexts.some((text, index) => index > 0 && Buffer.byteLength(text) > Buffer.byteLength(partialTexts[index - 1]!))).toBe(true);
+      expect(partialTexts[0]).toContain('P2321-H10-CHUNK-00');
+      expect(partialTexts[0]).not.toContain('P2321-H10-CHUNK-01');
+      expect(partialTexts[15]).toBe(fullText);
+      expect(doneText(requestRows)).toBe(fullText);
+      expect(bodyBytes(requestRows)).toEqual(Buffer.from(`${prefixWire}${restWire}`));
+      const close = closeOf(requestRows);
+      const sdkEvents = requestRows.filter(row => col(row, 'layer') === 'sdk').length;
+      const bodyChunks = requestRows.filter(row => col(row, 'kind') === 'body_chunk').length;
+      expect(close.events).toBe(sdkEvents);
+      expect(close.transport).toMatchObject({ chunks: bodyChunks, bytes: sourceWireBytes });
+      const auditBytes = fsNative.statSync(path.join(h.dir, 'audit.tsv')).size;
+      const metrics = {
+        testId: 'P2321-H10', wallMs, firstChunkMs, sourceWireBytes,
+        finalTextBytes: Buffer.byteLength(fullText), auditBytes, sdkEvents, bodyChunks,
+      };
+      expect(wallMs).toBeGreaterThanOrEqual(firstChunkMs);
+      expect(firstChunkMs).toBeGreaterThanOrEqual(0);
+      expect(auditBytes).toBeGreaterThan(0);
+      expect(bodyChunks).toBeGreaterThan(0);
+      const metricsPath = process.env.CHESTNUT2321_METRICS_PATH;
+      if (metricsPath) {
+        fsNative.mkdirSync(path.dirname(metricsPath), { recursive: true });
+        fsNative.writeFileSync(metricsPath, `${JSON.stringify(metrics, null, 2)}\n`);
+      }
+    } finally {
+      releaseRest();
+      if (!closed) await h.orchestrator.close();
+    }
   });
 
   it('R15: a >=1MiB stream is not read before the first delivered chunk and is retained byte-exactly', async () => {
