@@ -115,8 +115,9 @@ const VI_MOCK_FILES = [
   'tests/cli/step-d-ambient-oauth.test.ts',  // phase 1926 Step D: vi.mock readline + llm-connection-check + llm-login + watchdog/ensure
   'tests/cli/start-watchdog-spawn-race.test.ts',  // phase 1282 Step B: vi.mock init/motion/process-manager/contract/claw-topology/readline
   'tests/cli/start.test.ts',
-  // Phase 2319 Step C2: real VersionStore factory spies inject repository-scoped Git barriers.
+  // Phase 2319 Step C2/Q: real VersionStore factory spies inject repository-scoped Git barriers.
   'tests/cli/skill-edit.test.ts',
+  'tests/cli/version-store-recovery-install.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — tests no longer need vi.mock for process-exec isAlive.
   // 'tests/cli/stop-orphan-cleanup-audit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext.
