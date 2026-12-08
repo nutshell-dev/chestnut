@@ -7,7 +7,7 @@
  */
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
-import type { FileSystem } from '../fs/index.js';
+import { FileNotFoundError, type FileSystem } from '../fs/index.js';
 import { formatErr, sha256Hex } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
 import {
@@ -273,6 +273,90 @@ export class GitOperationJournal implements OperationJournal {
     return head;
   }
 
+
+  private workspaceRef(workspaceId: string): string {
+    if (!/^ws-[0-9a-f]{24}$/.test(workspaceId)) {
+      throw error('invalid_argument', 'invalid workspace identity', undefined, undefined, [workspaceId]);
+    }
+    return `refs/version/workspace-records/${workspaceId}`;
+  }
+
+  private async directCommitRef(
+    ref: string, policy: GitDiagnosticPolicy, operationId?: string,
+  ): Promise<string | null> {
+    const raw = await this.git([
+      'for-each-ref', '--count=2',
+      '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)', ref,
+    ], policy, operationId, undefined, true);
+    if (raw === '') {
+      // Empty enumeration must not hide an existing dangling/malformed loose ref.
+      try {
+        await this.options.fs.stat(this.relativeGitPath(...ref.split('/')), { followSymlinks: false });
+      } catch (cause) {
+        if (cause instanceof FileNotFoundError) return null;
+        throw error('observation_failed', 'failed to establish ref absence', operationId, cause, [ref]);
+      }
+      throw error('record_corrupt', 'unresolved loose ref exists', operationId, undefined, [ref]);
+    }
+    const rows = raw.endsWith('\n') ? raw.slice(0, -1).split('\n') : [];
+    const fields = rows.length === 1 ? rows[0].split('\0') : [];
+    if (fields.length !== 4 || fields[0] !== ref || !SHA1_RE.test(fields[1]) ||
+        fields[2] !== 'commit' || fields[3] !== '') {
+      throw error('record_corrupt', 'direct commit ref metadata is invalid', operationId, undefined, [ref, raw]);
+    }
+    return fields[1];
+  }
+
+  /** Caller has already confirmed the operation ref and its immutable objects. */
+  private async ensureWorkspaceLocator(head: OperationHead): Promise<void> {
+    const record = head.record;
+    if (record.kind !== 'begin' || record.state !== 'ready') return;
+    const ref = this.workspaceRef(record.data.workspaceId);
+    const canonical = operationRef(record.operationId);
+    const policy = this.ownedPolicy();
+    if (await this.directCommitRef(canonical, policy, record.operationId) !== head.revision) {
+      throw error('record_corrupt', 'workspace creation operation changed', record.operationId,
+        undefined, [canonical, head.revision]);
+    }
+    const existing = await this.directCommitRef(ref, policy, record.operationId);
+    if (existing !== null && existing !== head.revision) {
+      throw error('record_corrupt', 'workspace locator conflicts with creation operation', record.operationId,
+        undefined, [ref, existing, head.revision]);
+    }
+    let original: GitFailure | VersionStoreError | undefined;
+    if (existing === null) {
+      const stdin = guardedRefTransaction({ ref, next: head.revision, expected: ZERO_SHA },
+        { ref: canonical, expected: head.revision });
+      try {
+        const result = await this.gitExec(['update-ref', '--stdin'], policy, { stdin }, record.operationId);
+        if (!result.ok) original = result;
+      } catch (cause) {
+        if (!this.isUnknownUpdateFailure(cause)) throw cause;
+        original = cause;
+      }
+      if (original !== undefined) {
+        try {
+          if (await this.directCommitRef(canonical, policy, record.operationId) !== head.revision ||
+              await this.directCommitRef(ref, policy, record.operationId) !== head.revision) {
+            throw error('record_corrupt', 'failed locator CAS did not establish the expected association',
+              record.operationId, undefined, [ref, canonical, head.revision]);
+          }
+        } catch (observation) {
+          throw this.reconciliationFailure('workspace locator CAS and reconciliation failed', original,
+            observation, record, undefined, ZERO_SHA, head.revision);
+        }
+      }
+    }
+    // No new objects: the canonical operation was confirmed before locator publication.
+    try {
+      await this.confirmDurability(record.operationId, [], undefined, ref);
+    } catch (observation) {
+      if (original === undefined) throw observation;
+      throw this.reconciliationFailure('locator CAS result and durability confirmation failed', original,
+        observation, record, undefined, ZERO_SHA, head.revision);
+    }
+  }
+
   private relativeGitPath(...segments: string[]): string {
     // realGitDir is the validated local <repository>/.git. Use its physical parent
     // rather than repositoryDir, which may contain a /var -> /private/var symlink.
@@ -284,8 +368,8 @@ export class GitOperationJournal implements OperationJournal {
     operationId: string,
     objectIds: readonly string[],
     fact?: OperationWriteFact,
+    ref = operationRef(operationId),
   ): Promise<void> {
-    const ref = operationRef(operationId);
     const refPath = this.relativeGitPath(...ref.split('/'));
     const gitPath = this.relativeGitPath();
     const objectsPath = this.relativeGitPath('objects');
@@ -398,6 +482,7 @@ export class GitOperationJournal implements OperationJournal {
       throw error('record_corrupt', message, record.operationId, undefined, evidence);
     }
     await this.confirmDurability(record.operationId, [head.revision, tree, blob], effective);
+    await this.ensureWorkspaceLocator(head);
   }
 
   private reconciliationFailure(
@@ -451,6 +536,7 @@ export class GitOperationJournal implements OperationJournal {
     if (observed?.revision === commit) {
       try {
         await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
+        await this.ensureWorkspaceLocator(observed);
       } catch (observation) {
         throw this.reconciliationFailure(
           'failed to confirm the applied operation commit after CAS failure',
@@ -555,6 +641,13 @@ export class GitOperationJournal implements OperationJournal {
     if (expected !== null && !operationInputsMatch(expected.record.input, checked.input)) {
       throw error('invalid_argument', 'operation record update changed its bound input', next.operationId);
     }
+    if (expected?.record.kind === 'begin' && expected.record.state === 'ready') {
+      if (canonicalOperationRecord(expected.record) !== canonicalOperationRecord(checked)) {
+        throw error('invalid_argument', 'ready begin record is immutable', next.operationId);
+      }
+      await this.confirmExisting(expected);
+      return { kind: 'written', head: expected };
+    }
     const blob = await this.gitWrite(
       ['hash-object', '-w', '--stdin'], next.operationId, fact, canonicalOperationRecord(checked),
     );
@@ -588,6 +681,7 @@ export class GitOperationJournal implements OperationJournal {
     if (cas.ok) {
       const head = { revision: commit, record: checked };
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
+      await this.ensureWorkspaceLocator(head);
       return { kind: 'written', head };
     }
     return this.reconcileFailedWrite(expected, next, blob, tree, commit, fact, guard, cas);
