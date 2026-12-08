@@ -143,22 +143,36 @@ function estimatePublicContentTokens(content: unknown): number {
   return total;
 }
 
-function estimatePublicMessageTokens(message: ProviderWireMessage): number {
-  return addTokens(PER_MESSAGE_OVERHEAD_TOKENS, estimatePublicContentTokens(message.content));
+function estimateMessageTokens(msg: ProviderWireMessage): number {
+  let total = PER_MESSAGE_OVERHEAD_TOKENS;
+  total = addTokens(total, estimatePublicContentTokens(msg.content));
+  return total;
 }
 
 /** Estimate messages, retaining four tokens of legacy per-message overhead. */
 export function estimateMessagesTokens(messages: readonly ProviderWireMessage[]): number {
   let total = 0;
-  for (const message of messages) total = addTokens(total, estimatePublicMessageTokens(message));
+  for (const msg of messages) {
+    total += estimateMessageTokens(msg);
+    if (!Number.isSafeInteger(total)) unsupported('token_count_overflow');
+  }
+  return total;
+}
+
+function estimateToolTokens(tool: ToolDefinition): number {
+  let total = 0;
+  for (const source of commonFixedTextSources({ tools: [tool] })) {
+    total = addTokens(total, estimateSourceTokens(source));
+  }
   return total;
 }
 
 /** Estimate tools through the same streaming JSON/text counter as the complete meter. */
 export function estimateToolsTokens(tools: readonly ToolDefinition[]): number {
   let total = 0;
-  for (const source of commonFixedTextSources({ tools })) {
-    total = addTokens(total, estimateSourceTokens(source));
+  for (const tool of tools) {
+    total += estimateToolTokens(tool);
+    if (!Number.isSafeInteger(total)) unsupported('token_count_overflow');
   }
   return total;
 }
