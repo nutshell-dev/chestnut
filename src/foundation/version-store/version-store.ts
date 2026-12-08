@@ -1887,6 +1887,11 @@ metadata-sha256: ${record.metadataSha256}
           failureContext('observe', notApplied(), operationId,
             [`state=planned`, `workspaceId=${record.workspaceId}`, `path=${record.path}`, `revision=${head.revision}`]));
       }
+      const associated = await this.journal.findWorkspace(record.data.workspaceId);
+      if (associated === null || associated.operationId !== operationId) {
+        throw structuredFailure('observation_failed', 'workspace locator publication is incomplete',
+          failureContext('observe', unknownCommit(), operationId, [head.revision, record.data.workspaceId]));
+      }
       return {
         kind: 'workspace', operationId, workspaceId: record.data.workspaceId,
         path: record.data.path, base: asVersionId(record.data.base),

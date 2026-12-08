@@ -1218,31 +1218,54 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     });
   }
 
-  it('J: findWorkspace validates the direct object type before extracting record.json', async () => {
-    await makeStore();
-    const operationId = 'phase2319-j-find-workspace-blob';
-    const head = await seedSaveOperation(repositoryDir(), operationId);
-    installCorruption(repositoryDir(), operationId, head, 'blob');
-    const observed = observedFileSystem(repositoryDir());
-    const reader = makeReader(realExec, observed.fs);
-    const before = treeFact(repositoryDir());
-    await expect(reader.findWorkspace('ws-phase2319-j')).rejects.toMatchObject({ kind: 'record_corrupt' });
-    expectReadUnchanged(before, observed.counts);
-    expect(versionGit(repositoryDir(), 'rev-parse', BACKUP_REF)).toBe(head.revision);
-  });
-
-  it.each([1, 4, 12])('B: findWorkspace reads each of %i immutable records once per fresh query', async count => {
+  it.each(['blob', 'tree', 'tag'] as const)('E: target locator pointing to %s is corrupt and readonly', async kind => {
     const store = await makeStore();
     const base = await store.readPublished();
-    const targetOperation = `phase2324-b-work-${count}`;
-    const workspace = await store.begin({ operationId: targetOperation, base });
-    const revisions = [versionGit(repositoryDir(), 'rev-parse', operationRef(targetOperation))];
-    for (let index = 1; index < count; index++) {
-      const operationId = `phase2324-b-work-${count}-${index}`;
-      const head = index % 3 === 0
-        ? (await seedPublishOperation(repositoryDir(), operationId, base)).prepared
-        : await seedSaveOperation(repositoryDir(), operationId);
-      revisions.push(head.revision);
+    const operationId = `phase2329-target-${kind}`;
+    const workspace = await store.begin({ operationId, base });
+    const canonical = operationRef(operationId);
+    const original = versionGit(repositoryDir(), 'rev-parse', canonical);
+    const targetRef = workspaceLocator(workspace.id);
+    const replacement = kind === 'blob'
+      ? gitInput(repositoryDir(), 'not a commit\n', 'hash-object', '-w', '--stdin')
+      : kind === 'tree'
+        ? versionGit(repositoryDir(), 'rev-parse', `${original}^{tree}`)
+        : (() => {
+            versionGit(repositoryDir(), 'tag', '-a', `phase2329-target-${kind}`, original, '-m', kind);
+            return versionGit(repositoryDir(), 'rev-parse', `refs/tags/phase2329-target-${kind}`);
+          })();
+    versionGit(repositoryDir(), 'update-ref', targetRef, replacement);
+    const observed = observedFileSystem(repositoryDir());
+    const before = treeFact(repositoryDir());
+    await expect(makeReader(realExec, observed.fs).findWorkspace(workspace.id)).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'direct commit ref metadata is invalid',
+    });
+    expectReadUnchanged(before, observed.counts);
+    expect(versionGit(repositoryDir(), 'rev-parse', canonical)).toBe(original);
+  });
+
+  it.each([0, 1, 4, 12])('E: %i unrelated records keep target lookup at four Git calls', async count => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const targets: Array<{ id: string; operationId: string; revision: string }> = [];
+    if (count > 0) {
+      const operationId = `phase2329-e-first-${count}`;
+      const workspace = await store.begin({ operationId, base });
+      targets.push({
+        id: workspace.id, operationId,
+        revision: versionGit(repositoryDir(), 'rev-parse', operationRef(operationId)),
+      });
+    }
+    for (let index = 2; index < count; index++) {
+      await seedSaveOperation(repositoryDir(), `phase2329-e-unrelated-${count}-${index}`);
+    }
+    if (count > 1) {
+      const operationId = `phase2329-e-last-${count}`;
+      const workspace = await store.begin({ operationId, base });
+      targets.push({
+        id: workspace.id, operationId,
+        revision: versionGit(repositoryDir(), 'rev-parse', operationRef(operationId)),
+      });
     }
     const commands: string[][] = [];
     const exec: Exec = async (file, args, options) => {
@@ -1250,72 +1273,105 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
       return realExec(file, args, options);
     };
     const reader = makeReader(exec);
-
-    for (const workspaceId of [workspace.id, 'phase2324-b-absent']) {
+    for (const target of targets) {
       commands.length = 0;
-      if (workspaceId === workspace.id) {
-        await expect(reader.findWorkspace(workspaceId)).resolves.toMatchObject({ workspaceId });
-      } else {
-        await expect(reader.findWorkspace(workspaceId)).resolves.toBeNull();
-      }
-      expect(commands).toHaveLength(1 + 3 * count);
-      expect(commands.filter(args => args.includes('for-each-ref'))).toHaveLength(1);
-      expect(commands.filter(args => args.includes('ls-tree'))).toHaveLength(count);
-      const types = commands.filter(args => args.includes('cat-file') && args.includes('-t'));
-      const blobs = commands.filter(args => args.includes('cat-file') && args.includes('blob'));
-      expect(types).toHaveLength(count);
-      expect(blobs).toHaveLength(count);
-      for (const revision of revisions) {
-        expect(types.filter(args => args.at(-1) === revision)).toHaveLength(1);
-        expect(blobs.filter(args => args.at(-1) === `${revision}:record.json`)).toHaveLength(1);
-      }
+      await expect(reader.findWorkspace(target.id)).resolves.toMatchObject({
+        workspaceId: target.id, operationId: target.operationId,
+      });
+      expect(commands).toHaveLength(4);
+      expect(commands.filter(args => args.includes('for-each-ref')).map(args => args.at(-1))).toEqual([
+        workspaceLocator(target.id), operationRef(target.operationId),
+      ]);
+      expect(commands.filter(args => args.includes('ls-tree'))).toHaveLength(1);
+      expect(commands.filter(args => args.includes('cat-file') && args.includes('blob') &&
+        args.at(-1) === `${target.revision}:record.json`)).toHaveLength(1);
+      expect(commands.filter(args => args.includes('cat-file') && args.includes('-t'))).toHaveLength(0);
+      expect(commands.some(args => args.includes('refs/version/operations/'))).toBe(false);
     }
+    commands.length = 0;
+    const absent = `ws-${'a'.repeat(24)}`;
+    await expect(reader.findWorkspace(absent)).resolves.toBeNull();
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toContain('for-each-ref');
+    expect(commands[0]).toContain('--count=2');
+    expect(commands[0]?.at(-1)).toBe(workspaceLocator(absent));
   });
 
-  it('B: duplicate refs to one ready begin still fail after a single immutable read', async () => {
+  it('E: a noncanonical alias does not become another workspace creator', async () => {
     const store = await makeStore();
     const base = await store.readPublished();
-    const operationId = 'phase2324-b-duplicate-ref';
+    const operationId = 'phase2329-e-duplicate-ref';
     const workspace = await store.begin({ operationId, base });
     const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
-    versionGit(repositoryDir(), 'update-ref', `refs/version/operations/${'f'.repeat(64)}`, revision);
+    const alias = `refs/version/operations/${'f'.repeat(64)}`;
+    versionGit(repositoryDir(), 'update-ref', alias, revision);
     const commands: string[][] = [];
     const exec: Exec = async (file, args, options) => {
       commands.push([...args]);
       return realExec(file, args, options);
     };
-
-    await expect(makeReader(exec).findWorkspace(workspace.id)).rejects.toMatchObject({
-      kind: 'record_corrupt', message: 'multiple ready begin records name the same workspace',
+    await expect(makeReader(exec).findWorkspace(workspace.id)).resolves.toMatchObject({
+      workspaceId: workspace.id, operationId,
     });
     expect(commands).toHaveLength(4);
-    expect(commands.filter(args => args.includes('cat-file') && args.includes('-t') && args.at(-1) === revision))
-      .toHaveLength(1);
-    expect(commands.filter(args => args.includes('cat-file') && args.includes('blob') &&
-      args.at(-1) === `${revision}:record.json`)).toHaveLength(1);
+    expect(versionGit(repositoryDir(), 'rev-parse', alias)).toBe(revision);
   });
 
-  it('B: a corrupt record after the matching ready begin still fails the whole query', async () => {
+  it('E: a displaced canonical creation ref fails the target binding', async () => {
     const store = await makeStore();
     const base = await store.readPublished();
-    const operationId = 'phase2324-b-late-corruption-target';
+    const operationId = 'phase2329-e-canonical-mismatch';
     const workspace = await store.begin({ operationId, base });
-    const badOperation = 'phase2324-b-late-corruption-record';
+    const other = await store.begin({ operationId: 'phase2329-e-canonical-other', base });
+    const otherRevision = versionGit(repositoryDir(), 'rev-parse', operationRef('phase2329-e-canonical-other'));
+    versionGit(repositoryDir(), 'update-ref', operationRef(operationId), otherRevision);
+    await expect(makeReader().findWorkspace(workspace.id)).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'workspace locator and canonical creation record disagree',
+    });
+    expect(versionGit(repositoryDir(), 'rev-parse', workspaceLocator(other.id))).toBe(otherRevision);
+  });
+
+  it('E: unrelated corrupt records remain present but are never read by target lookup', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2329-e-late-corruption-target';
+    const workspace = await store.begin({ operationId, base });
+    const badOperation = 'phase2329-e-late-corruption-record';
     const head = await seedSaveOperation(repositoryDir(), badOperation);
     installCorruption(repositoryDir(), badOperation, head, 'bad-json');
     const corrupt = versionGit(repositoryDir(), 'rev-parse', operationRef(badOperation));
     const lateRef = `refs/version/operations/${'f'.repeat(64)}`;
     versionGit(repositoryDir(), 'update-ref', lateRef, corrupt);
     versionGit(repositoryDir(), 'update-ref', '-d', operationRef(badOperation));
-
-    await expect(makeReader().findWorkspace(workspace.id)).rejects.toMatchObject({
-      kind: 'record_corrupt', message: 'operation record.json is not valid JSON',
+    const commands: string[][] = [];
+    const exec: Exec = async (file, args, options) => {
+      commands.push([...args]);
+      return realExec(file, args, options);
+    };
+    await expect(makeReader(exec).findWorkspace(workspace.id)).resolves.toMatchObject({
+      workspaceId: workspace.id, operationId,
     });
+    expect(commands).toHaveLength(4);
+    expect(commands.some(args => args.includes(corrupt) || args.includes(`${corrupt}:record.json`))).toBe(false);
     expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).not.toBe(corrupt);
     expect(versionGit(repositoryDir(), 'rev-parse', lateRef)).toBe(corrupt);
   });
 
-  it('B: the same reader enumerates and returns a record added after its previous query', async () => {
+  it.each(['bad-json', 'multi-file', 'wrong-mode', 'wrong-operation-id'] as const)(
+    'E: target record corruption %s is still rejected', async corruption => {
+      const store = await makeStore();
+      const base = await store.readPublished();
+      const operationId = `phase2329-e-target-${corruption}`;
+      const workspace = await store.begin({ operationId, base });
+      const head = await readOperationFact(repositoryDir(), operationId);
+      installCorruption(repositoryDir(), operationId, head, corruption);
+      const damaged = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+      versionGit(repositoryDir(), 'update-ref', workspaceLocator(workspace.id), damaged);
+      await expect(makeReader().findWorkspace(workspace.id)).rejects.toMatchObject({ kind: 'record_corrupt' });
+    },
+  );
+
+  it('E: the same reader returns a record added after its previous absence', async () => {
     const store = await makeStore();
     const base = await store.readPublished();
     const operationId = 'phase2324-b-fresh-ref';
@@ -1327,6 +1383,56 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     await expect(reader.findWorkspace(workspaceId)).resolves.toMatchObject({
       operationId, workspaceId: workspace.id, base,
     });
+  });
+
+  it.each(['symbolic-valid', 'symbolic-dangling'] as const)('E: target %s ref is corrupt and readonly', async kind => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: `phase2329-e-${kind}`, base });
+    const targetRef = workspaceLocator(workspace.id);
+    if (kind === 'symbolic-valid') {
+      versionGit(repositoryDir(), 'update-ref', BACKUP_REF,
+        versionGit(repositoryDir(), 'rev-parse', operationRef(`phase2329-e-${kind}`)));
+    }
+    versionGit(repositoryDir(), 'symbolic-ref', targetRef, kind === 'symbolic-valid'
+      ? BACKUP_REF : 'refs/version/operation-journal-test/missing');
+    const observed = observedFileSystem(repositoryDir());
+    const before = treeFact(repositoryDir());
+    await expect(makeReader(realExec, observed.fs).findWorkspace(workspace.id))
+      .rejects.toMatchObject({ kind: 'record_corrupt' });
+    expectReadUnchanged(before, observed.counts);
+  });
+
+  it('E: a child ref below the exact locator is corruption', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: 'phase2329-e-child-ref', base });
+    const targetRef = workspaceLocator(workspace.id);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef('phase2329-e-child-ref'));
+    versionGit(repositoryDir(), 'pack-refs', '--all');
+    fsSync.rmSync(path.join(repositoryDir(), '.git', ...targetRef.split('/')), { force: true });
+    const child = path.join(repositoryDir(), '.git', ...targetRef.split('/'), 'child');
+    fsSync.mkdirSync(path.dirname(child), { recursive: true });
+    fsSync.writeFileSync(child, `${revision}\n`);
+    await expect(makeReader().findWorkspace(workspace.id)).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'direct commit ref metadata is invalid',
+    });
+  });
+
+  it('E: a dangling OS locator is corruption, never an unknown workspace', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: 'phase2329-dangling', base });
+    const ref = workspaceLocator(workspace.id);
+    versionGit(repositoryDir(), 'update-ref', '-d', ref);
+    const absolute = path.join(repositoryDir(), '.git', ref);
+    fsSync.mkdirSync(path.dirname(absolute), { recursive: true });
+    fsSync.symlinkSync('absent-ref-target', absolute);
+    const observed = observedFileSystem(repositoryDir());
+    const before = treeFact(repositoryDir());
+    await expect(makeReader(realExec, observed.fs).findWorkspace(workspace.id))
+      .rejects.toMatchObject({ kind: 'record_corrupt' });
+    expectReadUnchanged(before, observed.counts);
   });
 
   const faults = [

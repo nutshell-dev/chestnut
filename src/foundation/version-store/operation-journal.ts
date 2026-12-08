@@ -221,6 +221,12 @@ export class GitOperationJournal implements OperationJournal {
     }
     const type = await this.git(['cat-file', '-t', revision], policy, operationId);
     if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit', operationId);
+    return this.readCommitRevision(revision, operationId, policy);
+  }
+
+  private async readCommitRevision(
+    revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
+  ): Promise<OperationHead> {
     const listing = await this.git(['ls-tree', '-z', revision], policy, operationId, undefined, true);
     const entries = listing.split('\0').filter(value => value.length > 0);
     if (entries.length !== 1 || !/^100644 blob [0-9a-f]{40}\trecord\.json$/.test(entries[0])) {
@@ -789,33 +795,22 @@ export class GitOperationJournal implements OperationJournal {
   private async findWorkspaceWithPolicy(
     workspaceId: string, policy: GitDiagnosticPolicy,
   ): Promise<WorkspaceRecord | null> {
-    const refs = await this.gitExec(
-      ['for-each-ref', '--format=%(refname) %(objectname)', OPERATION_REF_PREFIX], policy,
-    );
-    if (!refs.ok) {
-      throw error('observation_failed', 'failed to list operation journal refs', undefined, refs.cause, gitEvidence(refs));
+    // Non-generated opaque strings cannot name a workspace; never place them in argv.
+    if (!/^ws-[0-9a-f]{24}$/.test(workspaceId)) return null;
+    const ref = this.workspaceRef(workspaceId);
+    const revision = await this.directCommitRef(ref, policy);
+    if (revision === null) return null;
+    const head = await this.readCommitRevision(revision, undefined, policy);
+    const record = head.record;
+    if (record.kind !== 'begin' || record.state !== 'ready' || record.data.workspaceId !== workspaceId) {
+      throw error('record_corrupt', 'workspace locator does not name its ready creation record',
+        record.operationId, undefined, [ref, revision]);
     }
-    const occurrences = new Map<string, number>();
-    for (const item of refs.stdout.split('\n')) {
-      if (item.length === 0) continue;
-      const match = item.match(/^refs\/version\/operations\/[0-9a-f]{64} ([0-9a-f]{40})$/);
-      if (match === null) {
-        throw error('record_corrupt', 'malformed operation ref listing', undefined, undefined, [item]);
-      }
-      const revision = match[1];
-      occurrences.set(revision, (occurrences.get(revision) ?? 0) + 1);
+    if (await this.directCommitRef(operationRef(record.operationId), policy, record.operationId) !== revision) {
+      throw error('record_corrupt', 'workspace locator and canonical creation record disagree',
+        record.operationId, undefined, [ref, revision, operationRef(record.operationId)]);
     }
-    let found: WorkspaceRecord | null = null;
-    for (const [revision, count] of occurrences) {
-      const head = await this.readRevision(revision, undefined, policy);
-      const record = head.record;
-      if (record.kind !== 'begin' || record.state !== 'ready' || record.data.workspaceId !== workspaceId) continue;
-      if (found !== null || count > 1) {
-        throw error('record_corrupt', 'multiple ready begin records name the same workspace', workspaceId);
-      }
-      found = record.data;
-    }
-    return found;
+    return record.data;
   }
 
   async findWorkspace(workspaceId: string): Promise<WorkspaceRecord | null> {
