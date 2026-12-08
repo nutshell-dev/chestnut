@@ -549,6 +549,17 @@ describe('Phase 2321 B — real SDK response evidence on disk', () => {
     const iterator = provider.stream({ messages: [{ role: 'user', content: 'hi' }] });
     const first = await iterator.next();
     expect(first).toEqual({ done: false, value: { type: 'text_delta', delta: `G06 ${protocol}` } });
+    if (process.env.CHESTNUT2321_REVERSE_G3_CONTROLLED_STOP === '1') {
+      // Reverse-only deadlock guard: with production abort removed, end the
+      // source on a deterministic macrotask so the original abort assertion is
+      // reached instead of the test timing out inside iterator.return().
+      setImmediate(() => {
+        if (aborted) return;
+        sourceErrors += 1;
+        sourceController.error(new DOMException('G3 controlled source stop', 'AbortError'));
+        abortObserved();
+      });
+    }
     await iterator.return?.(undefined);
     await abortBarrier;
 
