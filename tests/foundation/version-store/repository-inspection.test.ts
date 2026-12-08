@@ -9,7 +9,6 @@ import {
   inspectVersionRepository,
   VersionStoreError,
 } from '../../../src/foundation/version-store/index.js';
-import { parseObservedConfig } from '../../../src/foundation/version-store/config-observation.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
 import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -300,7 +299,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     };
     const gate = deterministicGate();
     const injected = injectGitFaultOnce(
-      args => args.includes('config') && args.includes('--get-regexp'), gate, { cause },
+      args => args.includes('config') && args.includes('--get') && args.includes('chestnut.versionstore'), gate, { cause },
     );
     const before = treeFact(repositoryDir);
 
@@ -345,7 +344,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
       cause.stdout = `stdout:${diagnostic}`;
       const gate = deterministicGate();
       const injected = injectGitFaultOnce(args => {
-        if (pathUnderTest === 'config') return args.includes('config') && args.includes('--get-regexp');
+        if (pathUnderTest === 'config') return args.includes('config') && args.includes('--get') && args.includes('chestnut.versionstore');
         if (pathUnderTest === 'published') {
           return args.includes('rev-parse') && args.includes('refs/version/published');
         }
@@ -378,55 +377,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     },
   );
 
-  it('C: eight real Git config shapes match the five original single-key reads', async () => {
-    const configs = {
-      absent: '[core]\n repositoryformatversion=0\n',
-      normal: '[user]\n name = chestnut\n email = chestnut@local\n[chestnut]\n versionstore=1\n[core]\n fsync=all\n fsyncMethod=fsync\n',
-      empty: '[user]\n name =\n email\n',
-      duplicate: '[user]\n name=first\n name=last\n',
-      case: '[USER]\n NaMe=UPPER\n[core]\n FSYNCMETHOD=fsync\n',
-      multiline: '[user]\n name=" 中文\\n末尾 \\t "\n',
-      include: '[include]\n path = ../included\n[user]\n name=local\n',
-      malformed: '[user\n name=bad\n',
-    };
-    const keys = ['user.name', 'user.email', 'chestnut.versionstore', 'core.fsync', 'core.fsyncmethod'] as const;
-    const run = (cwd: string, args: string[]) => spawnSync('git', args, {
-      cwd, env: GIT_ENV, encoding: 'utf8',
-    });
-    for (const [name, config] of Object.entries(configs)) {
-      const dir = path.join(tmpDir, `config-${name}`);
-      fsSync.mkdirSync(dir, { recursive: true });
-      git(dir, 'init', '--quiet');
-      fsSync.writeFileSync(path.join(dir, '.git', 'config'), config);
-      fsSync.writeFileSync(path.join(tmpDir, 'included'), '[user]\n email=included@example\n name=included\n');
-      const singles = keys.map(key => run(dir, ['config', '--local', '--get', key]));
-      const expected: Record<string, string> = {};
-      singles.forEach((result, index) => {
-        if (result.status === 0) {
-          const key = keys[index] === 'core.fsyncmethod' ? 'core.fsyncMethod' : keys[index];
-          expected[key] = result.stdout.trim();
-        }
-      });
-      const batch = run(dir, [
-        'config', '--local', '--null', '--get-regexp',
-        '^(user\\.(name|email)|chestnut\\.versionstore|core\\.(fsync|fsyncmethod))$',
-      ]);
-      if (batch.status === 0) {
-        expect(parseObservedConfig(batch.stdout), name).toEqual(expected);
-      } else if (batch.status === 1) {
-        expect(name).toBe('absent');
-        expect(batch.stdout).toBe('');
-        expect(batch.stderr).toBe('');
-        expect(expected).toEqual({});
-      } else {
-        expect(name).toBe('malformed');
-        expect(expected).toEqual({});
-        expect(singles.every(result => result.status !== 0)).toBe(true);
-      }
-    }
-  });
-
-  it('C: inspect and the subsequent open each make exactly one framed config query', async () => {
+  it('D: inspect and subsequent open each read only the ownership marker', async () => {
     await makeReady();
     const configCalls: string[][] = [];
     const execute: typeof realExec = async (file, args, options) => {
@@ -444,26 +395,12 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
 
     expect(configCalls).toHaveLength(2);
     for (const args of configCalls) {
-      expect(args).toContain('--get-regexp');
-      expect(args).toContain('--null');
-      expect(args).not.toContain('--get');
+      expect(args).toContain('--get');
+      expect(args).toContain('chestnut.versionstore');
+      expect(args).not.toContain('--get-regexp');
     }
     expect(treeFact(repositoryDir)).toBe(before);
   });
-
-  it.each(['missing-delimiter', 'unknown-key', 'empty-frame'] as const)(
-    'C: malformed framed config %s is observation_failed with original evidence',
-    variant => {
-      const raw = variant === 'missing-delimiter'
-        ? 'user.name\nchestnut'
-        : variant === 'unknown-key' ? 'other.key\nvalue\0' : '\0';
-      const evidence = variant === 'missing-delimiter' ? raw : variant === 'unknown-key' ? 'other.key\nvalue' : '';
-      expect(() => parseObservedConfig(raw)).toThrowError(expect.objectContaining({
-        kind: 'observation_failed',
-        context: expect.objectContaining({ stage: 'observe', evidence: [evidence], commit: { kind: 'unknown' } }),
-      }));
-    },
-  );
 
   it.each(['signal', 'max-buffer', 'whitespace-exit1'] as const)(
     'C: config %s is never treated as an absent key set',
@@ -481,7 +418,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
             });
       const gate = deterministicGate();
       const injected = injectGitFaultOnce(
-        args => args.includes('config') && args.includes('--get-regexp'), gate, { cause },
+        args => args.includes('config') && args.includes('--get') && args.includes('chestnut.versionstore'), gate, { cause },
       );
       vi.spyOn(processExec, 'exec').mockImplementation(injected.execute);
       const before = treeFact(repositoryDir);
@@ -514,5 +451,83 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     expectRawSignalFailure(error, failure);
     expect(injected.hits()).toBe(1);
     expect(treeFact(repositoryDir)).toBe(before);
+  });
+  it.each([
+    ['user.name', 'other-user'], ['user.email', 'other@example.invalid'],
+    ['core.fsync', 'none'], ['core.fsyncMethod', 'writeout-only'],
+  ])('D: stored %s is a preference, not a ready admission gate', async (key, value) => {
+    await makeReady();
+    git(repositoryDir, 'config', '--local', key, value);
+    const before = treeFact(repositoryDir);
+    await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() })).resolves.toMatchObject({ kind: 'ready' });
+    await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(), audit: makeAudit().audit, openMode: 'existing' }, realExec)).resolves.toBeDefined();
+    expect(treeFact(repositoryDir)).toBe(before);
+    git(repositoryDir, 'config', '--local', '--unset', key);
+    const missing = treeFact(repositoryDir);
+    await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() })).resolves.toMatchObject({ kind: 'ready' });
+    await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(), audit: makeAudit().audit, openMode: 'existing' }, realExec)).resolves.toBeDefined();
+    expect(treeFact(repositoryDir)).toBe(missing);
+  });
+
+  it.each(['duplicates', 'large-superseded-value'] as const)(
+    'D: %s does not expand repository observation output', async variant => {
+      await makeReady();
+      const config = path.join(repositoryDir, '.git', 'config');
+      fsSync.appendFileSync(config, variant === 'duplicates'
+        ? '\n[user]\n' + ' name=chestnut\n'.repeat(60_000)
+        : '\n[user]\n name=' + 'x'.repeat(1_100_000) + '\n name=chestnut\n');
+      const before = treeFact(repositoryDir);
+      await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() })).resolves.toMatchObject({ kind: 'ready' });
+      await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+        fs: repoFs(), audit: makeAudit().audit, openMode: 'existing' }, realExec)).resolves.toBeDefined();
+      expect(treeFact(repositoryDir)).toBe(before);
+    },
+  );
+
+  it.each([
+    ['absent', '', false],
+    ['valid', '[chestnut]\n versionstore=1918\n', true],
+    ['duplicate', '[chestnut]\n versionstore=old\n versionstore=1918\n', true],
+    ['empty', '[chestnut]\n versionstore=\n', false],
+    ['valueless', '[chestnut]\n versionstore\n', false],
+    ['case', '[CHESTNUT]\n VersionStore=1918\n', true],
+    ['multiline', '[chestnut]\n versionstore="1918\\nother"\n', false],
+    ['include', '[include]\n path=../../included-marker\n', false],
+  ] as const)('D: legacy marker %s retains local last-value semantics', async (_name, extra, accepted) => {
+    await makeReady();
+    fsSync.unlinkSync(path.join(repositoryDir, DESCRIPTOR));
+    git(repositoryDir, 'config', '--local', '--unset-all', 'chestnut.versionstore');
+    fsSync.writeFileSync(path.join(tmpDir, 'included-marker'), '[chestnut]\n versionstore=1918\n');
+    fsSync.appendFileSync(path.join(repositoryDir, '.git', 'config'), '\n' + extra);
+    const oracle = spawnSync('git', ['--git-dir', path.join(repositoryDir, '.git'),
+      'config', '--local', '--get', 'chestnut.versionstore'], { cwd: repositoryDir, env: GIT_ENV, encoding: 'utf8' });
+    expect(oracle.status === 0 && oracle.stdout.trim() === '1918').toBe(accepted);
+    const before = treeFact(repositoryDir);
+    const calls: string[][] = [];
+    vi.spyOn(processExec, 'exec').mockImplementation(async (file, args, options) => {
+      calls.push([...args]); return realExec(file, args, options);
+    });
+    const result = await inspectVersionRepository({ repositoryDir, fs: repoFs() });
+    expect(result.kind).toBe(accepted ? 'incomplete' : 'incompatible');
+    if (accepted) expect(result).toMatchObject({ evidence: ['legacy-adoption-required'] });
+    expect(calls.filter(args => args.includes('config'))).toHaveLength(1);
+    expect(treeFact(repositoryDir)).toBe(before);
+  });
+
+  it('D: malformed Git config remains an observed failure with zero writes', async () => {
+    await makeReady();
+    fsSync.appendFileSync(path.join(repositoryDir, '.git', 'config'), '\n[broken\n');
+    const before = treeFact(repositoryDir);
+    const error = await inspectVersionRepository({ repositoryDir, fs: repoFs() }).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({ kind: 'observation_failed' });
+    expect(nestedCauses(error).some(cause => cause instanceof processExec.ProcessExecError)).toBe(true);
+    for (const openMode of ['existing', 'create-if-absent'] as const) {
+      await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+        fs: repoFs(), audit: makeAudit().audit, openMode }, realExec)).rejects.toBeInstanceOf(VersionStoreError);
+      expect(treeFact(repositoryDir)).toBe(before);
+    }
   });
 });

@@ -128,7 +128,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
   for (const openMode of ['existing', 'create-if-absent'] as const) {
     for (const fault of [
       'missing-backend', 'missing-published', 'published-is-blob', 'wrong-HEAD',
-      'broken-config', 'git-EIO', 'git-signal',
+      'git-EIO', 'git-signal',
     ] as const) {
       it(`ready ${fault} is rejected with zero writes in ${openMode} mode`, async () => {
         fsSync.mkdirSync(repositoryDir, { recursive: true });
@@ -155,9 +155,6 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
           }
           case 'wrong-HEAD':
             git(repositoryDir, 'symbolic-ref', 'HEAD', 'refs/heads/not-published');
-            break;
-          case 'broken-config':
-            git(repositoryDir, 'config', 'user.name', 'corrupted-user');
             break;
           case 'git-EIO':
           case 'git-signal':

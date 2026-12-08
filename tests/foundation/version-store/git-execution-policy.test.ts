@@ -140,4 +140,19 @@ describe('Phase 2325 Git execution policy', () => {
     expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
     expectAllCommitIdentities();
   });
+  it('D: format-1 upgrade does not require or rewrite four stored preferences', async () => {
+    const store = await createGitVersionStore({ ...options(), openMode: 'create-if-absent' }, realExec);
+    const saved = await publishOne(store, 'preferences');
+    convertOperationsToLegacyFixture(repositoryDir);
+    for (const [key, value] of [['user.name', 'other'], ['user.email', 'other@example.invalid'],
+      ['core.fsync', 'none'], ['core.fsyncMethod', 'writeout-only']]) {
+      versionGit(repositoryDir, 'config', '--local', key, value);
+    }
+    const config = fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'));
+    const reopened = await createGitVersionStore({ ...options(), openMode: 'existing' }, realExec);
+    expect(await reopened.readPublished()).toBe(saved.result.kind === 'published' ? saved.result.version : undefined);
+    expect(await reopened.inspectOperation('preferences-save')).toMatchObject({ kind: 'save', status: 'completed' });
+    expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
+    expectAllCommitIdentities();
+  });
 });
