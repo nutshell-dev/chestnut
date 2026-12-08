@@ -455,6 +455,90 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     return { intent, payload };
   }
 
+  it.each(['complete', 'corrupt'] as const)(
+    'F COV1 fixed-version %s snapshot needs no version resources',
+    async (snapshotState) => {
+      tmpDir = await createTrackedTempDir(`skill-install-f-fixed-${snapshotState}-`);
+      const p = paths();
+      const v1 = await publishPool('a', 'v1');
+      fs.mkdirSync(p.bobSkills, { recursive: true });
+      const snapshotName = '.skill-srcsnap-myskill-fixed-complete';
+      const snapshot = path.join(p.bobSkills, snapshotName);
+      await (await poolVersions()).exportSkillVersion({
+        name: 'myskill', version: v1, destination: snapshot,
+      });
+      const originalManifest = manifestOf(snapshot);
+      expect(originalManifest.map((file) => file.path)).toEqual(['run.sh', 'SKILL.md']);
+      const intent = {
+        ...legacyIntent(originalManifest, snapshotName),
+        schema_version: 3,
+        id: 'install-fixed-snapshot',
+        sourceVersion: v1,
+      };
+      writeClaim(p.bobClaim, intent);
+      if (snapshotState === 'corrupt') {
+        fs.writeFileSync(path.join(snapshot, 'run.sh'), 'echo corrupted\n');
+      }
+      const factorySpy = vi.spyOn(versionService, 'createSkillVersions')
+        .mockRejectedValue(new Error('version resources must not be initialized'));
+      const audit = makeAudit();
+      const installations = makeInstallations(defaultFactory, audit.audit);
+
+      if (snapshotState === 'corrupt') {
+        const failure = await installations.installPublished({
+          name: 'myskill', targetSkillsDirectory: p.bobSkills,
+        }).then(() => undefined, (error: unknown) => error);
+        expect(failure).toBeInstanceOf(SkillInstallationError);
+        const typed = failure as SkillInstallationError;
+        expect(typed.kind).toBe('conflict');
+        expect(typed.details.operationId).toBe(intent.id);
+        expect(typed.details.sourceVersion).toBe(v1);
+        expect(typed.details.evidence).toEqual(expect.arrayContaining([snapshot, path.basename(p.bobClaim)]));
+        expect(factorySpy).not.toHaveBeenCalled();
+        const retained = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+        expect(retained).toMatchObject({
+          id: intent.id, source: intent.source, sourceVersion: v1,
+          manifest: originalManifest, sourceSnapshot: snapshotName,
+          targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+        });
+        expect(fs.readFileSync(path.join(snapshot, 'SKILL.md'), 'utf-8'))
+          .toBe(SKILL_MD('myskill', 'desc v1', '# myskill v1\n'));
+        expect(fs.readFileSync(path.join(snapshot, 'run.sh'), 'utf-8')).toBe('echo corrupted\n');
+        expect(fs.existsSync(p.bobTarget)).toBe(false);
+        expect(audit.events.some(([event]) => event === 'skill_install_completed')).toBe(false);
+        expect(audit.events.some(([event, ...cols]) =>
+          event === 'skill_install_failed' && cols.includes(`operation_id=${intent.id}`))).toBe(true);
+        return;
+      }
+
+      const result = await installations.installPublished({
+        name: 'myskill', targetSkillsDirectory: p.bobSkills,
+      });
+      const expectedTargets = [{ kind: 'directory', directory: p.bobTarget, state: 'published' }];
+      expect(factorySpy).not.toHaveBeenCalled();
+      expect(result.operationId).toBe(intent.id);
+      expect(result.sourceVersion).toBe(v1);
+      expect(result.resumed).toBe(true);
+      expect(result.targets).toEqual(expectedTargets);
+      expect(result.diagnostics).toEqual([]);
+      expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8'))
+        .toBe(SKILL_MD('myskill', 'desc v1', '# myskill v1\n'));
+      expect(fs.readFileSync(path.join(p.bobTarget, 'run.sh'), 'utf-8')).toBe('echo v1\n');
+      expect(fs.existsSync(p.bobClaim)).toBe(false);
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+      const completed = audit.events.filter(([event, ...cols]) =>
+        event === 'skill_install_completed' && cols.includes(`operation_id=${intent.id}`));
+      expect(completed).toHaveLength(1);
+      const payloadColumn = completed[0].find((col) =>
+        typeof col === 'string' && col.startsWith('payload='));
+      expect(payloadColumn).toBeDefined();
+      expect(JSON.parse(String(payloadColumn).slice('payload='.length))).toMatchObject({
+        operation_id: intent.id, source_version: v1, targets: expectedTargets,
+      });
+    },
+  );
+
   it('H01 all-published recovery performs zero version resource creation', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h01-');
     const p = paths();
