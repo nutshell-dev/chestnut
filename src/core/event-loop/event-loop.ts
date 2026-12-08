@@ -436,6 +436,26 @@ export class EventLoop {
   }
 
 
+  private async _blockInputMeasurement(
+    error: ContextInputMeasurementError,
+    requestFingerprint: string,
+  ): Promise<void> {
+    await this._enterLlmRequestBlocked({
+      version: 2,
+      reason: 'recovery_required',
+      requestFingerprint,
+      detail: `context input measurement unavailable: ${error.reason}`,
+      blockedAt: new Date().toISOString(),
+    });
+    this._emitStreamEvent({
+      ts: Date.now(),
+      type: STREAM_EVENT_NAMES.CONTEXT_TRIM_BLOCKED,
+      reason: 'recovery_required',
+      detail: error.reason,
+    });
+    this._resetContextTrimRetryState();
+  }
+
   /**
    * Phase 1153 Step D: route reactive trim outcome with bounded retry.
    * - If retry budget already exhausted, block the current failed request before another trim.
@@ -473,20 +493,7 @@ export class EventLoop {
       outcome = await this.runtime.reactiveTrim(error);
     } catch (trimError) {
       if (!(trimError instanceof ContextInputMeasurementError)) throw trimError;
-      await this._enterLlmRequestBlocked({
-        version: 2,
-        reason: 'recovery_required',
-        requestFingerprint: failedRequestFingerprint,
-        detail: `context input measurement unavailable: ${trimError.reason}`,
-        blockedAt: new Date().toISOString(),
-      });
-      this._emitStreamEvent({
-        ts: Date.now(),
-        type: STREAM_EVENT_NAMES.CONTEXT_TRIM_BLOCKED,
-        reason: 'recovery_required',
-        detail: trimError.reason,
-      });
-      this._resetContextTrimRetryState();
+      await this._blockInputMeasurement(trimError, failedRequestFingerprint);
       return;
     }
     switch (outcome.status) {
@@ -902,6 +909,10 @@ export class EventLoop {
           `handles=${dispositionHandles.length}`,
           `error=${formatErr(error)}`,
         );
+      }
+      if (stage === 'proactive_trim' && error instanceof ContextInputMeasurementError) {
+        await this._blockInputMeasurement(error, args.turnFingerprint);
+        return 'failed';
       }
       // Phase 1944 Step B: disposition 事实由 Runtime 转发 LLM owner 结论；
       // EventLoop 此处只留调度观察（消息已 nack 回队），不自行分类 provider 错误。
