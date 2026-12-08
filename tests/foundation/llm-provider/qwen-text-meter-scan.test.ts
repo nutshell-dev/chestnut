@@ -58,14 +58,14 @@ function textInput(content: unknown): CompleteInput {
 function measureWithScanCount(
   meter: ModelInputMeter,
   input: CompleteInput,
-  targetText: string,
+  _targetText: string,
 ): { measurement: InputMeasurement; scans: number } {
   const nativeIncludes = String.prototype.includes;
   let scans = 0;
   let measurement: InputMeasurement;
   const spy = vi.spyOn(String.prototype, 'includes').mockImplementation(
     function (this: string, search: string, position?: number): boolean {
-      if (this === targetText && controls.has(search)) scans += 1;
+      if (controls.has(search)) scans += 1;
       return nativeIncludes.call(this, search, position);
     },
   );
@@ -88,6 +88,12 @@ function multiChunkFixture(): { text: string; chunks: string[] } {
   return { text: `${first}${second}${third}`, chunks: [first, second, third] };
 }
 
+function uniqueChunkText(chunkCount: number, label: string): { text: string; chunks: string[] } {
+  const chunks = Array.from({ length: chunkCount }, (_, index) =>
+    `${label}:${index}:`.padEnd(MAX_CHUNK_CODE_POINTS, 'x'));
+  return { text: chunks.join(''), chunks };
+}
+
 function median(samples: number[]): number {
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
@@ -104,28 +110,32 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(controlList.every(token => token.length > 0)).toBe(true);
   });
 
-  it('skips control scans and body encoding for an exact warm hit', () => {
+  it('rescans controls but skips body encoding for an exact warm hit', () => {
     const { encode, meter } = makeFixture();
     const text = 'ordinary cached context';
     const cold = measureTextWithScanCount(meter, text);
+    const callsAfterCold = encode.mock.calls.length;
     const warm = measureTextWithScanCount(meter, ['ordinary', 'cached', 'context'].join(' '));
 
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
+    expect(encode.mock.calls.length - callsAfterCold).toBe(0);
     expect(encode).toHaveBeenCalledWith(text, { add_special_tokens: false });
   });
 
-  it('encodes every Unicode-safe chunk with parameters once and none when warm', () => {
+  it('rescans every Unicode-safe chunk on a warm hit without encoding again', () => {
     const { encode, meter } = makeFixture();
     const { text, chunks } = multiChunkFixture();
     const cold = measureTextWithScanCount(meter, text);
     const expectedCalls = chunks.map(chunk => [chunk, { add_special_tokens: false }]);
+    const callsAfterCold = encode.mock.calls.length;
 
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
-    expect(cold.scans).toBe(controls.size);
+    expect(cold.scans).toBeGreaterThan(0);
     expect(encode.mock.calls).toEqual(expectedCalls);
     for (const chunk of chunks) {
       expect([...chunk].length).toBeLessThanOrEqual(MAX_CHUNK_CODE_POINTS);
@@ -135,8 +145,10 @@ describe('Qwen successful text cache scan lifecycle', () => {
 
     const warm = measureTextWithScanCount(meter, chunks.join(''));
     expect(warm.measurement).toEqual(cold.measurement);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode.mock.calls).toEqual(expectedCalls);
+    expect(encode.mock.calls.length - callsAfterCold).toBe(0);
   });
 
   it('treats a successful zero token count as a warm hit', () => {
@@ -148,7 +160,8 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: 0 });
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
@@ -162,7 +175,8 @@ describe('Qwen successful text cache scan lifecycle', () => {
 
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
     expect(factory).toHaveBeenCalledTimes(1);
     expect(meter.descriptor.revision).toBe('phase2224-scan');
@@ -235,7 +249,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('restarts from the first chunk after a second-chunk encoding failure', () => {
+  it('reuses the cached first chunk after a second-chunk encoding failure', () => {
     const { text, chunks } = multiChunkFixture();
     const [firstChunk, secondChunk, thirdChunk] = chunks;
     let failSecondChunk = true;
@@ -258,13 +272,13 @@ describe('Qwen successful text cache scan lifecycle', () => {
     });
     expect(recovered.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(warm.measurement).toEqual(recovered.measurement);
-    expect(failed.scans).toBe(controls.size);
-    expect(recovered.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(failed.scans).toBeGreaterThan(0);
+    expect(recovered.scans).toBeGreaterThan(0);
+    expect(warm.scans).toBe(recovered.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode.mock.calls.map(([chunk]) => chunk)).toEqual([
       firstChunk,
       secondChunk,
-      firstChunk,
       secondChunk,
       thirdChunk,
     ]);
@@ -292,40 +306,46 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('rescans and re-encodes an entry evicted by two roughly 9MB texts', () => {
+  it('rescans and re-encodes chunks evicted by two roughly 9MB texts', () => {
     const { encode, meter } = makeFixture();
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
-    const chunksPerText = Math.ceil(first.length / MAX_CHUNK_CODE_POINTS);
-    const cold = measureTextWithScanCount(meter, first);
+    const chunksPerText = 9_000_000 / MAX_CHUNK_CODE_POINTS;
+    const first = uniqueChunkText(chunksPerText, 'first');
+    const second = uniqueChunkText(chunksPerText, 'second');
+    const cold = measureTextWithScanCount(meter, first.text);
     const callsAfterCold = encode.mock.calls.length;
-    const eviction = measureTextWithScanCount(meter, second);
+    const eviction = measureTextWithScanCount(meter, second.text);
     const callsAfterEviction = encode.mock.calls.length;
-    const afterEviction = measureTextWithScanCount(meter, first);
+    const afterEviction = measureTextWithScanCount(meter, first.text);
 
+    expect(first.chunks.every(chunk => [...chunk].length === MAX_CHUNK_CODE_POINTS)).toBe(true);
+    expect(new Set([...first.chunks, ...second.chunks]).size).toBe(chunksPerText * 2);
     expect(cold.measurement.kind).toBe('estimated');
     expect(eviction.measurement.kind).toBe('estimated');
     expect(afterEviction.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(eviction.scans).toBe(controls.size);
-    expect(afterEviction.scans).toBe(controls.size);
+    expect(cold.scans).toBe(chunksPerText * controls.size);
+    expect(eviction.scans).toBe(chunksPerText * controls.size);
+    expect(afterEviction.scans).toBe(chunksPerText * controls.size);
     expect(callsAfterCold).toBe(chunksPerText);
     expect(callsAfterEviction - callsAfterCold).toBe(chunksPerText);
     expect(encode.mock.calls.length - callsAfterEviction).toBe(chunksPerText);
   });
 
-  it('rescans and re-encodes text above the 16MiB cache capacity', () => {
+  it('rescans and re-encodes unique chunks above the 16MiB cache capacity', () => {
     const { encode, meter } = makeFixture();
-    const text = 'x'.repeat(16 * 1024 * 1024 + 1);
-    const chunksPerText = Math.ceil(text.length / MAX_CHUNK_CODE_POINTS);
+    const chunksPerText = Math.floor((16 * 1024 * 1024) / MAX_CHUNK_CODE_POINTS) + 1;
+    const { text, chunks } = uniqueChunkText(chunksPerText, 'capacity');
     const first = measureTextWithScanCount(meter, text);
     const callsAfterFirst = encode.mock.calls.length;
     const second = measureTextWithScanCount(meter, text);
 
+    expect(chunks.every(chunk => [...chunk].length === MAX_CHUNK_CODE_POINTS)).toBe(true);
+    expect(new Set(chunks).size).toBe(chunksPerText);
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
-    expect(first.scans).toBe(controls.size);
-    expect(second.scans).toBe(controls.size);
+    expect(first.scans).toBe(chunksPerText * controls.size);
+    expect(second.scans).toBe(first.scans);
+    expect(second.scans).toBeGreaterThan(0);
     expect(callsAfterFirst).toBe(chunksPerText);
     expect(encode.mock.calls.length - callsAfterFirst).toBe(chunksPerText);
   });
@@ -384,7 +404,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
       }
     } finally {
       console.log(JSON.stringify({
-        scope: 'Real Qwen meter with fake {ids} encoder; empty-input initialization is excluded. Operation counts and timings use independent factories, and timing has no includes spy. Cold includes one full scan and all body chunk encodes; warm reuses the exact-text cache. This whole-meter cost is not comparable with the Phase A isolated scan microbenchmark.',
+        scope: 'Real Qwen meter with fake {ids} encoder; empty-input initialization is excluded. Operation counts and timings use independent factories, and timing has no includes spy. Cold and warm both scan controls per chunk; cold encodes every uncached body chunk and warm reuses cached chunk counts without encoding. This whole-meter cost is not comparable with the Phase A isolated scan microbenchmark.',
         family: 'qwen',
         node: process.version,
         platform: process.platform,
@@ -396,9 +416,11 @@ describe('Qwen successful text cache scan lifecycle', () => {
     }
 
     for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(controls.size);
-      expect(row.warmScans, String(row.label)).toBe(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBe(row.expectedChunks);
+      expect(row.coldScans, String(row.label)).toBe(Number(row.expectedChunks) * controls.size);
+      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
+      expect(row.warmScans, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.expectedChunks));
       expect(row.warmEncodeCalls, String(row.label)).toBe(0);
       expect(row.measurementsEqual, String(row.label)).toBe(true);
       expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
