@@ -1915,7 +1915,7 @@ metadata-sha256: ${record.metadataSha256}
   async inspectOperation(operationId: string): Promise<OperationInspection> {
     validateOperationId(operationId);
     const diagnostics = { kind: 'readonly' } as const;
-    const head = await this.journal.read(operationId);
+    const head = await this.journal.readForInspection(operationId);
     if (head === null) return { kind: 'unknown', operationId };
     const record = head.record;
     if (record.kind === 'begin') {
@@ -1923,11 +1923,6 @@ metadata-sha256: ${record.metadataSha256}
         throw structuredFailure('observation_failed', 'begin operation is planned but has no ready workspace',
           failureContext('observe', notApplied(), operationId,
             [`state=planned`, `workspaceId=${record.workspaceId}`, `path=${record.path}`, `revision=${head.revision}`]));
-      }
-      const associated = await this.journal.findWorkspace(record.data.workspaceId);
-      if (associated === null || associated.operationId !== operationId) {
-        throw structuredFailure('observation_failed', 'workspace locator publication is incomplete',
-          failureContext('observe', unknownCommit(), operationId, [head.revision, record.data.workspaceId]));
       }
       await this.assertWorkspaceRecord(record.data, record.data.workspaceId,
         failureContext('observe', unknownCommit(), operationId), false);

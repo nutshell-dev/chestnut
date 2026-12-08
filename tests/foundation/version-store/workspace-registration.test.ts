@@ -201,4 +201,38 @@ describe('Phase2329 G 工作区注册事实校验', () => {
     expect(bodies.some(body => body.includes('registration warning'))).toBe(true);
     expect(versionGit(repo(), 'for-each-ref', '--format=%(refname)', operationRef('save'))).toBe('');
   });
+  it('L: 每次只读检查只读一次目标树和正文，不跨调用缓存', async () => {
+    let commands: string[][] = [];
+    const store = await open(async (file, args, options) => {
+      commands.push([...args]); return realExec(file, args, options);
+    });
+    const base = await store.readPublished(); const ws = await store.begin({ operationId: 'begin', base });
+    for (let repeat = 0; repeat < 2; repeat++) {
+      commands = [];
+      await expect(store.inspectOperation('begin')).resolves.toMatchObject({ workspaceId: ws.id });
+      expect(commands).toHaveLength(7); // 5 creation reads + 1 locator + 1 registration.
+      expect(commands.filter(args => args.includes('ls-tree'))).toHaveLength(1);
+      expect(commands.filter(args => args.includes('cat-file') && args.includes('blob'))).toHaveLength(1);
+      expect(commands.filter(args => args.includes('for-each-ref'))).toHaveLength(1);
+    }
+    const before = treeFact(root);
+    versionGit(repo(), 'update-ref', '-d', `refs/version/workspace-records/${ws.id}`);
+    const missing = treeFact(root);
+    expect(missing).not.toBe(before);
+    await expect(store.inspectOperation('begin')).rejects.toMatchObject({ kind: 'observation_failed',
+      message: 'workspace locator publication is incomplete' });
+    expect(treeFact(root)).toBe(missing);
+  });
+
+  it('L: 定位指向另一个合法创建提交也必须拒绝，不能仅检查资源字段', async () => {
+    const store = await open(); const base = await store.readPublished();
+    const ws = await store.begin({ operationId: 'first', base });
+    await store.begin({ operationId: 'other', base });
+    const other = versionGit(repo(), 'rev-parse', operationRef('other'));
+    versionGit(repo(), 'update-ref', `refs/version/workspace-records/${ws.id}`, other);
+    const before = treeFact(root);
+    await expect(store.inspectOperation('first')).rejects.toMatchObject({ kind: 'record_corrupt' });
+    expect(treeFact(root)).toBe(before);
+  });
+
 });

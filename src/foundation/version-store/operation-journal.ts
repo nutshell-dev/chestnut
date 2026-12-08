@@ -269,6 +269,26 @@ export class GitOperationJournal implements OperationJournal {
     return this.readWithPolicy(operationId, { kind: 'readonly' });
   }
 
+  /** One readonly inspection reuses the immutable creation fact it just read. */
+  async readForInspection(operationId: string): Promise<OperationHead | null> {
+    const head = await this.read(operationId);
+    if (head === null || head.record.kind !== 'begin' || head.record.state !== 'ready') return head;
+    const workspaceId = head.record.data.workspaceId;
+    const ref = this.workspaceRef(workspaceId);
+    const locator = await this.directCommitRef(ref, { kind: 'readonly' }, operationId);
+    if (locator === null) {
+      throw new VersionStoreError('observation_failed', 'workspace locator publication is incomplete', {
+        context: { stage: 'observe', operationId, commit: { kind: 'unknown' },
+          evidence: [head.revision, workspaceId] },
+      });
+    }
+    if (locator !== head.revision) {
+      throw error('record_corrupt', 'workspace locator and canonical creation record disagree',
+        operationId, undefined, [ref, locator, head.revision]);
+    }
+    return head;
+  }
+
   async readForAction(operationId: string): Promise<OperationHead | null> {
     return this.readWithPolicy(operationId, this.ownedPolicy());
   }
