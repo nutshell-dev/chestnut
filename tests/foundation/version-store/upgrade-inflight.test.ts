@@ -4,6 +4,7 @@ import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { decodeRefCommands, failOperationRecordExec, readOperationFact, versionGit } from './operation-test-helper.js';
@@ -70,4 +71,44 @@ describe('Phase2329 H 在途操作跨格式2升级', () => {
     });
   }
 
+  it('候选已应用、完成回执未写：升级后返回原版本，不重新捕获', async () => {
+    let hits = 0;
+    const armed = { value: true };
+    const interruptedExec = failOperationRecordExec(armed, record => {
+      const match = record.kind === 'save' && record.data.status === 'completed';
+      if (match) hits++;
+      return match;
+    });
+    const first = await open(interruptedExec);
+    const base = await first.readPublished(); const ws = await first.begin({ operationId: 'begin', base });
+    fs.writeFileSync(path.join(ws.path, 'file.txt'), 'before interruption');
+    await expect(first.save({ workspaceId: ws.id, operationId: 'save', message: 'same' }))
+      .rejects.toThrow('injected operation record failure');
+    expect(hits).toBe(1);
+    const pending = await readOperationFact(repo(), 'save');
+    expect(pending.record).toMatchObject({ kind: 'save', data: { status: 'candidate' } });
+    const version = versionGit(repo(), 'rev-parse', `refs/version/workspaces/${ws.id}`);
+    if (pending.record.kind !== 'save') throw new Error('save required');
+    expect(pending.record.data.candidate).toBe(version);
+    const creation = versionGit(repo(), 'rev-parse', operationRef('begin'));
+    const identity = format2();
+    fs.writeFileSync(path.join(ws.path, 'file.txt'), 'after interruption');
+    armed.value = false; let captures = 0;
+    const resumed = await open(async (file, args, options) => {
+      if (args.includes('add') && args.includes('-A')) captures++;
+      return realExec(file, args, options);
+    });
+    assertReady(identity);
+    expect((await readOperationFact(repo(), 'save')).revision).toBe(pending.revision);
+    expect(versionGit(repo(), 'rev-parse', operationRef('begin'))).toBe(creation);
+    await expect(resumed.inspectOperation('save')).resolves.toMatchObject({ status: 'completed', version });
+    await expect(resumed.save({ workspaceId: ws.id, operationId: 'save', message: 'same' })).resolves.toBe(version);
+    expect(captures).toBe(0);
+    expect(versionGit(repo(), 'show', `${version}:file.txt`)).toBe('before interruption');
+    expect(fs.readFileSync(path.join(ws.path, 'file.txt'), 'utf8')).toBe('after interruption');
+    await expect(resumed.save({ workspaceId: ws.id, operationId: 'save', message: 'changed' }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+    const again = await open();
+    await expect(again.save({ workspaceId: ws.id, operationId: 'save', message: 'same' })).resolves.toBe(version);
+  });
 });
