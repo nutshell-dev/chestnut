@@ -144,11 +144,16 @@ interface CallPathAudit {
 }
 
 const attemptSelection = Symbol('attemptSelection');
+type HedgeAttemptState = {
+  phase: 'preparing' | 'running' | 'completed';
+  terminalIndex?: number;
+};
 type SelectedAttempt = Readonly<{
   [attemptSelection]: true;
   invocation: CallPathAudit;
   candidate: BoundCandidate;
   options: LLMCallOptions;
+  hedgeState?: HedgeAttemptState;
 }>;
 
 function observeInvocationProvider(
@@ -655,6 +660,9 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     const { candidate, invocation: inv } = attempt;
     const provider = candidate.name;
     const providerId = candidate.providerId;
+    if (attempt.hedgeState?.terminalIndex !== undefined) {
+      throw new Error('hedge attempt already has a terminal result');
+    }
     const attemptIndex = inv.nextAttemptIndex++;
     const providerAttemptId = `${inv.attemptId}:attempt:${attemptIndex}`;
     if (outcome === 'skipped' || outcome === 'discarded') {
@@ -667,6 +675,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         ...(detail.reason !== undefined ? { payload: { reason: detail.reason } } : {}),
       });
     }
+    if (attempt.hedgeState) attempt.hedgeState.terminalIndex = attemptIndex;
     const event: LLMEvent = {
       type: 'call_attempt_result',
       schemaVersion: 1,
@@ -1451,7 +1460,16 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     inv: CallPathAudit,
     legacyEstimate: () => number,
   ): AsyncIterableIterator<LLMStreamChunk> {
-    const primaryAttempt = this.selectAttempt(inv, 0, options);
+    const hedgeAttempts: SelectedAttempt[] = [];
+    let hedgeClosed = false;
+    const track = (attempt: SelectedAttempt): SelectedAttempt => {
+      const tracked: SelectedAttempt = {
+        ...attempt, hedgeState: { phase: 'preparing' },
+      };
+      hedgeAttempts.push(tracked);
+      return tracked;
+    };
+    const primaryAttempt = track(this.selectAttempt(inv, 0, options));
     const primaryCandidate = primaryAttempt.candidate;
     const primary = primaryCandidate.adapter;
     const fallbacks = inv.bound.view.candidates.slice(1);
@@ -1470,6 +1488,15 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     const trackBMergedBase = mergeSignals(options.signal, trackBCtrl.signal);
     const cleanupSignals = () => { primaryMerged.cleanup(); trackBMergedBase.cleanup(); };
 
+    let primaryIter: AsyncIterableIterator<ProviderStreamChunk> | undefined;
+    let primaryClosed = false;
+    const closePrimary = async () => {
+      if (primaryClosed) return;
+      primaryClosed = true;
+      try { await primaryIter?.return?.(); } catch { /* silent: 已关闭/重复清理不改变原结果 */ }
+    };
+    let exceptionalExit = false;
+    try {
     // Track A: primary.stream() iter, wait for first content chunk. The estimate
     // stays local to this candidate's timeout; request observations remain L1-owned.
     const primaryOptions = primaryAttempt.options;
@@ -1491,16 +1518,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         timeoutMs: primaryOptions.timeoutMs ?? primaryDynamicTimeoutMs,
       }),
     };
-    const primaryIter = primary.stream!(primaryProviderOpts);
-    let primaryClosed = false;
-    const closePrimary = async () => {
-      if (primaryClosed) return;
-      primaryClosed = true;
-      try { await primaryIter.return?.(); } catch { /* silent: 已关闭/重复清理不改变原结果 */ }
-    };
+    primaryIter = primary.stream!(primaryProviderOpts);
 
-    let activeFallbackAttempt: SelectedAttempt | undefined;
-    try {
       type AResult =
         | { winner: 'A'; chunk: ProviderStreamChunk }
         | { winner: 'A-error'; error: Error };
@@ -1509,8 +1528,9 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         try {
           // Manual next() to avoid for-await...return triggering iterator.return()
           // which would terminate the generator and prevent post-race drain.
+          primaryAttempt.hedgeState!.phase = 'running';
           while (true) {
-            const { done, value: chunk } = await primaryIter.next();
+            const { done, value: chunk } = await primaryIter!.next();
             if (done) break;
             if (isContentChunk(chunk)) return { winner: 'A', chunk };
             // skip metadata chunks (done/reset/thinking_signature/etc.)
@@ -1531,7 +1551,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         let skippedCount = 0;
         for (const fallbackCandidate of fallbacks) {
           if (trackBCtrl.signal.aborted) return { winner: 'B-error', failures, skippedCount };
-          const fallbackAttempt = this.selectAttempt(inv, fallbackCandidate.ordinal, options);
+          const fallbackAttempt = track(this.selectAttempt(inv, fallbackCandidate.ordinal, options));
           const fb = fallbackCandidate.adapter;
           if (this.isRecoveryBlocking(inv, fallbackCandidate.ordinal, false)) {
             skippedCount++;
@@ -1558,20 +1578,22 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               timeoutMs: fallbackOptions.timeoutMs ?? fallbackDynamicTimeoutMs,
             }),
           };
-          activeFallbackAttempt = fallbackAttempt;
           try {
+            if (hedgeClosed || trackBCtrl.signal.aborted || options.signal?.aborted) {
+              return { winner: 'B-error', failures, skippedCount };
+            }
+            fallbackAttempt.hedgeState!.phase = 'running';
             const response = await fb.call(fbOpts);
-            activeFallbackAttempt = undefined;
-            fbMerged.cleanup();
+            if (hedgeClosed) return { winner: 'B-error', failures, skippedCount };
+            fallbackAttempt.hedgeState!.phase = 'completed';
             return { winner: 'B', attempt: fallbackAttempt, response };
           } catch (err) {
-            fbMerged.cleanup();
+            if (hedgeClosed) return { winner: 'B-error', failures, skippedCount };
             // User abort takes priority over any provider-internal signal
             if (options.signal?.aborted) {
               throw makeExternalAbortError(options.signal.reason);
             }
             if (trackBCtrl.signal.aborted) return { winner: 'B-error', failures, skippedCount };
-            activeFallbackAttempt = undefined;
             const e = err as Error;
             this.noteFailureObserved(e);
             const errClass = classifyLLMError(e);
@@ -1588,6 +1610,8 @@ export class LLMInvocationExecutor implements InvocationExecutor {
             // Hedge 旁路失败先共享同一 failure 对象到 B 结果与 invocation；由最终
             // 成功/聚合失败统一提交，避免 A 的请求局部终态把已放弃旁路写成共享故障。
             this.noteCandidateFailure(fallbackAttempt, failures, e, errClass, false);
+          } finally {
+            fbMerged.cleanup();
           }
         }
         return { winner: 'B-error', failures, skippedCount };
@@ -1608,7 +1632,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         let drainContextError: Error | undefined;
         try {
           // phase 991 B.2: drain loop user-abort early-exit guard
-          for await (const chunk of primaryIter) {
+          for await (const chunk of primaryIter!) {
             if (options.signal?.aborted) {
               throw makeExternalAbortError(options.signal.reason);
             }
@@ -1788,7 +1812,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
         let drainContextError: Error | undefined;
         try {
           // phase 991 B.2: drain loop user-abort early-exit guard
-          for await (const chunk of primaryIter) {
+          for await (const chunk of primaryIter!) {
             if (options.signal?.aborted) {
               throw makeExternalAbortError(options.signal.reason);
             }
@@ -1866,20 +1890,31 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       const aFailures: LLMProviderFailure[] = [];
       this.noteCandidateFailure(primaryAttempt, aFailures, aResult.error);
       this.throwAllProvidersFailed(inv, [...aFailures, ...winner.failures], winner.skippedCount);
+    } catch (error) {
+      exceptionalExit = true;
+      throw error;
     } finally {
-      // A 首 chunk 只是暂时领先；最终返回/提前退出时才取消仍在运行的 B。
+      hedgeClosed = true;
       trackBCtrl.abort();
-      if (activeFallbackAttempt) {
-        // A won or the consumer closed while this real request was in flight.
-        // Its prepared measurement already owns the L1 requestId, so persist the
-        // non-success L2 terminal without waiting for a non-compliant adapter.
-        this.recordAttemptResult(activeFallbackAttempt, 'discarded', {
-          reason: 'hedge_race_lost_cancelled',
-        });
-        activeFallbackAttempt = undefined;
+      try {
+        for (const attempt of hedgeAttempts) {
+          const state = attempt.hedgeState!;
+          if (state.phase === 'preparing' || state.terminalIndex !== undefined) continue;
+          const reason = state.phase === 'completed'
+            ? 'hedge_completed_not_selected'
+            : options.signal?.aborted
+              ? 'hedge_external_abort'
+              : inv.winnerProviderId !== undefined
+                ? 'hedge_race_lost_cancelled'
+                : exceptionalExit
+                  ? 'hedge_invocation_failed'
+                  : 'hedge_consumer_closed';
+          this.recordAttemptResult(attempt, 'discarded', { reason });
+        }
+      } finally {
+        try { await closePrimary(); }
+        finally { cleanupSignals(); }
       }
-      await closePrimary();
-      cleanupSignals();
     }
   }
 }
