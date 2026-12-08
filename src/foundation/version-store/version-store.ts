@@ -413,13 +413,49 @@ class GitVersionStore implements VersionStore {
     return this.realGitDir + path.sep + 'worktrees' + path.sep;
   }
 
-  private assertWorkspaceRecord(record: WorkspaceRecord, workspaceId: string, context: VersionFailureContext): WorkspaceRecord {
-    if (record.workspaceId !== workspaceId || record.branch !== WORKSPACE_REF_PREFIX + workspaceId ||
-      !record.gitDir.startsWith(this.worktreesPrefix())) {
-      throw structuredFailure(
-        'record_corrupt', `workspace record invalid: ${workspaceId}`,
-        withEvidence(context, [`workspaceId=${workspaceId}`]),
-      );
+  private async assertWorkspaceRecord(
+    record: WorkspaceRecord, workspaceId: string, context: VersionFailureContext, action: boolean,
+  ): Promise<WorkspaceRecord> {
+    const adminRoot = path.join(this.realGitDir, 'worktrees');
+    if (record.workspaceId !== workspaceId ||
+      record.workspaceId !== `ws-${sha256ShortHex(`begin:${record.operationId}`, 24)}` ||
+      record.branch !== WORKSPACE_REF_PREFIX + workspaceId ||
+      !path.isAbsolute(record.gitDir) || path.dirname(record.gitDir) !== adminRoot ||
+      path.normalize(record.gitDir) !== record.gitDir) {
+      throw structuredFailure('record_corrupt', `workspace record invalid: ${workspaceId}`,
+        withEvidence(context, [`workspaceId=${workspaceId}`, `gitDir=${record.gitDir}`]));
+    }
+    const admin = path.join('.git', 'worktrees', path.basename(record.gitDir));
+    let physicalAdmin: string;
+    let backlink: string;
+    try {
+      physicalAdmin = await this.fs.realpath(admin);
+      backlink = await this.fs.read(path.join(admin, 'gitdir'));
+    } catch (cause) {
+      throw structuredFailure('observation_failed', 'cannot observe workspace registration',
+        withEvidence(context, [`workspaceId=${workspaceId}`, `admin=${admin}`]), cause);
+    }
+    // Git terminates this path with one LF; trim() would destroy valid path bytes.
+    const gitFile = backlink.endsWith('\n') ? backlink.slice(0, -1) : backlink;
+    if (physicalAdmin !== record.gitDir || !path.isAbsolute(gitFile) ||
+      path.basename(gitFile) !== '.git' || path.normalize(gitFile) !== gitFile ||
+      path.basename(path.dirname(gitFile)) !== workspaceId) {
+      throw structuredFailure('record_corrupt', 'invalid workspace registration backlink',
+        withEvidence(context, [`workspaceId=${workspaceId}`, `gitDir=${record.gitDir}`, `backlink=${backlink}`]));
+    }
+    // One query proves the actual admin/common dir, physical root, root-relative
+    // prefix and detached creation base. Compare the whole frame: paths may contain LF.
+    const observation = await this.git([
+      '-C', record.path, 'rev-parse', '--path-format=absolute', '--git-dir',
+      '--git-common-dir', '--show-toplevel', '--show-prefix', '--verify', 'HEAD^{commit}',
+    ], {
+      discovery: true, raw: true, failure: context,
+      diagnostics: action ? this.ownedDiagnostics() : { kind: 'readonly' },
+    });
+    const expected = `${record.gitDir}\n${this.realGitDir}\n${path.dirname(gitFile)}\n\n${record.base}\n`;
+    if (observation.stdout !== expected) {
+      throw structuredFailure('record_corrupt', 'workspace record disagrees with registered worktree',
+        withEvidence(context, [`workspaceId=${workspaceId}`, `expected=${expected}`, `observed=${observation.stdout}`]));
     }
     return record;
   }
@@ -431,7 +467,7 @@ class GitVersionStore implements VersionStore {
       ? await this.journal.findWorkspaceForAction(workspaceId)
       : await this.journal.findWorkspace(workspaceId);
     if (record === null) throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
-    return this.assertWorkspaceRecord(record, workspaceId, context);
+    return this.assertWorkspaceRecord(record, workspaceId, context, action);
   }
 
   /**
@@ -455,7 +491,7 @@ class GitVersionStore implements VersionStore {
 
   private async readyBeginResult(record: WorkspaceRecord): Promise<EditWorkspace> {
     const context = failureContext('observe', notApplied(), record.operationId);
-    this.assertWorkspaceRecord(record, record.workspaceId, context);
+    await this.assertWorkspaceRecord(record, record.workspaceId, context, true);
     const tip = await this.gitExec(['rev-parse', '--verify', '--quiet', `${record.branch}^{commit}`], {
       failure: context,
     });
@@ -1892,6 +1928,8 @@ metadata-sha256: ${record.metadataSha256}
         throw structuredFailure('observation_failed', 'workspace locator publication is incomplete',
           failureContext('observe', unknownCommit(), operationId, [head.revision, record.data.workspaceId]));
       }
+      await this.assertWorkspaceRecord(record.data, record.data.workspaceId,
+        failureContext('observe', unknownCommit(), operationId), false);
       return {
         kind: 'workspace', operationId, workspaceId: record.data.workspaceId,
         path: record.data.path, base: asVersionId(record.data.base),
