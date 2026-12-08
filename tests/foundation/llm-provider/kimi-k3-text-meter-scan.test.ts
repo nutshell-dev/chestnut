@@ -70,14 +70,14 @@ function textInput(content: unknown): CompleteInput {
 function measureWithScanCount(
   meter: ModelInputMeter,
   input: CompleteInput,
-  targetText: string,
+  _targetText: string,
 ): { measurement: InputMeasurement; scans: number } {
   const nativeIncludes = String.prototype.includes;
   let scans = 0;
   let measurement: InputMeasurement;
   const spy = vi.spyOn(String.prototype, 'includes').mockImplementation(
     function (this: string, search: string, position?: number): boolean {
-      if (this === targetText && controls.has(search)) scans += 1;
+      if (controls.has(search)) scans += 1;
       return nativeIncludes.call(this, search, position);
     },
   );
@@ -97,6 +97,13 @@ function chunkCount(text: string): number {
   return Math.ceil(Array.from(text).length / MAX_CHUNK_CODE_POINTS);
 }
 
+function textWithUniqueChunks(utf16Length: number, label: string): string {
+  return Array.from({ length: Math.ceil(utf16Length / MAX_CHUNK_CODE_POINTS) }, (_, index) => {
+    const size = Math.min(MAX_CHUNK_CODE_POINTS, utf16Length - index * MAX_CHUNK_CODE_POINTS);
+    return `${label}:${index}:`.padEnd(size, 'x').slice(0, size);
+  }).join('');
+}
+
 function median(samples: number[]): number {
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
@@ -113,7 +120,7 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect([...controlList].sort()).toEqual(Object.keys(provenance.controlTokens).sort());
   });
 
-  it('skips control scans and body encoding for an exact warm hit', () => {
+  it('keeps control scans but skips body encoding for an exact warm hit', () => {
     const { bodyEncode, meter } = makeFixture();
     const text = 'ordinary cached context';
     const cold = measureTextWithScanCount(meter, text);
@@ -122,12 +129,13 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(cold.measurement).toEqual(warm.measurement);
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(bodyEncode).toHaveBeenCalledTimes(1);
     expect(bodyEncode).toHaveBeenCalledWith(text, [], controlList);
   });
 
-  it('encodes every Unicode-safe chunk with K3 arguments and none on a warm hit', () => {
+  it('encodes every Unicode-safe chunk with K3 arguments and only scans on a warm hit', () => {
     const { bodyEncode, meter } = makeFixture();
     const firstChunk = `${'a'.repeat(MAX_CHUNK_CODE_POINTS - 1)}😀`;
     const secondChunk = 'b'.repeat(MAX_CHUNK_CODE_POINTS);
@@ -138,8 +146,8 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
 
     expect(cold.measurement).toEqual(warm.measurement);
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
-    expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(cold.scans).toBeGreaterThan(0);
+    expect(warm.scans).toBe(cold.scans);
     expect(bodyEncode.mock.calls).toEqual([
       [firstChunk, [], controlList],
       [secondChunk, [], controlList],
@@ -159,7 +167,8 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: 0 });
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(bodyEncode).toHaveBeenCalledTimes(1);
   });
 
@@ -175,7 +184,8 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(warm.measurement).toEqual(cold.measurement);
     expect(isolatedCold.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(isolatedCold.scans).toBe(controls.size);
     expect(bodyEncode).toHaveBeenCalledTimes(1);
     expect(isolated.bodyEncode).toHaveBeenCalledTimes(1);
@@ -256,7 +266,7 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(factory).toHaveBeenCalledTimes(2);
   });
 
-  it('restarts at the first chunk after a second-chunk failure and caches only recovery', () => {
+  it('reuses a cached first chunk when retrying after a second-chunk failure', () => {
     const firstChunk = 'a'.repeat(MAX_CHUNK_CODE_POINTS);
     const secondChunk = 'b'.repeat(MAX_CHUNK_CODE_POINTS);
     const thirdChunk = 'c';
@@ -279,13 +289,12 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     });
     expect(recovered.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(warm.measurement).toEqual(recovered.measurement);
-    expect(failed.scans).toBe(controls.size);
-    expect(recovered.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(failed.scans).toBe(controls.size * 2);
+    expect(recovered.scans).toBeGreaterThan(0);
+    expect(warm.scans).toBe(recovered.scans);
     expect(bodyEncode.mock.calls).toEqual([
       [firstChunk, [], controlList],
       [secondChunk, [], controlList],
-      [firstChunk, [], controlList],
       [secondChunk, [], controlList],
       [thirdChunk, [], controlList],
     ]);
@@ -314,8 +323,8 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
 
   it('rescans and re-encodes an entry evicted by two roughly 9MB texts', () => {
     const { bodyEncode, meter } = makeFixture();
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
+    const first = textWithUniqueChunks(9_000_000, 'first');
+    const second = textWithUniqueChunks(9_000_000, 'second');
     const cold = measureTextWithScanCount(meter, first);
     const eviction = measureTextWithScanCount(meter, second);
     const afterEviction = measureTextWithScanCount(meter, first);
@@ -323,22 +332,22 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(cold.measurement.kind).toBe('estimated');
     expect(eviction.measurement.kind).toBe('estimated');
     expect(afterEviction.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(eviction.scans).toBe(controls.size);
-    expect(afterEviction.scans).toBe(controls.size);
+    expect(cold.scans).toBeGreaterThan(0);
+    expect(eviction.scans).toBeGreaterThan(0);
+    expect(afterEviction.scans).toBe(cold.scans);
     expect(bodyEncode).toHaveBeenCalledTimes(chunkCount(first) * 3);
   });
 
   it('rescans and re-encodes every call above the 16MiB cache capacity', () => {
     const { bodyEncode, meter } = makeFixture();
-    const text = 'x'.repeat(16 * 1024 * 1024 + 1);
+    const text = textWithUniqueChunks(16 * 1024 * 1024 + 1, 'above-capacity');
     const first = measureTextWithScanCount(meter, text);
     const second = measureTextWithScanCount(meter, text);
 
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
-    expect(first.scans).toBe(controls.size);
-    expect(second.scans).toBe(controls.size);
+    expect(first.scans).toBeGreaterThan(0);
+    expect(second.scans).toBe(first.scans);
     expect(bodyEncode).toHaveBeenCalledTimes(chunkCount(text) * 2);
   });
 
@@ -396,7 +405,7 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
       }
     } finally {
       console.log(JSON.stringify({
-        scope: 'Real Kimi K3 meter with length-only fake body encoder and four valid initialization controls. Operation and timing factories are independent; timing has no includes spy. Cold follows explicit empty-input initialization and includes scan plus all chunk encodes; warm reuses exact-text cache. This whole-meter sample is not comparable with Phase 2224 Step A pure find/includes microbenchmarks.',
+        scope: 'Real Kimi K3 meter with length-only fake body encoder and four valid initialization controls. Operation and timing factories are independent; timing has no includes spy. Cold follows explicit empty-input initialization and includes scan plus all chunk encodes; warm rescans every chunk and reuses cached chunk counts. This whole-meter sample is not comparable with Phase 2224 Step A pure find/includes microbenchmarks.',
         family: 'kimi-k3',
         node: process.version,
         platform: process.platform,
@@ -409,9 +418,10 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     }
 
     for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(controls.size);
-      expect(row.warmScans, String(row.label)).toBe(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBe(row.chunkCount);
+      expect(row.coldScans, String(row.label)).toBeGreaterThan(0);
+      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
+      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.chunkCount));
       expect(row.warmEncodeCalls, String(row.label)).toBe(0);
       expect(row.coldTokens, String(row.label)).toBe(row.warmTokens);
       expect(row.measurementsEqual, String(row.label)).toBe(true);

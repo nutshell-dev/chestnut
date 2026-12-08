@@ -12,7 +12,24 @@ import type {
 
 const controls = new Set(tokenizerSpec.added_tokens.map(token => token.content));
 const controlList = [...controls];
+const TEXT_CHUNK_CODE_POINTS = 25_000;
 type TokenizerInstance = InstanceType<typeof Tokenizer>;
+
+function textChunkCount(text: string): number {
+  return Math.ceil([...text].length / TEXT_CHUNK_CODE_POINTS);
+}
+
+function makeUniqueChunkText(codePointCount: number, fill: string): string {
+  const chunks: string[] = [];
+  for (let offset = 0; offset < codePointCount; offset += TEXT_CHUNK_CODE_POINTS) {
+    const length = Math.min(TEXT_CHUNK_CODE_POINTS, codePointCount - offset);
+    const header = `${fill}${chunks.length}:`;
+    chunks.push(header.length < length
+      ? header + fill.repeat(length - header.length)
+      : fill.repeat(length));
+  }
+  return chunks.join('');
+}
 
 function makeDescriptor(revision = 'phase2222-scan'): InputMeterDescriptor {
   return {
@@ -39,14 +56,14 @@ function textInput(content: unknown): CompleteInput {
 function measureWithScanCount(
   meter: ModelInputMeter,
   input: CompleteInput,
-  targetText: string,
+  _targetText: string,
 ): { measurement: InputMeasurement; scans: number } {
   const nativeIncludes = String.prototype.includes;
   let scans = 0;
   let measurement: InputMeasurement;
   const spy = vi.spyOn(String.prototype, 'includes').mockImplementation(
     function (this: string, search: string, position?: number): boolean {
-      if (this === targetText && controls.has(search)) scans += 1;
+      if (controls.has(search)) scans += 1;
       return nativeIncludes.call(this, search, position);
     },
   );
@@ -73,7 +90,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(controlList.every(token => token.length > 0)).toBe(true);
   });
 
-  it('skips control scans and encoding for an exact warm hit', () => {
+  it('rescans controls on an exact warm hit without re-encoding', () => {
     const { encode, meter } = makeFixture();
     const text = 'ordinary cached context';
     const cold = measureTextWithScanCount(meter, text);
@@ -82,7 +99,8 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(cold.measurement).toEqual(warm.measurement);
     expect(cold.measurement.kind).toBe('estimated');
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
@@ -95,7 +113,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: 0 });
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
@@ -108,7 +126,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
 
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
     expect(encode).toHaveBeenCalledTimes(1);
     expect(factory).toHaveBeenCalledTimes(1);
     expect(other.descriptor.revision).toBe('other-generation');
@@ -156,8 +174,36 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(warm.measurement).toEqual(recovered.measurement);
     expect(failed.scans).toBe(controls.size);
     expect(recovered.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(recovered.scans);
     expect(encode).toHaveBeenCalledTimes(2);
+  });
+
+  it('retains completed chunks when encoding a later chunk fails', () => {
+    let fail = true;
+    const firstChunk = 'a'.repeat(TEXT_CHUNK_CODE_POINTS);
+    const { encode, meter } = makeFixture(text => {
+      if (fail && text === 'b') {
+        fail = false;
+        throw new Error('injected late encoding failure');
+      }
+      return { ids: [text.length] };
+    });
+    const text = firstChunk + 'b';
+    const failed = measureTextWithScanCount(meter, text);
+    const recovered = measureTextWithScanCount(meter, text);
+    const warm = measureTextWithScanCount(meter, text);
+
+    expect(failed.measurement).toEqual({
+      kind: 'unavailable',
+      reason: 'deepseek_v41_text_estimate_unavailable:encoding_failed:Error',
+    });
+    expect(recovered.measurement.kind).toBe('estimated');
+    expect(warm.measurement).toEqual(recovered.measurement);
+    expect(failed.scans).toBe(2 * controls.size);
+    expect(recovered.scans).toBe(2 * controls.size);
+    expect(warm.scans).toBe(recovered.scans);
+    expect(encode).toHaveBeenCalledTimes(3);
+    expect(encode.mock.calls.filter(([chunk]) => chunk === firstChunk)).toHaveLength(1);
   });
 
   it('keeps asset initialization failure ahead of empty and invalid inputs', () => {
@@ -194,10 +240,11 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('rescans and re-encodes an entry evicted by the byte bound', () => {
+  it('rescans and re-encodes unique chunks evicted by the byte bound', () => {
     const { encode, meter } = makeFixture();
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
+    const first = makeUniqueChunkText(9_000_000, 'a');
+    const second = makeUniqueChunkText(9_000_000, 'b');
+    const chunkCount = Math.ceil(first.length / TEXT_CHUNK_CODE_POINTS);
     const cold = measureTextWithScanCount(meter, first);
     const eviction = measureTextWithScanCount(meter, second);
     const afterEviction = measureTextWithScanCount(meter, first);
@@ -205,26 +252,27 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(cold.measurement.kind).toBe('estimated');
     expect(eviction.measurement.kind).toBe('estimated');
     expect(afterEviction.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(eviction.scans).toBe(controls.size);
-    expect(afterEviction.scans).toBe(controls.size);
-    expect(encode).toHaveBeenCalledTimes(3);
+    expect(cold.scans).toBe(chunkCount * controls.size);
+    expect(eviction.scans).toBe(chunkCount * controls.size);
+    expect(afterEviction.scans).toBe(chunkCount * controls.size);
+    expect(encode).toHaveBeenCalledTimes(3 * chunkCount);
   });
 
-  it('rescans and re-encodes text above the cache byte capacity', () => {
+  it('rescans and re-encodes unique chunks when text exceeds the cache byte capacity', () => {
     const { encode, meter } = makeFixture();
-    const text = 'x'.repeat(16 * 1024 * 1024 + 1);
+    const text = makeUniqueChunkText(16 * 1024 * 1024 + 1, 'x');
+    const chunkCount = Math.ceil(text.length / TEXT_CHUNK_CODE_POINTS);
     const first = measureTextWithScanCount(meter, text);
     const second = measureTextWithScanCount(meter, text);
 
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
-    expect(first.scans).toBe(controls.size);
-    expect(second.scans).toBe(controls.size);
-    expect(encode).toHaveBeenCalledTimes(2);
+    expect(first.scans).toBe(chunkCount * controls.size);
+    expect(second.scans).toBe(chunkCount * controls.size);
+    expect(encode).toHaveBeenCalledTimes(2 * chunkCount);
   });
 
-  it('records cold and warm scan cost', () => {
+  it('records chunked cold and warm scan and encode costs', () => {
     const corpusDefinitions = [
       ['ascii-small', 'ordinary context ', 4_096],
       ['ascii-long', 'ordinary context ', 1_048_576],
@@ -237,6 +285,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     try {
       for (const [label, unit, utf16Units] of corpusDefinitions) {
         const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
+        const chunkCount = textChunkCount(text);
         const operations = makeFixture();
         const coldOperations = measureTextWithScanCount(operations.meter, text);
         const encodeAfterCold = operations.encode.mock.calls.length;
@@ -259,6 +308,8 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
           label,
           utf16Units: text.length,
           utf8Bytes: Buffer.byteLength(text, 'utf8'),
+          chunkCount,
+          expectedScans: chunkCount * controls.size,
           coldScans: coldOperations.scans,
           warmScans: warmOperations.scans,
           coldEncodeCalls: encodeAfterCold,
@@ -274,7 +325,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
       }
     } finally {
       console.log(JSON.stringify({
-        scope: 'Real DeepSeek meter with fixed fake encoder; timing has no includes spy. Cold includes the initial successful scan and encode; warm samples reuse the exact-text cache.',
+        scope: 'Real DeepSeek meter with fixed fake encoder; timing has no includes spy. Cold scans every 25,000-code-point chunk and encodes cache misses; warm samples rescan controls while reusing chunk counts.',
         node: process.version,
         platform: process.platform,
         arch: process.arch,
@@ -285,9 +336,11 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     }
 
     for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(controls.size);
-      expect(row.warmScans, String(row.label)).toBe(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBe(1);
+      expect(row.coldScans, String(row.label)).toBe(row.expectedScans);
+      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
+      expect(row.warmScans, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(row.chunkCount as number);
       expect(row.warmEncodeCalls, String(row.label)).toBe(0);
       expect(row.measurementsEqual, String(row.label)).toBe(true);
       expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);

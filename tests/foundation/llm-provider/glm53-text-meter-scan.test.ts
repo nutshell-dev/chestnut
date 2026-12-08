@@ -50,14 +50,14 @@ function textInput(content: unknown): CompleteInput {
 function measureWithScanCount(
   meter: ModelInputMeter,
   input: CompleteInput,
-  targetText: string,
+  _targetText: string,
 ): { measurement: InputMeasurement; scans: number } {
   const nativeIncludes = String.prototype.includes;
   let scans = 0;
   let measurement: InputMeasurement;
   const spy = vi.spyOn(String.prototype, 'includes').mockImplementation(
     function (this: string, search: string, position?: number): boolean {
-      if (this === targetText && controls.has(search)) scans += 1;
+      if (controls.has(search)) scans += 1;
       return nativeIncludes.call(this, search, position);
     },
   );
@@ -73,6 +73,16 @@ function measureTextWithScanCount(meter: ModelInputMeter, text: string) {
   return measureWithScanCount(meter, textInput(text), text);
 }
 
+function uniqueChunkedAscii(utf16Units: number, namespace: string): string {
+  const chunks: string[] = [];
+  for (let offset = 0; offset < utf16Units; offset += 25_000) {
+    const chunkLength = Math.min(25_000, utf16Units - offset);
+    const prefix = `${namespace}:${chunks.length}:`;
+    chunks.push(`${prefix}${'x'.repeat(chunkLength)}`.slice(0, chunkLength));
+  }
+  return chunks.join('');
+}
+
 function median(samples: number[]): number {
   const sorted = [...samples].sort((a, b) => a - b);
   return sorted[Math.floor(sorted.length / 2)] ?? 0;
@@ -85,7 +95,7 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(controlList.every(token => token.length > 0)).toBe(true);
   });
 
-  it('skips control scans and encoding for an exact warm hit', () => {
+  it('rescans controls but skips encoding for an exact warm hit', () => {
     const { encode, meter } = makeInitializedFixture();
     const text = 'ordinary cached context';
     const cold = measureTextWithScanCount(meter, text);
@@ -94,12 +104,13 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(cold.measurement).toEqual(warm.measurement);
     expect(cold.measurement.kind).toBe('estimated');
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
     expect(encode).toHaveBeenCalledWith(text, { add_special_tokens: false });
   });
 
-  it('scans once but encodes every bounded chunk including non-BMP boundaries', () => {
+  it('rescans warm chunks but encodes every bounded chunk only once, including non-BMP boundaries', () => {
     const { encode, meter } = makeInitializedFixture();
     const expectedChunks = [
       `${'a'.repeat(24_999)}😀`,
@@ -112,8 +123,8 @@ describe('GLM successful text cache scan lifecycle', () => {
 
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(warm.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(expectedChunks.length);
     expectedChunks.forEach((chunk, index) => {
       expect([...chunk].length).toBeLessThanOrEqual(25_000);
@@ -131,8 +142,9 @@ describe('GLM successful text cache scan lifecycle', () => {
 
     expect(cold.measurement).toMatchObject({ kind: 'estimated', tokens: 0 });
     expect(warm.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(cold.scans).toBe(2 * controls.size);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(2);
   });
 
@@ -145,7 +157,8 @@ describe('GLM successful text cache scan lifecycle', () => {
 
     expect(warm.measurement).toEqual(cold.measurement);
     expect(cold.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(warm.scans).toBe(cold.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode).toHaveBeenCalledTimes(1);
     expect(factory).toHaveBeenCalledTimes(1);
     expect(other.descriptor.revision).toBe('other-generation');
@@ -213,7 +226,7 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('restarts from the first chunk after a second-chunk encoding failure', () => {
+  it('reuses the cached first chunk when recovering from a second-chunk encoding failure', () => {
     const firstChunk = 'a'.repeat(25_000);
     const secondChunk = 'b'.repeat(100);
     let failSecondChunk = true;
@@ -235,13 +248,13 @@ describe('GLM successful text cache scan lifecycle', () => {
     });
     expect(recovered.measurement).toMatchObject({ kind: 'estimated', tokens: text.length });
     expect(warm.measurement).toEqual(recovered.measurement);
-    expect(failed.scans).toBe(controls.size);
-    expect(recovered.scans).toBe(controls.size);
-    expect(warm.scans).toBe(0);
+    expect(failed.scans).toBe(2 * controls.size);
+    expect(recovered.scans).toBe(failed.scans);
+    expect(warm.scans).toBe(recovered.scans);
+    expect(warm.scans).toBeGreaterThan(0);
     expect(encode.mock.calls.map(([chunk]) => chunk)).toEqual([
       firstChunk,
       secondChunk,
-      firstChunk,
       secondChunk,
     ]);
   });
@@ -267,10 +280,10 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('rescans and re-encodes an entry evicted by the byte bound', () => {
+  it('rescans and re-encodes unique chunks evicted by the byte bound', () => {
     const { encode, meter } = makeInitializedFixture();
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
+    const first = uniqueChunkedAscii(9_000_000, 'first');
+    const second = uniqueChunkedAscii(9_000_000, 'second');
     const cold = measureTextWithScanCount(meter, first);
     const coldEncodeCalls = encode.mock.calls.length;
     const eviction = measureTextWithScanCount(meter, second);
@@ -281,17 +294,18 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(cold.measurement.kind).toBe('estimated');
     expect(eviction.measurement.kind).toBe('estimated');
     expect(afterEviction.measurement).toEqual(cold.measurement);
-    expect(cold.scans).toBe(controls.size);
-    expect(eviction.scans).toBe(controls.size);
-    expect(afterEviction.scans).toBe(controls.size);
+    expect(cold.scans).toBe(coldEncodeCalls * controls.size);
+    expect(eviction.scans).toBe(evictionEncodeCalls * controls.size);
+    expect(afterEviction.scans).toBe(reencodeCalls * controls.size);
+    expect(cold.scans).toBeGreaterThan(0);
     expect(coldEncodeCalls).toBeGreaterThan(1);
     expect(evictionEncodeCalls).toBe(coldEncodeCalls);
     expect(reencodeCalls).toBe(coldEncodeCalls);
   });
 
-  it('rescans and re-encodes text above the cache byte capacity', () => {
+  it('rescans and re-encodes unique chunks above the whole-text cache byte capacity', () => {
     const { encode, meter } = makeInitializedFixture();
-    const text = 'x'.repeat(16 * 1024 * 1024 + 1);
+    const text = uniqueChunkedAscii(16 * 1024 * 1024 + 1, 'large');
     const first = measureTextWithScanCount(meter, text);
     const firstEncodeCalls = encode.mock.calls.length;
     const second = measureTextWithScanCount(meter, text);
@@ -299,8 +313,9 @@ describe('GLM successful text cache scan lifecycle', () => {
 
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
-    expect(first.scans).toBe(controls.size);
-    expect(second.scans).toBe(controls.size);
+    expect(first.scans).toBe(firstEncodeCalls * controls.size);
+    expect(second.scans).toBe(first.scans);
+    expect(second.scans).toBeGreaterThan(0);
     expect(firstEncodeCalls).toBeGreaterThan(1);
     expect(secondEncodeCalls).toBe(firstEncodeCalls);
   });
@@ -343,7 +358,7 @@ describe('GLM successful text cache scan lifecycle', () => {
           utf8Bytes: Buffer.byteLength(text, 'utf8'),
           coldScans: coldOperations.scans,
           warmScans: warmOperations.scans,
-          coldChunks: encodeAfterCold,
+          coldChunks: Math.ceil(text.length / 25_000),
           coldEncodeCalls: encodeAfterCold,
           warmEncodeCalls: operations.encode.mock.calls.length - encodeAfterCold,
           coldMs,
@@ -358,7 +373,7 @@ describe('GLM successful text cache scan lifecycle', () => {
       }
     } finally {
       console.log(JSON.stringify({
-        scope: 'Real GLM meter with fixed fake encoder, pre-initialized on empty input. Operations and timing use independent factories; timing has no includes spy. Cold includes the first full scan and encode, while warm samples reuse the exact-text cache. This is not the Phase 2224 Step A pure find/includes microbenchmark.',
+        scope: 'Real GLM meter with fixed fake encoder, pre-initialized on empty input. Operations and timing use independent factories; timing has no includes spy. Cold scans every chunk and encodes cache misses, while warm samples rescan controls and reuse available per-chunk counts. This is not the Phase 2224 Step A pure find/includes microbenchmark.',
         family: 'glm53',
         node: process.version,
         platform: process.platform,
@@ -370,10 +385,12 @@ describe('GLM successful text cache scan lifecycle', () => {
     }
 
     for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(controls.size);
-      expect(row.warmScans, String(row.label)).toBe(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBe(Math.ceil(Number(row.utf16Units) / 25_000));
-      expect(row.coldChunks, String(row.label)).toBe(row.coldEncodeCalls);
+      expect(row.coldScans, String(row.label)).toBe(Number(row.coldChunks) * controls.size);
+      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
+      expect(row.warmScans, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
+      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.coldChunks));
+      expect(row.coldChunks, String(row.label)).toBe(Math.ceil(Number(row.utf16Units) / 25_000));
       expect(row.warmEncodeCalls, String(row.label)).toBe(0);
       expect(row.timingMeasurementsEqual, String(row.label)).toBe(true);
       expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
