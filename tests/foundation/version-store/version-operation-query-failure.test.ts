@@ -220,6 +220,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
 
     const fixture = {
       repositoryDir,
+      workspaceParent,
       events,
       makeStore,
       published: () => git(repositoryDir, 'rev-parse', 'refs/version/published'),
@@ -542,6 +543,10 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     predicate: (args: readonly string[]) => boolean;
     /** merge-base --is-ancestor 的未应用分支真实返回 1；warning 随该非零原文注入。 */
     warningExitCode?: 1;
+    /** The initial workspace locator query has not yet learned its operationId. */
+    locatorWithoutOperationId?: boolean;
+    /** Direct-ref execution failures retain the operation-record diagnostic stage. */
+    directRefQuery?: boolean;
   };
   const ALL_QUERY_FAULTS = ['warning', 'exit', 'signal'] as const;
 
@@ -618,7 +623,13 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
         const error = await pending;
 
         expect(injected.hits()).toBe(1);
-        expect(error).toMatchObject({ context: { stage: 'observe', operationId } });
+        expect(error).toMatchObject({
+          context: {
+            stage: target.directRefQuery === true && fault === 'signal'
+              ? 'operation_record' : 'observe',
+            operationId: target.locatorWithoutOperationId === true ? undefined : operationId,
+          },
+        });
         if (fault === 'warning') {
           expect(error).toMatchObject({ kind: 'observation_failed' });
           expect((error as VersionStoreError).context.evidence).toContain(`stderr=${warning}`);
@@ -729,6 +740,20 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     await expectReadonlySuccess(f, operationId, {
       kind: 'workspace', operationId, workspaceId: workspace.id, path: workspace.path, base,
     });
+    await expectReadonlyFaults(f, operationId, [
+      {
+        name: 'ready-locator',
+        locatorWithoutOperationId: true,
+        directRefQuery: true,
+        predicate: args => args.includes('for-each-ref') &&
+          args.at(-1) === `refs/version/workspace-records/${workspace.id}`,
+      },
+      {
+        name: 'ready-canonical',
+        directRefQuery: true,
+        predicate: args => args.includes('for-each-ref') && args.at(-1) === operationRef(operationId),
+      },
+    ]);
 
     const saveOperation = 'phase2323-readonly-save';
     fsSync.mkdirSync(path.join(workspace.path, 'skills', 'a'), { recursive: true });
@@ -738,11 +763,12 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       kind: 'save', operationId: saveOperation, status: 'completed', workspaceId: workspace.id, version,
     });
 
-    const ready = await readOperationFact(f.repositoryDir, operationId);
-    if (ready.record.kind !== 'begin' || ready.record.state !== 'ready') throw new Error('ready begin fixture expected');
-    await replaceOperationFact(f.repositoryDir, ready, {
-      schema: 2, kind: 'begin', operationId, input: ready.record.input,
-      state: 'planned', workspaceId: ready.record.data.workspaceId, path: ready.record.data.path,
+    const plannedOperation = 'phase2329-readonly-planned-begin';
+    const plannedInput = { kind: 'begin' as const, operationId: plannedOperation, base };
+    const plannedId = `ws-${createHash('sha256').update(`begin:${plannedOperation}`).digest('hex').slice(0, 24)}`;
+    await makeOperationJournal(f.repositoryDir).claim(plannedInput, {
+      schema: 2, kind: 'begin', operationId: plannedOperation, input: plannedInput,
+      state: 'planned', workspaceId: plannedId, path: path.join(f.workspaceParent, plannedId),
     });
     const observed = observedFileSystem(f.repositoryDir);
     const audit = countedAudit();
@@ -751,12 +777,101 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     observed.counts.syncs = 0;
     audit.reset();
     const before = treeFact(f.repositoryDir);
-    await expect(store.inspectOperation(operationId)).rejects.toMatchObject({
-      kind: 'observation_failed', context: { stage: 'observe', operationId },
+    await expect(store.inspectOperation(plannedOperation)).rejects.toMatchObject({
+      kind: 'observation_failed', context: { stage: 'observe', operationId: plannedOperation },
     });
     expect(treeFact(f.repositoryDir)).toBe(before);
     expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
     expect(audit.calls()).toBe(0);
+  });
+
+  it.each(['killed', 'timeout', 'max-buffer'] as const)(
+    'Phase2329 E: direct locator query preserves %s execution failure readonly', async variant => {
+      const f = await makeFixture();
+      const setup = await f.makeStore();
+      const operationId = `phase2329-locator-${variant}`;
+      const workspace = await setup.begin({ operationId, base: f.published() as VersionId });
+      const locator = `refs/version/workspace-records/${workspace.id}`;
+      const tag = `phase2329-locator-${variant}`;
+      const cause = new ProcessExecError({
+        message: tag, output: `output:${tag}`, stderr: `stderr:${tag}`, exitCode: 1,
+        ...(variant === 'killed' ? { killed: true } : {}),
+        ...(variant === 'timeout' ? {
+          killed: true,
+          termination: {
+            status: 'indeterminate' as const, trigger: 'timeout' as const,
+            termSent: true, killSent: true, reason: 'injected timeout',
+          },
+        } : {}),
+        ...(variant === 'max-buffer' ? { maxBufferExceeded: true } : {}),
+      });
+      const gate = deterministicGate();
+      const injected = injectGitFaultOnce(
+        args => args.includes('for-each-ref') && args.at(-1) === locator, gate, { cause },
+      );
+      let armed = false;
+      const exec: Exec = (async (cmd: string, args: string[], opts: unknown) => armed
+        ? injected.execute(cmd, args, opts as never)
+        : realExec(cmd, args, opts as never)) as Exec;
+      const observed = observedFileSystem(f.repositoryDir);
+      const audit = countedAudit();
+      const store = await f.makeStore(exec, observed.fs, audit.audit);
+      armed = true;
+      observed.counts.writes = 0;
+      observed.counts.syncs = 0;
+      audit.reset();
+      const before = treeFact(f.repositoryDir);
+      const pending = store.inspectOperation(operationId).catch((caught: unknown) => caught);
+      try { await gate.entered; } finally { gate.release(); }
+      const error = await pending;
+      expect(injected.hits()).toBe(1);
+      expect(error).toMatchObject({
+        kind: 'backend_failure', cause,
+        context: { stage: 'operation_record', operationId: undefined },
+      });
+      expect(treeFact(f.repositoryDir)).toBe(before);
+      expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+      expect(audit.calls()).toBe(0);
+    },
+  );
+
+  it('Phase2329 E: locator stat failure is not a missing workspace and stays readonly', async () => {
+    const f = await makeFixture();
+    const setup = await f.makeStore();
+    const base = f.published() as VersionId;
+    const operationId = 'phase2329-locator-stat';
+    const workspace = await setup.begin({ operationId, base });
+    const locator = `refs/version/workspace-records/${workspace.id}`;
+    git(f.repositoryDir, 'update-ref', '-d', locator);
+    const statCause = Object.assign(new Error('injected locator stat EACCES'), { code: 'EACCES' });
+    const observed = observedFileSystem(f.repositoryDir);
+    let statHits = 0;
+    const failingFs = new Proxy(observed.fs, {
+      get(object, property, receiver) {
+        if (property === 'stat') {
+          return async (rel: string, options?: { followSymlinks?: boolean }) => {
+            if (rel === path.join('.git', ...locator.split('/'))) {
+              statHits++;
+              expect(options).toEqual({ followSymlinks: false });
+              throw statCause;
+            }
+            return object.stat(rel, options);
+          };
+        }
+        const value = Reflect.get(object, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(object) : value;
+      },
+    });
+    const store = await f.makeStore(undefined, failingFs);
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+    const before = treeFact(f.repositoryDir);
+    await expect(store.inspectOperation(operationId)).rejects.toMatchObject({
+      kind: 'observation_failed', cause: statCause,
+    });
+    expect(statHits).toBe(1);
+    expect(treeFact(f.repositoryDir)).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
   });
 
   it('Phase2323 C: applied save candidate tip/ancestry diagnostics stay readonly', async () => {

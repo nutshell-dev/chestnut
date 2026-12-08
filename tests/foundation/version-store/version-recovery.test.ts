@@ -13,6 +13,7 @@ import { execFileSync, execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import { exec as defaultExec } from '../../../src/foundation/process-exec/index.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
@@ -37,6 +38,44 @@ function git(cwd: string, ...args: string[]): string {
 
 function workspaceRef(workspaceId: string): string {
   return `refs/version/workspaces/${workspaceId}`;
+}
+
+function treeFact(root: string): string {
+  const lines: string[] = [];
+  function visit(abs: string, rel: string): void {
+    const stat = fsSync.lstatSync(abs);
+    if (stat.isDirectory()) {
+      lines.push(`d:${rel}:${stat.mtimeMs}`);
+      for (const name of fsSync.readdirSync(abs).sort()) visit(path.join(abs, name), `${rel}/${name}`);
+    } else {
+      lines.push(`f:${rel}:${stat.mtimeMs}:${fsSync.readFileSync(abs).toString('base64')}`);
+    }
+  }
+  visit(root, '.');
+  return lines.join('\n');
+}
+
+function observedFileSystem(baseDir: string): { fs: FileSystem; counts: { writes: number; syncs: number } } {
+  const target = new NodeFileSystem({ baseDir });
+  const counts = { writes: 0, syncs: 0 };
+  const writes = new Set([
+    'writeAtomic', 'writeAtomicExisting', 'writeAtomicSync', 'writeExclusive', 'writeExclusiveSync',
+    'append', 'appendSync', 'delete', 'deleteSync', 'move', 'moveSync', 'moveDir', 'moveDirSync',
+    'ensureDir', 'ensureDirSync', 'removeDir', 'removeDirSync', 'linkExclusiveSync', 'mkdirExclusiveSync',
+    'chmodSync', 'utimes', 'utimesSync',
+  ]);
+  const fs = new Proxy(target, {
+    get(object, property, receiver) {
+      const value = Reflect.get(object, property, receiver) as unknown;
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        if (property === 'syncSync') counts.syncs++;
+        if (writes.has(String(property))) counts.writes++;
+        return Reflect.apply(value, object, args) as unknown;
+      };
+    },
+  });
+  return { fs, counts };
 }
 
 describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phase 1918 Step D）', () => {
@@ -74,6 +113,34 @@ describe.skipIf(!gitAvailable)('version-store 固定版本读取与恢复（phas
     }
     return store.save({ workspaceId: ws.id, operationId: `${opTag}-save`, message: `edit ${opTag}` });
   }
+
+  it('E: known ready begin with a missing locator fails readonly and replays recovery', async () => {
+    const setup = await makeStore();
+    const base = await setup.readPublished();
+    const operationId = 'phase2329-missing-locator';
+    const workspace = await setup.begin({ operationId, base });
+    const targetRef = `refs/version/workspace-records/${workspace.id}`;
+    const creation = git(repositoryDir(), 'rev-parse', operationRef(operationId));
+    git(repositoryDir(), 'update-ref', '-d', targetRef);
+    const observed = observedFileSystem(repositoryDir());
+    const reader = await makeStore(undefined, observed.fs);
+    observed.counts.writes = 0;
+    observed.counts.syncs = 0;
+    const before = treeFact(repositoryDir());
+    await expect(reader.inspectOperation(operationId)).rejects.toMatchObject({
+      kind: 'observation_failed', message: 'workspace locator publication is incomplete',
+      context: { stage: 'observe', operationId },
+    });
+    expect(treeFact(repositoryDir())).toBe(before);
+    expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
+    const recovered = await makeStore();
+    await expect(recovered.begin({ operationId, base })).resolves.toEqual(workspace);
+    expect(git(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(creation);
+    expect(git(repositoryDir(), 'rev-parse', targetRef)).toBe(creation);
+    await expect(recovered.inspectOperation(operationId)).resolves.toMatchObject({
+      kind: 'workspace', operationId, workspaceId: workspace.id,
+    });
+  });
 
   it('readPublished/pathRevision：初始为 init 提交，发布后推进；未发布 prefix 为 null', async () => {
     const store = await makeStore();
