@@ -1,0 +1,104 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsSync from 'fs';
+import * as path from 'path';
+import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { makeAudit } from '../../helpers/audit.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { convertOperationsToLegacyFixture, versionGit } from './operation-test-helper.js';
+
+const IDENTITY = 'chestnut|chestnut@local|chestnut|chestnut@local';
+const DESCRIPTOR = '.version-store-repository.json';
+
+describe('Phase 2325 Git execution policy', () => {
+  let root: string;
+  let repositoryDir: string;
+  beforeEach(async () => {
+    root = await createTrackedTempDir('version-execution-policy-');
+    repositoryDir = path.join(root, 'repo');
+    fsSync.mkdirSync(repositoryDir);
+  });
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    await cleanupTempDir(root);
+  });
+  function options() {
+    return {
+      repositoryDir,
+      workspaceParent: path.join(root, 'workspaces'),
+      fs: new NodeFileSystem({ baseDir: repositoryDir }),
+      audit: makeAudit().audit,
+    };
+  }
+  function hostileIdentity(source: 'host' | 'local'): void {
+    if (source === 'host') {
+      const home = path.join(root, 'home');
+      fsSync.mkdirSync(home);
+      fsSync.writeFileSync(path.join(home, '.gitconfig'),
+        '[author]\n name=host-author\n email=host-author@example.invalid\n' +
+        '[committer]\n name=host-committer\n email=host-committer@example.invalid\n');
+      vi.stubEnv('HOME', home);
+      return;
+    }
+    for (const [key, value] of [
+      ['author.name', 'local-author'], ['author.email', 'local-author@example.invalid'],
+      ['committer.name', 'local-committer'], ['committer.email', 'local-committer@example.invalid'],
+    ]) versionGit(repositoryDir, 'config', '--local', key, value);
+  }
+  function expectAllCommitIdentities(): void {
+    const commits = versionGit(repositoryDir, 'rev-list', '--all').split('\n').filter(Boolean);
+    expect(commits.length).toBeGreaterThan(0);
+    for (const oid of commits) {
+      expect(versionGit(repositoryDir, 'show', '-s', '--format=%an|%ae|%cn|%ce', oid)).toBe(IDENTITY);
+    }
+    expect(versionGit(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/operations/'))
+      .toContain('refs/version/operations/');
+  }
+  async function publishOne(store: Awaited<ReturnType<typeof createGitVersionStore>>, tag: string) {
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: `${tag}-begin`, base });
+    fsSync.mkdirSync(path.join(workspace.path, 'docs'), { recursive: true });
+    fsSync.writeFileSync(path.join(workspace.path, 'docs', 'item'), tag);
+    const candidate = await store.save({ workspaceId: workspace.id, operationId: `${tag}-save`, message: tag });
+    const result = await store.publish({ operationId: `${tag}-publish`, candidate, prefix: 'docs',
+      expectedPathRevision: await store.pathRevision(base, 'docs'), metadata: tag });
+    expect(result.kind).toBe('published');
+    return { workspace, candidate, result };
+  }
+  it.each(['host', 'local'] as const)('B: %s identity cannot change initial/content/journal commits', async source => {
+    if (source === 'host') hostileIdentity(source);
+    const store = await createGitVersionStore({ ...options(), openMode: 'create-if-absent' }, realExec);
+    if (source === 'local') hostileIdentity(source);
+    const config = fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'));
+    const saved = await publishOne(store, source);
+    const reopened = await createGitVersionStore({ ...options(), openMode: 'existing' }, realExec);
+    expect(await reopened.save({ workspaceId: saved.workspace.id, operationId: `${source}-save`, message: source }))
+      .toBe(saved.candidate);
+    expect(await reopened.inspectOperation(`${source}-publish`)).toEqual(await store.inspectOperation(`${source}-publish`));
+    expectAllCommitIdentities();
+    expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
+  });
+  it('B: initialization resumes with explicit identity and the original repositoryId', async () => {
+    hostileIdentity('host');
+    fsSync.writeFileSync(path.join(repositoryDir, DESCRIPTOR), JSON.stringify({
+      schema: 1, repositoryId: 'resume-policy-id', backend: 'git', state: 'initializing', storageFormat: 1,
+    }));
+    const store = await createGitVersionStore({ ...options(), openMode: 'existing' }, realExec);
+    await publishOne(store, 'resume');
+    expect(JSON.parse(fsSync.readFileSync(path.join(repositoryDir, DESCRIPTOR), 'utf8')))
+      .toMatchObject({ repositoryId: 'resume-policy-id', state: 'ready', storageFormat: 2 });
+    expectAllCommitIdentities();
+  });
+  it.each([false, true])('B: legacy adoption=%s preserves history and fixes imported journal identities', async adopt => {
+    const store = await createGitVersionStore({ ...options(), openMode: 'create-if-absent' }, realExec);
+    const saved = await publishOne(store, 'import');
+    convertOperationsToLegacyFixture(repositoryDir);
+    if (adopt) fsSync.unlinkSync(path.join(repositoryDir, DESCRIPTOR));
+    hostileIdentity('local');
+    const reopened = await createGitVersionStore({ ...options(), openMode: 'existing' }, realExec);
+    expect(await reopened.readPublished()).toBe(saved.result.kind === 'published' ? saved.result.version : undefined);
+    expect(await reopened.inspectOperation('import-save')).toMatchObject({ kind: 'save', status: 'completed' });
+    expectAllCommitIdentities();
+  });
+});

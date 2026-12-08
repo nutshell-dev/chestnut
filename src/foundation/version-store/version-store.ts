@@ -37,6 +37,7 @@ import {
   emitVersionStoreAuditChecked,
 } from './audit-emit.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
+import { VERSION_GIT_IDENTITY } from './git-execution-policy.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -280,6 +281,7 @@ class GitVersionStore implements VersionStore {
     const policy = opts.diagnostics ?? this.ownedDiagnostics();
     const env: Record<string, string> = {
       GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C',
+      ...VERSION_GIT_IDENTITY,
     };
     if (opts.indexFile !== undefined) env.GIT_INDEX_FILE = opts.indexFile;
     let fullArgs = args;
