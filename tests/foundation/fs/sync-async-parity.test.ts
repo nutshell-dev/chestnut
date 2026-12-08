@@ -116,4 +116,33 @@ describe('fs/types.ts: sync/async parity', () => {
 
     await cleanupTempDir(tmpDir);
   });
+
+  it('stat preserves default following and observes the final entry when requested', async () => {
+    const root = fs.realpathSync(await createTrackedTempDir('stat-entry-'));
+    const api = new NodeFileSystem({ baseDir: root });
+    try {
+      fs.writeFileSync(path.join(root, 'target'), 'payload');
+      fs.symlinkSync('target', path.join(root, 'live'));
+      fs.symlinkSync('missing', path.join(root, 'dangling'));
+      expect((await api.stat('live')).isFile).toBe(true);
+      expect((await api.stat('live', { followSymlinks: true })).isFile).toBe(true);
+      expect(api.statSync('live').isFile).toBe(true);
+      expect(api.statSync('live', { followSymlinks: true }).isFile).toBe(true);
+      expect((await api.stat('target', { followSymlinks: false })).isFile).toBe(true);
+      expect(api.statSync('target', { followSymlinks: false }).isFile).toBe(true);
+      for (const name of ['live', 'dangling']) {
+        expect((await api.stat(name, { followSymlinks: false })).mode & 0o170000).toBe(0o120000);
+        expect(api.statSync(name, { followSymlinks: false }).mode & 0o170000).toBe(0o120000);
+      }
+      await expect(api.stat('dangling')).rejects.toBeInstanceOf(FileNotFoundError);
+      expect(() => api.statSync('dangling')).toThrow(FileNotFoundError);
+      await expect(api.stat('missing', { followSymlinks: false })).rejects.toBeInstanceOf(FileNotFoundError);
+      expect(() => api.statSync('missing', { followSymlinks: false })).toThrow(FileNotFoundError);
+      fs.symlinkSync(path.dirname(root), path.join(root, 'outside'));
+      await expect(api.stat('outside', { followSymlinks: false })).rejects.toBeInstanceOf(PathGuardError);
+      expect(() => api.statSync('outside', { followSymlinks: false })).toThrow(PathGuardError);
+    } finally {
+      await cleanupTempDir(root);
+    }
+  });
 });
