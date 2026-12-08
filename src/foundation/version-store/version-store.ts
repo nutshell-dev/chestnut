@@ -506,16 +506,17 @@ class GitVersionStore implements VersionStore {
     validateOperationId(input.operationId);
     const base = await this.requireCommit(input.base, 'base', failureContext('validate', notApplied(), input.operationId));
     const workspaceId = `ws-${sha256ShortHex(`begin:${input.operationId}`, 24)}`;
-    const wsPath = path.join(this.workspaceParent, workspaceId);
+    const proposedPath = path.join(this.workspaceParent, workspaceId);
     const operationInput: OperationInput = { kind: 'begin', operationId: input.operationId, base };
     const planned: OperationRecord = {
       schema: 2, kind: 'begin', operationId: input.operationId, input: operationInput,
-      state: 'planned', workspaceId, path: wsPath,
+      state: 'planned', workspaceId, path: proposedPath,
     };
     // Claim is the first mutation. A different kind/input loser creates no branch or worktree.
     let head = await this.journal.claim(operationInput, planned);
     if (head.record.kind !== 'begin') throw new Error('journal kind invariant');
     if (head.record.state === 'ready') return this.readyBeginResult(head.record.data);
+    const wsPath = head.record.path;
 
     const branch = WORKSPACE_REF_PREFIX + workspaceId;
     const tipProbe = await this.gitExec(['rev-parse', '--verify', '--quiet', `${branch}^{commit}`], {
