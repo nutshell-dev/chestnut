@@ -76,18 +76,28 @@ describe('DeepSeek V4.1 tokenizer assets and cache', () => {
     expect(second.descriptor.revision).toBe('other-generation');
   });
 
-  it('evicts bounded cache entries instead of retaining every full input', async () => {
+  it('evicts bounded chunk entries instead of retaining the full input working set', async () => {
     const meter = await createLLMProvider(config).prepareInputMeter();
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
+    const uniqueChunks = (marker: string): string => {
+      let text = '';
+      for (let block = 0; text.length < 9_000_000; block += 1) {
+        const header = `${marker}${block.toString().padStart(8, '0')}`;
+        text += header + marker.repeat(25_000 - header.length);
+      }
+      return text.slice(0, 9_000_000);
+    };
+    const first = uniqueChunks('a');
+    const second = uniqueChunks('b');
     const measure = (content: string): void => {
       expect(meter.measure({ messages: [{ role: 'user', content }] }).kind).toBe('estimated');
     };
 
     measure(first);
+    const firstPassCalls = tokenizerAsset.encode.mock.calls.length;
+    expect(firstPassCalls).toBeGreaterThan(1);
     measure(second);
-    expect(tokenizerAsset.encode).toHaveBeenCalledTimes(2);
+    expect(tokenizerAsset.encode).toHaveBeenCalledTimes(firstPassCalls * 2);
     measure(first);
-    expect(tokenizerAsset.encode).toHaveBeenCalledTimes(3);
+    expect(tokenizerAsset.encode).toHaveBeenCalledTimes(firstPassCalls * 3);
   });
 });
