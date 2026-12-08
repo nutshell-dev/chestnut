@@ -359,6 +359,7 @@ const RESOURCE_FILES = [
   'tests/foundation/version-store/save-facts.test.ts',
   'tests/foundation/version-store/repository-inspection.test.ts',
   'tests/foundation/version-store/repository-lifecycle.test.ts',
+  'tests/foundation/version-store/git-execution-policy.test.ts',
   'tests/foundation/version-store/version-operation-query-failure.test.ts',
   'tests/foundation/version-store/version-recovery.test.ts',
   'tests/foundation/version-store/version-publish.test.ts',

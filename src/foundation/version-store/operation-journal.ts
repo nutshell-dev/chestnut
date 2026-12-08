@@ -25,6 +25,7 @@ import {
   type WorkspaceRecord,
 } from './operation-records.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
+import { VERSION_GIT_IDENTITY } from './git-execution-policy.js';
 import { guardedRefTransaction, isExactRefLock } from './git-ref-transaction.js';
 import {
   VersionStoreError,
@@ -136,7 +137,7 @@ export class GitOperationJournal implements OperationJournal {
         '--git-dir', this.options.realGitDir, ...args,
       ], {
         cwd: this.options.repositoryDir,
-        env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C' },
+        env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0', LC_ALL: 'C', ...VERSION_GIT_IDENTITY },
         stdin: opts.stdin,
       });
       const diagnostic = this.diagnosticContext(operationId, fact);

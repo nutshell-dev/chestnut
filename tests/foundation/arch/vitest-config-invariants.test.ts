@@ -504,6 +504,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/foundation/version-store/save-facts.test.ts',
     'tests/foundation/version-store/repository-inspection.test.ts',
     'tests/foundation/version-store/repository-lifecycle.test.ts',
+    'tests/foundation/version-store/git-execution-policy.test.ts',
     'tests/foundation/version-store/version-operation-query-failure.test.ts',
     'tests/foundation/version-store/version-recovery.test.ts',
     'tests/foundation/version-store/version-publish.test.ts',
