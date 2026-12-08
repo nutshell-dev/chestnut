@@ -50,7 +50,6 @@ interface DescriptorObservation {
 
 interface GitProbe {
   realGitDir: string;
-  marker: string | undefined;
 }
 
 type WriteIntent = 'create' | 'resume' | 'adopt' | 'upgrade';
@@ -309,8 +308,7 @@ async function probeGit(
       ]),
     };
   }
-  const marker = await readLegacyMarker(options, execute, policy, realGitDir);
-  return { probe: { realGitDir, marker } };
+  return { probe: { realGitDir } };
 }
 
 /** Read one last value; retain diagnostics and distinguish absence from failure. */
@@ -358,7 +356,6 @@ async function operationalEvidence(
   storageFormat: 1 | 2 = 1,
 ): Promise<readonly string[]> {
   const evidence: string[] = [];
-  if (probe.marker !== '1918') evidence.push('missing-version-store-marker');
   const gitArgs = [probe.realGitDir, path.dirname(probe.realGitDir)] as const;
   const head = await observationGit(
     execute, options.repositoryDir, ...gitArgs, policy, ['symbolic-ref', 'HEAD'],
@@ -456,11 +453,12 @@ async function observeRepository(
         realGitDir: probe.realGitDir,
       };
     }
-    if (probe.marker !== '1918') {
+    const marker = await readLegacyMarker(options, execute, policy, probe.realGitDir);
+    if (marker !== '1918') {
       return {
         inspection: incompatible('local Git repository has no VersionStore ownership marker', [
           'foreign-git-repository',
-          `chestnut.versionstore=${probe.marker ?? '<absent>'}`,
+          `chestnut.versionstore=${marker ?? '<absent>'}`,
         ]),
         realGitDir: probe.realGitDir,
       };
@@ -749,7 +747,7 @@ class GitRepositoryLifecycle {
     if (
       !published.ok || !SHA1_RE.test(published.stdout) ||
       !(await objectType(
-        this.options, this.execute, this.ownedPolicy(), { realGitDir, marker: undefined }, published.stdout, 'commit',
+        this.options, this.execute, this.ownedPolicy(), { realGitDir }, published.stdout, 'commit',
       ))
     ) {
       throw openFailure(
@@ -929,17 +927,9 @@ class GitRepositoryLifecycle {
       ['core.fsyncMethod', 'fsync'],
     ] as const) {
       // Format upgrade validates data, not stored runtime preferences.
-      if (intent === 'upgrade' && key !== 'chestnut.versionstore') continue;
+      if (intent === 'upgrade') continue;
       const current = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
       if (current.ok && current.stdout === value) continue;
-      if (intent === 'upgrade') {
-        throw openFailure(
-          'repository_incompatible',
-          `upgrade requires valid existing config ${key}; no repair was written`,
-          current.ok ? undefined : current.cause,
-          current.ok ? [`${key}=${current.stdout}`] : gitFailureEvidence(current),
-        );
-      }
       if (!current.ok && current.exitCode !== 1) {
         throw openFailure(
           'repo_init_failed',
