@@ -544,7 +544,6 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     /** merge-base --is-ancestor 的未应用分支真实返回 1；warning 随该非零原文注入。 */
     warningExitCode?: 1;
     /** The initial workspace locator query has not yet learned its operationId. */
-    locatorWithoutOperationId?: boolean;
     /** Direct-ref execution failures retain the operation-record diagnostic stage. */
     directRefQuery?: boolean;
   };
@@ -627,7 +626,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
           context: {
             stage: target.directRefQuery === true && fault === 'signal'
               ? 'operation_record' : 'observe',
-            operationId: target.locatorWithoutOperationId === true ? undefined : operationId,
+            operationId,
           },
         });
         if (fault === 'warning') {
@@ -743,7 +742,6 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
     await expectReadonlyFaults(f, operationId, [
       {
         name: 'ready-locator',
-        locatorWithoutOperationId: true,
         directRefQuery: true,
         predicate: args => args.includes('for-each-ref') &&
           args.at(-1) === `refs/version/workspace-records/${workspace.id}`,
@@ -751,7 +749,8 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       {
         name: 'ready-canonical',
         directRefQuery: true,
-        predicate: args => args.includes('for-each-ref') && args.at(-1) === operationRef(operationId),
+        predicate: args => args.includes('rev-parse') && args.includes('--quiet') &&
+          args.at(-1) === operationRef(operationId),
       },
     ]);
 
@@ -827,7 +826,7 @@ describe.skipIf(!gitAvailable)('version-store 发布对账查询失败（phase 1
       expect(injected.hits()).toBe(1);
       expect(error).toMatchObject({
         kind: 'backend_failure', cause,
-        context: { stage: 'operation_record', operationId: undefined },
+        context: { stage: 'operation_record', operationId },
       });
       expect(treeFact(f.repositoryDir)).toBe(before);
       expect(observed.counts).toEqual({ writes: 0, syncs: 0 });
