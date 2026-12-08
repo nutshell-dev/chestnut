@@ -69,6 +69,22 @@ describe('launcher 错误状态同步（Step F 矩阵）', () => {
     });
   });
 
+  it('R15 recovery_required blocked 展示原始计量 reason', () => {
+    const mapper = new LauncherActivityMapper(CLAW);
+    const ts = 1_700_000_000_000;
+    expect(mapper.map({
+      ts, type: 'context_trim_blocked', reason: 'recovery_required',
+      detail: 'asset_initialization_failed', trace_id: 't1',
+    } as never)).toEqual({
+      phase: 'blocked',
+      detail: formatClawBarError(CLAW, {
+        kind: 'blocked', message: 'context blocked (recovery_required): asset_initialization_failed',
+      }),
+      sinceMs: ts,
+      traceId: 't1',
+    });
+  });
+
   it('turn_interrupted → interrupted 错误行（保留可见，不再静默 idle）', () => {
     const mapper = new LauncherActivityMapper(CLAW);
     const ts = 1_700_000_000_000;
