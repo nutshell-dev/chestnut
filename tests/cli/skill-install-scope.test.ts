@@ -269,7 +269,7 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe(claimBytes);
   });
 
-  it('竞态窗口：入口前检后出现的旧 claim 在接管前仍被拒绝（factory 可已装配，claim 零改写）', async () => {
+  it('竞态窗口：入口前检后出现的旧 claim 在实际读取点拒绝（零 factory，claim 零改写）', async () => {
     const intent = {
       schema_version: 2,
       token: 'tok-race',
@@ -311,7 +311,7 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     await expect(
       skillInstallUserCommand({ fsFactory: raceFactory }, src),
     ).rejects.toThrow(/legacy workspace skills target/);
-    // 竞态路径不谎称 factory 零调用；但旧 claim 必须零改写、无接管
+    expect(factoryCalls).toBe(0);
     expect(fsSync.readFileSync(rootClaimPath(), 'utf-8')).toBe(claimBytes);
     expect(fsSync.existsSync(motionSkillDir())).toBe(false);
   });

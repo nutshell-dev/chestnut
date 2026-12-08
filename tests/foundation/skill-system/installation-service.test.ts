@@ -7,8 +7,8 @@
  * - 池来源固定 begin 读到的 v1，并发发布 v2 不改变本次安装；
  * - 首次预检后插入旧 claim 的竞态窗口仍拒绝接管（第二次预检）。
  *
- * 版本服务只经同模块 createSkillVersions 的真实结果，测试使用 module spy 外包装
- * 选定导出/import 行为，不新建测试专用安装实现。
+ * 版本服务只经同模块 createSkillVersions 的真实结果，测试使用 module spy 验证
+ * 延迟创建/同实例复用，或外包装选定导出/import 行为，不新建测试专用安装实现。
  */
 
 import { describe, it, expect, afterEach, vi } from 'vitest';
@@ -22,17 +22,18 @@ import {
   createSkillVersions,
   SkillInstallationError,
   SkillSystem,
-  SkillVersionError,
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { SKILL_COMMIT_PROOF } from '../../../src/foundation/skill-system/skill-paths.js';
+import * as versionService from '../../../src/foundation/skill-system/version-service.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 const SKILL_MD = (name: string, desc: string, body: string) =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
+const originalCreateSkillVersions = versionService.createSkillVersions;
 
 describe('phase 2304 Step C: SkillSystem installation owner', () => {
   let tmpDir: string;
@@ -307,8 +308,8 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
     expect(failure).toBeInstanceOf(SkillInstallationError);
     expect((failure as SkillInstallationError).kind).toBe('unsupported_record');
     expect((failure as SkillInstallationError).message).toMatch(/legacy workspace skills target/);
-    // 竞态路径不谎称 factory 零调用；旧 claim 必须零改写、无接管。
-    expect(factoryCalls).toBe(1);
+    // 第二次只读预检在版本 factory 前拒绝旧 claim；旧 claim 必须零改写、无接管。
+    expect(factoryCalls).toBe(0);
     expect(fs.readFileSync(claimPath(), 'utf-8')).toBe(legacyBytes);
     expect(fs.existsSync(path.join(paths().localSkillsDirectory, 'myskill'))).toBe(false);
   });
@@ -454,9 +455,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     return { intent, payload };
   }
 
-  it.each([
-    ['not_found', new SkillVersionError('not_found', 'simulated latest not_found')],
-  ])('H01 all-published recovery performs zero latest query/export (%s)', async (_label, fault) => {
+  it('H01 all-published recovery performs zero version resource creation', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h01-');
     const p = paths();
     const v1 = await publishPool('a', 'v1');
@@ -467,21 +466,20 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
       fs.rmSync(path.join(p.bobSkills, name), { recursive: true, force: true });
     }
 
-    let readHits = 0;
-    let exportHits = 0;
-    wrapSkillVersions((real) => withVersions(real, {
-      readPublished: async () => { readHits++; throw fault; },
-      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
-    }));
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
 
     const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
-    expect(readHits).toBe(0);
-    expect(exportHits).toBe(0);
+    expect(factoryCalls).toBe(0);
     expect(result.operationId).toBe(intent.id);
     expect(result.sourceVersion).toBe(v1);
     expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toBe(payload);
     expect(fs.existsSync(p.bobClaim)).toBe(false);
     expect(fs.existsSync(path.join(p.bobTarget, SKILL_COMMIT_PROOF))).toBe(false);
+    expect(fs.readdirSync(p.bobSkills).some((n) => n.startsWith('.skill-srcsnap-'))).toBe(false);
   });
 
   it('J05 legacy single-target alias recovery reports published in result and COMPLETED', async () => {
@@ -500,20 +498,18 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     before.targets[0].id = 'claw';
     fs.writeFileSync(p.bobClaim, JSON.stringify(before, null, 2));
 
-    let readHits = 0;
-    let exportHits = 0;
-    wrapSkillVersions((real) => withVersions(real, {
-      readPublished: async () => { readHits++; throw new Error('latest must not be read'); },
-      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
-    }));
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
     const audit = createAuditWriter(new NodeFileSystem({ baseDir: tmpDir }), 'audit.tsv');
     const result = await makeInstallations(defaultFactory, audit).installPublished({
       name: 'myskill',
       targetSkillsDirectory: p.bobSkills,
     });
 
-    expect(readHits).toBe(0);
-    expect(exportHits).toBe(0);
+    expect(factoryCalls).toBe(0);
     expect(result.operationId).toBe(before.id);
     expect(result.sourceVersion).toBe(v1);
     expect(result.targets[0]?.state).toBe('published');
@@ -606,7 +602,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(fs.existsSync(p.bobTarget)).toBe(false);
   });
 
-  it('H04a legacy with a complete snapshot reuses it with zero query/export', async () => {
+  it('H04a legacy with a complete snapshot reuses it with zero version resources', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h04a-');
     const p = paths();
     const v1 = await publishPool('a', 'v1');
@@ -615,17 +611,49 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: snapshot });
     writeClaim(p.bobClaim, legacyIntent(manifestOf(snapshot), '.skill-srcsnap-myskill-legacy'));
 
-    let readHits = 0;
-    let exportHits = 0;
-    wrapSkillVersions((real) => withVersions(real, {
-      readPublished: async () => { readHits++; throw new Error('must not read latest'); },
-      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
-    }));
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
     const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
-    expect(readHits).toBe(0);
-    expect(exportHits).toBe(0);
+    expect(factoryCalls).toBe(0);
+    expect(result.operationId).toBe('install-legacy');
     expect(result.sourceVersion).toBeUndefined();
     expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(fs.existsSync(p.bobClaim)).toBe(false);
+    expect(fs.existsSync(snapshot)).toBe(false);
+  });
+
+  it('H04a corrupt complete snapshot stays conflict without initializing version resources', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-h04a-corrupt-');
+    const p = paths();
+    const v1 = await publishPool('a', 'v1');
+    fs.mkdirSync(p.bobSkills, { recursive: true });
+    const snapshot = path.join(p.bobSkills, '.skill-srcsnap-myskill-legacy');
+    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: snapshot });
+    writeClaim(p.bobClaim, legacyIntent(manifestOf(snapshot), '.skill-srcsnap-myskill-legacy'));
+    fs.writeFileSync(path.join(snapshot, 'run.sh'), 'echo corrupted\n');
+    const before = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
+    const failure = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('conflict');
+    expect(factoryCalls).toBe(0);
+    const retained = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(retained.id).toBe(before.id);
+    expect(retained.source).toBe(before.source);
+    expect(retained.sourceVersion).toBeUndefined();
+    expect(retained.manifest).toEqual(before.manifest);
+    expect(fs.readFileSync(path.join(snapshot, 'run.sh'), 'utf-8')).toBe('echo corrupted\n');
+    expect(fs.existsSync(p.bobTarget)).toBe(false);
   });
 
   it('H04b legacy without snapshot selects v1 once as comparison material only', async () => {
@@ -695,7 +723,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(fs.existsSync(p.bobTarget)).toBe(false);
   });
 
-  it('H04d legacy all-published recovery performs zero query/export', async () => {
+  it('H04d legacy all-published recovery performs zero version resource creation', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h04d-');
     const p = paths();
     const v1 = await publishPool('a', 'v1');
@@ -706,17 +734,57 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     (intent.targets as { state: string }[])[0].state = 'published';
     writeClaim(p.bobClaim, intent);
 
-    let readHits = 0;
-    let exportHits = 0;
-    wrapSkillVersions((real) => withVersions(real, {
-      readPublished: async () => { readHits++; throw new Error('must not read latest'); },
-      exportSkillVersion: async (input) => { exportHits++; return real.exportSkillVersion(input); },
-    }));
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
     const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
-    expect(readHits).toBe(0);
-    expect(exportHits).toBe(0);
+    expect(factoryCalls).toBe(0);
+    expect(result.operationId).toBe('install-legacy');
     expect(result.sourceVersion).toBeUndefined();
     expect(fs.existsSync(p.bobClaim)).toBe(false);
+  });
+
+  it('mixed local recovery with a published pool completes only the directory without version resources', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-mixed-local-');
+    const p = paths();
+    const src = makeSource('a', 'v1');
+    fs.mkdirSync(p.localInstallationDirectory, { recursive: true });
+    const snapshotName = '.skill-srcsnap-myskill-mixed';
+    const snapshot = path.join(p.localInstallationDirectory, snapshotName);
+    fs.cpSync(src, snapshot, { recursive: true });
+    writeClaim(p.claimPath, {
+      schema_version: 4,
+      token: 'tok-mixed',
+      id: 'install-mixed',
+      skillName: 'myskill',
+      source: src,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: manifestOf(snapshot),
+      sourceSnapshot: snapshotName,
+      targets: [
+        { id: 'user', state: 'pending', preState: 'absent' },
+        { id: 'dispatch', state: 'published' },
+      ],
+    });
+
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw new Error('version resources must not be initialized');
+    });
+    const result = await makeInstallations().installFromDirectory({ sourceDirectory: src });
+
+    expect(factoryCalls).toBe(0);
+    expect(result.operationId).toBe('install-mixed');
+    expect(result.resumed).toBe(true);
+    expect(result.targets).toMatchObject([{ state: 'published' }, { state: 'published' }]);
+    expect(fs.readFileSync(path.join(p.localSkillsDirectory, 'myskill', 'SKILL.md'), 'utf-8'))
+      .toContain('# myskill v1');
+    expect(fs.existsSync(p.claimPath)).toBe(false);
+    expect(fs.existsSync(snapshot)).toBe(false);
   });
 
   it('H05 fresh pool install selects once and persists the claim before export', async () => {
@@ -866,6 +934,74 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     expect(v2).not.toBe(v1);
   });
 
+
+  it('concurrent installs on one service share the in-flight version resource promise', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-version-promise-');
+    const p = paths();
+    const makeNamedSource = (parent: string, name: string): string => {
+      const src = path.join(tmpDir, parent, name);
+      fs.mkdirSync(src, { recursive: true });
+      fs.writeFileSync(path.join(src, 'SKILL.md'), SKILL_MD(name, `desc ${name}`, `# ${name}\n`));
+      return src;
+    };
+    let factoryCalls = 0;
+    let releaseFactory!: () => void;
+    let markFactoryEntered!: () => void;
+    const factoryEntered = new Promise<void>((resolve) => { markFactoryEntered = resolve; });
+    const factoryGate = new Promise<void>((resolve) => { releaseFactory = resolve; });
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async (opts) => {
+      factoryCalls++;
+      markFactoryEntered();
+      await factoryGate;
+      return originalCreateSkillVersions(opts);
+    });
+    const installations = makeInstallations();
+
+    const pending = [
+      installations.installFromDirectory({ sourceDirectory: makeNamedSource('a', 'alpha') }),
+      installations.installFromDirectory({ sourceDirectory: makeNamedSource('b', 'beta') }),
+    ];
+    await factoryEntered;
+    await vi.waitFor(() => {
+      expect(fs.existsSync(path.join(p.localSkillsDirectory, 'alpha', 'SKILL.md'))).toBe(true);
+      expect(fs.existsSync(path.join(p.localSkillsDirectory, 'beta', 'SKILL.md'))).toBe(true);
+    });
+    releaseFactory();
+    const results = await Promise.all(pending);
+
+    expect(factoryCalls).toBe(1);
+    expect(results.map((result) => result.name)).toEqual(['alpha', 'beta']);
+    expect(results.every((result) => result.targets.every((target) => target.state === 'published'))).toBe(true);
+  });
+
+  it('a rejected version resource promise is retryable on the same service', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-version-retry-');
+    const p = paths();
+    const src = makeSource('a', 'v1');
+    const injected = Object.assign(new Error('simulated version init failure'), { code: 'EIO' });
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async (opts) => {
+      factoryCalls++;
+      if (factoryCalls === 1) throw injected;
+      return originalCreateSkillVersions(opts);
+    });
+    const installations = makeInstallations();
+
+    const failure = await installations.installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    expect((failure as SkillInstallationError).kind).toBe('io_failed');
+    expect((failure as SkillInstallationError).cause).toBe(injected);
+    const interrupted = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
+    killHolder(p.claimPath);
+
+    const result = await installations.installFromDirectory({ sourceDirectory: src });
+    expect(factoryCalls).toBe(2);
+    expect(result.operationId).toBe(interrupted.id);
+    expect(result.resumed).toBe(true);
+    expect(result.targets.every((target) => target.state === 'published')).toBe(true);
+    expect(fs.existsSync(p.claimPath)).toBe(false);
+  });
 
   it('K08 helper binds the actual third-read record, not the earlier preflight record', async () => {
     tmpDir = await createTrackedTempDir('skill-install-k08-');

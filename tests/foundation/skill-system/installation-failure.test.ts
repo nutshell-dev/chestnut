@@ -16,6 +16,7 @@ import {
   SkillInstallationError,
 } from '../../../src/foundation/skill-system/index.js';
 import { SKILL_COMMIT_PROOF, SKILL_PUBLISH_MARKER } from '../../../src/foundation/skill-system/skill-paths.js';
+import * as versionService from '../../../src/foundation/skill-system/version-service.js';
 import { createAuditWriter, createAuditReader, type AuditRecord, type AuditLog } from '../../../src/foundation/audit/index.js';
 import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -23,6 +24,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 const SKILL_MD = (name: string, desc: string, body: string) =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
+const originalCreateSkillVersions = versionService.createSkillVersions;
 
 describe('phase 2304 Step D: installation failure facts', () => {
   let tmpDir: string;
@@ -757,6 +759,92 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
     }
     expect(fs.existsSync(p.claimPath)).toBe(true);
     expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toBe(userPayload);
+  });
+
+  it('local pool initialization failure preserves partial delivery and retries the same operation', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-init-partial-');
+    const p = paths();
+    const src = makeSource('v1');
+    const injected = Object.assign(new Error('version pool init EIO'), { code: 'EIO' });
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async (opts) => {
+      factoryCalls++;
+      if (factoryCalls === 1) throw injected;
+      return originalCreateSkillVersions(opts);
+    });
+    const installations = makeInstallations();
+
+    const failure = await installations.installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(injected);
+    expect(typed.details.evidence).toContain(p.claimPath);
+    expect(typed.details.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: 'version_resources_init', error: injected }),
+    ]));
+    const interrupted = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
+    expect(typed.details.operationId).toBe(interrupted.id);
+    expect(typed.details.targets).toMatchObject([
+      { directory: p.targetAbs, state: 'published' },
+      { directory: path.join(p.poolDir, 'myskill'), state: 'pending' },
+    ]);
+    expect(interrupted.targets).toEqual([
+      { id: 'user', state: 'published', preState: 'absent' },
+      { id: 'dispatch', state: 'pending' },
+    ]);
+
+    fs.writeFileSync(path.join(p.targetAbs, 'SKILL.md'), '# user edited after partial install\n');
+    killHolderAt(p.claimPath);
+    const result = await installations.installFromDirectory({ sourceDirectory: src });
+    expect(factoryCalls).toBe(2);
+    expect(result.operationId).toBe(interrupted.id);
+    expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8'))
+      .toBe('# user edited after partial install\n');
+    expect(await (await poolVersions()).loadPublished('myskill')).toContain('# myskill v1');
+  });
+
+  it('fixed-source initialization failure preserves the recorded version without a latest query', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-init-fixed-');
+    const p = paths();
+    const v1 = await publishPool('v1');
+    fs.mkdirSync(p.bobSkills, { recursive: true });
+    const intent = {
+      schema_version: 3,
+      token: 'tok-fixed-init',
+      id: 'install-fixed-init',
+      skillName: 'myskill',
+      source: 'dispatch://myskill',
+      sourceVersion: v1,
+      pid: 99999,
+      startedAt: new Date().toISOString(),
+      manifest: [],
+      sourceSnapshot: '.skill-srcsnap-myskill-missing',
+      targets: [{ id: 'claw', state: 'pending', preState: 'absent' }],
+    };
+    fs.writeFileSync(p.bobClaim, JSON.stringify(intent, null, 2));
+    const injected = Object.assign(new Error('fixed source init EIO'), { code: 'EIO' });
+    let factoryCalls = 0;
+    vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
+      factoryCalls++;
+      throw injected;
+    });
+
+    const failure = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(injected);
+    expect(typed.details.operationId).toBe(intent.id);
+    expect(typed.details.sourceVersion).toBe(v1);
+    expect(factoryCalls).toBe(1);
+    const retained = JSON.parse(fs.readFileSync(p.bobClaim, 'utf-8'));
+    expect(retained.id).toBe(intent.id);
+    expect(retained.sourceVersion).toBe(v1);
+    expect(retained.manifest).toEqual([]);
+    expect(fs.existsSync(p.bobTarget)).toBe(false);
   });
 
   it.each(TAKEOVER_FAULTS)('K07a recovery after takeover fault (%s) keeps original id/version and user edit', async (fault) => {
