@@ -25,7 +25,7 @@ import {
   type WorkspaceRecord,
 } from './operation-records.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
-import { VERSION_GIT_IDENTITY } from './git-execution-policy.js';
+import { VERSION_GIT_IDENTITY, VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 import { guardedRefTransaction, isExactRefLock } from './git-ref-transaction.js';
 import {
   VersionStoreError,
@@ -133,7 +133,7 @@ export class GitOperationJournal implements OperationJournal {
   ): Promise<GitResult> {
     try {
       const result = await this.options.execute('git', [
-        '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync',
+        ...VERSION_GIT_SYNC_ARGS,
         '--git-dir', this.options.realGitDir, ...args,
       ], {
         cwd: this.options.repositoryDir,

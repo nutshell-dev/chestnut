@@ -16,7 +16,7 @@ import {
 } from './audit-emit.js';
 import { parseObservedConfig } from './config-observation.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
-import { VERSION_GIT_IDENTITY } from './git-execution-policy.js';
+import { VERSION_GIT_IDENTITY, VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 import { GitOperationJournal } from './operation-journal.js';
 import { importLegacyOperationRecords, scanLegacyOperationRecords } from './legacy-records.js';
 import {
@@ -585,7 +585,7 @@ class GitRepositoryLifecycle {
   ): Promise<GitResult> {
     const fullArgs = opts.gitDir === undefined ? [...args] : ['--git-dir', opts.gitDir, ...args];
     try {
-      const result = await this.execute('git', fullArgs, {
+      const result = await this.execute('git', [...VERSION_GIT_SYNC_ARGS, ...fullArgs], {
         cwd: this.options.repositoryDir,
         env: { ...OBSERVATION_ENV, ...VERSION_GIT_IDENTITY },
         stdin: opts.stdin,
