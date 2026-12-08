@@ -133,6 +133,23 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     expect(logs).toContain('dispatch pool');
   });
 
+  it('创建与更新都报告已安装/已发布，且更新目标为最新内容', async () => {
+    await skillInstallUserCommand(deps, makeSkillSource('a', 'origin v1', 'v1'));
+    expect(logSpy.mock.calls.map((call) => call[0])).toEqual([
+      'Installed Motion self skill at .chestnut/motion/skills/myskill',
+      'Published dispatch pool version of myskill',
+    ]);
+
+    logSpy.mockClear();
+    await skillInstallUserCommand(deps, makeSkillSource('b', 'origin v2', 'v2'));
+    expect(logSpy.mock.calls.map((call) => call[0])).toEqual([
+      'Installed Motion self skill at .chestnut/motion/skills/myskill',
+      'Published dispatch pool version of myskill',
+    ]);
+    expect(fsSync.readFileSync(path.join(motionSkillDir(), 'SKILL.md'), 'utf-8')).toContain('# myskill v2');
+    expect(await (await makeVersions()).loadPublished('myskill')).toContain('# myskill v2');
+  });
+
   it('同名隔离：安装后编辑 Motion 自有副本不改池版本；池→claw 取池固定版本', async () => {
     const src = makeSkillSource('a', 'origin', 'v1');
     await skillInstallUserCommand(deps, src);
