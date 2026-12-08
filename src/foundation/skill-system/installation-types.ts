@@ -11,7 +11,6 @@ export interface SkillInstallationTarget {
   kind: 'directory' | 'version_pool';
   directory: string;
   state: 'pending' | 'published' | 'unknown';
-  existedBefore?: boolean;
 }
 
 /** 安装过程中的可观察诊断（stage/path + 原始错误对象）。 */

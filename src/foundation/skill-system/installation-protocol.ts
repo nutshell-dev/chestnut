@@ -258,13 +258,10 @@ export function intentTargetViews(
       : raw === 'published'
         ? 'published'
         : raw === undefined || raw === 'pending' ? 'pending' : 'unknown';
-    const existedBefore = t.existedBefore
-      ?? (recorded?.preState === undefined ? undefined : recorded.preState !== 'absent');
     return {
       kind: t.kind,
       directory: t.absPath,
       state,
-      ...(existedBefore !== undefined ? { existedBefore } : {}),
     };
   });
 }
@@ -1290,7 +1287,6 @@ export interface RunSkillInstallTarget {
   id: string;
   absPath: string;
   kind: 'directory' | 'version_pool';
-  existedBefore?: boolean;
 }
 
 export interface RunSkillInstallOptions {
@@ -1356,7 +1352,6 @@ export async function runSkillInstall(
         kind: t.kind,
         directory: t.absPath,
         state: 'pending' as const,
-        ...(t.existedBefore !== undefined ? { existedBefore: t.existedBefore } : {}),
       }));
     },
     diagnostics,

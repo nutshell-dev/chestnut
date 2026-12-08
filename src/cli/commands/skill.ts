@@ -24,7 +24,6 @@ import {
   SkillInstallationError,
   type SkillInstallations,
   type SkillInstallationResult,
-  type SkillInstallationTarget,
 } from '../../foundation/skill-system/index.js';
 import { noopAuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
@@ -135,13 +134,6 @@ function reportDiagnostics(result: SkillInstallationResult): void {
   }
 }
 
-function targetAt(
-  result: SkillInstallationResult,
-  predicate: (target: SkillInstallationTarget) => boolean,
-): SkillInstallationTarget | undefined {
-  return result.targets.find(predicate);
-}
-
 /**
  * User mode: install skill from local path（Phase 1929 Step D：既定双目标语义）
  * - Motion 自有副本：.chestnut/motion/skills/{skillName}/（skill list 默认目标可见）
@@ -157,7 +149,7 @@ export async function skillInstallUserCommand(
   const sourceAbs = path.resolve(sourcePath);
   // Skill name = source directory name；身份/布局校验属 owner（invalid_input）。
   const skillName = path.basename(sourceAbs);
-  const { motionDir, installations } = bindInstallations(deps, audit);
+  const { installations } = bindInstallations(deps, audit);
 
   let result: SkillInstallationResult;
   try {
@@ -168,14 +160,8 @@ export async function skillInstallUserCommand(
 
   // 成功 audit/输出只在 owner 确认全部目标 published 后发出。
   audit?.write(CLI_AUDIT_EVENTS.SKILL_INSTALL, `mode=user`, `skill=${skillName}`);
-  const userTarget = targetAt(
-    result,
-    (t) => t.kind === 'directory'
-      && path.resolve(t.directory) === path.resolve(path.join(motionDir, SKILLS_DIR_DEFAULT, skillName)),
-  );
-  const dispatchTarget = targetAt(result, (t) => t.kind === 'version_pool');
-  console.log(`${userTarget?.existedBefore === true ? 'Updated' : 'Installed'} Motion self skill at .chestnut/motion/skills/${skillName}`);
-  console.log(`${dispatchTarget?.existedBefore === true ? 'Updated' : 'Published'} dispatch pool version of ${skillName}`);
+  console.log(`Installed Motion self skill at .chestnut/motion/skills/${skillName}`);
+  console.log(`Published dispatch pool version of ${skillName}`);
   if (result.resumed) {
     console.log(`  (resumed an interrupted install; remaining targets published)`);
   }

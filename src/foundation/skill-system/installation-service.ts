@@ -12,7 +12,7 @@
 
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
-import { isFileNotFound, type FileSystem } from '../fs/index.js';
+import type { FileSystem } from '../fs/index.js';
 import { newShortUuid } from '../node-utils/index.js';
 import {
   createSkillVersions,
@@ -196,34 +196,6 @@ class SkillInstallationService implements SkillInstallations {
       throw this.versionsFailure(name, error);
     }
 
-    let dispatchExists = false;
-    try {
-      await versions.readPublished(name);
-      dispatchExists = true;
-    } catch (error) {
-      if (error instanceof SkillVersionError && error.kind === 'not_found') {
-        dispatchExists = false;
-      } else if (error instanceof SkillVersionError) {
-        throw serviceError(
-          name,
-          'source_version_unavailable',
-          `Skill "${name}" dispatch pool state is unreadable: ${error.message}`,
-          { cause: error, evidence: error.evidence },
-        );
-      } else {
-        throw serviceError(
-          name,
-          'io_failed',
-          `Skill "${name}" dispatch pool state could not be read`,
-          { cause: error },
-        );
-      }
-    }
-
-    const userExists = this.opts.fsFactory(this.opts.localSkillsDirectory).existsSync(name);
-    targetDefs[0].existedBefore = userExists;
-    targetDefs[1].existedBefore = dispatchExists;
-
     try {
       const result = await runSkillInstall(
         { fsFactory: this.opts.fsFactory },
@@ -322,20 +294,6 @@ class SkillInstallationService implements SkillInstallations {
     } catch (error) {
       throw this.versionsFailure(name, error);
     }
-
-    let targetPresent = false;
-    try {
-      targetPresent = await claimFs.stat(name).then(() => true).catch((err: unknown) => {
-        if (isFileNotFound(err) || (err as NodeJS.ErrnoException)?.code === 'ENOTDIR') return false;
-        throw err;
-      });
-    } catch (error) {
-      throw serviceError(name, 'io_failed', `Skill target "${targetAbs}" state is unreadable`, {
-        cause: error,
-        evidence: [targetAbs],
-      });
-    }
-    targetDef.existedBefore = targetPresent;
 
     try {
       const result = await runSkillInstall(
@@ -453,7 +411,6 @@ function resultTargets(targets: readonly RunSkillInstallTarget[]): SkillInstalla
     kind: t.kind,
     directory: t.absPath,
     state: 'pending',
-    ...(t.existedBefore !== undefined ? { existedBefore: t.existedBefore } : {}),
   }));
 }
 

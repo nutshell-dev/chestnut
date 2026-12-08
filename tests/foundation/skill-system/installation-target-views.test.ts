@@ -2,8 +2,8 @@
  * Phase 2304 Step J：恢复目标事实映射逐格合同。
  *
  * 直接导入私有投影器；显式输入/期望值，不复制生产映射算法生成 expected。
- * 覆盖精确 ID / 旧单目标别名 / unknown 覆盖 / 多目标错位 / preState 与
- * binding existedBefore 优先级。
+ * 覆盖精确 ID / 旧单目标别名 / unknown 覆盖 / 多目标错位；历史 preState
+ * 只保留在原始记录中，不产生公开显示字段。
  */
 
 import { describe, expect, it } from 'vitest';
@@ -56,11 +56,10 @@ function multiRecord(
   };
 }
 
-const view = (state: SkillInstallationTarget['state'], existedBefore = false): SkillInstallationTarget => ({
+const view = (state: SkillInstallationTarget['state']): SkillInstallationTarget => ({
   kind: 'directory',
   directory: binding.absPath,
   state,
-  existedBefore,
 });
 
 describe('phase 2304 Step J target fact mapping', () => {
@@ -102,8 +101,8 @@ describe('phase 2304 Step J target fact mapping', () => {
       { id: 'second', state: 'pending', preState: 'absent' },
     ]);
     expect(intentTargetViews(intent, targets)).toEqual([
-      { kind: 'directory', directory: '/fixture/second', state: 'pending', existedBefore: false },
-      { kind: 'directory', directory: '/fixture/first', state: 'published', existedBefore: false },
+      { kind: 'directory', directory: '/fixture/second', state: 'pending' },
+      { kind: 'directory', directory: '/fixture/first', state: 'published' },
     ]);
   });
 
@@ -117,12 +116,12 @@ describe('phase 2304 Step J target fact mapping', () => {
       { id: 'second', state: 'published', preState: 'absent' },
     ]);
     expect(intentTargetViews(intent, targets)).toEqual([
-      { kind: 'directory', directory: '/fixture/first', state: 'published', existedBefore: false },
+      { kind: 'directory', directory: '/fixture/first', state: 'published' },
       { kind: 'directory', directory: '/fixture/other', state: 'pending' },
     ]);
   });
 
-  it('J04 no matching record and undefined override stays pending without fabricated existedBefore', () => {
+  it('J04 no matching record stays pending without a fabricated display field', () => {
     const targets: RunSkillInstallTarget[] = [
       { id: 'target', absPath: '/fixture/target', kind: 'directory' },
       { id: 'other', absPath: '/fixture/other', kind: 'directory' },
@@ -137,20 +136,14 @@ describe('phase 2304 Step J target fact mapping', () => {
     ]);
   });
 
-  it('J04 binding existedBefore wins over recorded preState', () => {
-    const withBindingTrue: RunSkillInstallTarget = { ...binding, existedBefore: true };
-    expect(intentTargetViews(record('target', 'published', 'absent'), [withBindingTrue])[0]?.existedBefore).toBe(true);
-    const withBindingFalse: RunSkillInstallTarget = { ...binding, existedBefore: false };
-    expect(intentTargetViews(record('target', 'published', { contentHash: 'h' }), [withBindingFalse])[0]?.existedBefore)
-      .toBe(false);
-  });
-
-  it('J04 falls back to recorded preState when binding omits existedBefore', () => {
-    expect(intentTargetViews(record('target', 'published', 'absent'), [binding])[0]?.existedBefore).toBe(false);
-    expect(intentTargetViews(record('target', 'published', { contentHash: 'h' }), [binding])[0]?.existedBefore)
-      .toBe(true);
-    const noPreState = record('target', 'published');
-    delete noPreState.targets[0].preState;
-    expect(intentTargetViews(noPreState, [binding])[0]).not.toHaveProperty('existedBefore');
+  it('J04 historical preState neither produces a display field nor rewrites the record', () => {
+    for (const preState of ['absent', { contentHash: 'h' }, undefined] as const) {
+      const intent = record('target', 'published');
+      if (preState === undefined) delete intent.targets[0].preState;
+      else intent.targets[0].preState = preState;
+      const before = JSON.stringify(intent);
+      expect(intentTargetViews(intent, [binding])).toEqual([view('published')]);
+      expect(JSON.stringify(intent)).toBe(before);
+    }
   });
 });

@@ -202,8 +202,8 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
       ['directory', 'published'],
       ['version_pool', 'published'],
     ]);
-    expect(result.targets[0].existedBefore).toBe(false);
-    expect(result.targets[1].existedBefore).toBe(false);
+    expect(result.targets[0]).not.toHaveProperty('existedBefore');
+    expect(result.targets[1]).not.toHaveProperty('existedBefore');
     expect(result.diagnostics).toEqual([]);
 
     const p = paths();
