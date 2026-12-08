@@ -539,6 +539,105 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
     },
   );
 
+  it.each([
+    ['local', 'complete'], ['local', 'missing'], ['local', 'corrupt'],
+    ['pool', 'complete'], ['pool', 'missing'], ['pool', 'corrupt'],
+  ] as const)(
+    'G COV2 %s all-published recovery with %s snapshot needs no version resources',
+    async (mode, snapshotState) => {
+      tmpDir = await createTrackedTempDir(`skill-install-g-${mode}-${snapshotState}-`);
+      const p = paths();
+      const source = makeSource('a', 'v1');
+      const v1 = mode === 'pool' ? await publishPool('a', 'v1') : undefined;
+      const claim = mode === 'local' ? p.claimPath : p.bobClaim;
+      const claimParent = path.dirname(claim);
+      const target = mode === 'local' ? path.join(p.localSkillsDirectory, 'myskill') : p.bobTarget;
+      const claimError = new Error('stop at final claim deletion');
+      let claimDeleteHits = 0;
+      const interruptedFactory = (baseDir: string): FileSystem => {
+        const real = defaultFactory(baseDir);
+        if (path.resolve(baseDir) === path.resolve(claimParent)) {
+          const originalDelete = real.deleteSync.bind(real);
+          real.deleteSync = (rel: string) => {
+            if (rel === path.basename(claim)) {
+              claimDeleteHits++;
+              throw claimError;
+            }
+            return originalDelete(rel);
+          };
+        }
+        return real;
+      };
+      const firstService = makeInstallations(interruptedFactory);
+      const first = mode === 'local'
+        ? await firstService.installFromDirectory({ sourceDirectory: source })
+        : await firstService.installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+      expect(claimDeleteHits).toBe(1);
+      expect(first.diagnostics).toEqual(expect.arrayContaining([
+        expect.objectContaining({ stage: 'claim_release', error: claimError }),
+      ]));
+      const original = JSON.parse(fs.readFileSync(claim, 'utf-8'));
+      expect(original.id).toBe(first.operationId);
+      expect(original.sourceVersion).toBe(v1);
+      expect(original.targets.map((item: { state: string }) => item.state))
+        .toEqual(mode === 'local' ? ['published', 'published'] : ['published']);
+      expect(typeof original.sourceSnapshot).toBe('string');
+      const snapshot = path.join(claimParent, String(original.sourceSnapshot));
+      // 正常终结顺序已清理快照和proof，故障只留下真实all-published claim。
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(fs.existsSync(path.join(target, SKILL_COMMIT_PROOF))).toBe(false);
+      if (snapshotState !== 'missing') {
+        fs.mkdirSync(snapshot);
+        fs.copyFileSync(path.join(source, 'SKILL.md'), path.join(snapshot, 'SKILL.md'));
+        fs.copyFileSync(path.join(source, 'run.sh'), path.join(snapshot, 'run.sh'));
+        expect(manifestOf(snapshot)).toEqual(original.manifest);
+        if (snapshotState === 'corrupt') {
+          fs.writeFileSync(path.join(snapshot, 'run.sh'), 'echo corrupted snapshot\n');
+          expect(manifestOf(snapshot)).not.toEqual(original.manifest);
+        }
+      }
+      killHolder(claim);
+      const editedBody = '# user changed the delivered skill\n';
+      const editedRun = 'echo user changed the delivered script\n';
+      fs.writeFileSync(path.join(target, 'SKILL.md'), editedBody);
+      fs.writeFileSync(path.join(target, 'run.sh'), editedRun);
+      // 必须在准备结束后注入；恢复用新服务，不能复用第一轮已取得的资源。
+      const factorySpy = vi.spyOn(versionService, 'createSkillVersions')
+        .mockRejectedValue(new Error('version resources must not be initialized'));
+      const audit = makeAudit();
+      const recovering = makeInstallations(defaultFactory, audit.audit);
+      const result = mode === 'local'
+        ? await recovering.installFromDirectory({ sourceDirectory: source })
+        : await recovering.installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+      const expectedTargets = mode === 'local'
+        ? [
+          { kind: 'directory', directory: target, state: 'published' },
+          { kind: 'version_pool', directory: path.join(p.poolDir, 'myskill'), state: 'published' },
+        ]
+        : [{ kind: 'directory', directory: target, state: 'published' }];
+      expect(factorySpy).not.toHaveBeenCalled();
+      expect(result.operationId).toBe(original.id);
+      expect(result.sourceVersion).toBe(v1);
+      expect(result.resumed).toBe(true);
+      expect(result.targets).toEqual(expectedTargets);
+      expect(result.diagnostics).toEqual([]);
+      expect(fs.readFileSync(path.join(target, 'SKILL.md'), 'utf-8')).toBe(editedBody);
+      expect(fs.readFileSync(path.join(target, 'run.sh'), 'utf-8')).toBe(editedRun);
+      expect(fs.existsSync(claim)).toBe(false);
+      expect(fs.existsSync(snapshot)).toBe(false);
+      expect(fs.existsSync(path.join(target, SKILL_COMMIT_PROOF))).toBe(false);
+      const completed = audit.events.filter(([event, ...cols]) =>
+        event === 'skill_install_completed' && cols.includes(`operation_id=${original.id}`));
+      expect(completed).toHaveLength(1);
+      const payloadColumn = completed[0].find((col) =>
+        typeof col === 'string' && col.startsWith('payload='));
+      expect(payloadColumn).toBeDefined();
+      expect(JSON.parse(String(payloadColumn).slice('payload='.length))).toMatchObject({
+        operation_id: original.id, source_version: v1 ?? null, targets: expectedTargets,
+      });
+    },
+  );
+
   it('H01 all-published recovery performs zero version resource creation', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h01-');
     const p = paths();
