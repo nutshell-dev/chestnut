@@ -34,12 +34,6 @@ import {
 const realExec = processExec.exec;
 type Exec = typeof realExec;
 
-function gitInput(repositoryDir: string, input: string, ...args: string[]): string {
-  return execFileSync('git', args, {
-    cwd: repositoryDir, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', input,
-  }).trim();
-}
-
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
 })();
@@ -109,12 +103,13 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     };
   }
 
-  function writeOperationFixture(record: OperationRecord): string {
-    const blob = gitInput(repositoryDir(), JSON.stringify(record), 'hash-object', '-w', '--stdin');
-    const tree = gitInput(repositoryDir(), `100644 blob ${blob}\trecord.json\n`, 'mktree');
-    const revision = versionGit(repositoryDir(), 'commit-tree', tree, '-m', `fixture ${record.operationId}`);
-    versionGit(repositoryDir(), 'update-ref', operationRef(record.operationId), revision);
-    return revision;
+  function completedSaveFixture(operationId: string, workspaceId: string, base: string): OperationRecord {
+    const message = 'partition-fixture';
+    const messageSha256 = createHash('sha256').update(message).digest('hex');
+    return { schema: 2, kind: 'save', operationId,
+      input: { kind: 'save', operationId, workspaceId, message, messageSha256 },
+      data: { schema: 1, kind: 'save', operationId, workspaceId, messageSha256,
+        status: 'completed', version: base, noChange: true } };
   }
 
   function writeOperationFixtures(records: readonly OperationRecord[]): Map<string, string> {
@@ -148,6 +143,15 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     return versionGit(
       repositoryDir(), 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/version/operations/',
     );
+  }
+
+  function locatorSnapshot(): Map<string, string> {
+    return new Map(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname) %(objectname)',
+      'refs/version/workspace-records/').split('\n').filter(Boolean).map(line => {
+      const match = /^(refs\/version\/workspace-records\/ws-[0-9a-f]{24}) ([0-9a-f]{40})$/.exec(line);
+      if (match === null) throw new Error(`invalid locator fixture observation: ${line}`);
+      return [match[1], match[2]];
+    }));
   }
 
   function partitionFs(): FileSystem {
@@ -215,15 +219,20 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     const template = (await readOperationFact(repositoryDir(), 'partition-template')).record;
     deleteRefs('refs/version/operations/');
     deleteRefs('refs/version/workspace-records/');
-    const records = Array.from({ length: count }, (_, index) =>
-      cloneReadyBegin(template, `partition-${index}`));
-    const revisions = new Map(records.map(record => [record.operationId, writeOperationFixture(record)]));
+    const sortedIds = Array.from({ length: count }, (_, index) => `partition-${index}`)
+      .sort((a, b) => operationRef(a).localeCompare(operationRef(b)));
+    const records = sortedIds.map((id, index) => index === 0 || index === count - 1
+      ? cloneReadyBegin(template, id)
+      : completedSaveFixture(id, beginWorkspaceId('partition-template'), base));
+    const revisions = writeOperationFixtures(records);
     fsSync.writeFileSync(path.join(repositoryDir(), '.version-store-repository.json'), JSON.stringify({
       ...descriptor(), state: 'ready', storageFormat: 2,
     }));
     const before = operationSnapshot();
     const patterns: string[] = [];
+    const reads = new Set<string>();
     const exec: Exec = async (file, args, options) => {
+      if (args.includes('ls-tree') && args.includes('-z')) reads.add(args.at(-1) ?? '');
       if (args.includes('for-each-ref') && args.includes('--count=65')) patterns.push(args.at(-1) ?? '');
       return realExec(file, args, options);
     };
@@ -231,11 +240,13 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(operationSnapshot()).toBe(before);
     expect(patterns).toEqual(['refs/version/operations/*']);
+    expect(reads).toEqual(new Set(revisions.values()));
+    const locators = locatorSnapshot();
+    expect(locators.size).toBe(Math.min(count, 2));
     for (const record of records) {
-      if (record.kind !== 'begin' || record.state !== 'ready') throw new Error('begin fixture expected');
-      expect(versionGit(
-        repositoryDir(), 'rev-parse', `refs/version/workspace-records/${record.data.workspaceId}`,
-      )).toBe(revisions.get(record.operationId));
+      if (record.kind !== 'begin' || record.state !== 'ready') continue;
+      expect(locators.get(`refs/version/workspace-records/${record.data.workspaceId}`))
+        .toBe(revisions.get(record.operationId));
     }
   });
 
@@ -278,9 +289,9 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
         if (operationRef(id).startsWith(`refs/version/operations/${prefix}`)) return id;
       }
     };
-    const begins = Array.from({ length: 62 }, (_, index) =>
+    const begins = Array.from({ length: 2 }, (_, index) =>
       cloneReadyBegin(beginTemplate, nextId(`begin-${index}`, index === 0 ? 'ab0' : index === 1 ? 'abf' : 'ab')));
-    const saves = Array.from({ length: 2 }, (_, index): OperationRecord => {
+    const saves = Array.from({ length: 62 }, (_, index): OperationRecord => {
       if (saveTemplate.kind !== 'save') throw new Error('save template expected');
       const operationId = nextId(`save-${index}`);
       return {
@@ -306,6 +317,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     const patterns: string[] = [];
     let failLaterPartition = true;
     let failureHits = 0;
+    const reads = new Set<string>();
     const exec: Exec = async (file, args, options) => {
       if (args.includes('for-each-ref') && args.includes('--count=65')) {
         const pattern = args.at(-1) ?? '';
@@ -335,6 +347,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     failLaterPartition = false;
     const resumedUpdates: string[] = [];
     const resumeExec: Exec = async (file, args, options) => {
+      if (args.includes('ls-tree') && args.includes('-z')) reads.add(args.at(-1) ?? '');
       if (args.includes('for-each-ref') && args.includes('--count=65')) patterns.push(args.at(-1) ?? '');
       for (const command of decodeRefCommands(args, options?.stdin)) {
         if (command.kind === 'update' && command.ref.startsWith('refs/version/workspace-records/')) {
@@ -347,11 +360,13 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(operationSnapshot()).toBe(before);
     expect(resumedUpdates).not.toContain(firstLocator);
+    expect(reads).toEqual(new Set(revisions.values()));
+    const locators = locatorSnapshot();
+    expect(locators.size).toBe(begins.length);
     for (const record of begins) {
       if (record.kind !== 'begin' || record.state !== 'ready') throw new Error('begin fixture expected');
-      expect(versionGit(
-        repositoryDir(), 'rev-parse', `refs/version/workspace-records/${record.data.workspaceId}`,
-      )).toBe(revisions.get(record.operationId));
+      expect(locators.get(`refs/version/workspace-records/${record.data.workspaceId}`))
+        .toBe(revisions.get(record.operationId));
     }
     expect(patterns).toContain('refs/version/operations/a*');
     expect(patterns).toContain('refs/version/operations/ab*');
