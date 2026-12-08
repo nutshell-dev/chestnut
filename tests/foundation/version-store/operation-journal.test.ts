@@ -10,10 +10,13 @@ import type { OperationHead, OperationRecord } from '../../../src/foundation/ver
 import { GitOperationJournal, operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import type { VersionId, VersionStore } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { decodeRefCommands, makeOperationJournal, readOperationFact, versionGit } from './operation-test-helper.js';
+import {
+  decodeRefCommands, makeOperationJournal, makeSignalFailure, readOperationFact, versionGit,
+} from './operation-test-helper.js';
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -155,6 +158,29 @@ const CORRUPT_CASES = [
 type CorruptCase = typeof CORRUPT_CASES[number]['name'];
 
 const BACKUP_REF = 'refs/version/operation-journal-test/original';
+const ZERO_SHA = '0'.repeat(40);
+
+function beginWorkspaceId(operationId: string): string {
+  return `ws-${createHash('sha256').update(`begin:${operationId}`).digest('hex').slice(0, 24)}`;
+}
+
+function workspaceLocator(workspaceId: string): string {
+  return `refs/version/workspace-records/${workspaceId}`;
+}
+
+function isLocatorUpdate(args: readonly string[], stdin: string | undefined, ref: string): boolean {
+  return decodeRefCommands(args, stdin).some(command =>
+    command.kind === 'update' && command.ref === ref);
+}
+
+function expectTwoReasons(error: unknown): unknown[] {
+  expect(error).toBeInstanceOf(VersionStoreError);
+  const aggregate = (error as VersionStoreError).cause;
+  expect(aggregate).toBeInstanceOf(AggregateError);
+  const reasons = (aggregate as AggregateError).errors as unknown[];
+  expect(reasons).toHaveLength(2);
+  return reasons;
+}
 
 function installCorruption(
   repositoryDir: string,
@@ -227,9 +253,12 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
 
   const repositoryDir = () => path.join(tmpDir, 'repo');
   const workspaceParent = () => path.join(tmpDir, 'workspaces');
-  async function makeStore(exec = realExec, fs?: FileSystem): Promise<VersionStore> {
+  async function makeStore(
+    exec = realExec,
+    fs?: FileSystem,
+    audit: ReturnType<typeof makeAudit>['audit'] = makeAudit().audit,
+  ): Promise<VersionStore> {
     fsSync.mkdirSync(repositoryDir(), { recursive: true });
-    const { audit } = makeAudit();
     return createGitVersionStore({
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(),
       fs: fs ?? new NodeFileSystem({ baseDir: repositoryDir() }), audit, openMode: 'create-if-absent',
@@ -261,6 +290,309 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     return { cause, state, observed };
   }
 
+  it('C: ready creation and its durable locator keep the same immutable fact across replay', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2329-created';
+    const first = await store.begin({ operationId, base });
+    const locator = workspaceLocator(first.id);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    expect(first.id).toBe(beginWorkspaceId(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+    const replay = await (await makeStore()).begin({ operationId, base });
+    expect(replay).toEqual(first);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+  });
+
+  it('C: ready operation confirmation failure does not publish a locator', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-operation-confirmation';
+    const locator = workspaceLocator(beginWorkspaceId(operationId));
+    const failure = failingConfirmation(operationId);
+    failure.state.enabled = false;
+    const exec: Exec = async (file, args, options) => {
+      const result = await realExec(file, args, options);
+      for (const command of decodeRefCommands(args, options?.stdin)) {
+        if (command.kind !== 'update' || command.ref !== operationRef(operationId) ||
+            command.next === undefined) continue;
+        const record = JSON.parse(versionGit(
+          repositoryDir(), 'cat-file', 'blob', `${command.next}:record.json`,
+        )) as OperationRecord;
+        if (record.kind === 'begin' && record.state === 'ready') failure.state.enabled = true;
+      }
+      return result;
+    };
+    const store = await makeStore(exec, failure.observed.fs);
+    await expect(store.begin({ operationId, base })).rejects.toMatchObject({
+      kind: 'persistence_unconfirmed', cause: failure.cause, context: { operationId },
+    });
+    expect(failure.state.hits).toBe(1);
+    const head = await readOperationFact(repositoryDir(), operationId);
+    expect(head.record).toMatchObject({ kind: 'begin', state: 'ready' });
+    expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', locator)).toBe('');
+    failure.state.enabled = false;
+    const recovered = await (await makeStore()).begin({ operationId, base });
+    expect(recovered.id).toBe(beginWorkspaceId(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(head.revision);
+  });
+
+  it('C: interruption before locator CAS preserves creation and resumes the same workspace', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-before-locator-cas';
+    const locator = workspaceLocator(beginWorkspaceId(operationId));
+    const failure = new ProcessExecError({
+      message: 'ordinary failure before locator CAS', exitCode: 128, output: 'locator not attempted',
+    });
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (isLocatorUpdate(args, options?.stdin, locator)) {
+        hits++;
+        throw failure;
+      }
+      return realExec(file, args, options);
+    };
+    const error = await (await makeStore(exec)).begin({ operationId, base })
+      .catch((caught: unknown) => caught);
+    expect(error).toMatchObject({
+      kind: 'record_corrupt', message: 'workspace locator CAS and reconciliation failed',
+    });
+    expect(expectTwoReasons(error)[0]).toBe(failure);
+    expect(hits).toBe(1);
+    const head = await readOperationFact(repositoryDir(), operationId);
+    expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', locator)).toBe('');
+    const replay = await (await makeStore()).begin({ operationId, base });
+    expect(replay.id).toBe(beginWorkspaceId(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(head.revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(head.revision);
+  });
+
+  it.each(['loose', 'packed'] as const)('C: %s locator confirmation failure preserves creation and replay', async storage => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = `phase2329-${storage}-locator-confirmation`;
+    const workspaceId = beginWorkspaceId(operationId);
+    const locator = workspaceLocator(workspaceId);
+    const locatorPath = path.join('.git', ...locator.split('/'));
+    const packedRefsPath = path.join('.git', 'packed-refs');
+    if (storage === 'packed') {
+      await initial.begin({ operationId, base });
+      versionGit(repositoryDir(), 'pack-refs', '--all');
+      versionGit(repositoryDir(), 'repack', '-ad');
+      expect(fsSync.existsSync(path.join(repositoryDir(), locatorPath))).toBe(false);
+    }
+    const cause = Object.assign(new Error(`injected ${storage} locator fsync`), { code: 'EIO' });
+    let enabled = true;
+    let hits = 0;
+    let packedSyncs = 0;
+    const observed = observedFileSystem(repositoryDir(), rel => {
+      if (!enabled) return;
+      if (storage === 'loose' && rel === locatorPath) {
+        hits++;
+        throw cause;
+      }
+      if (storage === 'packed' && rel === packedRefsPath) {
+        packedSyncs++;
+        if (packedSyncs === 2) {
+          hits++;
+          throw cause;
+        }
+      }
+    });
+    const store = await makeStore(realExec, observed.fs);
+    await expect(store.begin({ operationId, base })).rejects.toMatchObject({
+      kind: 'persistence_unconfirmed', cause, context: { operationId },
+    });
+    expect(hits).toBe(1);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+    enabled = false;
+    const replay = await (await makeStore()).begin({ operationId, base });
+    expect(replay.id).toBe(workspaceId);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+  });
+
+  it('C: an unknown locator CAS result adopts the real association after both refs match', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-lost-locator-reply';
+    const locator = workspaceLocator(beginWorkspaceId(operationId));
+    const failure = makeSignalFailure(operationId);
+    let hits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (isLocatorUpdate(args, options?.stdin, locator)) {
+        hits++;
+        await realExec(file, args, options);
+        throw failure.cause;
+      }
+      return realExec(file, args, options);
+    };
+    const workspace = await (await makeStore(exec)).begin({ operationId, base });
+    expect(hits).toBe(1);
+    expect(workspace.id).toBe(beginWorkspaceId(operationId));
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+  });
+
+  it('C: a conflicting locator is corruption and is never overwritten', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2329-conflicting-locator';
+    const workspace = await store.begin({ operationId, base });
+    const locator = workspaceLocator(workspace.id);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    versionGit(repositoryDir(), 'update-ref', locator, base);
+    let locatorUpdates = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (isLocatorUpdate(args, options?.stdin, locator)) locatorUpdates++;
+      return realExec(file, args, options);
+    };
+    await expect((await makeStore(exec)).begin({ operationId, base })).rejects.toMatchObject({
+      kind: 'record_corrupt', message: 'workspace locator conflicts with creation operation',
+    });
+    expect(locatorUpdates).toBe(0);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef(operationId))).toBe(revision);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(base);
+  });
+
+  it('C: locator CAS and observation failures retain both causes and diagnostics', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-locator-cas-observation';
+    const locator = workspaceLocator(beginWorkspaceId(operationId));
+    const original = makeSignalFailure(operationId);
+    const observation = new ProcessExecError({
+      message: 'injected locator observation failure', exitCode: 128,
+      stderr: 'observation-stderr', output: 'observation-output',
+    }) as ProcessExecError & { stdout?: string };
+    observation.stdout = 'observation-stdout';
+    let casHits = 0;
+    let observationHits = 0;
+    let casAttempted = false;
+    const exec: Exec = async (file, args, options) => {
+      if (isLocatorUpdate(args, options?.stdin, locator)) {
+        casHits++;
+        casAttempted = true;
+        throw original.cause;
+      }
+      if (casAttempted && args.includes('for-each-ref') && args.includes(locator)) {
+        observationHits++;
+        throw observation;
+      }
+      return realExec(file, args, options);
+    };
+    const error = await (await makeStore(exec)).begin({ operationId, base })
+      .catch((caught: unknown) => caught);
+    expect(casHits).toBe(1);
+    expect(observationHits).toBe(1);
+    expect(error).toMatchObject({
+      kind: 'observation_failed', message: 'workspace locator CAS and reconciliation failed',
+    });
+    const reasons = expectTwoReasons(error);
+    expect(reasons[0]).toMatchObject({ kind: 'backend_failure', cause: original.cause });
+    expect(reasons[1]).toBeInstanceOf(VersionStoreError);
+    expect((reasons[1] as VersionStoreError).cause).toBe(observation);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    const evidence = (error as VersionStoreError).context.evidence.join('\n');
+    expect(evidence).toContain(`stdout=${original.stdout}`);
+    expect(evidence).toContain(`stderr=${original.stderr}`);
+    expect(evidence).toContain(`output=${original.output}`);
+    expect(evidence).toContain(`expected=${ZERO_SHA}`);
+    expect(evidence).toContain(`unadoptedCommit=${revision}`);
+  });
+
+  it('C: applied locator CAS and durability failure retain both causes', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-locator-cas-confirmation';
+    const locator = workspaceLocator(beginWorkspaceId(operationId));
+    const locatorPath = path.join('.git', ...locator.split('/'));
+    const original = makeSignalFailure(operationId);
+    const confirmation = Object.assign(new Error('injected locator confirmation failure'), { code: 'EIO' });
+    let casHits = 0;
+    let syncHits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (isLocatorUpdate(args, options?.stdin, locator)) {
+        casHits++;
+        await realExec(file, args, options);
+        throw original.cause;
+      }
+      return realExec(file, args, options);
+    };
+    const observed = observedFileSystem(repositoryDir(), rel => {
+      if (rel === locatorPath) {
+        syncHits++;
+        throw confirmation;
+      }
+    });
+    const error = await (await makeStore(exec, observed.fs)).begin({ operationId, base })
+      .catch((caught: unknown) => caught);
+    expect(casHits).toBe(1);
+    expect(syncHits).toBe(1);
+    expect(error).toMatchObject({
+      kind: 'persistence_unconfirmed', message: 'locator CAS result and durability confirmation failed',
+    });
+    const reasons = expectTwoReasons(error);
+    expect(reasons[0]).toMatchObject({ kind: 'backend_failure', cause: original.cause });
+    expect(reasons[1]).toMatchObject({ kind: 'persistence_unconfirmed', cause: confirmation });
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+    expect((error as VersionStoreError).context.evidence.join('\n'))
+      .toContain(`unadoptedCommit=${revision}`);
+  });
+
+  it('C: a ready begin can be reconfirmed but cannot be replaced', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    const operationId = 'phase2329-ready-immutable';
+    await store.begin({ operationId, base });
+    const head = await readOperationFact(repositoryDir(), operationId);
+    if (head.record.kind !== 'begin' || head.record.state !== 'ready') throw new Error('ready begin expected');
+    const locator = workspaceLocator(head.record.data.workspaceId);
+    const reader = makeReader();
+    await expect(reader.replace(head, head.record)).resolves.toEqual({ kind: 'written', head });
+    const changed: OperationRecord = {
+      ...head.record,
+      data: { ...head.record.data, path: path.join(tmpDir, 'replacement-workspace') },
+    };
+    await expect(reader.replace(head, changed)).rejects.toMatchObject({
+      kind: 'invalid_argument', message: 'ready begin record is immutable',
+    });
+    expect(await readOperationFact(repositoryDir(), operationId)).toEqual(head);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(head.revision);
+  });
+
+  it('C: begin audit failure after durable publication replays without a new identity', async () => {
+    const initial = await makeStore();
+    const base = await initial.readPublished();
+    const operationId = 'phase2329-begin-audit';
+    const workspaceId = beginWorkspaceId(operationId);
+    const locator = workspaceLocator(workspaceId);
+    const auditError = new Error('injected workspace began audit failure');
+    const { audit } = makeAudit();
+    let auditHits = 0;
+    const failingAudit: typeof audit = {
+      ...audit,
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type === VERSION_STORE_AUDIT_EVENTS.VERSION_WORKSPACE_BEGAN) {
+          auditHits++;
+          throw auditError;
+        }
+        audit.write(type, ...cols);
+      },
+    };
+    await expect((await makeStore(realExec, undefined, failingAudit)).begin({ operationId, base }))
+      .rejects.toMatchObject({ kind: 'backend_failure', cause: auditError });
+    expect(auditHits).toBe(1);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef(operationId));
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+    const replay = await (await makeStore()).begin({ operationId, base });
+    expect(replay.id).toBe(workspaceId);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(revision);
+  });
+
   it('two independent stores converge identical claims and reject cross-kind reuse before business writes', async () => {
     const a = await makeStore();
     const b = await makeStore();
@@ -270,6 +602,8 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
       b.begin({ operationId: 'shared-begin', base }),
     ]);
     expect(wa).toEqual(wb);
+    const revision = versionGit(repositoryDir(), 'rev-parse', operationRef('shared-begin'));
+    expect(versionGit(repositoryDir(), 'rev-parse', workspaceLocator(wa.id))).toBe(revision);
     const before = versionGit(repositoryDir(), 'rev-parse', `refs/version/workspaces/${wa.id}`);
     await expect(b.save({ workspaceId: wa.id, operationId: 'shared-begin', message: 'cross-kind' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
@@ -283,10 +617,12 @@ describe.skipIf(!gitAvailable)('Phase 2319 F operation journal', () => {
     const first = await a.begin({ operationId: 'source', base });
     fsSync.writeFileSync(path.join(first.path, 'other'), 'other');
     const other = await a.save({ workspaceId: first.id, operationId: 'source-save', message: 'other' });
-    await Promise.allSettled([
+    const results = await Promise.allSettled([
       a.begin({ operationId: 'input-collision', base }),
       b.begin({ operationId: 'input-collision', base: other }),
     ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
     const winner = await a.inspectOperation('input-collision');
     expect(winner.kind).toBe('workspace');
     await expect(b.begin({

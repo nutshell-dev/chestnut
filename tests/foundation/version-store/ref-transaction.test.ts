@@ -15,6 +15,8 @@ const gitAvailable = (() => {
 const ENV = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' };
 const PUBLISHED = 'refs/version/published';
 const OPERATION = `refs/version/operations/${'d'.repeat(64)}`;
+const ZERO = '0'.repeat(40);
+const WORKSPACE = `refs/version/workspace-records/ws-${'a'.repeat(24)}`;
 
 function git(repositoryDir: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd: repositoryDir, env: ENV, encoding: 'utf8' }).trim();
@@ -60,6 +62,42 @@ describe.skipIf(!gitAvailable)('private VersionStore ref transactions', () => {
       stdin: guardedRefTransaction(update, guard),
     });
   }
+
+  it('C: workspace locator accepts a create-only update guarded by its canonical operation', async () => {
+    const update = { ref: WORKSPACE, next: O, expected: ZERO };
+    const guard = { ref: OPERATION, expected: O };
+    expect(guardedRefTransaction(update, guard).split('\n')).toEqual([
+      'start', `verify ${OPERATION} ${O}`, `update ${WORKSPACE} ${O} ${ZERO}`, 'prepare', 'commit', '',
+    ]);
+    await transact(update, guard);
+    expect(git(repositoryDir, 'rev-parse', WORKSPACE)).toBe(O);
+    expect(git(repositoryDir, 'rev-parse', OPERATION)).toBe(O);
+  });
+
+  it('C: malformed locator suffixes, foreign guards, and same-ref transactions remain invalid', () => {
+    expect(() => guardedRefTransaction(
+      { ref: `${WORKSPACE}-suffix`, next: O, expected: ZERO }, { ref: OPERATION, expected: O },
+    )).toThrow('invalid private VersionStore ref transaction');
+    expect(() => guardedRefTransaction(
+      { ref: WORKSPACE, next: O, expected: ZERO },
+      { ref: `refs/version/workspaces/ws-${'a'.repeat(24)}`, expected: O },
+    )).toThrow('invalid private VersionStore ref transaction');
+    expect(() => guardedRefTransaction(
+      { ref: WORKSPACE, next: O, expected: ZERO }, { ref: WORKSPACE, expected: ZERO },
+    )).toThrow('invalid private VersionStore ref transaction');
+    expect(git(
+      repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/workspace-records/',
+    )).toBe('');
+  });
+
+  it('C: a real canonical verify failure leaves no workspace locator', async () => {
+    const failure = await rejected(transact(
+      { ref: WORKSPACE, next: C, expected: ZERO }, { ref: OPERATION, expected: P },
+    ));
+    expect(failure.exitCode).not.toBe(0);
+    expect(git(repositoryDir, 'rev-parse', OPERATION)).toBe(O);
+    expect(git(repositoryDir, 'for-each-ref', '--format=%(refname)', WORKSPACE)).toBe('');
+  });
 
   it('publication first makes a terminal transaction with the old published guard fail', async () => {
     await transact({ ref: PUBLISHED, next: C, expected: P }, { ref: OPERATION, expected: O });

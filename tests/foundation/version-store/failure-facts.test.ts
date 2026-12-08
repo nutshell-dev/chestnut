@@ -30,6 +30,7 @@ import {
   injectGitFaultOnce,
   makeSignalFailure,
   readOperationFact,
+  versionGit,
 } from './operation-test-helper.js';
 
 const gitAvailable = (() => {
@@ -330,7 +331,7 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     });
   });
 
-  it('L: begin ready 重放在新实例持续确认原记录，恢复后零新对象/CAS/worktree', async () => {
+  it('L: begin ready 重放在新实例持续确认原记录，恢复后仅补定位CAS', async () => {
     const operationId = 'durable-replay-begin';
     const durabilityError = Object.assign(new Error('injected begin ready fsync failure'), { code: 'EIO' });
     const state = { enabled: true, hits: 0 };
@@ -404,8 +405,11 @@ describe.skipIf(!gitAvailable)('VersionStore 结构化失败事实（Phase 2319 
     const workspace = await replayed.begin(input);
     if (original.record.kind !== 'begin' || original.record.state !== 'ready') throw new Error('ready begin fixture expected');
     expect(workspace).toEqual({ id: original.record.data.workspaceId, base: f.base, path: original.record.data.path });
-    expect(mutations).toEqual({ hashObject: 0, mktree: 0, commitTree: 0, updateRef: 0, worktreeAdd: 0 });
+    expect(mutations).toEqual({ hashObject: 0, mktree: 0, commitTree: 0, updateRef: 1, worktreeAdd: 0 });
     expect(await readOperationFact(f.repositoryDir, operationId)).toEqual(original);
+    expect(versionGit(
+      f.repositoryDir, 'rev-parse', `refs/version/workspace-records/${original.record.data.workspaceId}`,
+    )).toBe(original.revision);
   });
 
   it.each(['published', 'noChange', 'conflict'] as const)(
