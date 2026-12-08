@@ -101,4 +101,43 @@ describe('Phase 2325 Git execution policy', () => {
     expect(await reopened.inspectOperation('import-save')).toMatchObject({ kind: 'save', status: 'completed' });
     expectAllCommitIdentities();
   });
+  it('C: actual writes keep all/fsync after open even when stored preferences change', async () => {
+    const calls: string[][] = [];
+    const effective: string[] = [];
+    const execute: typeof realExec = async (file, args, executionOptions) => {
+      if (file === 'git') {
+        calls.push([...args]);
+        const at = args.indexOf('commit-tree');
+        if (at >= 0) {
+          for (const key of ['core.fsync', 'core.fsyncMethod']) {
+            const value = await realExec('git', [...args.slice(0, at), 'config', '--get', key],
+              { ...executionOptions, stdin: undefined });
+            effective.push(value.stdout.trim());
+          }
+        }
+      }
+      return realExec(file, args, executionOptions);
+    };
+    const store = await createGitVersionStore({ ...options(), openMode: 'create-if-absent' }, execute);
+    versionGit(repositoryDir, 'config', '--local', 'core.fsync', 'none');
+    versionGit(repositoryDir, 'config', '--local', 'core.fsyncMethod', 'writeout-only');
+    const config = fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'));
+    await publishOne(store, 'sync');
+    const writes = calls.filter(args =>
+      ['init', 'hash-object', 'mktree', 'write-tree', 'commit-tree', 'update-ref', 'read-tree', 'update-index', 'checkout-index']
+        .some(verb => args.includes(verb)) ||
+      (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp')) ||
+      (args.includes('symbolic-ref') && args.includes('refs/version/published')));
+    expect(writes.length).toBeGreaterThan(0);
+    for (const args of writes) {
+      expect(args).toContain('core.fsync=all');
+      expect(args).toContain('core.fsyncMethod=fsync');
+    }
+    expect(effective.length).toBeGreaterThan(0);
+    for (let index = 0; index < effective.length; index += 2) {
+      expect(effective.slice(index, index + 2)).toEqual(['all', 'fsync']);
+    }
+    expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
+    expectAllCommitIdentities();
+  });
 });

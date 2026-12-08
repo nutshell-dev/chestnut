@@ -37,7 +37,7 @@ import {
   emitVersionStoreAuditChecked,
 } from './audit-emit.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
-import { VERSION_GIT_IDENTITY } from './git-execution-policy.js';
+import { VERSION_GIT_IDENTITY, VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 import {
   VersionStoreError,
   type CommitFact,
@@ -291,7 +291,7 @@ class GitVersionStore implements VersionStore {
       fullArgs = ['--git-dir', this.realGitDir, ...args];
     }
     try {
-      const r = await this.execImpl('git', fullArgs, {
+      const r = await this.execImpl('git', [...VERSION_GIT_SYNC_ARGS, ...fullArgs], {
         cwd: opts.cwd ?? this.repositoryDir,
         env,
         stdin: opts.stdin,

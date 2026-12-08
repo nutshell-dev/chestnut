@@ -16,6 +16,7 @@ import {
 import type { OperationJournal } from './operation-journal.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import { VersionStoreError } from './version-types.js';
+import { VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 
 const STATE_DIR = '.git/version-store';
 type Exec = typeof defaultExec;
@@ -107,7 +108,7 @@ function validOperationId(value: unknown): value is string {
 async function git(options: LegacyOptions, args: readonly string[]): Promise<GitResult> {
   try {
     const result = await options.execute('git', [
-      '-c', 'core.fsync=all', '-c', 'core.fsyncMethod=fsync', '--git-dir', options.realGitDir, ...args,
+      ...VERSION_GIT_SYNC_ARGS, '--git-dir', options.realGitDir, ...args,
     ], {
       cwd: options.repositoryDir,
       env: { GIT_CONFIG_NOSYSTEM: '1', GIT_OPTIONAL_LOCKS: '0' },
