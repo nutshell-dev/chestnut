@@ -8,7 +8,8 @@ import type {
   InputMeterDescriptor,
   ModelInputMeter,
 } from './input-meter-types.js';
-import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSegments, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
 import { acquireInputMeterAsset } from './input-meter-asset.js';
 
 export const DEEPSEEK_V41_TEXT_METHOD = 'deepseek-v41-text' as const;
@@ -26,13 +27,6 @@ class DeepseekV41EstimateUnsupported extends Error {
   }
 }
 
-function unsupported(reason: string): never {
-  throw new DeepseekV41EstimateUnsupported(reason);
-}
-
-/** Measure common input content without reconstructing a provider chat template. */
-const textSegments = commonInputTextSegments;
-
 function makePlainTokenizer(): InstanceType<typeof Tokenizer> {
   const TokenizerConstructor = loadHuggingfaceTokenizer();
   const plain = { ...loadDeepseekSpec(), added_tokens: [] };
@@ -40,7 +34,9 @@ function makePlainTokenizer(): InstanceType<typeof Tokenizer> {
 }
 
 function stableReason(error: unknown): string {
-  if (error instanceof DeepseekV41EstimateUnsupported || error instanceof CommonInputProjectionUnsupported) {
+  if (error instanceof DeepseekV41EstimateUnsupported
+    || error instanceof CommonInputProjectionUnsupported
+    || error instanceof TextSourceCounterUnsupported) {
     return error.reason;
   }
   return `encoding_failed:${error instanceof Error ? error.name : 'UnknownError'}`;
@@ -53,7 +49,7 @@ export function createDeepseekV41Meter(
   const asset = acquireInputMeterAsset(
     descriptor.profile,
     DEEPSEEK_V41_ASSET_REVISION,
-    COMMON_INPUT_PROJECTION_REVISION,
+    `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     tokenizerFactory,
   );
   let assetError: unknown;
@@ -70,25 +66,22 @@ export function createDeepseekV41Meter(
     }
     return asset.encoder;
   };
-  const countPlain = (text: string): number => {
-    const activeTokenizer = getTokenizer();
-    if (!text) return 0;
-    // Successful writes below prove this exact text passed validation with the same asset.
-    const hit = asset.textCache.read(text);
-    if (hit !== undefined) return hit;
-    const conflict = plainTextConflicts?.find(token => text.includes(token));
-    if (conflict) unsupported(`control_token_in_text:${conflict}`);
-    const count = activeTokenizer.encode(text, { add_special_tokens: false }).ids.length;
-    asset.textCache.write(text, count);
-    return count;
-  };
   return {
     descriptor,
     capability: { kind: 'complete_only' },
     measure(input: CompleteInput): InputMeasurement {
       try {
-        countPlain('');
-        const tokens = textSegments(input).reduce((sum, text) => sum + countPlain(text), 0);
+        const activeTokenizer = getTokenizer();
+        let tokens = 0;
+        for (const source of commonInputTextSources(input)) {
+          tokens += countTextSource(
+            source,
+            text => activeTokenizer.encode(text, { add_special_tokens: false }).ids.length,
+            plainTextConflicts ?? [],
+            asset.textCache,
+          );
+          if (!Number.isSafeInteger(tokens)) throw new TextSourceCounterUnsupported('token_count_overflow');
+        }
         return {
           kind: 'estimated',
           tokens,

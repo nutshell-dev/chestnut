@@ -8,7 +8,8 @@ import type {
   MeterQualification,
   ModelInputMeter,
 } from './input-meter-types.js';
-import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSegments, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
 import { acquireInputMeterAsset } from './input-meter-asset.js';
 
 export const GLM53_TEXT_METHOD = 'glm5.3-text' as const;
@@ -29,11 +30,6 @@ const PROJECTION_CONTROL_IDS: Readonly<Record<string, number>> = Object.freeze({
 type Glm53TextEncoder = Pick<InstanceType<typeof Tokenizer>, 'encode'>;
 type Glm53TextEncoderFactory = () => Glm53TextEncoder;
 
-// Bound local estimation work without dropping, reordering, or normalizing text.
-// Independent chunk counts are an approximation: tokenizer merges and pre-tokenization
-// cannot cross these artificial boundaries, so whole-text equivalence and error bounds
-// are not guaranteed. The result remains estimated rather than provider usage.
-const MAX_CHUNK_CODE_POINTS = 25_000;
 const TEXT_ESTIMATE_REASON = 'context_trim_only:glm53_text' as const;
 
 class Glm53TextEstimateUnsupported extends Error {
@@ -43,35 +39,10 @@ class Glm53TextEstimateUnsupported extends Error {
   }
 }
 
-function unsupported(reason: string): never {
-  throw new Glm53TextEstimateUnsupported(reason);
-}
-
-/** Common-input estimate; provider chat markup is deliberately not reconstructed. */
-const textSegments = commonInputTextSegments;
-
-/**
- * Split each common-input segment on Unicode code-point boundaries without quadratic
- * concatenation. Valid surrogate pairs stay intact, but grapheme clusters may be split.
- */
-function* textChunks(textValue: string): Generator<string> {
-  let chunkStart = 0;
-  let offset = 0;
-  let chunkLength = 0;
-  for (const character of textValue) {
-    if (chunkLength === MAX_CHUNK_CODE_POINTS) {
-      yield textValue.slice(chunkStart, offset);
-      chunkStart = offset;
-      chunkLength = 0;
-    }
-    offset += character.length;
-    chunkLength += 1;
-  }
-  if (chunkStart < textValue.length) yield textValue.slice(chunkStart);
-}
-
 function stableReason(error: unknown): string {
-  if (error instanceof Glm53TextEstimateUnsupported || error instanceof CommonInputProjectionUnsupported) {
+  if (error instanceof Glm53TextEstimateUnsupported
+    || error instanceof CommonInputProjectionUnsupported
+    || error instanceof TextSourceCounterUnsupported) {
     return error.reason;
   }
   return `encoding_failed:${error instanceof Error ? error.name : 'UnknownError'}`;
@@ -91,7 +62,7 @@ export function createGlm53TextMeter(
   const asset = acquireInputMeterAsset<Glm53TextEncoder>(
     descriptor.profile,
     GLM53_TEXT_ASSET_REVISION,
-    COMMON_INPUT_PROJECTION_REVISION,
+    `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     encoderFactory,
   );
   let assetError: unknown;
@@ -121,29 +92,22 @@ export function createGlm53TextMeter(
     return asset.encoder;
   }
 
-  function countText(textValue: string): number {
-    if (!textValue) return 0;
-    const hit = asset.textCache.read(textValue);
-    if (hit !== undefined) return hit;
-    const controlInText = plainTextConflicts?.find(token => textValue.includes(token));
-    if (controlInText) unsupported(`control_token_in_text:${controlInText}`);
-    const activeEncoder = getEncoder();
-    let count = 0;
-    for (const chunk of textChunks(textValue)) {
-      count += activeEncoder.encode(chunk, { add_special_tokens: false }).ids.length;
-    }
-    // Cache the whole text only after every chunk has been encoded successfully.
-    asset.textCache.write(textValue, count);
-    return count;
-  }
-
   return {
     descriptor,
     capability: { kind: 'complete_only' },
     measure(input: CompleteInput): InputMeasurement {
       try {
-        getEncoder();
-        const tokens = textSegments(input).reduce((sum, text) => sum + countText(text), 0);
+        const activeEncoder = getEncoder();
+        let tokens = 0;
+        for (const source of commonInputTextSources(input)) {
+          tokens += countTextSource(
+            source,
+            text => activeEncoder.encode(text, { add_special_tokens: false }).ids.length,
+            plainTextConflicts ?? [],
+            asset.textCache,
+          );
+          if (!Number.isSafeInteger(tokens)) throw new TextSourceCounterUnsupported('token_count_overflow');
+        }
         return {
           kind: 'estimated',
           method: GLM53_TEXT_METHOD,
