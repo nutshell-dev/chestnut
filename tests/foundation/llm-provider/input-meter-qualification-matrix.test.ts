@@ -222,18 +222,18 @@ describe('model-family input meter matrix', () => {
     }
   });
 
-  it.each(FAMILIES)('bounds message and tool collections for $family', family => {
+  it.each(FAMILIES)('R01/R03 consumes formerly bounded message and tool collections for $family', family => {
     const candidate = candidates(family.model);
     const meter = createInputMeter({ ...config, model: family.model }, candidate.model, {}, candidate.resolution);
     const messages = Array.from({ length: 4_097 }, () => ({ role: 'user' as const, content: '' }));
     const tools = Array.from({ length: 257 }, (_, index) => ({
       name: `tool-${index}`, description: '', input_schema: { type: 'object' },
     }));
-    expect(meter.measure({ messages })).toEqual({
-      kind: 'unavailable', reason: expect.stringMatching(/:messages_limit_exceeded$/u),
+    expect(meter.measure({ messages })).toMatchObject({
+      kind: 'estimated', method: family.method, tokens: expect.any(Number),
     });
-    expect(meter.measure({ messages: [], tools })).toEqual({
-      kind: 'unavailable', reason: expect.stringMatching(/:tools_limit_exceeded$/u),
+    expect(meter.measure({ messages: [], tools })).toMatchObject({
+      kind: 'estimated', method: family.method, tokens: expect.any(Number),
     });
   });
 

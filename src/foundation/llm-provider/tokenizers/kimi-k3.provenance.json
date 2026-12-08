@@ -45,7 +45,7 @@
     "kind": "estimated",
     "selection": "configured-model-family",
     "projection": "estimate-only:no-final-wire-projection",
-    "inputProjection": "common-input-text-v1",
+    "inputProjection": "common-input-stream-v2",
     "textChunking": {
       "unit": "unicode-code-point",
       "maxCodePoints": 25000,

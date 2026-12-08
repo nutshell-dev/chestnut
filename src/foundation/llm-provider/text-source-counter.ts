@@ -1,0 +1,133 @@
+/** @module L1.LLMProvider.TextSourceCounter */
+
+export const TEXT_COUNTER_REVISION = 'source-codepoint-chunks-25000-v1' as const;
+export const TEXT_COUNTER_CHUNK_CODE_POINTS = 25_000;
+
+export interface TextSourceCountCache {
+  read(text: string): number | undefined;
+  write(text: string, count: number): void;
+}
+
+export class TextSourceCounterUnsupported extends Error {
+  constructor(readonly reason: string) {
+    super(reason);
+    this.name = 'TextSourceCounterUnsupported';
+  }
+}
+
+function assertCount(count: number): void {
+  if (!Number.isSafeInteger(count) || count < 0) {
+    throw new TextSourceCounterUnsupported('invalid_encoder_count');
+  }
+}
+
+/**
+ * Count one complete logical source. Fragment boundaries never determine encoder
+ * chunks; at most one 25,000-code-point chunk and a short control tail are retained.
+ */
+export function countTextSource(
+  fragments: Iterable<string>,
+  encodeCount: (text: string) => number,
+  forbidden: readonly string[],
+  cache?: TextSourceCountCache,
+): number {
+  const maximumTailCodePoints = Math.max(0, ...forbidden.map(token => [...token].length - 1));
+  let chunk = '';
+  let chunkCodePoints = 0;
+  let controlTail = '';
+  let pendingHighSurrogate = '';
+  let total = 0;
+
+  const flush = (): void => {
+    if (!chunk) return;
+    const cached = cache?.read(chunk);
+    if (cached !== undefined) {
+      assertCount(cached);
+      total += cached;
+    } else {
+      const count = encodeCount(chunk);
+      assertCount(count);
+      cache?.write(chunk, count);
+      total += count;
+    }
+    if (!Number.isSafeInteger(total)) throw new TextSourceCounterUnsupported('token_count_overflow');
+    chunk = '';
+    chunkCodePoints = 0;
+  };
+
+  const scanControls = (text: string): void => {
+    if (forbidden.length === 0) return;
+    const scanned = controlTail + text;
+    for (const token of forbidden) {
+      if (token && scanned.includes(token)) {
+        throw new TextSourceCounterUnsupported(`control_token_in_text:${token}`);
+      }
+    }
+    if (maximumTailCodePoints === 0) {
+      controlTail = '';
+    } else {
+      controlTail = [...scanned].slice(-maximumTailCodePoints).join('');
+    }
+  };
+
+  const appendCharacter = (character: string): void => {
+    scanControls(character);
+    chunk += character;
+    chunkCodePoints += 1;
+    if (chunkCodePoints === TEXT_COUNTER_CHUNK_CODE_POINTS) flush();
+  };
+
+  /** Append a run with no UTF-16 surrogate code units; one unit is one code point. */
+  const appendRun = (run: string): void => {
+    let offset = 0;
+    while (offset < run.length) {
+      const length = Math.min(run.length - offset, TEXT_COUNTER_CHUNK_CODE_POINTS - chunkCodePoints);
+      const part = run.slice(offset, offset + length);
+      scanControls(part);
+      chunk += part;
+      chunkCodePoints += length;
+      offset += length;
+      if (chunkCodePoints === TEXT_COUNTER_CHUNK_CODE_POINTS) flush();
+    }
+  };
+
+  for (const fragment of fragments) {
+    let index = 0;
+    while (index < fragment.length) {
+      const codeUnit = fragment.charCodeAt(index);
+      if (pendingHighSurrogate) {
+        if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+          appendCharacter(pendingHighSurrogate + fragment[index]);
+          pendingHighSurrogate = '';
+          index += 1;
+          continue;
+        }
+        appendCharacter(pendingHighSurrogate);
+        pendingHighSurrogate = '';
+        continue;
+      }
+      if (codeUnit >= 0xd800 && codeUnit <= 0xdbff) {
+        pendingHighSurrogate = fragment[index];
+        index += 1;
+        continue;
+      }
+      if (codeUnit >= 0xdc00 && codeUnit <= 0xdfff) {
+        appendCharacter(fragment[index]);
+        index += 1;
+        continue;
+      }
+
+      const start = index;
+      index += 1;
+      while (index < fragment.length) {
+        const next = fragment.charCodeAt(index);
+        if (next >= 0xd800 && next <= 0xdfff) break;
+        index += 1;
+      }
+      appendRun(fragment.slice(start, index));
+    }
+  }
+  if (pendingHighSurrogate) appendCharacter(pendingHighSurrogate);
+  flush();
+  return total;
+}

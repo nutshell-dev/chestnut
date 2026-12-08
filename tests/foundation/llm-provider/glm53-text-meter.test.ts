@@ -270,8 +270,16 @@ describe('Glm53 local text meter', () => {
       },
     };
     const cached = createGlm53TextMeter(meter.descriptor, () => fakeEncoder);
-    const first = 'a'.repeat(9_000_000);
-    const second = 'b'.repeat(9_000_000);
+    const cacheText = (marker: string): string => {
+      let text = '';
+      for (let block = 0; text.length < 9_000_000; block += 1) {
+        const header = `${marker}${block.toString().padStart(8, '0')}`;
+        text += header + marker.repeat(25_000 - header.length);
+      }
+      return text.slice(0, 9_000_000);
+    };
+    const first = cacheText('a');
+    const second = cacheText('b');
     const measure = (content: string): void => {
       expect(cached.measure({ messages: [{ role: 'user', content }] }).kind).toBe('estimated');
     };

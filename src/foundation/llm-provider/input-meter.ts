@@ -18,7 +18,14 @@ import {
   LEGACY_CL100K_UNSUPPORTED_REASON,
 } from './token-estimator.js';
 import type { CatalogResolution } from './catalog-strategy.js';
-import { commonInputTextSegments, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import {
+  COMMON_INPUT_PROJECTION_REVISION,
+  commonFixedTextSources,
+  commonInputTextSources,
+  commonMessageTextSources,
+} from './common-input-projection.js';
+import { CommonInputProjectionUnsupported } from './input-projection-error.js';
+import { TEXT_COUNTER_REVISION } from './text-source-counter.js';
 import { deepseekV41InputProfile } from './deepseek-input-profile.js';
 import { kimiK3TextInputProfile } from './kimi-k3-text-meter.js';
 import { glm53TextInputProfile } from './glm53-text-meter.js';
@@ -69,6 +76,10 @@ function legacyQualification(
     reason: unsupportedMeterReason(resolution, model),
     limits: Object.freeze({ supportedTools: 'declared' }),
   };
+}
+
+function consumeTextSources(sources: Iterable<Iterable<string>>): void {
+  for (const source of sources) for (const _fragment of source) void _fragment;
 }
 
 function legacyMeasurementUnavailable(error: unknown): InputMeasurement {
@@ -142,6 +153,8 @@ export function createInputMeter(
     limits,
     revision: sha256Hex(JSON.stringify({
       profile, method, projection, assetRevision, limits, effectiveMaxTokens,
+      commonInputProjection: COMMON_INPUT_PROJECTION_REVISION,
+      textCounter: TEXT_COUNTER_REVISION,
       resolver: MODEL_FAMILY_RESOLVER_REVISION,
       sdk: 'pi-ai-1.4.0', provider: resolution.providerId ?? config.name,
       model: model.id, configuredModel: config.model, api: model.api,
@@ -157,11 +170,17 @@ export function createInputMeter(
   const capability: MessageAdditiveInputCounter = {
     kind: 'message_additive',
     measureFixed(input) {
-      return measureLegacy(qualification, () => estimateTextTokens(input.system ?? '')
-        + estimateToolsTokens(input.tools as ToolDefinition[] ?? []));
+      return measureLegacy(qualification, () => {
+        consumeTextSources(commonFixedTextSources(input));
+        return estimateTextTokens(input.system ?? '')
+          + estimateToolsTokens(input.tools as ToolDefinition[] ?? []);
+      });
     },
     measureMessage(message) {
-      return measureLegacy(qualification, () => estimateMessagesTokens([message as ProviderWireMessage]));
+      return measureLegacy(qualification, () => {
+        consumeTextSources(commonMessageTextSources(message));
+        return estimateMessagesTokens([message as ProviderWireMessage]);
+      });
     },
   };
   return {
@@ -169,9 +188,8 @@ export function createInputMeter(
     capability,
     measure(input) {
       try {
-        commonInputTextSegments(input);
+        consumeTextSources(commonInputTextSources(input));
       } catch (error) {
-        // silent: unsupported common-input projection remains typed unavailable.
         return legacyMeasurementUnavailable(error);
       }
       const fixed = capability.measureFixed(input);
@@ -181,6 +199,9 @@ export function createInputMeter(
         const measurement = capability.measureMessage(message);
         if (measurement.kind === 'unavailable') return measurement;
         tokens += measurement.tokens;
+      }
+      if (!Number.isSafeInteger(tokens)) {
+        return { kind: 'unavailable', reason: 'legacy_cl100k_estimate_unavailable:token_count_overflow' };
       }
       return {
         kind: 'estimated',

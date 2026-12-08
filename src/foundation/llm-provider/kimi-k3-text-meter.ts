@@ -9,7 +9,8 @@ import type {
   MeterQualification,
   ModelInputMeter,
 } from './input-meter-types.js';
-import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSegments, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
+import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
 import { acquireInputMeterAsset } from './input-meter-asset.js';
 
 export const KIMI_K3_TEXT_METHOD = 'kimi-k3-text' as const;
@@ -26,11 +27,6 @@ const CONTROL_TOKENS = ['<|open|>', '<|close|>', '<|sep|>', '<|end_of_msg|>'] as
 type KimiK3Encoder = Pick<Tiktoken, 'encode'>;
 type KimiK3EncoderFactory = () => KimiK3Encoder;
 
-// Bound local estimation work without dropping, reordering, or normalizing text.
-// Independent chunk counts are an approximation: tokenizer merges and pre-tokenization
-// cannot cross these artificial boundaries, so whole-text equivalence and error bounds
-// are not guaranteed. The result remains estimated rather than provider usage.
-const MAX_CHUNK_CODE_POINTS = 25_000;
 const TEXT_ESTIMATE_REASON = 'context_trim_only:kimi_k3_text' as const;
 
 class KimiK3TextEstimateUnsupported extends Error {
@@ -40,35 +36,10 @@ class KimiK3TextEstimateUnsupported extends Error {
   }
 }
 
-function unsupported(reason: string): never {
-  throw new KimiK3TextEstimateUnsupported(reason);
-}
-
-/** Common-input estimate; provider chat markup is deliberately not reconstructed. */
-const textSegments = commonInputTextSegments;
-
-/**
- * Split each common-input segment on Unicode code-point boundaries without quadratic
- * concatenation. Valid surrogate pairs stay intact, but grapheme clusters may be split.
- */
-function* textChunks(textValue: string): Generator<string> {
-  let chunkStart = 0;
-  let offset = 0;
-  let chunkLength = 0;
-  for (const character of textValue) {
-    if (chunkLength === MAX_CHUNK_CODE_POINTS) {
-      yield textValue.slice(chunkStart, offset);
-      chunkStart = offset;
-      chunkLength = 0;
-    }
-    offset += character.length;
-    chunkLength += 1;
-  }
-  if (chunkStart < textValue.length) yield textValue.slice(chunkStart);
-}
-
 function stableReason(error: unknown): string {
-  if (error instanceof KimiK3TextEstimateUnsupported || error instanceof CommonInputProjectionUnsupported) {
+  if (error instanceof KimiK3TextEstimateUnsupported
+    || error instanceof CommonInputProjectionUnsupported
+    || error instanceof TextSourceCounterUnsupported) {
     return error.reason;
   }
   return `encoding_failed:${error instanceof Error ? error.name : 'UnknownError'}`;
@@ -87,7 +58,7 @@ export function createKimiK3TextMeter(
   const asset = acquireInputMeterAsset<KimiK3Encoder>(
     descriptor.profile,
     KIMI_K3_TEXT_ASSET_REVISION,
-    COMMON_INPUT_PROJECTION_REVISION,
+    `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     encoderFactory,
   );
   let assetError: unknown;
@@ -112,29 +83,22 @@ export function createKimiK3TextMeter(
     return asset.encoder;
   }
 
-  function countText(textValue: string): number {
-    if (!textValue) return 0;
-    const hit = asset.textCache.read(textValue);
-    if (hit !== undefined) return hit;
-    const controlInText = CONTROL_TOKENS.find(token => textValue.includes(token));
-    if (controlInText) unsupported(`control_token_in_text:${controlInText}`);
-    const activeEncoder = getEncoder();
-    let count = 0;
-    for (const chunk of textChunks(textValue)) {
-      count += activeEncoder.encode(chunk, [], [...CONTROL_TOKENS]).length;
-    }
-    // Cache the whole text only after every chunk has been encoded successfully.
-    asset.textCache.write(textValue, count);
-    return count;
-  }
-
   return {
     descriptor,
     capability: { kind: 'complete_only' },
     measure(input: CompleteInput): InputMeasurement {
       try {
-        getEncoder();
-        const tokens = textSegments(input).reduce((sum, text) => sum + countText(text), 0);
+        const activeEncoder = getEncoder();
+        let tokens = 0;
+        for (const source of commonInputTextSources(input)) {
+          tokens += countTextSource(
+            source,
+            text => activeEncoder.encode(text, [], [...CONTROL_TOKENS]).length,
+            CONTROL_TOKENS,
+            asset.textCache,
+          );
+          if (!Number.isSafeInteger(tokens)) throw new TextSourceCounterUnsupported('token_count_overflow');
+        }
         return {
           kind: 'estimated',
           method: KIMI_K3_TEXT_METHOD,
