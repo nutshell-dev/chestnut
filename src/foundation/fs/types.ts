@@ -59,6 +59,11 @@ export interface FileEntry {
 /**
  * File stat info (named export for explicit coupling + compiler checking)
  */
+export interface FileStatOptions {
+  /** Default true. False observes the final directory entry without following its symlink. */
+  followSymlinks?: boolean;
+}
+
 export interface StatInfo {
   size: number;
   mtime: Date;
@@ -230,7 +235,7 @@ export interface FileSystem {
    * Get file stats
    * @param path - Relative path within configured baseDir
    */
-  stat(path: string): Promise<StatInfo>;
+  stat(path: string, options?: FileStatOptions): Promise<StatInfo>;
 
   /** Filesystem free space available to unprivileged processes, in bytes. */
   statFs(path: string): Promise<{ availableBytes: number }>;
@@ -310,7 +315,7 @@ export interface FileSystem {
    * @param path - Relative path within configured baseDir
    * @throws FileNotFoundError if file doesn't exist
    */
-  statSync(path: string): StatInfo;
+  statSync(path: string, options?: FileStatOptions): StatInfo;
 
   /**
    * Move/rename a file synchronously.

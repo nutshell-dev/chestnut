@@ -5,10 +5,10 @@
  * - All operations use fs/promises for async I/O
  */
 
-import { promises as fs, statSync as fsStatSync, type Stats } from 'fs';
+import { promises as fs, statSync as fsStatSync, lstatSync as fsLstatSync, type Stats } from 'fs';
 import * as path from 'path';
 import { formatErr, newUuid } from  '../node-utils/index.js';
-import type { AtomicWriteResult, StatInfo } from './types.js';
+import type { AtomicWriteResult, StatInfo, FileStatOptions } from './types.js';
 
 export const IGNORE_PATTERN = '.tmp_';
 
@@ -232,13 +232,13 @@ function toStatInfo(stats: Stats): StatInfo {
 }
 
 /** Get file stats */
-export async function stat(filePath: string): Promise<StatInfo> {
-  return toStatInfo(await fs.stat(filePath));
+export async function stat(filePath: string, options?: FileStatOptions): Promise<StatInfo> {
+  return toStatInfo(await (options?.followSymlinks === false ? fs.lstat(filePath) : fs.stat(filePath)));
 }
 
 /** Get file stats synchronously for an observation baseline */
-export function statSync(filePath: string): StatInfo {
-  return toStatInfo(fsStatSync(filePath));
+export function statSync(filePath: string, options?: FileStatOptions): StatInfo {
+  return toStatInfo(options?.followSymlinks === false ? fsLstatSync(filePath) : fsStatSync(filePath));
 }
 
 /**

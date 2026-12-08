@@ -13,6 +13,7 @@ import type {
   FileSystem,
   FileEntry,
   StatInfo,
+  FileStatOptions,
   AtomicWriteResult,
 } from './types.js';
 import {
@@ -446,9 +447,9 @@ export class NodeFileSystem implements FileSystem {
     return await isDirectory(absolute);
   }
   
-  async stat(relativePath: string): Promise<StatInfo> {
+  async stat(relativePath: string, options?: FileStatOptions): Promise<StatInfo> {
     const absolute = this.resolveAndCheck(relativePath);
-    return wrapENOENT(relativePath, () => stat(absolute));
+    return wrapENOENT(relativePath, () => stat(absolute, options));
   }
 
   async statFs(relativePath: string): Promise<{ availableBytes: number }> {
@@ -728,10 +729,10 @@ export class NodeFileSystem implements FileSystem {
     return entries;
   }
 
-  statSync(relativePath: string): StatInfo {
+  statSync(relativePath: string, options?: FileStatOptions): StatInfo {
     const absolute = this.resolveAndCheck(relativePath);
     return wrapENOENTSync(relativePath, () => {
-      const s = fsSync.statSync(absolute);
+      const s = options?.followSymlinks === false ? fsSync.lstatSync(absolute) : fsSync.statSync(absolute);
       return {
         size: s.size,
         mtime: s.mtime,

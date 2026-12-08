@@ -13,6 +13,7 @@ export type {
   FileEntry,
   FileSystem,
   StatInfo,
+  FileStatOptions,
 } from './types.js';
 export { FileNotFoundError, isFileNotFound, PathGuardError } from './types.js';
 
