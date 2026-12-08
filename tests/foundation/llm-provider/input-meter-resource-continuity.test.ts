@@ -21,10 +21,12 @@ import {
 } from '../../../src/foundation/llm-provider/token-estimator.js';
 import type { ProviderConfig, ProviderWireMessage } from '../../../src/foundation/llm-provider/types.js';
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
+import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const legacyConfig: ProviderConfig = {
   name: 'offline', model: 'unknown-model', apiFormat: 'anthropic',
-  baseUrl: 'https://offline.invalid', apiKey: 'offline-only', temperature: 0, timeoutMs: 1_000,
+  baseUrl: 'https://offline.invalid', apiKey: 'offline-only', temperature: 0,
+  timeoutMs: TEST_LLM_TIMEOUT_MS,
 };
 
 let nextProfile = 1;
