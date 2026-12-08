@@ -190,6 +190,7 @@ export function createInputMeter(
       try {
         consumeTextSources(commonInputTextSources(input));
       } catch (error) {
+        // silent: unsupported common-input projection remains typed unavailable.
         return legacyMeasurementUnavailable(error);
       }
       const fixed = capability.measureFixed(input);
