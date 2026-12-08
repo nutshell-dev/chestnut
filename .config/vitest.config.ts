@@ -346,6 +346,7 @@ const VI_GLOBALS_FILES: string[] = [];
  * migration list, not a claim that every other filesystem test is lightweight.
  */
 const RESOURCE_FILES = [
+  'tests/foundation/version-store/workspace-registration.test.ts',
   'tests/utils/resource-retention.test.ts',
   'tests/cli/program-top-level-help-claw-term.test.ts',
   'tests/cli/dispatch-skill-command.test.ts',
