@@ -491,6 +491,9 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
   };
 
   const EXPECTED_RESOURCE_FILES = [
+    'tests/foundation/version-store/legacy-operation-upgrade.test.ts',
+    'tests/foundation/version-store/upgrade-inflight.test.ts',
+    'tests/foundation/version-store/workspace-registration.test.ts',
     'tests/utils/resource-retention.test.ts',
     'tests/cli/program-top-level-help-claw-term.test.ts',
     'tests/cli/dispatch-skill-command.test.ts',
