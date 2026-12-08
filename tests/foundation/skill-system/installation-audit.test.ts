@@ -21,6 +21,7 @@ import {
   SkillSystem,
 } from '../../../src/foundation/skill-system/index.js';
 import { SKILL_COMMIT_PROOF } from '../../../src/foundation/skill-system/skill-paths.js';
+import * as versionService from '../../../src/foundation/skill-system/version-service.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { wrapSkillVersions, withVersions } from '../../helpers/skill-install-versions.js';
@@ -330,6 +331,41 @@ describe('phase 2304 Step F: installation owner audit', () => {
       audit: makeAudit().audit,
     });
     expect(await versions.loadPublished('myskill')).toContain('# myskill v1');
+  });
+
+  it('version initialization plus audit failure preserves the primary cause and all known targets', async () => {
+    tmpDir = await createTrackedTempDir('skill-install-init-audit-');
+    const src = makeSource();
+    const p = paths();
+    const realAudit = makeAuditSink();
+    const auditError = new Error('simulated audit failure during version init');
+    const failingAudit = Object.assign(Object.create(realAudit) as AuditLog, {
+      write: (type: string, ...cols: (string | number)[]) => {
+        if (type.startsWith('skill_install_')) throw auditError;
+        return realAudit.write(type, ...cols);
+      },
+    });
+    const injected = Object.assign(new Error('version resources init EIO'), { code: 'EIO' });
+    vi.spyOn(versionService, 'createSkillVersions').mockRejectedValue(injected);
+
+    const failure = await makeInstallations(defaultFactory, failingAudit)
+      .installFromDirectory({ sourceDirectory: src })
+      .then(() => undefined, (error: unknown) => error);
+    expect(failure).toBeInstanceOf(SkillInstallationError);
+    const typed = failure as SkillInstallationError;
+    expect(typed.kind).toBe('io_failed');
+    expect(typed.cause).toBe(injected);
+    expect(typed.details.operationId).toBeDefined();
+    expect(typed.details.targets).toMatchObject([
+      { directory: p.targetAbs, state: 'published' },
+      { directory: path.join(p.poolDir, 'myskill'), state: 'pending' },
+    ]);
+    expect(typed.details.diagnostics).toEqual(expect.arrayContaining([
+      expect.objectContaining({ stage: 'version_resources_init', error: injected }),
+      expect.objectContaining({ stage: 'audit_emit', error: auditError }),
+    ]));
+    expect(fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(fs.existsSync(p.claimPath)).toBe(true);
   });
 });
 

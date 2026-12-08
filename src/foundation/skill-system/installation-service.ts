@@ -7,7 +7,7 @@
  * CLI 只绑定授权资源、发一次安装请求并呈现结果。
  *
  * 构造零 I/O：不调用 fsFactory、ensureDir 或版本 factory；版本服务延迟到
- * 只读预检通过之后创建。
+ * 实际 claim 的查询、导出或版本池发布动作需要它时创建。
  */
 
 import * as path from 'path';
@@ -18,7 +18,7 @@ import {
   createSkillVersions,
   type SkillVersionsOptions,
 } from './version-service.js';
-import { SkillVersionError, type SkillVersions } from './version-types.js';
+import type { SkillVersions } from './version-types.js';
 import {
   assertSupportedInstallIntent,
   emitInstallEvent,
@@ -91,23 +91,6 @@ class SkillInstallationService implements SkillInstallations {
       if (this.versionsPromise === pending) this.versionsPromise = undefined;
       throw error;
     }
-  }
-
-  private versionsFailure(name: string, error: unknown): SkillInstallationError {
-    if (error instanceof SkillVersionError) {
-      return serviceError(
-        name,
-        'io_failed',
-        `Skill version resources for "${name}" are unavailable: ${error.message}`,
-        { cause: error, evidence: error.evidence },
-      );
-    }
-    return serviceError(
-      name,
-      'io_failed',
-      `Skill version resources for "${name}" could not be initialized`,
-      { cause: error },
-    );
   }
 
   async installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult> {
@@ -189,13 +172,6 @@ class SkillInstallationService implements SkillInstallations {
       }, preflightCtx);
     }
 
-    let versions: SkillVersions;
-    try {
-      versions = await this.getVersions();
-    } catch (error) {
-      throw this.versionsFailure(name, error);
-    }
-
     try {
       const result = await runSkillInstall(
         { fsFactory: this.opts.fsFactory },
@@ -205,7 +181,7 @@ class SkillInstallationService implements SkillInstallations {
           claimFs,
           claimRel,
           targets: targetDefs,
-          versions,
+          getVersions: () => this.getVersions(),
           pinned: false,
           localMotionLayout: true,
           diagnostics,
@@ -288,13 +264,6 @@ class SkillInstallationService implements SkillInstallations {
       }, preflightCtx);
     }
 
-    let versions: SkillVersions;
-    try {
-      versions = await this.getVersions();
-    } catch (error) {
-      throw this.versionsFailure(name, error);
-    }
-
     try {
       const result = await runSkillInstall(
         { fsFactory: this.opts.fsFactory },
@@ -304,7 +273,7 @@ class SkillInstallationService implements SkillInstallations {
           claimFs,
           claimRel,
           targets: [targetDef],
-          versions,
+          getVersions: () => this.getVersions(),
           pinned: true,
           diagnostics,
           audit: this.opts.audit,

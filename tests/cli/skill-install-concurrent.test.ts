@@ -1599,18 +1599,13 @@ describe('commit proof 清理恢复责任（Phase 2072：HYGIENE-SKILL-COMMIT-PR
     expect(await readDispatchPublished()).toBe('# myskill v2\n');
     killHolder(clawClaim);
 
-    let exportSpy: ReturnType<typeof vi.fn> | undefined;
-    wrapSkillVersions((real) => {
-      exportSpy = vi.fn(real.exportSkillVersion.bind(real));
-      return withVersions(real, { exportSkillVersion: exportSpy });
-    });
+    const factorySpy = wrapSkillVersions((real) => real);
     const audit = { write: vi.fn() };
     await skillInstallClawCommand(deps, 'bob', 'myskill', {
       audit: audit as never,
     });
 
-    expect(exportSpy).toBeDefined();
-    expect(exportSpy).not.toHaveBeenCalled();
+    expect(factorySpy).not.toHaveBeenCalled();
     expect(readVersion(clawSkill)).toBe('# myskill v1\n');
     expect(fs.readFileSync(path.join(clawSkill, 'run.sh'), 'utf-8')).toBe('echo v1\n');
     expect(fs.existsSync(proofAbs(clawSkill))).toBe(false);

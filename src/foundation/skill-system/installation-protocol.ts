@@ -1295,8 +1295,8 @@ export interface RunSkillInstallOptions {
   claimFs: FileSystem;
   claimRel: string;
   targets: RunSkillInstallTarget[];
-  /** 固定的 SkillVersions（同模块创建后注入，不是 caller 业务 callback）。 */
-  versions: SkillVersions;
+  /** 绑定安装服务现有版本资源获取器；仅实际 query/export/import 前调用。 */
+  getVersions(): Promise<SkillVersions>;
   /** 池来源模式：fresh 才选当前 published commit；恢复以 intent 内 sourceVersion 为准。 */
   pinned: boolean;
   /** 本地安装 user 目标采用 Motion 自有 skills 布局（schema 4）。 */
@@ -1359,14 +1359,38 @@ export async function runSkillInstall(
     requestId: opts.requestId,
   };
 
+  const requireVersions = async (): Promise<SkillVersions> => {
+    try {
+      return await opts.getVersions();
+    } catch (cause) {
+      throw installationError(
+        ctx,
+        'io_failed',
+        'Skill version resources could not be initialized',
+        {
+          cause,
+          evidence: [
+            opts.claimFs.resolve(opts.claimRel),
+            ...(cause instanceof SkillVersionError ? cause.evidence : []),
+          ],
+          diagnostics: [
+            ...ctx.diagnostics,
+            { stage: 'version_resources_init', error: cause },
+          ],
+        },
+      );
+    }
+  };
+
   /**
    * 只在真正需要新来源时读取当前 published 版本（H）：fresh 池安装一次；
    * legacy 无固定版本、需要发布且无可用快照时一次，仅作 manifest 比较材料。
    * 已固定版本/仅清理路径不得经过本查询。
    */
   const selectCurrentPublishedVersion = async (): Promise<string> => {
+    const versions = await requireVersions();
     try {
-      return (await opts.versions.readPublished(opts.skillName)).sourceVersion;
+      return (await versions.readPublished(opts.skillName)).sourceVersion;
     } catch (error) {
       if (error instanceof SkillVersionError && error.kind === 'not_found') {
         throw installationError(
@@ -1411,8 +1435,9 @@ export async function runSkillInstall(
   }
 
   const exportPinnedSnapshot = async (version: string, destAbs: string): Promise<void> => {
+    const versions = await requireVersions();
     try {
-      await opts.versions.exportSkillVersion({ name: opts.skillName, version, destination: destAbs });
+      await versions.exportSkillVersion({ name: opts.skillName, version, destination: destAbs });
     } catch (err) {
       throw installationError(
         ctx,
@@ -1713,6 +1738,7 @@ export async function runSkillInstall(
         );
       }
       if (ref.kind === 'version_pool') {
+        const versions = await requireVersions();
         emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
           target: ref.absPath,
           kind: ref.kind,
@@ -1721,7 +1747,7 @@ export async function runSkillInstall(
         });
         target.state = 'publishing';
         persistIntent(target.id);
-        await importVersionPoolTarget(opts.versions, { skillName: opts.skillName, snapshotAbs, intent }, ctx);
+        await importVersionPoolTarget(versions, { skillName: opts.skillName, snapshotAbs, intent }, ctx);
         target.state = 'published';
         delete target.commitBranch;
         persistIntent(target.id);
