@@ -39,7 +39,7 @@ interface RepositoryDescriptor {
   repositoryId: string;
   backend: 'git';
   state: 'initializing' | 'ready';
-  storageFormat: 1 | 2;
+  storageFormat: 1 | 2 | 3;
 }
 
 interface DescriptorObservation {
@@ -231,7 +231,7 @@ async function readDescriptor(fs: FileSystem): Promise<DescriptorObservation> {
   if (value.backend !== undefined && value.backend !== 'git') {
     return { value, inspection: incompatible(`unsupported repository backend: ${String(value.backend)}`) };
   }
-  if (value.storageFormat !== undefined && value.storageFormat !== 1 && value.storageFormat !== 2) {
+  if (value.storageFormat !== undefined && value.storageFormat !== 1 && value.storageFormat !== 2 && value.storageFormat !== 3) {
     return { value, inspection: incompatible(`unsupported repository storage format: ${String(value.storageFormat)}`) };
   }
   if (value.state !== undefined && value.state !== 'initializing' && value.state !== 'ready') {
@@ -239,7 +239,7 @@ async function readDescriptor(fs: FileSystem): Promise<DescriptorObservation> {
   }
   if (
     value.schema !== 1 || value.backend !== 'git' ||
-    (value.storageFormat !== 1 && value.storageFormat !== 2) ||
+    (value.storageFormat !== 1 && value.storageFormat !== 2 && value.storageFormat !== 3) ||
     (value.state !== 'initializing' && value.state !== 'ready') ||
     typeof value.repositoryId !== 'string' || value.repositoryId.length === 0
   ) {
@@ -353,7 +353,7 @@ async function operationalEvidence(
   execute: Exec,
   policy: GitDiagnosticPolicy,
   probe: GitProbe,
-  storageFormat: 1 | 2 = 1,
+  storageFormat: 1 | 2 | 3 = 1,
 ): Promise<readonly string[]> {
   const evidence: string[] = [];
   const gitArgs = [probe.realGitDir, path.dirname(probe.realGitDir)] as const;
@@ -478,7 +478,7 @@ async function observeRepository(
       inspection: incomplete(['repository-initialization-in-progress']),
       descriptor: descriptor.complete,
       realGitDir: probe.realGitDir,
-      ...(descriptor.complete.storageFormat === 1 ? { writeIntent: 'resume' as const } : {}),
+      ...([1, 2].includes(descriptor.complete.storageFormat) ? { writeIntent: 'resume' as const } : {}),
     };
   }
   const evidence = await operationalEvidence(options, execute, policy, probe, descriptor.complete.storageFormat);
@@ -489,9 +489,10 @@ async function observeRepository(
       realGitDir: probe.realGitDir,
     };
   }
-  if (descriptor.complete.storageFormat === 1) {
+  if (descriptor.complete.storageFormat !== 3) {
     return {
-      inspection: incomplete(['operation-record-upgrade-required']),
+      inspection: incomplete([descriptor.complete.storageFormat === 1
+        ? 'operation-record-upgrade-required' : 'workspace-locator-upgrade-required']),
       descriptor: descriptor.complete,
       realGitDir: probe.realGitDir,
       writeIntent: 'upgrade',
@@ -829,18 +830,18 @@ class GitRepositoryLifecycle {
     let descriptor: RepositoryDescriptor;
     const existing = observation.descriptor;
     const complete = existing?.schema === 1 && existing.backend === 'git' &&
-      (existing.storageFormat === 1 || existing.storageFormat === 2) &&
+      (existing.storageFormat === 1 || existing.storageFormat === 2 || existing.storageFormat === 3) &&
       (existing.state === 'initializing' || existing.state === 'ready') &&
       typeof existing.repositoryId === 'string' && existing.repositoryId.length > 0
       ? existing as RepositoryDescriptor
       : undefined;
     if (
       intent === 'resume' &&
-      (complete?.state !== 'initializing' || complete.storageFormat !== 1)
+      (complete?.state !== 'initializing' || ![1, 2].includes(complete.storageFormat))
     ) {
       throw openFailure('repository_incompatible', 'resume admission does not match its descriptor');
     }
-    if (intent === 'upgrade' && (complete?.state !== 'ready' || complete.storageFormat !== 1)) {
+    if (intent === 'upgrade' && (complete?.state !== 'ready' || ![1, 2].includes(complete.storageFormat))) {
       throw openFailure('repository_incompatible', 'upgrade admission does not match its descriptor');
     }
 
@@ -871,8 +872,13 @@ class GitRepositoryLifecycle {
       }
     }
 
+    if (descriptor.storageFormat === 2) {
+      if (observation.realGitDir === undefined) throw openFailure('repository_incompatible', 'locator upgrade lacks validated Git root');
+      return this.finishWorkspaceLocatorUpgrade(descriptor, observation.realGitDir);
+    }
+
     if (!(await this.options.fs.exists('.git'))) {
-      if (intent === 'adopt' || intent === 'upgrade') {
+      if (intent === 'adopt' || intent === 'upgrade' || descriptor.storageFormat !== 1) {
         throw openFailure('repository_incompatible', 'adopt/upgrade backend disappeared; git init is forbidden');
       }
       const initialized = await this.gitExec(['init']);
@@ -904,7 +910,7 @@ class GitRepositoryLifecycle {
     // create one solely after the complete first-empty-repository proof.
     let createPublished = false;
     if ((await this.publishedCommit(realGitDir)) === undefined) {
-      if (intent === 'adopt' || intent === 'upgrade') {
+      if (intent === 'adopt' || intent === 'upgrade' || descriptor.storageFormat !== 1) {
         throw openFailure('repository_incompatible', 'adopt/upgrade requires the original published ref');
       }
       const emptyEvidence = await this.firstEmptyRepositoryEvidence(realGitDir);
@@ -1037,7 +1043,20 @@ class GitRepositoryLifecycle {
       });
       await importLegacyOperationRecords(journal, legacy);
     }
-    await this.writeDescriptor({ ...descriptor, state: 'ready', storageFormat: 2 });
+    return this.finishWorkspaceLocatorUpgrade(descriptor, realGitDir);
+  }
+
+  private async finishWorkspaceLocatorUpgrade(descriptor: RepositoryDescriptor, realGitDir: string): Promise<string> {
+    const backend = await probeGit(this.options, this.execute, this.ownedPolicy());
+    if (backend.probe === undefined) throw openFailure('repository_incompatible', 'locator upgrade lost its backend');
+    const evidence = await operationalEvidence(this.options, this.execute, this.ownedPolicy(), backend.probe, 2);
+    if (evidence.length > 0) throw openFailure('repo_init_failed', 'locator upgrade backend is incomplete', undefined, evidence);
+    await this.writeDescriptor({ ...descriptor, state: 'initializing', storageFormat: 2 });
+    await this.confirmDescriptor();
+    const journal = new GitOperationJournal({ repositoryDir: this.options.repositoryDir, realGitDir,
+      fs: this.options.fs, audit: this.options.audit, execute: this.execute });
+    await journal.establishWorkspaceLocators();
+    await this.writeDescriptor({ ...descriptor, state: 'ready', storageFormat: 3 });
     await this.confirmDescriptor();
     return realGitDir;
   }
@@ -1057,7 +1076,7 @@ class GitRepositoryLifecycle {
       await new Promise(resolve => setTimeout(resolve, VERSION_OPEN_POLL_MS));
       initial = await observeRepository(this.options, this.execute, this.auditOnlyPolicy());
     }
-    if (initial.inspection.kind === 'ready' && initial.descriptor?.storageFormat === 2) {
+    if (initial.inspection.kind === 'ready' && initial.descriptor?.storageFormat === 3) {
       if (initial.realGitDir === undefined) {
         throw observationFailed('ready repository observation did not retain its Git root');
       }
@@ -1091,7 +1110,7 @@ class GitRepositoryLifecycle {
       const current = await observeRepository(
         this.options, this.execute, this.ownedPolicy(), { ownsInitLock: true },
       );
-      if (current.inspection.kind === 'ready' && current.descriptor?.storageFormat === 2) {
+      if (current.inspection.kind === 'ready' && current.descriptor?.storageFormat === 3) {
         if (current.realGitDir === undefined) {
           throw observationFailed('ready repository observation did not retain its Git root');
         }

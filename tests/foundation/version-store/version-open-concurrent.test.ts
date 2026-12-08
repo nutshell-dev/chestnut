@@ -303,7 +303,7 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     const descriptor = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as {
       schema: number; repositoryId: string; backend: string; state: string; storageFormat: number;
     };
-    expect(descriptor).toMatchObject({ schema: 1, backend: 'git', state: 'ready', storageFormat: 2 });
+    expect(descriptor).toMatchObject({ schema: 1, backend: 'git', state: 'ready', storageFormat: 3 });
     expect(descriptor.repositoryId).toMatch(/^[0-9a-f-]{36}$/);
     const published = git(dir, 'rev-parse', 'refs/version/published');
     expect(git(dir, 'cat-file', '-t', published)).toBe('commit');
@@ -496,20 +496,24 @@ describe.skipIf(!gitAvailable)('version-store 完整初始化互斥（phase 2084
     const before = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as { repositoryId: string };
     fsSync.writeFileSync(initLockPath(dir), 'stale-lock-preserved');
     const control = controlledFs(dir);
+    const readyCalls: string[][] = [];
     await createGitVersionStore({
       repositoryDir: dir,
       workspaceParent: workspaceParent(),
       fs: control.fs,
       audit: makeAudit().audit,
       openMode: 'create-if-absent',
-    }, defaultExec);
+    }, hookedExec({ onCall: args => readyCalls.push([...args]) }));
 
     expect(control.lockAcquisitions()).toBe(0);
+    expect(readyCalls.filter(args => args.includes('for-each-ref'))).toEqual([]);
     expect(control.eexistCount()).toBe(0);
     expect(fsSync.readFileSync(initLockPath(dir), 'utf8')).toBe('stale-lock-preserved');
     expect(git(dir, 'rev-parse', 'refs/version/published')).toBe(published);
-    const after = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as { repositoryId: string };
-    expect(after.repositoryId).toBe(before.repositoryId);
+    const after = JSON.parse(fsSync.readFileSync(path.join(dir, '.version-store-repository.json'), 'utf8')) as {
+      repositoryId: string; state: string; storageFormat: number;
+    };
+    expect(after).toMatchObject({ repositoryId: before.repositoryId, state: 'ready', storageFormat: 3 });
     expect(git(dir, 'symbolic-ref', 'HEAD')).toBe('refs/version/published');
   }, VERSION_OPEN_RUNNER_TIMEOUT_MS);
 
