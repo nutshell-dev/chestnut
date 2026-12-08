@@ -272,6 +272,44 @@ describe('skill install multi-root consistent commit (phase 1911 Step G)', { tim
     expect(runSh).toBe(userVersion.includes('vA') ? 'echo vA\n' : 'echo vB\n');
   });
 
+  it('fresh 版本池目标不做普通目录 exists/hash 观察', async () => {
+    const src = makeSkillSource('a', 'v1');
+    const dispatchParent = path.dirname(dispatchSkillDir());
+    let guardActive = true;
+    const guardedFactory = (baseDir: string): FileSystem => {
+      const real = fsFactory(baseDir);
+      if (path.resolve(baseDir) === path.resolve(dispatchParent)) {
+        const originalStat = real.stat.bind(real);
+        real.stat = async (rel: string) => {
+          if (guardActive && rel === 'myskill') throw new Error('version pool preState stat is forbidden');
+          return originalStat(rel);
+        };
+      }
+      if (path.resolve(baseDir) === path.resolve(dispatchSkillDir())) {
+        const originalList = real.listSync.bind(real);
+        real.listSync = (rel: string, options?: Parameters<FileSystem['listSync']>[1]) => {
+          if (guardActive && rel === '.') throw new Error('version pool preState hash is forbidden');
+          return originalList(rel, options);
+        };
+      }
+      return real;
+    };
+    const poolSpy = wrapSkillVersions((real) => withVersions(real, {
+      importSkill: async (input) => {
+        guardActive = false;
+        return real.importSkill(input);
+      },
+    }));
+    try {
+      await skillInstallUserCommand({ fsFactory: guardedFactory }, src);
+    } finally {
+      guardActive = false;
+      poolSpy.mockRestore();
+    }
+    expect(readVersion(userSkillDir())).toBe('# myskill v1\n');
+    expect(await readDispatchPublished()).toBe('# myskill v1\n');
+  });
+
   it('崩溃窗口：holder 已死 + 同 payload → 恢复未完成目标并释放 claim', async () => {
     const src = makeSkillSource('a', 'v1');
     // 模拟崩溃：dispatch 版本发布中途（owner import 未决）→ claim 残留
@@ -287,9 +325,8 @@ describe('skill install multi-root consistent commit (phase 1911 Step G)', { tim
     expect(crashedIntent.targets).toEqual([
       { id: 'user', state: 'published', preState: 'absent' },
       // Phase 1915 Step B：崩溃发生在 dispatch 发布中途 → publishing（区分
-      // 「本 intent 已触碰该目标」与「尚未触碰」）；Phase 1916 Step C：preState
-      // 记录崩溃前先态作 recovery 身份证据
-      { id: 'dispatch', state: 'publishing', preState: 'absent' },
+      // 「本 intent 已触碰该目标」与「尚未触碰」）；版本池不记录普通目录先态。
+      { id: 'dispatch', state: 'publishing' },
     ]);
 
     // 模拟 holder 进程死亡（崩溃后 pid 不复存在）
@@ -563,7 +600,7 @@ describe('skill target-local 独立提交与恢复（Phase 1915 Step B：RACE-SK
     const crashedIntent = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(crashedIntent.targets).toEqual([
       { id: 'user', state: 'committing', preState: 'absent', commitBranch: 'absent' },
-      { id: 'dispatch', state: 'pending', preState: 'absent' },
+      { id: 'dispatch', state: 'pending' },
     ]);
 
     // 用户合法 post-install 编辑 self 副本
@@ -999,7 +1036,7 @@ describe('target recovery 占有证据（Phase 1916 Step C：RACE-SKILL-RECOVERY
     const crashedIntent = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(crashedIntent.targets).toEqual([
       { id: 'user', state: 'committing', preState: 'absent', commitBranch: 'absent' },
-      { id: 'dispatch', state: 'pending', preState: 'absent' },
+      { id: 'dispatch', state: 'pending' },
     ]);
     expect(fs.existsSync(path.join(userSkillDir(), SKILL_PUBLISH_MARKER))).toBe(true);
 
@@ -1091,7 +1128,7 @@ describe('committing absent 目标身份（Phase 1916 Step C follow-up：RACE-SK
     const crashedIntent = JSON.parse(fs.readFileSync(claimPath(), 'utf-8'));
     expect(crashedIntent.targets).toEqual([
       { id: 'user', state: 'committing', preState: 'absent', commitBranch: 'absent' },
-      { id: 'dispatch', state: 'pending', preState: 'absent' },
+      { id: 'dispatch', state: 'pending' },
     ]);
     expect(fs.existsSync(path.join(userSkillDir(), SKILL_PUBLISH_MARKER))).toBe(false);
     expect(fs.existsSync(path.join(userSkillDir(), SKILL_COMMIT_PROOF))).toBe(true);

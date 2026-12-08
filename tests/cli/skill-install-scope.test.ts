@@ -336,7 +336,7 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
     expect(crashedIntent.schema_version).toBe(4);
     expect(crashedIntent.targets).toEqual([
       { id: 'user', state: 'published', preState: 'absent' },
-      { id: 'dispatch', state: 'publishing', preState: 'absent' },
+      { id: 'dispatch', state: 'publishing' },
     ]);
     expect(logSpy.mock.calls.flat().join('\n')).not.toContain('Installed');
 

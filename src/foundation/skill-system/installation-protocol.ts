@@ -1431,6 +1431,10 @@ export async function runSkillInstall(
     const snapAbs = path.join(claimParentAbs, snapName);
     const targetsWithPreState: SkillInstallIntent['targets'] = [];
     for (const t of opts.targets) {
+      if (t.kind === 'version_pool') {
+        targetsWithPreState.push({ id: t.id, state: 'pending' });
+        continue;
+      }
       const present = await deps.fsFactory(path.dirname(t.absPath)).stat(path.basename(t.absPath))
         .catch((err: unknown) => {
           if (isAbsentError(err)) return null;
