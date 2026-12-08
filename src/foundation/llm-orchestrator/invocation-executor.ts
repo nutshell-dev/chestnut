@@ -1499,6 +1499,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
       try { await primaryIter.return?.(); } catch { /* silent: 已关闭/重复清理不改变原结果 */ }
     };
 
+    let activeFallbackAttempt: SelectedAttempt | undefined;
     try {
       type AResult =
         | { winner: 'A'; chunk: ProviderStreamChunk }
@@ -1557,8 +1558,10 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               timeoutMs: fallbackOptions.timeoutMs ?? fallbackDynamicTimeoutMs,
             }),
           };
+          activeFallbackAttempt = fallbackAttempt;
           try {
             const response = await fb.call(fbOpts);
+            activeFallbackAttempt = undefined;
             fbMerged.cleanup();
             return { winner: 'B', attempt: fallbackAttempt, response };
           } catch (err) {
@@ -1568,6 +1571,7 @@ export class LLMInvocationExecutor implements InvocationExecutor {
               throw makeExternalAbortError(options.signal.reason);
             }
             if (trackBCtrl.signal.aborted) return { winner: 'B-error', failures, skippedCount };
+            activeFallbackAttempt = undefined;
             const e = err as Error;
             this.noteFailureObserved(e);
             const errClass = classifyLLMError(e);
@@ -1865,6 +1869,15 @@ export class LLMInvocationExecutor implements InvocationExecutor {
     } finally {
       // A 首 chunk 只是暂时领先；最终返回/提前退出时才取消仍在运行的 B。
       trackBCtrl.abort();
+      if (activeFallbackAttempt) {
+        // A won or the consumer closed while this real request was in flight.
+        // Its prepared measurement already owns the L1 requestId, so persist the
+        // non-success L2 terminal without waiting for a non-compliant adapter.
+        this.recordAttemptResult(activeFallbackAttempt, 'discarded', {
+          reason: 'hedge_race_lost_cancelled',
+        });
+        activeFallbackAttempt = undefined;
+      }
       await closePrimary();
       cleanupSignals();
     }
