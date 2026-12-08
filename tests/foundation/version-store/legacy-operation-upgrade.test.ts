@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execSync } from 'child_process';
+import { execFileSync, execSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
@@ -23,6 +23,7 @@ import {
   importOneLegacyFact,
   readOperationFact,
   replaceOperationFact,
+  decodeRefCommands,
   versionGit,
   deterministicGate,
   expectRawSignalFailure,
@@ -32,6 +33,12 @@ import {
 
 const realExec = processExec.exec;
 type Exec = typeof realExec;
+
+function gitInput(repositoryDir: string, input: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd: repositoryDir, env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, encoding: 'utf8', input,
+  }).trim();
+}
 
 const gitAvailable = (() => {
   try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
@@ -85,6 +92,76 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     return JSON.parse(fsSync.readFileSync(path.join(repositoryDir(), '.version-store-repository.json'), 'utf8'));
   }
 
+  function beginWorkspaceId(operationId: string): string {
+    return `ws-${createHash('sha256').update(`begin:${operationId}`).digest('hex').slice(0, 24)}`;
+  }
+
+  function cloneReadyBegin(template: OperationRecord, operationId: string): OperationRecord {
+    if (template.kind !== 'begin' || template.state !== 'ready') throw new Error('ready begin template expected');
+    const workspaceId = beginWorkspaceId(operationId);
+    return {
+      ...template, operationId, input: { ...template.input, operationId },
+      data: {
+        ...template.data, operationId, workspaceId,
+        branch: `refs/version/workspaces/${workspaceId}`,
+        path: path.join(workspaceParent(), workspaceId),
+      },
+    };
+  }
+
+  function writeOperationFixture(record: OperationRecord): string {
+    const blob = gitInput(repositoryDir(), JSON.stringify(record), 'hash-object', '-w', '--stdin');
+    const tree = gitInput(repositoryDir(), `100644 blob ${blob}\trecord.json\n`, 'mktree');
+    const revision = versionGit(repositoryDir(), 'commit-tree', tree, '-m', `fixture ${record.operationId}`);
+    versionGit(repositoryDir(), 'update-ref', operationRef(record.operationId), revision);
+    return revision;
+  }
+
+  function writeOperationFixtures(records: readonly OperationRecord[]): Map<string, string> {
+    const input = records.map(record => {
+      const json = JSON.stringify(record);
+      return `commit ${operationRef(record.operationId)}\n` +
+        'committer Chestnut <chestnut@example.invalid> 0 +0000\ndata 0\n' +
+        `M 100644 inline record.json\ndata ${Buffer.byteLength(json)}\n${json}\n`;
+    }).join('\n');
+    execFileSync('git', ['fast-import', '--quiet'], {
+      cwd: repositoryDir(), env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, input,
+    });
+    return new Map(operationSnapshot().split('\n').filter(Boolean).map(line => {
+      const [ref, revision] = line.split(' ');
+      return [ref.slice('refs/version/operations/'.length), revision];
+    }).map(([ref, revision]) => {
+      const operationId = records.find(record => operationRef(record.operationId) ===
+        `refs/version/operations/${ref}`)?.operationId;
+      if (operationId === undefined || revision === undefined) throw new Error('fixture revision missing');
+      return [operationId, revision];
+    }));
+  }
+
+  function deleteRefs(prefix: string): void {
+    const refs = versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', prefix)
+      .split('\n').filter(Boolean);
+    for (const ref of refs) versionGit(repositoryDir(), 'update-ref', '-d', ref);
+  }
+
+  function operationSnapshot(): string {
+    return versionGit(
+      repositoryDir(), 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/version/operations/',
+    );
+  }
+
+  function partitionFs(): FileSystem {
+    const target = new NodeFileSystem({ baseDir: repositoryDir() });
+    return new Proxy(target, {
+      get(object, property, receiver) {
+        // Partition enumeration is under test here; real durability interruption is covered separately.
+        if (property === 'syncSync') return () => undefined;
+        const value = Reflect.get(object, property, receiver) as unknown;
+        return typeof value === 'function' ? value.bind(object) : value;
+      },
+    });
+  }
+
   async function completedFacts() {
     const store = await makeStore();
     const base = await store.readPublished();
@@ -100,16 +177,199 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     return { store, ws, version, published };
   }
 
-  it('upgrades a repository with no legacy records to format 2', async () => {
+  it('D: format 2 locator conversion resumes without replacing existing identities', async () => {
+    const facts = await completedFacts();
+    const descriptorFile = path.join(repositoryDir(), '.version-store-repository.json');
+    const old = { ...descriptor(), storageFormat: 2 };
+    fsSync.writeFileSync(descriptorFile, JSON.stringify(old));
+    const locator = `refs/version/workspace-records/${facts.ws.id}`;
+    versionGit(repositoryDir(), 'update-ref', '-d', locator);
+    const creation = versionGit(repositoryDir(), 'rev-parse', operationRef('legacy-begin'));
+    let hits = 0;
+    const failLocator: Exec = async (file, args, options) => {
+      if (args.includes('update-ref') && options?.stdin?.includes('update refs/version/workspace-records/')) {
+        hits++;
+        throw new Error('injected locator migration interruption');
+      }
+      return realExec(file, args, options);
+    };
+    await expect(makeStore(failLocator)).rejects.toBeDefined();
+    expect(hits).toBeGreaterThan(0);
+    expect(descriptor()).toMatchObject({
+      state: 'initializing', storageFormat: 2, repositoryId: old.repositoryId,
+    });
+    const recovered = await makeStore();
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3, repositoryId: old.repositoryId });
+    expect(await recovered.begin({ operationId: 'legacy-begin', base: facts.ws.base })).toEqual(facts.ws);
+    expect(await recovered.save({
+      workspaceId: facts.ws.id, operationId: 'legacy-save', message: 'legacy message',
+    })).toBe(facts.version);
+    expect(versionGit(repositoryDir(), 'rev-parse', operationRef('legacy-begin'))).toBe(creation);
+    expect(versionGit(repositoryDir(), 'rev-parse', locator)).toBe(creation);
+  });
+
+  it.each([0, 1, 64])('D: locator conversion covers a %i-record leaf partition', async count => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    await store.begin({ operationId: 'partition-template', base });
+    const template = (await readOperationFact(repositoryDir(), 'partition-template')).record;
+    deleteRefs('refs/version/operations/');
+    deleteRefs('refs/version/workspace-records/');
+    const records = Array.from({ length: count }, (_, index) =>
+      cloneReadyBegin(template, `partition-${index}`));
+    const revisions = new Map(records.map(record => [record.operationId, writeOperationFixture(record)]));
+    fsSync.writeFileSync(path.join(repositoryDir(), '.version-store-repository.json'), JSON.stringify({
+      ...descriptor(), state: 'ready', storageFormat: 2,
+    }));
+    const before = operationSnapshot();
+    const patterns: string[] = [];
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('for-each-ref') && args.includes('--count=65')) patterns.push(args.at(-1) ?? '');
+      return realExec(file, args, options);
+    };
+    await makeStore(exec, makeAudit().audit, partitionFs());
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
+    expect(operationSnapshot()).toBe(before);
+    expect(patterns).toEqual(['refs/version/operations/*']);
+    for (const record of records) {
+      if (record.kind !== 'begin' || record.state !== 'ready') throw new Error('begin fixture expected');
+      expect(versionGit(
+        repositoryDir(), 'rev-parse', `refs/version/workspace-records/${record.data.workspaceId}`,
+      )).toBe(revisions.get(record.operationId));
+    }
+  });
+
+  it('D: 65 records recurse through deep partitions and resume after a later partition fails', async () => {
+    const store = await makeStore();
+    const base = await store.readPublished();
+    await store.begin({ operationId: 'mixed-template', base });
+    const beginTemplate = (await readOperationFact(repositoryDir(), 'mixed-template')).record;
+    const messageSha256 = createHash('sha256').update('fixture').digest('hex');
+    const saveTemplate: OperationRecord = {
+      schema: 2, kind: 'save', operationId: 'save-template',
+      input: {
+        kind: 'save', operationId: 'save-template', workspaceId: beginWorkspaceId('mixed-template'),
+        message: 'fixture', messageSha256,
+      },
+      data: {
+        schema: 1, kind: 'save', operationId: 'save-template', workspaceId: beginWorkspaceId('mixed-template'),
+        messageSha256, status: 'completed', version: base, noChange: true,
+      },
+    };
+    const metadataSha256 = createHash('sha256').update('').digest('hex');
+    const publishTemplate: OperationRecord = {
+      schema: 2, kind: 'publish', operationId: 'publish-template',
+      input: {
+        kind: 'publish', operationId: 'publish-template', candidate: base, prefix: 'skills/a',
+        expectedPathRevision: null, metadata: null, metadataSha256,
+      },
+      data: {
+        schema: 1, kind: 'publish', operationId: 'publish-template', candidate: base, prefix: 'skills/a',
+        expectedPathRevision: null, metadataSha256, metadata: null, status: 'completed', attempts: [],
+        result: { kind: 'conflict', current: base, retainedCandidate: base },
+      },
+    };
+    deleteRefs('refs/version/operations/');
+    deleteRefs('refs/version/workspace-records/');
+    let sequence = 0;
+    const nextId = (tag: string, prefix = 'ab'): string => {
+      for (;;) {
+        const id = `D05-${tag}-${sequence++}`;
+        if (operationRef(id).startsWith(`refs/version/operations/${prefix}`)) return id;
+      }
+    };
+    const begins = Array.from({ length: 62 }, (_, index) =>
+      cloneReadyBegin(beginTemplate, nextId(`begin-${index}`, index === 0 ? 'ab0' : index === 1 ? 'abf' : 'ab')));
+    const saves = Array.from({ length: 2 }, (_, index): OperationRecord => {
+      if (saveTemplate.kind !== 'save') throw new Error('save template expected');
+      const operationId = nextId(`save-${index}`);
+      return {
+        ...saveTemplate, operationId,
+        input: { ...saveTemplate.input, operationId },
+        data: { ...saveTemplate.data, operationId },
+      };
+    });
+    if (publishTemplate.kind !== 'publish') throw new Error('publish template expected');
+    const publishId = nextId('publish');
+    const publish: OperationRecord = {
+      ...publishTemplate, operationId: publishId,
+      input: { ...publishTemplate.input, operationId: publishId },
+      data: { ...publishTemplate.data, operationId: publishId },
+    };
+    const records = [...begins, ...saves, publish];
+    const revisions = writeOperationFixtures(records);
+    expect(records).toHaveLength(65);
+    fsSync.writeFileSync(path.join(repositoryDir(), '.version-store-repository.json'), JSON.stringify({
+      ...descriptor(), state: 'ready', storageFormat: 2,
+    }));
+    const before = operationSnapshot();
+    const patterns: string[] = [];
+    let failLaterPartition = true;
+    let failureHits = 0;
+    const exec: Exec = async (file, args, options) => {
+      if (args.includes('for-each-ref') && args.includes('--count=65')) {
+        const pattern = args.at(-1) ?? '';
+        patterns.push(pattern);
+        if (failLaterPartition && pattern === 'refs/version/operations/abf*') {
+          failureHits++;
+          throw new Error('injected later migration partition failure');
+        }
+      }
+      return realExec(file, args, options);
+    };
+    await expect(makeStore(exec, makeAudit().audit, partitionFs())).rejects.toBeDefined();
+    expect(failureHits).toBe(1);
+    expect(descriptor()).toMatchObject({
+      state: 'initializing', storageFormat: 2, repositoryId: descriptor().repositoryId,
+    });
+    expect(operationSnapshot()).toBe(before);
+    const first = begins[0];
+    const later = begins[1];
+    if (first.kind !== 'begin' || first.state !== 'ready' ||
+        later.kind !== 'begin' || later.state !== 'ready') throw new Error('begin fixtures expected');
+    const firstLocator = `refs/version/workspace-records/${first.data.workspaceId}`;
+    const laterLocator = `refs/version/workspace-records/${later.data.workspaceId}`;
+    expect(versionGit(repositoryDir(), 'rev-parse', firstLocator)).toBe(revisions.get(first.operationId));
+    expect(versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', laterLocator)).toBe('');
+
+    failLaterPartition = false;
+    const resumedUpdates: string[] = [];
+    const resumeExec: Exec = async (file, args, options) => {
+      if (args.includes('for-each-ref') && args.includes('--count=65')) patterns.push(args.at(-1) ?? '');
+      for (const command of decodeRefCommands(args, options?.stdin)) {
+        if (command.kind === 'update' && command.ref.startsWith('refs/version/workspace-records/')) {
+          resumedUpdates.push(command.ref);
+        }
+      }
+      return realExec(file, args, options);
+    };
+    await makeStore(resumeExec, makeAudit().audit, partitionFs());
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
+    expect(operationSnapshot()).toBe(before);
+    expect(resumedUpdates).not.toContain(firstLocator);
+    for (const record of begins) {
+      if (record.kind !== 'begin' || record.state !== 'ready') throw new Error('begin fixture expected');
+      expect(versionGit(
+        repositoryDir(), 'rev-parse', `refs/version/workspace-records/${record.data.workspaceId}`,
+      )).toBe(revisions.get(record.operationId));
+    }
+    expect(patterns).toContain('refs/version/operations/a*');
+    expect(patterns).toContain('refs/version/operations/ab*');
+    for (const digit of '0123456789abcdef') {
+      expect(patterns).toContain(`refs/version/operations/ab${digit}*`);
+    }
+  });
+
+  it('upgrades a repository with no legacy records to format 3', async () => {
     await makeStore();
-    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 2 });
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
   });
 
   it('imports old save without status and publish without metadata, retaining legacy evidence', async () => {
     const facts = await completedFacts();
     convertOperationsToLegacyFixture(repositoryDir(), { saveWithoutStatus: true, publishWithoutMetadata: true });
     const reopened = await makeStore();
-    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 2 });
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(await reopened.inspectOperation('legacy-save')).toEqual({
       kind: 'save', operationId: 'legacy-save', status: 'completed',
       workspaceId: facts.ws.id, version: facts.version,
@@ -120,6 +380,11 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     expect(publish.kind === 'publish' && publish.result).toEqual(facts.published);
     expect(fsSync.existsSync(path.join(repositoryDir(), '.git', 'version-store', 'saves', facts.ws.id))).toBe(true);
     expect(fsSync.existsSync(path.join(repositoryDir(), '.git', 'version-store', 'publishes'))).toBe(true);
+    const imported = await readOperationFact(repositoryDir(), 'legacy-save');
+    expect(imported.record.kind === 'save' && imported.record.input.message).toBeNull();
+    expect(await reopened.save({
+      workspaceId: facts.ws.id, operationId: 'legacy-save', message: 'legacy message',
+    })).toBe(facts.version);
   });
 
   it('imports prepared save and publish phases without inventing completion', async () => {
@@ -140,6 +405,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     });
     convertOperationsToLegacyFixture(repositoryDir());
     const reopened = await makeStore();
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(await reopened.inspectOperation('legacy-save')).toMatchObject({
       kind: 'save', status: 'prepared', version: null,
     });
@@ -157,7 +423,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
       .split('\n').filter(Boolean);
     expect(before).toHaveLength(1);
     const reopened = await makeStore();
-    expect(descriptor().storageFormat).toBe(2);
+    expect(descriptor().storageFormat).toBe(3);
     expect((await reopened.inspectOperation('legacy-save')).kind).toBe('save');
     const after = versionGit(repositoryDir(), 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')
       .split('\n').filter(Boolean);
@@ -219,7 +485,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
 
     state.enabled = false;
     await makeStore(realExec, makeAudit().audit, fs);
-    expect(descriptor().storageFormat).toBe(2);
+    expect(descriptor().storageFormat).toBe(3);
     expect(versionGit(repositoryDir(), 'rev-parse', ref)).toBe(revision);
   });
 
@@ -264,7 +530,7 @@ describe.skipIf(!gitAvailable)('Phase 2319 F legacy operation upgrade', () => {
     await expect(pending).resolves.toBeDefined();
 
     expect(injected.hits()).toBe(1);
-    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 2 });
+    expect(descriptor()).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(events.some(event => event[0] === VERSION_STORE_AUDIT_EVENTS.BACKEND_DIAGNOSTIC &&
       event[2] === `stderr=${warning}`)).toBe(true);
   });

@@ -105,6 +105,21 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     expect(treeFact(repositoryDir)).toBe(before);
   });
 
+  it('D: ready format 2 requires locator upgrade without rewriting the descriptor', async () => {
+    await makeReady();
+    const file = path.join(repositoryDir, DESCRIPTOR);
+    const ready3 = JSON.parse(fsSync.readFileSync(file, 'utf8')) as Record<string, unknown>;
+    expect(ready3).toMatchObject({ state: 'ready', storageFormat: 3 });
+    fsSync.writeFileSync(file, JSON.stringify({ ...ready3, storageFormat: 2 }));
+    const before = treeFact(repositoryDir);
+    await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() })).resolves.toEqual({
+      kind: 'incomplete', evidence: ['workspace-locator-upgrade-required'],
+    });
+    expect(JSON.parse(fsSync.readFileSync(file, 'utf8')))
+      .toMatchObject({ state: 'ready', storageFormat: 2 });
+    expect(treeFact(repositoryDir)).toBe(before);
+  });
+
   it('initializing descriptor and residual lock are incomplete, never absent or repaired', async () => {
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     fsSync.writeFileSync(path.join(repositoryDir, DESCRIPTOR), JSON.stringify({
@@ -154,7 +169,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     for (const [name, descriptor] of [
       ['schema', { schema: 2, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 1 }],
       ['backend', { schema: 1, repositoryId: 'x', backend: 'other', state: 'ready', storageFormat: 1 }],
-      ['format', { schema: 1, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 3 }],
+      ['format', { schema: 1, repositoryId: 'x', backend: 'git', state: 'ready', storageFormat: 4 }],
     ] as const) {
       const dir = path.join(tmpDir, name);
       fsSync.mkdirSync(dir, { recursive: true });
@@ -381,9 +396,9 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
 
   it('E: ready inspect and subsequent open each make zero extra config queries', async () => {
     await makeReady();
-    const configCalls: string[][] = [];
+    const calls: string[][] = [];
     const execute: typeof realExec = async (file, args, options) => {
-      if (args.includes('config')) configCalls.push([...args]);
+      calls.push([...args]);
       return realExec(file, args, options);
     };
     vi.spyOn(processExec, 'exec').mockImplementation(execute);
@@ -395,7 +410,8 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
       audit: makeAudit().audit, openMode: 'existing',
     }, execute)).resolves.toBeDefined();
 
-    expect(configCalls).toEqual([]);
+    expect(calls.filter(args => args.includes('config'))).toEqual([]);
+    expect(calls.filter(args => args.includes('for-each-ref'))).toEqual([]);
     expect(treeFact(repositoryDir)).toBe(before);
   });
 

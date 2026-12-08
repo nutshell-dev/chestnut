@@ -13,6 +13,7 @@ import {
   type VersionStore,
 } from '../../../src/foundation/version-store/index.js';
 import { createGitVersionStore } from '../../../src/foundation/version-store/version-store.js';
+import { operationRef } from '../../../src/foundation/version-store/operation-journal.js';
 import { VERSION_STORE_AUDIT_EVENTS } from '../../../src/foundation/version-store/audit-events.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -46,8 +47,10 @@ function treeFact(root: string): string {
   return lines.join('\n');
 }
 
-function descriptor(dir: string): { repositoryId: string; state: string } {
-  return JSON.parse(fsSync.readFileSync(path.join(dir, DESCRIPTOR), 'utf8')) as { repositoryId: string; state: string };
+function descriptor(dir: string): { repositoryId: string; state: string; storageFormat: number } {
+  return JSON.parse(fsSync.readFileSync(path.join(dir, DESCRIPTOR), 'utf8')) as {
+    repositoryId: string; state: string; storageFormat: number;
+  };
 }
 
 function nestedCauses(error: unknown): unknown[] {
@@ -222,6 +225,79 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     }
   }
 
+  it('D: locator upgrade rejects a conflicting association without overwriting it', async () => {
+    fsSync.mkdirSync(repositoryDir, { recursive: true });
+    const store = await open();
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: 'locator-conflict', base });
+    const identity = descriptor(repositoryDir).repositoryId;
+    const creation = git(repositoryDir, 'rev-parse', operationRef('locator-conflict'));
+    const locator = `refs/version/workspace-records/${workspace.id}`;
+    git(repositoryDir, 'update-ref', locator, base);
+    fsSync.writeFileSync(path.join(repositoryDir, DESCRIPTOR), JSON.stringify({
+      ...descriptor(repositoryDir), state: 'ready', storageFormat: 2,
+    }));
+    await expect(open('existing')).rejects.toMatchObject({ kind: 'record_corrupt' });
+    expect(descriptor(repositoryDir)).toMatchObject({
+      repositoryId: identity, state: 'initializing', storageFormat: 2,
+    });
+    expect(git(repositoryDir, 'rev-parse', locator)).toBe(base);
+    expect(git(repositoryDir, 'rev-parse', operationRef('locator-conflict'))).toBe(creation);
+    git(repositoryDir, 'update-ref', '-d', locator);
+    await open('existing');
+    expect(descriptor(repositoryDir)).toMatchObject({
+      repositoryId: identity, state: 'ready', storageFormat: 3,
+    });
+    expect(git(repositoryDir, 'rev-parse', locator)).toBe(creation);
+  });
+
+  it.each(['missing-backend', 'missing-published', 'published-is-blob', 'wrong-HEAD'] as const)(
+    'D: initializing format 2 with %s is never repaired by git init', async fault => {
+      fsSync.mkdirSync(repositoryDir, { recursive: true });
+      await open();
+      const published = git(repositoryDir, 'rev-parse', 'refs/version/published');
+      switch (fault) {
+        case 'missing-backend':
+          fsSync.renameSync(path.join(repositoryDir, '.git'), path.join(tmpDir, 'initializing-git-backup'));
+          break;
+        case 'missing-published':
+          git(repositoryDir, 'update-ref', '-d', 'refs/version/published');
+          break;
+        case 'published-is-blob': {
+          const source = path.join(tmpDir, 'initializing-published-blob');
+          fsSync.writeFileSync(source, 'not a commit\n');
+          git(repositoryDir, 'update-ref', 'refs/version/published', git(repositoryDir, 'hash-object', '-w', source));
+          break;
+        }
+        case 'wrong-HEAD':
+          git(repositoryDir, 'symbolic-ref', 'HEAD', 'refs/heads/not-published');
+          break;
+      }
+      fsSync.writeFileSync(path.join(repositoryDir, DESCRIPTOR), JSON.stringify({
+        ...descriptor(repositoryDir), state: 'initializing', storageFormat: 2,
+      }));
+      const calls: string[][] = [];
+      const execute: typeof realExec = async (command, args, options) => {
+        calls.push([...args]);
+        return realExec(command, args, options);
+      };
+      await expect(open('existing', repoFs(), execute)).rejects.toBeInstanceOf(VersionStoreError);
+      expect(calls.filter(args => args.includes('init') || args.includes('update-ref') ||
+        (args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp')) ||
+        (args.includes('symbolic-ref') && args.includes('refs/version/published')))).toEqual([]);
+      expect(descriptor(repositoryDir)).toMatchObject({ state: 'initializing', storageFormat: 2 });
+      if (fault === 'missing-backend') {
+        expect(fsSync.existsSync(path.join(repositoryDir, '.git'))).toBe(false);
+      } else if (fault === 'wrong-HEAD') {
+        expect(git(repositoryDir, 'symbolic-ref', 'HEAD')).toBe('refs/heads/not-published');
+      } else if (fault === 'missing-published') {
+        expect(git(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/published')).toBe('');
+      } else {
+        expect(git(repositoryDir, 'cat-file', '-t', published)).toBe('commit');
+      }
+    },
+  );
+
   it('initializing resume does not create published when another ref disproves first emptiness', async () => {
     fsSync.mkdirSync(repositoryDir, { recursive: true });
     await open();
@@ -250,7 +326,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     const before = treeFact(repositoryDir);
     await open('existing');
     expect(treeFact(repositoryDir)).toBe(before);
-    expect(descriptor(repositoryDir).repositoryId).toBe(identity);
+    expect(descriptor(repositoryDir)).toMatchObject({ repositoryId: identity, state: 'ready', storageFormat: 3 });
     expect(fsSync.readFileSync(path.join(repositoryDir, LOCK), 'utf8')).toBe('residual-lock-not-owned');
   });
 
@@ -286,7 +362,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     expect((await inspectVersionRepository({ repositoryDir, fs: repoFs() })).kind).toBe('incomplete');
 
     await open('existing', flaky);
-    expect(descriptor(repositoryDir)).toMatchObject({ repositoryId: identity, state: 'ready' });
+    expect(descriptor(repositoryDir)).toMatchObject({ repositoryId: identity, state: 'ready', storageFormat: 3 });
     expect(syncs).toBeGreaterThanOrEqual(2);
     expect(git(repositoryDir, 'config', 'core.fsync')).toBe('all');
     expect(git(repositoryDir, 'config', 'core.fsyncMethod')).toBe('fsync');
@@ -317,7 +393,7 @@ describe('VersionStore explicit repository lifecycle (Phase 2319 D)', () => {
     fsSync.writeFileSync(path.join(repositoryDir, LOCK), 'ready-fast-path-must-ignore');
 
     await open('existing');
-    expect(descriptor(repositoryDir).repositoryId).toBe(identity);
+    expect(descriptor(repositoryDir)).toMatchObject({ repositoryId: identity, state: 'ready', storageFormat: 3 });
     expect(fsSync.readFileSync(path.join(repositoryDir, LOCK), 'utf8')).toBe('ready-fast-path-must-ignore');
   });
 

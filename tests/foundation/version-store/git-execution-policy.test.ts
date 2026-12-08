@@ -87,7 +87,7 @@ describe('Phase 2325 Git execution policy', () => {
     const store = await createGitVersionStore({ ...options(), openMode: 'existing' }, realExec);
     await publishOne(store, 'resume');
     expect(JSON.parse(fsSync.readFileSync(path.join(repositoryDir, DESCRIPTOR), 'utf8')))
-      .toMatchObject({ repositoryId: 'resume-policy-id', state: 'ready', storageFormat: 2 });
+      .toMatchObject({ repositoryId: 'resume-policy-id', state: 'ready', storageFormat: 3 });
     expectAllCommitIdentities();
   });
   it.each([false, true])('B: legacy adoption=%s preserves history and fixes imported journal identities', async adopt => {
@@ -170,7 +170,7 @@ describe('Phase 2325 Git execution policy', () => {
     expect(calls.filter(args => args.includes('config'))).toEqual([]);
     expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
     expect(JSON.parse(fsSync.readFileSync(path.join(repositoryDir, DESCRIPTOR), 'utf8')))
-      .toMatchObject({ repositoryId: descriptor.repositoryId, state: 'ready', storageFormat: 2 });
+      .toMatchObject({ repositoryId: descriptor.repositoryId, state: 'ready', storageFormat: 3 });
     expect(await reopened.readPublished()).toBe(saved.result.kind === 'published' ? saved.result.version : undefined);
     expect(await reopened.inspectOperation('no-marker-publish')).toMatchObject({ kind: 'publish', status: 'completed' });
     expectAllCommitIdentities();

@@ -230,6 +230,9 @@ export function convertOperationsToLegacyFixture(
     });
   }
   for (const ref of refs) versionGit(repositoryDir, 'update-ref', '-d', ref);
+  const locators = versionGit(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/workspace-records/')
+    .split('\n').filter(Boolean);
+  for (const ref of locators) versionGit(repositoryDir, 'update-ref', '-d', ref);
   const descriptorPath = path.join(repositoryDir, '.version-store-repository.json');
   const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
   descriptor.state = 'ready';

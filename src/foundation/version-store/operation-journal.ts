@@ -752,6 +752,40 @@ export class GitOperationJournal implements OperationJournal {
     return result.head;
   }
 
+
+  /** Only called while repository format migration owns the initialization lock. */
+  async establishWorkspaceLocators(): Promise<void> {
+    const visit = async (prefix: string): Promise<void> => {
+      const raw = await this.git(['for-each-ref', '--count=65',
+        '--format=%(refname)%00%(objectname)%00%(objecttype)%00%(symref)',
+        `${OPERATION_REF_PREFIX}${prefix}*`], this.ownedPolicy(), undefined, undefined, true);
+      if (raw === '') return;
+      if (!raw.endsWith('\n')) throw error('record_corrupt', 'incomplete migration ref listing', undefined, undefined, [raw]);
+      const rows = raw.slice(0, -1).split('\n').map(line => line.split('\0'));
+      for (const fields of rows) {
+        if (fields.length !== 4 || !/^refs\/version\/operations\/[0-9a-f]{64}$/.test(fields[0]) ||
+            !fields[0].startsWith(`${OPERATION_REF_PREFIX}${prefix}`) ||
+            !SHA1_RE.test(fields[1]) || fields[2] !== 'commit' || fields[3] !== '') {
+          throw error('record_corrupt', 'invalid migration operation ref', undefined, undefined, fields);
+        }
+      }
+      if (rows.length > 64) {
+        if (prefix.length >= 64) throw error('record_corrupt', 'duplicate migration operation ref');
+        for (const digit of '0123456789abcdef') await visit(prefix + digit);
+        return;
+      }
+      for (const [ref, revision] of rows) {
+        const head = await this.readRevision(revision, undefined, this.ownedPolicy());
+        if (ref !== operationRef(head.record.operationId)) {
+          throw error('record_corrupt', 'migration operation identity is not bound to its canonical ref',
+            head.record.operationId, undefined, [ref, revision]);
+        }
+        if (head.record.kind === 'begin' && head.record.state === 'ready') await this.confirmExisting(head);
+      }
+    };
+    await visit('');
+  }
+
   private async findWorkspaceWithPolicy(
     workspaceId: string, policy: GitDiagnosticPolicy,
   ): Promise<WorkspaceRecord | null> {
