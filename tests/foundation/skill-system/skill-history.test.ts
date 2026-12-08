@@ -158,7 +158,7 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     const descriptor = JSON.parse(fsSync.readFileSync(
       path.join(repositoryDir(), '.version-store-repository.json'), 'utf8',
     ));
-    expect(descriptor.storageFormat).toBe(2);
+    expect(descriptor.storageFormat).toBe(3);
     expect(fsSync.readFileSync(fixture.legacyRecordPath, 'utf8')).toBe(fixture.legacyRecordBytes);
     return { fixture, svc };
   }
