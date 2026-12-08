@@ -17,13 +17,16 @@ import {
   type LLMOrchestratorOwner,
 } from '../../src/foundation/llm-orchestrator/index.js';
 import { LLMOrchestratorImpl } from '../../src/foundation/llm-orchestrator/orchestrator.js';
+import type { LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { ProviderInput } from '../../src/foundation/llm-provider/provider-connection.js';
 import { createProviderInputFactory } from '../../src/foundation/llm-provider/provider-factory.js';
 import {
+  internalsOf,
   providerStatesOf,
   replaceProviderStates,
 } from '../foundation/llm-orchestrator/test-internals.js';
 import { providerEntryId } from '../foundation/llm-orchestrator/provider-test-fixtures.js';
+import { archiveResponseEvidence } from '../helpers/response-evidence-archive.js';
 import { evidenceResponse, evidenceWire } from '../helpers/response-evidence-wire.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 
@@ -462,5 +465,416 @@ describe('Phase 2321 Step H05-H07 — durable recovery and production hedge', ()
     await new Promise<void>(resolve => { setImmediate(resolve); });
     expect(await readRows(h.fs)).toEqual(rows);
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+
+type KCaseId = 'K01' | 'K02' | 'K03' | 'K04' | 'K05';
+
+interface KTerminalMetadata {
+  providerAttemptId: string;
+  requestIds: string[];
+  outcome: string;
+  reason?: string;
+}
+
+interface KCaseMetadata {
+  requestIds: string[];
+  terminals: KTerminalMetadata[];
+  selectionProviderIds: string[];
+  assertionsCompleted: boolean;
+}
+
+interface KCaseContext {
+  readonly h: Harness;
+  readonly owner: LLMOrchestratorOwner;
+  readonly config: DurableOrchestratorConfig;
+  readonly metadata: KCaseMetadata;
+  readonly fallbackGate: PromiseWithResolvers<void>;
+  readonly fallbackReturned: Promise<void>;
+  readonly fetchMock: ReturnType<typeof vi.fn>;
+  readonly healthBefore: ReturnType<typeof providerStatesOf>;
+  iterator?: AsyncIterableIterator<LLMStreamChunk>;
+  reopen: () => LLMOrchestratorOwner;
+}
+
+function requiredCol(row: AuditRecord, name: string): string {
+  const value = col(row, name);
+  expect(value, `required audit column ${name}`).toBeTruthy();
+  return value!;
+}
+
+function captureKMetadata(metadata: KCaseMetadata, rows: AuditRecord[]): void {
+  metadata.requestIds = [...requestGroups(rows).keys()];
+  metadata.terminals = typeRows(rows, 'llm_call_attempt_result').map(row => {
+    const reason = col(row, 'reason');
+    return {
+      providerAttemptId: requiredCol(row, 'provider_attempt'),
+      requestIds: requestIds(row),
+      outcome: requiredCol(row, 'outcome'),
+      ...(reason !== undefined && reason !== 'none' ? { reason } : {}),
+    };
+  });
+  metadata.selectionProviderIds = typeRows(rows, 'llm_call_selection')
+    .map(row => requiredCol(row, 'provider_id'));
+}
+
+function entryWithText(groups: Map<string, AuditRecord[]>, text: string) {
+  const entries = [...groups.entries()]
+    .map(([requestId, rows]) => ({ requestId, rows }))
+    .filter(entry => sdkDoneText(entry.rows) === text);
+  return only(entries, `request containing ${text}`);
+}
+
+function expectK01Evidence(rows: AuditRecord[]) {
+  const groups = requestGroups(rows);
+  expect(groups.size).toBe(2);
+  const primary = entryWithText(groups, PRIMARY_TEXT);
+  const fallback = entryWithText(groups, FALLBACK_TEXT);
+  expect(primary.requestId).not.toBe(fallback.requestId);
+  expect(closeOf(primary.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
+  expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
+  expect(bodyBytes(primary.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', PRIMARY_TEXT), 'utf8'));
+  expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+  expect(sdkDoneText(primary.rows)).toBe(PRIMARY_TEXT);
+  expect(sdkDoneText(fallback.rows)).toBe(FALLBACK_TEXT);
+
+  const attempts = typeRows(rows, 'llm_call_attempt_result');
+  expect(attempts).toHaveLength(2);
+  const primaryAttempt = attemptFor(attempts, primary.requestId);
+  const fallbackAttempt = attemptFor(attempts, fallback.requestId);
+  expect(col(primaryAttempt, 'provider')).toBe('primary');
+  expect(col(primaryAttempt, 'outcome')).toBe('success');
+  expect(col(fallbackAttempt, 'provider')).toBe('fallback');
+  expect(col(fallbackAttempt, 'outcome')).toBe('discarded');
+  expect(col(fallbackAttempt, 'reason')).toBe('hedge_completed_not_selected');
+  expect(requestIds(primaryAttempt)).toEqual([primary.requestId]);
+  expect(requestIds(fallbackAttempt)).toEqual([fallback.requestId]);
+  const selections = typeRows(rows, 'llm_call_selection');
+  expect(selections).toHaveLength(1);
+  expect(col(selections[0]!, 'outcome')).toBe('selected');
+  expect(col(selections[0]!, 'provider')).toBe('primary');
+  expect(col(selections[0]!, 'provider_attempt')).toBe(col(primaryAttempt, 'provider_attempt'));
+  return { primary, fallback, primaryAttempt, fallbackAttempt };
+}
+
+async function runKCase(
+  caseId: KCaseId,
+  durable: boolean,
+  body: (context: KCaseContext) => Promise<void>,
+): Promise<void> {
+  const h = harness(`chestnut-p2321-${caseId.toLowerCase()}-`);
+  const metadata: KCaseMetadata = {
+    requestIds: [], terminals: [], selectionProviderIds: [], assertionsCompleted: false,
+  };
+  const fallbackGate = Promise.withResolvers<void>();
+  const fallbackReturned = Promise.withResolvers<void>();
+  const productionFactory = createProviderInputFactory({}, { auditLog: h.writer });
+  const observedFactory: typeof productionFactory = {
+    create(input) {
+      const handle = productionFactory.create(input);
+      const observed = caseId === 'K05' ? 'fallback-2.invalid' : 'fallback.invalid';
+      if (input.baseUrl?.includes(observed)) {
+        const originalCall = handle.provider.call.bind(handle.provider);
+        handle.provider.call = async options => {
+          const result = await originalCall(options);
+          fallbackReturned.resolve();
+          return result;
+        };
+      }
+      return handle;
+    },
+  };
+  const fetchMock = vi.fn(async (input: string | URL | Request) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url.includes('fallback-1.invalid')) {
+      return new Response('P2321-K05-UPSTREAM-503', { status: 503, headers: { 'content-type': 'text/plain' } });
+    }
+    if (url.includes('fallback.invalid') || url.includes('fallback-2.invalid')) {
+      await fallbackGate.promise;
+      return evidenceResponse('openai-responses', 'text', FALLBACK_TEXT);
+    }
+    return evidenceResponse('openai-responses', 'text', PRIMARY_TEXT);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const primaryUrl = `https://p2321-${caseId.toLowerCase()}-primary.invalid/v1`;
+  const fallbackCandidates = caseId === 'K05'
+    ? [
+        candidate('fallback-1', `https://p2321-k05-fallback-1.invalid/v1`),
+        candidate('fallback-2', `https://p2321-k05-fallback-2.invalid/v1`),
+      ]
+    : [candidate('fallback', `https://p2321-${caseId.toLowerCase()}-fallback.invalid/v1`)];
+  const config: DurableOrchestratorConfig = {
+    primary: candidate('primary', primaryUrl),
+    fallbacks: fallbackCandidates,
+    maxAttempts: 1,
+    retryDelayMs: 0,
+    lifecycle: durable ? { mode: 'durable', fs: h.fs, stateDir: 'status' } : { mode: 'ephemeral' },
+    events: createLLMEventSink(h.writer, { write: () => undefined }),
+    providerFactory: observedFactory,
+  };
+  const owner = trackOwner(durable
+    ? createDurableLLMOrchestrator(config)
+    : new LLMOrchestratorImpl(config));
+  // Fixture only: force the pre-existing primary recovery floor. No fallback success
+  // is manufactured, so the production hedge path rather than sticky success is used.
+  const now = Date.now();
+  replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 0 ? {
+    ...provider,
+    status: 'waiting',
+    retryAt: now + 60_000,
+    lastError: { class: 'transient', at: now, message: 'P2321 K fixture recovery floor' },
+    consecutiveFailures: 1,
+  } : provider));
+  const healthBefore = structuredClone(providerStatesOf(owner));
+  const context: KCaseContext = {
+    h, owner, config, metadata, fallbackGate,
+    fallbackReturned: fallbackReturned.promise,
+    fetchMock, healthBefore,
+    reopen: () => trackOwner(createDurableLLMOrchestrator(config)),
+  };
+  try {
+    await body(context);
+  } finally {
+    try {
+      fallbackGate.resolve();
+      await context.iterator?.return?.();
+    } finally {
+      try {
+        if (owners.has(owner)) await closeOwner(owner);
+        for (const extra of [...owners]) {
+          if (extra !== owner) await closeOwner(extra);
+        }
+      } finally {
+        try {
+          h.writer.dispose();
+          writers.delete(h.writer);
+        } finally {
+          archiveResponseEvidence(caseId, h.dir, metadata);
+        }
+      }
+    }
+  }
+}
+
+
+describe('Phase 2321 Step K — real hedge terminal evidence on disk', () => {
+  it('[P2321-K01] completed fallback is discarded and both original responses stay byte-exact', async () => {
+    await runKCase('K01', false, async context => {
+      const iter = context.owner.stream(request());
+      context.iterator = iter;
+      const first = await iter.next();
+      expect(first).toMatchObject({ done: false, value: { type: 'text_delta', delta: PRIMARY_TEXT } });
+      if (first.done || first.value.type !== 'text_delta') throw new Error('K01 primary first chunk missing');
+      context.fallbackGate.resolve();
+      await context.fallbackReturned;
+      await Promise.resolve();
+      let delivered = first.value.delta;
+      for await (const chunk of iter) {
+        if (chunk.type === 'text_delta') delivered += chunk.delta;
+      }
+      expect(delivered).toBe(PRIMARY_TEXT);
+      await closeOwner(context.owner);
+      const rows = await readRows(context.h.fs);
+      captureKMetadata(context.metadata, rows);
+      expectK01Evidence(rows);
+      expect(providerStatesOf(context.owner)[1]).toEqual(context.healthBefore[1]);
+      expect(context.fetchMock).toHaveBeenCalledTimes(2);
+      expect(await readRows(context.h.fs)).toEqual(rows);
+      context.metadata.assertionsCompleted = true;
+    });
+  });
+
+  it('[P2321-K02] consumer return persists primary consumer_closed and both discarded decisions', async () => {
+    await runKCase('K02', false, async context => {
+      const iter = context.owner.stream(request());
+      context.iterator = iter;
+      const first = await iter.next();
+      expect(first).toMatchObject({ done: false, value: { type: 'text_delta', delta: PRIMARY_TEXT } });
+      context.fallbackGate.resolve();
+      await context.fallbackReturned;
+      await Promise.resolve();
+      await iter.return?.();
+      await closeOwner(context.owner);
+      const rows = await readRows(context.h.fs);
+      captureKMetadata(context.metadata, rows);
+      const groups = requestGroups(rows);
+      expect(groups.size).toBe(2);
+      const primary = entryWithText(groups, PRIMARY_TEXT);
+      const fallback = entryWithText(groups, FALLBACK_TEXT);
+      expect(closeOf(primary.rows)).toMatchObject({ outcome: 'consumer_closed', cleanupStatus: 'complete' });
+      expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
+      expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+      const attempts = typeRows(rows, 'llm_call_attempt_result');
+      expect(attempts).toHaveLength(2);
+      const primaryAttempt = attemptFor(attempts, primary.requestId);
+      const fallbackAttempt = attemptFor(attempts, fallback.requestId);
+      expect(primaryAttempt).toBeDefined();
+      expect(col(primaryAttempt, 'outcome')).toBe('discarded');
+      expect(col(primaryAttempt, 'reason')).toBe('hedge_consumer_closed');
+      expect(col(fallbackAttempt, 'outcome')).toBe('discarded');
+      expect(col(fallbackAttempt, 'reason')).toBe('hedge_completed_not_selected');
+      expect(requestIds(primaryAttempt)).toEqual([primary.requestId]);
+      expect(requestIds(fallbackAttempt)).toEqual([fallback.requestId]);
+      expect(typeRows(rows, 'llm_call_selection')).toHaveLength(0);
+      expect(providerStatesOf(context.owner)).toEqual(context.healthBefore);
+      expect(await readRows(context.h.fs)).toEqual(rows);
+      context.metadata.assertionsCompleted = true;
+    });
+  });
+
+  it('[P2321-K03] external abort persists explicit discarded reasons without provider failure or selection', async () => {
+    await runKCase('K03', false, async context => {
+      const abort = new AbortController();
+      const iter = context.owner.stream({ ...request(), signal: abort.signal });
+      context.iterator = iter;
+      const first = await iter.next();
+      expect(first).toMatchObject({ done: false, value: { type: 'text_delta', delta: PRIMARY_TEXT } });
+      context.fallbackGate.resolve();
+      await context.fallbackReturned;
+      await Promise.resolve();
+      abort.abort(new Error('P2321 external abort'));
+      await expect(iter.next()).rejects.toMatchObject({ name: 'AbortError', message: 'Execution aborted' });
+      await closeOwner(context.owner);
+      const rows = await readRows(context.h.fs);
+      captureKMetadata(context.metadata, rows);
+      const groups = requestGroups(rows);
+      expect(groups.size).toBe(2);
+      const primary = entryWithText(groups, PRIMARY_TEXT);
+      const fallback = entryWithText(groups, FALLBACK_TEXT);
+      expect(closeOf(primary.rows).outcome).not.toBe('completed');
+      expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
+      expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+      const attempts = typeRows(rows, 'llm_call_attempt_result');
+      expect(attempts).toHaveLength(2);
+      const primaryAttempt = attemptFor(attempts, primary.requestId);
+      const fallbackAttempt = attemptFor(attempts, fallback.requestId);
+      expect(col(primaryAttempt, 'outcome')).toBe('discarded');
+      expect(col(primaryAttempt, 'reason')).toBe('hedge_external_abort');
+      expect(col(fallbackAttempt, 'outcome')).toBe('discarded');
+      expect(col(fallbackAttempt, 'reason')).toBe('hedge_completed_not_selected');
+      expect(requestIds(primaryAttempt)).toEqual([primary.requestId]);
+      expect(requestIds(fallbackAttempt)).toEqual([fallback.requestId]);
+      expect(typeRows(rows, 'llm_provider_attempt_failed')).toHaveLength(0);
+      expect(typeRows(rows, 'llm_call_selection')).toHaveLength(0);
+      expect(providerStatesOf(context.owner)).toEqual(context.healthBefore);
+      expect(await readRows(context.h.fs)).toEqual(rows);
+      context.metadata.assertionsCompleted = true;
+    });
+  });
+
+  it('[P2321-K04] durable reopen reads back the exact completed-loser fact without new HTTP or decisions', async () => {
+    await runKCase('K04', true, async context => {
+      const iter = context.owner.stream(request());
+      context.iterator = iter;
+      const first = await iter.next();
+      expect(first).toMatchObject({ done: false, value: { type: 'text_delta', delta: PRIMARY_TEXT } });
+      if (first.done || first.value.type !== 'text_delta') throw new Error('K04 primary first chunk missing');
+      context.fallbackGate.resolve();
+      await context.fallbackReturned;
+      await Promise.resolve();
+      let delivered = first.value.delta;
+      for await (const chunk of iter) {
+        if (chunk.type === 'text_delta') delivered += chunk.delta;
+      }
+      expect(delivered).toBe(PRIMARY_TEXT);
+      await closeOwner(context.owner);
+      const rowsBeforeReopen = await readRows(context.h.fs);
+      const evidence = expectK01Evidence(rowsBeforeReopen);
+
+      const reopened = context.reopen();
+      expect(context.fetchMock).toHaveBeenCalledTimes(2);
+      const facts = internalsOf(reopened).recoveryController.snapshot().configurationEvidence.facts;
+      const discarded = facts.filter(fact => fact.kind === 'discarded'
+        && fact.providerAttemptId === col(evidence.fallbackAttempt, 'provider_attempt'));
+      expect(discarded).toHaveLength(1);
+      const fact = discarded[0]!;
+      expect(fact.attemptIndex).toBe(Number(requiredCol(evidence.fallbackAttempt, 'attempt_index')));
+      expect(fact.requestIds).toEqual([evidence.fallback.requestId]);
+      expect(fact.candidate?.providerId).toBe(requiredCol(evidence.fallbackAttempt, 'provider_id'));
+      expect(fact.payload).toMatchObject({ reason: 'hedge_completed_not_selected' });
+      const primaryProviderId = requiredCol(evidence.primaryAttempt, 'provider_id');
+      expect(facts.filter(candidateFact => candidateFact.kind === 'success'
+        && candidateFact.candidate?.providerId === primaryProviderId)).toHaveLength(1);
+      expect(facts.filter(candidateFact => candidateFact.kind === 'selected'
+        && candidateFact.candidate?.providerId === primaryProviderId)).toHaveLength(1);
+      expect(facts.filter(candidateFact => candidateFact.kind === 'selected'
+        && candidateFact.candidate?.providerId === fact.candidate?.providerId)).toHaveLength(0);
+
+      await closeOwner(reopened);
+      const rows = await readRows(context.h.fs);
+      expect(typeRows(rows, 'llm_call_attempt_result'))
+        .toEqual(typeRows(rowsBeforeReopen, 'llm_call_attempt_result'));
+      expect(typeRows(rows, 'llm_call_selection'))
+        .toEqual(typeRows(rowsBeforeReopen, 'llm_call_selection'));
+      captureKMetadata(context.metadata, rows);
+      expectK01Evidence(rows);
+      expect(context.fetchMock).toHaveBeenCalledTimes(2);
+      expect(providerStatesOf(reopened)[1]).toEqual(context.healthBefore[1]);
+      expect(await readRows(context.h.fs)).toEqual(rows);
+      context.metadata.assertionsCompleted = true;
+    });
+  });
+
+  it('[P2321-K05] real B1 HTTP 503 and completed B2 keep three request-linked terminals', async () => {
+    await runKCase('K05', false, async context => {
+      const iter = context.owner.stream(request());
+      context.iterator = iter;
+      const first = await iter.next();
+      expect(first).toMatchObject({ done: false, value: { type: 'text_delta', delta: PRIMARY_TEXT } });
+      if (first.done || first.value.type !== 'text_delta') throw new Error('K05 primary first chunk missing');
+      context.fallbackGate.resolve();
+      await context.fallbackReturned;
+      await Promise.resolve();
+      let delivered = first.value.delta;
+      for await (const chunk of iter) {
+        if (chunk.type === 'text_delta') delivered += chunk.delta;
+      }
+      expect(delivered).toBe(PRIMARY_TEXT);
+      await closeOwner(context.owner);
+      const rows = await readRows(context.h.fs);
+      captureKMetadata(context.metadata, rows);
+      const groups = requestGroups(rows);
+      expect(groups.size).toBe(3);
+      const primary = entryWithText(groups, PRIMARY_TEXT);
+      const fallback2 = entryWithText(groups, FALLBACK_TEXT);
+      const fallback1 = only([...groups.entries()]
+        .map(([requestId, requestRows]) => ({ requestId, rows: requestRows }))
+        .filter(entry => entry.requestId !== primary.requestId && entry.requestId !== fallback2.requestId),
+      'B1 HTTP 503 request');
+      expect(closeOf(fallback1.rows).outcome).not.toBe('completed');
+      expect(closeOf(fallback2.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
+      expect(bodyBytes(fallback1.rows)).toEqual(Buffer.from('P2321-K05-UPSTREAM-503', 'utf8'));
+      expect(bodyBytes(fallback2.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+
+      const attempts = typeRows(rows, 'llm_call_attempt_result');
+      expect(attempts).toHaveLength(3);
+      const primaryAttempt = attemptFor(attempts, primary.requestId);
+      const fallback1Attempt = attemptFor(attempts, fallback1.requestId);
+      const fallback2Attempt = attemptFor(attempts, fallback2.requestId);
+      expect(col(primaryAttempt, 'provider')).toBe('primary');
+      expect(col(primaryAttempt, 'outcome')).toBe('success');
+      expect(col(fallback1Attempt, 'provider')).toBe('fallback-1');
+      expect(col(fallback1Attempt, 'outcome')).toBe('failure');
+      expect(col(fallback1Attempt, 'error')).toMatch(/503/);
+      expect(col(fallback2Attempt, 'provider')).toBe('fallback-2');
+      expect(col(fallback2Attempt, 'outcome')).toBe('discarded');
+      expect(col(fallback2Attempt, 'reason')).toBe('hedge_completed_not_selected');
+      expect(requestIds(primaryAttempt)).toEqual([primary.requestId]);
+      expect(requestIds(fallback1Attempt)).toEqual([fallback1.requestId]);
+      expect(requestIds(fallback2Attempt)).toEqual([fallback2.requestId]);
+      const selections = typeRows(rows, 'llm_call_selection');
+      expect(selections).toHaveLength(1);
+      expect(col(selections[0]!, 'provider')).toBe('primary');
+      expect(col(selections[0]!, 'provider_attempt')).toBe(col(primaryAttempt, 'provider_attempt'));
+      expect(providerStatesOf(context.owner)[1]).toMatchObject({
+        status: 'waiting', consecutiveFailures: 1,
+        lastError: { class: 'transient' },
+      });
+      expect(providerStatesOf(context.owner)[2]).toEqual(context.healthBefore[2]);
+      expect(context.fetchMock).toHaveBeenCalledTimes(3);
+      expect(await readRows(context.h.fs)).toEqual(rows);
+      context.metadata.assertionsCompleted = true;
+    });
   });
 });
