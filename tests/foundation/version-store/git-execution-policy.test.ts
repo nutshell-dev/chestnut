@@ -155,4 +155,24 @@ describe('Phase 2325 Git execution policy', () => {
     expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
     expectAllCommitIdentities();
   });
+  it('E: format-1 upgrade without marker preserves history and makes zero config calls', async () => {
+    const store = await createGitVersionStore({ ...options(), openMode: 'create-if-absent' }, realExec);
+    const saved = await publishOne(store, 'no-marker');
+    convertOperationsToLegacyFixture(repositoryDir);
+    versionGit(repositoryDir, 'config', '--local', '--unset', 'chestnut.versionstore');
+    const config = fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'));
+    const descriptor = JSON.parse(fsSync.readFileSync(path.join(repositoryDir, DESCRIPTOR), 'utf8'));
+    const calls: string[][] = [];
+    const execute: typeof realExec = async (file, args, executionOptions) => {
+      calls.push([...args]); return realExec(file, args, executionOptions);
+    };
+    const reopened = await createGitVersionStore({ ...options(), openMode: 'existing' }, execute);
+    expect(calls.filter(args => args.includes('config'))).toEqual([]);
+    expect(fsSync.readFileSync(path.join(repositoryDir, '.git', 'config'))).toEqual(config);
+    expect(JSON.parse(fsSync.readFileSync(path.join(repositoryDir, DESCRIPTOR), 'utf8')))
+      .toMatchObject({ repositoryId: descriptor.repositoryId, state: 'ready', storageFormat: 2 });
+    expect(await reopened.readPublished()).toBe(saved.result.kind === 'published' ? saved.result.version : undefined);
+    expect(await reopened.inspectOperation('no-marker-publish')).toMatchObject({ kind: 'publish', status: 'completed' });
+    expectAllCommitIdentities();
+  });
 });

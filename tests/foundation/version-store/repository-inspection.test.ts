@@ -274,6 +274,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
 
   it('B: observationGit config 普通非零+audit 失败保留原 ProcessExec 两原因且零写', async () => {
     await makeReady();
+    fsSync.unlinkSync(path.join(repositoryDir, DESCRIPTOR));
     const fields = {
       message: 'observation-config-nonzero-message',
       stdout: 'observation-config-nonzero-stdout',
@@ -334,6 +335,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     'K: repository %s 普通非零保留原因与诊断，绝不吞成配置缺席或无效事实',
     async pathUnderTest => {
       await makeReady();
+      if (pathUnderTest === 'config') fsSync.unlinkSync(path.join(repositoryDir, DESCRIPTOR));
       const diagnostic = `repository-${pathUnderTest}-nonzero-diagnostic`;
       const cause = new processExec.ProcessExecError({
         message: `injected ${pathUnderTest} failure`,
@@ -377,7 +379,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     },
   );
 
-  it('D: inspect and subsequent open each read only the ownership marker', async () => {
+  it('E: ready inspect and subsequent open each make zero extra config queries', async () => {
     await makeReady();
     const configCalls: string[][] = [];
     const execute: typeof realExec = async (file, args, options) => {
@@ -393,12 +395,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
       audit: makeAudit().audit, openMode: 'existing',
     }, execute)).resolves.toBeDefined();
 
-    expect(configCalls).toHaveLength(2);
-    for (const args of configCalls) {
-      expect(args).toContain('--get');
-      expect(args).toContain('chestnut.versionstore');
-      expect(args).not.toContain('--get-regexp');
-    }
+    expect(configCalls).toEqual([]);
     expect(treeFact(repositoryDir)).toBe(before);
   });
 
@@ -406,6 +403,7 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
     'C: config %s is never treated as an absent key set',
     async variant => {
       await makeReady();
+      fsSync.unlinkSync(path.join(repositoryDir, DESCRIPTOR));
       const failure = makeSignalFailure(`observation-config-${variant}`);
       const cause = variant === 'signal'
         ? failure.cause
@@ -529,5 +527,41 @@ describe('VersionStore neutral repository inspection (Phase 2319 D)', () => {
         fs: repoFs(), audit: makeAudit().audit, openMode }, realExec)).rejects.toBeInstanceOf(VersionStoreError);
       expect(treeFact(repositoryDir)).toBe(before);
     }
+  });
+  it.each(['missing-marker', 'wrong-marker'] as const)(
+    'E: complete ready descriptor with %s needs no marker query and is not rewritten', async variant => {
+      await makeReady();
+      if (variant === 'missing-marker') git(repositoryDir, 'config', '--local', '--unset', 'chestnut.versionstore');
+      else git(repositoryDir, 'config', '--local', 'chestnut.versionstore', 'other');
+      const before = treeFact(repositoryDir);
+      const calls: string[][] = [];
+      const execute: typeof realExec = async (file, args, options) => {
+        calls.push([...args]); return realExec(file, args, options);
+      };
+      vi.spyOn(processExec, 'exec').mockImplementation(execute);
+      await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() })).resolves.toMatchObject({ kind: 'ready' });
+      await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+        fs: repoFs(), audit: makeAudit().audit, openMode: 'existing' }, execute)).resolves.toBeDefined();
+      expect(calls.filter(args => args.includes('config'))).toEqual([]);
+      expect(treeFact(repositoryDir)).toBe(before);
+    },
+  );
+
+  it('E: partial descriptor with a valid marker cannot enter legacy adoption', async () => {
+    await makeReady();
+    fsSync.writeFileSync(path.join(repositoryDir, DESCRIPTOR), JSON.stringify({ schema: 1, backend: 'git' }));
+    const before = treeFact(repositoryDir);
+    const calls: string[][] = [];
+    const execute: typeof realExec = async (file, args, options) => {
+      calls.push([...args]); return realExec(file, args, options);
+    };
+    vi.spyOn(processExec, 'exec').mockImplementation(execute);
+    await expect(inspectVersionRepository({ repositoryDir, fs: repoFs() }))
+      .resolves.toMatchObject({ kind: 'incomplete', evidence: ['partial-repository-descriptor'] });
+    await expect(createGitVersionStore({ repositoryDir, workspaceParent: path.join(tmpDir, 'workspaces'),
+      fs: repoFs(), audit: makeAudit().audit, openMode: 'existing' }, execute))
+      .rejects.toMatchObject({ kind: 'repository_incompatible' });
+    expect(calls.filter(args => args.includes('config'))).toEqual([]);
+    expect(treeFact(repositoryDir)).toBe(before);
   });
 });
