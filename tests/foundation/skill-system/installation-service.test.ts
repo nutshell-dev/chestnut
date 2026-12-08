@@ -605,24 +605,53 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
   it('H04a legacy with a complete snapshot reuses it with zero version resources', async () => {
     tmpDir = await createTrackedTempDir('skill-install-h04a-');
     const p = paths();
-    const v1 = await publishPool('a', 'v1');
     fs.mkdirSync(p.bobSkills, { recursive: true });
     const snapshot = path.join(p.bobSkills, '.skill-srcsnap-myskill-legacy');
-    await (await poolVersions()).exportSkillVersion({ name: 'myskill', version: v1, destination: snapshot });
+    fs.mkdirSync(snapshot);
+    fs.writeFileSync(path.join(snapshot, 'SKILL.md'), SKILL_MD('myskill', 'desc v1', '# myskill v1\n'));
+    fs.writeFileSync(path.join(snapshot, 'run.sh'), 'echo v1\n');
     writeClaim(p.bobClaim, legacyIntent(manifestOf(snapshot), '.skill-srcsnap-myskill-legacy'));
 
+    const claimWrites: string[] = [];
+    const factory = (baseDir: string): FileSystem => {
+      const real = new NodeFileSystem({ baseDir });
+      if (path.resolve(baseDir) === path.resolve(p.bobSkills)) {
+        const originalWrite = real.writeAtomicSync.bind(real);
+        real.writeAtomicSync = (rel: string, content: string) => {
+          if (rel === '.myskill.installing') claimWrites.push(content);
+          return originalWrite(rel, content);
+        };
+      }
+      return real;
+    };
     let factoryCalls = 0;
     vi.spyOn(versionService, 'createSkillVersions').mockImplementation(async () => {
       factoryCalls++;
       throw new Error('version resources must not be initialized');
     });
-    const result = await makeInstallations().installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+    const audit = makeAudit();
+    const result = await makeInstallations(factory, audit.audit)
+      .installPublished({ name: 'myskill', targetSkillsDirectory: p.bobSkills });
+
     expect(factoryCalls).toBe(0);
     expect(result.operationId).toBe('install-legacy');
+    expect(result.resumed).toBe(true);
     expect(result.sourceVersion).toBeUndefined();
-    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8')).toContain('# myskill v1');
+    expect(claimWrites.length).toBeGreaterThan(0);
+    expect(claimWrites.every((raw) => JSON.parse(raw).sourceVersion === undefined)).toBe(true);
+    expect(fs.readFileSync(path.join(p.bobTarget, 'SKILL.md'), 'utf-8'))
+      .toBe(SKILL_MD('myskill', 'desc v1', '# myskill v1\n'));
+    expect(fs.readFileSync(path.join(p.bobTarget, 'run.sh'), 'utf-8')).toBe('echo v1\n');
     expect(fs.existsSync(p.bobClaim)).toBe(false);
     expect(fs.existsSync(snapshot)).toBe(false);
+    const completed = audit.events.find(([type, ...cols]) =>
+      type === 'skill_install_completed' && cols.includes('operation_id=install-legacy'));
+    expect(completed).toBeDefined();
+    const payloadColumn = completed?.find((col) => typeof col === 'string' && col.startsWith('payload='));
+    expect(payloadColumn).toBeDefined();
+    const completedPayload = JSON.parse(String(payloadColumn).slice('payload='.length));
+    expect(completedPayload.source_version).toBeNull();
+    expect(completedPayload).not.toHaveProperty('sourceVersion');
   });
 
   it('H04a corrupt complete snapshot stays conflict without initializing version resources', async () => {
