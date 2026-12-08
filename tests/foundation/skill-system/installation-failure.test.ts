@@ -730,7 +730,7 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
     const before = JSON.parse(fs.readFileSync(p.claimPath, 'utf-8'));
     expect(before.targets).toEqual([
       { id: 'user', state: 'published', preState: 'absent' },
-      { id: 'dispatch', state: 'publishing', preState: 'absent' },
+      { id: 'dispatch', state: 'publishing' },
     ]);
     const userPayload = fs.readFileSync(path.join(p.targetAbs, 'SKILL.md'), 'utf-8');
     killHolderAt(p.claimPath);
