@@ -9,11 +9,13 @@ import { AuditWriter } from '../../../src/foundation/audit/writer.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { manyMessages, offlineAnthropicResponse } from '../../helpers/input-resource-fixtures.js';
 import { withInputResourceEvidence } from '../../helpers/input-resource-evidence.js';
+import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
 const config: ProviderConfig = {
   name: 'deepseek', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
   baseUrl: 'https://fixture.invalid/anthropic', catalogProvider: 'deepseek',
-  catalogModel: 'deepseek-flash', apiKey: 'synthetic-only', temperature: 0, timeoutMs: 5_000,
+  catalogModel: 'deepseek-flash', apiKey: 'synthetic-only', temperature: 0,
+  timeoutMs: TEST_LLM_TIMEOUT_MS,
 };
 
 afterEach(() => vi.unstubAllGlobals());

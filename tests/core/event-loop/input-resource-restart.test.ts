@@ -5,7 +5,8 @@ import { Runtime } from '../../../src/core/runtime/index.js';
 import { CACHE_TTL_MS } from '../../../src/core/context_manager/constants.js';
 import { LLM_REQUEST_BLOCKED_STATE_FILE } from '../../../src/core/event-loop/constants.js';
 import type { LLMRequestBlockedState } from '../../../src/core/event-loop/types.js';
-import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../../helpers/runtime-deps.js';
+import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
 import { writeInboxAsync } from '../../../src/foundation/messaging/index.js';
@@ -51,10 +52,10 @@ describe('input resource recovery across a real runtime restart', () => {
         primary: testProviderConnection({
           name: 'deepseek', model: 'deepseek-flash[1m]', apiFormat: 'anthropic',
           baseUrl: 'https://fixture.invalid/anthropic', apiKey: 'synthetic-only',
-          temperature: 0, timeoutMs: 5_000,
+          temperature: 0, timeoutMs: TEST_LLM_TIMEOUT_MS,
         }),
         maxAttempts: 1,
-        retryDelayMs: 100,
+        retryDelayMs: TEST_LLM_RETRY_DELAY_MS,
         events: eventSink,
         providerFactory: {
           create: (input: Parameters<typeof createProviderFromInput>[0]) => {
