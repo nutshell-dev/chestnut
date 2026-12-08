@@ -38,7 +38,9 @@ describe('LLMProvider model-family meter boundary', () => {
     for (const text of [projection, assets]) {
       expect(text).not.toMatch(/ProviderUsage|apiKey|baseUrl|fetch\(|writeFile|pi-ai/u);
     }
-    expect(projection).toMatch(/MAX_TOOLS|MAX_CONTENT_PARTS|MAX_STRUCTURED_DEPTH|maxInputBytes|maxMessages/u);
+    expect(projection).toContain('common-input-stream-v2');
+    expect(projection).toContain('const stack: ContentFrame[]');
+    expect(projection).not.toMatch(/MAX_TOOLS|MAX_CONTENT_PARTS|MAX_STRUCTURED_DEPTH|maxInputBytes|maxMessages/u);
     expect(assets).toMatch(/MAX_CACHE_BYTES|MAX_CACHE_ENTRIES|MAX_ASSET_OWNERS/u);
     expect(assets).toContain('${profile}\\0${assetRevision}\\0${projectionRevision}');
   });

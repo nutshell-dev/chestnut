@@ -258,7 +258,11 @@ export class LauncherActivityMapper {
       }
       case 'context_trim_blocked': {
         const reason = (event as { reason?: unknown }).reason;
-        const message = `context blocked (${typeof reason === 'string' && reason ? reason : 'unknown'})`;
+        const detail = (event as { detail?: unknown }).detail;
+        const reasonText = typeof reason === 'string' && reason ? reason : 'unknown';
+        const detailSuffix = reasonText === 'recovery_required' && typeof detail === 'string' && detail
+          ? `: ${detail}` : '';
+        const message = `context blocked (${reasonText})${detailSuffix}`;
         return {
           phase: 'blocked',
           detail: formatClawBarError(this.clawId, { kind: 'blocked', message }),
