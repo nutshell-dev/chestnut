@@ -14,7 +14,6 @@ import {
   emitVersionStoreAuditChecked,
   emitVersionStoreInitFailed,
 } from './audit-emit.js';
-import { parseObservedConfig } from './config-observation.js';
 import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnostics.js';
 import { VERSION_GIT_IDENTITY, VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 import { GitOperationJournal } from './operation-journal.js';
@@ -51,7 +50,7 @@ interface DescriptorObservation {
 
 interface GitProbe {
   realGitDir: string;
-  config: Readonly<Record<string, string | undefined>>;
+  marker: string | undefined;
 }
 
 type WriteIntent = 'create' | 'resume' | 'adopt' | 'upgrade';
@@ -310,25 +309,26 @@ async function probeGit(
       ]),
     };
   }
+  const marker = await readLegacyMarker(options, execute, policy, realGitDir);
+  return { probe: { realGitDir, marker } };
+}
+
+/** Read one last value; retain diagnostics and distinguish absence from failure. */
+async function readLegacyMarker(
+  options: RepositoryInspectionOptions,
+  execute: Exec,
+  policy: GitDiagnosticPolicy,
+  realGitDir: string,
+): Promise<string | undefined> {
   const result = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot, policy,
-    [
-      'config', '--local', '--null', '--get-regexp',
-      '^(user\\.(name|email)|chestnut\\.versionstore|core\\.(fsync|fsyncmethod))$',
-    ],
-    true,
+    execute, options.repositoryDir, realGitDir, path.dirname(realGitDir), policy,
+    ['config', '--local', '--get', 'chestnut.versionstore'], true,
   );
-  const config: Record<string, string | undefined> = {};
-  const keys = ['user.name', 'user.email', 'chestnut.versionstore', 'core.fsync', 'core.fsyncMethod'] as const;
-  if (result.ok) {
-    const values = parseObservedConfig(result.stdout);
-    for (const key of keys) config[key] = values[key];
-  } else if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
-    for (const key of keys) config[key] = undefined;
-  } else {
-    throw observationFailed('failed to read Git config', result.cause, gitFailureEvidence(result));
+  if (result.ok) return result.stdout.trim();
+  if (result.exitCode === 1 && (result.stdout ?? '') === '' && (result.stderr ?? '') === '') {
+    return undefined;
   }
-  return { probe: { realGitDir, config } };
+  throw observationFailed('failed to read Git ownership marker', result.cause, gitFailureEvidence(result));
 }
 
 async function objectType(
@@ -355,17 +355,10 @@ async function operationalEvidence(
   execute: Exec,
   policy: GitDiagnosticPolicy,
   probe: GitProbe,
-  requireCurrentConfig: boolean,
   storageFormat: 1 | 2 = 1,
 ): Promise<readonly string[]> {
   const evidence: string[] = [];
-  if (probe.config['chestnut.versionstore'] !== '1918') evidence.push('missing-version-store-marker');
-  if (requireCurrentConfig) {
-    if (probe.config['user.name'] !== 'chestnut') evidence.push('invalid-user.name');
-    if (probe.config['user.email'] !== 'chestnut@local') evidence.push('invalid-user.email');
-    if (probe.config['core.fsync'] !== 'all') evidence.push('invalid-core.fsync');
-    if (probe.config['core.fsyncMethod'] !== 'fsync') evidence.push('invalid-core.fsyncMethod');
-  }
+  if (probe.marker !== '1918') evidence.push('missing-version-store-marker');
   const gitArgs = [probe.realGitDir, path.dirname(probe.realGitDir)] as const;
   const head = await observationGit(
     execute, options.repositoryDir, ...gitArgs, policy, ['symbolic-ref', 'HEAD'],
@@ -463,16 +456,16 @@ async function observeRepository(
         realGitDir: probe.realGitDir,
       };
     }
-    if (probe.config['chestnut.versionstore'] !== '1918') {
+    if (probe.marker !== '1918') {
       return {
         inspection: incompatible('local Git repository has no VersionStore ownership marker', [
           'foreign-git-repository',
-          `chestnut.versionstore=${probe.config['chestnut.versionstore'] ?? '<absent>'}`,
+          `chestnut.versionstore=${probe.marker ?? '<absent>'}`,
         ]),
         realGitDir: probe.realGitDir,
       };
     }
-    const evidence = await operationalEvidence(options, execute, policy, probe, false);
+    const evidence = await operationalEvidence(options, execute, policy, probe);
     return {
       inspection: incomplete(evidence.length === 0
         ? ['legacy-adoption-required']
@@ -490,7 +483,7 @@ async function observeRepository(
       ...(descriptor.complete.storageFormat === 1 ? { writeIntent: 'resume' as const } : {}),
     };
   }
-  const evidence = await operationalEvidence(options, execute, policy, probe, true, descriptor.complete.storageFormat);
+  const evidence = await operationalEvidence(options, execute, policy, probe, descriptor.complete.storageFormat);
   if (evidence.length > 0) {
     return {
       inspection: incomplete(['ready-descriptor-backend-incomplete', ...evidence]),
@@ -756,7 +749,7 @@ class GitRepositoryLifecycle {
     if (
       !published.ok || !SHA1_RE.test(published.stdout) ||
       !(await objectType(
-        this.options, this.execute, this.ownedPolicy(), { realGitDir, config: {} }, published.stdout, 'commit',
+        this.options, this.execute, this.ownedPolicy(), { realGitDir, marker: undefined }, published.stdout, 'commit',
       ))
     ) {
       throw openFailure(
@@ -935,6 +928,8 @@ class GitRepositoryLifecycle {
       ['core.fsync', 'all'],
       ['core.fsyncMethod', 'fsync'],
     ] as const) {
+      // Format upgrade validates data, not stored runtime preferences.
+      if (intent === 'upgrade' && key !== 'chestnut.versionstore') continue;
       const current = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
       if (current.ok && current.stdout === value) continue;
       if (intent === 'upgrade') {
@@ -1015,7 +1010,7 @@ class GitRepositoryLifecycle {
       throw openFailure('repository_incompatible', 'Git backend disappeared during initialization');
     }
     const finalEvidence = await operationalEvidence(
-      this.options, this.execute, this.ownedPolicy(), finalProbe.probe, true, descriptor.storageFormat,
+      this.options, this.execute, this.ownedPolicy(), finalProbe.probe, descriptor.storageFormat,
     );
     if (finalEvidence.length > 0) {
       throw openFailure(
