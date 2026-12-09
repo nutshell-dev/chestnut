@@ -1,0 +1,73 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import * as path from 'node:path';
+import {
+  createRepositoryFixture,
+  type RepositoryFixture,
+} from './helpers/repository-fixture.js';
+import {
+  beginEdit,
+  createVersionLineage,
+  publishFiles,
+  writeFiles,
+} from './helpers/workspace-fixture.js';
+import { git } from './helpers/git-trace.js';
+
+describe('VERSION-CATALOG', () => {
+  let fixture: RepositoryFixture;
+
+  beforeEach(async () => {
+    fixture = await createRepositoryFixture({ prefix: 'version-catalog-' });
+  });
+
+  afterEach(async () => {
+    await fixture.cleanup();
+  });
+
+  it('separates fixed path revisions from the advancing published catalog, including ABA bytes', async () => {
+    const prefix = 'skills/a';
+    expect(await fixture.store.pathRevision(fixture.published, prefix)).toBeNull();
+    expect(await fixture.store.listPrefixes(fixture.published)).toEqual([]);
+
+    const lineage = await createVersionLineage(fixture.store, 'catalog', prefix);
+    expect(await fixture.store.readPublished()).toBe(lineage.v2);
+    expect(await fixture.store.pathRevision(lineage.v1, prefix)).toBe(lineage.v1);
+    expect(await fixture.store.pathRevision(lineage.v2, prefix)).toBe(lineage.v2);
+    expect(await fixture.store.pathRevision(lineage.v2, 'skills/never')).toBeNull();
+
+    const aba = await publishFiles(
+      fixture.store,
+      'catalog-aba',
+      prefix,
+      { [`${prefix}/SKILL.md`]: 'v1\n' },
+      lineage.revision2,
+    );
+    expect(aba.version).not.toBe(lineage.v1);
+    expect(await fixture.store.pathRevision(aba.version, prefix)).toBe(aba.version);
+    expect(await fixture.store.pathRevision(lineage.v1, prefix)).toBe(lineage.v1);
+  });
+
+  it('lists only sorted top-level trees at the requested version, excluding files and gitlinks', async () => {
+    const { candidate } = await beginEdit(fixture.store, fixture.published, 'catalog-prefixes', root => {
+      writeFiles(root, {
+        'z-last/item.txt': 'z\n',
+        'alpha/nested/item.txt': 'a\n',
+        'middle/item.txt': 'm\n',
+        'root.txt': 'not a prefix\n',
+      });
+      const linked = path.join(root, 'linked');
+      git(root, 'init', '-q', 'linked');
+      git(linked, 'config', 'user.name', 'catalog fixture');
+      git(linked, 'config', 'user.email', 'catalog@example.invalid');
+      git(linked, 'commit', '--allow-empty', '-qm', 'top-level gitlink');
+    });
+
+    const topLevel = git(fixture.repositoryDir, 'ls-tree', candidate);
+    expect(topLevel).toContain('160000 commit');
+    expect(topLevel).toContain('\tlinked');
+    expect(topLevel).toContain('\troot.txt');
+    expect(await fixture.store.listPrefixes(candidate)).toEqual(['alpha', 'middle', 'z-last']);
+    expect(await fixture.store.listPrefixes(candidate)).toEqual(['alpha', 'middle', 'z-last']);
+    expect(await fixture.store.listPrefixes(fixture.published)).toEqual([]);
+
+  });
+});
