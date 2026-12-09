@@ -46,6 +46,7 @@ import {
   withCombinedAbortSignal,
 } from './abort-helper.js';
 import { createPiAiEndpoint, loadPiAiRuntime, type PiAiEndpoint } from './pi-ai-support.js';
+import { resolvePiAiModel } from './pi-ai-model.js';
 import { createInputMeter, type ModelInputMeter } from './input-meter.js';
 import { buildEffectiveCallOptions } from './pi-ai-call-options.js';
 import type { PiAiCredentialStore } from './pi-ai-credentials.js';
@@ -119,11 +120,21 @@ export class PiAiAdapter implements ProviderAdapter {
     }
   }
 
-  private endpoint(): Promise<PiAiEndpoint> {
+  private async endpoint(callDefaults?: ProviderCallDefaults): Promise<PiAiEndpoint> {
     this.endpointPromise ??= createPiAiEndpoint(this.config, {
       ...(this.options?.credentialStore && { credentials: this.options.credentialStore }),
     });
-    return this.endpointPromise;
+    const endpoint = await this.endpointPromise;
+    if (callDefaults === undefined) return endpoint;
+    const resolved = resolvePiAiModel(await loadPiAiRuntime(), {
+      ...this.config,
+      catalogResolution: this.config.catalogResolution,
+      thinking: callDefaults.thinking,
+      thinkingMode: callDefaults.thinkingMode,
+      thinkingEffort: callDefaults.thinkingEffort,
+      reasoningEffort: callDefaults.reasoningEffort,
+    });
+    return { ...endpoint, ...resolved };
   }
 
   private async requestApiKey(): Promise<string | undefined> {
@@ -144,7 +155,7 @@ export class PiAiAdapter implements ProviderAdapter {
   }
 
   async prepareInputMeter(options: Pick<LLMCallOptions, 'maxTokens' | 'temperature' | 'callDefaults'> = {}): Promise<ModelInputMeter> {
-    const { model, resolution } = await this.endpoint();
+    const { model, resolution } = await this.endpoint(options.callDefaults);
     const effective = buildEffectiveCallOptions(this.config, options);
     return createInputMeter(this.config, model, effective, resolution, options.callDefaults);
   }
@@ -402,7 +413,7 @@ export class PiAiAdapter implements ProviderAdapter {
 
     try {
       try {
-        const endpoint = await this.endpoint();
+        const endpoint = await this.endpoint(options.callDefaults);
         model = endpoint.model;
         models = endpoint.models;
         evidence.record('lifecycle', 'identity_resolved', {
