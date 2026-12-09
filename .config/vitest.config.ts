@@ -458,6 +458,8 @@ const INTEGRATION_PROCESS_FILES = [
  * phase 1006 Step B: OS-integration tests that need real sockets/watcher/file events.
  */
 const INTEGRATION_IO_FILES = [
+  // Phase 2332 Step C: real configuration/SDK/L2/StepExecutor evidence IO.
+  'tests/integration/llm-call-defaults-completion.test.ts',
   // Phase 2321 Step H: real SDK/durable recovery/fallback/Assembly evidence IO.
   'tests/foundation/llm-provider/response-evidence-protocols.test.ts',
   'tests/integration/llm-response-evidence-recovery.test.ts',
