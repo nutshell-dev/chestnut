@@ -491,9 +491,6 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
   };
 
   const EXPECTED_RESOURCE_FILES = [
-    'tests/foundation/version-store/legacy-operation-upgrade.test.ts',
-    'tests/foundation/version-store/upgrade-inflight.test.ts',
-    'tests/foundation/version-store/workspace-registration.test.ts',
     'tests/utils/resource-retention.test.ts',
     'tests/cli/program-top-level-help-claw-term.test.ts',
     'tests/cli/dispatch-skill-command.test.ts',
@@ -501,16 +498,6 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/foundation/skill-system/skill-version-state.test.ts',
     'tests/foundation/skill-system/skill-history.test.ts',
     'tests/foundation/skill-system/skill-basis-required.test.ts',
-    'tests/foundation/version-store/version-export.test.ts',
-    'tests/foundation/version-store/failure-facts.test.ts',
-    'tests/foundation/version-store/ref-transaction.test.ts',
-    'tests/foundation/version-store/save-facts.test.ts',
-    'tests/foundation/version-store/repository-inspection.test.ts',
-    'tests/foundation/version-store/repository-lifecycle.test.ts',
-    'tests/foundation/version-store/git-execution-policy.test.ts',
-    'tests/foundation/version-store/version-operation-query-failure.test.ts',
-    'tests/foundation/version-store/version-recovery.test.ts',
-    'tests/foundation/version-store/version-publish.test.ts',
   ];
   const DEFAULT_PROJECT_NAMES = new Set([
     'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',

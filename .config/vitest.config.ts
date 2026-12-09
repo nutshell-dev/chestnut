@@ -346,9 +346,6 @@ const VI_GLOBALS_FILES: string[] = [];
  * migration list, not a claim that every other filesystem test is lightweight.
  */
 const RESOURCE_FILES = [
-  'tests/foundation/version-store/legacy-operation-upgrade.test.ts',
-  'tests/foundation/version-store/upgrade-inflight.test.ts',
-  'tests/foundation/version-store/workspace-registration.test.ts',
   'tests/utils/resource-retention.test.ts',
   'tests/cli/program-top-level-help-claw-term.test.ts',
   'tests/cli/dispatch-skill-command.test.ts',
@@ -356,16 +353,6 @@ const RESOURCE_FILES = [
   'tests/foundation/skill-system/skill-version-state.test.ts',
   'tests/foundation/skill-system/skill-history.test.ts',
   'tests/foundation/skill-system/skill-basis-required.test.ts',
-  'tests/foundation/version-store/version-export.test.ts',
-  'tests/foundation/version-store/failure-facts.test.ts',
-  'tests/foundation/version-store/ref-transaction.test.ts',
-  'tests/foundation/version-store/save-facts.test.ts',
-  'tests/foundation/version-store/repository-inspection.test.ts',
-  'tests/foundation/version-store/repository-lifecycle.test.ts',
-  'tests/foundation/version-store/git-execution-policy.test.ts',
-  'tests/foundation/version-store/version-operation-query-failure.test.ts',
-  'tests/foundation/version-store/version-recovery.test.ts',
-  'tests/foundation/version-store/version-publish.test.ts',
 ];
 
 /**
@@ -404,7 +391,6 @@ const INTEGRATION_PROCESS_FILES = [
   // phase 1011: root file is not matched by **/*.test.ts
   'tests/foundation/process-exec.test.ts',
   'tests/foundation/process-exec/**/*.test.ts',
-  'tests/foundation/version-store/version-open-concurrent.test.ts',
   'tests/foundation/process/**/*.test.ts',
   'tests/foundation/process-manager/*spawn*.test.ts',
   'tests/foundation/process-manager/ready-spawn*.test.ts',
