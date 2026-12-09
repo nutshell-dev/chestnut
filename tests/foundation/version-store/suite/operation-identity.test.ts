@@ -1,0 +1,138 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsSync from 'node:fs';
+import * as processExec from '../../../../src/foundation/process-exec/index.js';
+import type { PublishInput } from '../../../../src/foundation/version-store/index.js';
+import {
+  createRepositoryFixture,
+  publishedRef,
+  treeFact,
+  type RepositoryFixture,
+} from './helpers/repository-fixture.js';
+import { traceGit } from './helpers/git-trace.js';
+import { writeFiles } from './helpers/workspace-fixture.js';
+
+const REAL_EXEC = processExec.exec;
+
+/** Keep retained fault/tracer helpers on the real exec while the public factory is spied. */
+async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
+  const unwound: typeof REAL_EXEC = async (file, args, options) => {
+    const spy = vi.mocked(processExec.exec);
+    spy.mockImplementation(REAL_EXEC);
+    try {
+      return await execute(file, args, options);
+    } finally {
+      spy.mockImplementation(unwound);
+    }
+  };
+  return fixture.reopen({ exec: unwound });
+}
+
+describe('A4 OPERATION-IDENTITY', () => {
+  let fixture: RepositoryFixture;
+
+  beforeEach(async () => {
+    fixture = await createRepositoryFixture({ prefix: 'version-suite-identity-' });
+  });
+
+  afterEach(async () => {
+    await fixture.cleanup();
+  });
+
+  it('replays identical begin/save/publish inputs in a new instance without new business writes', async () => {
+    const base = fixture.published;
+    const beginInput = { operationId: 'identity-begin', base };
+    const workspace = await fixture.store.begin(beginInput);
+    writeFiles(workspace.path, { 'skills/a/SKILL.md': 'identity v1\n' });
+    const saveInput = { workspaceId: workspace.id, operationId: 'identity-save', message: 'identity save' };
+    const candidate = await fixture.store.save(saveInput);
+    const publishInput: PublishInput = {
+      operationId: 'identity-publish', candidate, prefix: 'skills/a', expectedPathRevision: null,
+      metadata: 'identity metadata\n原样',
+    };
+    const published = await fixture.store.publish(publishInput);
+    expect(published.kind).toBe('published');
+
+    const repositoryBefore = treeFact(fixture.repositoryDir);
+    const workspacesBefore = treeFact(fixture.workspaceParent);
+    const trace = traceGit();
+    const reopened = await reopenWithExec(fixture, trace.execute);
+    const mutationStart = trace.calls.length;
+
+    await expect(reopened.begin(beginInput)).resolves.toEqual(workspace);
+    await expect(reopened.save(saveInput)).resolves.toBe(candidate);
+    await expect(reopened.publish(publishInput)).resolves.toEqual(published);
+
+    const businessCalls = trace.calls.slice(mutationStart);
+    expect(businessCalls.filter(call =>
+      call.args.includes('hash-object') || call.args.includes('mktree') ||
+      call.args.includes('commit-tree') || call.args.includes('update-ref') ||
+      (call.args.includes('worktree') && call.args.includes('add')))).toEqual([]);
+    expect(treeFact(fixture.repositoryDir)).toBe(repositoryBefore);
+    expect(treeFact(fixture.workspaceParent)).toBe(workspacesBefore);
+    expect(publishedRef(fixture.repositoryDir)).toBe(
+      published.kind === 'published' ? published.version : '<not-published>',
+    );
+  });
+
+  it('rejects different inputs for an existing operation ID without replacing its facts', async () => {
+    const base = fixture.published;
+    const beginInput = { operationId: 'drift-begin', base };
+    const workspace = await fixture.store.begin(beginInput);
+    writeFiles(workspace.path, { 'skills/a/SKILL.md': 'drift v1\n' });
+    const saveInput = { workspaceId: workspace.id, operationId: 'drift-save', message: 'original message' };
+    const candidate = await fixture.store.save(saveInput);
+    const publishInput: PublishInput = {
+      operationId: 'drift-publish', candidate, prefix: 'skills/a', expectedPathRevision: null,
+      metadata: 'original metadata',
+    };
+    const published = await fixture.store.publish(publishInput);
+    expect(published.kind).toBe('published');
+    const current = await fixture.store.readPublished();
+    const before = treeFact(fixture.repositoryDir);
+
+    await expect(fixture.store.begin({ ...beginInput, base: current }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(fixture.store.save({ ...saveInput, message: 'drifted message' }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(fixture.store.publish({ ...publishInput, metadata: 'drifted metadata' }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+
+    expect(treeFact(fixture.repositoryDir)).toBe(before);
+    expect(await fixture.store.inspectOperation(beginInput.operationId)).toEqual({
+      kind: 'workspace', operationId: beginInput.operationId,
+      workspaceId: workspace.id, path: workspace.path, base,
+    });
+    expect(await fixture.store.inspectOperation(saveInput.operationId)).toEqual({
+      kind: 'save', operationId: saveInput.operationId, status: 'completed',
+      workspaceId: workspace.id, version: candidate,
+    });
+    expect(await fixture.store.inspectOperation(publishInput.operationId)).toEqual({
+      kind: 'publish', operationId: publishInput.operationId, status: 'completed',
+      result: published, metadata: publishInput.metadata,
+    });
+  });
+
+  it('rejects cross-kind ID reuse before creating another workspace or publication', async () => {
+    const base = fixture.published;
+    const workspace = await fixture.store.begin({ operationId: 'kind-begin', base });
+    writeFiles(workspace.path, { 'skills/a/SKILL.md': 'kind v1\n' });
+    const candidate = await fixture.store.save({
+      workspaceId: workspace.id, operationId: 'kind-save', message: 'kind save',
+    });
+    const before = treeFact(fixture.repositoryDir);
+
+    await expect(fixture.store.save({
+      workspaceId: workspace.id, operationId: 'kind-begin', message: 'cross-kind save',
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(fixture.store.begin({ operationId: 'kind-save', base }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+    await expect(fixture.store.publish({
+      operationId: 'kind-begin', candidate, prefix: 'skills/a', expectedPathRevision: null,
+      metadata: 'cross-kind publish',
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+
+    expect(treeFact(fixture.repositoryDir)).toBe(before);
+    expect(fsSync.readdirSync(fixture.workspaceParent)).toEqual([workspace.id]);
+    expect(publishedRef(fixture.repositoryDir)).toBe(base);
+  });
+});
