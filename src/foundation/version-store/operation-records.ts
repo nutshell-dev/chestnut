@@ -314,7 +314,7 @@ function validateRootPublish(
   if (data.attempts.length > 1) throw failure('root publish has multiple attempts', operationId);
   for (const attempt of data.attempts) {
     if (!isObject(attempt) || !SHA1_RE.test(attempt.commit as string) || !SHA1_RE.test(attempt.base as string) ||
-      attempt.commit !== data.candidate || attempt.base !== data.expected) {
+      attempt.base !== data.expected) {
       throw failure('root publish operation attempt is invalid', operationId);
     }
   }
