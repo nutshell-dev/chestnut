@@ -44,7 +44,9 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
     await withFixture(format, async fixture => {
       const before = treeFact(fixture.repositoryDir);
       const archive = await fixture.openArchive();
+      expect(treeFact(fixture.repositoryDir)).toBe(before);
       const facts = await readArchiveFacts(archive, fixture);
+      expect(treeFact(fixture.repositoryDir)).toBe(before);
       await archive.exportVersion(fixture.fixedVersion, fixture.prefix, fixture.exportDir);
 
       expect(treeFact(fixture.repositoryDir)).toBe(before);
