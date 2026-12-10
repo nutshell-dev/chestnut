@@ -76,4 +76,7 @@ export const DISPATCH_WORKSPACES_DIR_NAME = '.dispatch-workspaces' as const;
  */
 export const DISPATCH_VERSION_STATE_DIR_NAME = '.dispatch-version-state' as const;
 
+/** domain registry 持久登记文件名（Phase 2336 Step C）；不创建物理域、不改变路由。 */
+export const SKILL_DOMAIN_REGISTRY_FILE = 'domains.json' as const;
+
 // dispatch-skills const 物理迁 evolution-system/dispatch-skills-paths.ts (phase411 / 资源归属 EvolutionSystem)
