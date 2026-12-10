@@ -165,6 +165,10 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
     const svc2 = await makeService();
     expect(fixture.openModes).toEqual(['create-if-absent', 'existing']);
     expect(await svc2.readPublished('alpha')).toEqual({ name: 'alpha', sourceVersion: FIXED_VERSION });
+    // Step D：loadPublished 也经同一 raw owner 固定导出，不读共享 projection。
+    expect(await svc2.loadPublished('alpha')).toBe(FIXED_CONTENT);
+    expect(fixture.exported.at(-1)).toMatchObject({ version: FIXED_VERSION, prefix: 'alpha' });
+    expect(fixture.exported.at(-1)?.destination).not.toContain(path.join('state', 'projection'));
     expect(await svc2.editStatus(edit.editId)).toMatchObject({
       status: 'published', candidate: FIXED_VERSION, version: FIXED_VERSION,
     });

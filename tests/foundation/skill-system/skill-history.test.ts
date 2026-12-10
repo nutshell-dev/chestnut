@@ -175,6 +175,10 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
     });
     expect((await svc.readPublished('alpha')).sourceVersion).toBe(fixture.version);
     expect(await svc.loadPublished('alpha')).toBe(fixture.bytes);
+    // Step D：旧 format-1 升级后的 raw 引用仍回查原库固定版本。
+    const fixedDestination = path.join(tmpDir, 'legacy-fixed-export');
+    await svc.exportSkillVersion({ name: 'alpha', version: fixture.version, destination: fixedDestination });
+    expect(fsSync.readFileSync(path.join(fixedDestination, 'SKILL.md'), 'utf8')).toBe(fixture.bytes);
   });
 
   it('旧记录 metadata 损坏：真实升级后 loud store_error，不静默降级', async () => {
