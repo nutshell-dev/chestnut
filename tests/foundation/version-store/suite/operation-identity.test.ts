@@ -9,7 +9,7 @@ import {
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
 import { traceGit } from './helpers/git-trace.js';
-import { writeFiles } from './helpers/workspace-fixture.js';
+import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
 
@@ -134,5 +134,44 @@ describe('A4 OPERATION-IDENTITY', () => {
     expect(treeFact(fixture.repositoryDir)).toBe(before);
     expect(fsSync.readdirSync(fixture.workspaceParent)).toEqual([workspace.id]);
     expect(publishedRef(fixture.repositoryDir)).toBe(base);
+  });
+
+  it('rejects publish/publishRoot ID collisions in both directions without another content write', async () => {
+    const base = fixture.published;
+    const { candidate: prefixCandidate } = await beginEdit(fixture.store, base, 'kind-prefix-first', root => {
+      writeFiles(root, { 'skills/a/SKILL.md': 'prefix first\n' });
+    });
+    const prefixFirst: PublishInput = {
+      operationId: 'kind-prefix-root-collision', candidate: prefixCandidate, prefix: 'skills/a',
+      expectedPathRevision: null, metadata: 'prefix first',
+    };
+    const prefixResult = await fixture.store.publish(prefixFirst);
+    expect(prefixResult.kind).toBe('published');
+    if (prefixResult.kind !== 'published') throw new Error('prefix setup must publish');
+    let before = treeFact(fixture.repositoryDir);
+
+    await expect(fixture.store.publishRoot({
+      operationId: prefixFirst.operationId, candidate: prefixCandidate, expected: base, metadata: 'root second',
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(treeFact(fixture.repositoryDir)).toBe(before);
+    expect(publishedRef(fixture.repositoryDir)).toBe(prefixResult.version);
+
+    const { candidate: rootCandidate } = await beginEdit(
+      fixture.store, prefixResult.version, 'kind-root-first', root => {
+        writeFiles(root, { 'skills/a/SKILL.md': 'root first\n' });
+      },
+    );
+    const rootOperationId = 'kind-root-prefix-collision';
+    await expect(fixture.store.publishRoot({
+      operationId: rootOperationId, candidate: rootCandidate, expected: prefixResult.version, metadata: 'root first',
+    })).resolves.toEqual({ kind: 'published', version: rootCandidate });
+    before = treeFact(fixture.repositoryDir);
+
+    await expect(fixture.store.publish({
+      operationId: rootOperationId, candidate: rootCandidate, prefix: 'skills/a',
+      expectedPathRevision: null, metadata: 'prefix second',
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(treeFact(fixture.repositoryDir)).toBe(before);
+    expect(publishedRef(fixture.repositoryDir)).toBe(rootCandidate);
   });
 });

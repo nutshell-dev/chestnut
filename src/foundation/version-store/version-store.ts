@@ -45,6 +45,7 @@ import {
   type OperationId,
   type OperationInspection,
   type PublishInput,
+  type RootPublishInput,
   type PublishResult,
   type VersionHistoryEntry,
   type VersionId,
@@ -63,6 +64,7 @@ import {
   type OperationInput,
   type OperationRecord,
   type PublishRecord,
+  type RootPublishRecord,
   type PublishRecordResult,
   type RefGuard,
   saveRecordStage,
@@ -1137,7 +1139,7 @@ operation-id: ${record.operationId}
     return head.record.data;
   }
 
-  private publishResult(record: PublishRecord): PublishResult {
+  private publishResult(record: PublishRecord | RootPublishRecord): PublishResult {
     const result = record.result as PublishRecordResult;
     return result.kind === 'published'
       ? { kind: 'published', version: asVersionId(result.version) }
@@ -1183,7 +1185,7 @@ operation-id: ${record.operationId}
 
   /** Reconcile every selected attempt; commit messages and bounded history scans are not facts. */
   private async inspectKnownPublication(
-    record: PublishRecord,
+    record: PublishRecord | RootPublishRecord,
     publishedHead: string,
     diagnostics: GitDiagnosticPolicy,
   ): Promise<VersionId | null> {
@@ -1283,7 +1285,7 @@ operation-id: ${record.operationId}
   }
 
   private async knownPublicationAfterCasFailure(
-    record: PublishRecord,
+    record: PublishRecord | RootPublishRecord,
     publishedHead: string,
     original: unknown,
   ): Promise<VersionId | null> {
@@ -1680,6 +1682,362 @@ metadata-sha256: ${record.metadataSha256}
     return { kind: 'busy', operationId: input.operationId };
   }
 
+  private rootPublishData(head: OperationHead): RootPublishRecord {
+    if (head.record.kind !== 'root_publish') throw new Error('journal kind invariant');
+    return head.record.data;
+  }
+
+  private async replaceRootPublish(
+    head: OperationHead,
+    data: RootPublishRecord,
+    fact?: { stage: string; commit: CommitFact },
+    guard?: RefGuard,
+  ): Promise<GuardedReplaceResult> {
+    if (head.record.kind !== 'root_publish') throw new Error('journal kind invariant');
+    const next: OperationRecord = {
+      schema: 2, kind: 'root_publish', operationId: data.operationId, input: head.record.input, data,
+    };
+    try {
+      return guard === undefined
+        ? await this.journal.replace(head, next, fact)
+        : await this.journal.replaceIfRef(head, next, guard, fact);
+    } catch (error) {
+      if (fact !== undefined && error instanceof VersionStoreError && error.context.commit.kind === 'unknown') {
+        throw new VersionStoreError(error.kind, error.message, {
+          cause: error.cause,
+          context: {
+            ...error.context,
+            stage: fact.stage,
+            operationId: data.operationId,
+            commit: fact.commit,
+          },
+        });
+      }
+      throw error;
+    }
+  }
+
+  private async completeRootPublish(
+    head: OperationHead,
+    result: PublishRecordResult,
+    observedHead: string,
+    outcome?: 'recovered',
+  ): Promise<
+    | { kind: 'done'; result: PublishResult }
+    | { kind: 'advanced' | 'retry'; head: OperationHead }
+  > {
+    const previous = this.rootPublishData(head);
+    const data: RootPublishRecord = { ...previous, status: 'completed', result };
+    const written = await this.replaceRootPublish(head, data, {
+      stage: 'publish_receipt', commit: result.kind === 'published' ? applied(result.version) : notApplied(),
+    }, { ref: PUBLISHED_REF, expected: observedHead });
+    if (written.kind !== 'written') return { kind: written.kind, head: written.head };
+    const commit = result.kind === 'published' ? applied(result.version) : notApplied();
+    const context = failureContext('publish_receipt', commit, data.operationId);
+    if (result.kind === 'published') {
+      await emitVersionStoreAuditChecked(this.fs, {
+        event: 'snapshot_version_published',
+        detail: {
+          dir: this.repositoryDir, operationKind: 'root_publish', version: result.version,
+          operationId: data.operationId, outcome,
+        },
+      }, context, () => emitVersionStorePublished(this.audit, {
+        dir: this.repositoryDir, operationKind: 'root_publish', version: result.version,
+        operationId: data.operationId, outcome,
+      }));
+    } else {
+      await emitVersionStoreAuditChecked(this.fs, {
+        event: 'snapshot_version_publish_conflict',
+        detail: {
+          dir: this.repositoryDir, operationKind: 'root_publish', current: result.current,
+          candidate: result.retainedCandidate, operationId: data.operationId,
+        },
+      }, context, () => emitVersionStorePublishConflict(this.audit, {
+        dir: this.repositoryDir, operationKind: 'root_publish', current: result.current,
+        candidate: result.retainedCandidate, operationId: data.operationId,
+      }));
+    }
+    return { kind: 'done', result: this.publishResult(data) };
+  }
+
+  /** Completed root noChange is valid only for the bound expected generation and equal trees. */
+  private async validateCompletedRootPublication(
+    record: RootPublishRecord,
+    publishedHead: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<void> {
+    const result = record.result as PublishRecordResult;
+    const known = await this.inspectKnownPublication(record, publishedHead, diagnostics);
+    if (result.kind === 'conflict') {
+      if (known !== null) {
+        throw structuredFailure(
+          'record_corrupt', 'completed root publish conflict contradicts an applied attempt',
+          failureContext('observe', applied(known), record.operationId,
+            [`publishedHead=${publishedHead}`, `applied=${known}`, `recordedCurrent=${result.current}`]),
+        );
+      }
+      return;
+    }
+    if (known !== null) {
+      if (result.version !== known) {
+        throw structuredFailure(
+          'record_corrupt', 'completed root publish result does not name the applied attempt',
+          failureContext('observe', applied(known), record.operationId,
+            [`publishedHead=${publishedHead}`, `applied=${known}`, `recorded=${result.version}`]),
+        );
+      }
+      return;
+    }
+    if (record.attempts.length !== 0 || result.version !== record.expected) {
+      throw structuredFailure(
+        'record_corrupt', 'completed root publish names an attempt that is not applied',
+        failureContext('observe', unknownCommit(), record.operationId,
+          [`publishedHead=${publishedHead}`, `recorded=${result.version}`]),
+      );
+    }
+    if (!await this.publishVersionAncestor(result.version, publishedHead, record.operationId, diagnostics)) {
+      throw structuredFailure(
+        'record_corrupt', 'completed root noChange result is not an ancestor of the observed head',
+        failureContext('observe', unknownCommit(), record.operationId,
+          [`publishedHead=${publishedHead}`, `recorded=${result.version}`]),
+      );
+    }
+    const context = failureContext('observe', applied(result.version), record.operationId);
+    const expectedTree = (await this.git(['rev-parse', `${record.expected}^{tree}`], {
+      failure: context, diagnostics,
+    })).stdout;
+    const candidateTree = (await this.git(['rev-parse', `${record.candidate}^{tree}`], {
+      failure: context, diagnostics,
+    })).stdout;
+    if (expectedTree !== candidateTree) {
+      throw structuredFailure(
+        'record_corrupt', 'completed root noChange result does not match candidate tree',
+        failureContext('observe', applied(result.version), record.operationId,
+          [`expectedTree=${expectedTree}`, `candidateTree=${candidateTree}`]),
+      );
+    }
+  }
+
+  async publishRoot(input: RootPublishInput): Promise<PublishResult> {
+    validateOperationId(input.operationId);
+    const candidate = await this.requireCommit(input.candidate, 'candidate',
+      failureContext('validate', notApplied(), input.operationId));
+    const expected = await this.requireCommit(input.expected, 'expected',
+      failureContext('validate', notApplied(), input.operationId));
+    if (typeof input.metadata !== 'string' || input.metadata.length > MAX_METADATA_CHARS) {
+      throw structuredFailure('invalid_argument', `metadata must be a string of at most ${MAX_METADATA_CHARS} chars`,
+        failureContext('validate', notApplied(), input.operationId));
+    }
+    const operationInput: OperationInput = {
+      kind: 'root_publish', operationId: input.operationId, candidate, expected,
+      metadata: input.metadata, metadataSha256: sha256Hex(input.metadata),
+    };
+    const prepared: RootPublishRecord = {
+      schema: 1, kind: 'root_publish', operationId: input.operationId, candidate, expected,
+      metadataSha256: sha256Hex(input.metadata), metadata: input.metadata, status: 'prepared', attempts: [],
+    };
+    let operationHead = await this.journal.claim(operationInput, {
+      schema: 2, kind: 'root_publish', operationId: input.operationId, input: operationInput, data: prepared,
+    });
+    let recordContention = 0;
+    const advanced = (head: OperationHead): boolean => {
+      operationHead = head;
+      recordContention++;
+      return recordContention >= OPERATION_RECORD_MAX_ATTEMPTS;
+    };
+    const finish = async (
+      result: PublishRecordResult,
+      observedHead: string,
+      outcome?: 'recovered',
+    ): Promise<'continue' | 'break' | PublishResult> => {
+      const completed = await this.completeRootPublish(operationHead, result, observedHead, outcome);
+      if (completed.kind === 'done') return completed.result;
+      return advanced(completed.head) ? 'break' : 'continue';
+    };
+
+    while (recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
+      const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
+      const record = this.rootPublishData(operationHead);
+      if (record.status === 'completed') {
+        await this.validateCompletedRootPublication(record, publishedHead, this.ownedDiagnostics());
+        return this.publishResult(record);
+      }
+
+      const known = await this.inspectKnownPublication(record, publishedHead, this.ownedDiagnostics());
+      if (known !== null) {
+        const finished = await finish({ kind: 'published', version: known }, publishedHead, 'recovered');
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      // save() deliberately returns baseTip for noChange. That already-published
+      // identity needs no parent proof; it is still gated on the current generation.
+      if (record.candidate === record.expected) {
+        const finished = await finish(
+          publishedHead === record.expected
+            ? { kind: 'published', version: record.expected }
+            : { kind: 'conflict', current: publishedHead, retainedCandidate: record.candidate },
+          publishedHead,
+        );
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      const context = failureContext('validate', notApplied(), input.operationId);
+      const parents = (await this.git(['rev-list', '--parents', '-n', '1', record.candidate], {
+        failure: context,
+      })).stdout.split(/\s+/);
+      if (parents.length !== 2 || parents[0] !== record.candidate || parents[1] !== record.expected) {
+        const failure = structuredFailure(
+          'invalid_argument', 'root publish candidate must have expected as its sole parent',
+          withEvidence(context, [
+            `candidate=${record.candidate}`, `expected=${record.expected}`, `parents=${parents.join(' ')}`,
+          ]),
+        );
+        return this.failAudited(failure, 'snapshot_version_publish_failed', {
+          dir: this.repositoryDir, operationKind: 'root_publish', reason: failure.message,
+          operationId: input.operationId,
+        }, () => emitVersionStorePublishFailed(this.audit, {
+          dir: this.repositoryDir, operationKind: 'root_publish', reason: failure.message,
+          operationId: input.operationId,
+        }));
+      }
+
+      if (publishedHead !== record.expected) {
+        const finished = await finish({
+          kind: 'conflict', current: publishedHead, retainedCandidate: record.candidate,
+        }, publishedHead);
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      const commitContext = failureContext('publish_commit', notApplied(), input.operationId);
+      const expectedTree = (await this.git(['rev-parse', `${record.expected}^{tree}`], {
+        failure: commitContext,
+      })).stdout;
+      const candidateTree = (await this.git(['rev-parse', `${record.candidate}^{tree}`], {
+        failure: commitContext,
+      })).stdout;
+      if (candidateTree === expectedTree) {
+        const finished = await finish({ kind: 'published', version: record.expected }, publishedHead);
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      const selected: RootPublishRecord = {
+        ...record, attempts: [{ commit: record.candidate, base: record.expected }],
+      };
+      const written = await this.replaceRootPublish(operationHead, selected);
+      if (written.kind === 'retry') throw new Error('unguarded root publish attempt retry invariant');
+      operationHead = written.head;
+      if (written.kind === 'advanced') {
+        if (advanced(operationHead)) break;
+        continue;
+      }
+
+      let cas: GitResult;
+      try {
+        cas = await this.gitExec(['update-ref', '--stdin'], {
+          stdin: guardedRefTransaction({
+            ref: PUBLISHED_REF, next: record.candidate, expected: record.expected,
+          }, { ref: operationRef(input.operationId), expected: operationHead.revision }),
+          failure: failureContext('publish_commit', unknownCommit(), input.operationId),
+          successCommit: applied(record.candidate),
+        });
+      } catch (error) {
+        if (error instanceof VersionStoreError && error.context.commit.kind === 'applied') throw error;
+        const observedHead = await this.publishedHeadAfterCasFailure(input.operationId, error);
+        const latest = await this.operationHeadAfterCasFailure(operationHead, error);
+        const operationAdvanced = latest.revision !== operationHead.revision;
+        if (operationAdvanced && advanced(latest)) break;
+        if (operationAdvanced && this.rootPublishData(latest).status === 'completed') continue;
+        const appliedVersion = await this.knownPublicationAfterCasFailure(
+          this.rootPublishData(latest), observedHead, error,
+        );
+        if (appliedVersion !== null) {
+          const finished = await finish({ kind: 'published', version: appliedVersion }, observedHead, 'recovered');
+          if (finished === 'continue') continue;
+          if (finished === 'break') break;
+          return finished;
+        }
+        if (operationAdvanced) continue;
+        throw error;
+      }
+
+      if (cas.ok) {
+        const finished = await finish({ kind: 'published', version: record.candidate }, record.candidate);
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+
+      const observedHead = await this.publishedHeadAfterCasFailure(input.operationId, cas.cause);
+      const latest = await this.operationHeadAfterCasFailure(operationHead, cas.cause);
+      const operationAdvanced = latest.revision !== operationHead.revision;
+      if (operationAdvanced && advanced(latest)) break;
+      if (operationAdvanced && this.rootPublishData(latest).status === 'completed') continue;
+      const appliedVersion = await this.knownPublicationAfterCasFailure(
+        this.rootPublishData(latest), observedHead, cas.cause,
+      );
+      if (appliedVersion !== null) {
+        const finished = await finish({ kind: 'published', version: appliedVersion }, observedHead, 'recovered');
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+      if (operationAdvanced) continue;
+      if (observedHead !== record.expected) {
+        const finished = await finish({
+          kind: 'conflict', current: observedHead, retainedCandidate: record.candidate,
+        }, observedHead);
+        if (finished === 'continue') continue;
+        if (finished === 'break') break;
+        return finished;
+      }
+      throw gitBackendFailure(
+        `published root ref update failed without generation contention: ${cas.output.slice(0, 300)}`,
+        cas,
+        failureContext('publish_commit', notApplied(), input.operationId),
+      );
+    }
+
+    const exhaustedHead = await this.journal.readConfirmedForAction(input.operationId);
+    if (exhaustedHead === null) {
+      throw structuredFailure('observation_failed', 'operation ref disappeared at root publish budget exhaustion',
+        failureContext('observe', unknownCommit(), input.operationId));
+    }
+    operationHead = exhaustedHead;
+    const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
+    const record = this.rootPublishData(operationHead);
+    if (record.status === 'completed') {
+      await this.validateCompletedRootPublication(record, publishedHead, this.ownedDiagnostics());
+      return this.publishResult(record);
+    }
+    const appliedAtExhaustion = await this.inspectKnownPublication(record, publishedHead, this.ownedDiagnostics());
+    if (appliedAtExhaustion !== null) {
+      throw structuredFailure(
+        'backend_failure',
+        'root publish is applied but its completion record could not be selected',
+        failureContext('publish_receipt', applied(appliedAtExhaustion), input.operationId),
+      );
+    }
+    await emitVersionStoreAuditChecked(this.fs, {
+      event: 'snapshot_version_publish_busy',
+      detail: {
+        dir: this.repositoryDir, operationKind: 'root_publish', operationId: input.operationId,
+        attempts: record.attempts.length,
+      },
+    }, failureContext('publish_commit', unknownCommit(), input.operationId), () => emitVersionStorePublishBusy(this.audit, {
+      dir: this.repositoryDir, operationKind: 'root_publish', operationId: input.operationId,
+      attempts: record.attempts.length,
+    }));
+    return { kind: 'busy', operationId: input.operationId };
+  }
+
   // ========================================================================
   // 固定版本读取 / 导出 / 恢复事实查询（phase 1918 Step D）
   // ========================================================================
@@ -1961,20 +2319,38 @@ metadata-sha256: ${record.metadataSha256}
       };
     }
     const publishedHead = await this.readPublishedHead(operationId, diagnostics);
+    if (record.kind === 'publish') {
+      if (record.data.status === 'completed') {
+        await this.validateCompletedPublication(record.data, publishedHead, diagnostics);
+      } else {
+        const known = await this.inspectKnownPublication(record.data, publishedHead, diagnostics);
+        if (known !== null) {
+          // Read-only recovery: expose the Git fact without requiring a receipt write.
+          return {
+            kind: 'publish', operationId, status: 'completed',
+            result: { kind: 'published', version: known }, metadata: record.input.metadata,
+          };
+        }
+      }
+      return {
+        kind: 'publish', operationId, status: record.data.status,
+        result: record.data.status === 'completed' ? this.publishResult(record.data) : undefined,
+        metadata: record.input.metadata,
+      };
+    }
     if (record.data.status === 'completed') {
-      await this.validateCompletedPublication(record.data, publishedHead, diagnostics);
+      await this.validateCompletedRootPublication(record.data, publishedHead, diagnostics);
     } else {
       const known = await this.inspectKnownPublication(record.data, publishedHead, diagnostics);
       if (known !== null) {
-        // Read-only recovery: expose the Git fact without requiring a receipt write.
         return {
-          kind: 'publish', operationId, status: 'completed',
+          kind: 'root_publish', operationId, status: 'completed',
           result: { kind: 'published', version: known }, metadata: record.input.metadata,
         };
       }
     }
     return {
-      kind: 'publish', operationId, status: record.data.status,
+      kind: 'root_publish', operationId, status: record.data.status,
       result: record.data.status === 'completed' ? this.publishResult(record.data) : undefined,
       metadata: record.input.metadata,
     };

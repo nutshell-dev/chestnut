@@ -15,6 +15,7 @@ export type {
   OperationId,
   EditWorkspace,
   PublishInput,
+  RootPublishInput,
   PublishResult,
   OperationInspection,
   VersionHistoryEntry,

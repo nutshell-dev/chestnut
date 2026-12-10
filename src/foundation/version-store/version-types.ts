@@ -52,6 +52,8 @@ export interface VersionStore {
   begin(input: { operationId: OperationId; base: VersionId }): Promise<EditWorkspace>;
   save(input: { workspaceId: string; operationId: OperationId; message: string }): Promise<VersionId>;
   publish(input: PublishInput): Promise<PublishResult>;
+  /** 整根严格条件发布：候选唯一父与当前 published 均须等于 expected。 */
+  publishRoot(input: RootPublishInput): Promise<PublishResult>;
   /** 当前 published 版本身份（Git ref 是权威，根目录投影可能滞后，不得借投影当已发布状态） */
   readPublished(): Promise<VersionId>;
   /** 该 prefix 在 version 祖先链上最近一次发布变更的版本身份；从未变更为 null */
@@ -71,17 +73,25 @@ export interface VersionStore {
    * 顶层普通文件/gitlink 不是 prefix，不列入。
    */
   listPrefixes(version: VersionId): Promise<string[]>;
-  /** 操作持久事实查询（恢复判读）：unknown / workspace / save / publish prepared|completed */
+  /** 操作持久事实查询（恢复判读）：unknown / workspace / save / publish / root_publish prepared|completed */
   inspectOperation(operationId: string): Promise<OperationInspection>;
 }
 
 export type PublishResult =
   /** CAS 推进成功（或候选内容已在最新 published 中），version 为 published 版本身份 */
   | { kind: 'published'; version: VersionId }
-  /** 路径基准已过期：current 为当前 published，retainedCandidate 为保留的候选版本 */
+  /** 发布基准已过期：current 为当前 published，retainedCandidate 为保留的候选版本 */
   | { kind: 'conflict'; current: VersionId; retainedCandidate: VersionId }
-  /** CAS 有界重试耗尽（含 lock 竞争），记录保持 prepared，同 operationId 重试可续作 */
+  /** 既有发布或操作记录争用有界重试耗尽，记录保持 prepared，同 operationId 重试可续作 */
   | { kind: 'busy'; operationId: string };
+
+export interface RootPublishInput {
+  operationId: OperationId;
+  candidate: VersionId;
+  /** 整根发布代际：候选唯一父与当前 published 提交身份均须等于它。 */
+  expected: VersionId;
+  metadata: string;
+}
 
 export interface PublishInput {
   operationId: string;
@@ -125,6 +135,13 @@ export type OperationInspection =
       status: 'prepared' | 'completed';
       result?: PublishResult;
       /** 发布依据原文；null = 旧记录（pre-1920）无持久原文，不可完整恢复（不伪造） */
+      metadata: string | null;
+    }
+  | {
+      kind: 'root_publish';
+      operationId: string;
+      status: 'prepared' | 'completed';
+      result?: PublishResult;
       metadata: string | null;
     }
   | { kind: 'unknown'; operationId: string };
