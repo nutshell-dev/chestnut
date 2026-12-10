@@ -7,6 +7,7 @@ import {
   type RootPublishInput,
   type VersionId,
 } from '../../../../src/foundation/version-store/index.js';
+import { OPERATION_RECORD_MAX_ATTEMPTS } from '../../../../src/foundation/version-store/operation-records.js';
 import { createBarrier } from './helpers/barrier.js';
 import {
   decodeRefCommands,
@@ -25,6 +26,21 @@ import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
 const FILE = 'skills/a/SKILL.md';
+const PUBLISHED = 'refs/version/published';
+const OPERATIONS = 'refs/version/operations/';
+
+async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
+  const unwound: typeof REAL_EXEC = async (file, args, options) => {
+    const spy = vi.mocked(processExec.exec);
+    spy.mockImplementation(REAL_EXEC);
+    try {
+      return await execute(file, args, options);
+    } finally {
+      spy.mockImplementation(unwound);
+    }
+  };
+  return fixture.reopen({ exec: unwound });
+}
 
 async function withRepository(
   prefix: string,
@@ -44,7 +60,7 @@ function input(operationId: string, candidate: VersionId, expected: VersionId): 
 
 function isPublishedCas(args: readonly string[], stdin?: string): boolean {
   return decodeRefCommands(args, stdin).some(command =>
-    command.kind === 'update' && command.ref === 'refs/version/published');
+    command.kind === 'update' && command.ref === PUBLISHED);
 }
 
 describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
@@ -103,6 +119,109 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         if (barrier.reached()) barrier.release();
         await Promise.allSettled([pending]);
       }
+    });
+  });
+
+  it('returns conflict after an unknown published CAS outcome when another writer advanced expected', async () => {
+    await withRepository('root-publication-unknown-race-', async f => {
+      const base = f.published;
+      const { candidate: winnerCandidate } = await beginEdit(f.store, base, 'root-unknown-winner', root => {
+        writeFiles(root, { [FILE]: 'winner\n' });
+      });
+      const { candidate: loserCandidate } = await beginEdit(f.store, base, 'root-unknown-loser', root => {
+        writeFiles(root, { [FILE]: 'loser\n' });
+      });
+      const request = input('root-unknown-loser-publish', loserCandidate, base);
+      const barrier = createBarrier();
+      const failure = makeSignalFailure('root-publish-cas-race');
+      const injected = injectGitFault(
+        (args, stdin) => isPublishedCas(args, stdin), { cause: failure.cause }, barrier,
+      );
+      const losingStore = await reopenWithExec(f, injected.execute);
+      const pending = losingStore.publishRoot(request);
+      try {
+        await barrier.waitUntilReached();
+        await expect(f.store.publishRoot(input('root-unknown-winner-publish', winnerCandidate, base)))
+          .resolves.toEqual({ kind: 'published', version: winnerCandidate });
+        barrier.release();
+
+        const result = {
+          kind: 'conflict', current: winnerCandidate, retainedCandidate: loserCandidate,
+        } as const;
+        await expect(pending).resolves.toEqual(result);
+        barrier.assertReached();
+        expect(injected.faultHit()).toBe(true);
+        expect(await f.store.readPublished()).toBe(winnerCandidate);
+        expect(await f.store.inspectOperation(request.operationId)).toEqual({
+          kind: 'root_publish', operationId: request.operationId, status: 'completed',
+          result, metadata: request.metadata,
+        });
+      } finally {
+        if (barrier.reached()) barrier.release();
+        await Promise.allSettled([pending]);
+      }
+    });
+  });
+
+  it('does not spend operation record contention budget on repeated published guard changes', async () => {
+    await withRepository('root-publication-guard-retry-', async f => {
+      const base = f.published;
+      const { candidate: loserCandidate } = await beginEdit(f.store, base, 'root-guard-loser', root => {
+        writeFiles(root, { [FILE]: 'loser\n' });
+      });
+      const { candidate: winnerCandidate } = await beginEdit(f.store, base, 'root-guard-winner', root => {
+        writeFiles(root, { [FILE]: 'winner\n' });
+      });
+      await expect(f.store.publishRoot(input('root-guard-winner-publish', winnerCandidate, base)))
+        .resolves.toEqual({ kind: 'published', version: winnerCandidate });
+
+      const successors: VersionId[] = [];
+      let currentGeneration = winnerCandidate;
+      for (let index = 0; index < OPERATION_RECORD_MAX_ATTEMPTS + 1; index++) {
+        const { candidate } = await beginEdit(f.store, currentGeneration, `root-guard-successor-${index}`, root => {
+          writeFiles(root, { [FILE]: `successor ${index}\n` });
+        });
+        successors.push(candidate);
+        currentGeneration = candidate;
+      }
+
+      const request = input('root-guard-loser-publish', loserCandidate, base);
+      let receiptAttempts = 0;
+      let guardChanges = 0;
+      const exec: typeof REAL_EXEC = async (file, args, options) => {
+        const stdin = (options as { stdin?: string } | undefined)?.stdin;
+        const commands = file === 'git' ? decodeRefCommands(args, stdin) : [];
+        const operationUpdate = commands.find(command =>
+          command.kind === 'update' && command.ref.startsWith(OPERATIONS));
+        const publishedGuard = commands.find(command =>
+          command.kind === 'verify' && command.ref === PUBLISHED);
+        // Only a terminal receipt updates the operation ref while verifying published.
+        // Advance the real guard before update-ref so this receipt loses purely on generation.
+        if (operationUpdate !== undefined && publishedGuard !== undefined) {
+          receiptAttempts++;
+          const successor = successors[guardChanges];
+          if (successor !== undefined) {
+            git(f.repositoryDir, 'update-ref', PUBLISHED, successor, publishedGuard.expected);
+            currentGeneration = successor;
+            guardChanges++;
+          }
+        }
+        return REAL_EXEC(file, args, options);
+      };
+      const losingStore = await reopenWithExec(f, exec);
+
+      const finalGeneration = currentGeneration;
+      const result = {
+        kind: 'conflict', current: finalGeneration, retainedCandidate: loserCandidate,
+      } as const;
+      await expect(losingStore.publishRoot(request)).resolves.toEqual(result);
+      expect(guardChanges).toBe(OPERATION_RECORD_MAX_ATTEMPTS + 1);
+      expect(receiptAttempts).toBe(OPERATION_RECORD_MAX_ATTEMPTS + 2);
+      expect(await f.store.readPublished()).toBe(finalGeneration);
+      expect(await f.store.inspectOperation(request.operationId)).toEqual({
+        kind: 'root_publish', operationId: request.operationId, status: 'completed',
+        result, metadata: request.metadata,
+      });
     });
   });
 
@@ -187,6 +306,15 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const before = treeFact(f.repositoryDir);
       await expect(f.store.publishRoot(request)).resolves.toEqual({ kind: 'published', version: base });
       expect(treeFact(f.repositoryDir)).toBe(before);
+      expect(await f.store.readPublished()).toBe(base);
+
+      const sameTreeCandidate = git(
+        f.repositoryDir, 'commit-tree', git(f.repositoryDir, 'rev-parse', `${base}^{tree}`),
+        '-p', base, '-m', 'root noChange with a distinct commit',
+      ) as VersionId;
+      git(f.repositoryDir, 'update-ref', 'refs/version/candidates/root-nochange-same-tree', sameTreeCandidate);
+      await expect(f.store.publishRoot(input('root-nochange-same-tree-publish', sameTreeCandidate, base)))
+        .resolves.toEqual({ kind: 'published', version: base });
       expect(await f.store.readPublished()).toBe(base);
     });
   });

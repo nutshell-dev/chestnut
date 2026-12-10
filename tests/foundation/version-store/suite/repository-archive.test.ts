@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { NodeFileSystem } from '../../../../src/foundation/fs/index.js';
 import type { VersionStoreArchive } from '../../../../src/foundation/version-store/index.js';
 import {
   createArchiveFixture,
@@ -111,11 +112,47 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
     });
   });
 
+  it('maps an already decoded format-1 workspace exactly once after a preserved rename', async () => {
+    await withFixture(1, async fixture => {
+      const sourceRepositoryDir = fixture.repositoryDir;
+      const originalRepositoryDir = fsSync.realpathSync(sourceRepositoryDir);
+      const repositoryDir = path.join(fixture.root, 'renamed-repository');
+      fsSync.renameSync(sourceRepositoryDir, repositoryDir);
+      const before = treeFact(repositoryDir);
+      const archive = await fixture.openArchive({
+        repositoryDir,
+        fs: new NodeFileSystem({ baseDir: repositoryDir }),
+        originalRepositoryDir,
+      });
+
+      await expect(archive.inspectOperation(fixture.operationIds.begin)).resolves.toMatchObject({
+        kind: 'workspace', operationId: fixture.operationIds.begin, workspaceId: fixture.workspaceId,
+      });
+      expect(treeFact(repositoryDir)).toBe(before);
+    });
+  });
+
+  it('rejects export destinations that resolve into the source through a symlink', async () => {
+    await withFixture(3, async fixture => {
+      const link = path.join(fixture.root, 'export-link');
+      fsSync.symlinkSync(fixture.repositoryDir, link, 'dir');
+      const archive = await fixture.openArchive();
+      for (const destination of [link, path.join(link, 'new-child')]) {
+        const before = treeFact(fixture.repositoryDir);
+        await expect(archive.exportVersion(fixture.fixedVersion, fixture.prefix, destination))
+          .rejects.toMatchObject({ kind: 'invalid_argument' });
+        expect(treeFact(fixture.repositoryDir)).toBe(before);
+      }
+    });
+  });
+
   it('rejects a missing scratchDir and every scratchDir inside the source repository', async () => {
     await withFixture(3, async fixture => {
+      const insideScratch = path.join(fixture.repositoryDir, 'scratch-inside');
+      fsSync.mkdirSync(insideScratch);
       for (const scratchDir of [
         path.join(fixture.root, 'missing-scratch'),
-        path.join(fixture.repositoryDir, 'scratch-inside'),
+        insideScratch,
       ]) {
         const before = treeFact(fixture.repositoryDir);
         await expect(fixture.openArchive({ scratchDir })).rejects.toMatchObject({ kind: 'invalid_argument' });

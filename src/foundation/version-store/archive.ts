@@ -1,6 +1,6 @@
 /** Zero-source-write access to ready format-1/2/3 VersionStore repositories. */
 import * as path from 'path';
-import { NodeFileSystem, type StatInfo } from '../fs/index.js';
+import { isFileNotFound, NodeFileSystem, type StatInfo } from '../fs/index.js';
 import { exec as defaultExec } from '../process-exec/index.js';
 import { openGitVersionStoreArchive } from './version-store.js';
 import {
@@ -19,6 +19,24 @@ function invalidArchiveArgument(message: string, cause?: unknown): VersionStoreE
 function isInside(parent: string, candidate: string): boolean {
   const relative = path.relative(parent, candidate);
   return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative));
+}
+
+/** Resolve the destination through its longest existing ancestor, including symlink aliases. */
+async function physicalDestination(hostFs: NodeFileSystem, destination: string): Promise<string> {
+  const missing: string[] = [];
+  let current = destination;
+  while (true) {
+    try {
+      const existing = await hostFs.realpath(current);
+      return path.join(existing, ...missing.reverse());
+    } catch (cause) {
+      if (!isFileNotFound(cause)) throw cause;
+      const parent = path.dirname(current);
+      if (parent === current) throw cause;
+      missing.push(path.basename(current));
+      current = parent;
+    }
+  }
 }
 
 /**
@@ -61,5 +79,22 @@ export async function openVersionStoreArchive(options: ArchiveOptions): Promise<
     throw invalidArchiveArgument('scratchDir must resolve outside the repository directory');
   }
 
-  return openGitVersionStoreArchive({ ...options, scratchDir: realScratchDir }, scratchFs, defaultExec);
+  const hostFs = new NodeFileSystem({ baseDir: path.parse(repositoryDir).root });
+  const assertExportDestination = async (destination: string): Promise<void> => {
+    try {
+      const [realRepositoryDir, resolvedDestination] = await Promise.all([
+        options.fs.realpath('.'),
+        physicalDestination(hostFs, destination),
+      ]);
+      if (isInside(repositoryDir, resolvedDestination) || isInside(realRepositoryDir, resolvedDestination)) {
+        throw invalidArchiveArgument('destination must resolve outside the repository directory');
+      }
+    } catch (cause) {
+      if (cause instanceof VersionStoreError) throw cause;
+      throw invalidArchiveArgument(`failed to resolve export destination: ${destination}`, cause);
+    }
+  };
+  return openGitVersionStoreArchive(
+    { ...options, scratchDir: realScratchDir }, scratchFs, defaultExec, assertExportDestination,
+  );
 }

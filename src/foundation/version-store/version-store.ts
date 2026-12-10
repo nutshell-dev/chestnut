@@ -111,6 +111,7 @@ interface ArchiveState {
   scratchFs: FileSystem;
   originalRepositoryDir?: string;
   operations: ReadonlyMap<string, OperationRecord>;
+  assertExportDestination: (destination: string) => Promise<void>;
 }
 
 type SaveProgress =
@@ -396,6 +397,7 @@ class GitVersionStore implements VersionStore {
     options: ArchiveOptions,
     opened: { realGitDir: string; storageFormat: 1 | 2 | 3 },
     scratchFs: FileSystem,
+    assertExportDestination: (destination: string) => Promise<void>,
   ): Promise<void> {
     const repositoryRoot = path.dirname(opened.realGitDir);
     const relativeScratch = path.relative(repositoryRoot, options.scratchDir);
@@ -414,6 +416,7 @@ class GitVersionStore implements VersionStore {
       scratchFs,
       originalRepositoryDir: options.originalRepositoryDir,
       operations: new Map(),
+      assertExportDestination,
     };
     this.journal = new GitOperationJournal({
       repositoryDir: this.repositoryDir,
@@ -508,8 +511,12 @@ class GitVersionStore implements VersionStore {
     const original = this.archive?.originalRepositoryDir;
     if (original === undefined) return record;
     const originalAdmin = path.join(original, '.git', 'worktrees');
+    const currentAdmin = path.join(this.realGitDir, 'worktrees');
+    const expectedParents = this.archive?.storageFormat === 1
+      ? [originalAdmin, currentAdmin]
+      : [originalAdmin];
     if (!path.isAbsolute(record.gitDir) || path.normalize(record.gitDir) !== record.gitDir ||
-      path.dirname(record.gitDir) !== originalAdmin) {
+      !expectedParents.includes(path.dirname(record.gitDir))) {
       throw structuredFailure(
         'record_corrupt', 'workspace record does not match the declared original repository alias',
         withEvidence(context, [
@@ -1856,14 +1863,19 @@ metadata-sha256: ${record.metadataSha256}
     outcome?: 'recovered',
   ): Promise<
     | { kind: 'done'; result: PublishResult }
-    | { kind: 'advanced' | 'retry'; head: OperationHead }
+    | { kind: 'advanced'; head: OperationHead }
+    | { kind: 'retry'; head: OperationHead; reason: 'guard_changed' | 'ref_locked' }
   > {
     const previous = this.rootPublishData(head);
     const data: RootPublishRecord = { ...previous, status: 'completed', result };
     const written = await this.replaceRootPublish(head, data, {
       stage: 'publish_receipt', commit: result.kind === 'published' ? applied(result.version) : notApplied(),
     }, { ref: PUBLISHED_REF, expected: observedHead });
-    if (written.kind !== 'written') return { kind: written.kind, head: written.head };
+    if (written.kind !== 'written') {
+      return written.kind === 'retry'
+        ? { kind: 'retry', head: written.head, reason: written.reason }
+        : { kind: 'advanced', head: written.head };
+    }
     const commit = result.kind === 'published' ? applied(result.version) : notApplied();
     const context = failureContext('publish_receipt', commit, data.operationId);
     if (result.kind === 'published') {
@@ -1984,6 +1996,10 @@ metadata-sha256: ${record.metadataSha256}
     ): Promise<'continue' | 'break' | PublishResult> => {
       const completed = await this.completeRootPublish(operationHead, result, observedHead, outcome);
       if (completed.kind === 'done') return completed.result;
+      if (completed.kind === 'retry' && completed.reason === 'guard_changed') {
+        operationHead = completed.head;
+        return 'continue';
+      }
       return advanced(completed.head) ? 'break' : 'continue';
     };
 
@@ -2097,6 +2113,14 @@ metadata-sha256: ${record.metadataSha256}
           return finished;
         }
         if (operationAdvanced) continue;
+        if (observedHead !== record.expected) {
+          const finished = await finish({
+            kind: 'conflict', current: observedHead, retainedCandidate: record.candidate,
+          }, observedHead);
+          if (finished === 'continue') continue;
+          if (finished === 'break') break;
+          return finished;
+        }
         throw error;
       }
 
@@ -2270,6 +2294,7 @@ metadata-sha256: ${record.metadataSha256}
         );
       }
     }
+    if (this.archive !== undefined) await this.archive.assertExportDestination(dest);
 
     // 枚举条目：gitlink 拒绝；symlink 按已定义安全策略校验（不默默当普通文本）
     const lst = await this.gitExec(['ls-tree', '-r', '-z', v, '--', p], {
@@ -2525,6 +2550,7 @@ export async function openGitVersionStoreArchive(
   options: ArchiveOptions,
   scratchFs: FileSystem,
   execute: typeof defaultExec,
+  assertExportDestination: (destination: string) => Promise<void>,
 ): Promise<VersionStoreArchive> {
   const opened = await observeGitVersionRepositoryForArchive({
     repositoryDir: options.repositoryDir,
@@ -2538,7 +2564,7 @@ export async function openGitVersionStoreArchive(
     audit: options.audit,
     openMode: 'existing',
   }, execute);
-  await store.openArchive(options, opened, scratchFs);
+  await store.openArchive(options, opened, scratchFs, assertExportDestination);
   return {
     readPublished: () => store.readPublished(),
     pathRevision: (version, prefix) => store.pathRevision(version, prefix),
