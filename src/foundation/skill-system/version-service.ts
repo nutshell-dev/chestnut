@@ -10,9 +10,9 @@
  * - edit-store own：编辑事务记录的持久化/校验（editId 由 requestId 确定性派生）。
  * - 既有 registry own：SKILL.md 元信息解析与上下文格式化（本服务固定版本后调用）。
  *
- * 读取权威 = published ref + 不可变提交；库根工作区只是历史遗留投影，消费者
- * 一律读 stateDir 下按版本物化的投影（exportVersion 只读固定 commit，dirty
- * live 永远不会漏进读取路径）。
+ * 读取权威 = published ref + 不可变提交；库根工作区与 stateDir 共享投影都不是
+ * 公开读取来源。每次公开读取固定一次 head，经 exportVersion 到按次隔离临时目录
+ * 后解析并清理；旧 projection 文件仍由 legacy 写路径保留维护，dirty live 永不漏入。
  */
 
 import * as path from 'path';
@@ -30,7 +30,6 @@ import {
   type VersionStoreOptions,
 } from '../version-store/index.js';
 import { parseFrontmatterFrame } from '../messaging/index.js';
-import { SkillSystem } from './registry.js';
 import { withSkillStateLock } from './state-lock.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import {
@@ -40,6 +39,21 @@ import {
   type SkillEditRecord,
   type SkillEditStore,
 } from './edit-store.js';
+import {
+  exportFixedSkillVersion,
+  fixedReadError,
+  formatFixedPoolForContext,
+  readFixedSkill,
+  withRoutedStore,
+  type FixedReadDependencies,
+  type FixedReadStore,
+} from './fixed-read.js';
+import {
+  createSkillVersionRefStore,
+  type FixedReadSelection,
+  type PoolReadRoute,
+  type SkillVersionRefStore,
+} from './version-ref.js';
 import {
   SkillVersionError,
   type AmendEditBasisInput,
@@ -184,10 +198,11 @@ async function hashTree(rootFs: FileSystem, rel: string, lines: string[]): Promi
 export class SkillVersionService implements SkillVersions {
   private constructor(
     private readonly opts: SkillVersionsOptions,
-    private readonly store: VersionStore,
+    private readonly store: VersionStore | null,
     private readonly stateFs: FileSystem,
     private readonly editStore: SkillEditStore,
     private state: ServiceState,
+    private readonly versionRefs: SkillVersionRefStore,
   ) {}
 
   static async create(opts: SkillVersionsOptions): Promise<SkillVersionService> {
@@ -201,50 +216,146 @@ export class SkillVersionService implements SkillVersions {
     await stateFs.ensureDir(TMP_DIR);
     await stateFs.ensureDir(TRASH_DIR);
 
-    const repoFs = opts.fsFactory(opts.repositoryDir);
-    let inspected: RepositoryInspection;
-    try {
-      inspected = await inspectVersionRepository({ repositoryDir: opts.repositoryDir, fs: repoFs });
-    } catch (e) {
-      throw new SkillVersionError(
-        'store_error',
-        `version repository observation failed: ${formatErr(e)}`,
-        {
-          cause: e,
-          evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
-        },
-      );
-    }
-    const opened = await SkillVersionService.openState(opts, stateFs, repoFs, inspected);
-    let store: VersionStore;
-    try {
-      store = await createVersionStore({
-        repositoryDir: opts.repositoryDir,
-        workspaceParent: opts.workspaceParent,
-        fs: repoFs,
-        audit: opts.audit,
-        openMode: opened.openMode,
-      });
-    } catch (e) {
-      throw new SkillVersionError(
-        'store_error',
-        `version repository open failed: ${formatErr(e)}`,
-        {
-          cause: e,
-          evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
-        },
-      );
+    const versionRefs = createSkillVersionRefStore({
+      stateDir: opts.stateDir,
+      legacyRepositoryDir: opts.repositoryDir,
+      fsFactory: opts.fsFactory,
+      audit: opts.audit,
+    });
+    // 持久路由先于普通 store open：archive 绝不能进入 createVersionStore 的
+    // resume/upgrade 写路径；domain 也只读取自己的独立库。
+    const route = await versionRefs.poolRoute();
+    let store: VersionStore | null = null;
+    let state: ServiceState;
+    if (route.source === 'legacy') {
+      const repoFs = opts.fsFactory(opts.repositoryDir);
+      let inspected: RepositoryInspection;
+      try {
+        inspected = await inspectVersionRepository({ repositoryDir: opts.repositoryDir, fs: repoFs });
+      } catch (e) {
+        throw new SkillVersionError(
+          'store_error',
+          `version repository observation failed: ${formatErr(e)}`,
+          {
+            cause: e,
+            evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
+          },
+        );
+      }
+      const opened = await SkillVersionService.openState(opts, stateFs, repoFs, inspected);
+      state = opened.state;
+      try {
+        store = await createVersionStore({
+          repositoryDir: opts.repositoryDir,
+          workspaceParent: opts.workspaceParent,
+          fs: repoFs,
+          audit: opts.audit,
+          openMode: opened.openMode,
+        });
+      } catch (e) {
+        throw new SkillVersionError(
+          'store_error',
+          `version repository open failed: ${formatErr(e)}`,
+          {
+            cause: e,
+            evidence: e instanceof VersionStoreError ? e.context.evidence : [formatErr(e)],
+          },
+        );
+      }
+    } else {
+      const existing = await SkillVersionService.readState(stateFs);
+      if (existing === null) {
+        throw new SkillVersionError(
+          'baseline_failed',
+          `${route.source} read route has no existing version service state; manual recovery required`,
+        );
+      }
+      state = existing;
     }
     const service = new SkillVersionService(
       opts,
       store,
       stateFs,
       createSkillEditStore(stateFs, opts.repositoryDir),
-      opened.state,
+      state,
+      versionRefs,
     );
     await service.finishBaselineIfNeeded();
     await service.syncProjection();
     return service;
+  }
+
+  private legacyStore(): VersionStore {
+    if (this.store === null) {
+      throw new SkillVersionError(
+        'invalid_argument',
+        'legacy pool writes are unavailable on an archive/domain read route',
+      );
+    }
+    return this.store;
+  }
+
+  private fixedDeps(): FixedReadDependencies {
+    return {
+      stateDir: this.opts.stateDir,
+      workspaceParent: this.opts.workspaceParent,
+      fsFactory: this.opts.fsFactory,
+      audit: this.opts.audit,
+      legacyStore: this.store,
+    };
+  }
+
+  private async selectPublished(name: string): Promise<{
+    published: PublishedSkill;
+    selection: FixedReadSelection;
+  }> {
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') {
+      const poolId = route.poolId;
+      if (poolId === null) throw new SkillVersionError('store_error', 'domain route lacks poolId');
+      const member = await this.versionRefs.activeDomainMember(route, name);
+      if (member === null) {
+        throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
+      }
+      const domainRoute = await this.versionRefs.domainStoreRoute(route, member);
+      return withRoutedStore(domainRoute, this.fixedDeps(), async store => {
+        const head = await store.readPublished();
+        const revision = await store.pathRevision(head, 'content');
+        if (revision === null) {
+          throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
+        }
+        const selection = {
+          source: 'domain',
+          version: revision,
+          prefix: 'content',
+          repositoryDir: domainRoute.repositoryDir,
+          poolId,
+          skillId: member.skillId,
+          domainId: member.domainId,
+        } satisfies FixedReadSelection & { poolId: NonNullable<PoolReadRoute['poolId']> };
+        const sourceVersion = await this.versionRefs.issueDomainToken(selection, name);
+        return { published: { name, sourceVersion }, selection };
+      });
+    }
+    return withRoutedStore(route, this.fixedDeps(), async store => {
+      // 单次公开选择只固定一次整池 head；path revision 与该 head 同源。
+      const head = await store.readPublished();
+      const revision = await store.pathRevision(head, name);
+      if (revision === null) {
+        throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
+      }
+      return {
+        published: { name, sourceVersion: revision as string },
+        selection: {
+          source: route.source,
+          version: revision,
+          prefix: name,
+          repositoryDir: route.repositoryDir,
+          ...(route.originalRepositoryDir !== undefined
+            ? { originalRepositoryDir: route.originalRepositoryDir } : {}),
+        },
+      };
+    });
   }
 
   // ========================================================================
@@ -424,21 +535,22 @@ export class SkillVersionService implements SkillVersions {
    * 不重建 baseline；已发布 prefix（路径基准非空）直接跳过，断点续迁不重来。
    */
   private async finishBaselineIfNeeded(): Promise<void> {
+    if (this.store === null) return;
     const migration = this.state.migration;
     if (migration === null || migration.phase !== 'migrating') return;
 
     for (const name of migration.skills) {
-      const published = await this.store.readPublished();
-      if ((await this.store.pathRevision(published, name)) !== null) continue; // 此前断点已发布
-      const ws = await this.store.begin({ operationId: `baseline-${migration.migrationId}-begin-${name}`, base: published });
+      const published = await this.legacyStore().readPublished();
+      if ((await this.legacyStore().pathRevision(published, name)) !== null) continue; // 此前断点已发布
+      const ws = await this.legacyStore().begin({ operationId: `baseline-${migration.migrationId}-begin-${name}`, base: published });
       const dest = path.join(ws.path, name);
       await copyDirAbsolute(path.join(this.opts.repositoryDir, name), dest);
-      const candidate = await this.store.save({
+      const candidate = await this.legacyStore().save({
         workspaceId: ws.id,
         operationId: `baseline-${migration.migrationId}-save-${name}`,
         message: `baseline migration ${migration.migrationId}: ${name}`,
       });
-      const result = await this.store.publish({
+      const result = await this.legacyStore().publish({
         operationId: `baseline-${migration.migrationId}-publish-${name}`,
         candidate,
         prefix: name,
@@ -499,12 +611,14 @@ export class SkillVersionService implements SkillVersions {
    * 都能看到完整已发布集合。
    */
   private async syncProjection(): Promise<void> {
-    const published = await this.store.readPublished();
+    // projection 磁盘文件保留并继续由旧写路径维护，但公开读取不再消费它。
+    if (this.store === null) return;
+    const published = await this.legacyStore().readPublished();
     const manifest = await this.readProjectionManifest();
     if (manifest.version === (published as string)) return;
 
     const names: string[] = [];
-    for (const name of await this.store.listPrefixes(published)) {
+    for (const name of await this.legacyStore().listPrefixes(published)) {
       try {
         names.push(validateSkillName(name));
       } catch {
@@ -518,13 +632,13 @@ export class SkillVersionService implements SkillVersions {
     }
 
     for (const name of names) {
-      const rev = await this.store.pathRevision(published, name);
+      const rev = await this.legacyStore().pathRevision(published, name);
       if (rev === null) continue; // 尚未发布（baseline 中途），保持旧投影
       if (manifest.skills[name] === (rev as string)) continue;
       const tmpRel = `${TMP_DIR}/${name}-${newUuid()}`;
       const tmpAbs = path.join(this.opts.stateDir, tmpRel);
       try {
-        await this.store.exportVersion(published, name, tmpAbs);
+        await this.legacyStore().exportVersion(published, name, tmpAbs);
         // swap：旧投影入 trash → 新投影落位 → 清理 trash（rename 短窗，崩溃留 trash 证据）
         const liveRel = this.projectionRel(name);
         if (await this.stateFs.exists(liveRel)) {
@@ -562,26 +676,43 @@ export class SkillVersionService implements SkillVersions {
 
   async readPublished(name: string): Promise<PublishedSkill> {
     validateSkillName(name);
-    await this.syncProjection();
-    const manifest = await this.readProjectionManifest();
-    const rev = manifest.skills[name];
-    if (rev === undefined || !(await this.stateFs.exists(`${this.projectionRel(name)}/SKILL.md`))) {
-      throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
-    }
-    return { name, sourceVersion: rev };
+    return (await this.selectPublished(name)).published;
   }
 
   async loadPublished(name: string): Promise<string> {
-    const publishedSkill = await this.readPublished(name);
-    return this.stateFs.read(`${PROJECTION_DIR}/${publishedSkill.name}/SKILL.md`);
+    validateSkillName(name);
+    const { selection } = await this.selectPublished(name);
+    return readFixedSkill(selection, this.fixedDeps());
   }
 
   async formatPublishedForContext(): Promise<string> {
-    await this.syncProjection();
-    // 元信息解析/格式化唯一 owner = 既有 registry；投影目录只含已发布技能
-    const registry = new SkillSystem(this.opts.fsFactory(path.join(this.opts.stateDir, PROJECTION_DIR)), '.', this.opts.audit);
-    await registry.loadAll();
-    return registry.formatForContext();
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') {
+      // 同次域摘要必须由 Step E 的不可变 PoolView 固定；本步不拼接各域新 head。
+      throw new SkillVersionError(
+        'store_error',
+        'domain pool context formatting requires an immutable PoolView; refusing mixed-head summary',
+      );
+    }
+    return withRoutedStore(route, this.fixedDeps(), async (store: FixedReadStore) => {
+      // 枚举与所有正文共用同一固定整池 head。
+      const head = await store.readPublished();
+      const names: string[] = [];
+      for (const name of await store.listPrefixes(head)) {
+        try {
+          names.push(validateSkillName(name));
+        } catch {
+          // 与旧 projection 同步一致：非法顶层前缀留审计，不进入技能摘要。
+          this.opts.audit.write(
+            SKILL_AUDIT_EVENTS.VERSION_SYNC_FAILED,
+            `dir=${this.opts.repositoryDir}`,
+            `skill=${name}`,
+            'reason=invalid_prefix_in_published_tree',
+          );
+        }
+      }
+      return formatFixedPoolForContext(route, head, names, this.fixedDeps());
+    });
   }
 
   // ========================================================================
@@ -652,7 +783,7 @@ export class SkillVersionService implements SkillVersions {
         await this.syncProjection(); // 完成记录与投影推进间的崩溃窗口自愈
         return existing.result as SkillPublishResult;
       }
-      const resumed = await this.store.publish({
+      const resumed = await this.legacyStore().publish({
         operationId: input.operationId,
         candidate: existing.candidate as VersionId,
         prefix: name,
@@ -662,16 +793,16 @@ export class SkillVersionService implements SkillVersions {
       return this.finalizeImport(existing, resumed);
     }
 
-    const published = await this.store.readPublished();
-    const expected = await this.store.pathRevision(published, name);
-    const ws = await this.store.begin({ operationId: `${input.operationId}-begin`, base: published });
+    const published = await this.legacyStore().readPublished();
+    const expected = await this.legacyStore().pathRevision(published, name);
+    const ws = await this.legacyStore().begin({ operationId: `${input.operationId}-begin`, base: published });
     const dest = path.join(ws.path, name);
     // 替换工作区内同名技能子树（候选只触碰该 prefix；source 只读，绝不改源）
     await this.opts.fsFactory(ws.path).removeDir(name).catch((e: unknown) => {
       if (!isFileNotFound(e)) throw e;
     });
     await copyDirAbsolute(input.source, dest);
-    const candidate = await this.store.save({
+    const candidate = await this.legacyStore().save({
       workspaceId: ws.id,
       operationId: `${input.operationId}-save`,
       message: `import ${name}\n\n${input.basis.reason}`,
@@ -689,7 +820,7 @@ export class SkillVersionService implements SkillVersions {
     };
     await this.writeImportRecord(record);
 
-    const result = await this.store.publish({
+    const result = await this.legacyStore().publish({
       operationId: input.operationId,
       candidate,
       prefix: name,
@@ -791,7 +922,7 @@ export class SkillVersionService implements SkillVersions {
 
   /** 开工作区分支（幂等：operationId 确定性派生，store.begin 重放返回首次工作区） */
   private async openEditWorkspace(record: SkillEditRecord): Promise<void> {
-    const ws = await this.store.begin({ operationId: `edit-begin-${record.editId}`, base: record.base as VersionId });
+    const ws = await this.legacyStore().begin({ operationId: `edit-begin-${record.editId}`, base: record.base as VersionId });
     record.workspaceId = ws.id;
     record.status = 'editing';
     record.updatedAt = new Date().toISOString();
@@ -824,8 +955,8 @@ export class SkillVersionService implements SkillVersions {
       return this.toHandle(existing);
     }
 
-    const published = await this.store.readPublished();
-    const basePathRevision = await this.store.pathRevision(published, input.skillName);
+    const published = await this.legacyStore().readPublished();
+    const basePathRevision = await this.legacyStore().pathRevision(published, input.skillName);
     const now = new Date().toISOString();
     const record: SkillEditRecord = {
       schema: 1,
@@ -888,7 +1019,7 @@ export class SkillVersionService implements SkillVersions {
     let content: string | null = null;
     let failReason: string | null = null;
     try {
-      await this.store.exportVersion(record.candidate as VersionId, record.skillName, tmpAbs);
+      await this.legacyStore().exportVersion(record.candidate as VersionId, record.skillName, tmpAbs);
       content = await this.opts.fsFactory(tmpAbs).read('SKILL.md');
     } catch (e) {
       // 捕获为判定事实：下方统一 audit + typed 拒绝（候选保留），不吞咽
@@ -944,7 +1075,7 @@ export class SkillVersionService implements SkillVersions {
 
     // 1. 保存候选（幂等：候选已持久绝不重新 save）
     if (record.candidate === null) {
-      const candidate = await this.store.save({
+      const candidate = await this.legacyStore().save({
         workspaceId: record.workspaceId,
         operationId: `edit-save-${record.editId}`,
         message: `edit ${record.skillName}\n\n${(JSON.parse(record.metadata) as SkillBasis).reason}`,
@@ -982,7 +1113,7 @@ export class SkillVersionService implements SkillVersions {
     }
     let result: PublishResult;
     try {
-      result = await this.store.publish({
+      result = await this.legacyStore().publish({
         operationId: record.publishOperationId,
         candidate: record.candidate as VersionId,
         prefix: record.skillName,
@@ -1156,7 +1287,7 @@ export class SkillVersionService implements SkillVersions {
       if (record.status === 'editing' && record.workspaceId !== null && record.candidate === null) {
         let candidate: VersionId;
         try {
-          candidate = await this.store.save({
+          candidate = await this.legacyStore().save({
             workspaceId: record.workspaceId,
             operationId: `edit-save-${record.editId}`,
             message: `cancel edit ${record.skillName}`,
@@ -1190,7 +1321,9 @@ export class SkillVersionService implements SkillVersions {
    */
   private async reconcileEdit(record: SkillEditRecord): Promise<void> {
     if (record.status !== 'saved' || record.publishOperationId === null) return;
-    const insp = await this.store.inspectOperation(record.publishOperationId);
+    const route = await this.versionRefs.poolRoute();
+    const insp = await withRoutedStore(route, this.fixedDeps(), store =>
+      store.inspectOperation(record.publishOperationId as string));
     if (insp.kind !== 'publish' || insp.status !== 'completed' || insp.result === undefined) return;
     if (insp.result.kind === 'published') {
       await this.markEditPublished(record, insp.result.version as string);
@@ -1254,26 +1387,52 @@ export class SkillVersionService implements SkillVersions {
     const entries: SkillHistoryEntry[] = [];
     const publishedOperationIds = new Set<string>();
 
-    // 事实源 1：VersionStore 已发布历史（新→旧）+ 操作记录中的依据原文。
-    // metadata null（pre-1920 旧记录/记录丢失）→ basis null 显式缺失，不伪造。
-    for (const h of await this.store.history(name)) {
-      let basis: SkillBasis | null = null;
-      if (h.operationId !== null) {
-        publishedOperationIds.add(h.operationId);
-        const insp = await this.store.inspectOperation(h.operationId);
-        if (insp.kind === 'publish' && insp.metadata !== null) {
-          basis = SkillVersionService.parseBasisMetadata(insp.metadata, h.operationId);
-        }
-      }
-      entries.push({
-        version: h.version as string,
-        at: h.committedAt,
-        operationId: h.operationId,
-        status: 'published',
-        editId: null,
-        basis,
-      });
+    // 事实源 1：记录自己的 VersionStore 已发布历史（新→旧）+ 操作记录依据原文。
+    // domain 历史项发行前必须已有精确版本绑定；legacy/archive 保留 raw VersionId。
+    const route = await this.versionRefs.poolRoute();
+    let storeRoute: PoolReadRoute = route;
+    let prefix = name;
+    let member: Awaited<ReturnType<SkillVersionRefStore['activeDomainMember']>> = null;
+    const domainPoolId = route.poolId;
+    if (route.source === 'domain') {
+      if (domainPoolId === null) throw new SkillVersionError('store_error', 'domain route lacks poolId');
+      member = await this.versionRefs.activeDomainMember(route, name);
+      if (member === null) return entries;
+      storeRoute = await this.versionRefs.domainStoreRoute(route, member);
+      prefix = 'content';
     }
+    await withRoutedStore(storeRoute, this.fixedDeps(), async store => {
+      for (const h of await store.history(prefix)) {
+        let basis: SkillBasis | null = null;
+        if (h.operationId !== null) {
+          publishedOperationIds.add(h.operationId);
+          const insp = await store.inspectOperation(h.operationId);
+          if (insp.kind === 'publish' && insp.metadata !== null) {
+            basis = SkillVersionService.parseBasisMetadata(insp.metadata, h.operationId);
+          }
+        }
+        let version = h.version as string;
+        if (member !== null) {
+          version = await this.versionRefs.issueDomainToken({
+            source: 'domain',
+            version: h.version,
+            prefix,
+            repositoryDir: storeRoute.repositoryDir,
+            poolId: domainPoolId as NonNullable<PoolReadRoute['poolId']>,
+            skillId: member.skillId,
+            domainId: member.domainId,
+          }, name);
+        }
+        entries.push({
+          version,
+          at: h.committedAt,
+          operationId: h.operationId,
+          status: 'published',
+          editId: null,
+          basis,
+        });
+      }
+    });
 
     // 事实源 2：编辑事务记录——已发布事务按 publishOperationId 对账并入（补 editId
     // 身份，不重复条目）；未发布事务（conflict/saved/cancelled/...）独立呈现。
@@ -1322,19 +1481,13 @@ export class SkillVersionService implements SkillVersions {
       throw new SkillVersionError('invalid_argument', `destination must be an absolute path: ${input.destination}`);
     }
     try {
-      await this.store.exportVersion(input.version as VersionId, name, input.destination);
-    } catch (e) {
-      if (e instanceof VersionStoreError) {
-        const kind = e.kind === 'not_found' ? 'not_found'
-          : e.kind === 'invalid_argument' ? 'invalid_argument'
-            : 'store_error';
-        throw new SkillVersionError(
-          kind,
-          `export skill "${name}" at version ${input.version} failed: ${e.message}`,
-          { cause: e },
-        );
+      const selection = await this.versionRefs.resolve(name, input.version);
+      await exportFixedSkillVersion(selection, input.destination, this.fixedDeps());
+    } catch (error) {
+      if (error instanceof SkillVersionError || error instanceof VersionStoreError) {
+        throw fixedReadError(`export skill "${name}" at version ${input.version} failed`, error);
       }
-      throw e;
+      throw error;
     }
   }
 }

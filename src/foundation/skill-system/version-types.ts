@@ -169,7 +169,7 @@ export interface ExportSkillVersionInput {
 }
 
 export interface SkillVersions {
-  /** 读取某技能的已发布固定版本（物化投影 + 版本身份）；未发布 typed not_found */
+  /** 读取某技能的已发布固定版本身份；未发布 typed not_found */
   readPublished(name: string): Promise<PublishedSkill>;
   /** 读取已发布版本的 SKILL.md 正文（与 readPublished 同一固定版本） */
   loadPublished(name: string): Promise<string>;
