@@ -16,6 +16,7 @@
  *   - src/daemon/daemon-entry.ts
  *   - src/daemon/daemon-handlers.ts
  *   - src/watchdog/watchdog-entry.ts
+ *   - src/foundation/version-store/archive.ts (公开档案装配入口；scratch FS 与源库 FS 分根)
  *   - src/foundation/fs/ (NodeFileSystem 自身实现 dir)
  *
  * phase 359: 22nd src ESLint rule
@@ -35,6 +36,7 @@ const ALLOWLIST_PREFIXES = [
   'src/daemon/daemon-entry.ts',
   'src/daemon/daemon-handlers.ts',
   'src/watchdog/watchdog-entry.ts',
+  'src/foundation/version-store/archive.ts',
   'src/foundation/fs/',
 ];
 

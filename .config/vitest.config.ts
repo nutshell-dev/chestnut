@@ -516,6 +516,8 @@ const ARCH_COMPILE_FILES = [
   'tests/foundation/arch/llm-complete-candidate-surface.test.ts',
   // Phase 2279 Step B: self-compiling neutral step surface (rejects bare PID/owner inputs).
   'tests/foundation/arch/termination-step-boundary.test.ts',
+  // Phase 2335 Step C: archive read facade rejects all write capabilities at compile time.
+  'tests/foundation/arch/version-store-archive-surface.test.ts',
 ];
 
 /**

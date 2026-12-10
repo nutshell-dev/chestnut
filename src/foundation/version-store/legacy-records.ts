@@ -30,6 +30,8 @@ export interface LegacyOperationFacts {
 interface LegacyOptions {
   repositoryDir: string;
   realGitDir: string;
+  /** Exact original repository alias used only by zero-write archive observation. */
+  originalRepositoryDir?: string;
   fs: FileSystem;
   execute: Exec;
   diagnostics: GitDiagnosticPolicy;
@@ -204,12 +206,23 @@ export async function scanLegacyOperationRecords(options: LegacyOptions): Promis
       await objectType(options, value.base, 'commit') &&
       value.branch === `refs/version/workspaces/${workspaceId}` &&
       typeof value.path === 'string' && path.isAbsolute(value.path) &&
-      typeof value.gitDir === 'string' && value.gitDir.startsWith(`${options.realGitDir}${path.sep}worktrees${path.sep}`);
+      typeof value.gitDir === 'string' && path.isAbsolute(value.gitDir) &&
+      path.normalize(value.gitDir) === value.gitDir &&
+      path.dirname(value.gitDir) === path.join(
+        options.originalRepositoryDir === undefined
+          ? options.realGitDir
+          : path.join(options.originalRepositoryDir, '.git'),
+        'worktrees',
+      );
     if (!valid || (await refValue(options, value.branch as string)) === null) {
       evidence.push(`invalid-workspace-record:${source}`);
       continue;
     }
-    const data = value as unknown as WorkspaceRecord;
+    const originalData = value as unknown as WorkspaceRecord;
+    const data = options.originalRepositoryDir === undefined ? originalData : {
+      ...originalData,
+      gitDir: path.join(options.realGitDir, 'worktrees', path.basename(originalData.gitDir)),
+    };
     workspaces.set(data.workspaceId, data);
     parsed.push({ source, record: {
       schema: 2, kind: 'begin', operationId: data.operationId,

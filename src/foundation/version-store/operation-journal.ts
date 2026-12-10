@@ -269,6 +269,31 @@ export class GitOperationJournal implements OperationJournal {
     return this.readWithPolicy(operationId, { kind: 'readonly' });
   }
 
+  /** Format-2 archive view: read canonical records without requiring format-3 workspace locators. */
+  async readAllForArchive(): Promise<OperationHead[]> {
+    const raw = await this.git([
+      'for-each-ref', '--format=%(refname)%00%(objectname)', OPERATION_REF_PREFIX,
+    ], { kind: 'readonly' }, undefined, undefined, true);
+    if (raw === '') return [];
+    if (!raw.endsWith('\n')) {
+      throw error('record_corrupt', 'incomplete archive operation ref listing', undefined, undefined, [raw]);
+    }
+    const heads: OperationHead[] = [];
+    for (const line of raw.slice(0, -1).split('\n')) {
+      const fields = line.split('\0');
+      if (fields.length !== 2 || !/^refs\/version\/operations\/[0-9a-f]{64}$/.test(fields[0])) {
+        throw error('record_corrupt', 'invalid archive operation ref', undefined, undefined, [line]);
+      }
+      const head = await this.readRevision(fields[1], undefined, { kind: 'readonly' });
+      if (fields[0] !== operationRef(head.record.operationId)) {
+        throw error('record_corrupt', 'archive operation ref does not match its record identity',
+          head.record.operationId, undefined, [fields[0]]);
+      }
+      heads.push(head);
+    }
+    return heads;
+  }
+
   /** One readonly inspection reuses the immutable creation fact it just read. */
   async readForInspection(operationId: string): Promise<OperationHead | null> {
     const head = await this.read(operationId);
