@@ -61,7 +61,10 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
 
     const result = await fixture.store.publishRoot(request);
 
-    expect(result).toEqual({ kind: 'published', version: candidate });
+    expect(result.kind).toBe('published');
+    if (result.kind !== 'published') throw new Error('root publish must succeed');
+    const version = result.version;
+    expect(version).not.toBe(candidate);
     const head = await readOperationFact(fixture.repositoryDir, request.operationId);
     expect(head.record).toMatchObject({
       schema: 2,
@@ -78,7 +81,7 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
         candidate,
         expected: base,
         metadata: request.metadata,
-        attempts: [{ commit: candidate, base }],
+        attempts: [{ commit: version, base }],
         result,
       },
     });
@@ -88,7 +91,7 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
     });
     await expect(fixture.store.publishRoot({ ...request, metadata: 'drifted metadata' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
-    expect(await fixture.store.readPublished()).toBe(candidate);
+    expect(await fixture.store.readPublished()).toBe(version);
     const descriptor = JSON.parse(fsSync.readFileSync(
       path.join(fixture.repositoryDir, '.version-store-repository.json'), 'utf8',
     )) as { storageFormat: number };
@@ -113,23 +116,27 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
 
     const error = await interrupted.publishRoot(request).catch((caught: unknown) => caught);
 
+    const stalled = await readOperationFact(fixture.repositoryDir, request.operationId);
+    if (stalled.record.kind !== 'root_publish') throw new Error('root_publish record expected');
+    const attempt = stalled.record.data.attempts[0];
+    const version = attempt.commit as VersionId;
+    expect(version).not.toBe(candidate);
     expect(error).toBeInstanceOf(VersionStoreError);
     expect(error).toMatchObject({
       kind: 'backend_failure',
       context: {
         stage: 'publish_receipt', operationId: request.operationId,
-        commit: { kind: 'applied', version: candidate },
+        commit: { kind: 'applied', version },
       },
     });
     expect(faultHits).toBe(1);
-    expect(await fixture.store.readPublished()).toBe(candidate);
-    const stalled = await readOperationFact(fixture.repositoryDir, request.operationId);
-    expect(stalled.record.kind === 'root_publish' && stalled.record.data).toMatchObject({
-      status: 'prepared', attempts: [{ commit: candidate, base }],
+    expect(await fixture.store.readPublished()).toBe(version);
+    expect(stalled.record.data).toMatchObject({
+      status: 'prepared', attempts: [{ commit: version, base }],
     });
     expect(await fixture.store.inspectOperation(request.operationId)).toEqual({
       kind: 'root_publish', operationId: request.operationId, status: 'completed',
-      result: { kind: 'published', version: candidate }, metadata: request.metadata,
+      result: { kind: 'published', version }, metadata: request.metadata,
     });
     expect((await readOperationFact(fixture.repositoryDir, request.operationId)).revision).toBe(stalled.revision);
 
@@ -141,11 +148,11 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
       return REAL_EXEC(file, args, options);
     } });
     vi.restoreAllMocks();
-    await expect(recovering.publishRoot(request)).resolves.toEqual({ kind: 'published', version: candidate });
+    await expect(recovering.publishRoot(request)).resolves.toEqual({ kind: 'published', version });
     expect(publishedCas).toBe(0);
-    expect(await fixture.store.readPublished()).toBe(candidate);
+    expect(await fixture.store.readPublished()).toBe(version);
     expect((await readOperationFact(fixture.repositoryDir, request.operationId)).record).toMatchObject({
-      kind: 'root_publish', data: { status: 'completed', result: { kind: 'published', version: candidate } },
+      kind: 'root_publish', data: { status: 'completed', result: { kind: 'published', version } },
     });
   });
 

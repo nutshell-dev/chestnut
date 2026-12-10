@@ -162,9 +162,12 @@ describe('A4 OPERATION-IDENTITY', () => {
       },
     );
     const rootOperationId = 'kind-root-prefix-collision';
-    await expect(fixture.store.publishRoot({
+    const rootResult = await fixture.store.publishRoot({
       operationId: rootOperationId, candidate: rootCandidate, expected: prefixResult.version, metadata: 'root first',
-    })).resolves.toEqual({ kind: 'published', version: rootCandidate });
+    });
+    expect(rootResult.kind).toBe('published');
+    if (rootResult.kind !== 'published') throw new Error('root setup must publish');
+    const rootVersion = rootResult.version;
     before = treeFact(fixture.repositoryDir);
 
     await expect(fixture.store.publish({
@@ -172,6 +175,6 @@ describe('A4 OPERATION-IDENTITY', () => {
       expectedPathRevision: null, metadata: 'prefix second',
     })).rejects.toMatchObject({ kind: 'invalid_argument' });
     expect(treeFact(fixture.repositoryDir)).toBe(before);
-    expect(publishedRef(fixture.repositoryDir)).toBe(rootCandidate);
+    expect(publishedRef(fixture.repositoryDir)).toBe(rootVersion);
   });
 });

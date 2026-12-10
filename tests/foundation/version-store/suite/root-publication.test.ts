@@ -6,6 +6,7 @@ import {
   VersionStoreError,
   type RootPublishInput,
   type VersionId,
+  type VersionStore,
 } from '../../../../src/foundation/version-store/index.js';
 import { OPERATION_RECORD_MAX_ATTEMPTS } from '../../../../src/foundation/version-store/operation-records.js';
 import { createBarrier } from './helpers/barrier.js';
@@ -22,6 +23,7 @@ import {
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
+import { readOperationFact } from '../operation-test-helper.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
@@ -58,25 +60,36 @@ function input(operationId: string, candidate: VersionId, expected: VersionId): 
   return { operationId, candidate, expected, metadata: `metadata:${operationId}` };
 }
 
+async function publishedVersion(store: VersionStore, request: RootPublishInput): Promise<VersionId> {
+  const result = await store.publishRoot(request);
+  if (result.kind !== 'published') throw new Error(`expected published, got ${JSON.stringify(result)}`);
+  return result.version;
+}
+
 function isPublishedCas(args: readonly string[], stdin?: string): boolean {
   return decodeRefCommands(args, stdin).some(command =>
     command.kind === 'update' && command.ref === PUBLISHED);
 }
 
 describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
-  it('publishes the candidate itself only when its parent and published generation equal expected', async () => {
+  it('publishes a root commit whose parent is expected and whose tree equals the candidate tree', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;
       const { candidate } = await beginEdit(f.store, base, 'root-success', root => {
         writeFiles(root, { [FILE]: 'root v1\n' });
       });
 
-      const result = await f.store.publishRoot(input('root-success-publish', candidate, base));
+      const version = await publishedVersion(f.store, input('root-success-publish', candidate, base));
 
-      expect(result).toEqual({ kind: 'published', version: candidate });
-      expect(await f.store.readPublished()).toBe(candidate);
-      expect(git(f.repositoryDir, 'rev-parse', `${candidate}^`)).toBe(base);
-      expect(git(f.repositoryDir, 'show', `${candidate}:${FILE}`)).toBe('root v1');
+      expect(version).not.toBe(candidate);
+      expect(await f.store.readPublished()).toBe(version);
+      expect(git(f.repositoryDir, 'rev-parse', `${version}^`)).toBe(base);
+      expect(git(f.repositoryDir, 'rev-parse', `${version}^{tree}`))
+        .toBe(git(f.repositoryDir, 'rev-parse', `${candidate}^{tree}`));
+      expect(git(f.repositoryDir, 'show', `${version}:${FILE}`)).toBe('root v1');
+      expect(await f.store.history('skills/a')).toEqual([
+        { version, operationId: 'root-success-publish', committedAt: expect.any(String) },
+      ]);
       const published = f.events.find(([type, ...cols]) =>
         type === 'snapshot_version_published' && cols.includes('operationKind=root_publish'));
       expect(published).toBeDefined();
@@ -102,16 +115,15 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const pending = losingStore.publishRoot(input('root-loser-publish', loserCandidate, base));
       try {
         await barrier.waitUntilReached();
-        await expect(f.store.publishRoot(input('root-winner-publish', winnerCandidate, base)))
-          .resolves.toEqual({ kind: 'published', version: winnerCandidate });
+        const winnerVersion = await publishedVersion(f.store, input('root-winner-publish', winnerCandidate, base));
         barrier.release();
 
         await expect(pending).resolves.toEqual({
-          kind: 'conflict', current: winnerCandidate, retainedCandidate: loserCandidate,
+          kind: 'conflict', current: winnerVersion, retainedCandidate: loserCandidate,
         });
         barrier.assertReached();
         expect(injected.faultHit()).toBe(true);
-        expect(await f.store.readPublished()).toBe(winnerCandidate);
+        expect(await f.store.readPublished()).toBe(winnerVersion);
         const destination = path.join(f.root, 'retained-export');
         await f.store.exportVersion(loserCandidate, 'skills/a', destination);
         expect(fsSync.readFileSync(path.join(destination, 'SKILL.md'), 'utf8')).toBe('loser\n');
@@ -141,17 +153,16 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const pending = losingStore.publishRoot(request);
       try {
         await barrier.waitUntilReached();
-        await expect(f.store.publishRoot(input('root-unknown-winner-publish', winnerCandidate, base)))
-          .resolves.toEqual({ kind: 'published', version: winnerCandidate });
+        const winnerVersion = await publishedVersion(f.store, input('root-unknown-winner-publish', winnerCandidate, base));
         barrier.release();
 
         const result = {
-          kind: 'conflict', current: winnerCandidate, retainedCandidate: loserCandidate,
+          kind: 'conflict', current: winnerVersion, retainedCandidate: loserCandidate,
         } as const;
         await expect(pending).resolves.toEqual(result);
         barrier.assertReached();
         expect(injected.faultHit()).toBe(true);
-        expect(await f.store.readPublished()).toBe(winnerCandidate);
+        expect(await f.store.readPublished()).toBe(winnerVersion);
         expect(await f.store.inspectOperation(request.operationId)).toEqual({
           kind: 'root_publish', operationId: request.operationId, status: 'completed',
           result, metadata: request.metadata,
@@ -172,11 +183,10 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const { candidate: winnerCandidate } = await beginEdit(f.store, base, 'root-guard-winner', root => {
         writeFiles(root, { [FILE]: 'winner\n' });
       });
-      await expect(f.store.publishRoot(input('root-guard-winner-publish', winnerCandidate, base)))
-        .resolves.toEqual({ kind: 'published', version: winnerCandidate });
+      const winnerVersion = await publishedVersion(f.store, input('root-guard-winner-publish', winnerCandidate, base));
 
       const successors: VersionId[] = [];
-      let currentGeneration = winnerCandidate;
+      let currentGeneration = winnerVersion;
       for (let index = 0; index < OPERATION_RECORD_MAX_ATTEMPTS + 1; index++) {
         const { candidate } = await beginEdit(f.store, currentGeneration, `root-guard-successor-${index}`, root => {
           writeFiles(root, { [FILE]: `successor ${index}\n` });
@@ -234,10 +244,9 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const { candidate: latest } = await beginEdit(f.store, base, 'root-latest', root => {
         writeFiles(root, { [FILE]: 'latest\n' });
       });
-      await expect(f.store.publishRoot(input('root-latest-publish', latest, base)))
-        .resolves.toEqual({ kind: 'published', version: latest });
+      const latestVersion = await publishedVersion(f.store, input('root-latest-publish', latest, base));
 
-      const error = await f.store.publishRoot(input('root-stale-publish', stale, latest))
+      const error = await f.store.publishRoot(input('root-stale-publish', stale, latestVersion))
         .catch((caught: unknown) => caught);
 
       expect(error).toBeInstanceOf(VersionStoreError);
@@ -245,8 +254,8 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         kind: 'invalid_argument',
         context: { operationId: 'root-stale-publish', commit: { kind: 'not_applied' } },
       });
-      expect(await f.store.readPublished()).toBe(latest);
-      expect(git(f.repositoryDir, 'show', `${latest}:${FILE}`)).toBe('latest');
+      expect(await f.store.readPublished()).toBe(latestVersion);
+      expect(git(f.repositoryDir, 'show', `${latestVersion}:${FILE}`)).toBe('latest');
       expect(git(f.repositoryDir, 'show', `${stale}:${FILE}`)).toBe('stale');
     });
   });
@@ -257,28 +266,25 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const { candidate: a } = await beginEdit(f.store, initial, 'root-aba-a', root => {
         writeFiles(root, { [FILE]: 'X\n' });
       });
-      await expect(f.store.publishRoot(input('root-aba-a-publish', a, initial)))
-        .resolves.toEqual({ kind: 'published', version: a });
-      const { candidate: stale } = await beginEdit(f.store, a, 'root-aba-stale', root => {
+      const versionA = await publishedVersion(f.store, input('root-aba-a-publish', a, initial));
+      const { candidate: stale } = await beginEdit(f.store, versionA, 'root-aba-stale', root => {
         writeFiles(root, { [FILE]: 'stale\n' });
       });
-      const { candidate: b } = await beginEdit(f.store, a, 'root-aba-b', root => {
+      const { candidate: b } = await beginEdit(f.store, versionA, 'root-aba-b', root => {
         writeFiles(root, { [FILE]: 'Y\n' });
       });
-      await expect(f.store.publishRoot(input('root-aba-b-publish', b, a)))
-        .resolves.toEqual({ kind: 'published', version: b });
-      const { candidate: c } = await beginEdit(f.store, b, 'root-aba-c', root => {
+      const versionB = await publishedVersion(f.store, input('root-aba-b-publish', b, versionA));
+      const { candidate: c } = await beginEdit(f.store, versionB, 'root-aba-c', root => {
         writeFiles(root, { [FILE]: 'X\n' });
       });
-      await expect(f.store.publishRoot(input('root-aba-c-publish', c, b)))
-        .resolves.toEqual({ kind: 'published', version: c });
-      expect(git(f.repositoryDir, 'rev-parse', `${a}^{tree}`))
-        .toBe(git(f.repositoryDir, 'rev-parse', `${c}^{tree}`));
+      const versionC = await publishedVersion(f.store, input('root-aba-c-publish', c, versionB));
+      expect(git(f.repositoryDir, 'rev-parse', `${versionA}^{tree}`))
+        .toBe(git(f.repositoryDir, 'rev-parse', `${versionC}^{tree}`));
 
-      await expect(f.store.publishRoot(input('root-aba-stale-publish', stale, a))).resolves.toEqual({
-        kind: 'conflict', current: c, retainedCandidate: stale,
+      await expect(f.store.publishRoot(input('root-aba-stale-publish', stale, versionA))).resolves.toEqual({
+        kind: 'conflict', current: versionC, retainedCandidate: stale,
       });
-      expect(await f.store.readPublished()).toBe(c);
+      expect(await f.store.readPublished()).toBe(versionC);
     });
   });
 
@@ -288,6 +294,7 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const { candidate } = await beginEdit(f.store, base, 'root-nochange');
       expect(candidate).toBe(base);
       const request = input('root-nochange-publish', candidate, base);
+      const candidateRefsBefore = git(f.repositoryDir, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/version/candidates/');
       let publishedCas = 0;
       const countingStore = await f.reopen({ exec: async (file, args, options) => {
         const stdin = (options as { stdin?: string } | undefined)?.stdin;
@@ -298,6 +305,10 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
 
       await expect(countingStore.publishRoot(request)).resolves.toEqual({ kind: 'published', version: base });
       expect(publishedCas).toBe(0);
+      expect(git(f.repositoryDir, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/version/candidates/'))
+        .toBe(candidateRefsBefore);
+      const noChangeRecord = await readOperationFact(f.repositoryDir, request.operationId);
+      expect(noChangeRecord.record.kind === 'root_publish' && noChangeRecord.record.data.attempts).toEqual([]);
       expect(await f.store.readPublished()).toBe(base);
       expect(await f.store.inspectOperation(request.operationId)).toEqual({
         kind: 'root_publish', operationId: request.operationId, status: 'completed',
@@ -345,6 +356,72 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         kind: 'root_publish', operationId: request.operationId, status: 'prepared',
         result: undefined, metadata: request.metadata,
       });
+    });
+  });
+
+  it('attributes root, prefix and root publishes to their own operations in history', async () => {
+    await withRepository('root-publication-history-', async f => {
+      const base = f.published;
+      const { candidate: first } = await beginEdit(f.store, base, 'root-hist-1', root => {
+        writeFiles(root, { [FILE]: 'one\n' });
+      });
+      const v1 = await publishedVersion(f.store, input('root-hist-1-publish', first, base));
+
+      const { candidate: second } = await beginEdit(f.store, v1, 'root-hist-2', root => {
+        writeFiles(root, { [FILE]: 'two\n' });
+      });
+      const revision = await f.store.pathRevision(v1, 'skills/a');
+      const prefixResult = await f.store.publish({
+        operationId: 'root-hist-2-publish', candidate: second, prefix: 'skills/a',
+        expectedPathRevision: revision, metadata: 'prefix between roots',
+      });
+      expect(prefixResult.kind).toBe('published');
+      if (prefixResult.kind !== 'published') throw new Error('prefix publish must succeed');
+
+      const { candidate: third } = await beginEdit(f.store, prefixResult.version, 'root-hist-3', root => {
+        writeFiles(root, { [FILE]: 'three\n' });
+      });
+      const v3 = await publishedVersion(f.store, input('root-hist-3-publish', third, prefixResult.version));
+
+      expect(await f.store.history('skills/a')).toEqual([
+        { version: v3, operationId: 'root-hist-3-publish', committedAt: expect.any(String) },
+        { version: prefixResult.version, operationId: 'root-hist-2-publish', committedAt: expect.any(String) },
+        { version: v1, operationId: 'root-hist-1-publish', committedAt: expect.any(String) },
+      ]);
+    });
+  });
+
+  it('replays an interrupted root publish with the commit recorded in its attempt', async () => {
+    await withRepository('root-publication-replay-', async f => {
+      const base = f.published;
+      const { candidate } = await beginEdit(f.store, base, 'root-replay', root => {
+        writeFiles(root, { [FILE]: 'replay\n' });
+      });
+      const request = input('root-replay-publish', candidate, base);
+      const failure = makeSignalFailure('root-replay-cas');
+      const injected = injectGitFault((args, stdin) => isPublishedCas(args, stdin), { cause: failure.cause });
+      const failing = await f.reopen({ exec: injected.execute });
+      vi.restoreAllMocks();
+      await expect(failing.publishRoot(request)).rejects.toBeInstanceOf(VersionStoreError);
+      expect(injected.faultHit()).toBe(true);
+      expect(await f.store.readPublished()).toBe(base);
+
+      const interrupted = await readOperationFact(f.repositoryDir, request.operationId);
+      if (interrupted.record.kind !== 'root_publish') throw new Error('root_publish record expected');
+      const attempt = interrupted.record.data.attempts[0];
+      expect(interrupted.record.data.attempts).toHaveLength(1);
+      expect(attempt.base).toBe(base);
+      expect(attempt.commit).not.toBe(candidate);
+
+      const recovering = await f.reopen();
+      vi.restoreAllMocks();
+      await expect(recovering.publishRoot(request)).resolves.toEqual({ kind: 'published', version: attempt.commit });
+      expect(await f.store.readPublished()).toBe(attempt.commit);
+      const completed = await readOperationFact(f.repositoryDir, request.operationId);
+      expect(completed.record.kind === 'root_publish' && completed.record.data.attempts).toEqual([attempt]);
+      expect(await f.store.history('skills/a')).toEqual([
+        { version: attempt.commit, operationId: request.operationId, committedAt: expect.any(String) },
+      ]);
     });
   });
 });

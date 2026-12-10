@@ -2076,8 +2076,28 @@ metadata-sha256: ${record.metadataSha256}
         return finished;
       }
 
+      // 发布提交：与prefix发布同构。树=候选树，父=expected，正文带发布操作身份，
+      // 使history()把该版本归因到本发布操作而不是候选的保存操作。
+      // 重入（崩溃后）复用已记录的attempt提交，绝不创建第二个提交；
+      // 首次创建时用retainCandidate固定到引用，已存在则采用既有值。
+      const priorAttempt = record.attempts[0];
+      let publishCommit: string;
+      if (priorAttempt !== undefined) {
+        publishCommit = priorAttempt.commit;
+      } else {
+        const proposed = (await this.git([
+          'commit-tree', candidateTree, '-p', record.expected, '-m',
+          `publish root
+
+operation-id: ${input.operationId}
+metadata-sha256: ${record.metadataSha256}
+`,
+        ], { failure: commitContext })).stdout;
+        const publishRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/root-publish`;
+        publishCommit = await this.retainCandidate(publishRef, proposed, input.operationId, 'publish_commit');
+      }
       const selected: RootPublishRecord = {
-        ...record, attempts: [{ commit: record.candidate, base: record.expected }],
+        ...record, attempts: [{ commit: publishCommit, base: record.expected }],
       };
       const written = await this.replaceRootPublish(operationHead, selected);
       if (written.kind === 'retry') throw new Error('unguarded root publish attempt retry invariant');
@@ -2091,10 +2111,10 @@ metadata-sha256: ${record.metadataSha256}
       try {
         cas = await this.gitExec(['update-ref', '--stdin'], {
           stdin: guardedRefTransaction({
-            ref: PUBLISHED_REF, next: record.candidate, expected: record.expected,
+            ref: PUBLISHED_REF, next: publishCommit, expected: record.expected,
           }, { ref: operationRef(input.operationId), expected: operationHead.revision }),
           failure: failureContext('publish_commit', unknownCommit(), input.operationId),
-          successCommit: applied(record.candidate),
+          successCommit: applied(publishCommit),
         });
       } catch (error) {
         if (error instanceof VersionStoreError && error.context.commit.kind === 'applied') throw error;
@@ -2125,7 +2145,7 @@ metadata-sha256: ${record.metadataSha256}
       }
 
       if (cas.ok) {
-        const finished = await finish({ kind: 'published', version: record.candidate }, record.candidate);
+        const finished = await finish({ kind: 'published', version: publishCommit }, publishCommit);
         if (finished === 'continue') continue;
         if (finished === 'break') break;
         return finished;
