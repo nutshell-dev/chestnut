@@ -44,3 +44,21 @@ export type {
 } from './version-types.js';
 export { SkillVersionError } from './version-types.js';
 export { DISPATCH_WORKSPACES_DIR_NAME, DISPATCH_VERSION_STATE_DIR_NAME } from './skill-paths.js';
+// Phase 2336 Step C：公开登记能力与契约；内部持久 store 不导出。
+export { createSkillDomainRegistry } from './domain-registry.js';
+export type { SkillDomainRegistryOptions } from './domain-registry.js';
+export {
+  DomainRegistryError,
+} from './domain-types.js';
+export type {
+  PoolId,
+  SkillId,
+  DomainId,
+  MemberState,
+  DomainRegistryMember,
+  DomainRegistryRecord,
+  PrepareDomainMemberInput,
+  TransitionDomainMemberInput,
+  DomainRegistryErrorKind,
+  SkillDomainRegistry,
+} from './domain-types.js';
