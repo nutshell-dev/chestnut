@@ -29,6 +29,15 @@ export interface VersionStoreOptions extends RepositoryInspectionOptions {
   openMode: 'existing' | 'create-if-absent';
 }
 
+/** Source-repository-zero-write archive access. scratchDir must already exist outside the repository. */
+export interface ArchiveOptions extends RepositoryInspectionOptions {
+  /** Original absolute repository path recorded by backend workspace locators after a preserved rename. */
+  originalRepositoryDir?: string;
+  /** Existing exclusive directory for temporary indexes and owned diagnostics; never created by archive open. */
+  scratchDir: string;
+  audit: AuditLog;
+}
+
 /**
  * 不透明版本标识。只能由 VersionStore 内部验证过的对象解析产生，
  * 调用方不得自行拼造或假设其编码格式；跨重启可持久保存并按字符串原样回传。
@@ -75,6 +84,15 @@ export interface VersionStore {
   listPrefixes(version: VersionId): Promise<string[]>;
   /** 操作持久事实查询（恢复判读）：unknown / workspace / save / publish / root_publish prepared|completed */
   inspectOperation(operationId: string): Promise<OperationInspection>;
+}
+
+export interface VersionStoreArchive {
+  readPublished(): Promise<VersionId>;
+  pathRevision(version: VersionId, prefix: string): Promise<VersionId | null>;
+  listPrefixes(version: VersionId): Promise<string[]>;
+  history(prefix: string): Promise<VersionHistoryEntry[]>;
+  exportVersion(version: VersionId, prefix: string, destination: string): Promise<void>;
+  inspectOperation(operationId: OperationId): Promise<OperationInspection>;
 }
 
 export type PublishResult =

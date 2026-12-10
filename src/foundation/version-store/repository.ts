@@ -54,6 +54,10 @@ interface GitProbe {
 
 type WriteIntent = 'create' | 'resume' | 'adopt' | 'upgrade';
 
+interface ObservationOptions extends RepositoryInspectionOptions {
+  originalRepositoryDir?: string;
+}
+
 interface ObservationDetails {
   inspection: RepositoryInspection;
   descriptor?: Partial<RepositoryDescriptor>;
@@ -349,7 +353,7 @@ async function objectType(
 }
 
 async function operationalEvidence(
-  options: RepositoryInspectionOptions,
+  options: ObservationOptions,
   execute: Exec,
   policy: GitDiagnosticPolicy,
   probe: GitProbe,
@@ -377,6 +381,7 @@ async function operationalEvidence(
     const legacy = await scanLegacyOperationRecords({
       repositoryDir: options.repositoryDir,
       realGitDir: probe.realGitDir,
+      originalRepositoryDir: options.originalRepositoryDir,
       fs: options.fs,
       execute,
       diagnostics: policy,
@@ -387,7 +392,7 @@ async function operationalEvidence(
 }
 
 async function observeRepository(
-  options: RepositoryInspectionOptions,
+  options: ObservationOptions,
   execute: Exec,
   policy: GitDiagnosticPolicy,
   { ownsInitLock }: { ownsInitLock?: true } = {},
@@ -510,6 +515,44 @@ export async function inspectVersionRepository(
   options: RepositoryInspectionOptions,
 ): Promise<RepositoryInspection> {
   return (await observeRepository(options, defaultExec, { kind: 'readonly' })).inspection;
+}
+
+export interface GitArchiveObservation {
+  realGitDir: string;
+  storageFormat: 1 | 2 | 3;
+}
+
+/** Archive admits only a complete ready backend, including the two pending-upgrade shapes. */
+export async function observeGitVersionRepositoryForArchive(
+  options: ObservationOptions,
+  execute: Exec,
+  policy: GitDiagnosticPolicy,
+): Promise<GitArchiveObservation> {
+  const observed = await observeRepository(options, execute, policy);
+  const descriptor = observed.descriptor;
+  const complete = descriptor?.schema === 1 && descriptor.backend === 'git' &&
+    (descriptor.storageFormat === 1 || descriptor.storageFormat === 2 || descriptor.storageFormat === 3) &&
+    descriptor.state === 'ready' && typeof descriptor.repositoryId === 'string' &&
+    descriptor.repositoryId.length > 0 && observed.realGitDir !== undefined;
+  const inspection = observed.inspection;
+  const pendingUpgrade = inspection.kind === 'incomplete' && inspection.evidence.length === 1 &&
+    ((descriptor?.storageFormat === 1 && inspection.evidence[0] === 'operation-record-upgrade-required') ||
+      (descriptor?.storageFormat === 2 && inspection.evidence[0] === 'workspace-locator-upgrade-required'));
+  if (complete && observed.realGitDir !== undefined && descriptor !== undefined &&
+    (descriptor.storageFormat === 1 || descriptor.storageFormat === 2 || descriptor.storageFormat === 3) &&
+    ((inspection.kind === 'ready' && descriptor.storageFormat === 3) || pendingUpgrade)) {
+    return { realGitDir: observed.realGitDir, storageFormat: descriptor.storageFormat };
+  }
+  if (inspection.kind === 'absent') throw openFailure('repository_absent', 'version repository is absent');
+  throw openFailure(
+    'repository_incompatible',
+    'version repository is not a complete ready archive shape',
+    undefined,
+    [
+      ...(inspection.kind === 'incompatible' ? [inspection.reason] : []),
+      ...(inspection.kind === 'incomplete' || inspection.kind === 'incompatible' ? inspection.evidence : []),
+    ],
+  );
 }
 
 function openFailure(

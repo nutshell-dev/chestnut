@@ -40,6 +40,7 @@ import { preserveGitDiagnostic, type GitDiagnosticPolicy } from './git-diagnosti
 import { VERSION_GIT_IDENTITY, VERSION_GIT_SYNC_ARGS } from './git-execution-policy.js';
 import {
   VersionStoreError,
+  type ArchiveOptions,
   type CommitFact,
   type EditWorkspace,
   type OperationId,
@@ -50,12 +51,14 @@ import {
   type VersionHistoryEntry,
   type VersionId,
   type VersionStore,
+  type VersionStoreArchive,
   type VersionStoreErrorKind,
   type VersionFailureContext,
   type VersionStoreOptions,
 } from './version-types.js';
-import { openGitVersionRepository } from './repository.js';
+import { observeGitVersionRepositoryForArchive, openGitVersionRepository } from './repository.js';
 import { GitOperationJournal, operationRef } from './operation-journal.js';
+import { scanLegacyOperationRecords } from './legacy-records.js';
 import { guardedRefTransaction, isExactRefLock } from './git-ref-transaction.js';
 import {
   OPERATION_RECORD_MAX_ATTEMPTS,
@@ -101,6 +104,14 @@ interface GitFailure {
 type GitResult =
   | { ok: true; stdout: string; stderr: string }
   | GitFailure;
+
+interface ArchiveState {
+  storageFormat: 1 | 2 | 3;
+  scratchDir: string;
+  scratchFs: FileSystem;
+  originalRepositoryDir?: string;
+  operations: ReadonlyMap<string, OperationRecord>;
+}
 
 type SaveProgress =
   | { kind: 'done'; version: VersionId }
@@ -246,6 +257,7 @@ class GitVersionStore implements VersionStore {
   /** fs.realpath('.git') 解析出的物理 git dir；open() 归属验证后设置 */
   private realGitDir = '';
   private journal!: GitOperationJournal;
+  private archive?: ArchiveState;
 
   constructor(options: VersionStoreOptions, execute: typeof defaultExec) {
     this.repositoryDir = options.repositoryDir;
@@ -262,7 +274,7 @@ class GitVersionStore implements VersionStore {
     detail: unknown,
     write: () => void,
   ): Promise<never> {
-    await emitVersionStoreAuditChecked(this.fs, { event, detail }, error.context, write, error);
+    await emitVersionStoreAuditChecked(this.diagnosticFs(), { event, detail }, error.context, write, error);
     throw error;
   }
 
@@ -275,8 +287,12 @@ class GitVersionStore implements VersionStore {
    *                  调用前必须已确认目标目录自身持有 .git，不会向上发现外来 repo）
    * @param raw true 时 stdout 不 trim（blob 等字节内容读取专用）
    */
+  private diagnosticFs(): FileSystem {
+    return this.archive?.scratchFs ?? this.fs;
+  }
+
   private ownedDiagnostics(): GitDiagnosticPolicy {
-    return { kind: 'owned', fs: this.fs, audit: this.audit };
+    return { kind: 'owned', fs: this.diagnosticFs(), audit: this.audit };
   }
 
   private async gitExec(args: string[], opts: GitOptions): Promise<GitResult> {
@@ -375,6 +391,68 @@ class GitVersionStore implements VersionStore {
     });
   }
 
+  /** Private archive initialization: observation/admission only, never the writable open/upgrade path. */
+  async openArchive(
+    options: ArchiveOptions,
+    opened: { realGitDir: string; storageFormat: 1 | 2 | 3 },
+    scratchFs: FileSystem,
+  ): Promise<void> {
+    const repositoryRoot = path.dirname(opened.realGitDir);
+    const relativeScratch = path.relative(repositoryRoot, options.scratchDir);
+    if (relativeScratch === '' || (relativeScratch !== '..' &&
+      !relativeScratch.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeScratch))) {
+      throw structuredFailure(
+        'invalid_argument',
+        'scratchDir must resolve outside the repository directory',
+        failureContext('validate', notApplied()),
+      );
+    }
+    this.realGitDir = opened.realGitDir;
+    this.archive = {
+      storageFormat: opened.storageFormat,
+      scratchDir: options.scratchDir,
+      scratchFs,
+      originalRepositoryDir: options.originalRepositoryDir,
+      operations: new Map(),
+    };
+    this.journal = new GitOperationJournal({
+      repositoryDir: this.repositoryDir,
+      realGitDir: this.realGitDir,
+      fs: this.fs,
+      audit: this.audit,
+      execute: this.execImpl,
+    });
+    const operations = new Map<string, OperationRecord>();
+    if (opened.storageFormat === 1) {
+      const legacy = await scanLegacyOperationRecords({
+        repositoryDir: this.repositoryDir,
+        realGitDir: this.realGitDir,
+        originalRepositoryDir: options.originalRepositoryDir,
+        fs: this.fs,
+        execute: this.execImpl,
+        diagnostics: this.ownedDiagnostics(),
+      });
+      if (legacy.evidence.length > 0) {
+        throw structuredFailure(
+          'record_corrupt', 'legacy archive operation records are invalid or collide',
+          failureContext('observe', unknownCommit(), undefined, legacy.evidence),
+        );
+      }
+      for (const record of legacy.records) operations.set(record.operationId, record);
+    } else if (opened.storageFormat === 2) {
+      for (const head of await this.journal.readAllForArchive()) {
+        if (operations.has(head.record.operationId)) {
+          throw structuredFailure(
+            'record_corrupt', 'archive operation id collision',
+            failureContext('observe', unknownCommit(), head.record.operationId),
+          );
+        }
+        operations.set(head.record.operationId, head.record);
+      }
+    }
+    this.archive.operations = operations;
+  }
+
   // ========================================================================
   // 版本 / 工作区校验
   // ========================================================================
@@ -415,9 +493,41 @@ class GitVersionStore implements VersionStore {
     return this.realGitDir + path.sep + 'worktrees' + path.sep;
   }
 
+  private mapArchiveAliasPath(value: string): string {
+    const original = this.archive?.originalRepositoryDir;
+    if (original === undefined || !path.isAbsolute(value) || path.normalize(value) !== value) return value;
+    const relative = path.relative(original, value);
+    if (relative === '') return this.repositoryDir;
+    if (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)) {
+      return path.join(this.repositoryDir, relative);
+    }
+    return value;
+  }
+
+  private archiveWorkspaceRecord(record: WorkspaceRecord, context: VersionFailureContext): WorkspaceRecord {
+    const original = this.archive?.originalRepositoryDir;
+    if (original === undefined) return record;
+    const originalAdmin = path.join(original, '.git', 'worktrees');
+    if (!path.isAbsolute(record.gitDir) || path.normalize(record.gitDir) !== record.gitDir ||
+      path.dirname(record.gitDir) !== originalAdmin) {
+      throw structuredFailure(
+        'record_corrupt', 'workspace record does not match the declared original repository alias',
+        withEvidence(context, [
+          `originalRepositoryDir=${original}`, `gitDir=${record.gitDir}`, `expectedParent=${originalAdmin}`,
+        ]),
+      );
+    }
+    return {
+      ...record,
+      path: this.mapArchiveAliasPath(record.path),
+      gitDir: path.join(this.realGitDir, 'worktrees', path.basename(record.gitDir)),
+    };
+  }
+
   private async assertWorkspaceRecord(
-    record: WorkspaceRecord, workspaceId: string, context: VersionFailureContext, action: boolean,
+    input: WorkspaceRecord, workspaceId: string, context: VersionFailureContext, action: boolean,
   ): Promise<WorkspaceRecord> {
+    const record = this.archiveWorkspaceRecord(input, context);
     const adminRoot = path.join(this.realGitDir, 'worktrees');
     if (record.workspaceId !== workspaceId ||
       record.workspaceId !== `ws-${sha256ShortHex(`begin:${record.operationId}`, 24)}` ||
@@ -439,6 +549,7 @@ class GitVersionStore implements VersionStore {
     }
     // Git terminates this path with one LF; trim() would destroy valid path bytes.
     const gitFile = backlink.endsWith('\n') ? backlink.slice(0, -1) : backlink;
+    const mappedGitFile = this.mapArchiveAliasPath(gitFile);
     if (physicalAdmin !== record.gitDir || !path.isAbsolute(gitFile) ||
       path.basename(gitFile) !== '.git' || path.normalize(gitFile) !== gitFile ||
       path.basename(path.dirname(gitFile)) !== workspaceId) {
@@ -447,14 +558,21 @@ class GitVersionStore implements VersionStore {
     }
     // One query proves the actual admin/common dir, physical root, root-relative
     // prefix and detached creation base. Compare the whole frame: paths may contain LF.
-    const observation = await this.git([
+    const aliased = this.archive?.originalRepositoryDir !== undefined;
+    const observation = await this.git(aliased ? [
+      '--git-dir', record.gitDir, '--work-tree', path.dirname(mappedGitFile),
+      'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-toplevel', '--show-prefix',
+      '--verify', 'HEAD^{commit}',
+    ] : [
       '-C', record.path, 'rev-parse', '--path-format=absolute', '--git-dir',
       '--git-common-dir', '--show-toplevel', '--show-prefix', '--verify', 'HEAD^{commit}',
     ], {
       discovery: true, raw: true, failure: context,
       diagnostics: action ? this.ownedDiagnostics() : { kind: 'readonly' },
     });
-    const expected = `${record.gitDir}\n${this.realGitDir}\n${path.dirname(gitFile)}\n\n${record.base}\n`;
+    const expected = aliased
+      ? `${this.realGitDir}\n${path.dirname(mappedGitFile)}\n\n${record.base}\n`
+      : `${record.gitDir}\n${this.realGitDir}\n${path.dirname(mappedGitFile)}\n\n${record.base}\n`;
     if (observation.stdout !== expected) {
       throw structuredFailure('record_corrupt', 'workspace record disagrees with registered worktree',
         withEvidence(context, [`workspaceId=${workspaceId}`, `expected=${expected}`, `observed=${observation.stdout}`]));
@@ -465,9 +583,23 @@ class GitVersionStore implements VersionStore {
   private async loadWorkspaceRecord(
     workspaceId: string, context: VersionFailureContext, action: boolean,
   ): Promise<WorkspaceRecord> {
-    const record = action
-      ? await this.journal.findWorkspaceForAction(workspaceId)
-      : await this.journal.findWorkspace(workspaceId);
+    let record: WorkspaceRecord | null;
+    if (!action && this.archive !== undefined && this.archive.storageFormat !== 3) {
+      const matches = [...this.archive.operations.values()].flatMap(candidate =>
+        candidate.kind === 'begin' && candidate.state === 'ready' && candidate.data.workspaceId === workspaceId
+          ? [candidate.data] : []);
+      if (matches.length > 1) {
+        throw structuredFailure(
+          'record_corrupt', 'multiple archive creation records name the same workspace',
+          withEvidence(context, [`workspaceId=${workspaceId}`]),
+        );
+      }
+      record = matches[0] ?? null;
+    } else {
+      record = action
+        ? await this.journal.findWorkspaceForAction(workspaceId)
+        : await this.journal.findWorkspace(workspaceId);
+    }
     if (record === null) throw structuredFailure('unknown_workspace', `unknown workspace: ${workspaceId}`, context);
     return this.assertWorkspaceRecord(record, workspaceId, context, action);
   }
@@ -2207,10 +2339,18 @@ metadata-sha256: ${record.metadataSha256}
     const sub = (await this.git(['rev-parse', `${v}:${p}`], {
       failure: failureContext('export', notApplied()),
     })).stdout;
-    await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
-    const indexFile = path.join(
-      this.realGitDir, 'version-store', 'index', `export-${sha256ShortHex(`${v}:${p}:${dest}`, 16)}.index`,
-    );
+    let indexFile: string;
+    if (this.archive === undefined) {
+      await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
+      indexFile = path.join(
+        this.realGitDir, 'version-store', 'index', `export-${sha256ShortHex(`${v}:${p}:${dest}`, 16)}.index`,
+      );
+    } else {
+      await this.archive.scratchFs.ensureDir('index');
+      indexFile = path.join(
+        this.archive.scratchDir, 'index', `export-${sha256ShortHex(`${v}:${p}:${dest}`, 16)}.index`,
+      );
+    }
     await this.git(['read-tree', sub], { indexFile, failure: failureContext('export', notApplied()) });
     const checkout = await this.gitExec(['checkout-index', '-f', '-a', `--prefix=${dest}/`], {
       indexFile,
@@ -2232,7 +2372,7 @@ metadata-sha256: ${record.metadataSha256}
         dir: this.repositoryDir, reason: checkout.output, version: v, prefix: p, destination: dest,
       }));
     }
-    await emitVersionStoreAuditChecked(this.fs, {
+    await emitVersionStoreAuditChecked(this.diagnosticFs(), {
       event: 'snapshot_version_exported',
       detail: { dir: this.repositoryDir, version: v, prefix: p, destination: dest },
     }, failureContext('export', notApplied()), () => {
@@ -2273,20 +2413,24 @@ metadata-sha256: ${record.metadataSha256}
   async inspectOperation(operationId: string): Promise<OperationInspection> {
     validateOperationId(operationId);
     const diagnostics = { kind: 'readonly' } as const;
-    const head = await this.journal.readForInspection(operationId);
-    if (head === null) return { kind: 'unknown', operationId };
-    const record = head.record;
+    const useArchiveRecords = this.archive !== undefined && this.archive.storageFormat !== 3;
+    const head = useArchiveRecords ? null : await this.journal.readForInspection(operationId);
+    const record = useArchiveRecords
+      ? this.archive?.operations.get(operationId)
+      : head?.record;
+    if (record === undefined) return { kind: 'unknown', operationId };
     if (record.kind === 'begin') {
       if (record.state === 'planned') {
         throw structuredFailure('observation_failed', 'begin operation is planned but has no ready workspace',
           failureContext('observe', notApplied(), operationId,
-            [`state=planned`, `workspaceId=${record.workspaceId}`, `path=${record.path}`, `revision=${head.revision}`]));
+            [`state=planned`, `workspaceId=${record.workspaceId}`, `path=${record.path}`,
+              ...(head === null ? [] : [`revision=${head.revision}`])]));
       }
-      await this.assertWorkspaceRecord(record.data, record.data.workspaceId,
+      const workspace = await this.assertWorkspaceRecord(record.data, record.data.workspaceId,
         failureContext('observe', unknownCommit(), operationId), false);
       return {
-        kind: 'workspace', operationId, workspaceId: record.data.workspaceId,
-        path: record.data.path, base: asVersionId(record.data.base),
+        kind: 'workspace', operationId, workspaceId: workspace.workspaceId,
+        path: workspace.path, base: asVersionId(workspace.base),
       };
     }
     if (record.kind === 'save') {
@@ -2374,4 +2518,33 @@ export async function createGitVersionStore(
   const store = new GitVersionStore(options, execute);
   await store.open();
   return store;
+}
+
+/** Internal archive seam. The returned facade intentionally has no writable methods at runtime. */
+export async function openGitVersionStoreArchive(
+  options: ArchiveOptions,
+  scratchFs: FileSystem,
+  execute: typeof defaultExec,
+): Promise<VersionStoreArchive> {
+  const opened = await observeGitVersionRepositoryForArchive({
+    repositoryDir: options.repositoryDir,
+    originalRepositoryDir: options.originalRepositoryDir,
+    fs: options.fs,
+  }, execute, { kind: 'audit-only', audit: options.audit });
+  const store = new GitVersionStore({
+    repositoryDir: options.repositoryDir,
+    workspaceParent: options.scratchDir,
+    fs: options.fs,
+    audit: options.audit,
+    openMode: 'existing',
+  }, execute);
+  await store.openArchive(options, opened, scratchFs);
+  return {
+    readPublished: () => store.readPublished(),
+    pathRevision: (version, prefix) => store.pathRevision(version, prefix),
+    listPrefixes: version => store.listPrefixes(version),
+    history: prefix => store.history(prefix),
+    exportVersion: (version, prefix, destination) => store.exportVersion(version, prefix, destination),
+    inspectOperation: operationId => store.inspectOperation(operationId),
+  };
 }
