@@ -1,0 +1,178 @@
+import { createHash } from 'node:crypto';
+import * as fsSync from 'node:fs';
+import * as path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
+import * as processExec from '../../../../src/foundation/process-exec/index.js';
+import { scanLegacyOperationRecords } from '../../../../src/foundation/version-store/legacy-records.js';
+import {
+  VersionStoreError,
+  type RootPublishInput,
+  type VersionId,
+} from '../../../../src/foundation/version-store/index.js';
+import { readOperationFact } from '../operation-test-helper.js';
+import { decodeRefCommands, failOperationRecordExec } from './helpers/fault-injection.js';
+import { createRepositoryFixture, type RepositoryFixture } from './helpers/repository-fixture.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
+import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
+
+const REAL_EXEC = processExec.exec;
+const FILE = 'skills/a/SKILL.md';
+
+async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
+  const unwound: typeof REAL_EXEC = async (file, args, options) => {
+    const spy = vi.mocked(processExec.exec);
+    spy.mockImplementation(REAL_EXEC);
+    try {
+      return await execute(file, args, options);
+    } finally {
+      spy.mockImplementation(unwound);
+    }
+  };
+  return fixture.reopen({ exec: unwound });
+}
+
+function input(operationId: string, candidate: VersionId, expected: VersionId): RootPublishInput {
+  return { operationId, candidate, expected, metadata: `metadata:${operationId}\n原文` };
+}
+
+function isPublishedCas(args: readonly string[], stdin?: string): boolean {
+  return decodeRefCommands(args, stdin).some(command =>
+    command.kind === 'update' && command.ref === 'refs/version/published');
+}
+
+describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+  let fixture: RepositoryFixture;
+
+  beforeEach(async () => {
+    fixture = await createRepositoryFixture({ prefix: 'version-suite-root-observation-' });
+  });
+
+  afterEach(async () => {
+    await fixture.cleanup();
+  });
+
+  it('persists and exposes the root kind, exact input, attempt and verbatim metadata', async () => {
+    const base = fixture.published;
+    const { candidate } = await beginEdit(fixture.store, base, 'root-observe', root => {
+      writeFiles(root, { [FILE]: 'observed root\n' });
+    });
+    const request = input('root-observe-publish', candidate, base);
+
+    const result = await fixture.store.publishRoot(request);
+
+    expect(result).toEqual({ kind: 'published', version: candidate });
+    const head = await readOperationFact(fixture.repositoryDir, request.operationId);
+    expect(head.record).toMatchObject({
+      schema: 2,
+      kind: 'root_publish',
+      operationId: request.operationId,
+      input: {
+        ...request,
+        metadataSha256: createHash('sha256').update(request.metadata).digest('hex'),
+      },
+      data: {
+        schema: 1,
+        kind: 'root_publish',
+        status: 'completed',
+        candidate,
+        expected: base,
+        metadata: request.metadata,
+        attempts: [{ commit: candidate, base }],
+        result,
+      },
+    });
+    expect(await fixture.store.inspectOperation(request.operationId)).toEqual({
+      kind: 'root_publish', operationId: request.operationId, status: 'completed',
+      result, metadata: request.metadata,
+    });
+    await expect(fixture.store.publishRoot({ ...request, metadata: 'drifted metadata' }))
+      .rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(await fixture.store.readPublished()).toBe(candidate);
+    const descriptor = JSON.parse(fsSync.readFileSync(
+      path.join(fixture.repositoryDir, '.version-store-repository.json'), 'utf8',
+    )) as { storageFormat: number };
+    expect(descriptor.storageFormat).toBe(3);
+  });
+
+  it('reports an applied version after receipt failure and recovers without another publication CAS', async () => {
+    const base = fixture.published;
+    const { candidate } = await beginEdit(fixture.store, base, 'root-receipt', root => {
+      writeFiles(root, { [FILE]: 'receipt recovery\n' });
+    });
+    const request = input('root-receipt-publish', candidate, base);
+    const armed = { value: true };
+    let faultHits = 0;
+    const exec = failOperationRecordExec(armed, record => {
+      const match = record.kind === 'root_publish' && record.operationId === request.operationId &&
+        record.data.status === 'completed';
+      if (match) faultHits++;
+      return match;
+    });
+    const interrupted = await reopenWithExec(fixture, exec);
+
+    const error = await interrupted.publishRoot(request).catch((caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(VersionStoreError);
+    expect(error).toMatchObject({
+      kind: 'backend_failure',
+      context: {
+        stage: 'publish_receipt', operationId: request.operationId,
+        commit: { kind: 'applied', version: candidate },
+      },
+    });
+    expect(faultHits).toBe(1);
+    expect(await fixture.store.readPublished()).toBe(candidate);
+    const stalled = await readOperationFact(fixture.repositoryDir, request.operationId);
+    expect(stalled.record.kind === 'root_publish' && stalled.record.data).toMatchObject({
+      status: 'prepared', attempts: [{ commit: candidate, base }],
+    });
+    expect(await fixture.store.inspectOperation(request.operationId)).toEqual({
+      kind: 'root_publish', operationId: request.operationId, status: 'completed',
+      result: { kind: 'published', version: candidate }, metadata: request.metadata,
+    });
+    expect((await readOperationFact(fixture.repositoryDir, request.operationId)).revision).toBe(stalled.revision);
+
+    armed.value = false;
+    let publishedCas = 0;
+    const recovering = await fixture.reopen({ exec: async (file, args, options) => {
+      const stdin = (options as { stdin?: string } | undefined)?.stdin;
+      if (file === 'git' && isPublishedCas(args, stdin)) publishedCas++;
+      return REAL_EXEC(file, args, options);
+    } });
+    vi.restoreAllMocks();
+    await expect(recovering.publishRoot(request)).resolves.toEqual({ kind: 'published', version: candidate });
+    expect(publishedCas).toBe(0);
+    expect(await fixture.store.readPublished()).toBe(candidate);
+    expect((await readOperationFact(fixture.repositoryDir, request.operationId)).record).toMatchObject({
+      kind: 'root_publish', data: { status: 'completed', result: { kind: 'published', version: candidate } },
+    });
+  });
+
+  it('makes the legacy publication reader explicitly reject rather than reinterpret root_publish', async () => {
+    const base = fixture.published;
+    const { candidate } = await beginEdit(fixture.store, base, 'root-legacy-reader', root => {
+      writeFiles(root, { [FILE]: 'new record kind\n' });
+    });
+    const request = input('root-legacy-reader-publish', candidate, base);
+    await fixture.store.publishRoot(request);
+    const head = await readOperationFact(fixture.repositoryDir, request.operationId);
+    if (head.record.kind !== 'root_publish') throw new Error('root_publish fixture was not persisted');
+
+    const legacyHash = createHash('sha256').update(`publish:${request.operationId}`).digest('hex');
+    const legacyPath = path.join('.git', 'version-store', 'publishes', `${legacyHash}.json`);
+    fsSync.mkdirSync(path.dirname(path.join(fixture.repositoryDir, legacyPath)), { recursive: true });
+    fsSync.writeFileSync(path.join(fixture.repositoryDir, legacyPath), JSON.stringify(head.record.data));
+
+    const facts = await scanLegacyOperationRecords({
+      repositoryDir: fixture.repositoryDir,
+      realGitDir: fsSync.realpathSync(path.join(fixture.repositoryDir, '.git')),
+      fs: new NodeFileSystem({ baseDir: fixture.repositoryDir }),
+      execute: REAL_EXEC,
+      diagnostics: { kind: 'readonly' },
+    });
+
+    expect(facts.records.some(record => record.operationId === request.operationId)).toBe(false);
+    expect(facts.evidence).toContain(`invalid-publish-record:${legacyPath.split(path.sep).join('/')}`);
+  });
+});

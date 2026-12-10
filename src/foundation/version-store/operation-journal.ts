@@ -466,7 +466,7 @@ export class GitOperationJournal implements OperationJournal {
             stage: 'save_receipt',
             commit: { kind: 'applied', version: record.data.version as VersionId },
           }
-        : record.kind === 'publish' && record.data.status === 'completed'
+        : (record.kind === 'publish' || record.kind === 'root_publish') && record.data.status === 'completed'
           ? record.data.result?.kind === 'published'
             ? {
                 stage: 'publish_receipt',
@@ -475,8 +475,8 @@ export class GitOperationJournal implements OperationJournal {
             : { stage: 'publish_receipt', commit: { kind: 'not_applied' } }
           : undefined;
     if (fact?.commit.kind === 'applied') {
-      const completedConflict = record.kind === 'publish' && record.data.status === 'completed' &&
-        record.data.result?.kind === 'conflict';
+      const completedConflict = (record.kind === 'publish' || record.kind === 'root_publish') &&
+        record.data.status === 'completed' && record.data.result?.kind === 'conflict';
       if ((recordedFact !== undefined && recordedFact.commit.kind === 'applied' &&
           recordedFact.commit.version !== fact.commit.version) || completedConflict) {
         throw new VersionStoreError(

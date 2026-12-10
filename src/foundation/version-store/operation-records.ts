@@ -68,6 +68,20 @@ export interface PublishRecord {
   result?: PublishRecordResult;
 }
 
+/** Format-2 envelope payload; schema 1 matches the existing publication payload version. */
+export interface RootPublishRecord {
+  schema: 1;
+  kind: 'root_publish';
+  operationId: string;
+  candidate: string;
+  expected: string;
+  metadataSha256: string;
+  metadata?: string;
+  status: 'prepared' | 'completed';
+  attempts: Array<{ commit: string; base: string }>;
+  result?: PublishRecordResult;
+}
+
 export type OperationInput =
   | { kind: 'begin'; operationId: string; base: string }
   | {
@@ -77,6 +91,10 @@ export type OperationInput =
   | {
       kind: 'publish'; operationId: string; candidate: string; prefix: string;
       expectedPathRevision: string | null; metadata: string | null; metadataSha256: string;
+    }
+  | {
+      kind: 'root_publish'; operationId: string; candidate: string; expected: string;
+      metadata: string | null; metadataSha256: string;
     };
 
 export type OperationRecord =
@@ -97,6 +115,10 @@ export type OperationRecord =
   | {
       schema: 2; kind: 'publish'; operationId: string;
       input: Extract<OperationInput, { kind: 'publish' }>; data: PublishRecord;
+    }
+  | {
+      schema: 2; kind: 'root_publish'; operationId: string;
+      input: Extract<OperationInput, { kind: 'root_publish' }>; data: RootPublishRecord;
     };
 
 export interface OperationHead<T = OperationRecord> {
@@ -134,7 +156,7 @@ function validOperationId(value: unknown): value is string {
 
 function validInputIdentity(value: unknown): value is { kind: string; operationId: string } {
   return isObject(value) && validOperationId(value.operationId) &&
-    (value.kind === 'begin' || value.kind === 'save' || value.kind === 'publish');
+    (value.kind === 'begin' || value.kind === 'save' || value.kind === 'publish' || value.kind === 'root_publish');
 }
 
 export function validateOperationIdentity(operationId: string): void {
@@ -164,12 +186,21 @@ function validateInput(input: unknown, kind: OperationRecord['kind'], operationI
     }
     return;
   }
-  const value = input as Extract<OperationInput, { kind: 'publish' }>;
-  if (!SHA1_RE.test(value.candidate) || typeof value.prefix !== 'string' || value.prefix.length === 0 ||
-    (value.expectedPathRevision !== null && !SHA1_RE.test(value.expectedPathRevision)) ||
+  if (kind === 'publish') {
+    const value = input as Extract<OperationInput, { kind: 'publish' }>;
+    if (!SHA1_RE.test(value.candidate) || typeof value.prefix !== 'string' || value.prefix.length === 0 ||
+      (value.expectedPathRevision !== null && !SHA1_RE.test(value.expectedPathRevision)) ||
+      !SHA256_RE.test(value.metadataSha256) ||
+      (value.metadata !== null && (typeof value.metadata !== 'string' || sha256Hex(value.metadata) !== value.metadataSha256))) {
+      throw failure('publish input is invalid', operationId);
+    }
+    return;
+  }
+  const value = input as Extract<OperationInput, { kind: 'root_publish' }>;
+  if (!SHA1_RE.test(value.candidate) || !SHA1_RE.test(value.expected) ||
     !SHA256_RE.test(value.metadataSha256) ||
     (value.metadata !== null && (typeof value.metadata !== 'string' || sha256Hex(value.metadata) !== value.metadataSha256))) {
-    throw failure('publish input is invalid', operationId);
+    throw failure('root publish input is invalid', operationId);
   }
 }
 
@@ -270,11 +301,45 @@ function validatePublish(data: unknown, operationId: string, input: Extract<Oper
   }
 }
 
+function validateRootPublish(
+  data: unknown, operationId: string, input: Extract<OperationInput, { kind: 'root_publish' }>,
+): void {
+  if (!isObject(data) || data.schema !== 1 || data.kind !== 'root_publish' || data.operationId !== operationId ||
+    data.candidate !== input.candidate || data.expected !== input.expected ||
+    data.metadataSha256 !== input.metadataSha256 ||
+    (data.status !== 'prepared' && data.status !== 'completed') || !Array.isArray(data.attempts) ||
+    (data.metadata !== undefined && data.metadata !== input.metadata)) {
+    throw failure('root publish operation data is invalid', operationId);
+  }
+  if (data.attempts.length > 1) throw failure('root publish has multiple attempts', operationId);
+  for (const attempt of data.attempts) {
+    if (!isObject(attempt) || !SHA1_RE.test(attempt.commit as string) || !SHA1_RE.test(attempt.base as string) ||
+      attempt.commit !== data.candidate || attempt.base !== data.expected) {
+      throw failure('root publish operation attempt is invalid', operationId);
+    }
+  }
+  if (data.status === 'prepared') {
+    if (data.result !== undefined) throw failure('prepared root publish has a result', operationId);
+    return;
+  }
+  const result = data.result;
+  if (!isObject(result)) throw failure('completed root publish has no result', operationId);
+  if (result.kind === 'published') {
+    if (!SHA1_RE.test(result.version as string)) throw failure('published root result is invalid', operationId);
+  } else if (result.kind === 'conflict') {
+    if (!SHA1_RE.test(result.current as string) || !SHA1_RE.test(result.retainedCandidate as string)) {
+      throw failure('root publish conflict result is invalid', operationId);
+    }
+  } else {
+    throw failure('root publish result kind is invalid', operationId);
+  }
+}
+
 /** Full structural and identity validation; never use an unchecked cast at a journal boundary. */
 export function assertOperationRecord(raw: unknown, expectedOperationId?: string): OperationRecord {
   if (!isObject(raw) || raw.schema !== 2 || !validOperationId(raw.operationId) ||
     (expectedOperationId !== undefined && raw.operationId !== expectedOperationId) ||
-    (raw.kind !== 'begin' && raw.kind !== 'save' && raw.kind !== 'publish')) {
+    (raw.kind !== 'begin' && raw.kind !== 'save' && raw.kind !== 'publish' && raw.kind !== 'root_publish')) {
     throw failure('operation record envelope is invalid', expectedOperationId);
   }
   const operationId = raw.operationId;
@@ -298,9 +363,12 @@ export function assertOperationRecord(raw: unknown, expectedOperationId?: string
   } else if (raw.kind === 'save') {
     if (raw.state !== undefined) throw failure('save operation has an unexpected state', operationId);
     validateSave(raw.data, operationId, raw.input as Extract<OperationInput, { kind: 'save' }>);
-  } else {
+  } else if (raw.kind === 'publish') {
     if (raw.state !== undefined) throw failure('publish operation has an unexpected state', operationId);
     validatePublish(raw.data, operationId, raw.input as Extract<OperationInput, { kind: 'publish' }>);
+  } else {
+    if (raw.state !== undefined) throw failure('root publish operation has an unexpected state', operationId);
+    validateRootPublish(raw.data, operationId, raw.input as Extract<OperationInput, { kind: 'root_publish' }>);
   }
   return raw as OperationRecord;
 }
@@ -316,6 +384,11 @@ export function operationInputsMatch(persisted: OperationInput, incoming: Operat
   if (persisted.kind === 'publish' && incoming.kind === 'publish') {
     return persisted.candidate === incoming.candidate && persisted.prefix === incoming.prefix &&
       persisted.expectedPathRevision === incoming.expectedPathRevision &&
+      persisted.metadataSha256 === incoming.metadataSha256 &&
+      (persisted.metadata === null || persisted.metadata === incoming.metadata);
+  }
+  if (persisted.kind === 'root_publish' && incoming.kind === 'root_publish') {
+    return persisted.candidate === incoming.candidate && persisted.expected === incoming.expected &&
       persisted.metadataSha256 === incoming.metadataSha256 &&
       (persisted.metadata === null || persisted.metadata === incoming.metadata);
   }
@@ -345,9 +418,15 @@ export function retainedContentVersions(record: OperationRecord): string[] {
     for (const value of [record.data.baseTip, record.data.candidate, record.data.version]) {
       if (value !== undefined) versions.push(value);
     }
-  } else {
+  } else if (record.kind === 'publish') {
     versions.push(record.input.candidate);
     if (record.input.expectedPathRevision !== null) versions.push(record.input.expectedPathRevision);
+    for (const attempt of record.data.attempts) versions.push(attempt.base, attempt.commit);
+    const result = record.data.result;
+    if (result?.kind === 'published') versions.push(result.version);
+    if (result?.kind === 'conflict') versions.push(result.current, result.retainedCandidate);
+  } else {
+    versions.push(record.input.candidate, record.input.expected);
     for (const attempt of record.data.attempts) versions.push(attempt.base, attempt.commit);
     const result = record.data.result;
     if (result?.kind === 'published') versions.push(result.version);

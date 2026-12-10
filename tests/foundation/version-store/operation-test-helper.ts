@@ -216,6 +216,9 @@ export function convertOperationsToLegacyFixture(
       }
       continue;
     }
+    if (record.kind === 'root_publish') {
+      throw new Error('legacy fixture cannot represent root_publish records');
+    }
     const data: PublishRecord = { ...record.data };
     if (options.publishWithoutMetadata) delete data.metadata;
     if (options.publishMetadata !== undefined) {
