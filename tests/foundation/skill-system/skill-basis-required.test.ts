@@ -59,6 +59,7 @@ describe.skipIf(!gitAvailable)('SkillVersions 依据准入与补依据重提（P
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory,
       audit: makeAudit().audit,
     });

@@ -63,6 +63,7 @@ describe.skipIf(!gitAvailable)('SkillVersions 多实例索引一致性（Phase 1
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory: opts?.fsFactory ?? fsFactory,
       audit: makeAudit().audit,
     });

@@ -150,6 +150,8 @@ export interface SkillVersionsOptions {
   workspaceParent: string;
   /** 服务状态目录绝对路径（clawspace 内隐藏目录） */
   stateDir: string;
+  /** 新协议状态根绝对路径 */
+  routingDir: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
 }
@@ -207,8 +209,9 @@ export class SkillVersionService implements SkillVersions {
   ) {}
 
   static async create(opts: SkillVersionsOptions): Promise<SkillVersionService> {
-    if (!path.isAbsolute(opts.repositoryDir) || !path.isAbsolute(opts.workspaceParent) || !path.isAbsolute(opts.stateDir)) {
-      throw new SkillVersionError('invalid_argument', 'repositoryDir/workspaceParent/stateDir must be absolute paths');
+    if (!path.isAbsolute(opts.repositoryDir) || !path.isAbsolute(opts.workspaceParent)
+        || !path.isAbsolute(opts.stateDir) || !path.isAbsolute(opts.routingDir)) {
+      throw new SkillVersionError('invalid_argument', 'repositoryDir/workspaceParent/stateDir/routingDir must be absolute paths');
     }
     const stateFs = opts.fsFactory(opts.stateDir);
     await stateFs.ensureDir(IMPORTS_DIR);
@@ -218,7 +221,7 @@ export class SkillVersionService implements SkillVersions {
     await stateFs.ensureDir(TRASH_DIR);
 
     const versionRefs = createSkillVersionRefStore({
-      stateDir: opts.stateDir,
+      routingDir: opts.routingDir,
       legacyRepositoryDir: opts.repositoryDir,
       fsFactory: opts.fsFactory,
       audit: opts.audit,
@@ -298,7 +301,7 @@ export class SkillVersionService implements SkillVersions {
 
   private fixedDeps(): FixedReadDependencies {
     return {
-      stateDir: this.opts.stateDir,
+      routingDir: this.opts.routingDir,
       workspaceParent: this.opts.workspaceParent,
       fsFactory: this.opts.fsFactory,
       audit: this.opts.audit,

@@ -144,6 +144,7 @@ describe('SkillVersions 不透明版本边界（Phase 2319 Step C1）', () => {
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory: baseDir => new NodeFileSystem({ baseDir }),
       audit: makeAudit().audit,
     });

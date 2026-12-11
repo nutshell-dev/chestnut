@@ -18,12 +18,12 @@ import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 let tempDir: string;
-let stateDir: string;
+let routingDir: string;
 let auditSink: ReturnType<typeof makeAudit>;
 
 beforeEach(async () => {
   tempDir = await createTrackedTempDir('skill-domain-registry-');
-  stateDir = path.join(tempDir, 'state');
+  routingDir = path.join(tempDir, 'state');
   auditSink = makeAudit();
 });
 
@@ -33,7 +33,7 @@ afterEach(async () => {
 
 function makeRegistry(): SkillDomainRegistry {
   return createSkillDomainRegistry({
-    stateDir,
+    routingDir,
     fsFactory: baseDir => new NodeFileSystem({ baseDir }),
     audit: auditSink.audit,
   });
@@ -46,7 +46,7 @@ async function initialized(): Promise<SkillDomainRegistry> {
 }
 
 function registryPath(): string {
-  return path.join(stateDir, SKILL_DOMAIN_REGISTRY_FILE);
+  return path.join(routingDir, SKILL_DOMAIN_REGISTRY_FILE);
 }
 
 function readRaw(): string {
@@ -81,7 +81,7 @@ describe('SkillSystem domain registry（Phase 2336 Step C）', () => {
     const replay = await makeRegistry().initialize();
     expect(replay.poolId).toBe(first.poolId);
     expect(readRaw()).toBe(raw);
-    expect(fs.readdirSync(stateDir).sort()).toEqual([
+    expect(fs.readdirSync(routingDir).sort()).toEqual([
       SKILL_DOMAIN_REGISTRY_FILE,
       'state-lock-observations',
     ]);
@@ -212,7 +212,7 @@ describe('SkillSystem domain registry（Phase 2336 Step C）', () => {
     ['损坏 JSON', '{not-json'],
     ['未知 schema', JSON.stringify({ schema: 99, poolId: 'pool-old', epoch: 7, members: [] })],
   ])('%s显式失败且 initialize/更新均不改写原件', async (_label, raw) => {
-    fs.mkdirSync(stateDir, { recursive: true });
+    fs.mkdirSync(routingDir, { recursive: true });
     fs.writeFileSync(registryPath(), raw);
     const registry = makeRegistry();
 

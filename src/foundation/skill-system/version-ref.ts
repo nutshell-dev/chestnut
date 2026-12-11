@@ -76,7 +76,7 @@ interface OpaqueTokenPayload {
 }
 
 export interface SkillVersionRefStoreOptions {
-  stateDir: string;
+  routingDir: string;
   legacyRepositoryDir: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
@@ -213,9 +213,9 @@ export function isOpaqueSkillVersionToken(reference: string): boolean {
  * 从本模块装配。相同输入重放幂等，任何漂移/错绑均拒绝而不覆盖旧事实。
  */
 export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
-  const stateFs = opts.fsFactory(opts.stateDir);
+  const stateFs = opts.fsFactory(opts.routingDir);
   const domains = createSkillDomainRegistry({
-    stateDir: opts.stateDir,
+    routingDir: opts.routingDir,
     fsFactory: opts.fsFactory,
     audit: opts.audit,
   });

@@ -66,6 +66,7 @@ describe.skipIf(!gitAvailable)('dispatch-skill list（phase 1929 Step C）', () 
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });

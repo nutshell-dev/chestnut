@@ -121,6 +121,7 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });

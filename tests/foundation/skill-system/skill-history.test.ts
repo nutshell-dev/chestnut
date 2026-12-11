@@ -59,6 +59,7 @@ describe.skipIf(!gitAvailable)('SkillVersions 技能版本提交历史（Phase 1
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory,
       audit: makeAudit().audit,
     });

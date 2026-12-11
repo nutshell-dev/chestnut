@@ -41,6 +41,7 @@ describe.skipIf(!gitAvailable)('SkillSystem 最终发布恢复（Phase 2319 Step
   async function makeService(customFsFactory?: (baseDir: string) => FileSystem): Promise<SkillVersions> {
     const options: SkillVersionsOptions = {
       repositoryDir: repositoryDir(), workspaceParent: workspaceParent(), stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory: customFsFactory ?? fsFactory, audit: makeAudit().audit,
     };
     return createSkillVersions(options);

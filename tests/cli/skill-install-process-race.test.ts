@@ -220,6 +220,7 @@ async function poolVersions(): Promise<SkillVersions> {
     repositoryDir: path.join(clawspace, 'dispatch-skills'),
     workspaceParent: path.join(clawspace, '.dispatch-workspaces'),
     stateDir: path.join(clawspace, '.dispatch-version-state'),
+    routingDir: path.join(clawspace, '.dispatch-pool-routing'),
     fsFactory: plainDeps.fsFactory,
     audit: makeAudit().audit,
   });

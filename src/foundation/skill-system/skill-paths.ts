@@ -76,6 +76,9 @@ export const DISPATCH_WORKSPACES_DIR_NAME = '.dispatch-workspaces' as const;
  */
 export const DISPATCH_VERSION_STATE_DIR_NAME = '.dispatch-version-state' as const;
 
+/** 新协议（registry/PoolView/迁移记录/固定读取临时目录/自身状态锁）的独立状态根，旧进程不读写。 */
+export const DISPATCH_POOL_ROUTING_DIR_NAME = '.dispatch-pool-routing' as const;
+
 /** domain registry 持久登记文件名（Phase 2336 Step C）；不创建物理域、不改变路由。 */
 export const SKILL_DOMAIN_REGISTRY_FILE = 'domains.json' as const;
 

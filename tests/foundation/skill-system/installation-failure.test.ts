@@ -61,6 +61,7 @@ describe('phase 2304 Step D: installation failure facts', () => {
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -510,6 +511,7 @@ describe('phase 2304 Step D: installation failure facts', () => {
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -566,6 +568,7 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -593,6 +596,7 @@ describe('phase 2304 Step K: takeover retains the original operation facts', () 
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });

@@ -48,12 +48,14 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
   let repositoryDir: string;
   let workspaceParent: string;
   let stateDir: string;
+  let routingDir: string;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('skill-domain-read-');
     repositoryDir = path.join(tempDir, 'pool');
     workspaceParent = path.join(tempDir, 'workspaces');
     stateDir = path.join(tempDir, 'state');
+    routingDir = path.join(tempDir, '.dispatch-pool-routing');
     fs.mkdirSync(path.join(repositoryDir, 'alpha'), { recursive: true });
     fs.writeFileSync(path.join(repositoryDir, 'alpha', 'SKILL.md'), SKILL_MD('# legacy published\n'));
   });
@@ -67,6 +69,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
       repositoryDir: repo,
       workspaceParent,
       stateDir,
+      routingDir,
       fsFactory,
       audit: audit(),
     });
@@ -74,7 +77,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
 
   function refs() {
     return createSkillVersionRefStore({
-      stateDir,
+      routingDir,
       legacyRepositoryDir: repositoryDir,
       fsFactory,
       audit: audit(),
@@ -82,7 +85,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
   }
 
   function domains() {
-    return createSkillDomainRegistry({ stateDir, fsFactory, audit: audit() });
+    return createSkillDomainRegistry({ routingDir, fsFactory, audit: audit() });
   }
 
   async function makeDomain(name: string, body: string): Promise<{
@@ -136,8 +139,8 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
       name: 'alpha', version: selected.sourceVersion, destination,
     });
     expect(fs.readFileSync(path.join(destination, 'SKILL.md'), 'utf8')).toBe(SKILL_MD('# legacy published\n'));
-    expect(fs.readdirSync(path.join(stateDir, 'tmp')).filter(name => name.startsWith('fixed-read-'))).toEqual([]);
-    expect(fs.existsSync(path.join(stateDir, 'version-refs.json'))).toBe(false);
+    expect(fs.readdirSync(path.join(routingDir, 'tmp')).filter(name => name.startsWith('fixed-read-'))).toEqual([]);
+    expect(fs.existsSync(path.join(routingDir, 'version-refs.json'))).toBe(false);
   });
 
   it('archive 的 read/load/history/export 全走只读入口且源库 treeFact 不变', async () => {
@@ -229,11 +232,11 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
       name: 'other', version: published.sourceVersion, destination: path.join(tempDir, 'wrong-name'),
     })).rejects.toMatchObject({ kind: 'invalid_argument' });
     await expect(makeDomain('unbound', '# unbound\n').then(async unbound => {
-      const record = JSON.parse(fs.readFileSync(path.join(stateDir, 'version-refs.json'), 'utf8')) as {
+      const record = JSON.parse(fs.readFileSync(path.join(routingDir, 'version-refs.json'), 'utf8')) as {
         bindings: unknown[];
       };
       record.bindings = [];
-      fs.writeFileSync(path.join(stateDir, 'version-refs.json'), JSON.stringify(record));
+      fs.writeFileSync(path.join(routingDir, 'version-refs.json'), JSON.stringify(record));
       return service.exportSkillVersion({
         name: 'alpha', version: unbound.version as string, destination: path.join(tempDir, 'unbound'),
       });
@@ -275,11 +278,11 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step D fixed/domain/arc
 
 describe('fixed-read failure causes', () => {
   let tempDir: string;
-  let stateDir: string;
+  let routingDir: string;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('fixed-read-failure-');
-    stateDir = path.join(tempDir, 'state');
+    routingDir = path.join(tempDir, 'routing');
   });
 
   afterEach(async () => {
@@ -297,7 +300,7 @@ describe('fixed-read failure causes', () => {
 
   function deps(store: VersionStore, customFsFactory?: (baseDir: string) => FileSystem): FixedReadDependencies {
     return {
-      stateDir,
+      routingDir,
       workspaceParent: path.join(tempDir, 'workspaces'),
       fsFactory: customFsFactory ?? fsFactory,
       audit: audit(),
@@ -332,7 +335,7 @@ describe('fixed-read failure causes', () => {
       const backend = fsFactory(baseDir);
       return new Proxy(backend, {
         get(target, key) {
-          if (key === 'removeDir' && baseDir === stateDir) {
+          if (key === 'removeDir' && baseDir === routingDir) {
             return async (rel: string) => {
               if (rel.startsWith('tmp/fixed-read-')) throw cleanupFailure;
               return target.removeDir(rel);
@@ -361,7 +364,7 @@ describe('fixed-read failure causes', () => {
       const backend = fsFactory(baseDir);
       return new Proxy(backend, {
         get(target, key) {
-          if (key === 'removeDir' && baseDir === stateDir) return async () => { throw cleanupFailure; };
+          if (key === 'removeDir' && baseDir === routingDir) return async () => { throw cleanupFailure; };
           const value = Reflect.get(target, key);
           return typeof value === 'function' ? value.bind(target) : value;
         },

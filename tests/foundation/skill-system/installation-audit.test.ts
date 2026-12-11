@@ -117,6 +117,7 @@ describe('phase 2304 Step F: installation owner audit', () => {
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -177,6 +178,7 @@ describe('phase 2304 Step F: installation owner audit', () => {
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -327,6 +329,7 @@ describe('phase 2304 Step F: installation owner audit', () => {
       repositoryDir: paths().poolDir,
       workspaceParent: path.join(paths().clawspace, '.dispatch-workspaces'),
       stateDir: path.join(paths().clawspace, '.dispatch-version-state'),
+      routingDir: path.join(paths().clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -417,6 +420,7 @@ describe('phase 2304 Step I: completion audit failure preserves operation facts'
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -435,6 +439,7 @@ describe('phase 2304 Step I: completion audit failure preserves operation facts'
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -517,6 +522,7 @@ describe('phase 2304 Step I: completion audit failure preserves operation facts'
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });

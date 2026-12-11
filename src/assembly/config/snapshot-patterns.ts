@@ -31,6 +31,7 @@ import { TASKS_SYNC_DIR } from '../../foundation/claw-identity/index.js';
 import { DISPATCH_SKILLS_PATH } from '../../core/evolution-system/index.js';
 import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';
 import {
+  DISPATCH_POOL_ROUTING_DIR_NAME,
   DISPATCH_WORKSPACES_DIR_NAME,
   DISPATCH_VERSION_STATE_DIR_NAME,
 } from '../../foundation/skill-system/index.js';
@@ -48,4 +49,5 @@ export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   ...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),
   `clawspace/${DISPATCH_WORKSPACES_DIR_NAME}/`,
   `clawspace/${DISPATCH_VERSION_STATE_DIR_NAME}/`,
+  `clawspace/${DISPATCH_POOL_ROUTING_DIR_NAME}/`,
 ];

@@ -74,6 +74,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory,
       audit: makeAudit().audit,
     });
@@ -367,6 +368,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory,
       audit,
     });

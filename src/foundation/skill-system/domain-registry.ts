@@ -58,7 +58,7 @@ const MEMBER_STATES: readonly MemberState[] = ['preparing', 'active', 'retired']
 const ACTIONS: readonly DomainRegistryAction[] = ['prepare', 'activate', 'retire', 'advance_view'];
 
 export interface SkillDomainRegistryOptions {
-  stateDir: string;
+  routingDir: string;
   fsFactory: (baseDir: string) => FileSystem;
   audit: AuditLog;
 }
@@ -491,7 +491,7 @@ function appendOperation(
 }
 
 export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): SkillDomainRegistry {
-  const stateFs = opts.fsFactory(opts.stateDir);
+  const stateFs = opts.fsFactory(opts.routingDir);
 
   async function initialize(): Promise<DomainRegistryRecord> {
     const result = await withFailureAudit(opts.audit, 'initialize', {}, async () => {

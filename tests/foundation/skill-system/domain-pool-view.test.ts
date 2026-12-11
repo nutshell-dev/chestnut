@@ -52,6 +52,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
   let repositoryDir: string;
   let workspaceParent: string;
   let stateDir: string;
+  let routingDir: string;
   let sequence: number;
 
   beforeEach(async () => {
@@ -59,6 +60,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
     repositoryDir = path.join(tempDir, 'pool');
     workspaceParent = path.join(tempDir, 'workspaces');
     stateDir = path.join(tempDir, 'state');
+    routingDir = path.join(tempDir, '.dispatch-pool-routing');
     sequence = 0;
   });
 
@@ -67,12 +69,12 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
   });
 
   function domains(): SkillDomainRegistry {
-    return createSkillDomainRegistry({ stateDir, fsFactory, audit: audit() });
+    return createSkillDomainRegistry({ routingDir, fsFactory, audit: audit() });
   }
 
   function refs() {
     return createSkillVersionRefStore({
-      stateDir,
+      routingDir,
       legacyRepositoryDir: repositoryDir,
       fsFactory,
       audit: audit(),
@@ -84,6 +86,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       repositoryDir,
       workspaceParent,
       stateDir,
+      routingDir,
       fsFactory: customFsFactory,
       audit: audit(),
     });
@@ -304,9 +307,9 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       versions: [{ skillId: alpha.skillId, version: 'alpha-v1' as VersionId }],
     };
     const first = await registry.advanceView(input);
-    const rawAfterFirst = fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8');
+    const rawAfterFirst = fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8');
     expect(await registry.advanceView(input)).toEqual(first);
-    expect(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')).toBe(rawAfterFirst);
+    expect(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')).toBe(rawAfterFirst);
     await expect(registry.advanceView({
       ...input,
       versions: [{ skillId: alpha.skillId, version: 'alpha-drift' as VersionId }],
@@ -316,7 +319,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       expectedEpoch: 2,
       versions: [{ skillId: alpha.skillId, version: 'alpha-v1' as VersionId }],
     })).rejects.toMatchObject({ kind: 'epoch_conflict' });
-    expect(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')).toBe(rawAfterFirst);
+    expect(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')).toBe(rawAfterFirst);
 
     const next = await registry.advanceView({
       requestId: 'atomic-retire-activate',
@@ -336,23 +339,23 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       domainId: beta.domainId,
       version: 'beta-v1',
     }]);
-    const operations = (JSON.parse(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')) as {
+    const operations = (JSON.parse(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')) as {
       operations: Array<{ action: string; fromEpoch: number; toEpoch: number }>;
     }).operations;
     expect(operations.at(-1)).toMatchObject({ action: 'advance_view', fromEpoch: 3, toEpoch: 4 });
 
-    const rawBeforeLegacyRetire = fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8');
+    const rawBeforeLegacyRetire = fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8');
     await expect(registry.retireMember({
       skillId: beta.skillId, requestId: 'legacy-retire', expectedEpoch: 4,
     })).rejects.toMatchObject({ kind: 'invalid_transition' });
-    expect(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')).toBe(rawBeforeLegacyRetire);
+    expect(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')).toBe(rawBeforeLegacyRetire);
 
     const gamma = await registry.prepareMember({ name: 'gamma', requestId: 'prepare-gamma', expectedEpoch: 4 });
-    const rawBeforeLegacyActivate = fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8');
+    const rawBeforeLegacyActivate = fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8');
     await expect(registry.activateMember({
       skillId: gamma.skillId, requestId: 'legacy-activate', expectedEpoch: 5,
     })).rejects.toMatchObject({ kind: 'invalid_transition' });
-    expect(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')).toBe(rawBeforeLegacyActivate);
+    expect(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')).toBe(rawBeforeLegacyActivate);
     expect(await registry.captureView()).toEqual(next);
     expect((await registry.snapshot()).members.find(member => member.skillId === gamma.skillId))
       .toMatchObject({ state: 'preparing' });
@@ -421,7 +424,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
 
   domainIt('并发 advance 不丢更新，审计携带 viewId 与新旧 epoch', async () => {
     const auditSink = makeAudit();
-    const makeRegistry = () => createSkillDomainRegistry({ stateDir, fsFactory, audit: auditSink.audit });
+    const makeRegistry = () => createSkillDomainRegistry({ routingDir, fsFactory, audit: auditSink.audit });
     const registry = makeRegistry();
     await registry.initialize();
     const alpha = await registry.prepareMember({ name: 'alpha', requestId: 'prepare', expectedEpoch: 0 });
@@ -448,7 +451,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
     expect(record.epoch).toBe(3);
     expect(record.currentView?.epoch).toBe(3);
     expect(['v2', 'v3']).toContain(record.currentView?.members[0].version);
-    const stored = JSON.parse(fs.readFileSync(path.join(stateDir, 'domains.json'), 'utf8')) as {
+    const stored = JSON.parse(fs.readFileSync(path.join(routingDir, 'domains.json'), 'utf8')) as {
       operations: unknown[];
     };
     expect(stored.operations).toHaveLength(3);
@@ -470,7 +473,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
         activate: [alpha.skillId],
         versions: [{ skillId: alpha.skillId, version: 'v1' as VersionId }],
       });
-      const registryFile = path.join(stateDir, 'domains.json');
+      const registryFile = path.join(routingDir, 'domains.json');
       const stored = JSON.parse(fs.readFileSync(registryFile, 'utf8')) as {
         currentView: PoolView;
       };
@@ -521,7 +524,7 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
   domainIt('登记损坏仍以 DomainRegistryError fail-closed，不伪造 PoolView', async () => {
     const registry = domains();
     await registry.initialize();
-    fs.writeFileSync(path.join(stateDir, 'domains.json'), '{broken');
+    fs.writeFileSync(path.join(routingDir, 'domains.json'), '{broken');
     await expect(registry.captureView()).rejects.toBeInstanceOf(DomainRegistryError);
   });
 });

@@ -78,6 +78,7 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：崩溃恢复（phase 
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory: opts?.fsFactory ?? fsFactory,
       audit: opts?.audit ?? makeAudit().audit,
     });

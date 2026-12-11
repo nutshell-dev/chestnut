@@ -28,6 +28,7 @@ const service = (): ReturnType<typeof createSkillVersions> => createSkillVersion
   repositoryDir: repo(),
   workspaceParent: path.join(root, '.chestnut/motion/clawspace/.dispatch-workspaces'),
   stateDir: state(),
+  routingDir: path.join(path.dirname(state()), '.dispatch-pool-routing'),
   fsFactory: disk,
   audit: makeAudit().audit,
 });

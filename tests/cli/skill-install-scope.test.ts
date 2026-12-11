@@ -90,6 +90,7 @@ describe.skipIf(!gitAvailable)('skill install 来源/目标对齐（phase 1929 S
       repositoryDir: path.join(clawspace, 'dispatch-skills'),
       workspaceParent: path.join(clawspace, '.dispatch-workspaces'),
       stateDir: path.join(clawspace, '.dispatch-version-state'),
+      routingDir: path.join(clawspace, '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
