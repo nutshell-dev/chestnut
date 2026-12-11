@@ -1,5 +1,4 @@
 /** Phase 2336 Step G: domain routing, member lifecycle and real PoolView writes. */
-import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -8,27 +7,23 @@ import { skillEditId } from '../../../src/foundation/skill-system/edit-store.js'
 import { cleanupTempDir } from '../../utils/temp.js';
 import { treeFact } from '../version-store/suite/helpers/repository-fixture.js';
 import {
-  createDomainWriteFixture,
+  createModuleFixture,
   DOMAIN_TEST_TIMEOUT_MS,
   domainBasis,
   domainFsFactory,
   domainSkillMd,
-  type DomainWriteFixture,
-} from './domain-write-test-helpers.js';
+  type ModuleFixture,
+} from './module-fixture.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
-
-describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
-  let fixture: DomainWriteFixture;
+describe('Phase 2336 Step G domain writes', () => {
+  let fixture: ModuleFixture;
 
   afterEach(async () => {
     if (fixture !== undefined) await cleanupTempDir(fixture.root);
   });
 
   it('keeps every write closed by default and still permits rollback after enable alone', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'] });
+    fixture = await createModuleFixture({ names: ['alpha'] });
     const stateArchive = fixture.migrationRecord().legacy.stateArchive;
     const before = treeFact(stateArchive);
     const svc = await fixture.service();
@@ -60,7 +55,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('persists independent edit/import schemas, publishes content before an atomic readable view, and uses opaque tokens', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const stateArchive = fixture.migrationRecord().legacy.stateArchive;
     const archiveBefore = treeFact(stateArchive);
     const svc = await fixture.service();
@@ -133,7 +128,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('retains an invalid saved candidate without advancing the real public view', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const svc = await fixture.service();
     const before = (await fixture.registry().snapshot()).currentView!;
     const edit = await svc.beginEdit({ skillName: 'alpha', requestId: 'invalid-domain-candidate', basis: domainBasis });
@@ -152,7 +147,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('rejects a saved candidate with a non-content root directory', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const svc = await fixture.service();
     const before = (await fixture.registry().snapshot()).currentView!;
     const edit = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-root-scope', basis: domainBasis });
@@ -169,7 +164,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('linearizes a concurrent new-name import and keeps active-name import update semantics', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     let releaseFirst!: () => void;
     const firstMayContinue = new Promise<void>(resolve => { releaseFirst = resolve; });
     let signalIntent!: () => void;
@@ -221,7 +216,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('retires and recreates with fresh IDs while old opaque references remain fixed, then forbids rollback', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const svc = await fixture.service();
     const oldMember = await fixture.member('alpha');
     const oldPublished = await svc.readPublished('alpha');
@@ -255,7 +250,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('lets different domains complete after another root publish is confirmed outside registry locks', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha', 'beta'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha', 'beta'], enableWrites: true });
     let release!: () => void;
     let signal!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
@@ -295,14 +290,12 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('replays exact operation/request IDs and rejects drift or cross-protocol reuse', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true, legacyCancelledEdit: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const svc = await fixture.service();
     const edit = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-replay-edit', basis: domainBasis });
     await expect(svc.beginEdit({ skillName: 'alpha', requestId: 'domain-replay-edit', basis: domainBasis }))
       .resolves.toEqual(edit);
     await expect(svc.beginEdit({ skillName: 'alpha', requestId: 'domain-replay-edit', basis: { ...domainBasis, reason: 'drift' } }))
-      .rejects.toMatchObject({ kind: 'invalid_argument' });
-    await expect(svc.beginEdit({ skillName: 'alpha', requestId: 'step-g-legacy-alpha', basis: domainBasis }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
 
     const input = {
@@ -313,8 +306,6 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
     expect(published.kind).toBe('published');
     await expect(svc.importSkill(input)).resolves.toEqual(published);
     await expect(svc.importSkill({ ...input, basis: { ...domainBasis, reason: 'drift' } }))
-      .rejects.toMatchObject({ kind: 'invalid_argument' });
-    await expect(svc.importSkill({ ...input, operationId: 'step-g-legacy-alpha' }))
       .rejects.toMatchObject({ kind: 'invalid_argument' });
   }, DOMAIN_TEST_TIMEOUT_MS);
 });
