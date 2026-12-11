@@ -88,3 +88,33 @@ export type {
   DomainRegistryErrorKind,
   SkillDomainRegistry,
 } from './domain-types.js';
+// Phase 2336 Step F-3：隔离迁移的域工厂与 prepare/resume/status；不含 cutover/rollback/CLI。
+export {
+  openSkillDomain,
+  planSkillDomain,
+  SKILL_DOMAIN_CONTENT_PREFIX,
+} from './domain-factory.js';
+export type {
+  OpenSkillDomainInput,
+  SkillDomain,
+  SkillDomainFactoryOptions,
+  SkillDomainPaths,
+} from './domain-factory.js';
+export {
+  createSkillDomainMigration,
+  SkillDomainMigrationError,
+} from './domain-migration.js';
+export type {
+  FrozenPoolFacts,
+  LegacyMigrationPaths,
+  MigrationFenceEvidence,
+  RegistrationIntent,
+  SkillDomainBaselineMapping,
+  SkillDomainMigration,
+  SkillDomainMigrationErrorKind,
+  SkillDomainMigrationInput,
+  SkillDomainMigrationRecord,
+  SkillDomainMigrationState,
+  SkillDomainMigrationStatus,
+  SkillDomainMigrationStep,
+} from './domain-migration.js';

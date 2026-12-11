@@ -302,6 +302,9 @@ export interface FileSystem {
    */
   readBytesSync(path: string, start: number, end: number): Buffer;
 
+  /** Raw symbolic-link target for consumers that must compare link identity exactly. */
+  readlinkSync?(path: string): string;
+
   /**
    * Append content to file synchronously.
    * For high-frequency writes where async overhead matters (audit log, stream).

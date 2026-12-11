@@ -487,6 +487,10 @@ export class NodeFileSystem implements FileSystem {
     return this.resolveAndCheck(relativePath);
   }
 
+  readlinkSync(relativePath: string): string {
+    return fsSync.readlinkSync(this.resolveAndCheck(relativePath));
+  }
+
   // ========================================================================
   // Synchronous Operations
   // ========================================================================
