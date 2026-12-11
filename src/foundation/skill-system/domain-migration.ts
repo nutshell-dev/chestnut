@@ -1,7 +1,7 @@
 /**
  * Phase 2336 Step F-3/F-4: resumable baselines and read-only domain cutover.
- * Registry owns member/PoolView/route visibility atomically. No domain write API
- * or enable-writes operation exists here; rollback is confined to that boundary.
+ * Registry owns member/PoolView/route visibility atomically. Step G adds an
+ * explicit enable-writes operation; rollback is confined to the first-write boundary.
  */
 import * as path from 'path';
 import { isFileNotFound } from '../fs/index.js';
@@ -146,6 +146,11 @@ export interface MigrationCutoverEvidence {
   routeEpoch: number;
 }
 
+export interface MigrationWriteEnableIntent {
+  requestId: string;
+  expectedEpoch: number;
+}
+
 export interface MigrationRollbackIntent {
   requestId: string;
   expectedEpoch: number;
@@ -179,6 +184,7 @@ export interface SkillDomainMigrationRecord {
   members: SkillDomainBaselineMapping[];
   cutoverIntent?: MigrationCutoverIntent;
   cutoverEvidence?: MigrationCutoverEvidence;
+  writeEnableIntent?: MigrationWriteEnableIntent;
   rollbackIntent?: MigrationRollbackIntent;
   rollbacks: MigrationRollbackEvidence[];
 }
@@ -192,6 +198,8 @@ export interface SkillDomainMigration {
   status(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationStatus>;
   prepareOrResume(input: SkillDomainMigrationInput): Promise<SkillDomainMigrationRecord>;
   cutover(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationRecord>;
+  /** CLI 已显式确认；此处仍独立核验 cutover_read，不能靠文档或命令层代替。 */
+  enableWrites(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationRecord>;
   rollback(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationRecord>;
 }
 
@@ -412,6 +420,10 @@ function validateRecord(
     if (!isRecord(evidence) || !validRequest(evidence.requestId) || !validRequest(evidence.viewId)
         || !validEpoch(evidence.viewEpoch) || !validEpoch(evidence.routeEpoch)
         || evidence.routeEpoch < evidence.viewEpoch) throw new Error('corrupt cutover evidence');
+  }
+  if (record.writeEnableIntent !== undefined && (!isRecord(record.writeEnableIntent)
+      || !validRequest(record.writeEnableIntent.requestId) || !validEpoch(record.writeEnableIntent.expectedEpoch))) {
+    throw new Error('corrupt write enable intent');
   }
   if (record.rollbackIntent !== undefined && (!isRecord(record.rollbackIntent)
       || !validRequest(record.rollbackIntent.requestId) || !validEpoch(record.rollbackIntent.expectedEpoch)
@@ -1454,6 +1466,96 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
     }
   }
 
+  async function enableWrites(rawInput: {
+    binding: SkillPoolBinding;
+    migrationId: string;
+  }): Promise<SkillDomainMigrationRecord> {
+    const input = await recordedInput(rawInput);
+    try {
+      const record = await requireRecord(input.binding, input.migrationId);
+      if (record.state !== 'cutover_read' || record.cutoverEvidence === undefined) {
+        throw new SkillDomainMigrationError('conflict',
+          `enable-writes requires cutover_read, not ${record.state}`, { migrationId: input.migrationId });
+      }
+      await requireFenced(input);
+      const requestId = `domain-migration-${input.migrationId}-enable-writes-${record.rollbacks.length}`;
+      const priorIntent = record.writeEnableIntent;
+      if (priorIntent?.requestId === requestId) {
+        const current = await registryFor(input.binding).snapshot();
+        if (current.writesEnabled === true) {
+          const enabledEpoch = priorIntent.expectedEpoch + 1;
+          if (current.migrationRoute?.migrationId !== input.migrationId
+              || current.epoch < enabledEpoch
+              || (record.epoch !== priorIntent.expectedEpoch && record.epoch !== enabledEpoch)
+              || (record.epoch === enabledEpoch && record.cutoverEvidence.routeEpoch !== enabledEpoch)) {
+            throw new SkillDomainMigrationError('conflict', 'enabled write route disagrees with its durable intent', {
+              migrationId: input.migrationId,
+            });
+          }
+          // Replays after later PoolView advances are read-only status recovery: the
+          // migration record intentionally retains the enable epoch, not the latest write epoch.
+          if (record.epoch === enabledEpoch) return record;
+          const result = await updateRecord(input, currentRecord => {
+            if (currentRecord.state !== 'cutover_read' || currentRecord.writeEnableIntent?.requestId !== requestId
+                || currentRecord.epoch !== priorIntent.expectedEpoch) {
+              throw new Error('enable-writes completion raced with migration state');
+            }
+            currentRecord.epoch = enabledEpoch;
+            currentRecord.cutoverEvidence!.routeEpoch = enabledEpoch;
+          });
+          deps.audit.write(
+            SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+            'action=domain_enable_writes', `migration_id=${input.migrationId}`,
+            `pool_id=${record.poolId}`, `epoch=${enabledEpoch}`, 'writes_enabled=true',
+            'first_write_direct_rollback=forbidden',
+          );
+          return result;
+        }
+      }
+      // A first-time enable still verifies the immutable pre-write baseline. Once the
+      // registry switch is durable, replay must not mistake later domain heads for drift.
+      await assertBaselineHeads(input, record);
+      await readBackCutover(input, record);
+      let enabledRecord = record;
+      if (record.writeEnableIntent?.requestId !== requestId) {
+        const registry = await registryFor(input.binding).snapshot();
+        if (registry.writesEnabled === true || registry.epoch !== record.epoch) {
+          throw new SkillDomainMigrationError('conflict', 'cannot replace an unexplained write enable intent', {
+            migrationId: input.migrationId,
+          });
+        }
+        enabledRecord = await updateRecord(input, current => {
+          if (current.state !== 'cutover_read') throw new Error('enable intent raced with migration state');
+          current.writeEnableIntent = { requestId, expectedEpoch: current.epoch };
+        });
+      }
+      const intent = enabledRecord.writeEnableIntent;
+      if (intent === undefined) throw new Error('write enable intent disappeared');
+      const enabled = await registryFor(input.binding).enableWrites({
+        requestId: intent.requestId, migrationId: input.migrationId, expectedEpoch: intent.expectedEpoch,
+      });
+      const result = await updateRecord(input, current => {
+        if (current.state !== 'cutover_read' || current.cutoverEvidence === undefined
+            || current.rollbacks.length !== record.rollbacks.length) {
+          throw new Error('enable-writes raced with migration state');
+        }
+        current.epoch = enabled.epoch;
+        current.cutoverEvidence.routeEpoch = enabled.migrationRoute?.epoch ?? enabled.epoch;
+      });
+      deps.audit.write(
+        SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+        'action=domain_enable_writes', `migration_id=${input.migrationId}`,
+        `pool_id=${record.poolId}`, `epoch=${enabled.epoch}`, 'writes_enabled=true',
+        'first_write_direct_rollback=forbidden',
+      );
+      return result;
+    } catch (error) {
+      const failure = routeFailure(error, input.migrationId, 'enable-writes');
+      auditRouteFailure('domain_enable_writes', input.migrationId, failure);
+      throw failure;
+    }
+  }
+
   async function rollback(rawInput: {
     binding: SkillPoolBinding;
     migrationId: string;
@@ -1473,8 +1575,13 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
         await assertLegacyRoute(input);
         return record;
       }
-      // No writesEnabled API exists in F-4. Only cutover_read proves the direct
-      // rollback boundary; any unknown/later write state fails record validation.
+      // enable 本身不是业务写；registry 的首写意图（即使随后崩溃）才永久关闭直接回退。
+      const writeGate = await registryFor(input.binding).snapshot();
+      if (writeGate.firstWriteIntent !== undefined) {
+        throw new SkillDomainMigrationError('conflict',
+          `rollback is forbidden after first domain write intent ${writeGate.firstWriteIntent.operationId}`,
+          { migrationId: input.migrationId, evidence: [writeGate.firstWriteIntent.operationId] });
+      }
       if (record.state !== 'cutover_read' || record.cutoverEvidence === undefined
           || record.cutoverIntent === undefined) {
         throw new SkillDomainMigrationError('conflict', 'rollback requires cutover_read with writes never enabled', {
@@ -1574,7 +1681,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
   function routeFailure(
     error: unknown,
     migrationId: string,
-    action: 'cutover' | 'rollback',
+    action: 'cutover' | 'rollback' | 'enable-writes',
   ): SkillDomainMigrationError {
     if (error instanceof SkillDomainMigrationError) return error;
     const conflict = error instanceof DomainRegistryError
@@ -1591,7 +1698,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
   }
 
   function auditRouteFailure(
-    action: 'domain_cutover_read' | 'domain_rollback',
+    action: 'domain_cutover_read' | 'domain_rollback' | 'domain_enable_writes',
     migrationId: string,
     failure: SkillDomainMigrationError,
   ): void {
@@ -1672,6 +1779,11 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
             return record;
           case 'cutover_read': {
             await requireFenced(input);
+            if ((await registryFor(input.binding).snapshot()).firstWriteIntent !== undefined) {
+              throw new SkillDomainMigrationError('conflict',
+                'cutover_read is no longer a pre-write migration after the first domain write intent',
+                { migrationId: input.migrationId });
+            }
             const intent = record.cutoverIntent;
             if (intent === undefined) throw new Error('cutover_read intent disappeared');
             await assertBaselineHeads(input, record);
@@ -1699,5 +1811,5 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
     }
   }
 
-  return { status, prepareOrResume, cutover, rollback };
+  return { status, prepareOrResume, cutover, enableWrites, rollback };
 }

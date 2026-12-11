@@ -36,6 +36,14 @@ export const MISC_COMMAND_CATALOG = [
       { flag: '--domain-parent <path>', desc: 'Normalized absolute authorized parent for newly derived skill domains', required: true },
     ],
   },
+  {
+    id: 'skill/pool-migrate/enable-writes',
+    summary: 'Explicitly enable isolated-pool domain writes; the first new write intent permanently closes direct legacy rollback',
+    options: [
+      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; real deployment requires separate authorization', required: true },
+      { flag: '--confirm-no-rollback', desc: 'Confirm that after the first new domain write intent, direct rollback to the legacy pool is forbidden', required: true },
+    ],
+  },
   ...(['cutover', 'rollback', 'status'] as const).map(action => ({
     id: `skill/pool-migrate/${action}`,
     summary: `${action === 'cutover' ? 'Enable read-only domain routing' : action === 'rollback' ? 'Restore legacy routing before writes are enabled' : 'Show migration status'} for an isolated pool; old fenced processes fail reads/writes and require restart on new code`,

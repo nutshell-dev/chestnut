@@ -49,11 +49,32 @@ export interface DomainMigrationRoute {
   viewId: string;
 }
 
+export interface DomainFirstWriteIntent {
+  requestId: string;
+  operationId: string;
+  operationKind: 'edit' | 'import' | 'retire';
+  migrationId: string;
+  poolId: PoolId;
+  skillId: SkillId;
+  domainId: DomainId;
+  at: string;
+}
+
+export interface EnableDomainWritesInput {
+  requestId: string;
+  migrationId: string;
+  expectedEpoch: number;
+}
+
 export interface DomainRegistryRecord {
   schema: 1;
   poolId: PoolId;
   epoch: number;
   members: DomainRegistryMember[];
+  /** 旧登记缺省即 false；只有显式 enableWrites 才写入 true。 */
+  writesEnabled?: boolean;
+  /** 首条事实永久保留；崩溃后同样构成禁止直接回旧池的越界证据。 */
+  firstWriteIntent?: DomainFirstWriteIntent;
   /** 旧 schema 1 登记没有该字段；只有显式 advanceView 才建立或替换它。 */
   currentView?: PoolView;
   /** F-4 唯一业务可见性权威；与成员/PoolView/epoch 在同一 domains.json 原子推进。 */
@@ -153,6 +174,10 @@ export interface SkillDomainRegistry {
   captureView(expectedPoolId?: PoolId): Promise<PoolView | null>;
   /** 内部原子推进能力；公开读路径不调用，普通 C 写也不会隐式建立视图。 */
   advanceView(input: AdvancePoolViewInput): Promise<PoolView>;
+  /** 只有 migration cutover_read 编排可调用；开关本身不是业务写。 */
+  enableWrites(input: EnableDomainWritesInput): Promise<DomainRegistryRecord>;
+  /** 首次可能生效的域 VS 写之前调用；首条越界事实永不改写。 */
+  recordFirstWriteIntent(input: DomainFirstWriteIntent): Promise<DomainFirstWriteIntent>;
   /** 只读迁移路由；registry 尚未初始化时返回 null，不隐式创建任何状态。 */
   migrationRoute(): Promise<DomainMigrationRoute | null>;
   /** rollback 后的 recutover 只恢复既有视图，expectedEpoch 防止并发覆盖。 */

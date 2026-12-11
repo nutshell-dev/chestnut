@@ -447,7 +447,7 @@ miscShape(skillCmd.command('list'), 'skill/list')
 
 const skillPoolMigrateCmd = skillCmd
   .command('pool-migrate')
-  .description('Migrate one explicitly isolated dispatch pool (read cutover only; writes remain disabled)');
+  .description('Migrate one explicitly isolated dispatch pool (domain writes require explicit enable-writes)');
 
 miscShape(skillPoolMigrateCmd.command('prepare <migrationId>'), 'skill/pool-migrate/prepare')
   .action(action('disabled', async (migrationId: string, opts: { poolRoot: string; domainParent: string }) => {
@@ -462,6 +462,14 @@ for (const verb of ['cutover', 'rollback'] as const) {
       await skillPoolMigrateCommand({ fsFactory }, verb, migrationId, { clawspace: opts.poolRoot }, { audit });
     }));
 }
+
+miscShape(skillPoolMigrateCmd.command('enable-writes <migrationId>'), 'skill/pool-migrate/enable-writes')
+  .action(action('disabled', async (migrationId: string, opts: { poolRoot: string; confirmNoRollback?: boolean }) => {
+    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    await skillPoolMigrateCommand({ fsFactory }, 'enable-writes', migrationId, {
+      clawspace: opts.poolRoot, confirmNoRollback: opts.confirmNoRollback,
+    }, { audit });
+  }));
 
 miscShape(skillPoolMigrateCmd.command('status <migrationId>'), 'skill/pool-migrate/status')
   .action(action('observe_only', async (migrationId: string, opts: { poolRoot: string }) => {

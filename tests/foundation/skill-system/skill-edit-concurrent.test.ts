@@ -26,6 +26,14 @@ import { exec as realExec } from '../../../src/foundation/process-exec/index.js'
 import { makeAudit } from '../../helpers/audit.js';
 import { interceptVersionStoreExec } from '../../helpers/version-store-exec.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import {
+  createDomainWriteFixture,
+  DOMAIN_TEST_TIMEOUT_MS,
+  domainBasis,
+  domainFsFactory,
+  domainSkillMd,
+} from './domain-write-test-helpers.js';
 
 vi.mock('../../../src/foundation/version-store/index.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../../src/foundation/version-store/index.js')>()),
@@ -360,6 +368,26 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     expect(cancelled.candidate).toBe(info.candidate);
   });
 
+  it('Phase 2336 Step G 域路由对照：同基准仍由整根 CAS 决出先到者', async () => {
+    const fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    try {
+      const svc = await fixture.service();
+      const first = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-a', basis: domainBasis });
+      const second = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-b', basis: domainBasis });
+      expect(second.base).toBe(first.base);
+      fsSync.writeFileSync(path.join(first.path, 'SKILL.md'), domainSkillMd('alpha', '# domain first'));
+      fsSync.writeFileSync(path.join(second.path, 'SKILL.md'), domainSkillMd('alpha', '# domain second'));
+      expect((await svc.submitEdit(first.editId)).kind).toBe('published');
+      const conflict = await svc.submitEdit(second.editId);
+      expect(conflict.kind).toBe('conflict');
+      expect(fixture.editRecord(second.editId).candidate).not.toBeNull();
+      expect(fixture.editRecord(second.editId).baseGeneration).toBe(fixture.editRecord(first.editId).baseGeneration);
+      expect(await svc.loadPublished('alpha')).toContain('# domain first');
+    } finally {
+      await cleanupTempDir(fixture.root);
+    }
+  });
+
   it('候选 SKILL.md 缺失：校验失败 typed 拒绝、候选保留、audit 留证', async () => {
     seedBaseline();
     const { audit, events } = makeAudit();
@@ -385,4 +413,98 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     expect(events.some(e => e[0] === 'skill_version_edit_validation_failed')).toBe(true);
     expect(events.some(e => e[0] === 'skill_version_edit_began')).toBe(true);
   });
+
+  it('域路由对照：同技能同基准先者发布、后者 conflict，旧候选不得以最新 expected 直接重提', async () => {
+    const fixture = await createDomainWriteFixture({ root: tmpDir, names: ['alpha'], enableWrites: true });
+    const svcA = await fixture.service();
+    const editA = await svcA.beginEdit({ skillName: 'alpha', requestId: 'domain-race-a', basis: domainBasis });
+    const alphaRepository = fixture.editRecord(editA.editId).repositoryDir;
+    const store = await fixture.domainStore('alpha');
+    let resultA: Awaited<ReturnType<SkillVersions['submitEdit']>> | undefined;
+    const ref = { armed: true };
+    interceptVersionStoreExec(alphaRepository, await barrierExec(
+      ref,
+      args => args.includes('commit-tree') && args.some(arg => arg.startsWith('publish root\n')),
+      async () => { resultA = await svcA.submitEdit(editA.editId); },
+    ));
+    const svcB = await fixture.service();
+    const editB = await svcB.beginEdit({ skillName: 'alpha', requestId: 'domain-race-b', basis: domainBasis });
+    expect(editB.base).toBe(editA.base);
+    writeWsFile(editA, 'SKILL.md', domainSkillMd('alpha', '# domain winner A'));
+    writeWsFile(editB, 'SKILL.md', domainSkillMd('alpha', '# domain loser B'));
+
+    const resultB = await svcB.submitEdit(editB.editId);
+    expect(resultA).toMatchObject({ kind: 'published' });
+    expect(resultB).toMatchObject({ kind: 'conflict' });
+    if (resultB.kind !== 'conflict') throw new Error('domain loser did not conflict');
+    const loser = fixture.editRecord(editB.editId);
+    expect(loser).toMatchObject({
+      status: 'conflict', candidate: expect.any(String), publishStarted: true,
+      baseGeneration: fixture.editRecord(editA.editId).baseGeneration,
+    });
+    expect(await store.inspectOperation(loser.publishOperationId!)).toMatchObject({
+      kind: 'root_publish', status: 'completed', result: { kind: 'conflict' },
+    });
+    const candidateExport = path.join(tmpDir, 'domain-loser-candidate');
+    await svcB.exportSkillVersion({ name: 'alpha', version: resultB.candidate, destination: candidateExport });
+    expect(fsSync.readFileSync(path.join(candidateExport, 'SKILL.md'), 'utf8')).toContain('# domain loser B');
+    await expect(svcA.loadPublished('alpha')).resolves.toContain('# domain winner A');
+
+    const latest = await store.readPublished();
+    expect(latest).not.toBe(loser.baseGeneration);
+    await expect(store.publishRoot({
+      operationId: 'domain-direct-stale-candidate-replay',
+      candidate: loser.candidate as never,
+      expected: latest,
+      metadata: loser.metadata,
+    })).rejects.toMatchObject({ kind: 'invalid_argument' });
+    expect(await store.readPublished()).toBe(latest);
+    await expect(svcB.submitEdit(editB.editId)).resolves.toEqual(resultB);
+  }, DOMAIN_TEST_TIMEOUT_MS);
+
+  it('域路由对照：不同技能屏障交错后均成功，过期 PoolView 意图只重取视图基准', async () => {
+    const fixture = await createDomainWriteFixture({ root: tmpDir, names: ['alpha', 'beta'], enableWrites: true });
+    const svcB = await fixture.service();
+    const editB = await svcB.beginEdit({ skillName: 'beta', requestId: 'domain-independent-b', basis: domainBasis });
+    let editAId = '';
+    let armed = false;
+    let resultB: Awaited<ReturnType<SkillVersions['submitEdit']>> | undefined;
+    const gatedFs = (baseDir: string): FileSystem => {
+      const inner = domainFsFactory(baseDir);
+      if (path.resolve(baseDir) !== path.resolve(fixture.binding.routingDir)) return inner;
+      return new Proxy(inner, {
+        get(object, property, receiver) {
+          const value = Reflect.get(object, property, receiver) as unknown;
+          if (property !== 'writeAtomic' || typeof value !== 'function') return value;
+          return async (relative: string, content: string) => {
+            const result = await value.apply(object, [relative, content]) as unknown;
+            const record = relative === `edits/${editAId}.json`
+              ? JSON.parse(content) as { viewIntent?: unknown; poolViewId?: unknown }
+              : null;
+            if (armed && record?.viewIntent !== undefined && record.poolViewId === undefined) {
+              armed = false;
+              resultB = await svcB.submitEdit(editB.editId);
+            }
+            return result;
+          };
+        },
+      });
+    };
+    const svcA = await fixture.service({ fsFactory: gatedFs });
+    const editA = await svcA.beginEdit({ skillName: 'alpha', requestId: 'domain-independent-a', basis: domainBasis });
+    editAId = editA.editId;
+    writeWsFile(editA, 'SKILL.md', domainSkillMd('alpha', '# independent alpha'));
+    writeWsFile(editB, 'SKILL.md', domainSkillMd('beta', '# independent beta'));
+    armed = true;
+
+    const resultA = await svcA.submitEdit(editA.editId);
+    expect(resultB).toMatchObject({ kind: 'published' });
+    expect(resultA).toMatchObject({ kind: 'published' });
+    await expect(svcA.loadPublished('alpha')).resolves.toContain('# independent alpha');
+    await expect(svcA.loadPublished('beta')).resolves.toContain('# independent beta');
+    const finalView = (await fixture.registry().snapshot()).currentView!;
+    expect(finalView.members.map(member => member.name).sort()).toEqual(['alpha', 'beta']);
+    expect(fixture.editRecord(editA.editId).viewIntent?.expectedEpoch).toBe(finalView.epoch - 1);
+    expect(fixture.editRecord(editB.editId).status).toBe('published');
+  }, DOMAIN_TEST_TIMEOUT_MS);
 });

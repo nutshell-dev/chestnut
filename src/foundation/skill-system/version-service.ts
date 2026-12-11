@@ -49,6 +49,7 @@ import {
   type FixedReadStore,
 } from './fixed-read.js';
 import { formatDomainPoolForContext } from './pool-view.js';
+import { createSkillDomainWriter, type SkillDomainWriter } from './domain-write.js';
 import {
   createSkillVersionRefStore,
   type FixedReadSelection,
@@ -208,6 +209,22 @@ export class SkillVersionService implements SkillVersions {
     private readonly versionRefs: SkillVersionRefStore,
   ) {}
 
+  private domainWriterInstance: SkillDomainWriter | undefined;
+
+  private domainWriter(): SkillDomainWriter {
+    return this.domainWriterInstance ??= createSkillDomainWriter({
+      binding: {
+        repositoryDir: this.opts.repositoryDir,
+        workspaceParent: this.opts.workspaceParent,
+        stateDir: this.opts.stateDir,
+        routingDir: this.opts.routingDir,
+      },
+      fsFactory: this.opts.fsFactory,
+      audit: this.opts.audit,
+      versionRefs: this.versionRefs,
+    });
+  }
+
   static async create(opts: SkillVersionsOptions): Promise<SkillVersionService> {
     if (!path.isAbsolute(opts.repositoryDir) || !path.isAbsolute(opts.workspaceParent)
         || !path.isAbsolute(opts.stateDir) || !path.isAbsolute(opts.routingDir)) {
@@ -302,7 +319,7 @@ export class SkillVersionService implements SkillVersions {
     return this.store;
   }
 
-  /** F-4 没有 enable-writes：domain/archive 服务在任何业务记录写入前即拒绝。 */
+  /** 仅旧 prefix 状态机调用；domain 业务写在独立 SkillDomainWriter 中另行放行。 */
   private async requireLegacyWriteRoute(): Promise<void> {
     const route = await this.versionRefs.poolRoute();
     if (route.source !== 'legacy' || this.store === null) {
@@ -775,6 +792,18 @@ export class SkillVersionService implements SkillVersions {
   }
 
   async importSkill(input: ImportSkillInput): Promise<SkillPublishResult> {
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') {
+      if (await this.readImportRecord(input.operationId) !== null) {
+        throw new SkillVersionError('invalid_argument', 'legacy import operationId cannot be reused by a domain action');
+      }
+      return this.domainWriter().importSkill(input);
+    }
+    return this.importLegacySkill(input);
+  }
+
+  /** 旧 prefix 写分支原样保留；域分支不复用其中任何状态机。 */
+  private async importLegacySkill(input: ImportSkillInput): Promise<SkillPublishResult> {
     await this.requireLegacyWriteRoute();
     if (typeof input.operationId !== 'string' || input.operationId.length === 0) {
       throw new SkillVersionError('invalid_argument', 'operationId must be a non-empty string');
@@ -1028,6 +1057,13 @@ export class SkillVersionService implements SkillVersions {
     }
     const metadata = validateBasis(input.basis);
     const skillName = validateSkillName(input.skillName);
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') {
+      if (await this.editStore.load(skillEditId(input.requestId)) !== null) {
+        throw new SkillVersionError('invalid_argument', 'legacy edit requestId cannot be reused by a domain action');
+      }
+      return this.domainWriter().beginEdit({ ...input, skillName });
+    }
     return this.beginEditInternal({ ...input, skillName }, metadata, null);
   }
 
@@ -1071,6 +1107,8 @@ export class SkillVersionService implements SkillVersions {
   }
 
   async submitEdit(editId: string): Promise<SubmitEditResult> {
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') return this.domainWriter().submitEdit(editId);
     await this.requireLegacyWriteRoute();
     const record = await this.requireEdit(editId);
     // 终态重放：返回首次发布事实（重启后亦不重复发布）
@@ -1221,6 +1259,8 @@ export class SkillVersionService implements SkillVersions {
     if (typeof input.requestId !== 'string' || input.requestId.length === 0) {
       throw new SkillVersionError('invalid_argument', 'requestId must be a non-empty string');
     }
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') return this.domainWriter().retryEdit(input);
     const old = await this.requireEdit(input.editId);
     if (old.status !== 'conflict') {
       throw new SkillVersionError(
@@ -1303,6 +1343,8 @@ export class SkillVersionService implements SkillVersions {
   }
 
   async cancelEdit(editId: string): Promise<SkillEditInfo> {
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain') return this.domainWriter().cancelEdit(editId);
     await this.requireLegacyWriteRoute();
     const record = await this.requireEdit(editId);
     if (record.status === 'published' || record.status === 'conflict') {
@@ -1348,13 +1390,9 @@ export class SkillVersionService implements SkillVersions {
   private async reconcileEdit(record: SkillEditRecord): Promise<void> {
     if (record.status !== 'saved' || record.publishOperationId === null) return;
     const route = await this.versionRefs.poolRoute();
-    const operationRoute: PoolReadRoute = route.source === 'domain'
-        && route.archiveRepositoryDir !== undefined && record.repositoryDir === this.opts.repositoryDir
-      ? {
-        source: 'archive', poolId: route.poolId, repositoryDir: route.archiveRepositoryDir,
-        originalRepositoryDir: route.originalRepositoryDir ?? record.repositoryDir,
-      }
-      : route;
+    // 域路由下旧 schema 只读归档；不得因对账把旧状态或旧回执重新写活。
+    if (route.source === 'domain') return;
+    const operationRoute: PoolReadRoute = route;
     const insp = await withRoutedStore(operationRoute, this.fixedDeps(), store =>
       store.inspectOperation(record.publishOperationId as string));
     if (insp.kind !== 'publish' || insp.status !== 'completed' || insp.result === undefined) return;
@@ -1366,6 +1404,10 @@ export class SkillVersionService implements SkillVersions {
   }
 
   async editStatus(editId: string): Promise<SkillEditInfo> {
+    const route = await this.versionRefs.poolRoute();
+    if (route.source === 'domain' && await this.domainWriter().loadEdit(editId) !== null) {
+      return this.domainWriter().editStatus(editId);
+    }
     const record = await this.requireEdit(editId);
     await this.reconcileEdit(record);
     return this.toInfo(record);
@@ -1373,13 +1415,19 @@ export class SkillVersionService implements SkillVersions {
 
   async editHistory(skillName?: string): Promise<readonly SkillEditInfo[]> {
     if (skillName !== undefined) validateSkillName(skillName);
+    const route = await this.versionRefs.poolRoute();
+    const domainInfos = route.source === 'domain' ? await this.domainWriter().editHistory(skillName) : [];
     const records = await this.editStore.list();
-    const infos: SkillEditInfo[] = [];
+    const infos: SkillEditInfo[] = [...domainInfos];
     for (let i = records.length - 1; i >= 0; i--) {
       const record = records[i];
       if (skillName !== undefined && record.skillName !== skillName) continue;
       await this.reconcileEdit(record);
       infos.push(this.toInfo(record));
+    }
+    if (route.source === 'domain') {
+      infos.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)
+        || b.editId.localeCompare(a.editId));
     }
     return infos;
   }
@@ -1469,9 +1517,7 @@ export class SkillVersionService implements SkillVersions {
 
     // 事实源 2：编辑事务记录——已发布事务按 publishOperationId 对账并入（补 editId
     // 身份，不重复条目）；未发布事务（conflict/saved/cancelled/...）独立呈现。
-    for (const record of await this.editStore.list()) {
-      if (record.skillName !== name) continue;
-      await this.reconcileEdit(record);
+    for (const record of await this.editHistory(name)) {
       if (
         record.status === 'published' &&
         record.publishOperationId !== null &&
@@ -1489,7 +1535,7 @@ export class SkillVersionService implements SkillVersions {
         operationId: record.publishOperationId,
         status: record.status,
         editId: record.editId,
-        basis: JSON.parse(record.metadata) as SkillBasis,
+        basis: record.basis,
       });
     }
 

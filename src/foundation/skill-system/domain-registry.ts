@@ -14,8 +14,10 @@ import {
   DomainRegistryError,
   type AdvancePoolViewInput,
   type DomainMigrationRoute,
+  type DomainFirstWriteIntent,
   type DomainRegistryMember,
   type DomainRegistryRecord,
+  type EnableDomainWritesInput,
   type DomainId,
   type MemberState,
   type PoolId,
@@ -71,8 +73,18 @@ type DomainRegistryOperationRecord =
   | RestoreRouteOperationRecord
   | RollbackRouteOperationRecord;
 
+interface DomainWriteEnablement {
+  requestId: string;
+  migrationId: string;
+  expectedEpoch: number;
+  fromEpoch: number;
+  toEpoch: number;
+}
+
 interface DomainRegistryStoredRecord extends DomainRegistryRecord {
   operations: DomainRegistryOperationRecord[];
+  /** enable 可跨 rollback/recutover 重放；历史请求不得互相覆盖。 */
+  writeEnablements?: DomainWriteEnablement[];
 }
 
 const MEMBER_STATES: readonly MemberState[] = ['preparing', 'active', 'retired'];
@@ -214,6 +226,19 @@ function assertOperation(
   }
 }
 
+function assertFirstWriteIntent(value: unknown, poolId: string): asserts value is DomainFirstWriteIntent {
+  if (!isRecord(value) || typeof value.requestId !== 'string' || value.requestId.length === 0
+      || typeof value.operationId !== 'string' || value.operationId.length === 0
+      || typeof value.operationKind !== 'string'
+      || !['edit', 'import', 'retire'].includes(value.operationKind)
+      || typeof value.migrationId !== 'string' || value.migrationId.length === 0
+      || value.poolId !== poolId || typeof value.skillId !== 'string' || value.skillId.length === 0
+      || typeof value.domainId !== 'string' || value.domainId.length === 0
+      || typeof value.at !== 'string' || value.at.length === 0) {
+    throw corrupt('corrupt first domain write intent');
+  }
+}
+
 function assertRegistry(value: unknown): asserts value is DomainRegistryStoredRecord {
   if (!isRecord(value)) throw corrupt(`corrupt domain registry: ${SKILL_DOMAIN_REGISTRY_FILE}`);
   if (value.schema !== 1) {
@@ -244,6 +269,41 @@ function assertRegistry(value: unknown): asserts value is DomainRegistryStoredRe
       }
       occupiedNames.add(member.name);
     }
+  }
+  if (value.writesEnabled !== undefined && typeof value.writesEnabled !== 'boolean') {
+    throw corrupt('domain registry writesEnabled must be boolean');
+  }
+  if (value.firstWriteIntent !== undefined) {
+    const firstWriteIntent: unknown = value.firstWriteIntent;
+    assertFirstWriteIntent(firstWriteIntent, value.poolId);
+    const migrationRoute = value.migrationRoute;
+    if (value.writesEnabled !== true || !isRecord(migrationRoute)
+        || migrationRoute.migrationId !== firstWriteIntent.migrationId
+        || migrationRoute.poolId !== firstWriteIntent.poolId
+        || !value.members.some(member => member.skillId === firstWriteIntent.skillId
+          && member.domainId === firstWriteIntent.domainId)) {
+      throw corrupt('first domain write intent does not match the enabled route/member');
+    }
+  }
+  const enablementIds = new Set<string>();
+  if (value.writeEnablements !== undefined && !Array.isArray(value.writeEnablements)) {
+    throw corrupt('domain registry writeEnablements must be an array');
+  }
+  for (const [index, item] of (value.writeEnablements ?? []).entries()) {
+    if (!isRecord(item) || typeof item.requestId !== 'string' || item.requestId.length === 0
+        || typeof item.migrationId !== 'string' || item.migrationId.length === 0
+        || !isEpoch(item.expectedEpoch) || !isEpoch(item.fromEpoch) || !isEpoch(item.toEpoch)
+        || item.expectedEpoch !== item.fromEpoch || item.toEpoch !== item.fromEpoch + 1
+        || item.toEpoch > value.epoch || enablementIds.has(item.requestId)) {
+      throw corrupt(`corrupt domain write enablement: ${index}`);
+    }
+    enablementIds.add(item.requestId);
+  }
+  const enabledRoute: unknown = value.migrationRoute;
+  if (value.writesEnabled === true && (!isRecord(enabledRoute)
+      || !(value.writeEnablements ?? []).some(item => item.migrationId === enabledRoute.migrationId
+        && item.toEpoch <= (value.epoch as number)))) {
+    throw corrupt('enabled domain writes lack matching durable enablement/route');
   }
   if (value.currentView !== undefined) {
     assertPoolView(value.currentView, 'currentView');
@@ -428,6 +488,9 @@ function publicRecord(record: DomainRegistryStoredRecord): DomainRegistryRecord 
     ...(record.currentView !== undefined ? { currentView: copyView(record.currentView) } : {}),
     ...(record.migrationRoute !== undefined
       ? { migrationRoute: copyMigrationRoute(record.migrationRoute) } : {}),
+    ...(record.writesEnabled !== undefined ? { writesEnabled: record.writesEnabled } : {}),
+    ...(record.firstWriteIntent !== undefined
+      ? { firstWriteIntent: { ...record.firstWriteIntent } } : {}),
   };
 }
 
@@ -883,6 +946,95 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
     return copyView(outcome.view);
   }
 
+  async function enableWrites(input: EnableDomainWritesInput): Promise<DomainRegistryRecord> {
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.migrationId, 'migrationId');
+    requireEpoch(input.expectedEpoch);
+    const outcome = await withFailureAudit(opts.audit, 'snapshot', { requestId: input.requestId }, async () =>
+      withSkillStateLock(stateFs, async () => {
+        const record = await requireRegistry(stateFs);
+        const prior = (record.writeEnablements ?? []).find(item => item.requestId === input.requestId);
+        if (prior !== undefined) {
+          if (prior.migrationId !== input.migrationId || prior.expectedEpoch !== input.expectedEpoch) {
+            throw new DomainRegistryError('request_conflict',
+              `enable-writes requestId was already used with different input: ${input.requestId}`);
+          }
+          if (record.writesEnabled !== true || record.migrationRoute?.migrationId !== input.migrationId) {
+            throw corrupt(`enable-writes replay has no active enabled route: ${input.requestId}`);
+          }
+          return { record, replay: true, fromEpoch: prior.fromEpoch, toEpoch: prior.toEpoch };
+        }
+        if (record.writesEnabled === true) throw corrupt('enabled domain writes have no matching request history');
+        requireEpochMatch(record, input.expectedEpoch);
+        if (record.migrationRoute?.migrationId !== input.migrationId
+            || record.migrationRoute.poolId !== record.poolId || record.currentView === undefined
+            || record.migrationRoute.viewId !== record.currentView.viewId) {
+          throw new DomainRegistryError('invalid_transition',
+            'enable-writes requires the matching cutover_read route and current PoolView');
+        }
+        const fromEpoch = record.epoch;
+        record.epoch += 1;
+        record.writesEnabled = true;
+        record.migrationRoute.epoch = record.epoch;
+        const enablement: DomainWriteEnablement = {
+          requestId: input.requestId, migrationId: input.migrationId,
+          expectedEpoch: input.expectedEpoch, fromEpoch, toEpoch: record.epoch,
+        };
+        record.writeEnablements = [...(record.writeEnablements ?? []), enablement];
+        await writeRegistry(stateFs, record);
+        return { record, replay: false, fromEpoch, toEpoch: record.epoch };
+      }));
+    if (!outcome.replay) {
+      opts.audit.write(
+        SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+        'action=enable_writes', `request_id=${input.requestId}`,
+        `migration_id=${input.migrationId}`, `pool_id=${outcome.record.poolId}`,
+        `old_epoch=${outcome.fromEpoch}`, `new_epoch=${outcome.toEpoch}`, 'writes_enabled=true',
+      );
+    }
+    return publicRecord(outcome.record);
+  }
+
+  async function recordFirstWriteIntent(input: DomainFirstWriteIntent): Promise<DomainFirstWriteIntent> {
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.operationId, 'operationId');
+    requireNonEmpty(input.migrationId, 'migrationId');
+    requireNonEmpty(input.skillId, 'skillId');
+    requireNonEmpty(input.domainId, 'domainId');
+    requireNonEmpty(input.at, 'at');
+    return withSkillStateLock(stateFs, async () => {
+      const record = await requireRegistry(stateFs);
+      if (record.writesEnabled !== true || record.migrationRoute?.migrationId !== input.migrationId
+          || record.migrationRoute.poolId !== input.poolId || record.poolId !== input.poolId) {
+        throw new DomainRegistryError('invalid_transition',
+          'first domain write intent requires the explicitly enabled matching migration route');
+      }
+      const member = record.members.find(candidate => candidate.skillId === input.skillId
+        && candidate.domainId === input.domainId);
+      if (member === undefined || member.state === 'retired') {
+        throw new DomainRegistryError('not_found', 'first domain write intent references an unknown/retired member');
+      }
+      const prior = record.firstWriteIntent;
+      if (prior !== undefined) {
+        if (prior.requestId === input.requestId && JSON.stringify(prior) !== JSON.stringify(input)) {
+          throw new DomainRegistryError('request_conflict',
+            `first domain write requestId replayed with different input: ${input.requestId}`);
+        }
+        return { ...prior };
+      }
+      record.firstWriteIntent = { ...input };
+      await writeRegistry(stateFs, record);
+      opts.audit.write(
+        SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+        'action=first_write_intent', `request_id=${input.requestId}`,
+        `operation_id=${input.operationId}`, `operation_kind=${input.operationKind}`,
+        `migration_id=${input.migrationId}`, `pool_id=${input.poolId}`,
+        `skill_id=${input.skillId}`, `domain_id=${input.domainId}`,
+      );
+      return { ...input };
+    });
+  }
+
   async function migrationRoute(): Promise<DomainMigrationRoute | null> {
     const record = await readRegistry(stateFs);
     return record?.migrationRoute === undefined ? null : copyMigrationRoute(record.migrationRoute);
@@ -959,6 +1111,13 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
     const outcome = await withFailureAudit(opts.audit, 'rollback_route', { ...input }, async () =>
       withSkillStateLock(stateFs, async (): Promise<AdvanceViewOutcome> => {
         const record = await requireRegistry(stateFs);
+        if (record.firstWriteIntent !== undefined) {
+          throw new DomainRegistryError(
+            'invalid_transition',
+            `rollback is permanently forbidden after first domain write intent ${record.firstWriteIntent.operationId}`,
+            { evidence: [SKILL_DOMAIN_REGISTRY_FILE, `operationId=${record.firstWriteIntent.operationId}`] },
+          );
+        }
         const prior = replay(record, input.requestId, serialized);
         if (prior !== null) {
           if (prior.action !== 'rollback_route') {
@@ -982,6 +1141,8 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
         const view = copyView(record.currentView);
         record.epoch += 1;
         delete record.migrationRoute;
+        // enable 本身不是业务写；尚无首写意图时仍可回退并重新关闭开关。
+        record.writesEnabled = false;
         record.operations.push({
           requestId: input.requestId,
           action: 'rollback_route',
@@ -1010,6 +1171,8 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
     retireMember: input => transitionMember('retire', input),
     captureView,
     advanceView,
+    enableWrites,
+    recordFirstWriteIntent,
     migrationRoute,
     restoreMigrationRoute,
     rollbackMigrationRoute,

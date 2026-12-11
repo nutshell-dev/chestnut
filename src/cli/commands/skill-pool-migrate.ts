@@ -2,8 +2,8 @@
  * Phase 2336 Step F-4: the sole external single-pool migration entry.
  *
  * The caller explicitly binds an isolated clawspace and, for prepare, an
- * authorized normalized absolute domain parent. This command never enables
- * domain writes and never infers authorization for a real deployment.
+ * authorized normalized absolute domain parent. Domain writes require the
+ * separately confirmed enable-writes action; no real deployment is inferred.
  */
 import * as path from 'path';
 import { requireMotionAccess } from '../../core/claw-topology/index.js';
@@ -12,6 +12,7 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
 import {
   createSkillDomainMigration,
+  createSkillDomainRegistry,
   SkillDomainMigrationError,
   type SkillDomainMigrationRecord,
 } from '../../foundation/skill-system/index.js';
@@ -19,11 +20,13 @@ import { CliError } from '../errors.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
 import { resolveDispatchPoolBinding } from './skill.js';
 
-export type SkillPoolMigrateAction = 'prepare' | 'cutover' | 'rollback' | 'status';
+export type SkillPoolMigrateAction = 'prepare' | 'cutover' | 'enable-writes' | 'rollback' | 'status';
 
 export interface SkillPoolMigrateOptions {
   clawspace: string;
   domainParent?: string;
+  /** 必须显式确认：首笔新域写（含未知结果）后不可直接回旧池。 */
+  confirmNoRollback?: boolean;
 }
 
 export interface SkillPoolMigrateExtraDeps {
@@ -42,13 +45,16 @@ function absoluteOption(value: string, flag: string): string {
   return value;
 }
 
-function warning(): string {
+function warning(action: SkillPoolMigrateAction): string {
+  const writeWarning = action === 'enable-writes'
+    ? 'Writes are now enabled; after the first new domain write intent (even if its result is unknown), direct rollback to the legacy pool is permanently forbidden.'
+    : 'Domain writes remain disabled until explicit enable-writes; after the first new domain write intent, direct rollback to the legacy pool is forbidden.';
   return 'WARNING: while the fence is present, old processes fail both reads and writes; restart old Motion processes on new code after cutover. '
     + 'This command acts only on the caller-specified isolated pool (--pool-root); real deployment requires separate authorization. '
-    + 'Domain writes remain disabled; enable-writes is not implemented in F-4.';
+    + writeWarning;
 }
 
-function output(record: SkillDomainMigrationRecord): void {
+function output(record: SkillDomainMigrationRecord, writesEnabled: boolean): void {
   process.stdout.write(`${JSON.stringify({
     migrationId: record.migrationId,
     state: record.state,
@@ -56,7 +62,7 @@ function output(record: SkillDomainMigrationRecord): void {
     epoch: record.epoch,
     viewId: record.cutoverEvidence?.viewId ?? null,
     rollbackCount: record.rollbacks.length,
-    writesEnabled: false,
+    writesEnabled,
   }, null, 2)}\n`);
 }
 
@@ -75,6 +81,14 @@ export async function skillPoolMigrateCommand(
     `skill/pool-migrate/${action}`,
   );
   const clawspace = absoluteOption(options.clawspace, '--pool-root');
+  if (action === 'enable-writes' && options.confirmNoRollback !== true) {
+    throw new CliError(
+      'enable-writes requires --confirm-no-rollback; after the first new domain write intent, direct rollback to the legacy pool is forbidden',
+    );
+  }
+  if (action !== 'enable-writes' && options.confirmNoRollback !== undefined) {
+    throw new CliError('--confirm-no-rollback is accepted only by enable-writes');
+  }
   if (action === 'prepare') {
     if (options.domainParent === undefined) {
       throw new CliError('--domain-parent is required for prepare and must be explicitly authorized');
@@ -97,13 +111,18 @@ export async function skillPoolMigrateCommand(
       });
     } else if (action === 'cutover') {
       record = await migration.cutover({ binding, migrationId });
+    } else if (action === 'enable-writes') {
+      record = await migration.enableWrites({ binding, migrationId });
     } else if (action === 'rollback') {
       record = await migration.rollback({ binding, migrationId });
     } else {
       record = (await migration.status({ binding, migrationId })).record;
     }
-    process.stdout.write(`${warning()}\n`);
-    output(record);
+    const registry = await createSkillDomainRegistry({
+      routingDir: binding.routingDir, fsFactory: deps.fsFactory, audit: extraDeps.audit ?? noopAuditLog,
+    }).snapshot();
+    process.stdout.write(`${warning(action)}\n`);
+    output(record, registry.writesEnabled ?? false);
   } catch (error) {
     if (error instanceof SkillDomainMigrationError) {
       throw new CliError(`Skill pool migration error (${error.kind}): ${error.message}`, { cause: error });
