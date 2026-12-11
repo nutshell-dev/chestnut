@@ -1,5 +1,4 @@
 /** Phase 2336 Step F-4: read-only cutover, recovery and pre-write rollback. */
-import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -9,34 +8,29 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillDomainMigration,
   createSkillDomainRegistry,
-  createSkillVersions,
   DomainRegistryError,
-  openSkillDomain,
   SkillDomainMigrationError,
   type PoolFenceDependencies,
   type SkillDomainMigrationRecord,
   type SkillPoolBinding,
-  type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { readFixedSkill } from '../../../src/foundation/skill-system/fixed-read.js';
 import { createSkillVersionRefStore } from '../../../src/foundation/skill-system/version-ref.js';
-import { createVersionStore } from '../../../src/foundation/version-store/index.js';
+import { createSkillVersionsInternal } from '../../../src/foundation/skill-system/version-service.js';
+import { createVersionStoreWorld, type VersionStoreWorld } from './doubles/version-store-world.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const MIGRATION_ID = 'f4-isolated-migration';
 const TEST_TIMEOUT_MS = 90_000;
 const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
 const defaultDeps: PoolFenceDependencies = { fsFactory, audit: noopAuditLog };
 const skillContent = '---\nname: alpha\ndescription: migrated alpha\n---\n# alpha fixed body\n';
 
-describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
+describe('Phase 2336 Step F-4 domain cutover', () => {
   let root: string;
   let binding: SkillPoolBinding;
   let domainParent: string;
-  let legacy: SkillVersions;
+  let world: VersionStoreWorld;
   let oldVersion: string;
 
   beforeEach(async () => {
@@ -49,16 +43,13 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
       routingDir: path.join(clawspace, '.dispatch-pool-routing'),
     };
     domainParent = path.join(root, 'authorized-domains');
-    const source = path.join(root, 'source');
-    fs.mkdirSync(source, { recursive: true });
-    fs.writeFileSync(path.join(source, 'SKILL.md'), skillContent);
-    legacy = await createSkillVersions({ ...binding, fsFactory, audit: noopAuditLog });
-    const imported = await legacy.importSkill({
-      name: 'alpha', source, operationId: 'f4-fixture-import',
-      basis: { actor: 'f4-test', reason: 'seed legacy pool', sourceRefs: ['fixture:f4'] },
-    });
-    if (imported.kind !== 'published') throw new Error(`legacy import failed: ${imported.kind}`);
-    oldVersion = imported.version;
+    world = createVersionStoreWorld();
+    fs.mkdirSync(binding.workspaceParent, { recursive: true });
+    fs.mkdirSync(path.join(binding.stateDir, 'edits'), { recursive: true });
+    fs.writeFileSync(path.join(binding.stateDir, 'state.json'), JSON.stringify({
+      schema: 1, migration: null, skills: ['alpha'],
+    }, null, 2));
+    oldVersion = (await world.seedLegacyPool(binding.repositoryDir, { alpha: skillContent })).version;
   });
 
   afterEach(async () => {
@@ -66,7 +57,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
   });
 
   function migration(deps: PoolFenceDependencies = defaultDeps) {
-    return createSkillDomainMigration(deps);
+    return createSkillDomainMigration({ ...deps, versionStore: world.access() });
   }
 
   function prepare() {
@@ -95,18 +86,12 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
   async function domainHistory(record: SkillDomainMigrationRecord) {
     const member = record.members[0];
     if (member.repositoryId === undefined) throw new Error('missing domain identity');
-    const domain = await openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
-      poolId: record.poolId,
-      domainId: member.domainId,
-      expectedRepositoryId: member.repositoryId,
-      create: false,
-    });
-    return domain.store.history('content');
+    return (await world.repo(member.repositoryDir)).history('content');
   }
 
   it('cuts over new reads, archives old raw/export, keeps history and never opens writes', async () => {
-    const selected = await legacy.readPublished('alpha');
-    const oldStore = await createVersionStore({
+    const selected = { sourceVersion: oldVersion };
+    const oldStore = await world.access().openStore({
       repositoryDir: binding.repositoryDir,
       workspaceParent: binding.workspaceParent,
       fs: fsFactory(binding.repositoryDir),
@@ -160,7 +145,9 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
     expect(fs.lstatSync(binding.workspaceParent).isFile()).toBe(true);
     expect(fs.lstatSync(binding.stateDir).isFile()).toBe(true);
 
-    const routed = await createSkillVersions({ ...binding, fsFactory, audit: noopAuditLog });
+    const routed = await createSkillVersionsInternal({ ...binding, fsFactory, audit: noopAuditLog }, {
+      versionStore: world.access(),
+    });
     const current = await routed.readPublished('alpha');
     expect(current.sourceVersion).toMatch(/^skill-version-v1\./);
     await expect(routed.loadPublished('alpha')).resolves.toBe(skillContent);
@@ -176,7 +163,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
     await routed.exportSkillVersion({ name: 'alpha', version: oldVersion, destination: oldExport });
     expect(fs.readFileSync(path.join(oldExport, 'SKILL.md'), 'utf8')).toBe(skillContent);
     const oldServiceExport = path.join(root, 'old-service-export');
-    await legacy.exportSkillVersion({ name: 'alpha', version: oldVersion, destination: oldServiceExport });
+    await oldStore.exportVersion(oldVersion, 'alpha', oldServiceExport);
     expect(fs.readFileSync(path.join(oldServiceExport, 'SKILL.md'), 'utf8')).toBe(skillContent);
     const tokenExport = path.join(root, 'token-export');
     await routed.exportSkillVersion({ name: 'alpha', version: current.sourceVersion, destination: tokenExport });
@@ -284,8 +271,12 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-4 domain cutover', () => {
     expect(await refs().poolRoute()).toEqual({
       source: 'legacy', poolId: null, repositoryDir: binding.repositoryDir,
     });
-    const restored = await createSkillVersions({ ...binding, fsFactory, audit: noopAuditLog });
-    await expect(restored.loadPublished('alpha')).resolves.toBe(skillContent);
+    await expect(readFixedSkill({
+      source: 'legacy', version: oldVersion, prefix: 'alpha', repositoryDir: binding.repositoryDir,
+    }, {
+      routingDir: binding.routingDir, workspaceParent: binding.workspaceParent,
+      fsFactory, audit: noopAuditLog, legacyStore: null, versionStore: world.access(),
+    })).resolves.toBe(skillContent);
     expect((await registry().snapshot()).currentView?.viewId).toBe(first.cutoverEvidence?.viewId);
     expect(await domainHistory(rolledBack)).toHaveLength(1);
     expect(await migration().rollback({ binding, migrationId: MIGRATION_ID })).toEqual(rolledBack);
