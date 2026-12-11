@@ -1,25 +1,20 @@
 /** Phase 2336 Step G: crash-after-write recovery at every domain business persistence point. */
-import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { SkillEditHandle } from '../../../src/foundation/skill-system/index.js';
 import { skillEditId } from '../../../src/foundation/skill-system/edit-store.js';
+import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { cleanupTempDir } from '../../utils/temp.js';
 import {
-  createDomainWriteFixture,
+  createModuleFixture,
   DOMAIN_TEST_TIMEOUT_MS,
   domainBasis,
   domainFsFactory,
   domainSkillMd,
-  type DomainWriteFixture,
-} from './domain-write-test-helpers.js';
-
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
+  type ModuleFixture,
+} from './module-fixture.js';
 
 type EditCrashPoint =
   | 'first-write' | 'intent' | 'workspace' | 'save' | 'publish-intent'
@@ -36,7 +31,7 @@ interface Fault {
 }
 
 function routingCrashFs(
-  fixture: DomainWriteFixture,
+  fixture: ModuleFixture,
   fault: Fault,
   match: (relative: string, content: string) => boolean,
 ): (baseDir: string) => FileSystem {
@@ -61,7 +56,7 @@ function routingCrashFs(
 }
 
 function editMatcher(
-  fixture: DomainWriteFixture,
+  fixture: ModuleFixture,
   point: EditCrashPoint,
   editId: string,
   oldViewId: string,
@@ -115,8 +110,8 @@ function importMatcher(point: ImportCrashPoint, operationId: string): (relative:
   };
 }
 
-describe.skipIf(!gitAvailable)('Phase 2336 Step G domain write recovery', () => {
-  let fixture: DomainWriteFixture;
+describe('Phase 2336 Step G domain write recovery', () => {
+  let fixture: ModuleFixture;
 
   afterEach(async () => {
     if (fixture !== undefined) await cleanupTempDir(fixture.root);
@@ -126,7 +121,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain write recovery', () => 
     'first-write', 'intent', 'workspace', 'save', 'publish-intent', 'commit-fact',
     'version-binding', 'view-intent', 'pool-view', 'view-receipt', 'business-receipt',
   ] as const)('resumes the same edit after %s without republishing content', async point => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const requestId = `recovery-edit-${point}`;
     const editId = skillEditId(requestId);
     const oldViewId = (await fixture.registry().snapshot()).currentView!.viewId;
@@ -185,25 +180,23 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain write recovery', () => 
   }, DOMAIN_TEST_TIMEOUT_MS);
 
   it('reconciles an applied publish whose VersionStore receipt failed, while the old PoolView stays public', async () => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const requestId = 'recovery-applied-publish-receipt';
     const edit = await (await fixture.service()).beginEdit({ skillName: 'alpha', requestId, basis: domainBasis });
     fs.writeFileSync(path.join(edit.path, 'SKILL.md'), domainSkillMd('alpha', '# applied before receipt'));
     const oldView = (await fixture.registry().snapshot()).currentView!;
-    let fired = false;
-    const failingAudit: AuditLog = {
-      ...fixture.audit,
-      write(type, ...columns) {
-        fixture.audit.write(type, ...columns);
-        if (!fired && type === 'snapshot_version_published') {
-          fired = true;
-          throw new Error('injected publish receipt failure after apply');
-        }
+    const publishOperationId = `edit-publish-${edit.editId}`;
+    fixture.world.faults.failAfterApply('publishRoot', applied => new VersionStoreError(
+      'backend_failure', 'version-store audit failed: injected publish receipt failure after apply', {
+        context: {
+          stage: 'publish_receipt', operationId: publishOperationId, evidence: [],
+          commit: { kind: 'applied', version: applied.version },
+        },
       },
-    };
-    const faulty = await fixture.service({ audit: failingAudit });
+    ));
+    const faulty = await fixture.service();
     await expect(faulty.submitEdit(edit.editId)).rejects.toThrow('version-store audit failed');
-    expect(fired).toBe(true);
+    fixture.world.assertNoPendingFaults();
 
     const interrupted = fixture.editRecord(edit.editId);
     expect(interrupted.publishedVersion).toBeUndefined();
@@ -231,7 +224,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain write recovery', () => 
     'intent', 'candidate', 'publish-intent', 'commit-fact',
     'view-intent', 'view-receipt', 'business-receipt',
   ] as const)('resumes the same import after %s without a second member or content publish', async point => {
-    fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const operationId = `recovery-import-${point}`;
     const source = fixture.source('gamma', `# imported after ${point}`);
     const input = { name: 'gamma', source, operationId, basis: domainBasis };
