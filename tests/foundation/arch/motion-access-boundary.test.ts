@@ -49,6 +49,7 @@ const MOTION_SUBROOT_OWNERS = new Set([
   'src/cli/commands/skill-edit.ts',
   'src/cli/commands/skill-list.ts',
   'src/cli/commands/skill.ts',
+  'src/cli/commands/skill-pool-migrate.ts',
   'src/cli/commands/start.ts',
   'src/cli/commands/status.ts',
   'src/cli/commands/stop.ts',

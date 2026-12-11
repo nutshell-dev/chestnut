@@ -36,6 +36,19 @@ export interface PoolView {
   members: PoolViewMember[];
 }
 
+export interface DomainMigrationRoute {
+  migrationId: string;
+  poolId: PoolId;
+  /** 原整池 live 位置；domain 路由仅用它表达身份，不读取该 marker 路径。 */
+  legacyRepositoryDir: string;
+  legacyStateArchive: string;
+  legacyWorkspaceArchive: string;
+  legacyRepositoryArchive: string;
+  /** 本次路由生效的 registry epoch；视图本身可在此前已存在（rollback/recutover）。 */
+  epoch: number;
+  viewId: string;
+}
+
 export interface DomainRegistryRecord {
   schema: 1;
   poolId: PoolId;
@@ -43,6 +56,8 @@ export interface DomainRegistryRecord {
   members: DomainRegistryMember[];
   /** 旧 schema 1 登记没有该字段；只有显式 advanceView 才建立或替换它。 */
   currentView?: PoolView;
+  /** F-4 唯一业务可见性权威；与成员/PoolView/epoch 在同一 domains.json 原子推进。 */
+  migrationRoute?: DomainMigrationRoute;
 }
 
 export interface PrepareDomainMemberInput {
@@ -63,6 +78,14 @@ export interface PoolViewVersionInput {
 }
 
 /** 内部写能力：一次登记更新同时完成成员迁移与完整下一视图的固定。 */
+export interface MigrationRouteBindingInput {
+  migrationId: string;
+  legacyRepositoryDir: string;
+  legacyStateArchive: string;
+  legacyWorkspaceArchive: string;
+  legacyRepositoryArchive: string;
+}
+
 export interface AdvancePoolViewInput {
   requestId: string;
   expectedEpoch: number;
@@ -70,6 +93,21 @@ export interface AdvancePoolViewInput {
   retire?: readonly SkillId[];
   /** 必须恰好覆盖迁移后的全部 active 成员；不包含任何域 head 推导。 */
   versions: readonly PoolViewVersionInput[];
+  /** 仅迁移 owner 在初始视图同一原子记录中开启业务路由。 */
+  migrationRoute?: MigrationRouteBindingInput;
+}
+
+export interface RestoreMigrationRouteInput extends MigrationRouteBindingInput {
+  requestId: string;
+  expectedEpoch: number;
+  /** rollback 后只能恢复既有不可变视图，不能另造基线或视图。 */
+  viewId: string;
+}
+
+export interface RollbackMigrationRouteInput {
+  requestId: string;
+  expectedEpoch: number;
+  migrationId: string;
 }
 
 export type DomainRegistryErrorKind =
@@ -115,4 +153,10 @@ export interface SkillDomainRegistry {
   captureView(expectedPoolId?: PoolId): Promise<PoolView | null>;
   /** 内部原子推进能力；公开读路径不调用，普通 C 写也不会隐式建立视图。 */
   advanceView(input: AdvancePoolViewInput): Promise<PoolView>;
+  /** 只读迁移路由；registry 尚未初始化时返回 null，不隐式创建任何状态。 */
+  migrationRoute(): Promise<DomainMigrationRoute | null>;
+  /** rollback 后的 recutover 只恢复既有视图，expectedEpoch 防止并发覆盖。 */
+  restoreMigrationRoute(input: RestoreMigrationRouteInput): Promise<PoolView>;
+  /** 仅摘掉业务路由；active 成员、PoolView 与操作证据全部保留。 */
+  rollbackMigrationRoute(input: RollbackMigrationRouteInput): Promise<PoolView>;
 }

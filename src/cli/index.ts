@@ -34,6 +34,7 @@ import {
 import { contractCreateCommand, contractCreateFromDirCommand, contractShowCommand, contractEventsCommand, contractCancelCommand } from './commands/contract.js';
 import { skillInstallUserCommand, skillInstallClawCommand } from './commands/skill.js';
 import { skillListCommand } from './commands/skill-list.js';
+import { skillPoolMigrateCommand } from './commands/skill-pool-migrate.js';
 import { dispatchSkillListCommand } from './commands/dispatch-skill-list.js';
 import {
   skillEditBeginCommand,
@@ -442,6 +443,30 @@ miscShape(skillCmd.command('install [source]'), 'skill/install')
 miscShape(skillCmd.command('list'), 'skill/list')
   .action(action('observe_only', async (opts: { claw?: string }) => {
     await skillListCommand({ fsFactory, rootConfig }, opts);
+  }));
+
+const skillPoolMigrateCmd = skillCmd
+  .command('pool-migrate')
+  .description('Migrate one explicitly isolated dispatch pool (read cutover only; writes remain disabled)');
+
+miscShape(skillPoolMigrateCmd.command('prepare <migrationId>'), 'skill/pool-migrate/prepare')
+  .action(action('disabled', async (migrationId: string, opts: { poolRoot: string; domainParent: string }) => {
+    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    await skillPoolMigrateCommand({ fsFactory }, 'prepare', migrationId, { clawspace: opts.poolRoot, domainParent: opts.domainParent }, { audit });
+  }));
+
+for (const verb of ['cutover', 'rollback'] as const) {
+  miscShape(skillPoolMigrateCmd.command(`${verb} <migrationId>`), `skill/pool-migrate/${verb}`)
+    .action(action('disabled', async (migrationId: string, opts: { poolRoot: string }) => {
+      const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+      await skillPoolMigrateCommand({ fsFactory }, verb, migrationId, { clawspace: opts.poolRoot }, { audit });
+    }));
+}
+
+miscShape(skillPoolMigrateCmd.command('status <migrationId>'), 'skill/pool-migrate/status')
+  .action(action('observe_only', async (migrationId: string, opts: { poolRoot: string }) => {
+    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    await skillPoolMigrateCommand({ fsFactory }, 'status', migrationId, { clawspace: opts.poolRoot }, { audit });
   }));
 
 // Phase 1929 Step B：dispatch 技能池编辑/历史迁入独立 dispatch-skill 命令族

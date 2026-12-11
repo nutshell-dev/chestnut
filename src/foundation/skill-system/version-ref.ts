@@ -35,6 +35,9 @@ export interface PoolReadRoute {
   originalRepositoryDir?: string;
   /** domain 路由下旧整池若已保留式改名，raw 引用回查该档案。 */
   archiveRepositoryDir?: string;
+  /** F-4 迁移路由的旧状态/工作区档案；普通 bindPoolRoute 签名与行为不变。 */
+  archiveStateDir?: string;
+  archiveWorkspaceParent?: string;
 }
 
 export interface FixedReadSelection {
@@ -103,6 +106,10 @@ export interface BindDomainVersionInput {
   repositoryDir: string;
 }
 
+export interface BindMigrationDomainVersionInput extends BindDomainVersionInput {
+  migrationId: string;
+}
+
 function invalid(message: string, cause?: unknown): SkillVersionError {
   return new SkillVersionError('invalid_argument', message, {
     cause,
@@ -145,6 +152,12 @@ function assertRoute(value: unknown): asserts value is PoolReadRoute | null {
       && (!absolute(value.archiveRepositoryDir) || value.source !== 'domain'
         || !absolute(value.originalRepositoryDir))) {
     throw corrupt(`invalid domain legacy archive route: ${VERSION_REFS_FILE}`);
+  }
+  if ((value.archiveStateDir === undefined) !== (value.archiveWorkspaceParent === undefined)
+      || (value.archiveStateDir !== undefined
+        && (value.source !== 'domain' || !absolute(value.archiveStateDir)
+          || !absolute(value.archiveWorkspaceParent)))) {
+    throw corrupt(`invalid domain legacy state/workspace archive route: ${VERSION_REFS_FILE}`);
   }
 }
 
@@ -247,7 +260,23 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
   }
 
   async function poolRoute(): Promise<PoolReadRoute> {
-    return (await read()).route ?? legacyRoute(opts.legacyRepositoryDir);
+    const stored = (await read()).route;
+    const migration = await domains.migrationRoute();
+    const fromRegistry: PoolReadRoute | null = migration === null ? null : {
+      source: 'domain',
+      poolId: migration.poolId,
+      repositoryDir: migration.legacyRepositoryDir,
+      originalRepositoryDir: migration.legacyRepositoryDir,
+      archiveRepositoryDir: migration.legacyRepositoryArchive,
+      archiveStateDir: migration.legacyStateArchive,
+      archiveWorkspaceParent: migration.legacyWorkspaceArchive,
+    };
+    if (fromRegistry !== null) assertRoute(fromRegistry);
+    if (stored !== null && fromRegistry !== null
+        && JSON.stringify(stored) !== JSON.stringify(fromRegistry)) {
+      throw corrupt('legacy route binding and registry-owned migration route disagree');
+    }
+    return fromRegistry ?? stored ?? legacyRoute(opts.legacyRepositoryDir);
   }
 
   async function bindPoolRoute(input: BindPoolRouteInput): Promise<void> {
@@ -285,9 +314,13 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     });
   }
 
-  async function bindDomainVersion(input: BindDomainVersionInput): Promise<string> {
+  async function bindDomainVersionInternal(
+    input: BindDomainVersionInput,
+    migrationId: string | null,
+  ): Promise<string> {
     if (!nonEmpty(input.poolId) || !nonEmpty(input.skillId) || !nonEmpty(input.name)
-        || !nonEmpty(input.domainId) || !nonEmpty(input.version) || !absolute(input.repositoryDir)) {
+        || !nonEmpty(input.domainId) || !nonEmpty(input.version) || !absolute(input.repositoryDir)
+        || (migrationId !== null && !nonEmpty(migrationId))) {
       throw invalid('domain version binding requires exact IDs, version and normalized absolute repositoryDir');
     }
     const registry = await domains.snapshot();
@@ -299,8 +332,17 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     await stateFs.ensureDir('.');
     return withSkillStateLock(stateFs, async () => {
       const record = await read();
-      if (record.route?.source !== 'domain' || record.route.poolId !== input.poolId) {
-        throw invalid('domain version binding requires the matching persistent domain pool route');
+      if (migrationId === null) {
+        const route = await poolRoute();
+        if (route.source !== 'domain' || route.poolId !== input.poolId) {
+          throw invalid('domain version binding requires the matching persistent domain pool route');
+        }
+      }
+      if (migrationId !== null) {
+        const migrationRoute = await domains.migrationRoute();
+        if (migrationRoute !== null && migrationRoute.migrationId !== migrationId) {
+          throw invalid('migration version binding belongs to a different migration route');
+        }
       }
       const exact = record.bindings.filter(binding => binding.poolId === input.poolId
         && binding.skillId === input.skillId && binding.domainId === input.domainId);
@@ -326,6 +368,17 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     });
   }
 
+  async function bindDomainVersion(input: BindDomainVersionInput): Promise<string> {
+    return bindDomainVersionInternal(input, null);
+  }
+
+  /** F-4 only: persist all fixed baseline bindings before registry exposes the route. */
+  async function bindMigrationDomainVersion(
+    input: BindMigrationDomainVersionInput,
+  ): Promise<string> {
+    return bindDomainVersionInternal(input, input.migrationId);
+  }
+
   async function requireBinding(token: OpaqueTokenPayload): Promise<DomainVersionBinding> {
     const record = await read();
     const binding = record.bindings.find(candidate => candidate.bindingId === token.bindingId);
@@ -334,7 +387,8 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
         || binding.domainId !== token.domainId || binding.version !== token.version) {
       throw invalid('opaque skill version token has no exact persistent binding');
     }
-    if (record.route?.source !== 'domain' || record.route.poolId !== binding.poolId) {
+    const route = await poolRoute();
+    if (route.source !== 'domain' || route.poolId !== binding.poolId) {
       throw invalid('opaque skill version token pool route does not match its binding');
     }
     const registry = await domains.snapshot();
@@ -375,7 +429,7 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
       return selectionFromBinding(await requireBinding(token));
     }
     const record = await read();
-    const route = record.route ?? legacyRoute(opts.legacyRepositoryDir);
+    const route = await poolRoute();
     if (route.source !== 'domain') {
       return {
         source: route.source,
@@ -473,6 +527,7 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     poolRoute,
     bindPoolRoute,
     bindDomainVersion,
+    bindMigrationDomainVersion,
     issueDomainToken,
     resolve,
     domainStoreRoute,
