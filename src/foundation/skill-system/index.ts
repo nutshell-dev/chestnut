@@ -85,10 +85,14 @@ export type {
   PoolViewMember,
   PoolViewVersionInput,
   AdvancePoolViewInput,
+  DomainMigrationRoute,
+  MigrationRouteBindingInput,
+  RestoreMigrationRouteInput,
+  RollbackMigrationRouteInput,
   DomainRegistryErrorKind,
   SkillDomainRegistry,
 } from './domain-types.js';
-// Phase 2336 Step F-3：隔离迁移的域工厂与 prepare/resume/status；不含 cutover/rollback/CLI。
+// Phase 2336 Step F-3/F-4：隔离迁移的域工厂、prepare/cutover/rollback/status；不含 enable-writes。
 export {
   openSkillDomain,
   planSkillDomain,
@@ -117,4 +121,8 @@ export type {
   SkillDomainMigrationState,
   SkillDomainMigrationStatus,
   SkillDomainMigrationStep,
+  MigrationCutoverIntent,
+  MigrationCutoverEvidence,
+  MigrationRollbackIntent,
+  MigrationRollbackEvidence,
 } from './domain-migration.js';

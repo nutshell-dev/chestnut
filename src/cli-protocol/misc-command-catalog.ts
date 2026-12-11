@@ -28,6 +28,21 @@ export const MISC_COMMAND_CATALOG = [
       { flag: '-c, --claw <id>', desc: 'Target claw ID (default: motion)' },
     ],
   },
+  {
+    id: 'skill/pool-migrate/prepare',
+    summary: 'Prepare or resume an explicitly bound isolated pool migration (writes remain disabled)',
+    options: [
+      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; real deployment requires separate authorization', required: true },
+      { flag: '--domain-parent <path>', desc: 'Normalized absolute authorized parent for newly derived skill domains', required: true },
+    ],
+  },
+  ...(['cutover', 'rollback', 'status'] as const).map(action => ({
+    id: `skill/pool-migrate/${action}`,
+    summary: `${action === 'cutover' ? 'Enable read-only domain routing' : action === 'rollback' ? 'Restore legacy routing before writes are enabled' : 'Show migration status'} for an isolated pool; old fenced processes fail reads/writes and require restart on new code`,
+    options: [
+      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; this command never enables writes', required: true },
+    ],
+  })),
   // Phase 1929 Step B：dispatch 编辑/历史迁入独立 dispatch-skill 命令族
   // （原 skill/edit/* 与 skill/history ID；自有 skill 命名空间不再承载池事务入口）
   {

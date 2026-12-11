@@ -59,19 +59,26 @@ function toFullAudit(audit: AuditLog | undefined): AuditLog {
  * Phase 2304 Step C：安装入口不再消费本装配；skill-edit / dispatch-skill-list 的
  * 既有消费者保持不变。
  */
+/** Shared dispatch-pool binding; migration callers must explicitly supply an isolated clawspace. */
+export function resolveDispatchPoolBinding(
+  root: ChestnutRoot,
+  clawspaceDir?: string,
+): ReturnType<typeof resolveSkillPoolBinding> {
+  return resolveSkillPoolBinding({
+    clawspaceDir: clawspaceDir ?? path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR),
+    repositoryDirName: DISPATCH_SKILLS_SUBDIR,
+  });
+}
+
 export async function createDispatchVersions(
   deps: { fsFactory: (baseDir: string) => FileSystem },
   root: ChestnutRoot,
   audit?: AuditLog,
   factory?: typeof createSkillVersions,
 ): Promise<import('../../foundation/skill-system/index.js').SkillVersions> {
-  const motionClawspace = path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR);
   const createFn = factory ?? createSkillVersions;
   return createFn({
-    ...resolveSkillPoolBinding({
-      clawspaceDir: motionClawspace,
-      repositoryDirName: DISPATCH_SKILLS_SUBDIR,
-    }),
+    ...resolveDispatchPoolBinding(root),
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
   });

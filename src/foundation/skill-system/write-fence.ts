@@ -36,6 +36,7 @@ export interface PoolFenceDependencies {
 type FenceOperation = 'move' | 'marker' | 'release-marker' | 'release-archive';
 interface FenceJournalEntry {
   sequence: number;
+  cycle: number;
   role: PoolFenceRole;
   operation: FenceOperation;
 }
@@ -44,6 +45,8 @@ interface PoolFenceMigrationRecord {
   kind: 'pool-write-fence-migration';
   migrationId: string;
   targets: PoolFenceTarget[];
+  /** rollback 后重新 acquire 开启新周期；旧周期 journal/snapshot 证据不删除。 */
+  cycle: number;
   journal: FenceJournalEntry[];
   archiveTreeFacts: Record<PoolFenceRole, string> | null;
 }
@@ -170,11 +173,14 @@ function parseMigrationRecord(
   }
   if (!isRecord(parsed) || parsed.schema !== 1 || parsed.kind !== 'pool-write-fence-migration'
       || parsed.migrationId !== migrationId || !Array.isArray(parsed.targets)
-      || !Array.isArray(parsed.journal)
+      || !Array.isArray(parsed.journal) || typeof parsed.cycle !== 'number' || !Number.isSafeInteger(parsed.cycle)
+      || parsed.cycle < 0
       || JSON.stringify(parsed.targets) !== JSON.stringify(targets)) return null;
   for (const entry of parsed.journal) {
     if (!isRecord(entry) || typeof entry.sequence !== 'number'
         || !Number.isSafeInteger(entry.sequence) || entry.sequence < 1
+        || typeof entry.cycle !== 'number' || !Number.isSafeInteger(entry.cycle)
+        || entry.cycle < 0 || entry.cycle > (parsed.cycle as number)
         || typeof entry.role !== 'string' || !ROLES.includes(entry.role as PoolFenceRole)
         || typeof entry.operation !== 'string'
         || !OPERATIONS.includes(entry.operation as FenceOperation)) return null;
@@ -227,10 +233,11 @@ function withIntent(
   role: PoolFenceRole,
   operation: FenceOperation,
 ): PoolFenceMigrationRecord {
-  if (record.journal.some(entry => entry.role === role && entry.operation === operation)) return record;
+  if (record.journal.some(entry => entry.cycle === record.cycle
+      && entry.role === role && entry.operation === operation)) return record;
   return {
     ...record,
-    journal: [...record.journal, { sequence: record.journal.length + 1, role, operation }],
+    journal: [...record.journal, { sequence: record.journal.length + 1, cycle: record.cycle, role, operation }],
   };
 }
 
@@ -239,7 +246,8 @@ function hasIntent(
   role: PoolFenceRole,
   operation: FenceOperation,
 ): boolean {
-  return record.journal.some(entry => entry.role === role && entry.operation === operation);
+  return record.journal.some(entry => entry.cycle === record.cycle
+    && entry.role === role && entry.operation === operation);
 }
 
 async function archiveTreeFact(deps: PoolFenceDependencies, archivePath: string): Promise<string> {
@@ -375,13 +383,28 @@ export async function acquirePoolFence(
       kind: 'pool-write-fence-migration',
       migrationId,
       targets,
+      cycle: 0,
       journal: [],
       archiveTreeFacts: null,
     };
-    if (record.journal.some(entry => entry.operation.startsWith('release-'))) {
-      const facts = { status: 'conflict' as const, targets, evidence: ['release journal already exists'] };
-      auditOutcome(deps, 'acquire', migrationId, facts);
-      return facts;
+    const released = ROLES.every(role => hasIntent(record, role, 'release-marker')
+      && hasIntent(record, role, 'release-archive'));
+    const hasRelease = record.journal.some(entry => entry.cycle === record.cycle
+      && entry.operation.startsWith('release-'));
+    if (hasRelease) {
+      if (!released || observation.facts.status !== 'absent') {
+        const facts = {
+          status: 'conflict' as const,
+          targets,
+          evidence: ['an incomplete release cycle cannot be reacquired; resume release explicitly'],
+        };
+        auditOutcome(deps, 'acquire', migrationId, facts);
+        return facts;
+      }
+      // F-4 recutover: preserve all old journal entries, persist a fresh cycle before
+      // touching the restored live directories, and never reuse an old snapshot as proof.
+      record = { ...record, cycle: record.cycle + 1, archiveTreeFacts: null };
+      await writeMigrationRecord(deps, binding, migrationId, record);
     }
 
     for (const target of targets) {

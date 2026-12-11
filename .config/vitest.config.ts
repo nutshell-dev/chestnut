@@ -413,6 +413,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/foundation/skill-system/state-lock.integration.test.ts',
   // Phase 2336 Step F-2b: current legacy write protocol is fenced in a fresh process.
   'tests/foundation/skill-system/write-fence-process.test.ts',
+  // Phase 2336 Step F-4: real built Commander against a caller-specified isolated pool.
+  'tests/cli/skill-pool-migrate-command.test.ts',
   // Phase 2089 Step B/C: real legacy Messaging holder exit/reclaim and evidence
   'tests/foundation/messaging/claim-observation.integration.test.ts',
   'tests/foundation/messaging/claim-reference.integration.test.ts',

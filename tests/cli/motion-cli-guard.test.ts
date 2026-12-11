@@ -99,6 +99,10 @@ function buildProgram(actionSpy: ReturnType<typeof vi.fn>): Command {
   const skill = program.command('skill');
   skill.command('install').option('--claw <id>').action(actionSpy);
   skill.command('list').option('--claw <id>').action(actionSpy);
+  const poolMigrate = skill.command('pool-migrate');
+  for (const verb of ['prepare', 'cutover', 'rollback', 'status']) {
+    poolMigrate.command(verb).action(actionSpy);
+  }
 
   const config = createConfigCommand({
     fsFactory: vi.fn(),
@@ -473,6 +477,19 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
         await expect(program.parseAsync(['node', 'chestnut', 'dispatch-skill', ...args, '--help']))
           .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
         expect(action).not.toHaveBeenCalled();
+      });
+    }
+  });
+
+  describe('skill pool migration access', () => {
+    for (const verb of ['prepare', 'cutover', 'rollback', 'status']) {
+      it.each(['alice', 'task-123', ''])(`rejects ${verb} for caller=%s`, async caller => {
+        expect(await runCli(['skill', 'pool-migrate', verb], caller))
+          .toEqual({ actionCalls: 0, exitCode: 1 });
+      });
+      it.each([undefined, 'motion'])(`allows ${verb} for caller=%s`, async caller => {
+        expect(await runCli(['skill', 'pool-migrate', verb], caller))
+          .toEqual({ actionCalls: 1, exitCode: undefined });
       });
     }
   });

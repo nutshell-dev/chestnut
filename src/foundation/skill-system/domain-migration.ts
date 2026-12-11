@@ -1,7 +1,7 @@
 /**
- * Phase 2336 Step F-3: resumable legacy-pool freeze and per-skill domain baselines.
- * This module deliberately stops at verified. It never changes PoolReadRoute,
- * activates a PoolView, issues a production token, or enables a domain write API.
+ * Phase 2336 Step F-3/F-4: resumable baselines and read-only domain cutover.
+ * Registry owns member/PoolView/route visibility atomically. No domain write API
+ * or enable-writes operation exists here; rollback is confined to that boundary.
  */
 import * as path from 'path';
 import { isFileNotFound } from '../fs/index.js';
@@ -21,11 +21,14 @@ import {
   type SkillDomainPaths,
 } from './domain-factory.js';
 import { createSkillDomainRegistry } from './domain-registry.js';
-import type {
-  DomainId,
-  PoolId,
-  SkillDomainRegistry,
-  SkillId,
+import {
+  DomainRegistryError,
+  type DomainId,
+  type MigrationRouteBindingInput,
+  type PoolView,
+  type PoolId,
+  type SkillDomainRegistry,
+  type SkillId,
 } from './domain-types.js';
 import type { SkillPoolBinding } from './pool-binding.js';
 import { withSkillStateLock } from './state-lock.js';
@@ -34,6 +37,7 @@ import {
   acquirePoolFence,
   inspectPoolFence,
   planPoolFence,
+  releasePoolFence,
   type PoolFenceDependencies,
   type PoolFenceFacts,
 } from './write-fence.js';
@@ -44,9 +48,13 @@ export type SkillDomainMigrationState =
   | 'drained'
   | 'frozen'
   | 'baselines_ready'
-  | 'verified';
+  | 'verified'
+  | 'cutover_read';
 
-export type SkillDomainMigrationStep = Exclude<SkillDomainMigrationState, 'registered'>;
+export type SkillDomainMigrationStep = Exclude<
+  SkillDomainMigrationState,
+  'registered' | 'cutover_read'
+>;
 export type SkillDomainMigrationErrorKind =
   | 'invalid_argument'
   | 'not_found'
@@ -114,6 +122,8 @@ export interface SkillDomainBaselineMapping extends SkillDomainPaths {
   baselineVersion?: VersionId;
   sourceFact?: string;
   baselineFact?: string;
+  /** F-4 version-ref 持久绑定；不等于业务路由已公开。 */
+  versionBindingId?: string;
   intents: MemberIntent[];
 }
 
@@ -121,6 +131,32 @@ export interface RegistrationIntent {
   name: string;
   requestId: string;
   expectedEpoch: number;
+}
+
+export interface MigrationCutoverIntent extends MigrationRouteBindingInput {
+  requestId: string;
+  expectedEpoch: number;
+  baselineDigest: string;
+}
+
+export interface MigrationCutoverEvidence {
+  requestId: string;
+  viewId: string;
+  viewEpoch: number;
+  routeEpoch: number;
+}
+
+export interface MigrationRollbackIntent {
+  requestId: string;
+  expectedEpoch: number;
+  cutoverRequestId: string;
+}
+
+export interface MigrationRollbackEvidence {
+  requestId: string;
+  cutoverRequestId: string;
+  fromEpoch: number;
+  toEpoch: number;
 }
 
 export interface SkillDomainMigrationRecord {
@@ -141,6 +177,10 @@ export interface SkillDomainMigrationRecord {
   frozen?: FrozenPoolFacts;
   registrationIntents: RegistrationIntent[];
   members: SkillDomainBaselineMapping[];
+  cutoverIntent?: MigrationCutoverIntent;
+  cutoverEvidence?: MigrationCutoverEvidence;
+  rollbackIntent?: MigrationRollbackIntent;
+  rollbacks: MigrationRollbackEvidence[];
 }
 
 export interface SkillDomainMigrationStatus {
@@ -151,12 +191,17 @@ export interface SkillDomainMigrationStatus {
 export interface SkillDomainMigration {
   status(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationStatus>;
   prepareOrResume(input: SkillDomainMigrationInput): Promise<SkillDomainMigrationRecord>;
+  cutover(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationRecord>;
+  rollback(input: { binding: SkillPoolBinding; migrationId: string }): Promise<SkillDomainMigrationRecord>;
 }
 
 const STATES: readonly SkillDomainMigrationState[] = [
-  'registered', 'fenced', 'drained', 'frozen', 'baselines_ready', 'verified',
+  'registered', 'fenced', 'drained', 'frozen', 'baselines_ready', 'verified', 'cutover_read',
 ];
-const NEXT_STEP: Record<Exclude<SkillDomainMigrationState, 'verified'>, SkillDomainMigrationStep> = {
+const NEXT_STEP: Record<
+  Exclude<SkillDomainMigrationState, 'verified' | 'cutover_read'>,
+  SkillDomainMigrationStep
+> = {
   registered: 'fenced',
   fenced: 'drained',
   drained: 'frozen',
@@ -272,7 +317,9 @@ function validateRecord(
     throw new Error('skill domain migration input digest or binding mismatch');
   }
   const stateIndex = STATES.indexOf(record.state);
-  const expectedPending = record.state === 'verified' ? null : NEXT_STEP[record.state];
+  const expectedPending = record.state === 'verified' || record.state === 'cutover_read'
+    ? null
+    : NEXT_STEP[record.state];
   if (record.pendingStep !== null && record.pendingStep !== expectedPending) {
     throw new Error(`unexpected pending migration step: ${String(record.pendingStep)}`);
   }
@@ -318,7 +365,7 @@ function validateRecord(
       throw new Error(`domain path overlaps migration-owned or legacy state: ${member.name}`);
     }
     for (const field of ['repositoryId', 'beginBase', 'workspaceId', 'exportFact', 'candidate',
-      'baselineVersion', 'sourceFact', 'baselineFact'] as const) {
+      'baselineVersion', 'sourceFact', 'baselineFact', 'versionBindingId'] as const) {
       if (member[field] !== undefined && typeof member[field] !== 'string') {
         throw new Error(`corrupt domain baseline field ${field}: ${member.name}`);
       }
@@ -339,10 +386,53 @@ function validateRecord(
       && record.members.some(member => !isVersion(member.baselineVersion))) {
     throw new Error('baselines_ready lacks a PublishResult.version mapping');
   }
-  if (stateIndex === STATES.indexOf('verified')
+  if (stateIndex >= STATES.indexOf('verified')
       && record.members.some(member => typeof member.sourceFact !== 'string'
         || member.sourceFact !== member.baselineFact)) {
     throw new Error('verified migration lacks equal source/baseline tree facts');
+  }
+  if (!Array.isArray(record.rollbacks)) throw new Error('migration rollback evidence list is absent');
+  const validRequest = (value: unknown): boolean => typeof value === 'string' && value.length > 0;
+  const validEpoch = (value: unknown): boolean => typeof value === 'number'
+    && Number.isSafeInteger(value) && value >= 0;
+  if (record.cutoverIntent !== undefined) {
+    const intent = record.cutoverIntent;
+    if (!isRecord(intent) || !validRequest(intent.requestId) || !validEpoch(intent.expectedEpoch)
+        || !validRequest(intent.baselineDigest)
+        || intent.migrationId !== record.migrationId
+        || intent.legacyRepositoryDir !== record.legacy.repositoryDir
+        || intent.legacyStateArchive !== record.legacy.stateArchive
+        || intent.legacyWorkspaceArchive !== record.legacy.workspaceArchive
+        || intent.legacyRepositoryArchive !== record.legacy.repositoryArchive) {
+      throw new Error('corrupt or mismatched cutover intent');
+    }
+  }
+  if (record.cutoverEvidence !== undefined) {
+    const evidence = record.cutoverEvidence;
+    if (!isRecord(evidence) || !validRequest(evidence.requestId) || !validRequest(evidence.viewId)
+        || !validEpoch(evidence.viewEpoch) || !validEpoch(evidence.routeEpoch)
+        || evidence.routeEpoch < evidence.viewEpoch) throw new Error('corrupt cutover evidence');
+  }
+  if (record.rollbackIntent !== undefined && (!isRecord(record.rollbackIntent)
+      || !validRequest(record.rollbackIntent.requestId) || !validEpoch(record.rollbackIntent.expectedEpoch)
+      || !validRequest(record.rollbackIntent.cutoverRequestId))) {
+    throw new Error('corrupt rollback intent');
+  }
+  const rollbackIds = new Set<string>();
+  for (const evidence of record.rollbacks) {
+    if (!isRecord(evidence) || !validRequest(evidence.requestId) || !validRequest(evidence.cutoverRequestId)
+        || !validEpoch(evidence.fromEpoch) || !validEpoch(evidence.toEpoch)
+        || evidence.toEpoch <= evidence.fromEpoch || rollbackIds.has(evidence.requestId)) {
+      throw new Error('corrupt or ambiguous rollback evidence');
+    }
+    rollbackIds.add(evidence.requestId);
+  }
+  if (record.state === 'cutover_read'
+      && (record.cutoverIntent === undefined || record.cutoverEvidence === undefined
+        || record.cutoverIntent.requestId !== record.cutoverEvidence.requestId
+        || record.epoch !== record.cutoverEvidence.routeEpoch
+        || record.members.some(member => !validRequest(member.versionBindingId)))) {
+    throw new Error('cutover_read lacks matching intent, binding and route evidence');
   }
   return record;
 }
@@ -481,6 +571,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
         legacy: legacyPaths(input, legacyInspection.repositoryId),
         registrationIntents: [],
         members: [],
+        rollbacks: [],
       };
       const receipt = await stateFs.writeAtomic(recordName(input.migrationId), JSON.stringify(record, null, 2));
       if (receipt.kind !== 'durable') {
@@ -521,7 +612,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
 
   async function beginStep(
     input: SkillDomainMigrationInput,
-    from: Exclude<SkillDomainMigrationState, 'verified'>,
+    from: Exclude<SkillDomainMigrationState, 'verified' | 'cutover_read'>,
   ): Promise<SkillDomainMigrationRecord> {
     const step = NEXT_STEP[from];
     return updateRecord(input, record => {
@@ -536,7 +627,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
 
   async function completeStep(
     input: SkillDomainMigrationInput,
-    from: Exclude<SkillDomainMigrationState, 'verified'>,
+    from: Exclude<SkillDomainMigrationState, 'verified' | 'cutover_read'>,
     facts: (record: SkillDomainMigrationRecord) => void,
   ): Promise<SkillDomainMigrationRecord> {
     const step = NEXT_STEP[from];
@@ -1074,14 +1165,467 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
     await assertLegacyRoute(input);
   }
 
+  function routeBinding(record: SkillDomainMigrationRecord): MigrationRouteBindingInput {
+    return {
+      migrationId: record.migrationId,
+      legacyRepositoryDir: record.legacy.repositoryDir,
+      legacyStateArchive: record.legacy.stateArchive,
+      legacyWorkspaceArchive: record.legacy.workspaceArchive,
+      legacyRepositoryArchive: record.legacy.repositoryArchive,
+    };
+  }
+
+  function fixedVersions(record: SkillDomainMigrationRecord) {
+    return record.members.map(member => {
+      if (!isVersion(member.baselineVersion)) {
+        throw new SkillDomainMigrationError('conflict', 'cutover requires every fixed baselineVersion', {
+          migrationId: record.migrationId, evidence: [member.name],
+        });
+      }
+      return { skillId: member.skillId, version: member.baselineVersion };
+    });
+  }
+
+  function baselineDigest(record: SkillDomainMigrationRecord): string {
+    fixedVersions(record);
+    return sha256Hex(JSON.stringify(record.members.map(member => ({
+      name: member.name,
+      skillId: member.skillId,
+      domainId: member.domainId,
+      repositoryId: member.repositoryId,
+      repositoryDir: member.repositoryDir,
+      baselineVersion: member.baselineVersion,
+      sourceFact: member.sourceFact,
+      baselineFact: member.baselineFact,
+    }))));
+  }
+
+  function assertViewMatches(record: SkillDomainMigrationRecord, view: PoolView): void {
+    const expected = new Map(record.members.map(member => [member.skillId, member]));
+    const valid = expected.size === view.members.length && view.members.every(member => {
+      const mapping = expected.get(member.skillId);
+      return mapping !== undefined && mapping.name === member.name
+        && mapping.domainId === member.domainId && mapping.baselineVersion === member.version;
+    });
+    if (!valid) {
+      throw new SkillDomainMigrationError('conflict', 'PoolView does not exactly match the persisted baseline mapping', {
+        migrationId: record.migrationId, evidence: [view.viewId, baselineDigest(record)],
+      });
+    }
+  }
+
+  async function assertBaselineHeads(
+    input: SkillDomainMigrationInput,
+    record: SkillDomainMigrationRecord,
+  ): Promise<void> {
+    if (record.frozen === undefined) throw new Error('verified record lacks frozen facts');
+    for (const member of record.members) {
+      const store = await openMappedDomain(record, member);
+      if (await store.readPublished() !== member.baselineVersion) {
+        throw new SkillDomainMigrationError('conflict', 'domain head no longer matches its fixed baseline', {
+          migrationId: input.migrationId, evidence: [member.name],
+        });
+      }
+    }
+  }
+
+  async function readBackCutover(
+    input: SkillDomainMigrationInput,
+    record: SkillDomainMigrationRecord,
+  ): Promise<{ view: PoolView; routeEpoch: number }> {
+    const registry = await registryFor(input.binding).snapshot();
+    const route = registry.migrationRoute;
+    if (route === undefined || registry.currentView === undefined
+        || route.migrationId !== input.migrationId || route.poolId !== record.poolId
+        || route.epoch !== registry.epoch || route.viewId !== registry.currentView.viewId
+        || JSON.stringify(routeBinding(record)) !== JSON.stringify({
+          migrationId: route.migrationId,
+          legacyRepositoryDir: route.legacyRepositoryDir,
+          legacyStateArchive: route.legacyStateArchive,
+          legacyWorkspaceArchive: route.legacyWorkspaceArchive,
+          legacyRepositoryArchive: route.legacyRepositoryArchive,
+        })) {
+      throw new SkillDomainMigrationError('conflict', 'registry route readback does not match the cutover intent', {
+        migrationId: input.migrationId, evidence: [JSON.stringify(route), JSON.stringify(registry.currentView)],
+      });
+    }
+    if (record.cutoverEvidence !== undefined
+        && record.cutoverEvidence.viewId !== registry.currentView.viewId) {
+      throw new SkillDomainMigrationError('conflict', 'recutover attempted to replace the retained PoolView', {
+        migrationId: input.migrationId,
+        evidence: [record.cutoverEvidence.viewId, registry.currentView.viewId],
+      });
+    }
+    assertViewMatches(record, registry.currentView);
+    const publicRoute = await refsFor(input.binding).poolRoute();
+    if (publicRoute.source !== 'domain' || publicRoute.poolId !== record.poolId
+        || publicRoute.repositoryDir !== record.legacy.repositoryDir
+        || publicRoute.originalRepositoryDir !== record.legacy.repositoryDir
+        || publicRoute.archiveRepositoryDir !== record.legacy.repositoryArchive
+        || publicRoute.archiveStateDir !== record.legacy.stateArchive
+        || publicRoute.archiveWorkspaceParent !== record.legacy.workspaceArchive) {
+      throw new SkillDomainMigrationError('conflict', 'business route readback disagrees with the registry authority', {
+        migrationId: input.migrationId, evidence: [JSON.stringify(publicRoute)],
+      });
+    }
+    return { view: registry.currentView, routeEpoch: route.epoch };
+  }
+
+  async function cutoverIntentFor(
+    input: SkillDomainMigrationInput,
+  ): Promise<{ record: SkillDomainMigrationRecord; intent: MigrationCutoverIntent }> {
+    let record = await requireRecord(input.binding, input.migrationId);
+    if (record.state !== 'verified' && record.state !== 'cutover_read') {
+      throw new SkillDomainMigrationError('conflict', `cutover requires verified/cutover_read, not ${record.state}`, {
+        migrationId: input.migrationId,
+      });
+    }
+    const requestId = `domain-migration-${input.migrationId}-cutover-${record.rollbacks.length}`;
+    const replaceAfterRollback = record.cutoverIntent !== undefined
+      && record.cutoverIntent.requestId !== requestId
+      && record.state === 'verified' && record.rollbacks.length > 0;
+    if (record.cutoverIntent !== undefined && !replaceAfterRollback) {
+      if (record.cutoverIntent.requestId !== requestId
+          || record.cutoverIntent.baselineDigest !== baselineDigest(record)
+          || JSON.stringify(routeBinding(record)) !== JSON.stringify({
+            migrationId: record.cutoverIntent.migrationId,
+            legacyRepositoryDir: record.cutoverIntent.legacyRepositoryDir,
+            legacyStateArchive: record.cutoverIntent.legacyStateArchive,
+            legacyWorkspaceArchive: record.cutoverIntent.legacyWorkspaceArchive,
+            legacyRepositoryArchive: record.cutoverIntent.legacyRepositoryArchive,
+          })) {
+        throw new SkillDomainMigrationError('conflict', 'persisted cutover intent has drifted from fixed baseline facts', {
+          migrationId: input.migrationId,
+        });
+      }
+      return { record, intent: record.cutoverIntent };
+    }
+    const registry = await registryFor(input.binding).snapshot();
+    if (registry.migrationRoute !== undefined || registry.epoch !== record.epoch) {
+      throw new SkillDomainMigrationError('conflict', 'cannot persist a new cutover intent over an unexplained route/epoch', {
+        migrationId: input.migrationId,
+        evidence: [`expected=${record.epoch}`, `actual=${registry.epoch}`, JSON.stringify(registry.migrationRoute)],
+      });
+    }
+    const intent: MigrationCutoverIntent = {
+      ...routeBinding(record),
+      requestId,
+      expectedEpoch: record.epoch,
+      baselineDigest: baselineDigest(record),
+    };
+    record = await updateRecord(input, current => {
+      if (current.state !== 'verified') throw new Error('cutover intent raced with another migration state');
+      if (current.cutoverIntent !== undefined) {
+        if (JSON.stringify(current.cutoverIntent) === JSON.stringify(intent)) return;
+        const priorGeneration = current.rollbacks.length - 1;
+        const expectedPrior = `domain-migration-${input.migrationId}-cutover-${priorGeneration}`;
+        if (!replaceAfterRollback || current.cutoverIntent.requestId !== expectedPrior) {
+          throw new Error('cutover intent raced with different facts');
+        }
+      }
+      current.cutoverIntent = intent;
+    });
+    return { record, intent };
+  }
+
+  async function cutover(rawInput: {
+    binding: SkillPoolBinding;
+    migrationId: string;
+  }): Promise<SkillDomainMigrationRecord> {
+    const input = await recordedInput(rawInput);
+    try {
+      let { record, intent } = await cutoverIntentFor(input);
+      let fence = await inspectPoolFence(deps, input.binding, input.migrationId);
+      if (record.rollbacks.length > 0 && fence.status === 'absent') {
+        fence = await acquirePoolFence(deps, input.binding, input.migrationId);
+      }
+      requireFenceFacts(fence, input.migrationId);
+      record = await requireRecord(input.binding, input.migrationId);
+      assertSameFrozen(record.frozen ?? (() => { throw new Error('frozen facts disappeared'); })(),
+        await captureFrozenPool(input), input.migrationId);
+      await assertBaselineHeads(input, record);
+
+      const before = await registryFor(input.binding).snapshot();
+      if (before.poolId !== record.poolId || before.migrationRoute?.migrationId !== undefined
+          && before.migrationRoute.migrationId !== input.migrationId) {
+        throw new SkillDomainMigrationError('conflict', 'cutover registry belongs to another pool/migration', {
+          migrationId: input.migrationId,
+        });
+      }
+      if (before.migrationRoute === undefined) {
+        if (before.epoch !== intent.expectedEpoch) {
+          throw new SkillDomainMigrationError('conflict', 'registry epoch changed before cutover', {
+            migrationId: input.migrationId,
+            evidence: [`expected=${intent.expectedEpoch}`, `actual=${before.epoch}`],
+          });
+        }
+        if (before.currentView === undefined) {
+          await assertRegistry(input);
+        } else {
+          if (record.rollbacks.length === 0 || record.cutoverEvidence?.viewId !== before.currentView.viewId) {
+            throw new SkillDomainMigrationError('conflict', 'an unexpected PoolView blocks initial cutover', {
+              migrationId: input.migrationId,
+            });
+          }
+          assertViewMatches(record, before.currentView);
+        }
+      }
+
+      // All version-ref facts are durable before the registry route becomes visible.
+      for (const member of record.members) {
+        if (!isVersion(member.baselineVersion)) throw new Error('baseline disappeared before binding');
+        const bindingId = await refsFor(input.binding).bindMigrationDomainVersion({
+          migrationId: input.migrationId,
+          poolId: record.poolId,
+          skillId: member.skillId,
+          name: member.name,
+          domainId: member.domainId,
+          version: member.baselineVersion,
+          repositoryDir: member.repositoryDir,
+        });
+        await updateRecord(input, current => {
+          const target = current.members.find(candidate => candidate.skillId === member.skillId);
+          if (target === undefined || current.cutoverIntent?.requestId !== intent.requestId) {
+            throw new Error('baseline binding drifted during cutover');
+          }
+          if (target.versionBindingId !== undefined && target.versionBindingId !== bindingId) {
+            throw new Error(`version binding identity changed: ${target.name}`);
+          }
+          target.versionBindingId = bindingId;
+        });
+      }
+
+      record = await requireRecord(input.binding, input.migrationId);
+      let registry = await registryFor(input.binding).snapshot();
+      if (registry.migrationRoute === undefined) {
+        const inputRoute = routeBinding(record);
+        if (registry.currentView === undefined) {
+          await registryFor(input.binding).advanceView({
+            requestId: intent.requestId,
+            expectedEpoch: intent.expectedEpoch,
+            activate: record.members.map(member => member.skillId),
+            versions: fixedVersions(record),
+            migrationRoute: inputRoute,
+          });
+        } else {
+          await registryFor(input.binding).restoreMigrationRoute({
+            ...inputRoute,
+            requestId: intent.requestId,
+            expectedEpoch: intent.expectedEpoch,
+            viewId: registry.currentView.viewId,
+          });
+        }
+      }
+      const confirmed = await readBackCutover(input, record);
+      const result = await updateRecord(input, current => {
+        if (current.state === 'cutover_read') {
+          if (current.cutoverEvidence?.viewId !== confirmed.view.viewId
+              || current.cutoverEvidence.requestId !== intent.requestId) {
+            throw new Error('concurrent cutover completion evidence differs');
+          }
+          return;
+        }
+        if (current.state !== 'verified' || current.cutoverIntent?.requestId !== intent.requestId) {
+          throw new Error('cutover completion raced with another state');
+        }
+        current.state = 'cutover_read';
+        current.epoch = confirmed.routeEpoch;
+        current.cutoverEvidence = {
+          requestId: intent.requestId,
+          viewId: confirmed.view.viewId,
+          viewEpoch: confirmed.view.epoch,
+          routeEpoch: confirmed.routeEpoch,
+        };
+      });
+      deps.audit.write(
+        SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+        'action=domain_cutover_read',
+        `migration_id=${input.migrationId}`,
+        `pool_id=${record.poolId}`,
+        `view_id=${confirmed.view.viewId}`,
+        `epoch=${confirmed.routeEpoch}`,
+        'writes_enabled=false',
+      );
+      return result;
+    } catch (error) {
+      const failure = routeFailure(error, input.migrationId, 'cutover');
+      auditRouteFailure('domain_cutover_read', input.migrationId, failure);
+      throw failure;
+    }
+  }
+
+  async function rollback(rawInput: {
+    binding: SkillPoolBinding;
+    migrationId: string;
+  }): Promise<SkillDomainMigrationRecord> {
+    const input = await recordedInput(rawInput);
+    try {
+      let record = await requireRecord(input.binding, input.migrationId);
+      if (record.state === 'verified' && record.rollbacks.length > 0
+          && record.cutoverEvidence !== undefined) {
+        const fence = await inspectPoolFence(deps, input.binding, input.migrationId);
+        const registry = await registryFor(input.binding).snapshot();
+        if (fence.status !== 'absent' || registry.migrationRoute !== undefined) {
+          throw new SkillDomainMigrationError('conflict', 'completed rollback replay found route/fence disagreement', {
+            migrationId: input.migrationId, evidence: [...fence.evidence, JSON.stringify(registry.migrationRoute)],
+          });
+        }
+        await assertLegacyRoute(input);
+        return record;
+      }
+      // No writesEnabled API exists in F-4. Only cutover_read proves the direct
+      // rollback boundary; any unknown/later write state fails record validation.
+      if (record.state !== 'cutover_read' || record.cutoverEvidence === undefined
+          || record.cutoverIntent === undefined) {
+        throw new SkillDomainMigrationError('conflict', 'rollback requires cutover_read with writes never enabled', {
+          migrationId: input.migrationId, evidence: [record.state],
+        });
+      }
+      const activeCutoverEvidence = record.cutoverEvidence;
+      const cutoverRequestId = activeCutoverEvidence.requestId;
+      const requestId = `domain-migration-${input.migrationId}-rollback-${record.rollbacks.length}`;
+      if (record.rollbackIntent === undefined
+          || record.rollbackIntent.cutoverRequestId !== cutoverRequestId) {
+        const registry = await registryFor(input.binding).snapshot();
+        if (registry.epoch !== record.epoch || registry.migrationRoute === undefined) {
+          throw new SkillDomainMigrationError('conflict', 'cannot persist rollback intent over an unexplained route/epoch', {
+            migrationId: input.migrationId,
+          });
+        }
+        record = await updateRecord(input, current => {
+          if (current.state !== 'cutover_read'
+              || current.cutoverEvidence?.requestId !== cutoverRequestId) {
+            throw new Error('rollback intent raced with another migration state');
+          }
+          const nextIntent = { requestId, expectedEpoch: current.epoch, cutoverRequestId };
+          if (current.rollbackIntent !== undefined
+              && JSON.stringify(current.rollbackIntent) !== JSON.stringify(nextIntent)) {
+            throw new Error('rollback intent raced with different facts');
+          }
+          current.rollbackIntent = nextIntent;
+        });
+      }
+      const rollbackIntent = record.rollbackIntent;
+      if (rollbackIntent === undefined || rollbackIntent.requestId !== requestId) {
+        throw new SkillDomainMigrationError('conflict', 'rollback intent identity is ambiguous', {
+          migrationId: input.migrationId,
+        });
+      }
+
+      let registry = await registryFor(input.binding).snapshot();
+      if (registry.migrationRoute !== undefined) {
+        await requireFenced(input);
+        await readBackCutover(input, record);
+        await registryFor(input.binding).rollbackMigrationRoute({
+          requestId: rollbackIntent.requestId,
+          expectedEpoch: rollbackIntent.expectedEpoch,
+          migrationId: input.migrationId,
+        });
+      }
+      const released = await releasePoolFence(deps, input.binding, input.migrationId);
+      if (released.status !== 'absent') {
+        throw new SkillDomainMigrationError(
+          released.status === 'conflict' ? 'conflict' : 'blocked',
+          'rollback fence release is incomplete or conflicted; evidence retained',
+          { migrationId: input.migrationId, evidence: released.evidence },
+        );
+      }
+      registry = await registryFor(input.binding).snapshot();
+      if (registry.migrationRoute !== undefined || registry.currentView === undefined
+          || registry.currentView.viewId !== activeCutoverEvidence.viewId) {
+        throw new SkillDomainMigrationError('conflict', 'rollback did not retain the exact PoolView while removing the route', {
+          migrationId: input.migrationId,
+        });
+      }
+      assertViewMatches(record, registry.currentView);
+      const result = await updateRecord(input, current => {
+        if (current.state === 'verified'
+            && current.rollbacks.some(item => item.requestId === rollbackIntent.requestId)) return;
+        if (current.state !== 'cutover_read'
+            || current.cutoverEvidence?.requestId !== cutoverRequestId) {
+          throw new Error('rollback completion raced with another state');
+        }
+        current.state = 'verified';
+        current.epoch = registry.epoch;
+        current.rollbacks.push({
+          requestId: rollbackIntent.requestId,
+          cutoverRequestId,
+          fromEpoch: rollbackIntent.expectedEpoch,
+          toEpoch: registry.epoch,
+        });
+      });
+      await assertLegacyRoute(input);
+      deps.audit.write(
+        SKILL_AUDIT_EVENTS.DOMAIN_TRANSITION,
+        'action=domain_rollback',
+        `migration_id=${input.migrationId}`,
+        `view_id=${registry.currentView.viewId}`,
+        `epoch=${registry.epoch}`,
+        'writes_enabled=false',
+      );
+      return result;
+    } catch (error) {
+      const failure = routeFailure(error, input.migrationId, 'rollback');
+      auditRouteFailure('domain_rollback', input.migrationId, failure);
+      throw failure;
+    }
+  }
+
+  function routeFailure(
+    error: unknown,
+    migrationId: string,
+    action: 'cutover' | 'rollback',
+  ): SkillDomainMigrationError {
+    if (error instanceof SkillDomainMigrationError) return error;
+    const conflict = error instanceof DomainRegistryError
+      && error.kind !== 'store_error' && error.kind !== 'not_initialized';
+    return new SkillDomainMigrationError(
+      conflict ? 'conflict' : 'store_error',
+      `skill domain ${action} failed: ${formatErr(error)}`,
+      {
+        migrationId,
+        cause: error,
+        evidence: error instanceof DomainRegistryError ? error.evidence : [formatErr(error)],
+      },
+    );
+  }
+
+  function auditRouteFailure(
+    action: 'domain_cutover_read' | 'domain_rollback',
+    migrationId: string,
+    failure: SkillDomainMigrationError,
+  ): void {
+    deps.audit.write(
+      SKILL_AUDIT_EVENTS.DOMAIN_OPERATION_FAILED,
+      `action=${action}`,
+      `migration_id=${migrationId}`,
+      `kind=${failure.kind}`,
+      ...failure.evidence.map(item => `evidence=${item}`),
+    );
+  }
+
+  async function recordedInput(input: {
+    binding: SkillPoolBinding;
+    migrationId: string;
+  }): Promise<SkillDomainMigrationInput> {
+    try {
+      planPoolFence(input.binding, input.migrationId);
+    } catch (error) {
+      throw new SkillDomainMigrationError('invalid_argument', 'invalid migrationId or pool binding', {
+        migrationId: input.migrationId, cause: error, evidence: [formatErr(error)],
+      });
+    }
+    return normalizedInput({
+      ...input,
+      domainParent: (await requireRecord(input.binding, input.migrationId)).domainParent,
+    });
+  }
+
   async function status(input: {
     binding: SkillPoolBinding;
     migrationId: string;
   }): Promise<SkillDomainMigrationStatus> {
-    const normalized = normalizedInput({
-      ...input,
-      domainParent: (await requireRecord(input.binding, input.migrationId)).domainParent,
-    });
+    const normalized = await recordedInput(input);
     const record = await requireRecord(normalized.binding, normalized.migrationId);
     return {
       record,
@@ -1114,8 +1658,26 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
             await runVerification(input);
             break;
           case 'verified':
-            await assertVerifiedEvidence(input);
+            if (record.rollbacks.length > 0) {
+              if ((await inspectPoolFence(deps, input.binding, input.migrationId)).status !== 'absent') {
+                throw new SkillDomainMigrationError('conflict', 'rolled-back migration replay requires an absent fence', {
+                  migrationId: input.migrationId,
+                });
+              }
+              await assertLegacyRoute(input);
+              await assertBaselineHeads(input, record);
+            } else {
+              await assertVerifiedEvidence(input);
+            }
             return record;
+          case 'cutover_read': {
+            await requireFenced(input);
+            const intent = record.cutoverIntent;
+            if (intent === undefined) throw new Error('cutover_read intent disappeared');
+            await assertBaselineHeads(input, record);
+            await readBackCutover(input, record);
+            return record;
+          }
         }
       }
     } catch (error) {
@@ -1137,5 +1699,5 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
     }
   }
 
-  return { status, prepareOrResume };
+  return { status, prepareOrResume, cutover, rollback };
 }

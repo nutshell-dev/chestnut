@@ -13,13 +13,17 @@ import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import {
   DomainRegistryError,
   type AdvancePoolViewInput,
+  type DomainMigrationRoute,
   type DomainRegistryMember,
   type DomainRegistryRecord,
   type DomainId,
   type MemberState,
   type PoolId,
   type PoolView,
+  type MigrationRouteBindingInput,
   type PrepareDomainMemberInput,
+  type RestoreMigrationRouteInput,
+  type RollbackMigrationRouteInput,
   type SkillDomainRegistry,
   type SkillId,
   type TransitionDomainMemberInput,
@@ -28,7 +32,8 @@ import { SKILL_DOMAIN_REGISTRY_FILE } from './skill-paths.js';
 import { withSkillStateLock } from './state-lock.js';
 
 type MemberRegistryAction = 'prepare' | 'activate' | 'retire';
-type DomainRegistryAction = MemberRegistryAction | 'advance_view';
+type MigrationRouteAction = 'restore_route' | 'rollback_route';
+type DomainRegistryAction = MemberRegistryAction | 'advance_view' | MigrationRouteAction;
 
 /** 请求幂等日志是内部持久细节，不进入公开快照或模块 barrel。 */
 interface DomainRegistryOperationBase {
@@ -48,14 +53,32 @@ interface AdvanceViewOperationRecord extends DomainRegistryOperationBase {
   result: PoolView;
 }
 
-type DomainRegistryOperationRecord = MemberOperationRecord | AdvanceViewOperationRecord;
+interface RestoreRouteOperationRecord extends DomainRegistryOperationBase {
+  action: 'restore_route';
+  migrationId: string;
+  result: PoolView;
+}
+
+interface RollbackRouteOperationRecord extends DomainRegistryOperationBase {
+  action: 'rollback_route';
+  migrationId: string;
+  result: PoolView;
+}
+
+type DomainRegistryOperationRecord =
+  | MemberOperationRecord
+  | AdvanceViewOperationRecord
+  | RestoreRouteOperationRecord
+  | RollbackRouteOperationRecord;
 
 interface DomainRegistryStoredRecord extends DomainRegistryRecord {
   operations: DomainRegistryOperationRecord[];
 }
 
 const MEMBER_STATES: readonly MemberState[] = ['preparing', 'active', 'retired'];
-const ACTIONS: readonly DomainRegistryAction[] = ['prepare', 'activate', 'retire', 'advance_view'];
+const ACTIONS: readonly DomainRegistryAction[] = [
+  'prepare', 'activate', 'retire', 'advance_view', 'restore_route', 'rollback_route',
+];
 
 export interface SkillDomainRegistryOptions {
   routingDir: string;
@@ -133,6 +156,25 @@ function assertPoolView(value: unknown, pathHint: string): asserts value is Pool
   }
 }
 
+function assertMigrationRoute(
+  value: unknown,
+  pathHint: string,
+): asserts value is DomainMigrationRoute {
+  if (!isRecord(value) || typeof value.migrationId !== 'string' || value.migrationId.length === 0
+      || typeof value.poolId !== 'string' || value.poolId.length === 0
+      || typeof value.legacyRepositoryDir !== 'string' || value.legacyRepositoryDir.length === 0
+      || typeof value.legacyStateArchive !== 'string' || value.legacyStateArchive.length === 0
+      || typeof value.legacyWorkspaceArchive !== 'string' || value.legacyWorkspaceArchive.length === 0
+      || typeof value.legacyRepositoryArchive !== 'string' || value.legacyRepositoryArchive.length === 0
+      || !isEpoch(value.epoch) || typeof value.viewId !== 'string' || value.viewId.length === 0) {
+    throw corrupt(`corrupt domain migration route: ${pathHint}`);
+  }
+}
+
+function copyMigrationRoute(route: DomainMigrationRoute): DomainMigrationRoute {
+  return { ...route };
+}
+
 function assertOperation(
   value: unknown,
   pathHint: string,
@@ -142,15 +184,22 @@ function assertOperation(
     && typeof value.action === 'string' && ACTIONS.includes(value.action as DomainRegistryAction)
     && typeof value.input === 'string' && value.input.length > 0
     && isEpoch(value.fromEpoch) && isEpoch(value.toEpoch);
-  if (!valid) throw corrupt(`corrupt domain registry operation: ${pathHint}`);
+  if (!valid || ((value.action === 'restore_route' || value.action === 'rollback_route')
+      && (typeof value.migrationId !== 'string' || value.migrationId.length === 0))) {
+    throw corrupt(`corrupt domain registry operation: ${pathHint}`);
+  }
   if (!isEpoch(value.fromEpoch) || !isEpoch(value.toEpoch)
       || value.toEpoch !== value.fromEpoch + 1) {
     throw corrupt(`domain registry operation epoch is not adjacent: ${pathHint}`);
   }
-  if (value.action === 'advance_view') {
+  if (value.action === 'advance_view' || value.action === 'restore_route'
+      || value.action === 'rollback_route') {
     assertPoolView(value.result, `${pathHint}.result`);
-    if (value.result.epoch !== value.toEpoch) {
+    if (value.action === 'advance_view' && value.result.epoch !== value.toEpoch) {
       throw corrupt(`domain pool view epoch does not match its operation: ${pathHint}`);
+    }
+    if (value.action !== 'advance_view' && value.result.epoch > value.toEpoch) {
+      throw corrupt(`migration route operation result exceeds registry epoch: ${pathHint}`);
     }
     return;
   }
@@ -202,13 +251,23 @@ function assertRegistry(value: unknown): asserts value is DomainRegistryStoredRe
       throw corrupt('domain pool view epoch exceeds registry epoch: currentView');
     }
   }
+  if (value.migrationRoute !== undefined) {
+    assertMigrationRoute(value.migrationRoute, 'migrationRoute');
+    if (value.migrationRoute.poolId !== value.poolId || value.currentView === undefined
+        || value.migrationRoute.viewId !== value.currentView.viewId
+        || value.migrationRoute.epoch > value.epoch
+        || value.migrationRoute.epoch < value.currentView.epoch) {
+      throw corrupt('domain migration route does not match pool/currentView/epoch');
+    }
+  }
   const requestIds = new Set<string>();
   for (const [index, operation] of value.operations.entries()) {
     assertOperation(operation, `operations[${index}]`);
     if (operation.toEpoch > value.epoch || requestIds.has(operation.requestId)) {
       throw corrupt(`corrupt domain registry operation linkage: operations[${index}]`);
     }
-    const viewMembers = operation.action === 'advance_view'
+    const viewMembers = operation.action === 'advance_view' || operation.action === 'restore_route'
+        || operation.action === 'rollback_route'
       ? operation.result.members
       : [operation.result];
     if (viewMembers.some(member => !skillIds.has(member.skillId))) {
@@ -329,6 +388,25 @@ function requireEpoch(value: number): void {
   }
 }
 
+function requireMigrationRouteBinding(input: MigrationRouteBindingInput): void {
+  requireNonEmpty(input.migrationId, 'migrationId');
+  for (const [field, value] of Object.entries({
+    legacyRepositoryDir: input.legacyRepositoryDir,
+    legacyStateArchive: input.legacyStateArchive,
+    legacyWorkspaceArchive: input.legacyWorkspaceArchive,
+    legacyRepositoryArchive: input.legacyRepositoryArchive,
+  })) requireNonEmpty(value, field);
+}
+
+function routeFromInput(
+  input: MigrationRouteBindingInput,
+  poolId: PoolId,
+  epoch: number,
+  viewId: string,
+): DomainMigrationRoute {
+  return { ...input, poolId, epoch, viewId };
+}
+
 function copyMember(member: DomainRegistryMember): DomainRegistryMember {
   return { ...member };
 }
@@ -348,6 +426,8 @@ function publicRecord(record: DomainRegistryStoredRecord): DomainRegistryRecord 
     epoch: record.epoch,
     members: record.members.map(copyMember),
     ...(record.currentView !== undefined ? { currentView: copyView(record.currentView) } : {}),
+    ...(record.migrationRoute !== undefined
+      ? { migrationRoute: copyMigrationRoute(record.migrationRoute) } : {}),
   };
 }
 
@@ -439,6 +519,7 @@ function operationInput(
       activate: advance.activate ?? [],
       retire: advance.retire ?? [],
       versions: advance.versions,
+      ...(advance.migrationRoute !== undefined ? { migrationRoute: advance.migrationRoute } : {}),
     });
   }
   const transition = input as TransitionDomainMemberInput;
@@ -458,7 +539,8 @@ function replay(
       `domain registry requestId was already used with different input: ${requestId}`,
     );
   }
-  return prior.action === 'advance_view'
+  return prior.action === 'advance_view' || prior.action === 'restore_route'
+      || prior.action === 'rollback_route'
     ? { ...prior, result: copyView(prior.result) }
     : { ...prior, result: copyMember(prior.result) };
 }
@@ -558,8 +640,8 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
         const record = await requireRegistry(stateFs);
         const prior = replay(record, input.requestId, serialized);
         if (prior !== null) {
-          if (prior.action === 'advance_view') {
-            throw corrupt(`domain registry member request replayed as advance_view: ${input.requestId}`);
+          if (prior.action !== 'prepare' && prior.action !== 'activate' && prior.action !== 'retire') {
+            throw corrupt(`domain registry member request replayed as a view/route operation: ${input.requestId}`);
           }
           return {
             member: copyMember(prior.result),
@@ -617,8 +699,8 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
         const record = await requireRegistry(stateFs);
         const prior = replay(record, input.requestId, serialized);
         if (prior !== null) {
-          if (prior.action === 'advance_view') {
-            throw corrupt(`domain registry member request replayed as advance_view: ${input.requestId}`);
+          if (prior.action !== 'prepare' && prior.action !== 'activate' && prior.action !== 'retire') {
+            throw corrupt(`domain registry member request replayed as a view/route operation: ${input.requestId}`);
           }
           return {
             member: copyMember(prior.result),
@@ -676,6 +758,7 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
   async function advanceView(input: AdvancePoolViewInput): Promise<PoolView> {
     requireNonEmpty(input.requestId, 'requestId');
     requireEpoch(input.expectedEpoch);
+    if (input.migrationRoute !== undefined) requireMigrationRouteBinding(input.migrationRoute);
     if (!Array.isArray(input.versions)
         || (input.activate !== undefined && !Array.isArray(input.activate))
         || (input.retire !== undefined && !Array.isArray(input.retire))) {
@@ -715,6 +798,12 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
           };
         }
         requireEpochMatch(record, input.expectedEpoch);
+        if (input.migrationRoute !== undefined && record.currentView !== undefined) {
+          throw new DomainRegistryError(
+            'invalid_transition',
+            'an existing migration PoolView must be restored by restoreMigrationRoute, not replaced',
+          );
+        }
         const activateIds = new Set(activate);
         const retireIds = new Set(retire);
         for (const skillId of [...activateIds, ...retireIds]) {
@@ -764,6 +853,10 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
           })),
         };
         record.currentView = view;
+        const route = input.migrationRoute ?? record.migrationRoute;
+        if (route !== undefined) {
+          record.migrationRoute = routeFromInput(route, record.poolId, record.epoch, view.viewId);
+        }
         record.operations.push({
           requestId: input.requestId,
           action: 'advance_view',
@@ -790,6 +883,124 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
     return copyView(outcome.view);
   }
 
+  async function migrationRoute(): Promise<DomainMigrationRoute | null> {
+    const record = await readRegistry(stateFs);
+    return record?.migrationRoute === undefined ? null : copyMigrationRoute(record.migrationRoute);
+  }
+
+  async function restoreMigrationRoute(input: RestoreMigrationRouteInput): Promise<PoolView> {
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.viewId, 'viewId');
+    requireEpoch(input.expectedEpoch);
+    requireMigrationRouteBinding(input);
+    const serialized = JSON.stringify({
+      action: 'restore_route',
+      expectedEpoch: input.expectedEpoch,
+      migrationId: input.migrationId,
+      legacyRepositoryDir: input.legacyRepositoryDir,
+      legacyStateArchive: input.legacyStateArchive,
+      legacyWorkspaceArchive: input.legacyWorkspaceArchive,
+      legacyRepositoryArchive: input.legacyRepositoryArchive,
+      viewId: input.viewId,
+    });
+    const outcome = await withFailureAudit(opts.audit, 'restore_route', { ...input }, async () =>
+      withSkillStateLock(stateFs, async (): Promise<AdvanceViewOutcome> => {
+        const record = await requireRegistry(stateFs);
+        const prior = replay(record, input.requestId, serialized);
+        if (prior !== null) {
+          if (prior.action !== 'restore_route') {
+            throw corrupt(`migration restore request replayed as another operation: ${input.requestId}`);
+          }
+          return {
+            view: copyView(prior.result), poolId: record.poolId,
+            fromEpoch: record.epoch, toEpoch: record.epoch, replay: true,
+          };
+        }
+        requireEpochMatch(record, input.expectedEpoch);
+        if (record.migrationRoute !== undefined || record.currentView === undefined
+            || record.currentView.viewId !== input.viewId) {
+          throw new DomainRegistryError(
+            'invalid_transition',
+            'migration route restore requires the exact retained PoolView and no active route',
+          );
+        }
+        const fromEpoch = record.epoch;
+        record.epoch += 1;
+        record.migrationRoute = routeFromInput(input, record.poolId, record.epoch, input.viewId);
+        const view = copyView(record.currentView);
+        record.operations.push({
+          requestId: input.requestId,
+          action: 'restore_route',
+          migrationId: input.migrationId,
+          input: serialized,
+          result: copyView(view),
+          fromEpoch,
+          toEpoch: record.epoch,
+        });
+        await writeRegistry(stateFs, record);
+        return { view, poolId: record.poolId, fromEpoch, toEpoch: record.epoch, replay: false };
+      }));
+    if (!outcome.replay) {
+      auditTransition(opts.audit, 'restore_route', input.requestId, outcome.poolId,
+        outcome.fromEpoch, outcome.toEpoch, undefined, outcome.view);
+    }
+    return copyView(outcome.view);
+  }
+
+  async function rollbackMigrationRoute(input: RollbackMigrationRouteInput): Promise<PoolView> {
+    requireNonEmpty(input.requestId, 'requestId');
+    requireNonEmpty(input.migrationId, 'migrationId');
+    requireEpoch(input.expectedEpoch);
+    const serialized = JSON.stringify({
+      action: 'rollback_route',
+      expectedEpoch: input.expectedEpoch,
+      migrationId: input.migrationId,
+    });
+    const outcome = await withFailureAudit(opts.audit, 'rollback_route', { ...input }, async () =>
+      withSkillStateLock(stateFs, async (): Promise<AdvanceViewOutcome> => {
+        const record = await requireRegistry(stateFs);
+        const prior = replay(record, input.requestId, serialized);
+        if (prior !== null) {
+          if (prior.action !== 'rollback_route') {
+            throw corrupt(`migration rollback request replayed as another operation: ${input.requestId}`);
+          }
+          return {
+            view: copyView(prior.result), poolId: record.poolId,
+            fromEpoch: record.epoch, toEpoch: record.epoch, replay: true,
+          };
+        }
+        requireEpochMatch(record, input.expectedEpoch);
+        if (record.migrationRoute?.migrationId !== input.migrationId
+            || record.currentView === undefined
+            || record.migrationRoute.viewId !== record.currentView.viewId) {
+          throw new DomainRegistryError(
+            'invalid_transition',
+            'migration route rollback requires the matching active route and PoolView',
+          );
+        }
+        const fromEpoch = record.epoch;
+        const view = copyView(record.currentView);
+        record.epoch += 1;
+        delete record.migrationRoute;
+        record.operations.push({
+          requestId: input.requestId,
+          action: 'rollback_route',
+          migrationId: input.migrationId,
+          input: serialized,
+          result: copyView(view),
+          fromEpoch,
+          toEpoch: record.epoch,
+        });
+        await writeRegistry(stateFs, record);
+        return { view, poolId: record.poolId, fromEpoch, toEpoch: record.epoch, replay: false };
+      }));
+    if (!outcome.replay) {
+      auditTransition(opts.audit, 'rollback_route', input.requestId, outcome.poolId,
+        outcome.fromEpoch, outcome.toEpoch, undefined, outcome.view);
+    }
+    return copyView(outcome.view);
+  }
+
   return {
     initialize,
     snapshot,
@@ -799,5 +1010,8 @@ export function createSkillDomainRegistry(opts: SkillDomainRegistryOptions): Ski
     retireMember: input => transitionMember('retire', input),
     captureView,
     advanceView,
+    migrationRoute,
+    restoreMigrationRoute,
+    rollbackMigrationRoute,
   };
 }
