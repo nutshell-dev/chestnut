@@ -79,6 +79,8 @@ export type {
   MemberState,
   DomainRegistryMember,
   DomainRegistryRecord,
+  DomainFirstWriteIntent,
+  EnableDomainWritesInput,
   PrepareDomainMemberInput,
   TransitionDomainMemberInput,
   PoolView,
@@ -125,4 +127,17 @@ export type {
   MigrationCutoverEvidence,
   MigrationRollbackIntent,
   MigrationRollbackEvidence,
+  MigrationWriteEnableIntent,
 } from './domain-migration.js';
+// Phase 2336 Step G：域业务写内部能力；公开 SkillVersions 方法签名不变。
+export { createSkillDomainWriter } from './domain-write.js';
+export type {
+  DomainImportRecord,
+  SkillDomainWriter,
+  SkillDomainWriterOptions,
+} from './domain-write.js';
+export type {
+  DomainSkillEditRecord,
+  DomainViewIntent,
+  DomainWriteRecoveryFact,
+} from './edit-store.js';

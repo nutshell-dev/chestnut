@@ -4,13 +4,13 @@ import {
   DISPATCH_VERSION_STATE_DIR_NAME,
   DISPATCH_WORKSPACES_DIR_NAME,
 } from './skill-paths.js';
-import type { SkillVersionsOptions } from './version-service.js';
-
-/** SkillVersions 消费的单池物理绑定；仅含路径，不执行 I/O。 */
-export type SkillPoolBinding = Pick<
-  SkillVersionsOptions,
-  'repositoryDir' | 'workspaceParent' | 'stateDir' | 'routingDir'
->;
+/** SkillVersions 消费的单池物理绑定；仅含路径，不执行 I/O，也不反向依赖服务编排。 */
+export interface SkillPoolBinding {
+  repositoryDir: string;
+  workspaceParent: string;
+  stateDir: string;
+  routingDir: string;
+}
 
 /**
  * 解析 Motion clawspace 内的单池路径四元组（Phase 2336 Step F-1/F-1b）。

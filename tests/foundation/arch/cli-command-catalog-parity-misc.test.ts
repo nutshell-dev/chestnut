@@ -18,7 +18,7 @@ describe('phase 1874 Step L: skill/watchdog/audit 族 catalog parity（族 3a）
   it('catalog 单源：族 id 全集 + runtimeLiteral 标记（audit --file/--col）', () => {
     expect(MISC_COMMAND_CATALOG.map((spec) => spec.id)).toEqual([
       'skill/install', 'skill/list',
-      'skill/pool-migrate/prepare', 'skill/pool-migrate/cutover',
+      'skill/pool-migrate/prepare', 'skill/pool-migrate/enable-writes', 'skill/pool-migrate/cutover',
       'skill/pool-migrate/rollback', 'skill/pool-migrate/status',
       // Phase 1929 Step B：dispatch 编辑/历史迁入独立 dispatch-skill 命令族
       'dispatch-skill/edit/begin', 'dispatch-skill/edit/submit', 'dispatch-skill/edit/basis', 'dispatch-skill/edit/retry', 'dispatch-skill/edit/status',
@@ -45,6 +45,7 @@ describe('phase 1874 Step L: skill/watchdog/audit 族 catalog parity（族 3a）
       "miscShape(skillCmd.command('list'), 'skill/list')",
       "miscShape(skillPoolMigrateCmd.command('prepare <migrationId>'), 'skill/pool-migrate/prepare')",
       "miscShape(skillPoolMigrateCmd.command(`${verb} <migrationId>`), `skill/pool-migrate/${verb}`)",
+      "miscShape(skillPoolMigrateCmd.command('enable-writes <migrationId>'), 'skill/pool-migrate/enable-writes')",
       "miscShape(skillPoolMigrateCmd.command('status <migrationId>'), 'skill/pool-migrate/status')",
       // Phase 1929 Step B：dispatch-skill edit 子族 + dispatch-skill history
       "miscShape(dispatchSkillEditCmd.command('begin <name>'), 'dispatch-skill/edit/begin')",

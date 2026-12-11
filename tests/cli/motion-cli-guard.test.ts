@@ -100,7 +100,7 @@ function buildProgram(actionSpy: ReturnType<typeof vi.fn>): Command {
   skill.command('install').option('--claw <id>').action(actionSpy);
   skill.command('list').option('--claw <id>').action(actionSpy);
   const poolMigrate = skill.command('pool-migrate');
-  for (const verb of ['prepare', 'cutover', 'rollback', 'status']) {
+  for (const verb of ['prepare', 'cutover', 'enable-writes', 'rollback', 'status']) {
     poolMigrate.command(verb).action(actionSpy);
   }
 
@@ -482,7 +482,7 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
   });
 
   describe('skill pool migration access', () => {
-    for (const verb of ['prepare', 'cutover', 'rollback', 'status']) {
+    for (const verb of ['prepare', 'cutover', 'enable-writes', 'rollback', 'status']) {
       it.each(['alice', 'task-123', ''])(`rejects ${verb} for caller=%s`, async caller => {
         expect(await runCli(['skill', 'pool-migrate', verb], caller))
           .toEqual({ actionCalls: 0, exitCode: 1 });

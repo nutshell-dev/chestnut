@@ -40,6 +40,7 @@ const EXACT_ENTRIES: readonly RegistryEntry[] = [
   { path: 'watchdog/stop', operation: 'stop', commandName: 'watchdog/stop' },
   { path: 'skill/pool-migrate/prepare', operation: 'configure', commandName: 'skill/pool-migrate/prepare' },
   { path: 'skill/pool-migrate/cutover', operation: 'configure', commandName: 'skill/pool-migrate/cutover' },
+  { path: 'skill/pool-migrate/enable-writes', operation: 'configure', commandName: 'skill/pool-migrate/enable-writes' },
   { path: 'skill/pool-migrate/rollback', operation: 'configure', commandName: 'skill/pool-migrate/rollback' },
   { path: 'skill/pool-migrate/status', operation: 'read', commandName: 'skill/pool-migrate/status' },
   { path: 'dispatch-skill/list', operation: 'read', commandName: 'dispatch-skill/list' },

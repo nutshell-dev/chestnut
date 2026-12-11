@@ -47,7 +47,7 @@ describe.skipIf(!gitAvailable)('skill pool-migrate CLI', () => {
     }
   });
 
-  it('registers all four verbs and runs prepare/cutover/status/rollback/recutover on the specified isolated pool', async context => {
+  it('registers all five verbs and runs prepare/cutover/status/rollback/recutover/enable-writes on the specified isolated pool', async context => {
     const root = await createTrackedTempDir('skill-pool-migrate-cli-');
     await withCleanupPreservingError(async () => {
       const clawspace = path.join(root, 'isolated-clawspace');
@@ -83,10 +83,13 @@ describe.skipIf(!gitAvailable)('skill pool-migrate CLI', () => {
 
       const help = await run(['skill', 'pool-migrate', '--help']);
       expect(help.exitCode).toBe(0);
-      for (const verb of ['prepare', 'cutover', 'rollback', 'status']) {
+      for (const verb of ['prepare', 'cutover', 'enable-writes', 'rollback', 'status']) {
         expect(help.stdout).toContain(verb);
       }
-      expect(help.stdout).not.toContain('enable-writes');
+      expect(help.stdout).toContain('enable-writes');
+      const enableHelp = await run(['skill', 'pool-migrate', 'enable-writes', '--help']);
+      expect(enableHelp.exitCode).toBe(0);
+      expect(enableHelp.stdout).toContain('--confirm-no-rollback');
 
       const prepare = await run([
         'skill', 'pool-migrate', 'prepare', 'cli-f4', '--pool-root', clawspace,
@@ -99,6 +102,11 @@ describe.skipIf(!gitAvailable)('skill pool-migrate CLI', () => {
       expect(prepare.stdout).toContain('"state": "verified"');
       expect(prepare.stdout).toContain('"writesEnabled": false');
       expect(fs.lstatSync(binding.repositoryDir).isFile()).toBe(true);
+      const prematureEnable = await run([
+        'skill', 'pool-migrate', 'enable-writes', 'cli-f4', '--pool-root', clawspace, '--confirm-no-rollback',
+      ]);
+      expect(prematureEnable.exitCode).toBe(1);
+      expect(prematureEnable.stderr).toContain('requires cutover_read');
 
       // Existing old-entry processes cannot read or write the fenced live paths.
       const fencedRead = await run(['skill', 'pool-migrate', 'status', 'cli-f4', '--pool-root', clawspace]);
@@ -109,6 +117,7 @@ describe.skipIf(!gitAvailable)('skill pool-migrate CLI', () => {
       expect(cutover.exitCode).toBe(0);
       expect(cutover.stdout).toContain('"state": "cutover_read"');
       expect(cutover.stdout).toContain('"viewId": "view-');
+      expect(cutover.stdout).toContain('"writesEnabled": false');
       const routed = await createSkillVersions({ ...binding, fsFactory, audit: noopAuditLog });
       await expect(routed.loadPublished('alpha')).resolves.toBe(content);
       await expect(routed.beginEdit({
@@ -119,14 +128,31 @@ describe.skipIf(!gitAvailable)('skill pool-migrate CLI', () => {
       const status = await run(['skill', 'pool-migrate', 'status', 'cli-f4', '--pool-root', clawspace]);
       expect(status.exitCode).toBe(0);
       expect(status.stdout).toContain('"state": "cutover_read"');
+      expect(status.stdout).toContain('"writesEnabled": false');
       const rollback = await run(['skill', 'pool-migrate', 'rollback', 'cli-f4', '--pool-root', clawspace]);
       expect(rollback.exitCode).toBe(0);
       expect(rollback.stdout).toContain('"state": "verified"');
+      expect(rollback.stdout).toContain('"writesEnabled": false');
       expect(fs.lstatSync(binding.repositoryDir).isDirectory()).toBe(true);
       const recutover = await run(['skill', 'pool-migrate', 'cutover', 'cli-f4', '--pool-root', clawspace]);
       expect(recutover.exitCode).toBe(0);
       expect(recutover.stdout).toContain('"state": "cutover_read"');
       expect(recutover.stdout).toContain('"rollbackCount": 1');
+      expect(recutover.stdout).toContain('"writesEnabled": false');
+
+      const missingConfirmation = await run([
+        'skill', 'pool-migrate', 'enable-writes', 'cli-f4', '--pool-root', clawspace,
+      ]);
+      expect(missingConfirmation.exitCode).toBe(1);
+      expect(`${missingConfirmation.stdout}\n${missingConfirmation.stderr}`).toContain('confirm-no-rollback');
+      const enabled = await run([
+        'skill', 'pool-migrate', 'enable-writes', 'cli-f4', '--pool-root', clawspace, '--confirm-no-rollback',
+      ]);
+      expect(enabled.exitCode, `${enabled.stdout}\n${enabled.stderr}`).toBe(0);
+      expect(enabled.stdout).toContain('"writesEnabled": true');
+      expect(enabled.stdout).toContain('first new domain write intent');
+      const enabledStatus = await run(['skill', 'pool-migrate', 'status', 'cli-f4', '--pool-root', clawspace]);
+      expect(enabledStatus.stdout).toContain('"writesEnabled": true');
 
       const relative = await run(['skill', 'pool-migrate', 'status', 'cli-f4', '--pool-root', 'relative']);
       expect(relative.exitCode).toBe(1);
