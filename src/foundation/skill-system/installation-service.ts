@@ -14,10 +14,8 @@ import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { newShortUuid } from '../node-utils/index.js';
-import {
-  createSkillVersions,
-  type SkillVersionsOptions,
-} from './version-service.js';
+import { createSkillVersions } from './version-service.js';
+import type { SkillPoolBinding } from './pool-binding.js';
 import type { SkillVersions } from './version-types.js';
 import {
   assertSupportedInstallIntent,
@@ -44,7 +42,7 @@ interface InstallationOptions {
   audit: AuditLog;
   localSkillsDirectory: string;
   localInstallationDirectory: string;
-  versions: Pick<SkillVersionsOptions, 'repositoryDir' | 'workspaceParent' | 'stateDir'>;
+  versions: SkillPoolBinding;
 }
 
 const SKILL_NAME_PATTERN_MESSAGE = (name: string): string => JSON.stringify(name);

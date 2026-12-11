@@ -42,8 +42,7 @@ import { composeStatusMotionGuidance } from './motion-guidance-composer.js';
 import { createSkillTool } from '../foundation/skill-system/index.js';
 import {
   createSkillVersions as defaultCreateSkillVersions,
-  DISPATCH_WORKSPACES_DIR_NAME,
-  DISPATCH_VERSION_STATE_DIR_NAME,
+  resolveSkillPoolBinding,
   type SkillVersions,
 } from '../foundation/skill-system/index.js';
 import { CLAWS_DIR } from '../foundation/claw-identity/index.js';
@@ -248,9 +247,10 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
     const createSkillVersionsFn = input.createSkillVersions ?? defaultCreateSkillVersions;
     try {
       skillVersions = await createSkillVersionsFn({
-        repositoryDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
-        workspaceParent: path.join(motionClawspace, DISPATCH_WORKSPACES_DIR_NAME),
-        stateDir: path.join(motionClawspace, DISPATCH_VERSION_STATE_DIR_NAME),
+        ...resolveSkillPoolBinding({
+          clawspaceDir: motionClawspace,
+          repositoryDirName: DISPATCH_SKILLS_SUBDIR,
+        }),
         fsFactory,
         audit: auditWriter,
       });

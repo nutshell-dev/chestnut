@@ -19,8 +19,7 @@ import {
   SKILLS_DIR_DEFAULT,
   createSkillInstallations,
   createSkillVersions,
-  DISPATCH_WORKSPACES_DIR_NAME,
-  DISPATCH_VERSION_STATE_DIR_NAME,
+  resolveSkillPoolBinding,
   SkillInstallationError,
   type SkillInstallations,
   type SkillInstallationResult,
@@ -69,9 +68,10 @@ export async function createDispatchVersions(
   const motionClawspace = path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR);
   const createFn = factory ?? createSkillVersions;
   return createFn({
-    repositoryDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
-    workspaceParent: path.join(motionClawspace, DISPATCH_WORKSPACES_DIR_NAME),
-    stateDir: path.join(motionClawspace, DISPATCH_VERSION_STATE_DIR_NAME),
+    ...resolveSkillPoolBinding({
+      clawspaceDir: motionClawspace,
+      repositoryDirName: DISPATCH_SKILLS_SUBDIR,
+    }),
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
   });
@@ -90,11 +90,10 @@ function bindInstallations(
     audit: toFullAudit(audit),
     localSkillsDirectory: path.join(motionDir, SKILLS_DIR_DEFAULT),
     localInstallationDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
-    versions: {
-      repositoryDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
-      workspaceParent: path.join(motionClawspace, DISPATCH_WORKSPACES_DIR_NAME),
-      stateDir: path.join(motionClawspace, DISPATCH_VERSION_STATE_DIR_NAME),
-    },
+    versions: resolveSkillPoolBinding({
+      clawspaceDir: motionClawspace,
+      repositoryDirName: DISPATCH_SKILLS_SUBDIR,
+    }),
   });
   return { motionDir, installations };
 }
