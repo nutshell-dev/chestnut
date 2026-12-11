@@ -44,6 +44,9 @@ export type {
 } from './version-types.js';
 export { SkillVersionError } from './version-types.js';
 export { DISPATCH_WORKSPACES_DIR_NAME, DISPATCH_VERSION_STATE_DIR_NAME } from './skill-paths.js';
+// Phase 2336 Step F-1：单池路径绑定唯一解析；纯函数，不创建版本资源。
+export { resolveSkillPoolBinding } from './pool-binding.js';
+export type { SkillPoolBinding } from './pool-binding.js';
 // Phase 2336 Step C：公开登记能力与契约；内部持久 store 不导出。
 export { createSkillDomainRegistry } from './domain-registry.js';
 export type { SkillDomainRegistryOptions } from './domain-registry.js';
