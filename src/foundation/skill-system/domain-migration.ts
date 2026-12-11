@@ -7,8 +7,6 @@ import * as path from 'path';
 import { isFileNotFound } from '../fs/index.js';
 import { formatErr, sha256Hex } from '../node-utils/index.js';
 import {
-  inspectVersionRepository,
-  openVersionStoreArchive,
   type VersionId,
   type VersionStore,
   type VersionStoreArchive,
@@ -41,6 +39,7 @@ import {
   type PoolFenceDependencies,
   type PoolFenceFacts,
 } from './write-fence.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 export type SkillDomainMigrationState =
   | 'registered'
@@ -449,7 +448,13 @@ function validateRecord(
   return record;
 }
 
-export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDomainMigration {
+export interface SkillDomainMigrationDependencies extends PoolFenceDependencies {
+  /** 测试注入；生产为空，用真实 VersionStore。 */
+  versionStore?: VersionStoreAccess;
+}
+
+export function createSkillDomainMigration(deps: SkillDomainMigrationDependencies): SkillDomainMigration {
+  const access = deps.versionStore ?? REAL_VERSION_STORE_ACCESS;
   const registryFor = (binding: SkillPoolBinding): SkillDomainRegistry => createSkillDomainRegistry({
     routingDir: binding.routingDir,
     fsFactory: deps.fsFactory,
@@ -540,7 +545,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
         migrationId: input.migrationId, evidence: [JSON.stringify(route)],
       });
     }
-    const legacyInspection = await inspectVersionRepository({
+    const legacyInspection = await access.inspectRepository({
       repositoryDir: input.binding.repositoryDir,
       fs: deps.fsFactory(input.binding.repositoryDir),
     });
@@ -663,7 +668,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
 
   async function openLegacyArchive(input: SkillDomainMigrationInput): Promise<VersionStoreArchive> {
     const record = await requireRecord(input.binding, input.migrationId);
-    return openVersionStoreArchive({
+    return access.openArchive({
       repositoryDir: record.legacy.repositoryArchive,
       originalRepositoryDir: record.legacy.repositoryDir,
       fs: deps.fsFactory(record.legacy.repositoryArchive),
@@ -675,7 +680,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
   async function captureFrozenPool(input: SkillDomainMigrationInput): Promise<FrozenPoolFacts> {
     await requireFenced(input);
     const record = await requireRecord(input.binding, input.migrationId);
-    const inspection = await inspectVersionRepository({
+    const inspection = await access.inspectRepository({
       repositoryDir: record.legacy.repositoryArchive,
       fs: deps.fsFactory(record.legacy.repositoryArchive),
     });
@@ -778,6 +783,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
       domainParent: record.domainParent,
       fsFactory: deps.fsFactory,
       audit: deps.audit,
+      versionStore: deps.versionStore,
     }, {
       poolId: record.poolId,
       domainId: member.domainId,
@@ -890,6 +896,7 @@ export function createSkillDomainMigration(deps: PoolFenceDependencies): SkillDo
         domainParent: record.domainParent,
         fsFactory: deps.fsFactory,
         audit: deps.audit,
+        versionStore: deps.versionStore,
       }, {
         poolId: record.poolId,
         domainId: member.domainId,

@@ -11,8 +11,6 @@ import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import {
-  createVersionStore,
-  openVersionStoreArchive,
   VersionStoreError,
   type VersionId,
   type VersionStore,
@@ -21,6 +19,7 @@ import {
 import { SkillSystem } from './registry.js';
 import type { FixedReadSelection, PoolReadRoute } from './version-ref.js';
 import { SkillVersionError } from './version-types.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 const FIXED_TMP_DIR = 'tmp';
 
@@ -34,6 +33,8 @@ export interface FixedReadDependencies {
   audit: AuditLog;
   /** 仅 source=legacy 使用；archive/domain 绝不回退到它。 */
   legacyStore: VersionStore | null;
+  /** 测试注入；生产为空，用真实 VersionStore。 */
+  versionStore?: VersionStoreAccess;
 }
 
 function errorKind(error: VersionStoreError): 'not_found' | 'invalid_argument' | 'store_error' {
@@ -112,10 +113,11 @@ export async function withRoutedStore<T>(
   deps: FixedReadDependencies,
   operation: (store: FixedReadStore) => Promise<T>,
 ): Promise<T> {
+  const access = deps.versionStore ?? REAL_VERSION_STORE_ACCESS;
   if (route.source === 'legacy') {
     if (deps.legacyStore !== null) return operation(deps.legacyStore);
     // domain 路由前的 raw 引用仍可读原整池；服务本身并未持有 legacy store。
-    const store = await createVersionStore({
+    const store = await access.openStore({
       repositoryDir: route.repositoryDir,
       workspaceParent: deps.workspaceParent,
       fs: deps.fsFactory(route.repositoryDir),
@@ -126,7 +128,7 @@ export async function withRoutedStore<T>(
   }
   if (route.source === 'archive') {
     return withIsolatedTemp(deps, async scratchDir => {
-      const archive = await openVersionStoreArchive({
+      const archive = await access.openArchive({
         repositoryDir: route.repositoryDir,
         originalRepositoryDir: route.originalRepositoryDir,
         scratchDir,
@@ -136,7 +138,7 @@ export async function withRoutedStore<T>(
       return operation(archive);
     });
   }
-  const store = await createVersionStore({
+  const store = await access.openStore({
     repositoryDir: route.repositoryDir,
     workspaceParent: deps.workspaceParent,
     fs: deps.fsFactory(route.repositoryDir),
