@@ -48,6 +48,7 @@ import {
   type FixedReadDependencies,
   type FixedReadStore,
 } from './fixed-read.js';
+import { formatDomainPoolForContext } from './pool-view.js';
 import {
   createSkillVersionRefStore,
   type FixedReadSelection,
@@ -313,20 +314,16 @@ export class SkillVersionService implements SkillVersions {
     if (route.source === 'domain') {
       const poolId = route.poolId;
       if (poolId === null) throw new SkillVersionError('store_error', 'domain route lacks poolId');
-      const member = await this.versionRefs.activeDomainMember(route, name);
-      if (member === null) {
+      const visible = await this.versionRefs.visibleDomainMember(route, name);
+      if (visible === null) {
         throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
       }
+      const { member } = visible;
       const domainRoute = await this.versionRefs.domainStoreRoute(route, member);
-      return withRoutedStore(domainRoute, this.fixedDeps(), async store => {
-        const head = await store.readPublished();
-        const revision = await store.pathRevision(head, 'content');
-        if (revision === null) {
-          throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
-        }
+      const issue = async (version: VersionId) => {
         const selection = {
           source: 'domain',
-          version: revision,
+          version,
           prefix: 'content',
           repositoryDir: domainRoute.repositoryDir,
           poolId,
@@ -335,6 +332,16 @@ export class SkillVersionService implements SkillVersions {
         } satisfies FixedReadSelection & { poolId: NonNullable<PoolReadRoute['poolId']> };
         const sourceVersion = await this.versionRefs.issueDomainToken(selection, name);
         return { published: { name, sourceVersion }, selection };
+      };
+      if (visible.version !== null) return issue(visible.version);
+      // 兼容尚无 PoolView 的 Step D 登记；首个视图建立后此分支不可达。
+      return withRoutedStore(domainRoute, this.fixedDeps(), async store => {
+        const head = await store.readPublished();
+        const revision = await store.pathRevision(head, 'content');
+        if (revision === null) {
+          throw new SkillVersionError('not_found', `dispatch skill "${name}" has no published version`);
+        }
+        return issue(revision);
       });
     }
     return withRoutedStore(route, this.fixedDeps(), async store => {
@@ -688,11 +695,7 @@ export class SkillVersionService implements SkillVersions {
   async formatPublishedForContext(): Promise<string> {
     const route = await this.versionRefs.poolRoute();
     if (route.source === 'domain') {
-      // 同次域摘要必须由 Step E 的不可变 PoolView 固定；本步不拼接各域新 head。
-      throw new SkillVersionError(
-        'store_error',
-        'domain pool context formatting requires an immutable PoolView; refusing mixed-head summary',
-      );
+      return formatDomainPoolForContext(route, this.versionRefs, this.fixedDeps());
     }
     return withRoutedStore(route, this.fixedDeps(), async (store: FixedReadStore) => {
       // 枚举与所有正文共用同一固定整池 head。
