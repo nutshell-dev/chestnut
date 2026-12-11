@@ -72,6 +72,7 @@ import {
   type SkillVersions,
   type SubmitEditResult,
 } from './version-types.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 /** dispatch 技能名：扁平 kebab 目录名（版本库顶层前缀，不含嵌套/命名空间段） */
 const SKILL_DIR_NAME_PATTERN = /^[a-z0-9-]+$/;
@@ -207,6 +208,7 @@ export class SkillVersionService implements SkillVersions {
     private readonly editStore: SkillEditStore,
     private state: ServiceState,
     private readonly versionRefs: SkillVersionRefStore,
+    private readonly versionStore: VersionStoreAccess,
   ) {}
 
   private domainWriterInstance: SkillDomainWriter | undefined;
@@ -222,10 +224,15 @@ export class SkillVersionService implements SkillVersions {
       fsFactory: this.opts.fsFactory,
       audit: this.opts.audit,
       versionRefs: this.versionRefs,
+      versionStore: this.versionStore,
     });
   }
 
-  static async create(opts: SkillVersionsOptions): Promise<SkillVersionService> {
+  /** internals 仅供测试注入（@internal，不经 index.ts 导出）。 */
+  static async create(
+    opts: SkillVersionsOptions,
+    internals: { versionStore?: VersionStoreAccess } = {},
+  ): Promise<SkillVersionService> {
     if (!path.isAbsolute(opts.repositoryDir) || !path.isAbsolute(opts.workspaceParent)
         || !path.isAbsolute(opts.stateDir) || !path.isAbsolute(opts.routingDir)) {
       throw new SkillVersionError('invalid_argument', 'repositoryDir/workspaceParent/stateDir/routingDir must be absolute paths');
@@ -255,6 +262,7 @@ export class SkillVersionService implements SkillVersions {
       const repoFs = opts.fsFactory(opts.repositoryDir);
       let inspected: RepositoryInspection;
       try {
+        // 旧整池协议路径：不经 VersionStoreAccess，旧协议由集成测试用真实 VersionStore 验证，J0 退役。
         inspected = await inspectVersionRepository({ repositoryDir: opts.repositoryDir, fs: repoFs });
       } catch (e) {
         throw new SkillVersionError(
@@ -269,6 +277,7 @@ export class SkillVersionService implements SkillVersions {
       const opened = await SkillVersionService.openState(opts, stateFs, repoFs, inspected);
       state = opened.state;
       try {
+        // 旧整池协议路径：不经 VersionStoreAccess，旧协议由集成测试用真实 VersionStore 验证，J0 退役。
         store = await createVersionStore({
           repositoryDir: opts.repositoryDir,
           workspaceParent: opts.workspaceParent,
@@ -303,6 +312,7 @@ export class SkillVersionService implements SkillVersions {
       createSkillEditStore(stateFs, opts.repositoryDir),
       state,
       versionRefs,
+      internals.versionStore ?? REAL_VERSION_STORE_ACCESS,
     );
     await service.finishBaselineIfNeeded();
     await service.syncProjection();
@@ -337,6 +347,7 @@ export class SkillVersionService implements SkillVersions {
       fsFactory: this.opts.fsFactory,
       audit: this.opts.audit,
       legacyStore: this.store,
+      versionStore: this.versionStore,
     };
   }
 
@@ -1574,4 +1585,12 @@ export class SkillVersionService implements SkillVersions {
 /** Phase 1919 Step B：构造并完成迁移/投影同步的服务工厂（失败 loud，不降级为 live 读取）。 */
 export async function createSkillVersions(opts: SkillVersionsOptions): Promise<SkillVersions> {
   return SkillVersionService.create(opts);
+}
+
+/** 仅供测试：注入 VersionStore 端口。生产装配使用 createSkillVersions。 */
+export async function createSkillVersionsInternal(
+  opts: SkillVersionsOptions,
+  internals: { versionStore?: VersionStoreAccess },
+): Promise<SkillVersions> {
+  return SkillVersionService.create(opts, internals);
 }

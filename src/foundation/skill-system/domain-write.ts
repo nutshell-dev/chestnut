@@ -11,7 +11,6 @@ import { copyDirAbsolute, isFileNotFound, type FileSystem } from '../fs/index.js
 import { parseFrontmatterFrame } from '../messaging/index.js';
 import { formatErr, newUuid, sha256Hex } from '../node-utils/index.js';
 import {
-  inspectVersionRepository,
   type PublishResult,
   type VersionId,
   type VersionStore,
@@ -50,6 +49,7 @@ import {
   type SkillPublishResult,
   type SubmitEditResult,
 } from './version-types.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 const SKILL_NAME = /^[a-z0-9-]+$/;
 const MAX_BASIS_CHARS = 16_000;
@@ -109,6 +109,8 @@ export interface SkillDomainWriterOptions {
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   versionRefs: SkillVersionRefStore;
+  /** 测试注入；生产为空，用真实 VersionStore。 */
+  versionStore?: VersionStoreAccess;
 }
 
 export interface SkillDomainWriter {
@@ -199,10 +201,13 @@ function resultShape(value: PublishResult): SkillPublishResult {
 }
 
 export function createSkillDomainWriter(opts: SkillDomainWriterOptions): SkillDomainWriter {
+  const access = opts.versionStore ?? REAL_VERSION_STORE_ACCESS;
   const routingFs = opts.fsFactory(opts.binding.routingDir);
   const edits: DomainSkillEditStore = createDomainSkillEditStore(routingFs);
   const registry = createSkillDomainRegistry({ routingDir: opts.binding.routingDir, fsFactory: opts.fsFactory, audit: opts.audit });
-  const migration = createSkillDomainMigration({ fsFactory: opts.fsFactory, audit: opts.audit });
+  const migration = createSkillDomainMigration({
+    fsFactory: opts.fsFactory, audit: opts.audit, versionStore: opts.versionStore,
+  });
 
   function importPath(operationId: string): string {
     return `${DOMAIN_IMPORTS_DIR}/${sha256Hex(`domain-import:${operationId}`)}.json`;
@@ -264,14 +269,19 @@ export function createSkillDomainWriter(opts: SkillDomainWriterOptions): SkillDo
 
   async function openExisting(current: DomainContext, member: DomainRegistryMember, expectedRepositoryId?: string): Promise<SkillDomain> {
     const paths = pathsFor(current, member);
-    const inspection = await inspectVersionRepository({
+    const inspection = await access.inspectRepository({
       repositoryDir: paths.repositoryDir, fs: opts.fsFactory(paths.repositoryDir),
     });
     if (inspection.kind !== 'ready') throw storeError(`domain repository is not ready: ${paths.repositoryDir}`);
     if (expectedRepositoryId !== undefined && inspection.repositoryId !== expectedRepositoryId) {
       throw storeError(`domain repository identity drifted: ${member.domainId}`);
     }
-    return openSkillDomain({ domainParent: current.migration.domainParent, fsFactory: opts.fsFactory, audit: opts.audit }, {
+    return openSkillDomain({
+      domainParent: current.migration.domainParent,
+      fsFactory: opts.fsFactory,
+      audit: opts.audit,
+      versionStore: opts.versionStore,
+    }, {
       poolId: current.route.poolId, domainId: member.domainId,
       expectedRepositoryId: inspection.repositoryId, create: false,
     });
@@ -337,6 +347,7 @@ export function createSkillDomainWriter(opts: SkillDomainWriterOptions): SkillDo
     const domain = activateOnPublish
       ? await openSkillDomain({
         domainParent: current.migration.domainParent, fsFactory: opts.fsFactory, audit: opts.audit,
+        versionStore: opts.versionStore,
       }, {
         poolId: current.route.poolId, domainId: member.domainId, create: true, resumeCreation: true,
       })

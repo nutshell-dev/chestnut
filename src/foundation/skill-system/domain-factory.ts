@@ -5,12 +5,9 @@
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
-import {
-  createVersionStore,
-  inspectVersionRepository,
-  type VersionStore,
-} from '../version-store/index.js';
+import type { VersionStore } from '../version-store/index.js';
 import type { DomainId, PoolId } from './domain-types.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 export const SKILL_DOMAIN_CONTENT_PREFIX = 'content' as const;
 
@@ -26,6 +23,8 @@ export interface SkillDomainFactoryOptions {
   domainParent: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
+  /** 测试注入；生产为空，用真实 VersionStore。 */
+  versionStore?: VersionStoreAccess;
 }
 
 export interface OpenSkillDomainInput {
@@ -77,7 +76,8 @@ async function inspectReady(
   options: SkillDomainFactoryOptions,
   paths: SkillDomainPaths,
 ) {
-  const inspection = await inspectVersionRepository({
+  const access = options.versionStore ?? REAL_VERSION_STORE_ACCESS;
+  const inspection = await access.inspectRepository({
     repositoryDir: paths.repositoryDir,
     fs: options.fsFactory(paths.repositoryDir),
   });
@@ -89,6 +89,7 @@ export async function openSkillDomain(
   options: SkillDomainFactoryOptions,
   input: OpenSkillDomainInput,
 ): Promise<SkillDomain> {
+  const access = options.versionStore ?? REAL_VERSION_STORE_ACCESS;
   const paths = planSkillDomain(options.domainParent, input.poolId, input.domainId);
   const before = await inspectReady(options, paths);
   if (before.kind !== 'absent' && before.kind !== 'ready') {
@@ -112,7 +113,7 @@ export async function openSkillDomain(
   // createVersionStore re-observes under its initialization lock. The second public
   // inspection below is deliberate: an initialization race must still yield one
   // ready repository whose persisted identity matches this generation.
-  const store = await createVersionStore({
+  const store = await access.openStore({
     repositoryDir: paths.repositoryDir,
     workspaceParent: paths.workspaceParent,
     fs: options.fsFactory(paths.repositoryDir),
