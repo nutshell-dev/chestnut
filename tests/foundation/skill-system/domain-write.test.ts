@@ -289,6 +289,22 @@ describe('Phase 2336 Step G domain writes', () => {
     await expect(secondService.loadPublished('beta')).resolves.toContain('# independent beta');
   }, DOMAIN_TEST_TIMEOUT_MS);
 
+  it('Phase 2336 Step G 域路由对照：同基准仍由整根 CAS 决出先到者', async () => {
+    fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
+    const svc = await fixture.service();
+    const first = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-a', basis: domainBasis });
+    const second = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-b', basis: domainBasis });
+    expect(second.base).toBe(first.base);
+    fs.writeFileSync(path.join(first.path, 'SKILL.md'), domainSkillMd('alpha', '# domain first'));
+    fs.writeFileSync(path.join(second.path, 'SKILL.md'), domainSkillMd('alpha', '# domain second'));
+    expect((await svc.submitEdit(first.editId)).kind).toBe('published');
+    const conflict = await svc.submitEdit(second.editId);
+    expect(conflict.kind).toBe('conflict');
+    expect(fixture.editRecord(second.editId).candidate).not.toBeNull();
+    expect(fixture.editRecord(second.editId).baseGeneration).toBe(fixture.editRecord(first.editId).baseGeneration);
+    expect(await svc.loadPublished('alpha')).toContain('# domain first');
+  }, DOMAIN_TEST_TIMEOUT_MS);
+
   it('replays exact operation/request IDs and rejects drift or cross-protocol reuse', async () => {
     fixture = await createModuleFixture({ names: ['alpha'], enableWrites: true });
     const svc = await fixture.service();
