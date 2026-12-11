@@ -1,7 +1,6 @@
 /**
  * Phase 2336 Step F-3: isolated temporary pools only. No cutover, token or real deployment.
  */
-import { execSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -23,18 +22,11 @@ import {
 } from '../../../src/foundation/skill-system/index.js';
 import type { DomainId, PoolId } from '../../../src/foundation/skill-system/domain-types.js';
 import { createSkillVersionRefStore } from '../../../src/foundation/skill-system/version-ref.js';
-import {
-  createVersionStore,
-  inspectVersionRepository,
-  openVersionStoreArchive,
-  type VersionId,
-  type VersionStore,
-} from '../../../src/foundation/version-store/index.js';
+import type { SkillDomainMigrationDependencies } from '../../../src/foundation/skill-system/domain-migration.js';
+import { type VersionId, type VersionStore } from '../../../src/foundation/version-store/index.js';
+import { createVersionStoreWorld, type VersionStoreWorld } from './doubles/version-store-world.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const MIGRATION_ID = 'f3-isolated-migration';
 // Real Git crash matrices also run in the directory-wide fast regression.
 const TEST_TIMEOUT_MS = 60_000;
@@ -71,12 +63,12 @@ function readRecord(binding: SkillPoolBinding): SkillDomainMigrationRecord {
   return JSON.parse(fs.readFileSync(migrationPath(binding), 'utf8')) as SkillDomainMigrationRecord;
 }
 
-describe.skipIf(!gitAvailable)('Phase 2336 Step F-3 domain migration', () => {
+describe('Phase 2336 Step F-3 domain migration', () => {
   let root: string;
   let clawspace: string;
   let binding: SkillPoolBinding;
   let domainParent: string;
-  let legacyStore: VersionStore;
+  let world: VersionStoreWorld;
   let frozenHead: VersionId;
   let legacyRepositoryId: string;
 
@@ -90,59 +82,28 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-3 domain migration', () => {
       routingDir: path.join(clawspace, '.dispatch-pool-routing'),
     };
     domainParent = path.join(root, 'authorized-domains');
+    world = createVersionStoreWorld();
   });
 
   afterEach(async () => {
     await cleanupTempDir(root);
   });
 
-  async function publishLegacy(name: string): Promise<void> {
-    const base = await legacyStore.readPublished();
-    const workspace = await legacyStore.begin({ operationId: `fixture-begin-${name}`, base });
-    const skillDir = path.join(workspace.path, name);
-    fs.mkdirSync(path.join(skillDir, 'assets'), { recursive: true });
-    fs.writeFileSync(path.join(skillDir, 'SKILL.md'), `---\nname: ${name}\ndescription: fixture ${name}\n---\n# ${name}\n`);
-    fs.writeFileSync(path.join(skillDir, 'assets', 'data.bin'), Buffer.from([0, 1, 2, 255]));
-    fs.writeFileSync(path.join(skillDir, 'run.sh'), '#!/bin/sh\necho fixture\n', { mode: 0o755 });
-    fs.symlinkSync('SKILL.md', path.join(skillDir, 'latest.md'));
-    const candidate = await legacyStore.save({
-      workspaceId: workspace.id,
-      operationId: `fixture-save-${name}`,
-      message: `legacy fixture ${name}`,
-    });
-    const published = await legacyStore.publish({
-      operationId: `fixture-publish-${name}`,
-      candidate,
-      prefix: name,
-      expectedPathRevision: null,
-      metadata: JSON.stringify({ actor: 'f3-test', reason: 'fixture', sourceRefs: [] }),
-    });
-    if (published.kind !== 'published') throw new Error(`legacy fixture publish failed: ${published.kind}`);
-  }
-
   async function seedPool(names: readonly string[]): Promise<void> {
     fs.mkdirSync(binding.repositoryDir, { recursive: true });
+    fs.mkdirSync(binding.workspaceParent, { recursive: true });
     fs.mkdirSync(path.join(binding.stateDir, 'edits'), { recursive: true });
     fs.writeFileSync(path.join(binding.stateDir, 'edits', 'preserved.json'), '{"preserved":true}\n');
-    legacyStore = await createVersionStore({
-      repositoryDir: binding.repositoryDir,
-      workspaceParent: binding.workspaceParent,
-      fs: fsFactory(binding.repositoryDir),
-      audit: noopAuditLog,
-      openMode: 'create-if-absent',
-    });
-    for (const name of names) await publishLegacy(name);
-    frozenHead = await legacyStore.readPublished();
-    const inspected = await inspectVersionRepository({
-      repositoryDir: binding.repositoryDir,
-      fs: fsFactory(binding.repositoryDir),
-    });
-    if (inspected.kind !== 'ready') throw new Error('legacy fixture is not ready');
-    legacyRepositoryId = inspected.repositoryId;
+    const seeded = await world.seedLegacyPool(binding.repositoryDir, Object.fromEntries(names.map(name => [
+      name, `---\nname: ${name}\ndescription: fixture ${name}\n---\n# ${name}\n`,
+    ])));
+    frozenHead = seeded.version;
+    legacyRepositoryId = seeded.repositoryId;
   }
 
   function service(deps: PoolFenceDependencies = defaultDeps) {
-    return createSkillDomainMigration(deps);
+    const withAccess: SkillDomainMigrationDependencies = { ...deps, versionStore: world.access() };
+    return createSkillDomainMigration(withAccess);
   }
 
   async function openBaseline(
@@ -150,7 +111,9 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-3 domain migration', () => {
     member: SkillDomainBaselineMapping,
   ): Promise<VersionStore> {
     if (member.repositoryId === undefined) throw new Error('mapping lacks repositoryId');
-    return (await openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
+    return (await openSkillDomain({
+      domainParent, fsFactory, audit: noopAuditLog, versionStore: world.access(),
+    }, {
       poolId: record.poolId,
       domainId: member.domainId,
       expectedRepositoryId: member.repositoryId,
@@ -165,7 +128,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-3 domain migration', () => {
     if (member.baselineVersion === undefined) throw new Error('mapping lacks baselineVersion');
     const scratch = path.join(root, 'assertion-scratch', member.name);
     fs.mkdirSync(scratch, { recursive: true });
-    const archive = await openVersionStoreArchive({
+    const archive = await world.access().openArchive({
       repositoryDir: record.legacy.repositoryArchive,
       originalRepositoryDir: record.legacy.repositoryDir,
       fs: fsFactory(record.legacy.repositoryArchive),
@@ -377,18 +340,26 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-3 domain migration', () => {
     expect(() => planSkillDomain(domainParent, poolId, '../escape' as DomainId)).toThrow('invalid skill domain id');
     expect(fs.existsSync(domainParent)).toBe(false);
 
-    const created = await openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
+    const created = await openSkillDomain({
+      domainParent, fsFactory, audit: noopAuditLog, versionStore: world.access(),
+    }, {
       poolId, domainId, create: true,
     });
     expect(created.repositoryId).toEqual(expect.any(String));
-    const reopened = await openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
+    const reopened = await openSkillDomain({
+      domainParent, fsFactory, audit: noopAuditLog, versionStore: world.access(),
+    }, {
       poolId, domainId, expectedRepositoryId: created.repositoryId, create: false,
     });
     expect(await reopened.store.readPublished()).toBe(await created.store.readPublished());
-    await expect(openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
+    await expect(openSkillDomain({
+      domainParent, fsFactory, audit: noopAuditLog, versionStore: world.access(),
+    }, {
       poolId, domainId, expectedRepositoryId: 'not-the-persisted-repository', create: false,
     })).rejects.toThrow('identity mismatch');
-    await expect(openSkillDomain({ domainParent, fsFactory, audit: noopAuditLog }, {
+    await expect(openSkillDomain({
+      domainParent, fsFactory, audit: noopAuditLog, versionStore: world.access(),
+    }, {
       poolId, domainId, create: false,
     })).rejects.toThrow('unidentified existing');
   }, TEST_TIMEOUT_MS);
