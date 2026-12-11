@@ -77,6 +77,11 @@ describe('Phase 1218 Step B: DialogStore mutation authority ratchet', () => {
       // 与 EditStore（this.editStore）不是 DialogStore——宽正则误伤排除
       'this.store.save',
       'editStore.save',
+      // Phase 2336: legacy/domain VersionStore 与 routingDir EditStore 均不是 DialogStore。
+      'legacyStore().save',
+      'edits.save',
+      'domain.store.save',
+      'candidate = await store.save', // domain-migration 局部 VersionStore；不排除任意 store.save。
       // Phase 2151: contract cancellation delivery persistence is not DialogStore.
       'cancellationDeliveryStore.save',
       // Phase 2155: supervisor recovery state persistence is not DialogStore.
