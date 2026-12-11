@@ -12,7 +12,14 @@ import { isFileNotFound, type FileSystem } from '../fs/index.js';
 import { formatErr, newUuid } from '../node-utils/index.js';
 import type { VersionId } from '../version-store/index.js';
 import { createSkillDomainRegistry } from './domain-registry.js';
-import type { DomainId, PoolId, SkillId } from './domain-types.js';
+import type {
+  DomainId,
+  DomainRegistryMember,
+  PoolId,
+  PoolView,
+  PoolViewMember,
+  SkillId,
+} from './domain-types.js';
 import { withSkillStateLock } from './state-lock.js';
 import { SkillVersionError } from './version-types.js';
 
@@ -435,6 +442,33 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     return registry.members.find(member => member.state === 'active' && member.name === name) ?? null;
   }
 
+  async function capturePoolView(route: PoolReadRoute): Promise<PoolView | null> {
+    if (route.source !== 'domain' || route.poolId === null) {
+      throw invalid('pool view requested for a non-domain pool route');
+    }
+    return domains.captureView(route.poolId);
+  }
+
+  /** 单次登记读取决定公开成员；视图存在后绝不回退到 active/head 选择。 */
+  async function visibleDomainMember(route: PoolReadRoute, name: string): Promise<{
+    member: DomainRegistryMember | PoolViewMember;
+    version: VersionId | null;
+  } | null> {
+    if (route.source !== 'domain' || route.poolId === null) {
+      throw invalid('visible domain member requested for a non-domain pool route');
+    }
+    const registry = await domains.snapshot();
+    if (registry.poolId !== route.poolId) {
+      throw corrupt('domain pool route and domain registry have different poolId values');
+    }
+    if (registry.currentView !== undefined) {
+      const member = registry.currentView.members.find(candidate => candidate.name === name);
+      return member === undefined ? null : { member, version: member.version };
+    }
+    const member = registry.members.find(candidate => candidate.state === 'active' && candidate.name === name);
+    return member === undefined ? null : { member, version: null };
+  }
+
   return {
     poolRoute,
     bindPoolRoute,
@@ -443,6 +477,8 @@ export function createSkillVersionRefStore(opts: SkillVersionRefStoreOptions) {
     resolve,
     domainStoreRoute,
     activeDomainMember,
+    capturePoolView,
+    visibleDomainMember,
   };
 }
 

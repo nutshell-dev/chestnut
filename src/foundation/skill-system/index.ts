@@ -59,6 +59,10 @@ export type {
   DomainRegistryRecord,
   PrepareDomainMemberInput,
   TransitionDomainMemberInput,
+  PoolView,
+  PoolViewMember,
+  PoolViewVersionInput,
+  AdvancePoolViewInput,
   DomainRegistryErrorKind,
   SkillDomainRegistry,
 } from './domain-types.js';
