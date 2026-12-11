@@ -2,34 +2,25 @@
  * Phase 2336 Step F-1b：新协议状态只写独立路由根，旧协议状态树保持零变化。
  */
 
-import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import {
-  createSkillDomainRegistry,
-  createSkillVersions,
-} from '../../../src/foundation/skill-system/index.js';
+import { createSkillDomainRegistry } from '../../../src/foundation/skill-system/index.js';
 import { createSkillVersionRefStore } from '../../../src/foundation/skill-system/version-ref.js';
-import {
-  createVersionStore,
-  type VersionId,
-} from '../../../src/foundation/version-store/index.js';
+import type { VersionId } from '../../../src/foundation/version-store/index.js';
+import { createSkillVersionsInternal } from '../../../src/foundation/skill-system/version-service.js';
+import { createVersionStoreWorld } from './doubles/version-store-world.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { treeFact } from '../version-store/suite/helpers/repository-fixture.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
 const audit = () => makeAudit().audit;
 const skillMd = (body: string): string => `---\nname: alpha\ndescription: alpha desc\n---\n${body}`;
-const basis = JSON.stringify({ actor: 'routing-root-test', reason: 'fixture', sourceRefs: [] });
 const DOMAIN_ROUTING_ROOT_TEST_TIMEOUT_MS = 30_000;
 
-describe.skipIf(!gitAvailable)('Phase 2336 Step F-1b domain routing root', () => {
+describe('Phase 2336 Step F-1b domain routing root', () => {
   let tempDir: string;
   let repositoryDir: string;
   let workspaceParent: string;
@@ -49,46 +40,22 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-1b domain routing root', () =>
   });
 
   it('registry、PoolView、version-ref 与固定读取均不改变旧 stateDir 的字节、列表或 mtime', async () => {
-    fs.mkdirSync(path.join(repositoryDir, 'alpha'), { recursive: true });
-    fs.writeFileSync(path.join(repositoryDir, 'alpha', 'SKILL.md'), skillMd('# legacy\n'));
-    const service = await createSkillVersions({
-      repositoryDir,
-      workspaceParent,
-      stateDir,
-      routingDir,
-      fsFactory,
-      audit: audit(),
-    });
+    const world = createVersionStoreWorld();
+    await world.seedLegacyPool(repositoryDir, { alpha: skillMd('# legacy\n') });
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'state.json'), JSON.stringify({
+      schema: 1, migration: null, skills: ['alpha'],
+    }));
+    fs.mkdirSync(path.join(stateDir, 'edits'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'edits', 'old.json'), '{"old":true}\n');
+    fs.mkdirSync(path.join(stateDir, 'projection', 'x'), { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'projection', 'x', 'SKILL.md'), skillMd('# old projection\n'));
 
     const domainRepository = path.join(tempDir, 'domain-alpha');
     fs.mkdirSync(domainRepository, { recursive: true });
-    const domainStore = await createVersionStore({
-      repositoryDir: domainRepository,
-      workspaceParent: path.join(tempDir, 'domain-workspaces'),
-      fs: fsFactory(domainRepository),
-      audit: audit(),
-      openMode: 'create-if-absent',
-    });
-    const workspace = await domainStore.begin({
-      operationId: 'routing-root-domain-begin',
-      base: await domainStore.readPublished(),
-    });
-    fs.mkdirSync(path.join(workspace.path, 'content'), { recursive: true });
-    fs.writeFileSync(path.join(workspace.path, 'content', 'SKILL.md'), skillMd('# domain\n'));
-    const candidate = await domainStore.save({
-      workspaceId: workspace.id,
-      operationId: 'routing-root-domain-save',
-      message: 'routing root domain fixture',
-    });
-    const published = await domainStore.publish({
-      operationId: 'routing-root-domain-publish',
-      candidate,
-      prefix: 'content',
-      expectedPathRevision: null,
-      metadata: basis,
-    });
-    if (published.kind !== 'published') throw new Error(`domain fixture did not publish: ${published.kind}`);
-    const domainVersion: VersionId = published.version;
+    const domainVersion: VersionId = (await world.seedRepository(domainRepository, {
+      'content/SKILL.md': skillMd('# domain\n'),
+    })).version;
 
     const initialLegacyFact = treeFact(stateDir);
     async function withoutLegacyStateWrites<T>(operation: () => Promise<T>): Promise<T> {
@@ -146,6 +113,9 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-1b domain routing root', () =>
         version: domainVersion,
         repositoryDir: domainRepository,
       });
+      const service = await createSkillVersionsInternal({
+        repositoryDir, workspaceParent, stateDir, routingDir, fsFactory, audit: audit(),
+      }, { versionStore: world.access() });
       expect(await service.loadPublished('alpha')).toBe(skillMd('# domain\n'));
     });
     expect(fs.existsSync(path.join(routingDir, 'version-refs.json'))).toBe(true);
