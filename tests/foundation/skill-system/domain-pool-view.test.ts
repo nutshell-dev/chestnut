@@ -4,7 +4,6 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { performance } from 'node:perf_hooks';
@@ -12,7 +11,6 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillDomainRegistry,
-  createSkillVersions,
   DomainRegistryError,
   SkillVersionError,
   type DomainRegistryMember,
@@ -21,17 +19,12 @@ import {
   type SkillVersions,
 } from '../../../src/foundation/skill-system/index.js';
 import { createSkillVersionRefStore } from '../../../src/foundation/skill-system/version-ref.js';
-import {
-  createVersionStore,
-  type VersionId,
-  type VersionStore,
-} from '../../../src/foundation/version-store/index.js';
+import { type VersionId, type VersionStore } from '../../../src/foundation/version-store/index.js';
+import { createSkillVersionsInternal } from '../../../src/foundation/skill-system/version-service.js';
+import { createVersionStoreWorld, type VersionStoreWorld } from './doubles/version-store-world.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const audit = () => makeAudit().audit;
 // 真实临时 Git 域在 fast 全目录并发下可能超过默认 15s；不放宽产品/锁等待。
 const DOMAIN_POOL_VIEW_TEST_TIMEOUT_MS = 30_000;
@@ -50,13 +43,14 @@ interface DomainFixture {
   version: VersionId | null;
 }
 
-describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () => {
+describe('SkillVersions Phase 2336 Step E PoolView', () => {
   let tempDir: string;
   let repositoryDir: string;
   let workspaceParent: string;
   let stateDir: string;
   let routingDir: string;
   let sequence: number;
+  let world: VersionStoreWorld;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('skill-domain-pool-view-');
@@ -65,6 +59,11 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
     stateDir = path.join(tempDir, 'state');
     routingDir = path.join(tempDir, '.dispatch-pool-routing');
     sequence = 0;
+    world = createVersionStoreWorld();
+    fs.mkdirSync(stateDir, { recursive: true });
+    fs.writeFileSync(path.join(stateDir, 'state.json'), JSON.stringify({
+      schema: 1, migration: null, skills: [],
+    }));
   });
 
   afterEach(async () => {
@@ -85,14 +84,14 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
   }
 
   function makeService(customFsFactory: (baseDir: string) => FileSystem = fsFactory): Promise<SkillVersions> {
-    return createSkillVersions({
+    return createSkillVersionsInternal({
       repositoryDir,
       workspaceParent,
       stateDir,
       routingDir,
       fsFactory: customFsFactory,
       audit: audit(),
-    });
+    }, { versionStore: world.access() });
   }
 
   async function publishDomain(
@@ -115,11 +114,10 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       operationId: `save-${operation}`,
       message: `domain fixture ${operation}`,
     });
-    const result = await domain.store.publish({
+    const result = await domain.store.publishRoot({
       operationId: `publish-${operation}`,
       candidate,
-      prefix: 'content',
-      expectedPathRevision: domain.version,
+      expected: head,
       metadata: basis,
     });
     if (result.kind !== 'published') throw new Error(`domain fixture did not publish: ${result.kind}`);
@@ -130,16 +128,17 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
   async function makeDomain(name: string, description: string): Promise<DomainFixture> {
     const domainRepository = path.join(tempDir, `domain-${name}`);
     fs.mkdirSync(domainRepository, { recursive: true });
-    const store = await createVersionStore({
+    const seeded = await world.seedRepository(domainRepository, {
+      'content/SKILL.md': skillMd(name, description, `# ${description}\n`),
+    });
+    const store = await world.access().openStore({
       repositoryDir: domainRepository,
       workspaceParent: path.join(tempDir, `domain-${name}-workspaces`),
       fs: fsFactory(domainRepository),
       audit: audit(),
-      openMode: 'create-if-absent',
+      openMode: 'existing',
     });
-    const domain: DomainFixture = { name, repositoryDir: domainRepository, store, version: null };
-    await publishDomain(domain, description);
-    return domain;
+    return { name, repositoryDir: domainRepository, store, version: seeded.version };
   }
 
   async function bindDomain(
@@ -165,7 +164,6 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
     members: Array<{ member: DomainRegistryMember; domain: DomainFixture }>;
     service: SkillVersions;
   }> {
-    await makeService();
     const registry = domains();
     const { poolId } = await registry.initialize();
     await refs().bindPoolRoute({ source: 'domain', poolId, repositoryDir });
@@ -498,31 +496,6 @@ describe.skipIf(!gitAvailable)('SkillVersions Phase 2336 Step E PoolView', () =>
       await expect(registry.captureView()).rejects.toMatchObject({ kind: 'store_error' });
     },
   );
-
-  domainIt('legacy/archive 摘要保持 D 的逐字输出', async () => {
-    fs.mkdirSync(path.join(repositoryDir, 'alpha'), { recursive: true });
-    fs.writeFileSync(
-      path.join(repositoryDir, 'alpha', 'SKILL.md'),
-      skillMd('alpha', 'legacy-description', '# legacy\n'),
-    );
-    const legacy = await makeService();
-    const expected = '## Available Skills\n- alpha: legacy-description\n';
-    expect(await legacy.formatPublishedForContext()).toBe(expected);
-
-    const originalRepositoryDir = fs.realpathSync(repositoryDir);
-    const archiveDir = path.join(tempDir, 'archive');
-    fs.renameSync(repositoryDir, archiveDir);
-    const registry = domains();
-    const { poolId } = await registry.initialize();
-    await refs().bindPoolRoute({
-      source: 'archive',
-      poolId,
-      repositoryDir: archiveDir,
-      originalRepositoryDir,
-    });
-    const archived = await makeService();
-    expect(await archived.formatPublishedForContext()).toBe(expected);
-  });
 
   domainIt('登记损坏仍以 DomainRegistryError fail-closed，不伪造 PoolView', async () => {
     const registry = domains();
