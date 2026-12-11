@@ -27,6 +27,7 @@ const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ base
 const audit = () => makeAudit().audit;
 const skillMd = (body: string): string => `---\nname: alpha\ndescription: alpha desc\n---\n${body}`;
 const basis = JSON.stringify({ actor: 'routing-root-test', reason: 'fixture', sourceRefs: [] });
+const DOMAIN_ROUTING_ROOT_TEST_TIMEOUT_MS = 30_000;
 
 describe.skipIf(!gitAvailable)('Phase 2336 Step F-1b domain routing root', () => {
   let tempDir: string;
@@ -150,5 +151,5 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step F-1b domain routing root', () =>
     expect(fs.existsSync(path.join(routingDir, 'version-refs.json'))).toBe(true);
     expect(fs.existsSync(path.join(routingDir, 'tmp'))).toBe(true);
     expect(fs.readdirSync(path.join(routingDir, 'tmp')).filter(name => name.startsWith('fixed-read-'))).toEqual([]);
-  }, 30_000);
+  }, DOMAIN_ROUTING_ROOT_TEST_TIMEOUT_MS);
 });
