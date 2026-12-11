@@ -97,6 +97,7 @@ async function dispatchVersions() {
     repositoryDir: dispatchRepositoryDir(),
     workspaceParent: path.join(clawspace, '.dispatch-workspaces'),
     stateDir: path.join(clawspace, '.dispatch-version-state'),
+    routingDir: path.join(clawspace, '.dispatch-pool-routing'),
     fsFactory,
     audit: makeAudit().audit,
   });

@@ -77,6 +77,7 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -99,6 +100,7 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -117,6 +119,7 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
         repositoryDir: path.join(tmpDir, 'pool'),
         workspaceParent: path.join(tmpDir, 'workspaces'),
         stateDir: path.join(tmpDir, 'state'),
+        routingDir: path.join(path.dirname(path.join(tmpDir, 'state')), '.dispatch-pool-routing'),
       },
     });
     expect(factoryCalls).toBe(0);
@@ -227,6 +230,7 @@ describe('phase 2304 Step C: SkillSystem installation owner', () => {
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });
@@ -358,6 +362,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
         repositoryDir: p.poolDir,
         workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
         stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+        routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       },
     });
   }
@@ -376,6 +381,7 @@ describe('phase 2304 Step H: recovery source follows the actual branch', () => {
       repositoryDir: p.poolDir,
       workspaceParent: path.join(p.clawspace, '.dispatch-workspaces'),
       stateDir: path.join(p.clawspace, '.dispatch-version-state'),
+      routingDir: path.join(p.clawspace, '.dispatch-pool-routing'),
       fsFactory: defaultFactory,
       audit: makeAudit().audit,
     });

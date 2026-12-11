@@ -13,6 +13,7 @@ describe('Phase 2336 Step F-1: SkillPoolBinding', () => {
       repositoryDir: path.join(clawspaceDir, 'dispatch-skills'),
       workspaceParent: path.join(clawspaceDir, '.dispatch-workspaces'),
       stateDir: path.join(clawspaceDir, '.dispatch-version-state'),
+      routingDir: path.join(clawspaceDir, '.dispatch-pool-routing'),
     });
   });
 });

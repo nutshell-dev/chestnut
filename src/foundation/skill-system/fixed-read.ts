@@ -28,7 +28,7 @@ export type FixedReadStore = Pick<VersionStoreArchive,
   'readPublished' | 'pathRevision' | 'listPrefixes' | 'history' | 'exportVersion' | 'inspectOperation'>;
 
 export interface FixedReadDependencies {
-  stateDir: string;
+  routingDir: string;
   workspaceParent: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
@@ -99,9 +99,9 @@ async function withIsolatedTemp<T>(
   deps: FixedReadDependencies,
   operation: (tempDir: string) => Promise<T>,
 ): Promise<T> {
-  const stateFs = deps.fsFactory(deps.stateDir);
+  const stateFs = deps.fsFactory(deps.routingDir);
   const rel = `${FIXED_TMP_DIR}/fixed-read-${newUuid()}`;
-  const abs = path.join(deps.stateDir, rel);
+  const abs = path.join(deps.routingDir, rel);
   await stateFs.ensureDir(rel);
   return runWithCleanup(() => operation(abs), () => stateFs.removeDir(rel), abs);
 }

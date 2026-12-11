@@ -243,6 +243,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
@@ -304,6 +305,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
@@ -355,6 +357,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
@@ -534,6 +537,7 @@ describe.skipIf(!gitAvailable)('skill edit CLI（phase 1919 Step D）', () => {
       repositoryDir: dispatchDir(),
       workspaceParent: workspacesDir(),
       stateDir: versionStateDir(),
+      routingDir: path.join(path.dirname(versionStateDir()), '.dispatch-pool-routing'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });

@@ -90,6 +90,7 @@ describe.skipIf(!gitAvailable)('dispatch 独立版本根与入口切换（phase 
       repositoryDir: repositoryDir(),
       workspaceParent: workspaceParent(),
       stateDir: stateDir(),
+      routingDir: path.join(path.dirname(stateDir()), '.dispatch-pool-routing'),
       fsFactory: opts?.fsFactory ?? fsFactory,
       audit: makeAudit().audit,
     });
