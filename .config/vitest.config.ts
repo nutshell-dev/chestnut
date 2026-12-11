@@ -489,6 +489,16 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/fs/node-fs-symlink*.test.ts',
   // Phase 2337 Step D: contract tests binding the VersionStore double to the real VersionStore.
   'tests/integration/skill-system-version-store-contract.test.ts',
+  // Phase 2337 Step E: real recovery proves first-write, idempotent replay and receipt wiring.
+  'tests/integration/skill-system-domain-recovery.test.ts',
+  // Phase 2337 Step E: real edit/import, independent-domain concurrency and legacy ID boundaries.
+  'tests/integration/skill-system-domain-write.test.ts',
+  // Phase 2337 Step E: real baseline bytes and baselines_ready re-entry preserve the frozen head.
+  'tests/integration/skill-system-domain-migration.test.ts',
+  // Phase 2337 Step E: real cutover proves domain reads and legacy archive/raw/token exports.
+  'tests/integration/skill-system-domain-cutover.test.ts',
+  // Phase 2337 Step E: real legacy/archive/domain references and legacy summaries use the legacy protocol.
+  'tests/integration/skill-system-legacy-protocol.test.ts',
 ];
 
 /**
