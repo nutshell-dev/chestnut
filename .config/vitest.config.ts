@@ -487,6 +487,8 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/file-watcher/**/*.test.ts',
   'tests/foundation/fs/exdev-fallback.test.ts',
   'tests/foundation/fs/node-fs-symlink*.test.ts',
+  // Phase 2337 Step D: contract tests binding the VersionStore double to the real VersionStore.
+  'tests/integration/skill-system-version-store-contract.test.ts',
 ];
 
 /**
