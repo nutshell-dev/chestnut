@@ -250,7 +250,7 @@ describe.skipIf(!gitAvailable)('Phase 2336 Step G domain writes', () => {
     await expect(fixture.migration().enableWrites({ binding: fixture.binding, migrationId: fixture.migrationId }))
       .resolves.toMatchObject({ state: 'cutover_read' });
     await expect(fixture.migration().rollback({ binding: fixture.binding, migrationId: fixture.migrationId }))
-      .rejects.toMatchObject({ kind: 'conflict' });
+      .rejects.toThrow('rollback is forbidden after first domain write intent');
     expect((await fixture.registry().snapshot()).migrationRoute?.migrationId).toBe(fixture.migrationId);
   }, DOMAIN_TEST_TIMEOUT_MS);
 
