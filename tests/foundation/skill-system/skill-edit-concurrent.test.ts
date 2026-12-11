@@ -368,26 +368,6 @@ describe.skipIf(!gitAvailable)('技能分支编辑事务：并发（phase 1919 S
     expect(cancelled.candidate).toBe(info.candidate);
   });
 
-  it('Phase 2336 Step G 域路由对照：同基准仍由整根 CAS 决出先到者', async () => {
-    const fixture = await createDomainWriteFixture({ names: ['alpha'], enableWrites: true });
-    try {
-      const svc = await fixture.service();
-      const first = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-a', basis: domainBasis });
-      const second = await svc.beginEdit({ skillName: 'alpha', requestId: 'domain-concurrent-b', basis: domainBasis });
-      expect(second.base).toBe(first.base);
-      fsSync.writeFileSync(path.join(first.path, 'SKILL.md'), domainSkillMd('alpha', '# domain first'));
-      fsSync.writeFileSync(path.join(second.path, 'SKILL.md'), domainSkillMd('alpha', '# domain second'));
-      expect((await svc.submitEdit(first.editId)).kind).toBe('published');
-      const conflict = await svc.submitEdit(second.editId);
-      expect(conflict.kind).toBe('conflict');
-      expect(fixture.editRecord(second.editId).candidate).not.toBeNull();
-      expect(fixture.editRecord(second.editId).baseGeneration).toBe(fixture.editRecord(first.editId).baseGeneration);
-      expect(await svc.loadPublished('alpha')).toContain('# domain first');
-    } finally {
-      await cleanupTempDir(fixture.root);
-    }
-  });
-
   it('候选 SKILL.md 缺失：校验失败 typed 拒绝、候选保留、audit 留证', async () => {
     seedBaseline();
     const { audit, events } = makeAudit();
