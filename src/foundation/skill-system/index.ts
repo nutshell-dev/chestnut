@@ -51,6 +51,21 @@ export {
 // Phase 2336 Step F-1：单池路径绑定唯一解析；纯函数，不创建版本资源。
 export { resolveSkillPoolBinding } from './pool-binding.js';
 export type { SkillPoolBinding } from './pool-binding.js';
+// Phase 2336 Step F-2b：旧协议三资源根的池级写栅栏；只在隔离迁移编排中调用。
+export {
+  acquirePoolFence,
+  inspectPoolFence,
+  planPoolFence,
+  releasePoolFence,
+} from './write-fence.js';
+export type {
+  PoolFenceDependencies,
+  PoolFenceFacts,
+  PoolFenceMarker,
+  PoolFenceRole,
+  PoolFenceStatus,
+  PoolFenceTarget,
+} from './write-fence.js';
 // Phase 2336 Step C：公开登记能力与契约；内部持久 store 不导出。
 export { createSkillDomainRegistry } from './domain-registry.js';
 export type { SkillDomainRegistryOptions } from './domain-registry.js';

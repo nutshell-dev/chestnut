@@ -34,7 +34,10 @@ const gitAvailable = (() => {
 })();
 const audit = () => makeAudit().audit;
 // 真实临时 Git 域在 fast 全目录并发下可能超过默认 15s；不放宽产品/锁等待。
-const domainIt = (name: string, run: () => Promise<void>): void => { it(name, run, 30_000); };
+const DOMAIN_POOL_VIEW_TEST_TIMEOUT_MS = 30_000;
+const domainIt = (name: string, run: () => Promise<void>): void => {
+  it(name, run, DOMAIN_POOL_VIEW_TEST_TIMEOUT_MS);
+};
 const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
 const basis = JSON.stringify({ actor: 'pool-view-test', reason: 'fixture', sourceRefs: [] });
 const skillMd = (name: string, description: string, body: string): string =>
