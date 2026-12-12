@@ -495,9 +495,6 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/cli/program-top-level-help-claw-term.test.ts',
     'tests/cli/dispatch-skill-command.test.ts',
     'tests/cli/skill-install-version.test.ts',
-    'tests/foundation/skill-system/skill-version-state.test.ts',
-    'tests/foundation/skill-system/skill-history.test.ts',
-    'tests/foundation/skill-system/skill-basis-required.test.ts',
   ];
   const DEFAULT_PROJECT_NAMES = new Set([
     'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',

@@ -34,13 +34,11 @@ import {
 import { contractCreateCommand, contractCreateFromDirCommand, contractShowCommand, contractEventsCommand, contractCancelCommand } from './commands/contract.js';
 import { skillInstallUserCommand, skillInstallClawCommand } from './commands/skill.js';
 import { skillListCommand } from './commands/skill-list.js';
-import { skillPoolMigrateCommand } from './commands/skill-pool-migrate.js';
 import { dispatchSkillListCommand } from './commands/dispatch-skill-list.js';
+import { dispatchSkillDeleteCommand } from './commands/skill-delete.js';
 import {
   skillEditBeginCommand,
   skillEditSubmitCommand,
-  skillEditBasisCommand,
-  skillEditRetryCommand,
   skillEditStatusCommand,
   skillHistoryCommand,
 } from './commands/skill-edit.js';
@@ -445,38 +443,6 @@ miscShape(skillCmd.command('list'), 'skill/list')
     await skillListCommand({ fsFactory, rootConfig }, opts);
   }));
 
-const skillPoolMigrateCmd = skillCmd
-  .command('pool-migrate')
-  .description('Migrate one explicitly isolated dispatch pool (domain writes require explicit enable-writes)');
-
-miscShape(skillPoolMigrateCmd.command('prepare <migrationId>'), 'skill/pool-migrate/prepare')
-  .action(action('disabled', async (migrationId: string, opts: { poolRoot: string; domainParent: string }) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillPoolMigrateCommand({ fsFactory }, 'prepare', migrationId, { clawspace: opts.poolRoot, domainParent: opts.domainParent }, { audit });
-  }));
-
-for (const verb of ['cutover', 'rollback'] as const) {
-  miscShape(skillPoolMigrateCmd.command(`${verb} <migrationId>`), `skill/pool-migrate/${verb}`)
-    .action(action('disabled', async (migrationId: string, opts: { poolRoot: string }) => {
-      const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-      await skillPoolMigrateCommand({ fsFactory }, verb, migrationId, { clawspace: opts.poolRoot }, { audit });
-    }));
-}
-
-miscShape(skillPoolMigrateCmd.command('enable-writes <migrationId>'), 'skill/pool-migrate/enable-writes')
-  .action(action('disabled', async (migrationId: string, opts: { poolRoot: string; confirmNoRollback?: boolean }) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillPoolMigrateCommand({ fsFactory }, 'enable-writes', migrationId, {
-      clawspace: opts.poolRoot, confirmNoRollback: opts.confirmNoRollback,
-    }, { audit });
-  }));
-
-miscShape(skillPoolMigrateCmd.command('status <migrationId>'), 'skill/pool-migrate/status')
-  .action(action('observe_only', async (migrationId: string, opts: { poolRoot: string }) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillPoolMigrateCommand({ fsFactory }, 'status', migrationId, { clawspace: opts.poolRoot }, { audit });
-  }));
-
 // Phase 1929 Step B：dispatch 技能池编辑/历史迁入独立 dispatch-skill 命令族
 // （形状经 misc catalog 投影；自有 skill 命名空间只保留 install/list）
 const dispatchSkillCmd = program
@@ -488,33 +454,20 @@ const dispatchSkillEditCmd = dispatchSkillCmd
   .description('Branch edit transactions for dispatch skills');
 
 miscShape(dispatchSkillEditCmd.command('begin <name>'), 'dispatch-skill/edit/begin')
-  .action(action('required', async (name: string, opts: { reason?: string }) => {
+  .action(action('required', async (name: string) => {
     const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillEditBeginCommand({ fsFactory }, name, opts, { audit });
+    await skillEditBeginCommand({ fsFactory }, name, { audit });
   }));
 
-miscShape(dispatchSkillEditCmd.command('submit <editId>'), 'dispatch-skill/edit/submit')
-  .action(action('required', async (editId: string) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillEditSubmitCommand({ fsFactory }, editId, { audit });
-  }));
-
-// Phase 1923 Step C：依据准入被拒后的补依据入口（--ref 为 repeatable 收集器字面）
-miscShape(dispatchSkillEditCmd.command('basis <editId>'), 'dispatch-skill/edit/basis', {
+miscShape(dispatchSkillEditCmd.command('submit <editId>'), 'dispatch-skill/edit/submit', {
   // runtimeLiteral：repeatable fn parser + [] default——就地注册（audit/query --col 同款）
   '--ref <source-ref>': (c) => {
     c.option('--ref <source-ref>', 'Source reference locating the origin task/log (repeatable)', (v: string, acc: string[]) => [...acc, v], []);
   },
 })
-  .action(action('required', async (editId: string, opts: { actor?: string; reason?: string; ref?: string[] }) => {
+  .action(action('required', async (editId: string, opts: { reason?: string; actor?: string; ref?: string[] }) => {
     const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillEditBasisCommand({ fsFactory }, editId, opts, { audit });
-  }));
-
-miscShape(dispatchSkillEditCmd.command('retry <editId>'), 'dispatch-skill/edit/retry')
-  .action(action('required', async (editId: string) => {
-    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
-    await skillEditRetryCommand({ fsFactory }, editId, { audit });
+    await skillEditSubmitCommand({ fsFactory }, editId, opts, { audit });
   }));
 
 miscShape(dispatchSkillEditCmd.command('status <editId>'), 'dispatch-skill/edit/status')
@@ -536,6 +489,12 @@ miscShape(dispatchSkillCmd.command('history <name>'), 'dispatch-skill/history')
   .action(action('observe_only', async (name: string) => {
     const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
     await skillHistoryCommand({ fsFactory }, name, { audit });
+  }));
+
+miscShape(dispatchSkillCmd.command('delete <name>'), 'dispatch-skill/delete')
+  .action(action('required', async (name: string) => {
+    const audit = actionAuditFor(getChestnutRoot(), { fsFactory });
+    await dispatchSkillDeleteCommand({ fsFactory }, name, { audit });
   }));
 
 dispatchSkillEditCmd.on('command:*', (ops) => {

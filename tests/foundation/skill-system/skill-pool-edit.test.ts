@@ -10,7 +10,7 @@ import {
   createSkillPool,
   type SkillPool,
 } from '../../../src/foundation/skill-system/skill-pool.js';
-import { SkillVersionError } from '../../../src/foundation/skill-system/version-types.js';
+import { SkillVersionError, type SkillEditHandle } from '../../../src/foundation/skill-system/version-types.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
@@ -56,7 +56,7 @@ describe('SkillPoolEdit', () => {
     await pool.createSkill({ name, sourceDir: await source(name), note });
   }
 
-  async function change(handle: { path: string }, name: string, body: string): Promise<void> {
+  async function change(handle: SkillEditHandle, name: string, body: string): Promise<void> {
     await fs.writeFile(path.join(handle.path, 'SKILL.md'),
       `---\nname: ${name}\ndescription: ${name} description\n---\n${body}`);
   }

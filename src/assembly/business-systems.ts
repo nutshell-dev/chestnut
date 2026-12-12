@@ -42,7 +42,6 @@ import { composeStatusMotionGuidance } from './motion-guidance-composer.js';
 import { createSkillTool } from '../foundation/skill-system/index.js';
 import {
   createSkillVersions as defaultCreateSkillVersions,
-  resolveSkillPoolBinding,
   type SkillVersions,
 } from '../foundation/skill-system/index.js';
 import { CLAWS_DIR } from '../foundation/claw-identity/index.js';
@@ -240,17 +239,15 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   let motionReviewContext: MotionReviewContext | undefined;
   // Phase 1919 Step B：dispatch 技能版本服务（Motion 专属）——正式发布/读取唯一入口，
   // 供 EvolutionSystem retro 摘要、SummonTool 摘要与 skill tool dispatch scope 共享。
-  // 迁移阻断/基线失败 = 装配失败（loud，不降级为 live 目录读取）。
+  // 构造不做 I/O；技能池目录本身是版本库根（遗留布局）时，首次读取 loud 失败，
+  // 复盘/summon 摘要读取处沿用 best-effort 审计，不降级为 live 目录读取。
   let skillVersions: SkillVersions | undefined;
   if (isMotion) {
     const motionClawspace = path.join(clawDir, CLAWSPACE_DIR);
     const createSkillVersionsFn = input.createSkillVersions ?? defaultCreateSkillVersions;
     try {
       skillVersions = await createSkillVersionsFn({
-        ...resolveSkillPoolBinding({
-          clawspaceDir: motionClawspace,
-          repositoryDirName: DISPATCH_SKILLS_SUBDIR,
-        }),
+        poolDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
         fsFactory,
         audit: auditWriter,
       });

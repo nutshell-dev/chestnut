@@ -28,6 +28,8 @@ export const SKILL_AUDIT_EVENTS = {
   // Phase 2336 Step C：登记状态迁移与失败；原子替换不称作内容发布。
   DOMAIN_TRANSITION: 'skill_domain_transition',
   DOMAIN_OPERATION_FAILED: 'skill_domain_operation_failed',
+  DELETE_COMPLETED: 'skill_delete_completed',
+  DELETE_FAILED: 'skill_delete_failed',
   // Phase 2304 Step F：安装业务 owner 审计事实（request_id 关联合成调用；operation_id 恢复不变）
   INSTALL_REQUESTED: 'skill_install_requested',
   INSTALL_SOURCE_FIXED: 'skill_install_source_fixed',

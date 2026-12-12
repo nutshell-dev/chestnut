@@ -1382,6 +1382,8 @@
       "stop_process_survived_sigkill"
     ],
     "foundation_skill-system_audit-events": [
+      "skill_delete_completed",
+      "skill_delete_failed",
       "skill_domain_operation_failed",
       "skill_domain_transition",
       "skill_dir_not_found",

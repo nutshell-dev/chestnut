@@ -27,7 +27,7 @@ function relative(file: string): string {
 
 describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
   it('production consumers use the independent barrel, never Snapshot compatibility exports', () => {
-    const service = fs.readFileSync(path.join(SKILL_SYSTEM, 'version-service.ts'), 'utf8');
+    const service = fs.readFileSync(path.join(SKILL_SYSTEM, 'skill-pool.ts'), 'utf8');
     const assembly = fs.readFileSync(path.join(SRC, 'assembly', 'file-routing-aggregator.ts'), 'utf8');
     expect(service).toContain("from '../version-store/index.js'");
     expect(assembly).toContain("from '../foundation/version-store/index.js'");

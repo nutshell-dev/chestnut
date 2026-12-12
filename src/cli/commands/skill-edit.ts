@@ -7,11 +7,11 @@
  * 边界：
  * - CLI 不执行 git、不 new Git wrapper：全部版本操作经 SkillVersions owner 服务
  *   （createDispatchVersions，与 skill install 同一装配）；
- * - 依据（basis）：--reason 必填——无理由不隐式生成虚构依据；
+ * - 提交依据（basis）：--reason 必填——无理由不隐式生成虚构依据；
  *   CHESTNUT_SUBAGENT_TASK_ID 只作持久任务来源的**定位线索**（不作授权证据），
  *   经 ATS owner 窄查询（loadSubAgentTask）解析任务与 correlation 引用；
- *   解析不到 = 明确未归因（actor 'unattributed' + stderr note），绝不伪造 trace；
- * - submit 冲突 = 明确非零退出码 3 + 结构化 kind + 当前版本 + retry 指令；
+ *   解析不到 = CLI 以退出码 5 拒绝提交，工作区原样保留，可显式补身份后重提；
+ * - submit 冲突 = 明确非零退出码 3 + 结构化 kind + 当前版本 + 新编辑指令；
  *   busy（CAS 有界重试耗尽）= 退出码 4，持久待重试，不伪装成语义冲突；
  * - status/history 只读：展示冲突候选与依据；不改变 1917 的提示词格式接口。
  */
@@ -27,23 +27,21 @@ import {
 } from '../../core/async-task-system/index.js';
 import {
   SkillVersionError,
-  type SkillBasis,
   type SkillEditInfo,
   type SkillHistoryEntry,
   type SkillVersions,
   type createSkillVersions,
 } from '../../foundation/skill-system/index.js';
-import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
-import { createDispatchVersions } from './skill.js';
+import { createDispatchVersions, toCliError } from './skill.js';
 
 /** submit 冲突退出码（明确非零、与通用失败 1 区分；输出含结构化 kind=conflict） */
 export const EXIT_EDIT_CONFLICT = 3;
 /** publish busy（CAS 有界重试耗尽）退出码：持久待重试，重跑同一命令续作 */
 export const EXIT_EDIT_BUSY = 4;
-/** 依据准入失败退出码（Phase 1923 Step C）：候选保留，补依据后重提 */
+/** CLI 归因准入失败退出码：不调用 submitEdit，工作区原样保留 */
 export const EXIT_EDIT_BASIS_REQUIRED = 5;
 
 export interface SkillEditCommandDeps {
@@ -66,106 +64,111 @@ async function openVersions(
   }
 }
 
-/** SkillVersionError → CliError（保留 kind 语义；未知错误原样上抛） */
-function toCliError(e: unknown): CliError | unknown {
-  if (e instanceof SkillVersionError) {
-    return new CliError(`Skill version service error (${e.kind}): ${e.message}`, { cause: e });
-  }
-  return e;
+interface EditBasis {
+  actor: string;
+  reason: string;
+  sourceRefs: readonly string[];
 }
 
-interface ResolvedBasis {
-  basis: SkillBasis;
-  /** 未归因说明（stderr 呈现；null = 归因完整或用户直接调用） */
-  note: string | null;
-}
+const UNATTRIBUTED_ACTORS = new Set(['unattributed', 'unspecified']);
 
 /**
- * 依据解析：--reason 必填；CHESTNUT_SUBAGENT_TASK_ID 仅作持久任务的定位线索，
- * 经 ATS owner 窄查询解析；解析不到明确未归因（不伪造来源）。环境字符串不提升任何权限。
+ * 依据解析：--reason 必填；显式 --actor 必须可归因。否则
+ * CHESTNUT_SUBAGENT_TASK_ID 仅作持久任务的定位线索，经 ATS owner 窄查询解析；
+ * 解析不到明确返回未归因，由 submit 拒绝，绝不伪造来源。
  */
 export async function resolveEditBasis(
   deps: SkillEditCommandDeps,
-  reason: string | undefined,
-): Promise<ResolvedBasis> {
+  opts: { reason?: string; actor?: string; ref?: string[] },
+): Promise<EditBasis> {
+  const { reason, actor, ref } = opts;
   if (typeof reason !== 'string' || reason.trim() === '') {
     throw new CliError(
       '--reason <text> is required: the edit basis is recorded permanently and never fabricated',
     );
   }
+  if (actor !== undefined) {
+    const identity = actor.trim();
+    if (identity === '' || UNATTRIBUTED_ACTORS.has(identity)) {
+      throw new CliError('--actor must be an attributable identity: empty or placeholder actors are never a valid edit basis');
+    }
+    return { actor: identity, reason, sourceRefs: ref ?? [] };
+  }
+
   const taskId = getCapturedCliSubagentTaskId();
   if (taskId === undefined || taskId === '') {
-    return { basis: { actor: 'user', reason, sourceRefs: [] }, note: null };
+    return { actor: 'user', reason, sourceRefs: [] };
   }
   let task: SubAgentTask | undefined;
-  let resolutionFailure: string | null = null;
   try {
     task = taskId.length === 36
       ? await loadSubAgentTask(deps.fsFactory(getNamedSubrootDir(MOTION_CLAW_ID)), makeFullTaskId(taskId))
       : undefined;
-  } catch (e) {
-    // 解析失败不当成授权/归因证据：降级为未归因并留 note（结构化处理，不吞咽）
-    resolutionFailure = formatErr(e);
+  } catch { // silent: lookup failure becomes an unattributed basis and submit exits 5.
+    task = undefined;
   }
   if (task === undefined) {
-    const detail = resolutionFailure !== null ? ` (${resolutionFailure})` : '';
-    return {
-      basis: { actor: 'unattributed', reason, sourceRefs: [] },
-      note: `source task ${JSON.stringify(taskId)} not resolvable${detail}; attribution recorded as 'unattributed'`,
-    };
+    return { actor: 'unattributed', reason, sourceRefs: [] };
   }
   const sourceRefs = [`subagent-task:${task.id}`];
   if (task.correlation?.ref !== undefined) {
     sourceRefs.push(`${task.correlation.source}:${task.correlation.ref}`);
   }
-  return { basis: { actor: `subagent:${deriveShortIdFromTaskId(task.id)}`, reason, sourceRefs }, note: null };
+  return { actor: `subagent:${deriveShortIdFromTaskId(task.id)}`, reason, sourceRefs };
 }
 
 /**
- * `chestnut dispatch-skill edit begin <name> --reason <text>`：从最新 published 开分支工作区。
+ * `chestnut dispatch-skill edit begin <name>`：从最新 published 开分支工作区。
  * 输出稳定 editId、绝对工作目录、基准版本。
  */
 export async function skillEditBeginCommand(
   deps: SkillEditCommandDeps,
   name: string,
-  opts: { reason?: string },
   extraDeps?: SkillEditExtraDeps,
 ): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'dispatch-skill/edit/begin');
-  const { basis, note } = await resolveEditBasis(deps, opts.reason);
   const versions = await openVersions(deps, extraDeps);
   let handle;
   try {
-    handle = await versions.beginEdit({ skillName: name, requestId: `cli-edit-${newUuid()}`, basis });
+    handle = await versions.beginEdit({ skillName: name });
   } catch (e) {
     throw toCliError(e);
   }
-  if (note !== null) process.stderr.write(`note: ${note}\n`);
   process.stdout.write([
     `Edit began: ${handle.editId}`,
     `Skill: ${handle.skillName}`,
     `Workspace: ${handle.path}`,
     `Base: ${handle.base}`,
-    `Base path revision: ${handle.basePathRevision ?? 'none (new skill)'}`,
-    `Next: edit files under the workspace, then run: chestnut dispatch-skill edit submit ${handle.editId}`,
+    `Next: edit files under the workspace, then run: chestnut dispatch-skill edit submit ${handle.editId} --reason "<text>"`,
     '',
   ].join('\n'));
 }
 
 /**
- * `chestnut dispatch-skill edit submit <edit-id>`：保存候选 + 条件发布。
- * 冲突 → 退出码 3 + kind=conflict + retry 指令；busy → 退出码 4（待重试，同命令续作）。
+ * `chestnut dispatch-skill edit submit <edit-id> --reason <text>`：保存候选 + 条件发布。
+ * 冲突 → 退出码 3 + kind=conflict + 新编辑指令；busy → 退出码 4（同命令续作）。
  */
 export async function skillEditSubmitCommand(
   deps: SkillEditCommandDeps,
   editId: string,
+  opts: { reason?: string; actor?: string; ref?: string[] },
   extraDeps?: SkillEditExtraDeps,
 ): Promise<void> {
   requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'dispatch-skill/edit/submit');
+  const basis = await resolveEditBasis(deps, opts);
+  if (UNATTRIBUTED_ACTORS.has(basis.actor)) {
+    throw new CliError(
+      `Edit ${editId} cannot be submitted (kind=basis_required): the source task could not be resolved; ` +
+      `the edit workspace is unchanged\n` +
+      `supply --actor <identity> [--ref <source-ref>] and rerun the same submit command`,
+      EXIT_EDIT_BASIS_REQUIRED,
+    );
+  }
+
   const versions = await openVersions(deps, extraDeps);
   let result;
   try {
-    result = await versions.submitEdit(editId);
+    result = await versions.submitEdit({ editId, note: JSON.stringify(basis) });
   } catch (e) {
     throw toCliError(e);
   }
@@ -173,134 +176,38 @@ export async function skillEditSubmitCommand(
     process.stdout.write(`Edit ${editId} published: ${result.version}\n`);
     return;
   }
-  if (result.kind === 'basis_required') {
-    throw new CliError(
-      `Edit ${editId} cannot be published (kind=basis_required): the recorded basis is not attributable\n` +
-      `(placeholder actors like 'unattributed'/'unspecified' are never a valid publish basis; basis is never fabricated)\n` +
-      `candidate retained (saved, not published, not overwritten): ${result.candidate}\n` +
-      `supply a complete basis, then re-submit:\n` +
-      `  chestnut dispatch-skill edit basis ${editId} --actor <identity> --reason <text> [--ref <source-ref>]...\n` +
-      `  chestnut dispatch-skill edit submit ${editId}`,
-      EXIT_EDIT_BASIS_REQUIRED,
-    );
-  }
   if (result.kind === 'conflict') {
     throw new CliError(
       `Edit ${editId} failed (kind=conflict): the skill was updated concurrently\n` +
       `current: ${result.current}\n` +
       `candidate retained (not overwritten, not merged): ${result.candidate}\n` +
-      `retry on the latest base: chestnut dispatch-skill edit retry ${editId}`,
+      `start a new edit on the latest version: chestnut dispatch-skill edit begin <skill>`,
       EXIT_EDIT_CONFLICT,
     );
   }
   throw new CliError(
     `Edit ${editId} not yet published (kind=busy): publish CAS retries exhausted; ` +
     `candidate retained with operation ${result.operationId}\n` +
-    `resume with the same command: chestnut dispatch-skill edit submit ${editId}`,
+    `rerun the same submit command (including --reason and any attribution options)`,
     EXIT_EDIT_BUSY,
   );
 }
 
-/**
- * `chestnut dispatch-skill edit basis <edit-id> --actor <identity> --reason <text> [--ref <source-ref>]...`
- * （Phase 1923 Step C：依据准入被拒后的唯一补依据入口）。
- * 只更新 saved 编辑的依据记录并派生新发布幂等键；候选内容不变、不自动发布。
- * --actor/--reason 必填：补充的依据必须完整可归因，绝不隐式补默认理由。
- */
-export async function skillEditBasisCommand(
-  deps: SkillEditCommandDeps,
-  editId: string,
-  opts: { actor?: string; reason?: string; ref?: string[] },
-  extraDeps?: SkillEditExtraDeps,
-): Promise<void> {
-  requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'dispatch-skill/edit/basis');
-  if (typeof opts.actor !== 'string' || opts.actor.trim() === '') {
-    throw new CliError('--actor <identity> is required: the amended basis must be attributable (never fabricated)');
-  }
-  if (typeof opts.reason !== 'string' || opts.reason.trim() === '') {
-    throw new CliError('--reason <text> is required: the amended basis is recorded permanently and never fabricated');
-  }
-  const basis: SkillBasis = { actor: opts.actor.trim(), reason: opts.reason, sourceRefs: opts.ref ?? [] };
-  const versions = await openVersions(deps, extraDeps);
-  let info: SkillEditInfo;
-  try {
-    info = await versions.amendEditBasis({ editId, requestId: `cli-basis-${newUuid()}`, basis });
-  } catch (e) {
-    throw toCliError(e);
-  }
-  process.stdout.write([
-    `Basis amended: ${info.editId}`,
-    `Skill: ${info.skillName}`,
-    `Actor: ${info.basis.actor}`,
-    `Reason: ${info.basis.reason}`,
-    `Source refs: ${info.basis.sourceRefs.length > 0 ? info.basis.sourceRefs.join(', ') : 'none'}`,
-    `Candidate unchanged: ${info.candidate ?? 'none'}`,
-    `Next: re-submit with: chestnut dispatch-skill edit submit ${info.editId}`,
-    '',
-  ].join('\n'));
-}
-
-/**
- * `chestnut dispatch-skill edit retry <edit-id>`：对 conflict 编辑从最新 published 新建
- * 关联分支（parentEditId 链接）；绝不 reset 原分支、不自动 merge。
- */
-export async function skillEditRetryCommand(
-  deps: SkillEditCommandDeps,
-  editId: string,
-  extraDeps?: SkillEditExtraDeps,
-): Promise<void> {
-  requireMotionAccess(getCapturedCliMotionAccess('dispatch'), 'dispatch', 'dispatch-skill/edit/retry');
-  const versions = await openVersions(deps, extraDeps);
-  let handle;
-  try {
-    handle = await versions.retryEdit({ editId, requestId: `cli-retry-${newUuid()}` });
-  } catch (e) {
-    throw toCliError(e);
-  }
-  process.stdout.write([
-    `Retry edit began: ${handle.editId} (parent: ${editId})`,
-    `Skill: ${handle.skillName}`,
-    `Workspace: ${handle.path}`,
-    `Base: ${handle.base}`,
-    `Base path revision: ${handle.basePathRevision ?? 'none (new skill)'}`,
-    `Next: re-apply your changes on this fresh base, then run: chestnut dispatch-skill edit submit ${handle.editId}`,
-    '',
-  ].join('\n'));
-}
-
-function formatSourceRefs(info: SkillEditInfo): string {
-  return info.basis.sourceRefs.length > 0 ? info.basis.sourceRefs.join(', ') : 'none';
-}
-
 function formatEditInfo(info: SkillEditInfo): string[] {
-  const lines = [
+  return [
     // Phase 1929 Step B：标明 dispatch 池作用域（与自有同名技能分界）
     `Scope: dispatch skill pool`,
     `Edit: ${info.editId}`,
     `Skill: ${info.skillName}`,
     `Status: ${info.status}`,
     `Base: ${info.base}`,
-    `Base path revision: ${info.basePathRevision ?? 'none (new skill)'}`,
     `Candidate: ${info.candidate ?? 'none'}`,
     `Version: ${info.version ?? 'none'}`,
     `Current: ${info.current ?? 'none'}`,
-    `Parent edit: ${info.parentEditId ?? 'none'}`,
   ];
-  if (info.status === 'saved' && info.publishOperationId !== null) {
-    // busy/中断未决：持久呈现为待重试，不伪装终态
-    lines.push(`Publish: pending retry (operation ${info.publishOperationId}; resume: chestnut dispatch-skill edit submit ${info.editId})`);
-  }
-  lines.push(
-    `Actor: ${info.basis.actor}`,
-    `Reason: ${info.basis.reason}`,
-    `Source refs: ${formatSourceRefs(info)}`,
-    `Created: ${info.createdAt}`,
-    `Updated: ${info.updatedAt}`,
-  );
-  return lines;
 }
 
-/** `chestnut dispatch-skill edit status <edit-id>`（只读）：事务状态 + 冲突候选 + 依据。 */
+/** `chestnut dispatch-skill edit status <edit-id>`（只读）：事务状态与冲突候选。 */
 export async function skillEditStatusCommand(
   deps: SkillEditCommandDeps,
   editId: string,
@@ -320,38 +227,52 @@ export async function skillEditStatusCommand(
   process.stdout.write(`${formatEditInfo(info).join('\n')}\n`);
 }
 
-/**
- * Phase 1923 Step B：提交历史条目渲染——version/operationId/commit 时间/提交状态/
- * 编辑事务身份/依据（actor/reason/sourceRefs）。sourceRefs 只含任务/对象定位，
- * 可交给既有日志 owner 查询；缺失字段显式呈现，绝不伪造。
- */
+function parseEditBasis(note: string): EditBasis | null {
+  try {
+    const value = JSON.parse(note) as unknown;
+    if (typeof value !== 'object' || value === null) return null;
+    const basis = value as Record<string, unknown>;
+    if (
+      typeof basis.actor !== 'string' ||
+      typeof basis.reason !== 'string' ||
+      !Array.isArray(basis.sourceRefs) ||
+      !basis.sourceRefs.every((ref): ref is string => typeof ref === 'string')
+    ) {
+      return null;
+    }
+    return { actor: basis.actor, reason: basis.reason, sourceRefs: basis.sourceRefs };
+  } catch {
+    return null;
+  }
+}
+
+/** 历史条目优先呈现结构化提交依据；其他不透明 note 原样展示。 */
 function formatHistoryEntry(entry: SkillHistoryEntry): string[] {
   const lines = [
-    `Version: ${entry.version ?? 'none (not published)'}`,
+    `Version: ${entry.version}`,
     `At: ${entry.at}`,
     `Operation: ${entry.operationId ?? 'none (not recorded)'}`,
-    `Status: ${entry.status}`,
-    `Edit: ${entry.editId ?? 'none'}`,
   ];
-  if (entry.basis !== null) {
-    lines.push(
-      `Actor: ${entry.basis.actor}`,
-      `Reason: ${entry.basis.reason}`,
-      `Source refs: ${entry.basis.sourceRefs.length > 0 ? entry.basis.sourceRefs.join(', ') : 'none'}`,
-    );
+  if (entry.note === null) {
+    lines.push('Note: none');
+    return lines;
+  }
+  const basis = parseEditBasis(entry.note);
+  if (basis === null) {
+    lines.push(`Note: ${entry.note}`);
   } else {
     lines.push(
-      'Actor: missing (legacy record without persisted basis; not fabricated)',
-      'Reason: missing',
-      'Source refs: missing',
+      `Actor: ${basis.actor}`,
+      `Reason: ${basis.reason}`,
+      `Source refs: ${basis.sourceRefs.length > 0 ? basis.sourceRefs.join(', ') : 'none'}`,
     );
   }
   return lines;
 }
 
 /**
- * `chestnut dispatch-skill history <name>`（只读）：技能版本提交历史（新→旧）——
- * Snapshot 已发布事实与编辑事务按 publishOperationId 对账后的完整提交信息。
+ * `chestnut dispatch-skill history <name>`（只读）：技能版本提交历史（新→旧），
+ * 包含提交时持久化的不透明 note；CLI 能解析为 EditBasis 时展开呈现。
  */
 export async function skillHistoryCommand(
   deps: SkillEditCommandDeps,

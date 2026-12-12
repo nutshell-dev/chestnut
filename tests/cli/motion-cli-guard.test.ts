@@ -58,8 +58,9 @@ function buildProgram(actionSpy: ReturnType<typeof vi.fn>): Command {
   const dispatch = program.command('dispatch-skill');
   dispatch.command('list').action(actionSpy);
   dispatch.command('history <name>').action(actionSpy);
+  dispatch.command('delete <name>').action(actionSpy);
   const edit = dispatch.command('edit');
-  for (const verb of ['begin', 'submit', 'basis', 'retry', 'status']) {
+  for (const verb of ['begin', 'submit', 'status']) {
     edit.command(verb + ' <id>').action(actionSpy);
   }
 
@@ -99,10 +100,6 @@ function buildProgram(actionSpy: ReturnType<typeof vi.fn>): Command {
   const skill = program.command('skill');
   skill.command('install').option('--claw <id>').action(actionSpy);
   skill.command('list').option('--claw <id>').action(actionSpy);
-  const poolMigrate = skill.command('pool-migrate');
-  for (const verb of ['prepare', 'cutover', 'enable-writes', 'rollback', 'status']) {
-    poolMigrate.command(verb).action(actionSpy);
-  }
 
   const config = createConfigCommand({
     fsFactory: vi.fn(),
@@ -458,9 +455,8 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
 
   describe('dispatch skill pool access', () => {
     for (const args of [
-      ['list'], ['history', 'sample'], ['edit', 'begin', 'sample'],
-      ['edit', 'submit', 'sample'], ['edit', 'basis', 'sample'],
-      ['edit', 'retry', 'sample'], ['edit', 'status', 'sample'],
+      ['list'], ['history', 'sample'], ['delete', 'sample'], ['edit', 'begin', 'sample'],
+      ['edit', 'submit', 'sample'], ['edit', 'status', 'sample'],
     ]) {
       it.each(['alice', 'task-123', ''])('rejects ' + args.join(' ') + ' for caller=%s', async (caller) => {
         expect(await runCli(['dispatch-skill', ...args], caller)).toEqual({ actionCalls: 0, exitCode: 1 });
@@ -477,19 +473,6 @@ describe('motion CLI guard (phase 1986 Step G/H)', () => {
         await expect(program.parseAsync(['node', 'chestnut', 'dispatch-skill', ...args, '--help']))
           .rejects.toMatchObject({ code: 'commander.helpDisplayed', exitCode: 0 });
         expect(action).not.toHaveBeenCalled();
-      });
-    }
-  });
-
-  describe('skill pool migration access', () => {
-    for (const verb of ['prepare', 'cutover', 'enable-writes', 'rollback', 'status']) {
-      it.each(['alice', 'task-123', ''])(`rejects ${verb} for caller=%s`, async caller => {
-        expect(await runCli(['skill', 'pool-migrate', verb], caller))
-          .toEqual({ actionCalls: 0, exitCode: 1 });
-      });
-      it.each([undefined, 'motion'])(`allows ${verb} for caller=%s`, async caller => {
-        expect(await runCli(['skill', 'pool-migrate', verb], caller))
-          .toEqual({ actionCalls: 1, exitCode: undefined });
       });
     }
   });

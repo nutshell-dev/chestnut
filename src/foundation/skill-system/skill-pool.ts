@@ -324,6 +324,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       const names = await this.list();
       const root = path.join(options.poolDir, `${POOL_TMP_PREFIX}${newUuid()}`);
       try {
+        await options.fsFactory(root).ensureDir('.');
         for (const name of names) {
           try {
             const lib = await openMember(options, name);

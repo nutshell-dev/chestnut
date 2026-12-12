@@ -28,60 +28,25 @@ export const MISC_COMMAND_CATALOG = [
       { flag: '-c, --claw <id>', desc: 'Target claw ID (default: motion)' },
     ],
   },
-  {
-    id: 'skill/pool-migrate/prepare',
-    summary: 'Prepare or resume an explicitly bound isolated pool migration (writes remain disabled)',
-    options: [
-      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; real deployment requires separate authorization', required: true },
-      { flag: '--domain-parent <path>', desc: 'Normalized absolute authorized parent for newly derived skill domains', required: true },
-    ],
-  },
-  {
-    id: 'skill/pool-migrate/enable-writes',
-    summary: 'Explicitly enable isolated-pool domain writes; the first new write intent permanently closes direct legacy rollback',
-    options: [
-      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; real deployment requires separate authorization', required: true },
-      { flag: '--confirm-no-rollback', desc: 'Confirm that after the first new domain write intent, direct rollback to the legacy pool is forbidden', required: true },
-    ],
-  },
-  ...(['cutover', 'rollback', 'status'] as const).map(action => ({
-    id: `skill/pool-migrate/${action}`,
-    summary: `${action === 'cutover' ? 'Enable read-only domain routing' : action === 'rollback' ? 'Restore legacy routing before writes are enabled' : 'Show migration status'} for an isolated pool; old fenced processes fail reads/writes and require restart on new code`,
-    options: [
-      { flag: '--pool-root <path>', desc: 'Normalized absolute isolated clawspace; this command never enables writes', required: true },
-    ],
-  })),
   // Phase 1929 Step B：dispatch 编辑/历史迁入独立 dispatch-skill 命令族
   // （原 skill/edit/* 与 skill/history ID；自有 skill 命名空间不再承载池事务入口）
   {
     id: 'dispatch-skill/edit/begin',
     summary: 'Begin a branch edit transaction for a dispatch skill',
-    options: [
-      { flag: '--reason <text>', desc: 'Why this edit is made (recorded as permanent basis; never fabricated)', required: true },
-    ],
   },
   {
     id: 'dispatch-skill/edit/submit',
-    summary: 'Submit a branch edit (save candidate + conditional publish; conflict exits 3, busy exits 4, basis_required exits 5)',
-  },
-  // Phase 1923 Step C：依据准入被拒后的唯一补依据入口（候选不变、不自动发布）
-  {
-    id: 'dispatch-skill/edit/basis',
-    summary: 'Supply a complete attributable basis for a saved edit blocked by basis_required, then re-submit',
+    summary: 'Submit a branch edit (conflict exits 3, busy exits 4, missing attribution exits 5)',
     options: [
-      { flag: '--actor <identity>', desc: 'Who makes this edit (required; attributable, never fabricated)', required: true },
-      { flag: '--reason <text>', desc: 'Why this edit is made (recorded as permanent basis)', required: true },
+      { flag: '--reason <text>', desc: 'Why this edit is made (recorded as permanent basis; never fabricated)', required: true },
+      { flag: '--actor <identity>', desc: 'Who makes this edit (attributable, never fabricated)' },
       // fn parser（collect）+ [] default → 注册点字面（repeatable）。
       { flag: '--ref <source-ref>', desc: 'Source reference locating the origin task/log (repeatable)', runtimeLiteral: true },
     ],
   },
   {
-    id: 'dispatch-skill/edit/retry',
-    summary: 'Retry a conflicted edit on the latest published base (new linked branch)',
-  },
-  {
     id: 'dispatch-skill/edit/status',
-    summary: 'Show a dispatch branch edit transaction (read-only: status, candidate, basis)',
+    summary: 'Show a dispatch branch edit transaction (read-only: status, candidate, version)',
   },
   {
     id: 'dispatch-skill/list',
@@ -91,6 +56,10 @@ export const MISC_COMMAND_CATALOG = [
     id: 'dispatch-skill/history',
     // Phase 1929 Step B：摘要如实描述完整提交/事务历史（非仅编辑事务列表）
     summary: 'Show the full commit/edit-transaction history of a dispatch skill (read-only, newest first)',
+  },
+  {
+    id: 'dispatch-skill/delete',
+    summary: 'Delete a dispatch skill (its repository, edit workspaces and history are removed)',
   },
   { id: 'watchdog/start', summary: 'Start watchdog' },
   { id: 'watchdog/stop', summary: 'Stop watchdog' },
