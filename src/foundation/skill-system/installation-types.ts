@@ -25,17 +25,15 @@ export interface SkillInstallationDiagnostic {
 export interface SkillInstallationResult {
   operationId: string;
   name: string;
-  resumed: boolean;
   sourceVersion?: string;
   targets: readonly SkillInstallationTarget[];
   diagnostics: readonly SkillInstallationDiagnostic[];
 }
 
 export type SkillInstallationErrorKind =
-  | 'invalid_input' | 'source_missing' | 'unsupported_record'
-  | 'in_progress' | 'source_unstable' | 'source_publishing'
-  | 'conflict' | 'source_version_unavailable' | 'busy'
-  | 'io_failed' | 'persistence_unconfirmed' | 'cleanup_incomplete';
+  | 'invalid_input' | 'source_missing' | 'source_unstable' | 'source_publishing'
+  | 'target_exists' | 'source_version_unavailable'
+  | 'io_failed' | 'cleanup_incomplete';
 
 export interface SkillInstallationErrorDetails {
   name: string;

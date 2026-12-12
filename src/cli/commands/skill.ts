@@ -4,10 +4,9 @@
  * User mode: install skill from local path to workspace
  * Internal mode: install dispatch-skill to a specific claw
  *
- * Phase 2304 Step C：安装状态机、来源快照、claim/marker/proof 与恢复裁决全部
- * 归 SkillSystem（L2 owner）。CLI 只解析命令身份/权限、绑定授权资源根、发一次
- * 安装请求并呈现结果；不再读写安装记录、不探测/恢复目标、不 import 版本池。
- * 历史磁盘位置与 schema 1–4 兼容性由 owner 内部协议保持。
+ * Phase 2340 Step D：创建式安装的来源快照、目标独占创建与结果事实全部归
+ * SkillSystem（L2 owner）。CLI 只解析命令身份/权限、绑定授权资源根、发一次
+ * 安装请求并呈现结果；不直接写池或目标目录。
  */
 
 import * as path from 'path';
@@ -31,12 +30,15 @@ import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import { CliError } from '../errors.js';
 
 /**
- * Phase 1930 Step C：本地（user 模式）安装事务在实例内的独立 namespace
- * （相对实例根 `.chestnut/`）。与池→Motion/claw 的 target-local claim
- * （`motion/skills/.name.installing` 等）分开——不同目标集合的 intent 不混用。
- * 事务不读写实例父目录 `skills/`。
+ * 本地（user 模式）安装的来源快照放在实例内独立 namespace（相对实例根
+ * `.chestnut/`），不读写实例父目录 `skills/`。
  */
 const SKILL_INSTALL_LOCAL_DIR = path.join('skill-install', 'local');
+
+/** Dispatch pool directory shared by installation and subsequent pool owners. */
+export function resolveDispatchPoolDir(root: ChestnutRoot, clawspaceDir?: string): string {
+  return path.join(clawspaceDir ?? path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR), DISPATCH_SKILLS_SUBDIR);
+}
 
 /** CLI extraDeps.audit 是宽松 sink（测试常只给 write）；补齐 AuditLog 全表面 */
 function toFullAudit(audit: AuditLog | undefined): AuditLog {
@@ -97,10 +99,7 @@ function bindInstallations(
     audit: toFullAudit(audit),
     localSkillsDirectory: path.join(motionDir, SKILLS_DIR_DEFAULT),
     localInstallationDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
-    versions: resolveSkillPoolBinding({
-      clawspaceDir: motionClawspace,
-      repositoryDirName: DISPATCH_SKILLS_SUBDIR,
-    }),
+    poolDir: resolveDispatchPoolDir(root, motionClawspace),
   });
   return { motionDir, installations };
 }
@@ -143,7 +142,7 @@ function reportDiagnostics(result: SkillInstallationResult): void {
 /**
  * User mode: install skill from local path（Phase 1929 Step D：既定双目标语义）
  * - Motion 自有副本：.chestnut/motion/skills/{skillName}/（skill list 默认目标可见）
- * - dispatch 池：经 owner import 发布正式版本
+ * - dispatch 池：创建并发布该技能的独立版本库
  * 两目标消费同一份 source 快照；分别提交、审计与失败提示，不声称跨目标原子。
  */
 export async function skillInstallUserCommand(
@@ -168,9 +167,6 @@ export async function skillInstallUserCommand(
   audit?.write(CLI_AUDIT_EVENTS.SKILL_INSTALL, `mode=user`, `skill=${skillName}`);
   console.log(`Installed Motion self skill at .chestnut/motion/skills/${skillName}`);
   console.log(`Published dispatch pool version of ${skillName}`);
-  if (result.resumed) {
-    console.log(`  (resumed an interrupted install; remaining targets published)`);
-  }
   reportDiagnostics(result);
 }
 
@@ -218,7 +214,7 @@ export async function skillInstallClawCommand(
     asCliError(error);
   }
 
-  // 成功安装 audit 记录来源 commit（恢复完成旧 intent 时为其固定版本）
+  // 成功安装 audit 记录本次固定来源版本。
   audit?.write(
     CLI_AUDIT_EVENTS.SKILL_INSTALL,
     `mode=claw`,

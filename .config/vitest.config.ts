@@ -117,7 +117,6 @@ const VI_MOCK_FILES = [
   'tests/cli/start.test.ts',
   // Phase 2319 Step C2/Q: real VersionStore factory spies inject repository-scoped Git barriers.
   'tests/cli/skill-edit.test.ts',
-  'tests/cli/version-store-recovery-install.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — tests no longer need vi.mock for process-exec isAlive.
   // 'tests/cli/stop-orphan-cleanup-audit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext.
@@ -405,8 +404,6 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/watchdog/watchdog-ownership-process-race.test.ts',
   // Phase 2153 Step B1: real detached child raw stdout/stderr + uncaught crash
   'tests/watchdog/watchdog-process-output.integration.test.ts',
-  // Phase 1931 Step B/C: real child skill install race（同名/混合来源确定性竞争）
-  'tests/cli/skill-install-process-race.test.ts',
   // Phase 2071 Step C: real ConfigStore holder exit/reclaim and persisted evidence
   'tests/foundation/config-store/lock-process-observation.integration.test.ts',
   // Phase 2081 Step C: real legacy SkillSystem holder exit/reclaim and evidence
@@ -503,6 +500,8 @@ const INTEGRATION_IO_FILES = [
   'tests/integration/skill-system-skill-pool.test.ts',
   // Phase 2340 Step C: real VersionStore edit lifecycle.
   'tests/integration/skill-system-skill-pool-edit.test.ts',
+  // Phase 2340 Step D: real create-only local and pinned installation.
+  'tests/integration/skill-system-installation-create.test.ts',
 ];
 
 /**
