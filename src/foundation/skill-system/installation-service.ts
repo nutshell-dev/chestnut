@@ -3,28 +3,23 @@
  * L2 SkillSystem → 安装业务能力（Phase 2304 Step C）。
  *
  * 两条生产链（本地目录→普通副本+版本池；版本池固定版本→指定副本）都经本
- * owner 完成：来源固定、旧记录支持性预检、逐目标发布/恢复、清理与结果交付。
+ * owner 完成：来源固定、逐目标创建、清理与结果交付。
  * CLI 只绑定授权资源、发一次安装请求并呈现结果。
  *
- * 构造零 I/O：不调用 fsFactory、ensureDir 或版本 factory；版本服务延迟到
- * 实际 claim 的查询、导出或版本池发布动作需要它时创建。
+ * 构造零 I/O：不调用 fsFactory、ensureDir 或版本库；技能池延迟到实际
+ * 读取、导出或创建动作需要它时构造。
  */
 
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { newShortUuid } from '../node-utils/index.js';
-import { createSkillVersions } from './version-service.js';
-import type { SkillPoolBinding } from './pool-binding.js';
-import type { SkillVersions } from './version-types.js';
+import { createSkillPool, type SkillPool } from './skill-pool.js';
 import {
-  assertSupportedInstallIntent,
   emitInstallEvent,
-  probeInstallIntentReadonly,
   projectInstallationDiagnostics,
-  runSkillInstall,
-  type InstallProtocolContext,
-  type RunSkillInstallTarget,
+  runCreateInstall,
+  type RunCreateInstallTarget,
 } from './installation-protocol.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import {
@@ -42,7 +37,7 @@ interface InstallationOptions {
   audit: AuditLog;
   localSkillsDirectory: string;
   localInstallationDirectory: string;
-  versions: SkillPoolBinding;
+  poolDir: string;
 }
 
 const SKILL_NAME_PATTERN_MESSAGE = (name: string): string => JSON.stringify(name);
@@ -73,22 +68,16 @@ function serviceError(
 }
 
 class SkillInstallationService implements SkillInstallations {
-  private versionsPromise: Promise<SkillVersions> | undefined;
+  private pool: SkillPool | undefined;
 
   constructor(private readonly opts: InstallationOptions) {}
 
-  private async getVersions(): Promise<SkillVersions> {
-    const pending = this.versionsPromise ??= createSkillVersions({
-      ...this.opts.versions,
+  private getPool(): SkillPool {
+    return this.pool ??= createSkillPool({
+      poolDir: this.opts.poolDir,
       fsFactory: this.opts.fsFactory,
       audit: this.opts.audit,
     });
-    try {
-      return await pending;
-    } catch (error) {
-      if (this.versionsPromise === pending) this.versionsPromise = undefined;
-      throw error;
-    }
   }
 
   async installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult> {
@@ -137,9 +126,7 @@ class SkillInstallationService implements SkillInstallations {
       });
     }
 
-    const claimFs = this.opts.fsFactory(this.opts.localInstallationDirectory);
-    const claimRel = `.${name}.installing`;
-    const targetDefs: RunSkillInstallTarget[] = [
+    const targetDefs: RunCreateInstallTarget[] = [
       {
         id: 'user',
         absPath: path.join(this.opts.localSkillsDirectory, name),
@@ -147,41 +134,21 @@ class SkillInstallationService implements SkillInstallations {
       },
       {
         id: 'dispatch',
-        absPath: path.join(this.opts.versions.repositoryDir, name),
+        absPath: path.join(this.opts.poolDir, name),
         kind: 'version_pool',
       },
     ];
-    const preflightCtx: InstallProtocolContext = {
-      name,
-      requestId,
-      targets: targetDefs.map((t) => ({ kind: t.kind, directory: t.absPath, state: 'pending' })),
-      diagnostics,
-      audit: this.opts.audit,
-    };
-
-    // 只读支持性预检必须先于版本 factory（factory 创建状态目录/迁移/投影）。
-    const probed = probeInstallIntentReadonly(claimFs, claimRel, name, preflightCtx);
-    if (probed !== null) {
-      assertSupportedInstallIntent(probed, claimRel, {
-        skillName: name,
-        source: sourceAbs,
-        pinned: false,
-        localMotionLayout: true,
-      }, preflightCtx);
-    }
 
     try {
-      const result = await runSkillInstall(
+      const result = await runCreateInstall(
         { fsFactory: this.opts.fsFactory },
         {
           skillName: name,
           srcAbs: sourceAbs,
-          claimFs,
-          claimRel,
+          snapshotParentAbs: this.opts.localInstallationDirectory,
           targets: targetDefs,
-          getVersions: () => this.getVersions(),
+          pool: this.getPool(),
           pinned: false,
-          localMotionLayout: true,
           diagnostics,
           audit: this.opts.audit,
           requestId,
@@ -240,38 +207,19 @@ class SkillInstallationService implements SkillInstallations {
       );
     }
 
-    const claimFs = this.opts.fsFactory(targetSkillsDirectory);
-    const claimRel = `.${name}.installing`;
     const targetAbs = path.join(targetSkillsDirectory, name);
-    const targetDef: RunSkillInstallTarget = { id: 'target', absPath: targetAbs, kind: 'directory' };
+    const targetDef: RunCreateInstallTarget = { id: 'target', absPath: targetAbs, kind: 'directory' };
     const srcAbs = `dispatch://${name}`;
-    const preflightCtx: InstallProtocolContext = {
-      name,
-      requestId,
-      targets: [{ kind: 'directory', directory: targetAbs, state: 'pending' }],
-      diagnostics,
-      audit: this.opts.audit,
-    };
-
-    const probed = probeInstallIntentReadonly(claimFs, claimRel, name, preflightCtx);
-    if (probed !== null) {
-      assertSupportedInstallIntent(probed, claimRel, {
-        skillName: name,
-        source: srcAbs,
-        pinned: true,
-      }, preflightCtx);
-    }
 
     try {
-      const result = await runSkillInstall(
+      const result = await runCreateInstall(
         { fsFactory: this.opts.fsFactory },
         {
           skillName: name,
           srcAbs,
-          claimFs,
-          claimRel,
+          snapshotParentAbs: targetSkillsDirectory,
           targets: [targetDef],
-          getVersions: () => this.getVersions(),
+          pool: this.getPool(),
           pinned: true,
           diagnostics,
           audit: this.opts.audit,
@@ -373,7 +321,7 @@ class SkillInstallationService implements SkillInstallations {
   }
 }
 
-function resultTargets(targets: readonly RunSkillInstallTarget[]): SkillInstallationTarget[] {
+function resultTargets(targets: readonly RunCreateInstallTarget[]): SkillInstallationTarget[] {
   return targets.map((t) => ({
     kind: t.kind,
     directory: t.absPath,

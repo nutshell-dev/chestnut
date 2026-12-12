@@ -82,6 +82,8 @@ describe('Phase 1218 Step B: DialogStore mutation authority ratchet', () => {
       'edits.save',
       'domain.store.save',
       'candidate = await store.save', // domain-migration 局部 VersionStore；不排除任意 store.save。
+      // Phase 2340: per-skill pool edit saves through VersionStore, not DialogStore.
+      'candidate = await lib.store.save',
       // Phase 2151: contract cancellation delivery persistence is not DialogStore.
       'cancellationDeliveryStore.save',
       // Phase 2155: supervisor recovery state persistence is not DialogStore.
