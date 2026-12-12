@@ -1,0 +1,367 @@
+import * as path from 'path';
+import type { AuditLog } from '../audit/index.js';
+import { copyDirectoryConfirmed, type FileSystem } from '../fs/index.js';
+import { parseFrontmatterFrame } from '../messaging/index.js';
+import { formatErr, newUuid } from '../node-utils/index.js';
+import {
+  VersionStoreError,
+  type VersionId,
+  type VersionStore,
+} from '../version-store/index.js';
+import { SKILL_AUDIT_EVENTS } from './audit-events.js';
+import { SkillSystem } from './registry.js';
+import {
+  SkillVersionError,
+  type ExportSkillVersionInput,
+  type PublishedSkill,
+} from './version-types.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
+
+export const SKILL_CONTENT_PREFIX = 'content' as const;
+export const SKILL_REPOSITORY_DIR = 'repository' as const;
+export const SKILL_WORKSPACES_DIR = 'workspaces' as const;
+export const SKILL_TMP_DIR = 'tmp' as const;
+const POOL_TMP_PREFIX = '.tmp-';
+const SKILL_NAME_PATTERN = /^[a-z0-9-]+$/;
+
+export function assertSkillName(name: unknown): string {
+  if (typeof name !== 'string' || !SKILL_NAME_PATTERN.test(name)) {
+    throw new SkillVersionError('invalid_argument',
+      `skill name must match ${SKILL_NAME_PATTERN.source}: ${JSON.stringify(name)}`);
+  }
+  return name;
+}
+
+export interface SkillPoolOptions {
+  /** 池目录绝对路径（Motion 的 clawspace/dispatch-skills）。 */
+  poolDir: string;
+  fsFactory(baseDir: string): FileSystem;
+  audit: AuditLog;
+  /** 测试注入；生产为空，用真实 VersionStore。 */
+  versionStore?: VersionStoreAccess;
+}
+
+/** 一个已就绪技能库的打开结果；Step C 的编辑直接使用。 */
+export interface SkillLibrary {
+  name: string;
+  skillDir: string;
+  repositoryDir: string;
+  workspaceParent: string;
+  store: VersionStore;
+}
+
+export interface SkillPool {
+  /** 成员名升序；池目录缺席返回 []。 */
+  list(): Promise<readonly string[]>;
+  createSkill(input: { name: string; sourceDir: string; note: string | null }): Promise<{ version: string }>;
+  readPublished(name: string): Promise<PublishedSkill>;
+  loadPublished(name: string): Promise<string>;
+  exportPublished(input: ExportSkillVersionInput): Promise<void>;
+  formatForContext(): Promise<string>;
+  deleteSkill(name: string): Promise<void>;
+  /** 成员库；非成员（不存在、半成品）抛 not_found。 */
+  openMember(name: string): Promise<SkillLibrary>;
+}
+
+interface CandidateValidationDependencies {
+  fsFactory(baseDir: string): FileSystem;
+  audit: AuditLog;
+}
+
+export async function validateCandidate(
+  lib: { store: VersionStore; skillDir: string },
+  candidate: string,
+  name: string,
+  deps: CandidateValidationDependencies,
+): Promise<void> {
+  const tmpRel = `${SKILL_TMP_DIR}/validate-${newUuid()}`;
+  const tmpAbs = path.join(lib.skillDir, tmpRel);
+  let failure: string | null = null;
+  try {
+    const prefixes = await lib.store.listPrefixes(candidate as VersionId);
+    if (prefixes.length !== 1 || prefixes[0] !== SKILL_CONTENT_PREFIX) {
+      throw new Error(`candidate root must contain only ${SKILL_CONTENT_PREFIX}, got ${JSON.stringify(prefixes)}`);
+    }
+    await lib.store.exportVersion(candidate as VersionId, SKILL_CONTENT_PREFIX, tmpAbs);
+    parseFrontmatterFrame(await deps.fsFactory(tmpAbs).read('SKILL.md'), { eofTolerant: true });
+  } catch (error) {
+    failure = `candidate SKILL.md for "${name}" is missing or invalid: ${formatErr(error)}`;
+  } finally {
+    // silent: candidate validation export cleanup is best effort; validation outcome remains primary.
+    await deps.fsFactory(lib.skillDir).removeDir(tmpRel).catch(() => undefined);
+  }
+  if (failure !== null) {
+    deps.audit.write(SKILL_AUDIT_EVENTS.VERSION_EDIT_VALIDATION_FAILED,
+      `skill=${name}`, `candidate=${candidate}`, `reason=${failure}`);
+    throw new SkillVersionError('invalid_argument', `${failure} (candidate ${candidate} retained)`);
+  }
+}
+
+function libraryPaths(options: SkillPoolOptions, name: string) {
+  const skillDir = path.join(options.poolDir, name);
+  return {
+    skillDir,
+    repositoryDir: path.join(skillDir, SKILL_REPOSITORY_DIR),
+    workspaceParent: path.join(skillDir, SKILL_WORKSPACES_DIR),
+  };
+}
+
+function notFound(name: string, skillDir: string): SkillVersionError {
+  return new SkillVersionError('not_found', `skill "${name}" is not a ready pool member: ${skillDir}`);
+}
+
+function isAlreadyExists(error: unknown): boolean {
+  return typeof error === 'object' && error !== null && 'code' in error
+    && (error as NodeJS.ErrnoException).code === 'EEXIST';
+}
+
+async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {
+  const poolFs = options.fsFactory(options.poolDir);
+  if (!(await poolFs.exists('.'))) return;
+  if (await poolFs.exists('.git') || await poolFs.exists('.version-store-repository.json')) {
+    throw new SkillVersionError(
+      'store_error',
+      `skill pool root is a version repository, not a pool directory (unsupported legacy layout): ${options.poolDir}`,
+      { evidence: [options.poolDir] },
+    );
+  }
+}
+
+async function openExistingStore(
+  options: SkillPoolOptions,
+  paths: ReturnType<typeof libraryPaths>,
+): Promise<VersionStore> {
+  return (options.versionStore ?? REAL_VERSION_STORE_ACCESS).openStore({
+    repositoryDir: paths.repositoryDir,
+    workspaceParent: paths.workspaceParent,
+    fs: options.fsFactory(paths.repositoryDir),
+    audit: options.audit,
+    openMode: 'existing',
+  });
+}
+
+async function isMember(options: SkillPoolOptions, name: string): Promise<boolean> {
+  const paths = libraryPaths(options, name);
+  try {
+    const inspection = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).inspectRepository({
+      repositoryDir: paths.repositoryDir,
+      fs: options.fsFactory(paths.repositoryDir),
+    });
+    if (inspection.kind !== 'ready') return false;
+    const store = await openExistingStore(options, paths);
+    const prefixes = await store.listPrefixes(await store.readPublished());
+    return prefixes.includes(SKILL_CONTENT_PREFIX);
+  } catch (error) {
+    if (error instanceof VersionStoreError) return false;
+    throw error;
+  }
+}
+
+async function openMember(options: SkillPoolOptions, name: string): Promise<SkillLibrary> {
+  assertSkillName(name);
+  await assertPoolRoot(options);
+  const paths = libraryPaths(options, name);
+  const inspection = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).inspectRepository({
+    repositoryDir: paths.repositoryDir,
+    fs: options.fsFactory(paths.repositoryDir),
+  });
+  if (inspection.kind !== 'ready') throw notFound(name, paths.skillDir);
+  const store = await openExistingStore(options, paths);
+  const prefixes = await store.listPrefixes(await store.readPublished());
+  if (!prefixes.includes(SKILL_CONTENT_PREFIX)) throw notFound(name, paths.skillDir);
+  return { name, ...paths, store };
+}
+
+export function createSkillPool(options: SkillPoolOptions): SkillPool {
+  return {
+    async list() {
+      await assertPoolRoot(options);
+      const poolFs = options.fsFactory(options.poolDir);
+      if (!(await poolFs.exists('.'))) return [];
+      const entries = poolFs.listSync('.', { includeDirs: true });
+      const names: string[] = [];
+      for (const entry of entries) {
+        if (!entry.isDirectory || entry.name.startsWith('.') || !SKILL_NAME_PATTERN.test(entry.name)) continue;
+        if (entry.path.includes('/') || entry.path.includes('\\')) continue;
+        if (await isMember(options, entry.name)) names.push(entry.name);
+      }
+      return names.sort((left, right) => left.localeCompare(right));
+    },
+
+    async createSkill({ name, sourceDir, note }) {
+      assertSkillName(name);
+      const sourceFs = options.fsFactory(sourceDir);
+      if (!(await sourceFs.exists('SKILL.md'))) {
+        throw new SkillVersionError('invalid_argument', `source has no SKILL.md: ${sourceDir}`);
+      }
+      try {
+        parseFrontmatterFrame(await sourceFs.read('SKILL.md'), { eofTolerant: true });
+      } catch (error) {
+        throw new SkillVersionError(
+          'invalid_argument',
+          `source SKILL.md is invalid: ${sourceDir}: ${formatErr(error)}`,
+          { cause: error, evidence: [path.join(sourceDir, 'SKILL.md')] },
+        );
+      }
+      if (await sourceFs.exists('.git')) {
+        throw new SkillVersionError('invalid_argument', `source must not contain a .git entry: ${sourceDir}`);
+      }
+      await assertPoolRoot(options);
+      const poolFs = options.fsFactory(options.poolDir);
+      await poolFs.ensureDir('.');
+      const paths = libraryPaths(options, name);
+      try {
+        poolFs.mkdirExclusiveSync(name);
+      } catch (error) {
+        if (!isAlreadyExists(error)) throw error;
+        throw new SkillVersionError(
+          'already_exists',
+          `skill "${name}" already exists in the pool (use delete first)`,
+          { evidence: [paths.skillDir] },
+        );
+      }
+      try {
+        const store = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).openStore({
+          repositoryDir: paths.repositoryDir,
+          workspaceParent: paths.workspaceParent,
+          fs: options.fsFactory(paths.repositoryDir),
+          audit: options.audit,
+          openMode: 'create-if-absent',
+        });
+        const base = await store.readPublished();
+        const ws = await store.begin({ operationId: `create-begin-${newUuid()}`, base });
+        await copyDirectoryConfirmed({ fsFactory: options.fsFactory }, sourceDir,
+          path.join(ws.path, SKILL_CONTENT_PREFIX));
+        const candidate = await store.save({
+          workspaceId: ws.id,
+          operationId: `create-save-${newUuid()}`,
+          message: `create skill ${name}`,
+        });
+        await validateCandidate({ store, skillDir: paths.skillDir }, candidate, name, options);
+        const result = await store.publishRoot({
+          operationId: `create-publish-${newUuid()}`,
+          candidate,
+          expected: base,
+          metadata: note ?? '',
+        });
+        if (result.kind !== 'published') {
+          throw new SkillVersionError(
+            'store_error',
+            `skill "${name}" create publish did not complete: ${result.kind}`,
+            { evidence: [candidate] },
+          );
+        }
+        return { version: result.version };
+      } catch (primary) {
+        try {
+          await poolFs.removeDir(name);
+        } catch (cleanupFailure) {
+          throw new SkillVersionError(
+            'store_error',
+            `skill "${name}" creation failed and half-made directory cleanup also failed at ${paths.skillDir}: ${formatErr(primary)}; cleanup: ${formatErr(cleanupFailure)}`,
+            {
+              cause: primary,
+              evidence: [paths.skillDir, `cleanup_cause=${formatErr(cleanupFailure)}`],
+            },
+          );
+        }
+        throw primary;
+      }
+    },
+
+    async readPublished(name) {
+      const lib = await openMember(options, name);
+      const version = await lib.store.readPublished();
+      return { name, sourceVersion: version };
+    },
+
+    async loadPublished(name) {
+      const lib = await openMember(options, name);
+      const version = await lib.store.readPublished();
+      const tmpRel = `${SKILL_TMP_DIR}/read-${newUuid()}`;
+      const tmp = path.join(lib.skillDir, tmpRel);
+      try {
+        await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, tmp);
+        try {
+          return await options.fsFactory(tmp).read('SKILL.md');
+        } catch (cause) {
+          throw new SkillVersionError(
+            'store_error',
+            `published skill "${name}" has no readable SKILL.md`,
+            { cause, evidence: [path.join(tmp, 'SKILL.md')] },
+          );
+        }
+      } finally {
+        await options.fsFactory(lib.skillDir).removeDir(tmpRel).catch(cleanupFailure => {
+          options.audit.write(
+            SKILL_AUDIT_EVENTS.LOAD_FAILED,
+            `skill=${name}`,
+            'stage=tmp_cleanup',
+            `path=${tmp}`,
+            `reason=${formatErr(cleanupFailure)}`,
+          );
+        });
+      }
+    },
+
+    async exportPublished({ name, version, destination }) {
+      const lib = await openMember(options, name);
+      try {
+        await lib.store.exportVersion(version as VersionId, SKILL_CONTENT_PREFIX, destination);
+      } catch (error) {
+        if (error instanceof VersionStoreError) {
+          throw new SkillVersionError(
+            'store_error',
+            `export skill "${name}" at version ${version} failed: ${error.message}`,
+            { cause: error },
+          );
+        }
+        throw error;
+      }
+    },
+
+    async formatForContext() {
+      const names = await this.list();
+      const root = path.join(options.poolDir, `${POOL_TMP_PREFIX}${newUuid()}`);
+      try {
+        for (const name of names) {
+          try {
+            const lib = await openMember(options, name);
+            const version = await lib.store.readPublished();
+            await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, path.join(root, name));
+          } catch (error) {
+            options.audit.write(SKILL_AUDIT_EVENTS.LOAD_FAILED,
+              `skill=${name}`, `reason=${formatErr(error)}`);
+          }
+        }
+        const registry = new SkillSystem(options.fsFactory(root), '.', options.audit);
+        await registry.loadAll();
+        return registry.formatForContext();
+      } finally {
+        await options.fsFactory(options.poolDir).removeDir(path.basename(root));
+      }
+    },
+
+    async deleteSkill(name) {
+      assertSkillName(name);
+      await assertPoolRoot(options);
+      const poolFs = options.fsFactory(options.poolDir);
+      if (!(await poolFs.exists(name))) {
+        throw new SkillVersionError('not_found', `skill "${name}" does not exist in the pool: ${path.join(options.poolDir, name)}`);
+      }
+      try {
+        await poolFs.removeDir(name);
+      } catch (cause) {
+        throw new SkillVersionError(
+          'store_error',
+          `skill "${name}" delete incomplete: ${path.join(options.poolDir, name)}`,
+          { cause, evidence: [path.join(options.poolDir, name)] },
+        );
+      }
+    },
+
+    openMember(name) {
+      return openMember(options, name);
+    },
+  };
+}

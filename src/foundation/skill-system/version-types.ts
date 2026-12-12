@@ -237,6 +237,8 @@ export interface SkillVersions {
 export type SkillVersionErrorKind =
   /** 参数契约错误（技能名/source/basis/operationId 校验失败） */
   | 'invalid_argument'
+  /** 创建时同名目录已存在（含半成品） */
+  | 'already_exists'
   /** 技能从未发布 */
   | 'not_found'
   /** 发现旧活动 intent/marker/staging：必须先恢复，不能绕过迁移 */
