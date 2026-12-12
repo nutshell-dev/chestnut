@@ -69,45 +69,44 @@ ${skillsSummary ? `
 
 ${skillsSummary}
 ` : ''}
-如果本次执行中发现了值得复用的工作模式，通过**分支编辑事务**提交 dispatch-skill。
+如果本次执行中发现了值得复用的工作模式：
+- **更新已有 dispatch-skill** 通过下述分支编辑事务。
+- **新建**技能先在本任务工作目录内写好完整技能目录（结构见下），再用
+  \`chestnut skill install <目录>\` 安装；这会同时装入 Motion 自有技能与 dispatch 池。
+  同名技能已存在时安装会失败，须先让 Motion 侧删除旧技能或改名。
+
 不要直接写 dispatch-skills/ 目录——它是版本库的历史投影，直接写入不会成为正式版本。
 
-**编辑工作流**（对每个要新建或更新的 skill 分别进行；多个 skill 必须各自
+**更新已有技能的编辑工作流**（对每个要更新的 skill 分别进行；多个 skill 必须各自
 begin/submit，不得借单技能事务提交跨技能改动）：
 
-1. 开始编辑（reason 会记录为永久依据；来源自动关联本复盘任务，无需手工填写）：
+1. 开始编辑：
 
 \`\`\`
-exec: { "command": "chestnut dispatch-skill edit begin <skill-name> --reason \"<一句话说明本次经验>\"" }
+exec: { "command": "chestnut dispatch-skill edit begin <skill-name>" }
 \`\`\`
 
    输出包含稳定 editId、Workspace 绝对路径与基准版本。
 
-2. 只在返回的 Workspace 目录内创建/修改文件（SKILL.md 必须，结构见下）；
+2. 只在返回的 Workspace 目录内修改文件（SKILL.md 必须，结构见下）；
    不要改动工作区里其他 skill 的目录。
 
-3. 提交：
+3. 提交（reason 会记录为永久依据）：
 
 \`\`\`
-exec: { "command": "chestnut dispatch-skill edit submit <edit-id>" }
+exec: { "command": "chestnut dispatch-skill edit submit <edit-id> --reason \"<一句话说明本次经验>\"" }
 \`\`\`
+
+   来源自动关联本复盘任务；解析不到时命令以退出码 5 拒绝，工作区原样保留。
+   按提示在重提命令中加 \`--actor "subagent:<你的任务短 id>"\` 与
+   \`--ref "subagent-task:<你的任务 id>"\`（不得编造任务 id 或他人身份）。
 
    - 成功：输出 \`published: <version>\`——复盘摘要中引用该 version。
-   - 冲突（退出码 3，kind=conflict）：其他任务已发布更新的版本。执行
-     \`chestnut dispatch-skill edit retry <edit-id>\` 取得基于最新版本的新工作区，
-     阅读其中的最新内容，把你的经验重新应用进去后再次 submit。
+   - 冲突（退出码 3，kind=conflict）：其他任务已发布更新的版本。重新执行
+     \`chestnut dispatch-skill edit begin <skill-name>\` 取得基于最新版本的新工作区，
+     阅读最新内容，把你的经验重新应用进去后再次 submit。
      冲突不是提交成功，不得伪报技能已更新。
    - busy（退出码 4）：重跑同一条 submit 命令续作。
-   - 依据缺失（退出码 5，kind=basis_required）：来源任务未能自动关联时发布被
-     拒绝（未归因占位身份不能作为发布依据；候选已保留，不会丢失）。用本任务的
-     真实身份补依据后重新提交（不得编造任务 id 或他人身份）：
-
-\`\`\`
-exec: { "command": "chestnut dispatch-skill edit basis <edit-id> --actor \"subagent:<你的任务短 id>\" --reason \"<一句话说明本次经验>\" --ref \"subagent-task:<你的任务 id>\"" }
-\`\`\`
-
-     然后重跑 \`chestnut dispatch-skill edit submit <edit-id>\`。basis 命令只补依据，
-     不会改动候选内容，也不会自动发布。
 
 如需查看某技能的编辑历史与依据：
 

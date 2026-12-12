@@ -18,8 +18,8 @@ import {
   SKILLS_DIR_DEFAULT,
   createSkillInstallations,
   createSkillVersions,
-  resolveSkillPoolBinding,
   SkillInstallationError,
+  SkillVersionError,
   type SkillInstallations,
   type SkillInstallationResult,
 } from '../../foundation/skill-system/index.js';
@@ -54,24 +54,10 @@ function toFullAudit(audit: AuditLog | undefined): AuditLog {
 }
 
 /**
- * dispatch 版本服务装配（Phase 1919 Step B）：repo root 保持 clawspace/dispatch-skills，
- * 候选工作区与服务状态在 clawspace 隐藏目录。Phase 1919 Step D：export 供 skill-edit
- * 命令族复用（CLI 不直接 new Git wrapper，全部版本操作经 SkillVersions owner 服务）。
- *
- * Phase 2304 Step C：安装入口不再消费本装配；skill-edit / dispatch-skill-list 的
- * 既有消费者保持不变。
+ * dispatch 版本服务装配：直接绑定 clawspace/dispatch-skills 池目录，构造不做 I/O。
+ * export 供 skill-edit / skill-delete 命令族复用；CLI 不直接操作版本库，
+ * 全部版本操作经 SkillVersions owner 服务。
  */
-/** Shared dispatch-pool binding; migration callers must explicitly supply an isolated clawspace. */
-export function resolveDispatchPoolBinding(
-  root: ChestnutRoot,
-  clawspaceDir?: string,
-): ReturnType<typeof resolveSkillPoolBinding> {
-  return resolveSkillPoolBinding({
-    clawspaceDir: clawspaceDir ?? path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR),
-    repositoryDirName: DISPATCH_SKILLS_SUBDIR,
-  });
-}
-
 export async function createDispatchVersions(
   deps: { fsFactory: (baseDir: string) => FileSystem },
   root: ChestnutRoot,
@@ -80,10 +66,18 @@ export async function createDispatchVersions(
 ): Promise<import('../../foundation/skill-system/index.js').SkillVersions> {
   const createFn = factory ?? createSkillVersions;
   return createFn({
-    ...resolveDispatchPoolBinding(root),
+    poolDir: resolveDispatchPoolDir(root),
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
   });
+}
+
+/** SkillVersionError → CliError（保留 kind 语义；未知错误原样返回）。 */
+export function toCliError(error: unknown): CliError | unknown {
+  if (error instanceof SkillVersionError) {
+    return new CliError(`Skill version service error (${error.kind}): ${error.message}`, { cause: error });
+  }
+  return error;
 }
 
 /** CLI 绑定 Motion/实例资源根；owner 实例固定配置，构造零 I/O。 */

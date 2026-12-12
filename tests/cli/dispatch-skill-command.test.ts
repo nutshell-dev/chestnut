@@ -2,11 +2,11 @@
  * Phase 1929 Step B：dispatch-skill 命令族真实 CLI 契约测试。
  *
  * - `dispatch-skill --help` / `dispatch-skill edit --help`：新命令族可解析，
- *   catalog 投影的 help 覆盖 begin/submit/basis/retry/status/history；
+ *   catalog 投影的 help 覆盖 begin/submit/status/history/delete；
  * - 旧 `skill edit` / `skill history` 入口：明确非零迁移错误、指向新命令族，
  *   绝不调用 owner（版本服务状态目录零落盘）；`skill --help` 不再宣传旧接口；
- * - 反向：迁移错误不创建任何编辑事务/版本状态；旧 saved editId 的事务文件
- *   在新命令族下仍可继续（行为等价由 skill-edit.test.ts handler 级覆盖）。
+ * - 反向：迁移错误不创建任何编辑事务/版本状态；空池与未知 edit 不伪造
+ *   已发布事实（行为等价由 skill-edit.test.ts handler 级覆盖）。
  *
  * 真实链：spawn `node dist/cli.js`（CHESTNUT_ROOT 指向临时工作区），
  * 命令解析与迁移门控在真实 Commander 上验收。
@@ -27,7 +27,6 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const CLI_DISPATCH_RUNNER_TIMEOUT_MS = 120_000;
 const CLI_DISPATCH_CASE_EXECUTION_BUDGET_MS = 12_000; // 15s test budget minus termination and assertions.
-const CLI_DISPATCH_LONG_CASE_EXECUTION_BUDGET_MS = 117_000; // 120s case minus termination and assertions.
 
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 
@@ -164,7 +163,7 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
 
   const runCurrentCli = (args: string[]) => runCli(args, currentCase);
 
-  it('dispatch-skill --help 列出 list/edit/history；edit 子族 help 列出全部事务命令', async () => {
+  it('dispatch-skill --help 列出 list/edit/history/delete；edit 子族仅列新事务命令', async () => {
     const help = await runCurrentCli(['dispatch-skill', '--help']);
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain('dispatch skill pool');
@@ -172,12 +171,15 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     expect(help.stdout).toContain('list');
     expect(help.stdout).toContain('edit');
     expect(help.stdout).toContain('history');
+    expect(help.stdout).toContain('delete');
 
     const editHelp = await runCurrentCli(['dispatch-skill', 'edit', '--help']);
     expect(editHelp.exitCode).toBe(0);
-    for (const sub of ['begin', 'submit', 'basis', 'retry', 'status']) {
+    for (const sub of ['begin', 'submit', 'status']) {
       expect(editHelp.stdout).toContain(sub);
     }
+    expect(editHelp.stdout).not.toContain('basis');
+    expect(editHelp.stdout).not.toContain('retry');
   });
 
   it('旧 skill edit/history 入口：非零迁移错误指向新命令族，owner 零调用（无版本状态落盘）', async () => {
@@ -214,10 +216,10 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     expect(list.stdout).toContain('No skills loaded.');
   });
 
-  it('dispatch-skill history 空池：observe_only 可读，空态如实呈现', async () => {
+  it('dispatch-skill history 空池未知技能：非零 typed 失败，不伪造空历史', async () => {
     const history = await runCurrentCli(['dispatch-skill', 'history', 'alpha']);
-    expect(history.exitCode).toBe(0);
-    expect(history.stdout).toContain('No history for dispatch skill "alpha".');
+    expect(history.exitCode).not.toBe(0);
+    expect(history.stderr).toContain('not_found');
   });
 
   it('dispatch-skill 未知子命令：非零 + 可用命令列表', async () => {
@@ -226,41 +228,23 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     expect(res.stderr).toContain("unknown command 'frobnicate'");
   });
 
-  // Phase 1929 Step F：查询入口经 createDispatchVersions 触发 owner 初始化/恢复/
-  // 维护时，业务审计事件必须持久落盘（不再 noop），action scope 统一释放
-  it('查询入口 owner 维护审计落盘；失败路径审计保留；重复查询不产生用户编辑', async () => {
-    currentCase.deadline = executionDeadline(CLI_DISPATCH_LONG_CASE_EXECUTION_BUDGET_MS);
-    // 预置旧 live 树 → 首次构造版本服务触发 baseline 迁移（owner 业务事件）
-    const legacyDir = path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills', 'alpha');
-    fsSync.mkdirSync(legacyDir, { recursive: true });
-    fsSync.writeFileSync(path.join(legacyDir, 'SKILL.md'), '---\nname: alpha\ndescription: legacy\n---\n# Alpha\n');
-
+  // Phase 2340 Step E：查询入口把技能池读取审计传给 owner；查询不得伪造编辑事件。
+  it('查询入口技能池审计落盘；失败路径审计保留；重复查询不产生用户编辑', async () => {
     const list = await runCurrentCli(['dispatch-skill', 'list']);
     expect(list.exitCode).toBe(0);
-    expect(list.stdout).toContain('alpha: legacy');
-
-    // 业务审计落盘（cli_invoke/cli_settled 之外、来自 owner 的事件）
     const auditFile = path.join(tmpDir, '.chestnut', 'audit.tsv');
     expect(fsSync.existsSync(auditFile)).toBe(true);
-    expect(fsSync.readFileSync(auditFile, 'utf-8')).toContain('skill_version_baseline_created');
+    expect(fsSync.readFileSync(auditFile, 'utf-8')).toContain('skill_registry_loaded');
 
-    const history = await runCurrentCli(['dispatch-skill', 'history', 'alpha']);
-    expect(history.exitCode).toBe(0);
-    expect(history.stdout).toContain('History for dispatch skill "alpha"');
-
-    // 不存在的 edit status：factory 初始化后失败——非零退出且初始化审计保留
-    const status = await runCurrentCli(['dispatch-skill', 'edit', 'status', 'edit-nonexistent']);
+    const status = await runCurrentCli(['dispatch-skill', 'edit', 'status', 'alpha.edit-nonexistent']);
     expect(status.exitCode).not.toBe(0);
     expect(status.stderr).toContain('Unknown edit');
-    expect(fsSync.readFileSync(auditFile, 'utf-8')).toContain('skill_version_baseline_created');
+    expect(fsSync.readFileSync(auditFile, 'utf-8')).toContain('outcome=error');
 
-    // 重复查询不产生用户编辑事务/发布
     await runCurrentCli(['dispatch-skill', 'list']);
-    const editsDir = path.join(tmpDir, '.chestnut', 'motion', 'clawspace', '.dispatch-version-state', 'edits');
-    const edits = fsSync.existsSync(editsDir)
-      ? fsSync.readdirSync(editsDir).filter((f) => f.endsWith('.json'))
-      : [];
-    expect(edits).toEqual([]);
+    const audit = fsSync.readFileSync(auditFile, 'utf-8');
+    expect(audit).not.toContain('skill_version_edit_began');
+    expect(audit).not.toContain('skill_version_edit_published');
   }, CLI_DISPATCH_RUNNER_TIMEOUT_MS);
 });
 

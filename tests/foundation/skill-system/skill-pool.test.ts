@@ -53,6 +53,7 @@ describe('SkillPool', () => {
 
   it('list is empty when the pool directory is absent', async () => {
     await expect(pool.list()).resolves.toEqual([]);
+    await expect(pool.formatForContext()).resolves.toBe('## Available Skills\nNo skills loaded.\n');
   });
 
   it('creates a skill and lists it as a member after publishing', async () => {

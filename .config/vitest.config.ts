@@ -115,8 +115,6 @@ const VI_MOCK_FILES = [
   'tests/cli/step-d-ambient-oauth.test.ts',  // phase 1926 Step D: vi.mock readline + llm-connection-check + llm-login + watchdog/ensure
   'tests/cli/start-watchdog-spawn-race.test.ts',  // phase 1282 Step B: vi.mock init/motion/process-manager/contract/claw-topology/readline
   'tests/cli/start.test.ts',
-  // Phase 2319 Step C2/Q: real VersionStore factory spies inject repository-scoped Git barriers.
-  'tests/cli/skill-edit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — tests no longer need vi.mock for process-exec isAlive.
   // 'tests/cli/stop-orphan-cleanup-audit.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext.
@@ -219,9 +217,6 @@ const VI_MOCK_FILES = [
   'tests/foundation/messaging/inbox-claim-observation.test.ts',
   'tests/foundation/messaging/outbox-claim-observation.test.ts',
   'tests/foundation/messaging/outbox-reader-reconcile.test.ts',  // vi.mock process-exec inspectProcessRef
-  'tests/foundation/skill-system/dispatch-version-root.test.ts',
-  'tests/foundation/skill-system/skill-edit-concurrent.test.ts',
-  'tests/foundation/skill-system/skill-edit-recovery.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.
   // 'tests/foundation/process-manager/isready-stale-self-cleanup.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.
@@ -349,9 +344,6 @@ const RESOURCE_FILES = [
   'tests/cli/program-top-level-help-claw-term.test.ts',
   'tests/cli/dispatch-skill-command.test.ts',
   'tests/cli/skill-install-version.test.ts',
-  'tests/foundation/skill-system/skill-version-state.test.ts',
-  'tests/foundation/skill-system/skill-history.test.ts',
-  'tests/foundation/skill-system/skill-basis-required.test.ts',
 ];
 
 /**
@@ -406,12 +398,6 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/watchdog/watchdog-process-output.integration.test.ts',
   // Phase 2071 Step C: real ConfigStore holder exit/reclaim and persisted evidence
   'tests/foundation/config-store/lock-process-observation.integration.test.ts',
-  // Phase 2081 Step C: real legacy SkillSystem holder exit/reclaim and evidence
-  'tests/foundation/skill-system/state-lock.integration.test.ts',
-  // Phase 2336 Step F-2b: current legacy write protocol is fenced in a fresh process.
-  'tests/foundation/skill-system/write-fence-process.test.ts',
-  // Phase 2336 Step F-4: real built Commander against a caller-specified isolated pool.
-  'tests/cli/skill-pool-migrate-command.test.ts',
   // Phase 2089 Step B/C: real legacy Messaging holder exit/reclaim and evidence
   'tests/foundation/messaging/claim-observation.integration.test.ts',
   'tests/foundation/messaging/claim-reference.integration.test.ts',
@@ -486,16 +472,6 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/fs/node-fs-symlink*.test.ts',
   // Phase 2337 Step D: contract tests binding the VersionStore double to the real VersionStore.
   'tests/integration/skill-system-version-store-contract.test.ts',
-  // Phase 2337 Step E: real recovery proves first-write, idempotent replay and receipt wiring.
-  'tests/integration/skill-system-domain-recovery.test.ts',
-  // Phase 2337 Step E: real edit/import, independent-domain concurrency and legacy ID boundaries.
-  'tests/integration/skill-system-domain-write.test.ts',
-  // Phase 2337 Step E: real baseline bytes and baselines_ready re-entry preserve the frozen head.
-  'tests/integration/skill-system-domain-migration.test.ts',
-  // Phase 2337 Step E: real cutover proves domain reads and legacy archive/raw/token exports.
-  'tests/integration/skill-system-domain-cutover.test.ts',
-  // Phase 2337 Step E: real legacy/archive/domain references and legacy summaries use the legacy protocol.
-  'tests/integration/skill-system-legacy-protocol.test.ts',
   // Phase 2340 Step B: real VersionStore skill pool wiring.
   'tests/integration/skill-system-skill-pool.test.ts',
   // Phase 2340 Step C: real VersionStore edit lifecycle.

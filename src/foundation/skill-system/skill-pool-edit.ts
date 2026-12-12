@@ -15,46 +15,19 @@ import {
   type SkillPool,
 } from './skill-pool.js';
 import { SkillVersionError } from './version-types.js';
-
-export type PoolEditStatus = 'editing' | 'saved' | 'published' | 'conflict' | 'busy' | 'unconfirmed';
-
-export interface PoolEditHandle {
-  editId: string;
-  skillName: string;
-  /** 工作区内技能内容目录的绝对路径（<技能>/workspaces/<id>/content）。 */
-  path: string;
-  /** 开始时该技能库的已发布版本身份。 */
-  base: string;
-}
-
-export type PoolSubmitResult =
-  | { kind: 'published'; editId: string; version: string }
-  | { kind: 'conflict'; editId: string; base: string; current: string; candidate: string }
-  | { kind: 'busy'; editId: string; operationId: string };
-
-export interface PoolEditInfo {
-  editId: string;
-  skillName: string;
-  status: PoolEditStatus;
-  base: string;
-  candidate: string | null;
-  version: string | null;
-  current: string | null;
-}
-
-export interface PoolHistoryEntry {
-  version: string;
-  at: string;
-  operationId: string | null;
-  /** 发布时附带的不透明说明；无说明为 null。 */
-  note: string | null;
-}
+import type {
+  SkillEditHandle,
+  SkillEditStatus,
+  SubmitEditResult,
+  SkillEditInfo,
+  SkillHistoryEntry,
+} from './version-types.js';
 
 export interface SkillPoolEdit {
-  beginEdit(input: { skillName: string }): Promise<PoolEditHandle>;
-  submitEdit(input: { editId: string; note: string | null }): Promise<PoolSubmitResult>;
-  editStatus(editId: string): Promise<PoolEditInfo>;
-  skillHistory(name: string): Promise<readonly PoolHistoryEntry[]>;
+  beginEdit(input: { skillName: string }): Promise<SkillEditHandle>;
+  submitEdit(input: { editId: string; note: string | null }): Promise<SubmitEditResult>;
+  editStatus(editId: string): Promise<SkillEditInfo>;
+  skillHistory(name: string): Promise<readonly SkillHistoryEntry[]>;
 }
 
 const beginOp = (editId: string) => `edit-begin-${editId}`;
@@ -69,7 +42,7 @@ function parseEditId(editId: string): { skillName: string } {
   return { skillName: assertSkillName(editId.slice(0, i)) };
 }
 
-function toSubmit(editId: string, base: string, result: PublishResult): PoolSubmitResult {
+function toSubmit(editId: string, base: string, result: PublishResult): SubmitEditResult {
   switch (result.kind) {
     case 'published': return { kind: 'published', editId, version: result.version as string };
     case 'conflict': return {
@@ -89,9 +62,9 @@ function editInfo(
   editId: string,
   skillName: string,
   base: string,
-  status: PoolEditStatus,
+  status: SkillEditStatus,
   fields: { candidate?: string | null; version?: string | null; current?: string | null } = {},
-): PoolEditInfo {
+): SkillEditInfo {
   return {
     editId, skillName, status, base,
     candidate: fields.candidate ?? null,
@@ -105,7 +78,7 @@ export function createSkillPoolEdit(deps: {
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
 }): SkillPoolEdit {
-  function auditResult(editId: string, skillName: string, result: PoolSubmitResult): void {
+  function auditResult(editId: string, skillName: string, result: SubmitEditResult): void {
     if (result.kind === 'published') {
       deps.audit.write(
         SKILL_AUDIT_EVENTS.VERSION_EDIT_PUBLISHED,
@@ -235,7 +208,7 @@ export function createSkillPoolEdit(deps: {
     async skillHistory(name) {
       const lib = await deps.pool.openMember(name);
       const entries = await lib.store.history(SKILL_CONTENT_PREFIX);
-      const history: PoolHistoryEntry[] = [];
+      const history: SkillHistoryEntry[] = [];
       for (const entry of entries) {
         let note: string | null = null;
         if (entry.operationId !== null) {
