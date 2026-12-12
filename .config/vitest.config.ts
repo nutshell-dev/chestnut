@@ -499,6 +499,8 @@ const INTEGRATION_IO_FILES = [
   'tests/integration/skill-system-domain-cutover.test.ts',
   // Phase 2337 Step E: real legacy/archive/domain references and legacy summaries use the legacy protocol.
   'tests/integration/skill-system-legacy-protocol.test.ts',
+  // Phase 2340 Step B: real VersionStore skill pool wiring.
+  'tests/integration/skill-system-skill-pool.test.ts',
 ];
 
 /**
