@@ -157,7 +157,6 @@ describe('dispatch-skill edit/delete CLI（phase 2340 Step E）', () => {
     expect(cap.text()).toContain('Workspace: /tmp/alpha workspace');
     expect(cap.text()).toContain('Base: revision:1');
     expect(cap.text()).toContain('edit submit alpha.edit-1 --reason');
-    expect(cap.text()).not.toContain('Base path revision');
   });
 
   it('submit 序列化依据；status/history 分别展示事务字段与结构化/不透明 note', async () => {
@@ -197,7 +196,6 @@ describe('dispatch-skill edit/delete CLI（phase 2340 Step E）', () => {
     expect(cap.text()).toContain('Source refs: retro:c-1');
     expect(cap.text()).toContain('Note: opaque note');
     expect(cap.text()).toContain('Note: none');
-    expect(cap.text()).not.toContain('Parent edit:');
   });
 
   it('delete 删除技能并输出结果；未知技能保持 typed not_found', async () => {
@@ -237,7 +235,7 @@ describe('dispatch-skill edit/delete CLI（phase 2340 Step E）', () => {
     expect((error as CliError).message).toContain('current: revision:2');
     expect((error as CliError).message).toContain('candidate retained (not overwritten, not merged): revision:candidate');
     expect((error as CliError).message).toContain('edit begin <skill>');
-    expect((error as CliError).message).not.toContain('edit retry');
+    expect((error as CliError).message).not.toMatch(/\bretry\b/);
   });
 
   it('submit busy：退出码 4，保留 operation 并允许原命令重提', async () => {

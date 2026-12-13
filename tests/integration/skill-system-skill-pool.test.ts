@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
-import { promisify } from 'node:util';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import {
@@ -13,7 +11,6 @@ import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir } from '../utils/temp.js';
 
 const TIMEOUT_MS = 60_000;
-const execFileAsync = promisify(execFile);
 
 describe('Phase 2340 integration: skill pool with real VersionStore', () => {
   let root: string;
@@ -54,21 +51,6 @@ describe('Phase 2340 integration: skill pool with real VersionStore', () => {
 
   it('reads back the exact published bytes through a real export', async () => {
     await expect(pool.loadPublished('alpha')).resolves.toBe(alphaBytes);
-  }, TIMEOUT_MS);
-
-  it('rejects a pool root that is a real git repository', async () => {
-    const legacyPool = await createTrackedTempDir('skill-pool-legacy-root-');
-    await execFileAsync('git', ['init'], { cwd: legacyPool });
-    const legacy = createSkillPool({
-      poolDir: legacyPool,
-      fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
-      audit: makeAudit().audit,
-      versionStore: REAL_VERSION_STORE_ACCESS,
-    });
-    await expect(legacy.list()).rejects.toMatchObject({
-      kind: 'store_error',
-      message: expect.stringContaining('unsupported legacy layout'),
-    });
   }, TIMEOUT_MS);
 
   it('deleting a skill removes its repository and workspaces on disk', async () => {

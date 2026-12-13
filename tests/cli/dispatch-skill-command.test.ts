@@ -178,8 +178,8 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     for (const sub of ['begin', 'submit', 'status']) {
       expect(editHelp.stdout).toContain(sub);
     }
-    expect(editHelp.stdout).not.toContain('basis');
-    expect(editHelp.stdout).not.toContain('retry');
+    expect(editHelp.stdout).not.toMatch(/\bbasis\b/);
+    expect(editHelp.stdout).not.toMatch(/\bretry\b/);
   });
 
   it('旧 skill edit/history 入口：非零迁移错误指向新命令族，owner 零调用（无版本状态落盘）', async () => {
@@ -205,8 +205,8 @@ describe('dispatch-skill 命令族 CLI（phase 1929 Step B）', () => {
     expect(help.exitCode).toBe(0);
     expect(help.stdout).toContain('install');
     expect(help.stdout).toContain('list');
-    expect(help.stdout).not.toContain('edit');
-    expect(help.stdout).not.toContain('history');
+    expect(help.stdout).not.toMatch(/\bedit\b/);
+    expect(help.stdout).not.toMatch(/\bhistory\b/);
   });
 
   it('dispatch-skill list 空池：observe_only 可读，已发布空态如实呈现', async () => {

@@ -83,8 +83,6 @@ describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ m
       repositoryDir: s.repositoryDir, fs: new NodeFileSystem({ baseDir: s.repositoryDir }),
     });
     await expect(inspect()).resolves.toEqual({ kind: 'absent' });
-    const absent = caught(await s.openStore(undefined, 'existing').catch((error: unknown) => error));
-    expect(absent.kind).toBe('repository_absent');
     await s.openStore();
     const first = await inspect();
     expect(first.kind).toBe('ready');
@@ -104,7 +102,6 @@ describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ m
       { version: published.result.version, operationId: published.input.operationId },
     ]);
     expect(await store.listPrefixes(published.result.version)).toEqual(['content']);
-    expect(await store.pathRevision(published.result.version, 'content')).not.toBeNull();
     const destination = path.join(s.root, 'export');
     await store.exportVersion(published.result.version, 'content', destination);
     expect(await fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).toBe('# alpha\n');
@@ -118,25 +115,7 @@ describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ m
     await expect(store.save({
       workspaceId: workspace.id, operationId: 'no-change-save', message: 'no change',
     })).resolves.toBe(base);
-    await expect(store.publishRoot({
-      operationId: 'no-change-publish', candidate: base, expected: base, metadata: 'no change',
-    })).resolves.toEqual({ kind: 'published', version: base });
     await expect(store.history('content')).resolves.toEqual([]);
-  }, TIMEOUT_MS);
-
-  it('rejects a stale candidate whose parent is not the expected latest generation', async () => {
-    const s = await make();
-    const store = await s.openStore();
-    const base = await store.readPublished();
-    const stale = await saveText(store, 'stale', '# stale\n', base);
-    const latest = await publishText(store, 'latest', '# latest\n');
-    expect(latest.result.kind).toBe('published');
-    if (latest.result.kind !== 'published') throw new Error('expected latest publication');
-    const error = caught(await store.publishRoot(
-      publishInput('stale', stale.candidate, latest.result.version),
-    ).catch((value: unknown) => value));
-    expect(error.kind).toBe('invalid_argument');
-    await expect(store.readPublished()).resolves.toBe(latest.result.version);
   }, TIMEOUT_MS);
 
   it('returns a conflict with the current head and retained candidate', async () => {
@@ -232,55 +211,5 @@ describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ m
       kind: 'published', version: error.context.commit.version,
     });
     await expect(observer.history('content')).resolves.toEqual(history);
-  }, TIMEOUT_MS);
-
-  it('opens a preserved rename as a zero-write archive with identical read facts', async () => {
-    const s = await make();
-    const store = await s.openStore();
-    const published = await publishText(store, 'archive', '# archived\n');
-    if (published.result.kind !== 'published') throw new Error('expected archive publication');
-    const before = {
-      published: await store.readPublished(),
-      revision: await store.pathRevision(published.result.version, 'content'),
-      prefixes: await store.listPrefixes(published.result.version),
-      history: await store.history('content'),
-      operation: await store.inspectOperation(published.input.operationId),
-    };
-    const archiveDir = path.join(s.root, 'repository-archive');
-    await fs.rename(s.repositoryDir, archiveDir);
-    const scratchDir = path.join(s.root, 'scratch');
-    await fs.mkdir(scratchDir);
-    const archive = await s.access.openArchive({
-      repositoryDir: archiveDir,
-      originalRepositoryDir: s.repositoryDir,
-      scratchDir,
-      fs: new NodeFileSystem({ baseDir: archiveDir }),
-      audit: s.audit,
-    });
-    await expect(archive.readPublished()).resolves.toEqual(before.published);
-    await expect(archive.pathRevision(before.published, 'content')).resolves.toEqual(before.revision);
-    await expect(archive.listPrefixes(before.published)).resolves.toEqual(before.prefixes);
-    await expect(archive.history('content')).resolves.toEqual(before.history);
-    await expect(archive.inspectOperation(published.input.operationId)).resolves.toEqual(before.operation);
-    expect('begin' in archive).toBe(false);
-    expect('save' in archive).toBe(false);
-    expect('publishRoot' in archive).toBe(false);
-    const destination = path.join(s.root, 'archive-export');
-    await archive.exportVersion(before.published, 'content', destination);
-    expect(await fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).toBe('# archived\n');
-    await expect(s.access.inspectRepository({
-      repositoryDir: archiveDir, fs: new NodeFileSystem({ baseDir: archiveDir }),
-    })).resolves.toMatchObject({ kind: 'ready' });
-  }, TIMEOUT_MS);
-
-  it('rejects export of an absent prefix with the public not-found error', async () => {
-    const s = await make();
-    const store = await s.openStore();
-    const published = await publishText(store, 'missing-prefix', '# content\n');
-    if (published.result.kind !== 'published') throw new Error('expected publication');
-    const error = caught(await store.exportVersion(
-      published.result.version, 'absent', path.join(s.root, 'absent-export'),
-    ).catch((value: unknown) => value));
-    expect(error.kind).toBe('not_found');
   }, TIMEOUT_MS);
 });

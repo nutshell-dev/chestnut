@@ -26,10 +26,4 @@ describe('phase 1361: skill context source boundary', () => {
     expect(runtimeTypes).not.toMatch(/import type \{ SkillSystem \}/);
     expect(injector).not.toMatch(/import type \{ SkillSystem \}/);
   });
-
-  it('ContextInjector retains prewarm and formatting calls', () => {
-    const source = read('src/core/runtime/injector.ts');
-    expect(source).toContain('await this.skillRegistry.ensureLoaded()');
-    expect(source).toContain('this.skillRegistry.formatForContext()');
-  });
 });

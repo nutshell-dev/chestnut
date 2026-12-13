@@ -15,23 +15,6 @@ try {
 } catch { /* git not found */ }
 
 describe('Phase 2340 Step F: dispatch skill pool snapshot ignores', () => {
-  it('ignores per-skill repositories and edit workspaces of the dispatch pool', () => {
-    const patterns = [...SNAPSHOT_IGNORE_PATTERNS];
-    for (const expected of [
-      'clawspace/dispatch-skills/*/repository/',
-      'clawspace/dispatch-skills/*/workspaces/',
-      'clawspace/dispatch-skills/*/tmp/',
-      'clawspace/dispatch-skills/.tmp-*/',
-    ]) expect(patterns).toContain(expected);
-  });
-
-  it('no longer carries the retired single-pool directories', () => {
-    const joined = SNAPSHOT_IGNORE_PATTERNS.join('\n');
-    for (const retired of ['.dispatch-workspaces', '.dispatch-version-state', '.dispatch-pool-routing']) {
-      expect(joined).not.toContain(retired);
-    }
-  });
-
   describe.skipIf(!gitAvailable)('real Snapshot ignore behavior', () => {
     let root: string | undefined;
 

@@ -190,6 +190,22 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
     expect(fs.existsSync(path.join(targetSkillsDirectory, 'missing'))).toBe(false);
   });
 
+  it('keeps installed copies independent from the pool and from later installations', async () => {
+    const src = source('myskill', '# pool original\n');
+    await installations().installFromDirectory({ sourceDirectory: src });
+    const original = fs.readFileSync(path.join(src, 'SKILL.md'), 'utf8');
+    const userCopy = path.join(localSkillsDirectory, 'myskill', 'SKILL.md');
+    fs.writeFileSync(userCopy, skillMd('myskill', '# user copy edited\n'));
+
+    await expect(pool.loadPublished('myskill')).resolves.toBe(original);
+
+    const targetSkillsDirectory = path.join(root, 'independent-receiver', 'skills');
+    const result = await installations().installPublished({ name: 'myskill', targetSkillsDirectory });
+    expect(result.sourceVersion).toBe((await pool.readPublished('myskill')).sourceVersion);
+    expect(fs.readFileSync(path.join(targetSkillsDirectory, 'myskill', 'SKILL.md'), 'utf8')).toBe(original);
+    expect(fs.readFileSync(userCopy, 'utf8')).toBe(skillMd('myskill', '# user copy edited\n'));
+  });
+
   it('a source that keeps changing fails as unstable', async () => {
     const src = source();
     const causes = [new Error('copy 1'), new Error('copy 2'), new Error('copy 3')];
@@ -208,6 +224,42 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
       .map(diagnostic => [diagnostic.attempt, diagnostic.error]))
       .toEqual([[1, causes[0]], [2, causes[1]], [3, causes[2]]]);
     expect(fs.existsSync(path.join(localSkillsDirectory, 'myskill'))).toBe(false);
+  });
+
+  it('a live source change during copying fails after bounded retries without delivering a target', async () => {
+    const src = source();
+    let mutations = 0;
+    const factory = (baseDir: string): FileSystem => {
+      const real = defaultFactory(baseDir);
+      if (path.resolve(baseDir) === path.resolve(src)) {
+        const read = real.read.bind(real);
+        real.read = async (relative: string) => {
+          const content = await read(relative);
+          if (relative === 'SKILL.md') {
+            mutations += 1;
+            fs.writeFileSync(path.join(src, relative), skillMd('myskill', `# live mutation ${mutations}\n`));
+          }
+          return content;
+        };
+      }
+      return real;
+    };
+
+    const error = await failureOf(installations(factory).installFromDirectory({ sourceDirectory: src }));
+
+    expect(error.kind).toBe('source_unstable');
+    const unstable = error.details.diagnostics.filter(diagnostic => diagnostic.stage === 'source_snapshot_unstable');
+    const attempts = unstable.map(diagnostic => diagnostic.attempt);
+    expect(attempts.length).toBeGreaterThan(1);
+    expect(attempts.length).toBeLessThanOrEqual(10);
+    expect(attempts.every(attempt => Number.isInteger(attempt) && (attempt ?? 0) > 0)).toBe(true);
+    expect(new Set(attempts).size).toBe(attempts.length);
+    expect(unstable.map(diagnostic => diagnostic.path)).toEqual(Array.from({ length: unstable.length }, () => src));
+    expect(unstable.map(diagnostic => diagnostic.error))
+      .toEqual(Array.from({ length: unstable.length }, () => 'live manifest changed during snapshot'));
+    expect(error.details.targets.map(target => target.state)).toEqual(['pending', 'pending']);
+    expect(fs.existsSync(path.join(localSkillsDirectory, 'myskill'))).toBe(false);
+    await expect(pool.list()).resolves.toEqual([]);
   });
 
   it('a snapshot cleanup failure is reported as a diagnostic without undoing the install', async () => {
@@ -231,6 +283,33 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
       expect.objectContaining({ stage: 'snapshot_cleanup', error: injected }),
     ]));
     expect(fs.existsSync(path.join(localSkillsDirectory, 'myskill', 'SKILL.md'))).toBe(true);
+  });
+
+  it('a staging cleanup failure is diagnosed without undoing the published target', async () => {
+    const src = source();
+    const injected = new Error('injected staging cleanup failure');
+    const factory = (baseDir: string): FileSystem => {
+      const real = defaultFactory(baseDir);
+      if (path.resolve(baseDir) === path.resolve(localSkillsDirectory)) {
+        const removeDir = real.removeDir.bind(real);
+        real.removeDir = async (relative: string) => {
+          if (relative.startsWith('.skill-staging-')) throw injected;
+          return removeDir(relative);
+        };
+      }
+      return real;
+    };
+
+    const result = await installations(factory).installFromDirectory({ sourceDirectory: src });
+
+    expect(result.targets.map(target => target.state)).toEqual(['published', 'published']);
+    const cleanup = result.diagnostics.filter(diagnostic => diagnostic.stage === 'staging_cleanup');
+    expect(cleanup).toHaveLength(1);
+    expect(cleanup[0]?.error).toBe(injected);
+    expect(cleanup[0]?.path).toMatch(/^\.skill-staging-/);
+    expect(fs.readFileSync(path.join(localSkillsDirectory, 'myskill', 'SKILL.md'), 'utf8'))
+      .toBe(fs.readFileSync(path.join(src, 'SKILL.md'), 'utf8'));
+    expect(fs.readdirSync(localSkillsDirectory).filter(name => name.startsWith('.skill-staging-'))).toHaveLength(1);
   });
 
   it('preserves hidden files in the delivered copy', async () => {

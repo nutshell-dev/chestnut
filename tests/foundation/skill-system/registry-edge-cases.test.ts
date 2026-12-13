@@ -84,56 +84,6 @@ describe('skill-system registry edge cases (phase 953)', () => {  it('B1: SKILL.
     expect(audit.calls.some(c => c[0] === 'skill_load_failed')).toBe(false);
   });
 
-  it('B1 invariant unchanged: SKILL.md with trailing newline still works (body 提取正常)', async () => {
-    const skillsDir = '/skills';
-    const skillDir = '/skills/bar';
-    const fs = mockFs(
-      {
-        [`${skillDir}/SKILL.md`]:
-          '---\nname: bar\n---\nhello body\n',
-      },
-      [skillsDir, skillDir],
-    );
-    const audit = mockAudit();
-    const sys = new SkillSystem(fs, skillsDir, audit);
-
-    await sys.loadAll();
-
-    expect(sys.getMeta('bar')?.name).toBe('bar');
-  });
-
-  it('B2: duplicate dirName fallback collision → throw SkillDuplicateError + audit DUPLICATE_REJECTED with name_source=fallback_dirname × 2', async () => {
-    const skillsDir = '/skills';
-    const dir1 = '/skills/foo';
-    const dir2 = '/skills/sub/foo';
-    // Both SKILL.md 缺 name: → 双 fallback dirName='foo'
-    const fs = mockFs(
-      {
-        [`${dir1}/SKILL.md`]: '---\ndescription: first\n---\n',
-        [`${dir2}/SKILL.md`]: '---\ndescription: second\n---\n',
-      },
-      [skillsDir, dir1, dir2],
-    );
-    const audit = mockAudit();
-    const sys = new SkillSystem(fs, skillsDir, audit);
-
-    // Manually register both (simulating loadAll discovery order)
-    await sys.register(dir1);
-    await expect(sys.register(dir2)).rejects.toThrow(SkillDuplicateError);
-
-    const dupAudit = audit.calls.find(
-      c => c[0] === 'skill_duplicate_rejected',
-    );
-    expect(dupAudit).toBeDefined();
-    // Assert both name_source fields present + value 'fallback_dirname'
-    expect(dupAudit!.slice(1)).toEqual(
-      expect.arrayContaining([
-        'existing_name_source=fallback_dirname',
-        'attempted_name_source=fallback_dirname',
-      ]),
-    );
-  });
-
   it('B2 hybrid case: existing=frontmatter, attempted=fallback_dirname → throw SkillDuplicateError + audit DUPLICATE_REJECTED recorded distinctly', async () => {
     const skillsDir = '/skills';
     const dir1 = '/skills/explicit';

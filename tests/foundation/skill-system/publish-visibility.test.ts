@@ -104,15 +104,4 @@ describe('SkillSystem 发布态门控（Phase 1913 Step C）', () => {
     expect(calls.filter(c => c[0] === SKILL_AUDIT_EVENTS.DUPLICATE_REJECTED)).toEqual([]);
   });
 
-  it('marker 内容损坏不改 in_progress 语义（presence-only 判定）', async () => {
-    writeSkillDir('half-skill', { marker: 'garbage' });
-    const { audit, calls } = makeAudit();
-
-    const system = makeSystem(audit);
-    await system.loadAll();
-
-    expect(system.listMeta()).toEqual([]);
-    expect(calls.filter(c => c[0] === SKILL_AUDIT_EVENTS.PUBLISH_IN_PROGRESS_SKIPPED)).toHaveLength(1);
-  });
-
 });

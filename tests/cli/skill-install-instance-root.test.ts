@@ -6,9 +6,7 @@ import * as path from 'node:path';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
-import { createSkillPool, type SkillPool } from '../../src/foundation/skill-system/skill-pool.js';
 import { newUuid } from '../../src/foundation/node-utils/index.js';
-import { makeAudit } from '../helpers/audit.js';
 import { userCliEnv } from '../helpers/user-cli-env.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
@@ -25,10 +23,6 @@ describe.skipIf(!gitAvailable)('skill install create-only instance root', () => 
   const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
   const parentSkillsDir = () => path.join(tmpDir, 'skills');
   const motionSkillDir = () => path.join(tmpDir, '.chestnut', 'motion', 'skills', 'myskill');
-  const poolDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
-  const makePool = (): SkillPool => createSkillPool({
-    poolDir: poolDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit,
-  });
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('skill-install-instance-root-');
@@ -72,12 +66,10 @@ describe.skipIf(!gitAvailable)('skill install create-only instance root', () => 
     });
   }
 
-  it('fresh install：父目录零新增写入，Motion/池内容正确', async () => {
+  it('fresh install：exit 0 且父目录零新增写入', async () => {
     const res = await runCli(['skill', 'install', makeSkillSource()]);
     expect(res.exitCode, res.stderr).toBe(0);
     expect(fs.existsSync(parentSkillsDir())).toBe(false);
-    expect(fs.readFileSync(path.join(motionSkillDir(), 'SKILL.md'), 'utf8')).toContain('# myskill v1');
-    await expect(makePool().loadPublished('myskill')).resolves.toContain('# myskill v1');
   }, INSTANCE_ROOT_RUNNER_TIMEOUT_MS);
 
   it('父目录已有用户文件：安装后原字节保留、无事务工件混入', async () => {

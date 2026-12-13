@@ -156,21 +156,7 @@ describe('SkillSystem', () => {
       expect(meta.name).toBe('epsilon');
       expect(meta.description).toBe('');
       expect(meta.version).toBe('0.0.0');
-    });
-  });
-
-  describe('query', () => {
-    it('getMeta 未注册 → undefined', () => {
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
-      expect(registry.getMeta('nonexistent')).toBeUndefined();
-    });
-
-    it('listMeta 返回全部 SkillMeta', async () => {
-      (mockFs.read as any).mockResolvedValue(makeSkillMd({ name: 'zeta', description: 'Z', version: '1.0' }));
-      const registry = new SkillSystem(mockFs, SKILLS_DIR_DEFAULT, mockAudit);
-      await registry.register('skills/zeta');
-      expect(registry.listMeta()).toHaveLength(1);
-      expect(registry.listMeta()[0].name).toBe('zeta');
+      expect((mockAudit.write as any).mock.calls.find((c: any[]) => c[0] === 'skill_version_invalid')).toBeUndefined();
     });
   });
 
