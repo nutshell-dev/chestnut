@@ -15,7 +15,8 @@
  * - foundation/audit → AUDIT_SNAPSHOT_IGNORE
  * - core/async-task-system → TASK_SNAPSHOT_IGNORE（仅 tasks/queues/）
  * - core/subagent → SUBAGENT_SNAPSHOT_IGNORE（phase 1490 Step B：tasks/subagents/ 归 SubAgent owner）
- * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（库根相对 owner 元数据）
+ * - foundation/skill-system → SKILL_POOL_SNAPSHOT_IGNORE（池目录相对的技能库与工作区）
+ * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（每技能 repository 根相对 owner 元数据）
  *
  * Assembly-own composition（跨 owner policy、非任一模块单一资源）：
  * - phase 1489 Step B: tasks/sync/ 覆盖多个 claw 内业务 owner，由 Assembly 用 ClawIdentity
@@ -30,11 +31,7 @@ import { SUBAGENT_SNAPSHOT_IGNORE } from '../../core/subagent/index.js';
 import { TASKS_SYNC_DIR } from '../../foundation/claw-identity/index.js';
 import { DISPATCH_SKILLS_PATH } from '../../core/evolution-system/index.js';
 import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';
-import {
-  DISPATCH_POOL_ROUTING_DIR_NAME,
-  DISPATCH_WORKSPACES_DIR_NAME,
-  DISPATCH_VERSION_STATE_DIR_NAME,
-} from '../../foundation/skill-system/index.js';
+import { SKILL_POOL_SNAPSHOT_IGNORE } from '../../foundation/skill-system/index.js';
 
 export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   ...STREAM_SNAPSHOT_IGNORE,
@@ -43,11 +40,9 @@ export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   `${TASKS_SYNC_DIR}/`,
   ...TASK_SNAPSHOT_IGNORE,
   ...SUBAGENT_SNAPSHOT_IGNORE,
-  // Phase 1919 Step B：dispatch 版本库 Git 元数据、候选工作区与版本服务状态
-  // 绝不进入 Motion agent repo 快照（payload 字节仍按普通内容快照；路径由
-  // 各 owner 声明名组合，不由 Snapshot 预设上层语义）
-  ...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),
-  `clawspace/${DISPATCH_WORKSPACES_DIR_NAME}/`,
-  `clawspace/${DISPATCH_VERSION_STATE_DIR_NAME}/`,
-  `clawspace/${DISPATCH_POOL_ROUTING_DIR_NAME}/`,
+  // Phase 2340 Step F：每技能 repository/workspaces、按次临时目录与池级摘要
+  // 临时目录绝不进入 Motion agent repo 快照；VersionStore owner 元数据仍按
+  // 每技能 repository 根聚合，路径由各 owner 声明组合，不由 Snapshot 预设语义。
+  ...SKILL_POOL_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),
+  ...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/*/repository/${pattern}`),
 ];

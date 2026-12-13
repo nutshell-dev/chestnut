@@ -143,6 +143,6 @@ describe('Phase 2319 Step D: VersionStore snapshot ignore ownership', () => {
   it('Assembly composes every fixed repository artifact from the owner declaration', async () => {
     const { SNAPSHOT_IGNORE_PATTERNS } = await import('../../../src/assembly/config/snapshot-patterns.js');
     expect(read('src/assembly/config/snapshot-patterns.ts')).toContain('VERSION_STORE_SNAPSHOT_IGNORE.map');
-    for (const artifact of ['.git/', '.version-store-repository.json', '.version-store-init.lock']) expect(SNAPSHOT_IGNORE_PATTERNS.filter((p: string) => p === `clawspace/dispatch-skills/${artifact}`)).toHaveLength(1);
+    for (const artifact of ['.git/', '.version-store-repository.json', '.version-store-init.lock']) expect(SNAPSHOT_IGNORE_PATTERNS.filter((p: string) => p === `clawspace/dispatch-skills/*/repository/${artifact}`)).toHaveLength(1);
   });
 });

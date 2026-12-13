@@ -92,7 +92,7 @@ function bindInstallations(
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
     localSkillsDirectory: path.join(motionDir, SKILLS_DIR_DEFAULT),
-    localInstallationDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
+    snapshotDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
     poolDir: resolveDispatchPoolDir(root, motionClawspace),
   });
   return { motionDir, installations };

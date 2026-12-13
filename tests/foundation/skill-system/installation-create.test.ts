@@ -36,7 +36,7 @@ function filesUnder(root: string): Record<string, Buffer> {
 describe('Phase 2340 Step D: create-only skill installation', () => {
   let root: string;
   let localSkillsDirectory: string;
-  let localInstallationDirectory: string;
+  let snapshotDirectory: string;
   let poolDir: string;
   let world: VersionStoreWorld;
   let pool: SkillPool;
@@ -47,7 +47,7 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
   beforeEach(async () => {
     root = await createTrackedTempDir('skill-install-create-');
     localSkillsDirectory = path.join(root, 'motion', 'skills');
-    localInstallationDirectory = path.join(root, 'skill-install', 'local');
+    snapshotDirectory = path.join(root, 'skill-install', 'local');
     poolDir = path.join(root, 'pool');
     world = createVersionStoreWorld();
     ({ audit, events } = makeAudit());
@@ -67,7 +67,7 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
       fsFactory: factory,
       audit,
       localSkillsDirectory,
-      localInstallationDirectory,
+      snapshotDirectory,
       poolDir,
     });
   }
@@ -111,7 +111,6 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
       'skill_install_cleanup',
       'skill_install_completed',
     ]);
-    expect(installEvents).not.toContain('skill_install_claim');
     const registry = new SkillSystem(defaultFactory(localSkillsDirectory), '.', audit);
     await registry.loadAll();
     expect(registry.listMeta().map(skill => skill.name)).toEqual(['myskill']);
@@ -216,11 +215,11 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
     const injected = new Error('injected snapshot cleanup failure');
     const factory = (baseDir: string): FileSystem => {
       const real = defaultFactory(baseDir);
-      if (path.resolve(baseDir) === path.resolve(localInstallationDirectory)) {
+      if (path.resolve(baseDir) === path.resolve(snapshotDirectory)) {
         const removeDir = real.removeDir.bind(real);
         real.removeDir = async (relative: string) => {
           if (relative.startsWith('.skill-srcsnap-')
-              && fs.existsSync(path.join(localInstallationDirectory, relative))) throw injected;
+              && fs.existsSync(path.join(snapshotDirectory, relative))) throw injected;
           return removeDir(relative);
         };
       }
