@@ -66,6 +66,28 @@ describe('SkillPool', () => {
     expect(world.calls.filter(call => call.method === 'publishRoot')).toHaveLength(1);
   });
 
+  it('exports the requested published bytes and rejects an unknown version without falling back', async () => {
+    const sourceDir = await source('alpha', '# exact published bytes\n');
+    const { version } = await pool.createSkill({ name: 'alpha', sourceDir, note: null });
+    const publishedBytes = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8');
+    const destination = path.join(root, 'exported-alpha');
+
+    await pool.exportPublished({ name: 'alpha', version, destination });
+
+    await expect(fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).resolves.toBe(publishedBytes);
+    const unknownVersion = 'not-a-published-version';
+    const unknownDestination = path.join(root, 'exported-unknown');
+    const error = await caught(pool.exportPublished({
+      name: 'alpha', version: unknownVersion, destination: unknownDestination,
+    }));
+    expect(error.kind).toBe('store_error');
+    expect(error.message).toContain('alpha');
+    expect(error.message).toContain(unknownVersion);
+    expect(error.cause).toMatchObject({ kind: 'unknown_version' });
+    expect(existsSync(unknownDestination)).toBe(false);
+    await expect(pool.loadPublished('alpha')).resolves.toBe(publishedBytes);
+  });
+
   it('rejects creating a skill that already exists and leaves it untouched', async () => {
     const sourceDir = await source('alpha');
     await pool.createSkill({ name: 'alpha', sourceDir, note: null });
@@ -133,6 +155,21 @@ describe('SkillPool', () => {
     expect(existsSync(poolDir)).toBe(false);
   });
 
+  it('rejects malformed source frontmatter before creating the pool directory', async () => {
+    const sourceDir = path.join(root, 'malformed-source');
+    await fs.mkdir(sourceDir);
+    const skillMd = path.join(sourceDir, 'SKILL.md');
+    await fs.writeFile(skillMd, '---\nname: alpha\nno closing delimiter');
+
+    const error = await caught(pool.createSkill({ name: 'alpha', sourceDir, note: null }));
+
+    expect(error.kind).toBe('invalid_argument');
+    expect(error.message).toContain('source SKILL.md is invalid');
+    expect(error.message).toContain('Malformed frontmatter');
+    expect(error.evidence).toEqual([skillMd]);
+    expect(existsSync(poolDir)).toBe(false);
+  });
+
   it('a failure after claiming the name removes the half-made directory', async () => {
     const failure = new Error('x');
     world.faults.failBefore('begin', failure);
@@ -153,6 +190,32 @@ describe('SkillPool', () => {
     expect(output).not.toContain('- alpha:');
     expect(events.some(event => event[0] === 'skill_load_failed' && event.includes('skill=alpha'))).toBe(true);
     world.assertNoPendingFaults();
+  });
+
+  it('deleteSkill reports an incomplete delete and preserves the remaining member', async () => {
+    const injected = new Error('EBUSY: simulated delete failure');
+    const failingPool = createSkillPool({
+      poolDir,
+      fsFactory: dir => {
+        const real = new NodeFileSystem({ baseDir: dir });
+        if (path.resolve(dir) === path.resolve(poolDir)) {
+          real.removeDir = async () => { throw injected; };
+        }
+        return real;
+      },
+      audit: makeAudit().audit,
+      versionStore: world.access(),
+    });
+    await failingPool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
+
+    const error = await caught(failingPool.deleteSkill('alpha'));
+
+    expect(error.kind).toBe('store_error');
+    expect(error.message).toContain('delete incomplete');
+    expect(error.cause).toBe(injected);
+    expect(error.evidence).toEqual([path.join(poolDir, 'alpha')]);
+    expect(existsSync(path.join(poolDir, 'alpha'))).toBe(true);
+    await expect(failingPool.list()).resolves.toEqual(['alpha']);
   });
 
   it('deleteSkill removes the directory and fails when it does not exist', async () => {

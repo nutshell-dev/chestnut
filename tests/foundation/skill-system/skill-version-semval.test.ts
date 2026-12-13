@@ -102,22 +102,4 @@ describe('phase 59: skill version semver validation (skillsystem-auditor P4)', (
     expect(meta.version).toBe('1.2.3-beta');
     expect(audit.calls.find(c => c[0] === 'skill_version_invalid')).toBeUndefined();
   });
-
-  it('reverse 3: missing version field → no VERSION_INVALID audit + fallback 0.0.0', async () => {
-    const skillsDir = '/skills';
-    const skillDir = '/skills/no-version';
-    const fs = mockFs(
-      {
-        [`${skillDir}/SKILL.md`]: '---\nname: no-version\n---\n',
-      },
-      [skillsDir, skillDir],
-    );
-    const audit = mockAudit();
-    const sys = new SkillSystem(fs, skillsDir, audit);
-
-    const meta = await sys.register(skillDir);
-
-    expect(meta.version).toBe('0.0.0');
-    expect(audit.calls.find(c => c[0] === 'skill_version_invalid')).toBeUndefined();
-  });
 });

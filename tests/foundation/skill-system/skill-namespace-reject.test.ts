@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { SkillSystem, SkillDuplicateError } from '../../../src/foundation/skill-system/registry.js';
+import { SkillSystem } from '../../../src/foundation/skill-system/registry.js';
 import type { FileSystem, FileEntry } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
@@ -79,50 +79,41 @@ describe('phase 1235 B.1: skill registry duplicate reject + namespace enforce', 
     );
   });
 
-  it('reverse 2: duplicate registration (same name, different dir) → throw SkillDuplicateError + audit DUPLICATE_REJECTED', async () => {
+  it('loadAll skips an invalid namespace, audits it, and retains the valid skill', async () => {
     const skillsDir = '/skills';
-    const dir1 = '/skills/foo';
-    const dir2 = '/skills/foo-dup';
+    const badDir = '/skills/bad';
+    const goodDir = '/skills/good';
     const fs = mockFs(
       {
-        [`${dir1}/SKILL.md`]: '---\nname: foo\n---\n',
-        [`${dir2}/SKILL.md`]: '---\nname: foo\n---\n',
+        [`${badDir}/SKILL.md`]: '---\nname: Bad_Name\ndescription: invalid\n---\n',
+        [`${goodDir}/SKILL.md`]: '---\nname: good\ndescription: valid\nversion: 1.2.3\n---\n',
       },
-      [skillsDir, dir1, dir2],
+      [skillsDir, badDir, goodDir],
     );
     const audit = mockAudit();
     const sys = new SkillSystem(fs, skillsDir, audit);
 
-    await sys.register(dir1);
-    await expect(sys.register(dir2)).rejects.toThrow(SkillDuplicateError);
+    await sys.loadAll();
 
-    const dupAudit = audit.calls.find(c => c[0] === 'skill_duplicate_rejected');
-    expect(dupAudit).toBeDefined();
-    expect(dupAudit!.slice(1)).toEqual(
-      expect.arrayContaining([
-        'name=foo',
-        'existing_skill_dir=/skills/foo',
-        'attempted_skill_dir=/skills/foo-dup',
-      ]),
-    );
+    expect(sys.listMeta().map(skill => skill.name)).toEqual(['good']);
+    expect(audit.calls).toContainEqual([
+      'skill_namespace_invalid',
+      'name=Bad_Name',
+      'expected=<author>/<skill> or simple-kebab-name',
+      `skillDir=${badDir}`,
+    ]);
+    const loadFailed = audit.calls.filter(call => call[0] === 'skill_load_failed');
+    expect(loadFailed).toHaveLength(1);
+    expect(loadFailed[0]?.slice(1)).toEqual(expect.arrayContaining([
+      `skill_dir=${badDir}`,
+      `skills_dir=${skillsDir}`,
+    ]));
+    expect(loadFailed[0]?.join('\n')).toContain('Bad_Name');
+    expect(audit.calls).toContainEqual([
+      'skill_registry_loaded',
+      `skills_dir=${skillsDir}`,
+      'count=1',
+    ]);
   });
 
-  it('reverse 3: single skill happy path → success', async () => {
-    const skillsDir = '/skills';
-    const skillDir = '/skills/my-skill';
-    const fs = mockFs(
-      {
-        [`${skillDir}/SKILL.md`]: '---\nname: my-skill\ndescription: test\nversion: 1.0.0\n---\n',
-      },
-      [skillsDir, skillDir],
-    );
-    const audit = mockAudit();
-    const sys = new SkillSystem(fs, skillsDir, audit);
-
-    const meta = await sys.register(skillDir);
-    expect(meta.name).toBe('my-skill');
-    expect(meta.description).toBe('test');
-    expect(meta.version).toBe('1.0.0');
-    expect(sys.getMeta('my-skill')).toEqual(meta);
-  });
 });

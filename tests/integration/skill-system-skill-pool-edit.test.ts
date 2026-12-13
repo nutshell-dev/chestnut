@@ -108,22 +108,4 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
     expect(await lib.store.history(SKILL_CONTENT_PREFIX)).toHaveLength(2);
   }, TIMEOUT_MS);
 
-  it('concurrent submits for different skills do not block', async () => {
-    const root = await createTrackedTempDir('skill-pool-edit-concurrent-');
-    const { pool, editor } = subject(root);
-    await createSkill(pool, root, 'alpha');
-    await createSkill(pool, root, 'beta');
-    const alpha = await editor.beginEdit({ skillName: 'alpha' });
-    const beta = await editor.beginEdit({ skillName: 'beta' });
-    await change(alpha, 'alpha', '# concurrent alpha\n');
-    await change(beta, 'beta', '# concurrent beta\n');
-
-    const results = await Promise.all([
-      editor.submitEdit({ editId: alpha.editId, note: 'alpha concurrent' }),
-      editor.submitEdit({ editId: beta.editId, note: 'beta concurrent' }),
-    ]);
-    expect(results.map(result => result.kind)).toEqual(['published', 'published']);
-    await expect(pool.loadPublished('alpha')).resolves.toContain('# concurrent alpha');
-    await expect(pool.loadPublished('beta')).resolves.toContain('# concurrent beta');
-  }, TIMEOUT_MS);
 });

@@ -11,6 +11,7 @@ import {
   type SkillPool,
 } from '../../../src/foundation/skill-system/skill-pool.js';
 import { SkillVersionError, type SkillEditHandle } from '../../../src/foundation/skill-system/version-types.js';
+import { REAL_VERSION_STORE_ACCESS } from '../../../src/foundation/skill-system/version-store-access.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
@@ -79,6 +80,42 @@ describe('SkillPoolEdit', () => {
       editId: handle.editId, skillName: 'alpha', status: 'editing', base: handle.base,
       candidate: null, version: null, current: null,
     });
+  });
+
+  it('keeps unpublished workspace changes invisible to pool readers', async () => {
+    await createSkill();
+    const published = await pool.readPublished('alpha');
+    const original = await pool.loadPublished('alpha');
+    const handle = await editor.beginEdit({ skillName: 'alpha' });
+    await change(handle, 'alpha', '# unpublished candidate\n');
+
+    expect(await fs.readFile(path.join(handle.path, 'SKILL.md'), 'utf8')).toContain('# unpublished candidate');
+    await expect(pool.readPublished('alpha')).resolves.toEqual(published);
+    await expect(pool.loadPublished('alpha')).resolves.toBe(original);
+    expect(original).not.toContain('# unpublished candidate');
+    await expect(pool.list()).resolves.toEqual(['alpha']);
+  });
+
+  it('exports the published bytes after the real repository worktree is cleared', async () => {
+    const realPool = createSkillPool({
+      poolDir,
+      fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
+      audit: makeAudit().audit,
+      versionStore: REAL_VERSION_STORE_ACCESS,
+    });
+    const sourceDir = await source('alpha', '# published after worktree clear\n');
+    const publishedBytes = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8');
+    const { version } = await realPool.createSkill({ name: 'alpha', sourceDir, note: null });
+    const repositoryDir = path.join(poolDir, 'alpha', 'repository');
+    for (const entry of await fs.readdir(repositoryDir)) {
+      if (entry === '.git' || entry === '.version-store-repository.json') continue;
+      await fs.rm(path.join(repositoryDir, entry), { recursive: true, force: true });
+    }
+
+    const destination = path.join(root, 'exported-after-worktree-clear');
+    await realPool.exportPublished({ name: 'alpha', version, destination });
+
+    await expect(fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).resolves.toBe(publishedBytes);
   });
 
   it('refuses to begin an edit on a skill that does not exist', async () => {

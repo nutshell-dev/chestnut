@@ -33,4 +33,38 @@ describe('SkillVersions delete facade', () => {
     expect(events.filter(event => event[0] === 'skill_delete_failed')).toHaveLength(1);
     expect(events.some(event => event[0] === 'skill_delete_completed')).toBe(false);
   });
+
+  it('failed deletion audit records the cause and residual skill directory', async () => {
+    const root = await createTrackedTempDir('skill-versions-delete-incomplete-');
+    const poolDir = path.join(root, 'pool');
+    await fs.mkdir(path.join(poolDir, 'alpha'), { recursive: true });
+    const injected = new Error('EBUSY: injected remove failure');
+    const failingFsFactory = (baseDir: string): NodeFileSystem => {
+      const real = fsFactory(baseDir);
+      if (path.resolve(baseDir) === path.resolve(poolDir)) {
+        real.removeDir = async (relative: string) => {
+          if (relative === 'alpha') throw injected;
+          throw new Error(`unexpected removeDir: ${relative}`);
+        };
+      }
+      return real;
+    };
+    const { audit, events } = makeAudit();
+    const versions = await createSkillVersions({ poolDir, fsFactory: failingFsFactory, audit });
+
+    await expect(versions.deleteSkill('alpha')).rejects.toMatchObject({
+      kind: 'store_error',
+      cause: injected,
+      evidence: [path.join(poolDir, 'alpha')],
+    });
+
+    const failed = events.filter(event => event[0] === 'skill_delete_failed');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]?.slice(1, 3)).toEqual(['skill=alpha', `dir=${poolDir}`]);
+    expect(failed[0]?.[3]).toContain('reason=');
+    expect(failed[0]?.[3]).toContain('delete incomplete');
+    expect(failed[0]?.[3]).toContain(injected.message);
+    expect(events.filter(event => event[0] === 'skill_delete_completed')).toHaveLength(0);
+    expect((await fs.stat(path.join(poolDir, 'alpha'))).isDirectory()).toBe(true);
+  });
 });
