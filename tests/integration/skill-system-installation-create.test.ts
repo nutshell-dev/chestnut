@@ -33,7 +33,7 @@ describe('Phase 2340 Step D integration: create-only installation with real Vers
       fsFactory,
       audit: makeAudit().audit,
       localSkillsDirectory,
-      localInstallationDirectory: path.join(root, 'snapshots'),
+      snapshotDirectory: path.join(root, 'snapshots'),
       poolDir,
     });
     await installations.installFromDirectory({ sourceDirectory: sourceDir });

@@ -36,7 +36,7 @@ interface InstallationOptions {
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   localSkillsDirectory: string;
-  localInstallationDirectory: string;
+  snapshotDirectory: string;
   poolDir: string;
 }
 
@@ -94,7 +94,7 @@ class SkillInstallationService implements SkillInstallations {
       scope: 'local',
       source: input.sourceDirectory,
       local_skills_directory: this.opts.localSkillsDirectory,
-      local_installation_directory: this.opts.localInstallationDirectory,
+      local_installation_directory: this.opts.snapshotDirectory,
     });
     try {
       const result = await this.installFromDirectoryInner(input, requestId, diagnostics);
@@ -145,7 +145,7 @@ class SkillInstallationService implements SkillInstallations {
         {
           skillName: name,
           srcAbs: sourceAbs,
-          snapshotParentAbs: this.opts.localInstallationDirectory,
+          snapshotParentAbs: this.opts.snapshotDirectory,
           targets: targetDefs,
           pool: this.getPool(),
           pinned: false,

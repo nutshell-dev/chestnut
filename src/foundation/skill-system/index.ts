@@ -38,8 +38,4 @@ export type {
   SkillVersionErrorKind,
 } from './version-types.js';
 export { SkillVersionError } from './version-types.js';
-export {
-  DISPATCH_WORKSPACES_DIR_NAME,
-  DISPATCH_VERSION_STATE_DIR_NAME,
-  DISPATCH_POOL_ROUTING_DIR_NAME,
-} from './skill-paths.js';
+export { SKILL_POOL_SNAPSHOT_IGNORE } from './skill-paths.js';

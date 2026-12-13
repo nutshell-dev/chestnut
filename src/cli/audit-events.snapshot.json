@@ -1384,11 +1384,8 @@
     "foundation_skill-system_audit-events": [
       "skill_delete_completed",
       "skill_delete_failed",
-      "skill_domain_operation_failed",
-      "skill_domain_transition",
       "skill_dir_not_found",
       "skill_duplicate_rejected",
-      "skill_install_claim",
       "skill_install_cleanup",
       "skill_install_completed",
       "skill_install_failed",
@@ -1400,20 +1397,11 @@
       "skill_publish_in_progress_skipped",
       "skill_registry_loaded",
       "skill_rescan_aborted",
-      "skill_version_baseline_created",
-      "skill_version_edit_basis_amended",
-      "skill_version_edit_basis_required",
       "skill_version_edit_began",
-      "skill_version_edit_cancelled",
       "skill_version_edit_conflict",
       "skill_version_edit_published",
-      "skill_version_edit_retried",
       "skill_version_edit_validation_failed",
-      "skill_version_import_conflict",
-      "skill_version_import_published",
-      "skill_version_invalid",
-      "skill_version_migration_blocked",
-      "skill_version_sync_failed"
+      "skill_version_invalid"
     ],
     "foundation_command-tool_audit-events": [
       "exec_guard_rejected",
