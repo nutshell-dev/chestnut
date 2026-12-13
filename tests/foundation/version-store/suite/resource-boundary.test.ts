@@ -40,7 +40,7 @@ describe('VS-RESOURCE-BOUNDARY: unique Assembly and consumer joints', () => {
       "import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';",
     );
     expect(assembly).toContain(
-      '...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),',
+      '...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/*/repository/${pattern}`),',
     );
     // Actual snapshot exclusion behavior belongs to Assembly tests; this is only the owner-to-Assembly joint.
   });
