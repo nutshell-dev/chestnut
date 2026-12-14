@@ -248,6 +248,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
     try {
       skillVersions = await createSkillVersionsFn({
         poolDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
+        versionStoreRoot: clawDir,
         fsFactory,
         audit: auditWriter,
       });

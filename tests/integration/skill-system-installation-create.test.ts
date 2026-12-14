@@ -36,6 +36,7 @@ describe('Phase 2340 Step D integration: create-only installation with real Vers
       localSkillsDirectory,
       snapshotDirectory: path.join(root, 'snapshots'),
       poolDir,
+      versionStoreRoot: root,
     });
     await installations.installFromDirectory({ sourceDirectory: sourceDir });
     await installations.installPublished({
@@ -50,21 +51,21 @@ describe('Phase 2340 Step D integration: create-only installation with real Vers
 
   it('local install creates real per-skill repository and user copy', () => {
     expect(fs.readFileSync(path.join(userTarget, 'SKILL.md'), 'utf8')).toBe(sourceBytes);
-    expect(fs.statSync(path.join(poolDir, 'alpha', 'repository', '.git')).isDirectory()).toBe(true);
-    expect(fs.statSync(path.join(poolDir, 'alpha', 'workspaces')).isDirectory()).toBe(true);
+    expect(fs.statSync(path.join(root, 'version-store', 'alpha', 'repository', '.git')).isDirectory()).toBe(true);
+    expect(fs.statSync(path.join(root, 'version-store', 'alpha', 'workspaces')).isDirectory()).toBe(true);
   }, TIMEOUT_MS);
 
   it('pinned install copies the real published bytes', async () => {
     expect(fs.readFileSync(path.join(pinnedTarget, 'SKILL.md'), 'utf8')).toBe(sourceBytes);
     expect(fs.readFileSync(path.join(pinnedTarget, 'asset.txt'), 'utf8')).toBe('exact asset bytes\n');
-    const pool = createSkillPool({ poolDir, fsFactory, audit: makeAudit().audit });
+    const pool = createSkillPool({ poolDir, versionStoreRoot: root, fsFactory, audit: makeAudit().audit });
     await expect(pool.loadPublished('alpha')).resolves.toBe(sourceBytes);
   }, TIMEOUT_MS);
 
   it('a concurrent publication does not change the source version fixed for an in-progress install', async () => {
     const concurrentPoolDir = path.join(root, 'concurrent-pool');
     const skillName = 'beta';
-    const repositoryDir = path.join(concurrentPoolDir, skillName, 'repository');
+    const repositoryDir = path.join(root, 'version-store', skillName, 'repository');
     const v1 = '---\nname: beta\ndescription: beta v1\n---\n# beta v1\n';
     const v2 = '---\nname: beta\ndescription: beta v2\n---\n# beta v2\n';
     const sourceDir = path.join(root, 'concurrent-source', skillName);
@@ -72,7 +73,7 @@ describe('Phase 2340 Step D integration: create-only installation with real Vers
     fs.writeFileSync(path.join(sourceDir, 'SKILL.md'), v1);
     fs.writeFileSync(path.join(sourceDir, 'asset.txt'), 'v1 asset\n');
     const audit = makeAudit().audit;
-    const pool = createSkillPool({ poolDir: concurrentPoolDir, fsFactory, audit });
+    const pool = createSkillPool({ poolDir: concurrentPoolDir, versionStoreRoot: root, fsFactory, audit });
     const { version: v1Version } = await pool.createSkill({ name: skillName, sourceDir, note: null });
     const editor = createSkillPoolEdit({ pool, fsFactory, audit });
     let exportHooks = 0;
@@ -103,6 +104,7 @@ describe('Phase 2340 Step D integration: create-only installation with real Vers
       localSkillsDirectory: path.join(root, 'unused-local', 'skills'),
       snapshotDirectory: path.join(root, 'unused-snapshots'),
       poolDir: concurrentPoolDir,
+      versionStoreRoot: root,
     });
 
     const result = await installations.installPublished({ name: skillName, targetSkillsDirectory });

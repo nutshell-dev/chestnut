@@ -67,6 +67,7 @@ export async function createDispatchVersions(
   const createFn = factory ?? createSkillVersions;
   return createFn({
     poolDir: resolveDispatchPoolDir(root),
+    versionStoreRoot: path.join(root, MOTION_CLAW_ID),
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
   });
@@ -94,6 +95,7 @@ function bindInstallations(
     localSkillsDirectory: path.join(motionDir, SKILLS_DIR_DEFAULT),
     snapshotDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
     poolDir: resolveDispatchPoolDir(root, motionClawspace),
+    versionStoreRoot: motionDir,
   });
   return { motionDir, installations };
 }

@@ -60,7 +60,10 @@ describe.skipIf(!gitAvailable)('dispatch-skill list（phase 1929 Step C）', () 
     fsSync.mkdirSync(src, { recursive: true });
     fsSync.writeFileSync(path.join(src, 'SKILL.md'), SKILL_MD(name, desc, body));
     const pool = createSkillPool({
-      poolDir: dispatchDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit,
+      poolDir: dispatchDir(),
+      versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
+      fsFactory: deps.fsFactory,
+      audit: makeAudit().audit,
     });
     await pool.createSkill({
       name,

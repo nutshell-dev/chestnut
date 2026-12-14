@@ -35,7 +35,10 @@ describe.skipIf(!gitAvailable)('skill install create-only CLI scope', () => {
   const workspaceSkillDir = () => path.join(tmpDir, 'skills', 'myskill');
   const poolDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
   const makePool = (): SkillPool => createSkillPool({
-    poolDir: poolDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit,
+    poolDir: poolDir(),
+    versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
+    fsFactory: deps.fsFactory,
+    audit: makeAudit().audit,
   });
 
   beforeEach(async () => {

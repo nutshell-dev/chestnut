@@ -38,6 +38,7 @@ interface InstallationOptions {
   localSkillsDirectory: string;
   snapshotDirectory: string;
   poolDir: string;
+  versionStoreRoot: string;
 }
 
 const SKILL_NAME_PATTERN_MESSAGE = (name: string): string => JSON.stringify(name);
@@ -75,6 +76,7 @@ class SkillInstallationService implements SkillInstallations {
   private getPool(): SkillPool {
     return this.pool ??= createSkillPool({
       poolDir: this.opts.poolDir,
+      versionStoreRoot: this.opts.versionStoreRoot,
       fsFactory: this.opts.fsFactory,
       audit: this.opts.audit,
     });

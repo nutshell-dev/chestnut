@@ -16,7 +16,7 @@
  * - core/async-task-system → TASK_SNAPSHOT_IGNORE（仅 tasks/queues/）
  * - core/subagent → SUBAGENT_SNAPSHOT_IGNORE（phase 1490 Step B：tasks/subagents/ 归 SubAgent owner）
  * - foundation/skill-system → SKILL_POOL_SNAPSHOT_IGNORE（池目录相对的技能库与工作区）
- * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（每技能 repository 根相对 owner 元数据）
+ * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（整个 version-store/ 目录，相对所属根）
  *
  * Assembly-own composition（跨 owner policy、非任一模块单一资源）：
  * - phase 1489 Step B: tasks/sync/ 覆盖多个 claw 内业务 owner，由 Assembly 用 ClawIdentity
@@ -40,9 +40,8 @@ export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   `${TASKS_SYNC_DIR}/`,
   ...TASK_SNAPSHOT_IGNORE,
   ...SUBAGENT_SNAPSHOT_IGNORE,
-  // Phase 2340 Step F：每技能 repository/workspaces、按次临时目录与池级摘要
-  // 临时目录绝不进入 Motion agent repo 快照；VersionStore owner 元数据仍按
-  // 每技能 repository 根聚合，路径由各 owner 声明组合，不由 Snapshot 预设语义。
+  // 池内按次临时目录与池级摘要绝不进入 Motion agent repo 快照；
+  // 整个 VersionStore 目录同样排除，路径由各 owner 声明组合，不由 Snapshot 预设语义。
   ...SKILL_POOL_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/${pattern}`),
-  ...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/*/repository/${pattern}`),
+  ...VERSION_STORE_SNAPSHOT_IGNORE,
 ];

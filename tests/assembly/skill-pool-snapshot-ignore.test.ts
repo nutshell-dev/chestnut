@@ -34,6 +34,9 @@ describe('Phase 2340 Step F: dispatch skill pool snapshot ignores', () => {
       expect((await snapshot.init()).ok).toBe(true);
 
       const ignoredFiles = [
+        'version-store/alpha/repository/.git/HEAD',
+        'version-store/alpha/repository/payload.txt',
+        'version-store/alpha/workspaces/x/content/SKILL.md',
         'clawspace/dispatch-skills/alpha/repository/.git/HEAD',
         'clawspace/dispatch-skills/alpha/repository/payload.txt',
         'clawspace/dispatch-skills/alpha/workspaces/x/content/SKILL.md',

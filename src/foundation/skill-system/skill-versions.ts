@@ -9,6 +9,8 @@ import type { SkillVersions } from './version-types.js';
 
 export interface SkillVersionsOptions {
   poolDir: string;
+  /** Motion 目录，VersionStore 在其下管理 version-store/。 */
+  versionStoreRoot: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   versionStore?: VersionStoreAccess;

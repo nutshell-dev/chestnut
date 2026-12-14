@@ -52,7 +52,9 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
     world = createVersionStoreWorld();
     ({ audit, events } = makeAudit());
     sourceCounter = 0;
-    pool = originalCreateSkillPool({ poolDir, fsFactory: defaultFactory, audit, versionStore: world.access() });
+    pool = originalCreateSkillPool({
+      poolDir, versionStoreRoot: root, fsFactory: defaultFactory, audit, versionStore: world.access(),
+    });
     vi.spyOn(skillPoolModule, 'createSkillPool').mockImplementation((options: SkillPoolOptions) =>
       originalCreateSkillPool({ ...options, versionStore: world.access() }));
   });
@@ -69,6 +71,7 @@ describe('Phase 2340 Step D: create-only skill installation', () => {
       localSkillsDirectory,
       snapshotDirectory,
       poolDir,
+      versionStoreRoot: root,
     });
   }
 

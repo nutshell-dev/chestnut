@@ -22,6 +22,7 @@ describe('Phase 2340 integration: skill pool edit with real VersionStore', () =>
     const { audit } = makeAudit();
     const options = {
       poolDir: path.join(root, 'pool'),
+      versionStoreRoot: root,
       fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
       audit,
     };

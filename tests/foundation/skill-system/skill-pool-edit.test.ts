@@ -38,6 +38,7 @@ describe('SkillPoolEdit', () => {
     sourceCounter = 0;
     const options = {
       poolDir,
+      versionStoreRoot: root,
       fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
       audit,
     };
@@ -99,6 +100,7 @@ describe('SkillPoolEdit', () => {
   it('exports the published bytes after the real repository worktree is cleared', async () => {
     const realPool = createSkillPool({
       poolDir,
+      versionStoreRoot: root,
       fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
       versionStore: REAL_VERSION_STORE_ACCESS,
@@ -106,7 +108,7 @@ describe('SkillPoolEdit', () => {
     const sourceDir = await source('alpha', '# published after worktree clear\n');
     const publishedBytes = await fs.readFile(path.join(sourceDir, 'SKILL.md'), 'utf8');
     const { version } = await realPool.createSkill({ name: 'alpha', sourceDir, note: null });
-    const repositoryDir = path.join(poolDir, 'alpha', 'repository');
+    const repositoryDir = path.join(root, 'version-store', 'alpha', 'repository');
     for (const entry of await fs.readdir(repositoryDir)) {
       if (entry === '.git' || entry === '.version-store-repository.json') continue;
       await fs.rm(path.join(repositoryDir, entry), { recursive: true, force: true });

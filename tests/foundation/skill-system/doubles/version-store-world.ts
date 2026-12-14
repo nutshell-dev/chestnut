@@ -21,11 +21,12 @@ import {
   type VersionStore,
   type VersionStoreArchive,
   type VersionStoreOptions,
+  type LibraryInspectionOptions,
   type ArchiveOptions,
 } from '../../../../src/foundation/version-store/index.js';
 
 const MARKER = '.version-store-double.json';
-type BeforeMethod = 'begin' | 'save' | 'publishRoot' | 'exportVersion' | 'openStore' | 'openArchive' | 'inspectRepository';
+type BeforeMethod = 'begin' | 'save' | 'publishRoot' | 'exportVersion' | 'openStore' | 'openArchive' | 'inspectRepository' | 'deleteLibrary';
 type Call = { method: string; repositoryId?: string; operationId?: string };
 type Files = Map<string, Buffer>;
 interface Version { parent: VersionId | null; files: Files; operationId: string | null; committedAt: string }
@@ -54,6 +55,11 @@ export interface VersionStoreWorld {
     failAfterApply(method: 'publishRoot', error: unknown | ((applied: { version: VersionId }) => unknown)): void;
   };
   assertNoPendingFaults(): void;
+}
+
+function libraryRepositoryDir(options: LibraryInspectionOptions): string {
+  // 与 VersionStore 布局一致；替身不得导入其内部模块。
+  return path.join(options.ownerRoot, 'version-store', options.libraryId, 'repository');
 }
 
 function failure(kind: ConstructorParameters<typeof VersionStoreError>[0], message: string, operationId?: string): VersionStoreError {
@@ -183,20 +189,22 @@ export function createVersionStoreWorld(): VersionStoreWorld {
   }
   async function openStore(options: VersionStoreOptions): Promise<VersionStore> {
     takeBefore('openStore');
-    let inspection = await readMarker(options.repositoryDir, options.fs);
+    const repositoryDir = libraryRepositoryDir(options);
+    const repositoryFs = options.fsFactory(repositoryDir);
+    let inspection = await readMarker(repositoryDir, repositoryFs);
     if (inspection.kind === 'absent') {
       if (options.openMode === 'existing') {
-        throw failure('repository_absent', `repository is absent: ${options.repositoryDir}`);
+        throw failure('repository_absent', `repository is absent: ${repositoryDir}`);
       }
       const repo = emptyRepo();
       repos.set(repo.id, repo);
-      await writeMarker(options.repositoryDir, options.fs, repo.id);
+      await writeMarker(repositoryDir, repositoryFs, repo.id);
       inspection = { kind: 'ready', repositoryId: repo.id };
     }
     if (inspection.kind !== 'ready') throw failure('repository_incompatible', `repository is ${inspection.kind}`);
     const repo = repos.get(inspection.repositoryId);
     if (repo === undefined) throw failure('repository_incompatible', 'double repository is unknown');
-    return storeFor(repo, options.workspaceParent);
+    return storeFor(repo, path.join(path.dirname(repositoryDir), 'workspaces'));
   }
   function readOnly(repo: Repo): VersionStoreArchive {
     return {
@@ -387,9 +395,20 @@ export function createVersionStoreWorld(): VersionStoreWorld {
     access: () => ({
       inspectRepository: async options => {
         takeBefore('inspectRepository');
-        return readMarker(options.repositoryDir, options.fs);
+        const repositoryDir = libraryRepositoryDir(options);
+        return readMarker(repositoryDir, options.fsFactory(repositoryDir));
       },
       openStore,
+      deleteLibrary: async options => {
+        takeBefore('deleteLibrary');
+        const repositoryDir = libraryRepositoryDir(options);
+        const inspection = await readMarker(repositoryDir, options.fsFactory(repositoryDir));
+        if (inspection.kind === 'absent') {
+          throw failure('repository_absent', `library does not exist: ${options.libraryId}`);
+        }
+        if (inspection.kind === 'ready') repos.delete(inspection.repositoryId);
+        await fs.rm(path.dirname(repositoryDir), { recursive: true, force: true });
+      },
       openArchive: async (options: ArchiveOptions) => {
         const id = await repositoryId(options.repositoryDir);
         takeBefore('openArchive', id);

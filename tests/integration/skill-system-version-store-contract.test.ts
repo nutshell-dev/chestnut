@@ -18,8 +18,6 @@ import { createTrackedTempDir } from '../utils/temp.js';
 const TIMEOUT_MS = 30_000;
 interface Subject {
   root: string;
-  repositoryDir: string;
-  workspaceParent: string;
   access: VersionStoreAccess;
   audit: AuditLog;
   world?: VersionStoreWorld;
@@ -27,15 +25,13 @@ interface Subject {
 }
 async function makeSubject(kind: 'real' | 'double'): Promise<Subject> {
   const root = await createTrackedTempDir(`skill-version-contract-${kind}-`);
-  const repositoryDir = path.join(root, 'repository');
-  const workspaceParent = path.join(root, 'workspaces');
   const { audit } = makeAudit();
   const world = kind === 'double' ? createVersionStoreWorld() : undefined;
   const access = world?.access() ?? REAL_VERSION_STORE_ACCESS;
   return {
-    root, repositoryDir, workspaceParent, access, audit, world,
+    root, access, audit, world,
     openStore: (override = audit, openMode = 'create-if-absent') => access.openStore({
-      repositoryDir, workspaceParent, fs: new NodeFileSystem({ baseDir: repositoryDir }),
+      ownerRoot: root, libraryId: 'alpha', fsFactory: baseDir => new NodeFileSystem({ baseDir }),
       audit: override, openMode,
     }),
   };
@@ -80,7 +76,7 @@ describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ m
   it('observes absence, creates a stable identity, and rejects an existing open of an absent repository', async () => {
     const s = await make();
     const inspect = () => s.access.inspectRepository({
-      repositoryDir: s.repositoryDir, fs: new NodeFileSystem({ baseDir: s.repositoryDir }),
+      ownerRoot: s.root, libraryId: 'alpha', fsFactory: baseDir => new NodeFileSystem({ baseDir }),
     });
     await expect(inspect()).resolves.toEqual({ kind: 'absent' });
     await s.openStore();
