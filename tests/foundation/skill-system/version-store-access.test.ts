@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import {
   createVersionStore,
+  deleteVersionStoreLibrary,
   inspectVersionRepository,
   openVersionStoreArchive,
 } from '../../../src/foundation/version-store/index.js';
@@ -18,7 +19,7 @@ const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ base
 
 function pool(root: string, versionStore: VersionStoreAccess) {
   return createSkillPool({
-    poolDir: root, fsFactory, audit: makeAudit().audit, versionStore,
+    poolDir: root, versionStoreRoot: root, fsFactory, audit: makeAudit().audit, versionStore,
   });
 }
 
@@ -27,6 +28,7 @@ describe('VersionStoreAccess seam', () => {
     expect(REAL_VERSION_STORE_ACCESS.inspectRepository).toBe(inspectVersionRepository);
     expect(REAL_VERSION_STORE_ACCESS.openStore).toBe(createVersionStore);
     expect(REAL_VERSION_STORE_ACCESS.openArchive).toBe(openVersionStoreArchive);
+    expect(REAL_VERSION_STORE_ACCESS.deleteLibrary).toBe(deleteVersionStoreLibrary);
     expect(Object.isFrozen(REAL_VERSION_STORE_ACCESS)).toBe(true);
   });
 
@@ -36,6 +38,7 @@ describe('VersionStoreAccess seam', () => {
       inspectRepository: async () => { throw sentinel; },
       openStore: async () => { throw new Error('openStore must not be reached'); },
       openArchive: async () => { throw new Error('openArchive must not be reached'); },
+      deleteLibrary: async () => { throw new Error('deleteLibrary must not be reached'); },
     };
     await expect(pool(root, throwing).readPublished('alpha')).rejects.toBe(sentinel);
   });
@@ -46,6 +49,7 @@ describe('VersionStoreAccess seam', () => {
       inspectRepository: async () => ({ kind: 'ready', repositoryId: 'fixture-repository' }),
       openStore: async () => { throw sentinel; },
       openArchive: async () => { throw new Error('openArchive must not be reached'); },
+      deleteLibrary: async () => { throw new Error('deleteLibrary must not be reached'); },
     };
     await expect(pool(root, throwing).readPublished('alpha')).rejects.toBe(sentinel);
   });

@@ -18,8 +18,6 @@ import {
 import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from './version-store-access.js';
 
 export const SKILL_CONTENT_PREFIX = 'content' as const;
-export const SKILL_REPOSITORY_DIR = 'repository' as const;
-export const SKILL_WORKSPACES_DIR = 'workspaces' as const;
 export const SKILL_TMP_DIR = 'tmp' as const;
 const POOL_TMP_PREFIX = '.tmp-';
 const SKILL_NAME_PATTERN = /^[a-z0-9-]+$/;
@@ -35,6 +33,8 @@ export function assertSkillName(name: unknown): string {
 export interface SkillPoolOptions {
   /** 池目录绝对路径（Motion 的 clawspace/dispatch-skills）。 */
   poolDir: string;
+  /** VersionStore 的所属根（Motion 目录）；库经 libraryId=技能名 寻址，不在技能目录内。 */
+  versionStoreRoot: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   /** 测试注入；生产为空，用真实 VersionStore。 */
@@ -45,8 +45,6 @@ export interface SkillPoolOptions {
 export interface SkillLibrary {
   name: string;
   skillDir: string;
-  repositoryDir: string;
-  workspaceParent: string;
   store: VersionStore;
 }
 
@@ -97,13 +95,24 @@ export async function validateCandidate(
   }
 }
 
-function libraryPaths(options: SkillPoolOptions, name: string) {
-  const skillDir = path.join(options.poolDir, name);
-  return {
-    skillDir,
-    repositoryDir: path.join(skillDir, SKILL_REPOSITORY_DIR),
-    workspaceParent: path.join(skillDir, SKILL_WORKSPACES_DIR),
-  };
+function skillPaths(options: SkillPoolOptions, name: string) {
+  return { skillDir: path.join(options.poolDir, name) };
+}
+
+function libraryRef(options: SkillPoolOptions, name: string) {
+  return { ownerRoot: options.versionStoreRoot, libraryId: name, fsFactory: options.fsFactory };
+}
+
+const access = (options: SkillPoolOptions): VersionStoreAccess =>
+  options.versionStore ?? REAL_VERSION_STORE_ACCESS;
+
+async function deleteLibraryIgnoringAbsent(options: SkillPoolOptions, name: string): Promise<void> {
+  try {
+    await access(options).deleteLibrary({ ...libraryRef(options, name), audit: options.audit });
+  } catch (error) {
+    if (error instanceof VersionStoreError && error.kind === 'repository_absent') return;
+    throw error;
+  }
 }
 
 function notFound(name: string, skillDir: string): SkillVersionError {
@@ -127,28 +136,19 @@ async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {
   }
 }
 
-async function openExistingStore(
-  options: SkillPoolOptions,
-  paths: ReturnType<typeof libraryPaths>,
-): Promise<VersionStore> {
-  return (options.versionStore ?? REAL_VERSION_STORE_ACCESS).openStore({
-    repositoryDir: paths.repositoryDir,
-    workspaceParent: paths.workspaceParent,
-    fs: options.fsFactory(paths.repositoryDir),
+async function openExistingStore(options: SkillPoolOptions, name: string): Promise<VersionStore> {
+  return access(options).openStore({
+    ...libraryRef(options, name),
     audit: options.audit,
     openMode: 'existing',
   });
 }
 
 async function isMember(options: SkillPoolOptions, name: string): Promise<boolean> {
-  const paths = libraryPaths(options, name);
   try {
-    const inspection = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).inspectRepository({
-      repositoryDir: paths.repositoryDir,
-      fs: options.fsFactory(paths.repositoryDir),
-    });
+    const inspection = await access(options).inspectRepository(libraryRef(options, name));
     if (inspection.kind !== 'ready') return false;
-    const store = await openExistingStore(options, paths);
+    const store = await openExistingStore(options, name);
     const prefixes = await store.listPrefixes(await store.readPublished());
     return prefixes.includes(SKILL_CONTENT_PREFIX);
   } catch (error) {
@@ -160,13 +160,10 @@ async function isMember(options: SkillPoolOptions, name: string): Promise<boolea
 async function openMember(options: SkillPoolOptions, name: string): Promise<SkillLibrary> {
   assertSkillName(name);
   await assertPoolRoot(options);
-  const paths = libraryPaths(options, name);
-  const inspection = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).inspectRepository({
-    repositoryDir: paths.repositoryDir,
-    fs: options.fsFactory(paths.repositoryDir),
-  });
+  const paths = skillPaths(options, name);
+  const inspection = await access(options).inspectRepository(libraryRef(options, name));
   if (inspection.kind !== 'ready') throw notFound(name, paths.skillDir);
-  const store = await openExistingStore(options, paths);
+  const store = await openExistingStore(options, name);
   const prefixes = await store.listPrefixes(await store.readPublished());
   if (!prefixes.includes(SKILL_CONTENT_PREFIX)) throw notFound(name, paths.skillDir);
   return { name, ...paths, store };
@@ -209,7 +206,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       await assertPoolRoot(options);
       const poolFs = options.fsFactory(options.poolDir);
       await poolFs.ensureDir('.');
-      const paths = libraryPaths(options, name);
+      const paths = skillPaths(options, name);
       try {
         poolFs.mkdirExclusiveSync(name);
       } catch (error) {
@@ -220,11 +217,19 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
           { evidence: [paths.skillDir] },
         );
       }
+      const existing = await access(options).inspectRepository(libraryRef(options, name));
+      if (existing.kind !== 'absent') {
+        // 占位目录刚被独占认领；库已存在说明有孤儿库。回滚占位目录并报 already_exists。
+        await poolFs.removeDir(name);
+        throw new SkillVersionError(
+          'already_exists',
+          `skill "${name}" already has a version library (orphan); delete it first`,
+          { evidence: [paths.skillDir] },
+        );
+      }
       try {
-        const store = await (options.versionStore ?? REAL_VERSION_STORE_ACCESS).openStore({
-          repositoryDir: paths.repositoryDir,
-          workspaceParent: paths.workspaceParent,
-          fs: options.fsFactory(paths.repositoryDir),
+        const store = await access(options).openStore({
+          ...libraryRef(options, name),
           audit: options.audit,
           openMode: 'create-if-absent',
         });
@@ -254,6 +259,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
         return { version: result.version };
       } catch (primary) {
         try {
+          await deleteLibraryIgnoringAbsent(options, name);
           await poolFs.removeDir(name);
         } catch (cleanupFailure) {
           throw new SkillVersionError(
@@ -261,7 +267,11 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
             `skill "${name}" creation failed and half-made directory cleanup also failed at ${paths.skillDir}: ${formatErr(primary)}; cleanup: ${formatErr(cleanupFailure)}`,
             {
               cause: primary,
-              evidence: [paths.skillDir, `cleanup_cause=${formatErr(cleanupFailure)}`],
+              evidence: [
+                paths.skillDir,
+                path.join(options.versionStoreRoot, 'version-store', name),
+                `cleanup_cause=${formatErr(cleanupFailure)}`,
+              ],
             },
           );
         }
@@ -347,11 +357,14 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       assertSkillName(name);
       await assertPoolRoot(options);
       const poolFs = options.fsFactory(options.poolDir);
-      if (!(await poolFs.exists(name))) {
+      const dirExists = await poolFs.exists(name);
+      const libraryPresent = (await access(options).inspectRepository(libraryRef(options, name))).kind !== 'absent';
+      if (!dirExists && !libraryPresent) {
         throw new SkillVersionError('not_found', `skill "${name}" does not exist in the pool: ${path.join(options.poolDir, name)}`);
       }
       try {
-        await poolFs.removeDir(name);
+        await deleteLibraryIgnoringAbsent(options, name);
+        if (dirExists) await poolFs.removeDir(name);
       } catch (cause) {
         throw new SkillVersionError(
           'store_error',

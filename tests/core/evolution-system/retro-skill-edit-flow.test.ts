@@ -116,6 +116,7 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
   async function makeVersions(): Promise<SkillVersions> {
     return createSkillVersions({
       poolDir: dispatchDir(),
+      versionStoreRoot: motionDir(),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
@@ -125,7 +126,9 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
     const sourceDir = path.join(tmpDir, 'sources', name);
     fsSync.mkdirSync(sourceDir, { recursive: true });
     fsSync.writeFileSync(path.join(sourceDir, 'SKILL.md'), SKILL_MD(name, `# ${name} v1\n`));
-    await createSkillPool({ poolDir: dispatchDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit })
+    await createSkillPool({
+      poolDir: dispatchDir(), versionStoreRoot: motionDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit,
+    })
       .createSkill({ name, sourceDir, note: null });
   }
 

@@ -38,7 +38,12 @@ describe('Phase 2340 Step D CLI: pinned source version', () => {
 
   const poolDir = () => path.join(root, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
   const clawDir = () => path.join(root, '.chestnut', 'claws', 'bob');
-  const makePool = () => createSkillPool({ poolDir: poolDir(), fsFactory, audit: makeAudit().audit });
+  const makePool = () => createSkillPool({
+    poolDir: poolDir(),
+    versionStoreRoot: path.join(root, '.chestnut', 'motion'),
+    fsFactory,
+    audit: makeAudit().audit,
+  });
 
   function source(version: string): string {
     const directory = path.join(root, `source-${sourceCounter++}`, 'myskill');

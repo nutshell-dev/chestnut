@@ -31,6 +31,7 @@ describe('SkillPool', () => {
     sourceCounter = 0;
     pool = createSkillPool({
       poolDir,
+      versionStoreRoot: root,
       fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
       audit,
       versionStore: world.access(),
@@ -111,6 +112,18 @@ describe('SkillPool', () => {
     })).resolves.toMatchObject({ version: expect.any(String) });
   });
 
+  it('rejects creation when an orphan library exists for the name and leaves the placeholder removed', async () => {
+    await world.seedRepository(path.join(root, 'version-store', 'beta', 'repository'), {});
+
+    const error = await caught(pool.createSkill({
+      name: 'beta', sourceDir: await source('beta'), note: null,
+    }));
+
+    expect(error.kind).toBe('already_exists');
+    expect(existsSync(path.join(poolDir, 'beta'))).toBe(false);
+    expect(existsSync(path.join(root, 'version-store', 'beta'))).toBe(true);
+  });
+
   it('concurrent creation of the same name lets exactly one succeed', async () => {
     const sourceDir = await source('gamma');
     const results = await Promise.allSettled([
@@ -170,7 +183,7 @@ describe('SkillPool', () => {
     expect(existsSync(poolDir)).toBe(false);
   });
 
-  it('a failure after claiming the name removes the half-made directory', async () => {
+  it('a failed creation rolls back both the library and the placeholder', async () => {
     const failure = new Error('x');
     world.faults.failBefore('begin', failure);
     const error = await pool.createSkill({
@@ -178,6 +191,7 @@ describe('SkillPool', () => {
     }).catch((value: unknown) => value);
     expect(error).toBe(failure);
     expect(existsSync(path.join(poolDir, 'alpha'))).toBe(false);
+    expect(existsSync(path.join(root, 'version-store', 'alpha'))).toBe(false);
     world.assertNoPendingFaults();
   });
 
@@ -192,35 +206,41 @@ describe('SkillPool', () => {
     world.assertNoPendingFaults();
   });
 
-  it('deleteSkill reports an incomplete delete and preserves the remaining member', async () => {
+  it('deleteSkill removes the library before the placeholder directory', async () => {
+    await pool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
+    const libraryDir = path.join(root, 'version-store', 'alpha');
     const injected = new Error('EBUSY: simulated delete failure');
-    const failingPool = createSkillPool({
-      poolDir,
-      fsFactory: dir => {
-        const real = new NodeFileSystem({ baseDir: dir });
-        if (path.resolve(dir) === path.resolve(poolDir)) {
-          real.removeDir = async () => { throw injected; };
-        }
-        return real;
-      },
-      audit: makeAudit().audit,
-      versionStore: world.access(),
-    });
-    await failingPool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
+    world.faults.failBefore('deleteLibrary', injected);
 
-    const error = await caught(failingPool.deleteSkill('alpha'));
+    const error = await caught(pool.deleteSkill('alpha'));
 
     expect(error.kind).toBe('store_error');
     expect(error.message).toContain('delete incomplete');
     expect(error.cause).toBe(injected);
     expect(error.evidence).toEqual([path.join(poolDir, 'alpha')]);
     expect(existsSync(path.join(poolDir, 'alpha'))).toBe(true);
-    await expect(failingPool.list()).resolves.toEqual(['alpha']);
+    expect(existsSync(libraryDir)).toBe(true);
+    await expect(pool.list()).resolves.toEqual(['alpha']);
+    world.assertNoPendingFaults();
+
+    await pool.deleteSkill('alpha');
+    expect(existsSync(libraryDir)).toBe(false);
+    expect(existsSync(path.join(poolDir, 'alpha'))).toBe(false);
+  });
+
+  it('deleteSkill clears an orphan library when the placeholder is gone', async () => {
+    await world.seedRepository(path.join(root, 'version-store', 'alpha', 'repository'), {});
+
+    await expect(pool.deleteSkill('alpha')).resolves.toBeUndefined();
+
+    expect(existsSync(path.join(root, 'version-store', 'alpha'))).toBe(false);
+    expect(existsSync(path.join(poolDir, 'alpha'))).toBe(false);
   });
 
   it('deleteSkill removes the directory and fails when it does not exist', async () => {
     await pool.createSkill({ name: 'alpha', sourceDir: await source('alpha'), note: null });
     await pool.deleteSkill('alpha');
+    expect(existsSync(path.join(root, 'version-store', 'alpha'))).toBe(false);
     await expect(pool.list()).resolves.toEqual([]);
     const error = await caught(pool.deleteSkill('alpha'));
     expect(error.kind).toBe('not_found');
