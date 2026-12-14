@@ -54,8 +54,9 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
     vi.spyOn(processExec, 'exec').mockImplementation(trace.execute);
 
     await expect(inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     })).resolves.toEqual({ kind: 'absent' });
 
     expect(trace.calls).toEqual([]);
@@ -73,8 +74,9 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
     vi.spyOn(processExec, 'exec').mockImplementation(trace.execute);
 
     await expect(inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     })).resolves.toEqual({ kind: 'ready', repositoryId: identity });
 
     expect(publishedRef(layout.repositoryDir)).toBe(published);
@@ -94,8 +96,9 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
     const before = treeFact(layout.repositoryDir);
 
     await expect(inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     })).resolves.toEqual({
       kind: 'incomplete',
       evidence: ['initializing-repository-descriptor', 'initialization-lock-present'],
@@ -110,8 +113,9 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
     const before = treeFact(layout.repositoryDir);
 
     const result = await inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     });
 
     expect(result.kind).toBe('incompatible');
@@ -136,8 +140,9 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
     vi.spyOn(processExec, 'exec').mockImplementation(injected.execute);
     const before = treeFact(layout.repositoryDir);
     const pending = inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     }).catch((error: unknown) => error);
 
     try {

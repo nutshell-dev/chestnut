@@ -27,21 +27,15 @@ function relative(file: string): string {
 }
 
 describe('VS-RESOURCE-BOUNDARY: unique Assembly and consumer joints', () => {
-  it('T: Assembly composes exactly the three owner-declared ignore patterns through the barrel', () => {
-    expect(VERSION_STORE_SNAPSHOT_IGNORE).toEqual([
-      '.git/',
-      '.version-store-repository.json',
-      '.version-store-init.lock',
-    ]);
+  it('T: Assembly composes the owner-declared version-store ignore through the barrel', () => {
+    expect(VERSION_STORE_SNAPSHOT_IGNORE).toEqual(['version-store/']);
 
     const assemblyFile = path.join(SRC, 'assembly', 'config', 'snapshot-patterns.ts');
     const assembly = fs.readFileSync(assemblyFile, 'utf8');
     expect(assembly).toContain(
       "import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';",
     );
-    expect(assembly).toContain(
-      '...VERSION_STORE_SNAPSHOT_IGNORE.map(pattern => `${DISPATCH_SKILLS_PATH}/*/repository/${pattern}`),',
-    );
+    expect(assembly).toContain('...VERSION_STORE_SNAPSHOT_IGNORE,');
     // Actual snapshot exclusion behavior belongs to Assembly tests; this is only the owner-to-Assembly joint.
   });
 

@@ -49,9 +49,9 @@ interface OpenOptions {
 async function open(layout: RepositoryLayout, options: OpenOptions = {}): Promise<VersionStore> {
   if (options.exec !== undefined) vi.spyOn(processExec, 'exec').mockImplementation(options.exec);
   return createVersionStore({
-    repositoryDir: layout.repositoryDir,
-    workspaceParent: layout.workspaceParent,
-    fs: options.fs ?? layout.fs,
+    ownerRoot: layout.ownerRoot,
+    libraryId: layout.libraryId,
+    fsFactory: baseDir => options.fs ?? layout.fsFactory(baseDir),
     audit: makeAudit().audit,
     openMode: 'create-if-absent',
   });

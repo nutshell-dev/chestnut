@@ -199,6 +199,14 @@ export interface FileSystem {
    * @param toPath - Destination path (relative within configured baseDir)
    */
   moveDir(fromPath: string, toPath: string): Promise<void>;
+
+  /**
+   * Move/rename a directory by a single filesystem rename. EXDEV is propagated;
+   * unlike moveDir(), there is no cross-filesystem copy-and-remove fallback.
+   * @param fromPath - Source directory path (relative within configured baseDir)
+   * @param toPath - Destination path (relative within configured baseDir)
+   */
+  moveDirAtomic(fromPath: string, toPath: string): Promise<void>;
   
   /**
    * List directory contents

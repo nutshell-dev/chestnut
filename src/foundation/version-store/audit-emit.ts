@@ -303,3 +303,26 @@ export function emitVersionStoreExportFailed(audit: AuditLog, opts: {
   if (opts.destination !== undefined) cols.push(`destination=${opts.destination}`);
   audit.write(VERSION_STORE_AUDIT_EVENTS.VERSION_EXPORT_FAILED, ...cols);
 }
+
+// === LIBRARY_DELETED (phase 2345 Step C) ===
+export function emitVersionStoreLibraryDeleted(audit: AuditLog, opts: {
+  libraryId: string;
+}): void {
+  audit.write(VERSION_STORE_AUDIT_EVENTS.LIBRARY_DELETED, `library=${opts.libraryId}`);
+}
+
+// === LIBRARY_DELETE_FAILED (phase 2345 Step C) ===
+export function emitVersionStoreLibraryDeleteFailed(audit: AuditLog, opts: {
+  libraryId: string;
+  stage: string;
+  reason: string;
+  residue?: string;
+}): void {
+  const cols: (string | number)[] = [
+    `library=${opts.libraryId}`,
+    `stage=${opts.stage}`,
+    `reason=${audit.message(opts.reason)}`,
+  ];
+  if (opts.residue !== undefined) cols.push(`residue=${opts.residue}`);
+  audit.write(VERSION_STORE_AUDIT_EVENTS.LIBRARY_DELETE_FAILED, ...cols);
+}

@@ -2,7 +2,8 @@
  * VersionStore audit event names and file ownership.
  *
  * The ten snapshot_version_* values retain their original wire format; their
- * sole owner is now L2a.VersionStore rather than Snapshot.
+ * sole owner is now L2a.VersionStore rather than Snapshot. Two independently
+ * named events cover library deletion.
  */
 export const VERSION_STORE_AUDIT_EVENTS = {
   VERSION_INIT_FAILED: 'snapshot_version_init_failed',
@@ -16,6 +17,8 @@ export const VERSION_STORE_AUDIT_EVENTS = {
   VERSION_EXPORTED: 'snapshot_version_exported',
   VERSION_EXPORT_FAILED: 'snapshot_version_export_failed',
   BACKEND_DIAGNOSTIC: 'directory_version_backend_diagnostic',
+  LIBRARY_DELETED: 'directory_version_library_deleted',
+  LIBRARY_DELETE_FAILED: 'directory_version_library_delete_failed',
 } as const;
 
 export const VERSION_STORE_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
@@ -30,4 +33,6 @@ export const VERSION_STORE_FILE_ROUTING: Readonly<Record<string, 'audit'>> = {
   snapshot_version_exported: 'audit',
   snapshot_version_export_failed: 'audit',
   directory_version_backend_diagnostic: 'audit',
+  directory_version_library_deleted: 'audit',
+  directory_version_library_delete_failed: 'audit',
 } as const;

@@ -9,8 +9,9 @@
  * - 只读观察不写库；创建/旧库接纳/续建持 O_EXCL 锁，ready 快开不取锁
  * - init/并发 init 不清理任何 `.git`，失败保留现场
  *
- * 磁盘事实布局（fs.baseDir 必须等于 repositoryDir，caller 装配责任，同 Snapshot）：
- *   <repositoryDir>/.git                     版本库（HEAD → refs/version/published）
+ * 磁盘事实布局（fs.baseDir 必须等于已解析的 repositoryDir）：
+ *   <ownerRoot>/version-store/<libraryId>/repository/.git  版本库（HEAD → refs/version/published）
+ *   <ownerRoot>/version-store/<libraryId>/workspaces/      分支工作区
  *   <repositoryDir>/.git/version-store/      旧 format1 JSON 迁移证据与私有 index
  *   refs/version/operations/<sha256(opId)>    format2 操作日志（record.json 提交链）
  *   refs/version/published                   已发布 ref（Step C 唯一提交点）
@@ -55,7 +56,9 @@ import {
   type VersionStoreErrorKind,
   type VersionFailureContext,
   type VersionStoreOptions,
+  type ResolvedVersionStoreOptions,
 } from './version-types.js';
+import { resolveLibrary } from './library-layout.js';
 import { observeGitVersionRepositoryForArchive, openGitVersionRepository } from './repository.js';
 import { GitOperationJournal, operationRef } from './operation-journal.js';
 import { scanLegacyOperationRecords } from './legacy-records.js';
@@ -253,14 +256,14 @@ class GitVersionStore implements VersionStore {
   private readonly workspaceParent: string;
   private readonly fs: FileSystem;
   private readonly audit: AuditLog;
-  private readonly openMode: VersionStoreOptions['openMode'];
+  private readonly openMode: ResolvedVersionStoreOptions['openMode'];
   private readonly execImpl: typeof defaultExec;
   /** fs.realpath('.git') 解析出的物理 git dir；open() 归属验证后设置 */
   private realGitDir = '';
   private journal!: GitOperationJournal;
   private archive?: ArchiveState;
 
-  constructor(options: VersionStoreOptions, execute: typeof defaultExec) {
+  constructor(options: ResolvedVersionStoreOptions, execute: typeof defaultExec) {
     this.repositoryDir = options.repositoryDir;
     this.workspaceParent = options.workspaceParent;
     this.fs = options.fs;
@@ -2552,12 +2555,19 @@ metadata-sha256: ${record.metadataSha256}
  * .git / 工作区 / 操作记录。
  */
 export async function createVersionStore(options: VersionStoreOptions): Promise<VersionStore> {
-  return createGitVersionStore(options, defaultExec);
+  const lib = resolveLibrary(options);
+  return createGitVersionStore({
+    repositoryDir: lib.repositoryDir,
+    workspaceParent: lib.workspaceParent,
+    fs: lib.fs,
+    audit: options.audit,
+    openMode: options.openMode,
+  }, defaultExec);
 }
 
 /** 模块内部测试缝：执行依赖在构造时固定，实例创建后不可切换。不得从公共 barrel 导出。 */
 export async function createGitVersionStore(
-  options: VersionStoreOptions,
+  options: ResolvedVersionStoreOptions,
   execute: typeof defaultExec,
 ): Promise<VersionStore> {
   const store = new GitVersionStore(options, execute);

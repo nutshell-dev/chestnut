@@ -42,13 +42,14 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
       vi.spyOn(processExec, 'exec').mockImplementation(trace.execute);
 
       await expect(inspectVersionRepository({
-        repositoryDir: layout.repositoryDir,
-        fs: layout.fs,
+        ownerRoot: layout.ownerRoot,
+        libraryId: layout.libraryId,
+        fsFactory: layout.fsFactory,
       })).resolves.toMatchObject({ kind: 'ready' });
       await expect(createVersionStore({
-        repositoryDir: layout.repositoryDir,
-        workspaceParent: layout.workspaceParent,
-        fs: layout.fs,
+        ownerRoot: layout.ownerRoot,
+        libraryId: layout.libraryId,
+        fsFactory: layout.fsFactory,
         audit: makeAudit().audit,
         openMode: 'existing',
       })).resolves.toBeDefined();
@@ -75,8 +76,9 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
       vi.spyOn(processExec, 'exec').mockImplementation(trace.execute);
 
       const result = await inspectVersionRepository({
-        repositoryDir: layout.repositoryDir,
-        fs: layout.fs,
+        ownerRoot: layout.ownerRoot,
+        libraryId: layout.libraryId,
+        fsFactory: layout.fsFactory,
       });
 
       expect(result.kind).toBe(accepted ? 'incomplete' : 'incompatible');
@@ -97,16 +99,17 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
     vi.spyOn(processExec, 'exec').mockImplementation(trace.execute);
 
     await expect(inspectVersionRepository({
-      repositoryDir: layout.repositoryDir,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
     })).resolves.toMatchObject({
       kind: 'incomplete',
       evidence: ['partial-repository-descriptor'],
     });
     await expect(createVersionStore({
-      repositoryDir: layout.repositoryDir,
-      workspaceParent: layout.workspaceParent,
-      fs: layout.fs,
+      ownerRoot: layout.ownerRoot,
+      libraryId: layout.libraryId,
+      fsFactory: layout.fsFactory,
       audit: makeAudit().audit,
       openMode: 'existing',
     })).rejects.toMatchObject({ kind: 'repository_incompatible' });

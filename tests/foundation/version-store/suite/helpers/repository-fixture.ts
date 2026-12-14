@@ -15,10 +15,28 @@ import { makeAudit } from '../../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../../utils/temp.js';
 import { git } from './git-trace.js';
 
-export interface RepositoryLayout {
-  root: string;
+export interface LibraryAddress {
+  ownerRoot: string;
+  libraryId: string;
+  fsFactory(baseDir: string): NodeFileSystem;
   repositoryDir: string;
   workspaceParent: string;
+}
+
+export function libraryAt(ownerRoot: string, libraryId = 'library'): LibraryAddress {
+  const libraryDir = path.join(ownerRoot, 'version-store', libraryId);
+  const repositoryDir = path.join(libraryDir, 'repository');
+  return {
+    ownerRoot,
+    libraryId,
+    repositoryDir,
+    workspaceParent: path.join(libraryDir, 'workspaces'),
+    fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+  };
+}
+
+export interface RepositoryLayout extends LibraryAddress {
+  root: string;
   fs: NodeFileSystem;
   cleanup: () => Promise<void>;
 }
@@ -33,14 +51,12 @@ export interface RepositoryFixture extends RepositoryLayout {
 
 export async function createRepositoryLayout(prefix = 'version-suite-'): Promise<RepositoryLayout> {
   const root = await createTrackedTempDir(prefix);
-  const repositoryDir = path.join(root, 'repo');
-  const workspaceParent = path.join(root, 'workspaces');
-  fsSync.mkdirSync(repositoryDir, { recursive: true });
+  const address = libraryAt(root);
+  fsSync.mkdirSync(address.repositoryDir, { recursive: true });
   return {
+    ...address,
     root,
-    repositoryDir,
-    workspaceParent,
-    fs: new NodeFileSystem({ baseDir: repositoryDir }),
+    fs: address.fsFactory(address.repositoryDir),
     cleanup: async () => {
       vi.restoreAllMocks();
       await cleanupTempDir(root);
@@ -60,9 +76,10 @@ export async function openRepository(
   const sink = options.audit === undefined ? makeAudit() : { audit: options.audit, events: [] };
   if (options.exec) vi.spyOn(processExec, 'exec').mockImplementation(options.exec);
   const store = await createVersionStore({
-    repositoryDir: layout.repositoryDir,
-    workspaceParent: layout.workspaceParent,
-    fs: options.fs ?? layout.fs,
+    ownerRoot: layout.ownerRoot,
+    libraryId: layout.libraryId,
+    fsFactory: baseDir => options.fs ??
+      (baseDir === layout.repositoryDir ? layout.fs : layout.fsFactory(baseDir)),
     audit: sink.audit,
     openMode: options.openMode ?? 'existing',
   });

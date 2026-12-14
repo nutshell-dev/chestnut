@@ -483,6 +483,15 @@ export class NodeFileSystem implements FileSystem {
     return wrapENOENT(fromPath, () => moveDir(fromAbsolute, toAbsolute));
   }
 
+  async moveDirAtomic(fromPath: string, toPath: string): Promise<void> {
+    const fromAbsolute = this.resolveAndCheck(fromPath);
+    const toAbsolute = this.resolveAndCheck(toPath);
+
+    await ensureDir(path.dirname(toAbsolute));
+
+    return wrapENOENT(fromPath, () => fs.rename(fromAbsolute, toAbsolute));
+  }
+
   resolve(relativePath: string): string {
     return this.resolveAndCheck(relativePath);
   }
