@@ -23,7 +23,25 @@ export interface RepositoryInspectionOptions {
   fs: FileSystem;
 }
 
-export interface VersionStoreOptions extends RepositoryInspectionOptions {
+export interface LibraryInspectionOptions {
+  /** 所属根（绝对路径）；库在其下的 version-store/ 内，布局由本模块定义。 */
+  ownerRoot: string;
+  /** 库标识：单个路径段，匹配 ^[a-z0-9][a-z0-9._-]{0,127}$。 */
+  libraryId: string;
+  fsFactory(baseDir: string): FileSystem;
+}
+
+export interface VersionStoreOptions extends LibraryInspectionOptions {
+  audit: AuditLog;
+  openMode: 'existing' | 'create-if-absent';
+}
+
+export interface DeleteLibraryOptions extends LibraryInspectionOptions {
+  audit: AuditLog;
+}
+
+/** 内部：已解析的库位置，仅供 Git 后端与测试缝；不从 index.ts 导出。 */
+export interface ResolvedVersionStoreOptions extends RepositoryInspectionOptions {
   workspaceParent: string;
   audit: AuditLog;
   openMode: 'existing' | 'create-if-absent';

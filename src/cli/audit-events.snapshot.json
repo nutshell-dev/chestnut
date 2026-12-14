@@ -1472,7 +1472,9 @@
       "snapshot_version_publish_failed",
       "snapshot_version_exported",
       "snapshot_version_export_failed",
-      "directory_version_backend_diagnostic"
+      "directory_version_backend_diagnostic",
+      "directory_version_library_deleted",
+      "directory_version_library_delete_failed"
     ],
     "foundation_stream_audit-events": [
       "stream_append_failed",

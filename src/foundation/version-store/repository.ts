@@ -23,8 +23,10 @@ import {
   type RepositoryInspection,
   type RepositoryInspectionOptions,
   type VersionFailureContext,
-  type VersionStoreOptions,
+  type LibraryInspectionOptions,
+  type ResolvedVersionStoreOptions,
 } from './version-types.js';
+import { resolveLibrary } from './library-layout.js';
 
 export const VERSION_REPOSITORY_DESCRIPTOR = '.version-store-repository.json';
 export const VERSION_INIT_LOCK = '.version-store-init.lock';
@@ -512,9 +514,13 @@ async function observeRepository(
 
 /** Public neutral, audit-free and zero-write repository observation. */
 export async function inspectVersionRepository(
-  options: RepositoryInspectionOptions,
+  options: LibraryInspectionOptions,
 ): Promise<RepositoryInspection> {
-  return (await observeRepository(options, defaultExec, { kind: 'readonly' })).inspection;
+  const lib = resolveLibrary(options);
+  return (await observeRepository({
+    repositoryDir: lib.repositoryDir,
+    fs: lib.fs,
+  }, defaultExec, { kind: 'readonly' })).inspection;
 }
 
 export interface GitArchiveObservation {
@@ -590,7 +596,7 @@ function admitWrite(
 
 class GitRepositoryLifecycle {
   constructor(
-    private readonly options: VersionStoreOptions,
+    private readonly options: ResolvedVersionStoreOptions,
     private readonly execute: Exec,
   ) {}
 
@@ -1190,7 +1196,7 @@ class GitRepositoryLifecycle {
 
 /** Internal factory entry: execute is fixed at construction and never public. */
 export async function openGitVersionRepository(
-  options: VersionStoreOptions,
+  options: ResolvedVersionStoreOptions,
   execute: Exec,
 ): Promise<{ realGitDir: string }> {
   return new GitRepositoryLifecycle(options, execute).open();

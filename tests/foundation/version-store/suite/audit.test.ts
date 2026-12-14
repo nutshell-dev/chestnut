@@ -53,7 +53,7 @@ function diagnosticFiles(repositoryDir: string): string[] {
 }
 
 describe('VS-AUDIT: stable event schema and real business wiring', () => {
-  it('L: all eleven compatibility names route only to audit', () => {
+  it('L: all thirteen compatibility and independent names route only to audit', () => {
     expect(VERSION_STORE_AUDIT_EVENTS).toEqual({
       VERSION_INIT_FAILED: 'snapshot_version_init_failed',
       VERSION_WORKSPACE_BEGAN: 'snapshot_version_workspace_began',
@@ -66,8 +66,10 @@ describe('VS-AUDIT: stable event schema and real business wiring', () => {
       VERSION_EXPORTED: 'snapshot_version_exported',
       VERSION_EXPORT_FAILED: 'snapshot_version_export_failed',
       BACKEND_DIAGNOSTIC: 'directory_version_backend_diagnostic',
+      LIBRARY_DELETED: 'directory_version_library_deleted',
+      LIBRARY_DELETE_FAILED: 'directory_version_library_delete_failed',
     });
-    expect(Object.keys(VERSION_STORE_FILE_ROUTING)).toHaveLength(11);
+    expect(Object.keys(VERSION_STORE_FILE_ROUTING)).toHaveLength(13);
     expect(VERSION_STORE_FILE_ROUTING).toEqual(Object.fromEntries(
       Object.values(VERSION_STORE_AUDIT_EVENTS).map(event => [event, 'audit']),
     ));

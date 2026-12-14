@@ -161,6 +161,23 @@ describe('EXDEV fallback', () => {
 
       await cleanupTempDir(tmpDir);
     });
+
+    it('moveDirAtomic propagates EXDEV without copying or removing the source', async () => {
+      const { tmpDir, nodeFs } = await setup();
+      const srcDir = path.join(tmpDir, 'exdev-src-dir');
+      const dstDir = path.join(tmpDir, 'exdev-dst-dir');
+      await actualFs.promises.mkdir(srcDir, { recursive: true });
+      await actualFs.promises.writeFile(path.join(srcDir, 'file.txt'), 'hello', 'utf-8');
+      const copySpy = vi.spyOn(fs, 'cp');
+
+      await expect(nodeFs.moveDirAtomic('exdev-src-dir', 'exdev-dst-dir'))
+        .rejects.toMatchObject({ code: 'EXDEV' });
+
+      expect(copySpy).not.toHaveBeenCalled();
+      expect(await actualFs.promises.readFile(path.join(srcDir, 'file.txt'), 'utf-8')).toBe('hello');
+      expect(await actualFs.promises.access(dstDir).then(() => true, () => false)).toBe(false);
+      await cleanupTempDir(tmpDir);
+    });
   });
 
   describe('moveDirSync', () => {

@@ -22,7 +22,11 @@ describe('mutant probe: ordinary nonzero observation is incompatible, never abse
         return realExec(file as 'git', args, options as never);
       }) as typeof realExec);
 
-      const result = await inspectVersionRepository({ repositoryDir: layout.repositoryDir, fs: layout.fs });
+      const result = await inspectVersionRepository({
+        ownerRoot: layout.ownerRoot,
+        libraryId: layout.libraryId,
+        fsFactory: layout.fsFactory,
+      });
 
       expect(hits).toBe(1);
       expect(result.kind).toBe('incompatible');

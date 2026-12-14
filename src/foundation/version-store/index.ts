@@ -5,12 +5,15 @@
 export { createVersionStore } from './version-store.js';
 export { openVersionStoreArchive } from './archive.js';
 export { inspectVersionRepository } from './repository.js';
+export { deleteVersionStoreLibrary } from './library-delete.js';
 export { VERSION_STORE_SNAPSHOT_IGNORE } from './assembly-ignore.js';
 export { VersionStoreError } from './version-types.js';
 export type {
   VersionStore,
   VersionStoreArchive,
   VersionStoreOptions,
+  LibraryInspectionOptions,
+  DeleteLibraryOptions,
   ArchiveOptions,
   RepositoryInspection,
   RepositoryInspectionOptions,
