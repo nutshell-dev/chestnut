@@ -6,7 +6,8 @@ import {
   loadClaimDescriptor,
 } from '../../../src/foundation/messaging/claim-record.js';
 import type { ClaimChannel } from '../../../src/foundation/messaging/claim-record.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { decodeProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -32,14 +33,14 @@ const CAPTURED = {
 let root: string;
 let sourceDir: string;
 let recordPath: string;
-let fs: NodeFileSystem;
+let fs: FileSystem;
 
 beforeEach(async () => {
   root = await createTrackedTempDir('claim-record-');
   sourceDir = path.join(root, 'custom/inflight');
   recordPath = `${sourceDir}-claims/${UUID}/record.json`;
   await fsAsync.mkdir(sourceDir, { recursive: true });
-  fs = new NodeFileSystem({ baseDir: root });
+  fs = createNoFsyncFileSystem(root);
 });
 
 afterEach(async () => {

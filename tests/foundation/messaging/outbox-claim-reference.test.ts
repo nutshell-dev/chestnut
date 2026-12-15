@@ -6,7 +6,8 @@ import { encodeOutbox } from '../../../src/foundation/messaging/codec-outbox.js'
 import type { ClaimDescriptor } from '../../../src/foundation/messaging/claim-record.js';
 import * as claimRecordStore from '../../../src/foundation/messaging/claim-record-store.js';
 import type { OutboxMessage } from '../../../src/foundation/messaging/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import type {
   ProcessEvidence,
@@ -45,7 +46,7 @@ let pendingDir: string;
 let processingDir: string;
 let doneDir: string;
 let failedDir: string;
-let fs: NodeFileSystem;
+let fs: FileSystem;
 let reader: OutboxReader;
 let auditEvents: Array<[string, ...unknown[]]>;
 
@@ -59,7 +60,7 @@ beforeEach(async () => {
   await Promise.all(
     [pendingDir, processingDir, doneDir].map(dir => fsAsync.mkdir(dir, { recursive: true })),
   );
-  fs = new NodeFileSystem({ baseDir: root });
+  fs = createNoFsyncFileSystem(root);
   auditEvents = [];
   reader = createOutboxReader({
     clawRoot: clawDir,
@@ -187,7 +188,7 @@ describe('OutboxReader claim references', () => {
     const bothMoving = new Promise<void>(resolve => { release = resolve; });
 
     function competingReader() {
-      const competingFs = new NodeFileSystem({ baseDir: root });
+      const competingFs = createNoFsyncFileSystem(root);
       const realMove = competingFs.move.bind(competingFs);
       vi.spyOn(competingFs, 'move').mockImplementation(async (fromPath, toPath) => {
         if (fromPath === sourcePath) {

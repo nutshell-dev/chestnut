@@ -10,7 +10,7 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import type { InboxHandle } from '../../../src/foundation/messaging/types.js';
@@ -19,7 +19,7 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
 describe('InboxReader phase 930', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: FileSystem;
   let auditCalls: Array<{ type: string; cols: string[] }>;
   let audit: { write(type: string, ...cols: (string | number)[]): void };
   let reader: InboxReader;
@@ -30,7 +30,7 @@ describe('InboxReader phase 930', () => {
     testDir = path.join(tmpdir(), `inbox-p930-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = createNoFsyncFileSystem(testDir);
     auditCalls = [];
     audit = {
       write(type: string, ...cols: (string | number)[]) {

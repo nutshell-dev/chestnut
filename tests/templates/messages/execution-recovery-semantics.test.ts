@@ -26,7 +26,7 @@
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import * as fs from 'fs';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxReader, createInboxMessageTypeRegistry, registerInboxMessageTypes } from '../../../src/foundation/messaging/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import { EventLoop, createExecutionRecoveryController, createExecutionRecoveryStore, EVENTLOOP_INBOX_MESSAGE_TYPES } from '../../../src/core/event-loop/index.js';
@@ -168,10 +168,10 @@ describe('phase 1845: execution_recovery 执行提醒新语义真实生产链', 
     const pendingDir = `${agentDir}/inbox/pending`;
     fs.mkdirSync(pendingDir, { recursive: true });
     const { audit, events } = makeAudit();
-    const agentFs = new NodeFileSystem({ baseDir: agentDir });
+    const agentFs = createNoFsyncFileSystem(agentDir);
     const loop = new TestEventLoop({
       runtime: {} as never,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       agentDir,
       clawId: CLAW_ID,
       audit,
@@ -255,10 +255,10 @@ describe('phase 1845: execution_recovery 执行提醒新语义真实生产链', 
     const pendingDir = `${agentDir}/inbox/pending`;
     fs.mkdirSync(pendingDir, { recursive: true });
     const { audit } = makeAudit();
-    const agentFs = new NodeFileSystem({ baseDir: agentDir });
+    const agentFs = createNoFsyncFileSystem(agentDir);
     const loop = new TestEventLoop({
       runtime: {} as never,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       agentDir,
       clawId: CLAW_ID,
       audit,

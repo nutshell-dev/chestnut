@@ -29,7 +29,8 @@ import { promises as fs } from 'fs';
 import { runRandomDream, type RandomDreamOptions } from '../../../src/core/memory/random-dream.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
 import { MEMORY_INBOX_MESSAGE_TYPES } from '../../../src/core/memory/inbox-formatter.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createClawTopology, makeClawNotifyTargetResolver, MOTION_CLAW_ID } from '../../../src/core/claw-topology/index.js';
 import { createInboxReader, InboxReader, createClawNotifier, createInboxMessageTypeRegistry, registerInboxMessageTypes } from '../../../src/foundation/messaging/index.js';
 import { INBOX_INFLIGHT_DIR } from '../../../src/foundation/messaging/dirs.js';
@@ -142,7 +143,7 @@ function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime
 describe('phase 1835: random_dream_completed 保存通知新语义真实生产链', () => {
   let chestnutRoot: string;
   let motionDir: string;
-  let fileSystem: NodeFileSystem;
+  let fileSystem: FileSystem;
   let audit: ReturnType<typeof makeAudit>['audit'];
   let events: ReturnType<typeof makeAudit>['events'];
 
@@ -154,7 +155,7 @@ describe('phase 1835: random_dream_completed 保存通知新语义真实生产�
     await fs.mkdir(path.join(motionDir, 'inbox', 'done'), { recursive: true });
     await fs.mkdir(path.join(motionDir, 'inbox', 'failed'), { recursive: true });
     await fs.mkdir(path.join(motionDir, INBOX_INFLIGHT_DIR), { recursive: true });
-    fileSystem = new NodeFileSystem({ baseDir: chestnutRoot });
+    fileSystem = createNoFsyncFileSystem(chestnutRoot);
     ({ audit, events } = makeAudit());
     mockSchedule.mockReset();
   });
@@ -171,8 +172,8 @@ describe('phase 1835: random_dream_completed 保存通知新语义真实生产�
       taskSystem: makeMockTaskSystem(),
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
-      motionFs: new NodeFileSystem({ baseDir: motionDir }),
-      completionGate: fixtureCompletionGate(new NodeFileSystem({ baseDir: motionDir })),
+      motionFs: createNoFsyncFileSystem(motionDir),
+      completionGate: fixtureCompletionGate(createNoFsyncFileSystem(motionDir)),
       audit: audit as never,
       notifyMotion,
       subagentTimeoutMs: 1000,

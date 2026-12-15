@@ -6,7 +6,8 @@ import type { InboxDeliveryResult } from '../../../src/foundation/messaging/inbo
 import { decodeInbox, encodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 import type { ClaimDescriptor } from '../../../src/foundation/messaging/claim-record.js';
 import * as claimRecordStore from '../../../src/foundation/messaging/claim-record-store.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import type { ProcessRef, ProcessRefCapture } from '../../../src/foundation/process-exec/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/types.js';
@@ -32,7 +33,7 @@ let doneDir: string;
 let failedDir: string;
 let inflightDir: string;
 let misroutedDir: string;
-let fs: NodeFileSystem;
+let fs: FileSystem;
 let reader: InboxReader;
 
 beforeEach(async () => {
@@ -46,7 +47,7 @@ beforeEach(async () => {
     [pendingDir, doneDir, failedDir, inflightDir, misroutedDir]
       .map(dir => fsAsync.mkdir(dir, { recursive: true })),
   );
-  fs = new NodeFileSystem({ baseDir: root });
+  fs = createNoFsyncFileSystem(root);
   reader = createInboxReader(fs, {
     write() { /* noop */ },
   }, root);

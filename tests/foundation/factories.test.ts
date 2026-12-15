@@ -10,7 +10,7 @@ import { createSnapshot, Snapshot } from '../../src/foundation/snapshot/index.js
 import { createDialogStore, DialogStore } from '../../src/foundation/dialog-store/index.js';
 import { createInboxReader, createOutboxWriter, OutboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../src/foundation/messaging/index.js';
 
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 
 let tmpDirs: string[] = [];
@@ -19,7 +19,7 @@ function mkEnv() {
   // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
   const dir = mkdtempSync(path.join(tmpdir(), 'factories-'));
   tmpDirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const audit = new AuditWriter(fs, 'audit.tsv', null);
   return { dir, fs, audit };
 }

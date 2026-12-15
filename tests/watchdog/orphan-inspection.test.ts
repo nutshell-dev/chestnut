@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as nodeFs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { _captureProcessRefForTest } from '../../src/foundation/process-exec/index.js';
 import { ensureWatchdog, WatchdogOrphanInspectionError } from '../../src/watchdog/ensure.js';
@@ -25,7 +25,7 @@ describe('Phase 2189 Step E: read-only watchdog orphan inspection', () => {
   let tempDir: string;
   let chestnutDir: string;
   let originalRoot: string | undefined;
-  const factory = (baseDir: string) => new NodeFileSystem({ baseDir });
+  const factory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 
   beforeEach(async () => {
     _resetWatchdogContextForTest();

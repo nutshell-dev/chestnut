@@ -15,7 +15,8 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/index.js';
 import type { InboxInitResult } from '../../../src/foundation/messaging/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
@@ -37,7 +38,7 @@ describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
   let doneDir: string;
   let failedDir: string;
   let inflightDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -50,14 +51,14 @@ describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
     await fsAsync.mkdir(doneDir, { recursive: true });
     await fsAsync.mkdir(failedDir, { recursive: true });
     await fsAsync.mkdir(inflightDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
   });
 
   afterEach(async () => {
     await fsAsync.rm(root, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
   });
 
-  function makeReader(overrideFs?: NodeFileSystem) {
+  function makeReader(overrideFs?: FileSystem) {
     const { audit, events } = makeAudit();
     const reader = createInboxReader(overrideFs ?? fs, audit, root);
     return { reader, events };
@@ -73,13 +74,13 @@ describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
   }
 
   /** Proxy fs overriding one method; all others delegate (phase 931 既有 pattern)。 */
-  function wrapFs(overrides: Record<string, unknown>): NodeFileSystem {
+  function wrapFs(overrides: Record<string, unknown>): FileSystem {
     return new Proxy(fs, {
       get(target, prop) {
         if (prop in overrides) return overrides[prop as string];
         return (target as unknown as Record<string, unknown>)[prop as string];
       },
-    }) as unknown as NodeFileSystem;
+    }) as unknown as FileSystem;
   }
 
   it('ready: empty inflight → recovered=0', async () => {

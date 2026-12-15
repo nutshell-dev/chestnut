@@ -9,7 +9,8 @@
  * - 报告逐字保留（含内部词/换行/空白/长文本），固定 header 不替报告做净化或抽取。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createSummonCreationClaimStore } from '../../../src/core/summon-system/creation-claim-store.js';
@@ -24,11 +25,11 @@ const REPORT = (content: string) => `\n\nTask report:\n${content}`;
 
 describe('Phase 2289 Step C: summon failure layering carries the task report', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
   });
 
   afterEach(async () => {

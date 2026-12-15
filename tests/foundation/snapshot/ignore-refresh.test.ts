@@ -4,7 +4,8 @@ import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -24,7 +25,7 @@ describe('Snapshot existing-repository ignore refresh (phase 2196)', () => {
   });
 
   async function createExistingRepository(): Promise<void> {
-    await new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), makeMockAudit(), []).init();
+    await new Snapshot(dir, createNoFsyncFileSystem(dir), makeMockAudit(), []).init();
   }
 
   it('preserves custom rules, untracks ignored files without deleting bytes, and is idempotent', async () => {
@@ -34,7 +35,7 @@ describe('Snapshot existing-repository ignore refresh (phase 2196)', () => {
     git(dir, 'add', '.gitignore', 'viewport.tsv');
     git(dir, 'commit', '-m', 'track legacy viewport');
 
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), makeMockAudit(), ['viewport.tsv']);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), makeMockAudit(), ['viewport.tsv']);
     expect((await snapshot.init()).ok).toBe(true);
 
     expect(await readFile(path.join(dir, 'viewport.tsv'), 'utf8')).toBe('viewport-event\n');
@@ -50,7 +51,7 @@ describe('Snapshot existing-repository ignore refresh (phase 2196)', () => {
 
   it('serializes concurrent refreshes and appends a missing rule exactly once', async () => {
     await createExistingRepository();
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), makeMockAudit(), ['viewport.tsv']);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), makeMockAudit(), ['viewport.tsv']);
 
     const results = await Promise.all([snapshot.refreshIgnorePatterns(), snapshot.refreshIgnorePatterns()]);
 
@@ -64,7 +65,7 @@ describe('Snapshot existing-repository ignore refresh (phase 2196)', () => {
     await writeFile(path.join(dir, 'business.txt'), 'keep staged\n');
     git(dir, 'add', 'business.txt');
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, ['viewport.tsv']);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, ['viewport.tsv']);
 
     const result = await snapshot.refreshIgnorePatterns();
 
@@ -81,8 +82,8 @@ describe('Snapshot existing-repository ignore refresh (phase 2196)', () => {
 
   it('keeps the existing repository and emits failure evidence when ignore writing fails', async () => {
     await createExistingRepository();
-    const baseFs = new NodeFileSystem({ baseDir: dir });
-    const failingFs = Object.create(baseFs) as NodeFileSystem;
+    const baseFs = createNoFsyncFileSystem(dir);
+    const failingFs = Object.create(baseFs) as FileSystem;
     failingFs.writeAtomic = async () => { throw new Error('mock ignore write failure'); };
     const audit = makeMockAudit();
     const snapshot = new Snapshot(dir, failingFs, audit, ['viewport.tsv']);

@@ -11,7 +11,8 @@ import * as nativeFs from 'fs';
 import * as path from 'path';
 import * as nativePath from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { StreamWriter, STREAM_FILE } from '../../src/foundation/stream/index.js';
 import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
 import { makeAudit } from '../helpers/audit.js';
@@ -21,11 +22,11 @@ import type { AuditLog } from '../../src/foundation/audit/index.js';
 describe('stream-writer', () => {
   describe('StreamWriter', () => {
     let tmpDir: string;
-    let fs: NodeFileSystem;
+    let fs: FileSystem;
 
     beforeEach(async () => {
       tmpDir = await createTrackedTempDir('sw-test-');
-      fs = new NodeFileSystem({ baseDir: tmpDir });
+      fs = createNoFsyncFileSystem(tmpDir);
     });
 
     afterEach(async () => {
@@ -222,14 +223,14 @@ describe('stream-writer', () => {
 describe('stream-writer-race', () => {
   describe('StreamWriter open() race-safe (phase 1120)', () => {
     let tempDir: string;
-    let fs: NodeFileSystem;
+    let fs: FileSystem;
     let audit: AuditLog;
     let auditPath: string;
     let streamPath: string;
 
     beforeEach(async () => {
       tempDir = await createTrackedTempDir('stream-race-');
-      fs = new NodeFileSystem({ baseDir: tempDir });
+      fs = createNoFsyncFileSystem(tempDir);
       auditPath = nativePath.join(tempDir, 'audit.tsv');
       audit = createAuditWriter(fs, auditPath);
       streamPath = nativePath.join(tempDir, STREAM_FILE);
@@ -259,7 +260,7 @@ describe('stream-writer-race', () => {
       nativeFs.writeFileSync(streamPath, cliLine);
 
       // 3) 新 StreamWriter，mock existsSync 跳过 archive 阶段，直接触发 create EEXIST
-      const fsSpy = new NodeFileSystem({ baseDir: tempDir });
+      const fsSpy = createNoFsyncFileSystem(tempDir);
       vi.spyOn(fsSpy, 'existsSync').mockReturnValue(false);
 
       const w2 = new StreamWriter(fsSpy, audit);
@@ -285,7 +286,7 @@ describe('stream-writer-race', () => {
       nativeFs.writeFileSync(streamPath, cliLine);
 
       // 3) 新 StreamWriter，mock existsSync 跳过 archive
-      const fsSpy = new NodeFileSystem({ baseDir: tempDir });
+      const fsSpy = createNoFsyncFileSystem(tempDir);
       vi.spyOn(fsSpy, 'existsSync').mockReturnValue(false);
 
       const w2 = new StreamWriter(fsSpy, audit);

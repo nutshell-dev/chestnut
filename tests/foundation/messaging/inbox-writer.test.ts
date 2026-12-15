@@ -11,7 +11,8 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/types.js';
 import { INBOX_PENDING_DIR } from '../../../src/foundation/messaging/dirs.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
@@ -25,7 +26,7 @@ function extractUuid(filename: string): string | undefined {
 
 describe('InboxWriter', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: FileSystem;
   let auditCalls: string[];
   let writer: InboxWriter;
 
@@ -34,7 +35,7 @@ describe('InboxWriter', () => {
     testDir = path.join(tmpdir(), `inbox-writer-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = createNoFsyncFileSystem(testDir);
     auditCalls = [];
     const audit = {
       write(type: string, ...cols: (string | number)[]) {
@@ -481,7 +482,7 @@ describe('InboxWriter', () => {
 
 describe('InboxWriter boundary safety (phase 910)', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: FileSystem;
   let writer: InboxWriter;
 
   beforeEach(async () => {
@@ -489,7 +490,7 @@ describe('InboxWriter boundary safety (phase 910)', () => {
     testDir = path.join(tmpdir(), `inbox-writer-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = createNoFsyncFileSystem(testDir);
     const audit = { write() { /* noop */ } };
     writer = createInboxWriter(nfs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
   });

@@ -14,7 +14,7 @@ import { createContractNotificationAdapter } from '../../src/assembly/contract-n
 import type { ContractNotification } from '../../src/core/contract/index.js';
 import { makeContractId, makeSubtaskId } from '../../src/core/contract/types.js';
 import type { StreamWriter } from '../../src/foundation/stream/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { decodeInbox } from '../../src/foundation/messaging/index.js';
 import { makeMockAudit } from '../helpers/audit.js';
 
@@ -36,7 +36,7 @@ describe('phase 1260: contract notification adapter legacy transport shape', () 
     const adapter = createContractNotificationAdapter({
       streamWriter: { write: streamWrite } as unknown as StreamWriter,
       clawId: CLAW_ID,
-      systemFs: new NodeFileSystem({ baseDir: tempDir }),
+      systemFs: createNoFsyncFileSystem(tempDir),
       selfClawRoot,
       auditWriter: makeMockAudit(),
     });

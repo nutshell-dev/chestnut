@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/process-evidence.js';
 import type { ProcessEvidence } from '../../src/foundation/process-exec/index.js';
@@ -51,8 +52,8 @@ vi.mock('../../src/watchdog/watchdog-pid.js', async (importOriginal) => {
 
 let tempRoot: string | undefined;
 
-function fsFactory(dir: string): NodeFileSystem {
-  return new NodeFileSystem({ baseDir: dir });
+function fsFactory(dir: string): FileSystem {
+  return createNoFsyncFileSystem(dir);
 }
 
 function evidence(tag: string): ProcessEvidence {
@@ -168,7 +169,7 @@ describe('phase 2280 B08: watchdog owned disposition', () => {
     expect(begin).toHaveBeenCalledTimes(1);
     expect(advance).toHaveBeenCalledTimes(1);
 
-    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const chestnutFs = createNoFsyncFileSystem(mocks.chestnutRoot);
     const requestId = `stop-${ATTEMPT_ID}`;
     const request = readWatchdogRecord(chestnutFs, getWatchdogRequestPath(requestId));
     expect(request.kind).toBe('ok');
@@ -269,7 +270,7 @@ describe('phase 2280 B08: watchdog owned disposition', () => {
       },
     })).rejects.toThrow('synthetic interruption');
 
-    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const chestnutFs = createNoFsyncFileSystem(mocks.chestnutRoot);
     const requestId = `stop-${ATTEMPT_ID}`;
     const requestPath = getWatchdogRequestPath(requestId);
     const targetPath = getWatchdogTargetPath(requestId, ATTEMPT_ID, 'attempt-1');
@@ -321,7 +322,7 @@ describe('phase 2280 B08: watchdog owned disposition', () => {
       },
     })).rejects.toThrow('synthetic interruption');
 
-    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const chestnutFs = createNoFsyncFileSystem(mocks.chestnutRoot);
     const requestId = `sweep-${ATTEMPT_ID}`;
     const requestPath = getWatchdogRequestPath(requestId);
     const originalRequest = chestnutFs.readSync(requestPath);
@@ -359,7 +360,7 @@ describe('phase 2280 B08: watchdog owned disposition', () => {
       },
     })).rejects.toThrow('synthetic interruption');
 
-    const chestnutFs = new NodeFileSystem({ baseDir: mocks.chestnutRoot });
+    const chestnutFs = createNoFsyncFileSystem(mocks.chestnutRoot);
     const requestId = `stop-${ATTEMPT_ID}`;
     const requestPath = getWatchdogRequestPath(requestId);
     const targetPath = getWatchdogTargetPath(requestId, ATTEMPT_ID, 'attempt-1');

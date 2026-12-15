@@ -1,7 +1,7 @@
 import { existsSync, promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPool,
   type SkillPool,
@@ -32,7 +32,7 @@ describe('SkillPool', () => {
     pool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
-      fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: dir => createNoFsyncFileSystem(dir),
       audit,
       versionStore: world.access(),
     });

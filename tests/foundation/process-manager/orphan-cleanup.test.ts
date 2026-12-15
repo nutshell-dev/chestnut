@@ -2,7 +2,8 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
 import {
   getOrphanCleanupActiveDir,
@@ -51,11 +52,11 @@ function blockedReceipt(summary: string): DispositionReceipt {
 
 describe('durable orphan cleanup recovery', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('orphan-cleanup-recovery-');
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     disposition.impl = () => Promise.resolve(completeReceipt([]));
   });
 

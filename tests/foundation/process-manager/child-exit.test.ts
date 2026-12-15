@@ -1,7 +1,8 @@
 import * as path from 'node:path';
 import * as fsPromises from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import { FAKE_LIVE_PID } from '../../helpers/test-pids.js';
@@ -30,7 +31,7 @@ const EXIT_REF = 'child-ref-exit' as unknown as ProcessRef;
 
 interface Workspace {
   readonly tempDir: string;
-  readonly nodeFs: NodeFileSystem;
+  readonly nodeFs: FileSystem;
   readonly daemonDir: ReturnType<typeof testClawDaemonDir>;
   readonly ctx: ProcessManagerContext;
   readonly events: readonly string[];
@@ -41,7 +42,7 @@ let workspaces: Workspace[] = [];
 
 async function makeWorkspace(label: string): Promise<Workspace> {
   const tempDir = await createTrackedTempDir(`child-exit-${label}-`);
-  const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  const nodeFs = createNoFsyncFileSystem(tempDir);
   const daemonDir = testClawDaemonDir(tempDir, label);
   const { audit, events } = makeAudit();
   const ctx: ProcessManagerContext = { fs: nodeFs, audit };

@@ -6,7 +6,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
 
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { inspectWatchdogHealth } from '../../src/watchdog/index.js';
@@ -27,7 +28,7 @@ import {
   type WatchdogOwnerRecord,
 } from '../../src/watchdog/watchdog-ownership.js';
 
-const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir);
 const originalRoot = process.env.CHESTNUT_ROOT;
 let tmpDir: string;
 let chestnutDir: string;
@@ -37,7 +38,7 @@ function makeRecord(): WatchdogOwnerRecord {
   return newWatchdogAttempt(process.pid);
 }
 
-function seedActive(record: WatchdogOwnerRecord = makeRecord()): NodeFileSystem {
+function seedActive(record: WatchdogOwnerRecord = makeRecord()): FileSystem {
   const chestnutFs = fsFactory(chestnutDir);
   prepareCandidate(chestnutFs, record);
   commitOwnership(chestnutFs, record);
@@ -51,7 +52,7 @@ function readRawFallback(): string {
 
 function captureHandler(
   event: 'uncaughtException' | 'unhandledRejection',
-  factory: (baseDir: string) => NodeFileSystem = fsFactory,
+  factory: (baseDir: string) => FileSystem = fsFactory,
 ): (reason: unknown) => void {
   let captured: ((reason: unknown) => void) | undefined;
   const onSpy = vi.spyOn(process, 'on').mockImplementation(((

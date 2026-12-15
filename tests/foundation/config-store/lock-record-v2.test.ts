@@ -9,7 +9,8 @@ import {
   withYamlConfigLockAsync,
 } from '../../../src/foundation/config-store/index.js';
 import type { ConfigStoreErrorCode } from '../../../src/foundation/config-store/errors.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import type {
   ProcessEvidence,
@@ -52,13 +53,13 @@ const LOCK_ENTRIES = [false, true] as const;
 
 let tempDir: string;
 let configPath: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: FileSystem;
 const deps = { fsFactory: () => nodeFs };
 
 beforeEach(async () => {
   tempDir = await createTrackedTempDir('config-lock-record-v2-');
   configPath = path.join(tempDir, 'config.yaml');
-  nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  nodeFs = createNoFsyncFileSystem(tempDir);
   vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
   vi.setSystemTime(new Date(0));
 });
@@ -123,7 +124,7 @@ type StoredSelfCapture = {
 function readJsonRecords(): Array<Record<string, unknown>> {
   const dirName = 'config.yaml.lock-observations';
   if (!fs.existsSync(path.join(tempDir, dirName))) return [];
-  return new NodeFileSystem({ baseDir: tempDir })
+  return createNoFsyncFileSystem(tempDir)
     .listSync(dirName, { recursive: true })
     .filter(entry => entry.isFile && /^\d{6}\.json$/.test(entry.name))
     .sort((left, right) => left.path.localeCompare(right.path))

@@ -14,7 +14,7 @@ import { _resetShutdownGuard, runWatchdogLoop } from '../../src/watchdog/watchdo
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/factories.js';
 import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
 import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { setTimeout as setTimeoutP } from 'timers/promises';
 import { aliveLiveness } from '../helpers/liveness-fixtures.js';
 import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
@@ -66,7 +66,7 @@ vi.mock('timers/promises', () => ({
 }));
 
 describe('watchdog-shutdown-guard', () => {
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   describe('watchdog signal handler lifecycle (phase 994 A.1)', () => {
     let tmpDir: string;
@@ -139,7 +139,7 @@ describe('watchdog-shutdown-guard', () => {
 });
 
 describe('handler-idempotent-install', () => {
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   describe('watchdog handler idempotent install (phase 1034 / audit-2026-05-17 NEW.P1 A.1)', () => {
     let tmpDir: string;

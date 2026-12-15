@@ -18,7 +18,8 @@ import { createSkillSystem } from '../../src/foundation/skill-system/index.js';
 import type { Message } from '../../src/foundation/dialog-store/index.js';
 import { makeSession } from '../helpers/session-fixtures.js';
 import type { SessionData } from '../../src/foundation/dialog-store/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 // phase 1909 Step C（M17）：断言期望值经模板单源，不复制字面（防双源）
 import { AVAILABLE_SKILLS_HEADING } from '../../src/templates/messages/index.js';
@@ -26,12 +27,12 @@ import { AVAILABLE_SKILLS_HEADING } from '../../src/templates/messages/index.js'
 describe('Dialog', () => {
   describe('DialogStore', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
     let sessionManager: DialogStore;
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       await nodeFs.ensureDir('dialog');
       sessionManager = new DialogStore(nodeFs, 'dialog', { write: () => {} }, 'current.json', 'test-claw');
     });
@@ -226,12 +227,12 @@ describe('Dialog', () => {
 
   describe('ContextInjector', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
     let injector: ContextInjector;
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       injector = new ContextInjector({ fs: nodeFs });
     });
 

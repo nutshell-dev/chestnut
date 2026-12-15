@@ -9,7 +9,7 @@ import {
 } from '../../../src/core/memory/random-dream.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
 import { prepareRandomDreamInputFixture } from './random-dream-prepare-fixture.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createClawTopology } from '../../../src/core/claw-topology/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -78,7 +78,7 @@ describe('random-dream settlement failures', () => {
   });
 
   function fixture(overrides: Partial<RandomDreamOptions> = {}) {
-    const fileSystem = new NodeFileSystem({ baseDir: root });
+    const fileSystem = createNoFsyncFileSystem(root);
     const schedule = vi.fn().mockResolvedValue('abcd1234');
     const cancel = vi.fn();
     const opts: RandomDreamOptions = {
@@ -87,7 +87,7 @@ describe('random-dream settlement failures', () => {
       taskSystem: { schedule, cancel } as unknown as RandomDreamOptions['taskSystem'],
       prepareSubagentInput: prepareRandomDreamInputFixture,
       fs: fileSystem,
-      motionFs: new NodeFileSystem({ baseDir: motionDir }),
+      motionFs: createNoFsyncFileSystem(motionDir),
     get completionGate() { return fixtureCompletionGate(this.motionFs); },
       audit: makeMockAudit(),
       notifyMotion: vi.fn().mockResolvedValue(undefined),

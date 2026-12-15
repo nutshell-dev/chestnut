@@ -13,7 +13,8 @@ import { createInboxReader, InboxReader, createOutboxWriter, OutboxWriter, MESSA
 
 
 
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import type { InboxMessage } from '../../src/foundation/messaging/types.js';
 import { INBOX_PENDING_DIR, INBOX_DONE_DIR, INBOX_FAILED_DIR, OUTBOX_PENDING_DIR } from '../../src/foundation/messaging/dirs.js';
@@ -38,13 +39,13 @@ ${msg.content}`;
 describe('Messaging', () => {
   describe('InboxReader', () => {
     let tempDir: string;
-    let mockFs: NodeFileSystem;
+    let mockFs: FileSystem;
     let reader: InboxReader;
     let auditEvents: Array<[string, ...(string | number)[]]>;
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      mockFs = new NodeFileSystem({ baseDir: tempDir });
+      mockFs = createNoFsyncFileSystem(tempDir);
       await mockFs.ensureDir(INBOX_PENDING_DIR);
       await mockFs.ensureDir(INBOX_DONE_DIR);
       await mockFs.ensureDir(INBOX_FAILED_DIR);
@@ -267,7 +268,7 @@ describe('Messaging', () => {
         const throwingFs = {
           ...mockFs,
           list: vi.fn().mockRejectedValue(boom),
-        } as unknown as NodeFileSystem;
+        } as unknown as FileSystem;
         const { audit, events } = makeAudit();
         const throwingReader = createInboxReader(throwingFs, audit, '.');
 
@@ -289,12 +290,12 @@ describe('Messaging', () => {
 
   describe('OutboxWriter', () => {
     let tempDir: string;
-    let mockFs: NodeFileSystem;
+    let mockFs: FileSystem;
     let writer: OutboxWriter;
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      mockFs = new NodeFileSystem({ baseDir: tempDir });
+      mockFs = createNoFsyncFileSystem(tempDir);
       writer = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     });
 

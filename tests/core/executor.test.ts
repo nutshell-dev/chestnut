@@ -14,7 +14,8 @@ import { randomUUID } from 'crypto';
 import { ToolExecutorImpl } from '../../src/foundation/tools/executor.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { ExecContextImpl } from '../../src/foundation/tools/context.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 
@@ -27,7 +28,7 @@ const ABORT_OWNED_EXECUTION_BUDGET_MS = 10_000; // 外部 abort 必须先于执�
 
 describe('ToolExecutor', () => {
   let tempDir: string;
-  let mockFs: NodeFileSystem;
+  let mockFs: FileSystem;
   let ctx: ExecContextImpl;
   let registry: ToolRegistryImpl;
   let executor: ToolExecutorImpl;
@@ -35,7 +36,7 @@ describe('ToolExecutor', () => {
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    mockFs = new NodeFileSystem({ baseDir: tempDir });
+    mockFs = createNoFsyncFileSystem(tempDir);
     auditWriter = new AuditWriter(mockFs, 'audit.tsv');
     ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),

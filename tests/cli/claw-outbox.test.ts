@@ -11,11 +11,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { OutboxReader } from '../../src/foundation/messaging/outbox-reader.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 const { outboxCommand } = await import('../../src/cli/commands/claw.js');
 
@@ -105,7 +105,7 @@ describe('outboxCommand', () => {
     fs.writeFileSync(path.join(processing, claimName), 'orphan content');
     const storageError = new Error('observation storage unavailable');
     const failingFactory = (dir: string) => {
-      const real = new NodeFileSystem({ baseDir: dir });
+      const real = createNoFsyncFileSystem(dir);
       const writeAtomic = real.writeAtomic.bind(real);
       vi.spyOn(real, 'writeAtomic').mockImplementation(async (targetPath, content) => {
         if (targetPath.includes('processing-observations') && content.includes('"event":"process_observed"')) {
@@ -132,7 +132,7 @@ describe('outboxCommand', () => {
     const clawDir = path.join(root, '.chestnut', 'claws', 'busy');
     const storageError = new Error('claim record storage unavailable');
     const failingFactory = (dir: string) => {
-      const real = new NodeFileSystem({ baseDir: dir });
+      const real = createNoFsyncFileSystem(dir);
       const writeAtomic = real.writeAtomic.bind(real);
       vi.spyOn(real, 'writeAtomic').mockImplementation(async (targetPath, content) => {
         if (targetPath.includes('processing-claims')) throw storageError;

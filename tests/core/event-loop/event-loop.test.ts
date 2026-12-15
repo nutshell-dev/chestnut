@@ -13,7 +13,7 @@ import { randomUUID } from 'crypto';
 import { EventLoop } from '../../../src/core/event-loop/index.js';
 import { EVENTLOOP_AUDIT_EVENTS, LOOP_ITERATION_TYPES } from '../../../src/core/event-loop/audit-events.js';
 import { CONTEXT_TRIM_RETRY_MAX, CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/event-loop/constants.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { Runtime, TurnResult, FormattedInboxBatch } from '../../../src/core/runtime/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -126,7 +126,7 @@ function mockEmptyInboxBoundary() {
 describe('EventLoop.run', () => {
   let agentDir: string;
   let inboxPendingDir: string;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -171,7 +171,7 @@ describe('EventLoop.run', () => {
     audit: AuditLog,
     overrides: Partial<FileSystem>,
   ): EventLoop {
-    const baseAgentFs = new NodeFileSystem({ baseDir: agentDir });
+    const baseAgentFs = createNoFsyncFileSystem(agentDir);
     const agentFs = new Proxy(baseAgentFs, {
       get(target, prop) {
         if (prop in overrides) {
@@ -1473,7 +1473,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
   let baseDir: string;
   let agentDir: string;
   let inboxPendingDir: string;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   const CONTRACT_ID = '1700000000000-stall';
   const RECOVERY_TIMEOUT_MS = 1000;
@@ -1694,9 +1694,9 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const audit = createMockAudit();
     // 共享 agentFs 以便在 Fs 边界注入异步 writeAtomic 错误（不是已退役的
     // writeAtomicSync inbox 点）；record 写（writeAtomicSync/.json）不受影响。
-    const sharedAgentFs = new NodeFileSystem({ baseDir: agentDir });
+    const sharedAgentFs = createNoFsyncFileSystem(agentDir);
     const factory = (dir: string): FileSystem =>
-      dir === agentDir ? sharedAgentFs : new NodeFileSystem({ baseDir: dir });
+      dir === agentDir ? sharedAgentFs : createNoFsyncFileSystem(dir);
     const runtime = makeIdleRuntime();
     const fixedActivity = Date.now() - 10 * RECOVERY_TIMEOUT_MS;
     const makeLoop = () => new EventLoop({
@@ -1772,9 +1772,9 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const audit = createMockAudit();
     const runtime = makeIdleRuntime();
     // 真实 owner API 预置旧格式提醒（无 1842 delivery 关联字段）
-    const sharedAgentFs = new NodeFileSystem({ baseDir: agentDir });
+    const sharedAgentFs = createNoFsyncFileSystem(agentDir);
     const factory = (dir: string): FileSystem =>
-      dir === agentDir ? sharedAgentFs : new NodeFileSystem({ baseDir: dir });
+      dir === agentDir ? sharedAgentFs : createNoFsyncFileSystem(dir);
     await writeInboxAsync(sharedAgentFs, agentDir, {
       id: 'old-reminder-1',
       type: 'execution_recovery',
@@ -1821,9 +1821,9 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
   it('实际 run：登记前只读 peek 错误，FATAL 审计后不新增义务、正常 drain 仍执行（Phase 1843）', async () => {
     const audit = createMockAudit();
     const runtime = makeIdleRuntime();
-    const sharedAgentFs = new NodeFileSystem({ baseDir: agentDir });
+    const sharedAgentFs = createNoFsyncFileSystem(agentDir);
     const factory = (dir: string): FileSystem =>
-      dir === agentDir ? sharedAgentFs : new NodeFileSystem({ baseDir: dir });
+      dir === agentDir ? sharedAgentFs : createNoFsyncFileSystem(dir);
     const realList = sharedAgentFs.list.bind(sharedAgentFs);
     vi.spyOn(sharedAgentFs, 'list').mockImplementation(async (p, opts) => {
       if (String(p).replace(/\\/g, '/').endsWith('inbox/pending')) {

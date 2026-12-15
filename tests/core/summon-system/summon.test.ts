@@ -12,7 +12,8 @@ import { SummonTool } from '../../../src/core/summon-system/tools/summon.js';
 import { createSummonContractExtractPostProcessor } from '../../../src/core/summon-system/post-processors/contract-extract.js';
 import { createSummonCreationClaimStore } from '../../../src/core/summon-system/creation-claim-store.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { TASKS_QUEUES_PENDING_DIR } from '../../../src/core/async-task-system/index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 
@@ -51,14 +52,14 @@ function inputMessages(task: Record<string, unknown>): NonNullable<ReturnType<ty
 
 describe('SummonTool', () => {
   let tempDir: string;
-  let mockFs: NodeFileSystem;
+  let mockFs: FileSystem;
   let auditEvents: Array<{ type: string; args: unknown[] }>;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     delete process.env.CHESTNUT_SHADOW_V1;  // ensure summon always V1 regardless of env
     tempDir = await createTempDir();
-    mockFs = new NodeFileSystem({ baseDir: tempDir });
+    mockFs = createNoFsyncFileSystem(tempDir);
     auditEvents = [];
   });
 
@@ -384,7 +385,7 @@ Content.
     }
 
     function makeClaimStore() {
-      return createSummonCreationClaimStore({ fs: new NodeFileSystem({ baseDir: tempDir }) });
+      return createSummonCreationClaimStore({ fs: createNoFsyncFileSystem(tempDir) });
     }
 
     async function seedClaim(summonId: string, targetExecutorId: string, contractId: string) {

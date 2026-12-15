@@ -13,7 +13,8 @@ import * as path from 'node:path';
 import { createNotifyClawTool } from '../../../src/core/claw-topology/tools/notify-claw.js';
 import { formatClawStatusHint } from '../../../src/cli-protocol/index.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeClawNotifyTargetResolver } from '../../../src/core/claw-topology/index.js';
 import { createClawNotifier } from '../../../src/foundation/messaging/index.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -21,14 +22,14 @@ import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 describe('notify_claw tool status hint (phase 232)', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   const targetClaw = 'worker-1';
   const motionCtx = {} as any;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
     audit = makeAudit();
     await fs.ensureDir(path.join('claws', targetClaw));
   });

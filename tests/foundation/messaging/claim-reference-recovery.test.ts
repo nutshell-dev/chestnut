@@ -5,7 +5,8 @@ import { createInboxReader, InboxReader } from '../../../src/foundation/messagin
 import { createOutboxReader, type OutboxReader } from '../../../src/foundation/messaging/outbox-reader.js';
 import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import { ClaimRecordUnavailableError } from '../../../src/foundation/messaging/claim-record.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { captureCurrentProcessRef, decodeProcessRef, type ProcessRefCapture } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -61,8 +62,8 @@ function dirs(channel: Channel) {
   };
 }
 
-function makeFs(): NodeFileSystem {
-  return new NodeFileSystem({ baseDir: root });
+function makeFs(): FileSystem {
+  return createNoFsyncFileSystem(root);
 }
 
 function makeReader(channel: Channel, fs = makeFs()): InboxReader | OutboxReader {

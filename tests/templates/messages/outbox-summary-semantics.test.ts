@@ -28,7 +28,8 @@ import { randomUUID } from 'crypto';
 import { runOutboxSummaryTick } from '../../../src/core/claw-topology/jobs/outbox-summary/tick.js';
 import { writeNewSummary, SUMMARY_INBOX_TYPE } from '../../../src/core/claw-topology/jobs/outbox-summary/write.js';
 import { DEDUP_DONE_WINDOW_MS } from '../../../src/core/claw-topology/jobs/outbox-summary/dedup.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, createOutboxReader, MESSAGING_WRITER_LIMITS_DEFAULT, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
 import { INBOX_INFLIGHT_DIR } from '../../../src/foundation/messaging/dirs.js';
 
@@ -142,7 +143,7 @@ function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime
 
 describe('phase 1834: claw_outbox_summary 新语义真实生产链', () => {
   let root: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>['audit'];
   let events: ReturnType<typeof makeAudit>['events'];
   let inboxReader: InboxReader;
@@ -158,7 +159,7 @@ describe('phase 1834: claw_outbox_summary 新语义真实生产链', () => {
     await fsAsync.mkdir(path.join(root, 'motion/inbox/done'), { recursive: true });
     await fsAsync.mkdir(path.join(root, 'motion/inbox/failed'), { recursive: true });
     await fsAsync.mkdir(path.join(root, 'motion', INBOX_INFLIGHT_DIR), { recursive: true });
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     ({ audit, events } = makeAudit());
     inboxReader = createInboxReader(fs, audit, path.join(root, 'motion'));
     inboxWriter = createInboxWriter(

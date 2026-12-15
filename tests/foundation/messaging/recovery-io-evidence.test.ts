@@ -2,7 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fsAsync from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 import {
   ClaimObservationPersistenceError,
@@ -26,12 +27,12 @@ type AuditEvent = [string, ...unknown[]];
 
 let root: string;
 let clawRoot: string;
-let fs: NodeFileSystem;
+let fs: FileSystem;
 
 beforeEach(async () => {
   root = await createTrackedTempDir('recovery-io-evidence-');
   clawRoot = path.join(root, 'claw');
-  fs = new NodeFileSystem({ baseDir: root });
+  fs = createNoFsyncFileSystem(root);
 });
 
 afterEach(async () => {

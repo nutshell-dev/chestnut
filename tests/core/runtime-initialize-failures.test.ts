@@ -17,7 +17,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { Runtime } from '../../src/core/runtime/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { DialogStore } from '../../src/foundation/dialog-store/index.js';
 import { Snapshot } from '../../src/foundation/snapshot/index.js';
@@ -33,9 +33,9 @@ afterEach(() => {
 
 describe('Runtime.initialize() failure audits', () => {
   async function makeDeps(clawDir: string, overrides: { sessionManager?: DialogStore; inboxReader?: InboxReader } = {}) {
-    const systemFs = new NodeFileSystem({ baseDir: clawDir });
+    const systemFs = createNoFsyncFileSystem(clawDir);
     initializeClawLayout(systemFs);
-    const clawFs = new NodeFileSystem({ baseDir: clawDir });
+    const clawFs = createNoFsyncFileSystem(clawDir);
     const auditWriter = new AuditWriter(systemFs, 'audit.tsv', null);
 
     const snapshot = new Snapshot(clawDir, systemFs, auditWriter, SNAPSHOT_IGNORE_PATTERNS);
@@ -77,7 +77,7 @@ describe('Runtime.initialize() failure audits', () => {
       execContext: {} as any,
       dialogStoreFactory: vi.fn(),
       formatterRegistry: {} as any,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       permissionChecker: {} as any,
       skillRegistry: {} as any,
     };

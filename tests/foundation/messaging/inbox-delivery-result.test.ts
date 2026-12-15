@@ -20,7 +20,8 @@ import type { InboxDeliveryResult, Priority } from '../../../src/foundation/mess
 
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
@@ -42,7 +43,7 @@ describe('InboxReader.drainAndDeliver() InboxDeliveryResult (phase 1782)', () =>
   let doneDir: string;
   let failedDir: string;
   let inflightDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let writer: InboxWriter;
 
   beforeEach(async () => {
@@ -56,7 +57,7 @@ describe('InboxReader.drainAndDeliver() InboxDeliveryResult (phase 1782)', () =>
     await fsAsync.mkdir(doneDir, { recursive: true });
     await fsAsync.mkdir(failedDir, { recursive: true });
     await fsAsync.mkdir(inflightDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     const { audit } = makeAudit();
     writer = createInboxWriter(fs, '.', audit, MESSAGING_WRITER_LIMITS_DEFAULT);
   });
@@ -65,20 +66,20 @@ describe('InboxReader.drainAndDeliver() InboxDeliveryResult (phase 1782)', () =>
     await fsAsync.rm(root, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
   });
 
-  function makeReader(overrideFs?: NodeFileSystem) {
+  function makeReader(overrideFs?: FileSystem) {
     const { audit, events } = makeAudit();
     const reader = createInboxReader(overrideFs ?? fs, audit, root);
     return { reader, events };
   }
 
   /** Proxy fs overriding one method; all others delegate (phase 931 既有 pattern)。 */
-  function wrapFs(overrides: Record<string, unknown>): NodeFileSystem {
+  function wrapFs(overrides: Record<string, unknown>): FileSystem {
     return new Proxy(fs, {
       get(target, prop) {
         if (prop in overrides) return overrides[prop as string];
         return (target as unknown as Record<string, unknown>)[prop as string];
       },
-    }) as unknown as NodeFileSystem;
+    }) as unknown as FileSystem;
   }
 
   async function writeMsg(id: string, priority: Priority = 'normal', content = `body-${id}`) {

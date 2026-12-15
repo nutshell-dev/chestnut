@@ -11,7 +11,8 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { symlinkSync, writeFileSync, mkdirSync } from 'node:fs';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { createClawTopology } from '../../../src/core/claw-topology/topology.js';
 import { CrossClawReadError } from '../../../src/core/claw-topology/types.js';
@@ -20,12 +21,12 @@ import type { ClawTopology } from '../../../src/core/claw-topology/types.js';
 
 describe('phase 1813 (CT-D6): readJSON canonical symlink containment', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let topology: ClawTopology;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
     topology = createClawTopology({ fs, chestnutRoot: tempDir, motionDir: 'motion' });
     // 目标 claw 的 clawspace + 一份合法文件
     await fs.ensureDir('claws/beta/clawspace/inner');

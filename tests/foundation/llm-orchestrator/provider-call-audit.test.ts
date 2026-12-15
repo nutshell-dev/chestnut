@@ -13,7 +13,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { promises as fsNative } from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createAuditWriter } from '../../../src/foundation/audit/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createAuditReader } from '../../../src/foundation/audit/reader.js';
@@ -197,7 +197,7 @@ function retryingObservingProvider(name: string): ProviderAdapter {
 // ---------------------------------------------------------------------------
 
 async function readAuditRows(dir: string): Promise<AuditRecord[]> {
-  const nfs = new NodeFileSystem({ baseDir: dir });
+  const nfs = createNoFsyncFileSystem(dir);
   const reader = createAuditReader(nfs, 'audit.tsv');
   const rows: AuditRecord[] = [];
   try {
@@ -266,7 +266,7 @@ interface Harness {
 }
 
 function makeHarness(dir: string, opts: HarnessOpts): Harness {
-  const nfs = new NodeFileSystem({ baseDir: dir });
+  const nfs = createNoFsyncFileSystem(dir);
   const audit = opts.audit ?? createAuditWriter(nfs, 'audit.tsv');
   const streamEvents: StreamEvent[] = [];
   const stream: StreamLog = { write: (e) => { streamEvents.push(e); } };
@@ -783,7 +783,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
 
   it('owner.call 恢复失败事实：label/invocation/attemptIndex/configRevision 随实例状态落盘', async () => {
     const dir = await makeDir();
-    const nfs = new NodeFileSystem({ baseDir: dir });
+    const nfs = createNoFsyncFileSystem(dir);
     const emitted: LLMEvent[] = [];
     const sink: LLMEventSink = { emit: (e) => { emitted.push(e); } };
     const adapter = failProvider('kimi-year', new LLMNetworkError('kimi-year', new Error('ECONNREFUSED')));

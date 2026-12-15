@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import { auditQueryCommand as auditQueryCommandImpl, collectColFilter } from '../../src/cli/commands/audit-query.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 // phase 267: hoist 17 dynamic imports of 2 unique modules.
 import { getClawDir } from '../../src/foundation/claw-identity/index.js';
@@ -11,7 +11,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
 import { createAuditWriter } from '../../src/foundation/audit/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const auditQueryCommand = (
   _deps: { fsFactory: typeof fsFactory },
   opts: Parameters<typeof auditQueryCommandImpl>[1],
@@ -71,7 +71,7 @@ describe('audit query', () => {
     const clawDir = path.join(tempDir, 'claws', 'test-claw');
     vi.mocked(getClawDir).mockReturnValue(clawDir);
     // 真实 AuditWriter 落 audit.tsv（生产编码），真实 reader 经 auditQueryCommand 解码
-    const writer = createAuditWriter(new NodeFileSystem({ baseDir: clawDir }), 'audit.tsv');
+    const writer = createAuditWriter(createNoFsyncFileSystem(clawDir), 'audit.tsv');
     const payload = {
       note: 'a\tb\nc',
       nested: { lit: '\\n', unknown: '\\q', trailing: 'x\\' },

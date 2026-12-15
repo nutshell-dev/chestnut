@@ -3,7 +3,7 @@ import * as path from 'path';
 import { auditInfoCommand as auditInfoCommandImpl } from '../../src/cli/commands/audit-info.js';
 import { auditLookupCommand as auditLookupCommandImpl } from '../../src/cli/commands/audit-lookup.js';
 import { auditQueryCommand as auditQueryCommandImpl } from '../../src/cli/commands/audit-query.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 import { getClawDir } from '../../src/foundation/claw-identity/index.js';  // phase 271: hoist 7 dyn imports
 import * as fsNative from 'fs';  // phase 283: hoist 22 require('fs') calls
@@ -11,7 +11,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { createHash } from 'crypto';  // phase 284
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const auditInfoCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditInfoCommandImpl>[1]) =>
   auditInfoCommandImpl(makeAuditCommandDeps(fsFactory), opts);
 const auditLookupCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditLookupCommandImpl>[1]) =>

@@ -12,7 +12,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fs } from 'fs';
 import * as fsNative from 'fs';
 import * as path from 'path';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createStartupCheckDelivery, type StartupCheckOutcome } from '../../src/daemon/daemon-loop.js';
 import { createInboxReader, notifyInbox, writeInboxAsync } from '../../src/foundation/messaging/index.js';
@@ -86,16 +86,16 @@ function wrapFs(base: FileSystem, faults: Faults): { fs: FileSystem } {
 
 describe('phase 1838: startup check 真实投递确认链', () => {
   let agentDir: string;
-  let realAgentFs: NodeFileSystem;
-  let clawFs: NodeFileSystem;
+  let realAgentFs: FileSystem;
+  let clawFs: FileSystem;
   let auditCtx: ReturnType<typeof makeAudit>;
   let pendingDir: string;
   let statusFile: string;
 
   beforeEach(async () => {
     agentDir = await createTempDir('phase1838-delivery-');
-    realAgentFs = new NodeFileSystem({ baseDir: agentDir });
-    clawFs = new NodeFileSystem({ baseDir: path.join(agentDir, '..') });
+    realAgentFs = createNoFsyncFileSystem(agentDir);
+    clawFs = createNoFsyncFileSystem(path.join(agentDir, '..'));
     auditCtx = makeAudit();
     pendingDir = path.join(agentDir, 'inbox', 'pending');
     // phase 1873 Step G: daemon-owned 路径
@@ -398,7 +398,7 @@ describe('phase 1838: startup check 真实投递确认链', () => {
           await fs.mkdir(path.join(dir, 'contract', 'active', 'c-live'), { recursive: true });
           await fs.mkdir(path.join(dir, 'daemon'), { recursive: true });
           await fs.writeFile(path.join(dir, 'daemon', 'startup_check_ts'), String(ts));
-          const seededFs = new NodeFileSystem({ baseDir: dir });
+          const seededFs = createNoFsyncFileSystem(dir);
           await writeInboxAsync(seededFs, dir, {
             id: 'seed-startup-check',
             type: 'startup_check',
@@ -419,8 +419,8 @@ describe('phase 1838: startup check 真实投递确认链', () => {
 
       for (const tc of cases) {
         const delivery = createStartupCheckDelivery({
-          agentFs: new NodeFileSystem({ baseDir: tc.dir }),
-          clawFs: new NodeFileSystem({ baseDir: path.join(tc.dir, '..') }),
+          agentFs: createNoFsyncFileSystem(tc.dir),
+          clawFs: createNoFsyncFileSystem(path.join(tc.dir, '..')),
           agentDir: tc.dir,
           audit: auditCtx.audit,
         });

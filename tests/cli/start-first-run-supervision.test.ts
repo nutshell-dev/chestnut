@@ -17,7 +17,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 const h = vi.hoisted(() => ({
   order: [] as string[],
@@ -135,7 +135,7 @@ vi.mock('readline', () => ({
   }),
 }));
 
-const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 const startDeps = () => ({
   fsFactory,
   rootConfig: {

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import { ProcessManager } from '../../../src/foundation/process-manager/index.js';
@@ -15,7 +15,7 @@ afterEach(async () => {
 describe('phase 2280 B05: public lifecycle mutations are owner-record constrained', () => {
   it('returns typed idle outcomes from every mutation entrypoint without host argv scanning', async () => {
     tempDir = await createTrackedTempDir('lifecycle-entrypoints-');
-    const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    const nodeFs = createNoFsyncFileSystem(tempDir);
     const { audit } = makeAudit();
     const manager = new ProcessManager(nodeFs, audit);
     const daemonDir = testClawDaemonDir(tempDir, 'claw-idle');
