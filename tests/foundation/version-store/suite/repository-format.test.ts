@@ -13,9 +13,10 @@ import {
   replaceOperationFact,
 } from '../operation-test-helper.js';
 import { decodeRefCommands, failOperationRecordExec } from './helpers/fault-injection.js';
-import { git } from './helpers/git-trace.js';
+import { deleteRefsBatch, git, gitNoFsync } from './helpers/git-trace.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import {
+  cloneEmptyTemplateRepository,
   createRepositoryLayout,
   openRepository,
   type RepositoryLayout,
@@ -75,9 +76,7 @@ function operationSnapshot(repositoryDir: string): string {
 }
 
 function deleteRefs(repositoryDir: string, prefix: string): void {
-  const refs = git(repositoryDir, 'for-each-ref', '--format=%(refname)', prefix)
-    .split('\n').filter(Boolean);
-  for (const ref of refs) git(repositoryDir, 'update-ref', '-d', ref);
+  deleteRefsBatch(repositoryDir, prefix);
 }
 
 function writeOperationFixtures(
@@ -90,19 +89,32 @@ function writeOperationFixtures(
       'committer Chestnut <chestnut@example.invalid> 0 +0000\ndata 0\n' +
       `M 100644 inline record.json\ndata ${Buffer.byteLength(json)}\n${json}\n`;
   }).join('\n');
-  execFileSync('git', ['fast-import', '--quiet'], {
+  execFileSync('git', ['-c', 'core.fsync=none', 'fast-import', '--quiet'], {
     cwd: repositoryDir,
     env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' },
     input,
   });
-  return new Map(records.map(record => [
-    record.operationId,
-    git(repositoryDir, 'rev-parse', operationRef(record.operationId)),
-  ]));
+  const refToOid = new Map(git(
+    repositoryDir,
+    'for-each-ref',
+    '--format=%(refname) %(objectname)',
+    'refs/version/operations/',
+  ).split('\n').filter(Boolean).map(line => {
+    const [ref, oid] = line.split(' ');
+    if (ref === undefined || oid === undefined) throw new Error('Invalid imported operation ref');
+    return [ref, oid] as const;
+  }));
+  return new Map(records.map(record => {
+    const ref = operationRef(record.operationId);
+    const oid = refToOid.get(ref);
+    if (oid === undefined) throw new Error(`Missing imported operation ref: ${ref}`);
+    return [record.operationId, oid] as const;
+  }));
 }
 
 async function completedFacts(layout: RepositoryLayout) {
-  const store = await open(layout);
+  await cloneEmptyTemplateRepository(layout.repositoryDir);
+  const { store } = await openRepository(layout, { openMode: 'existing' });
   const base = await store.readPublished();
   const workspace = await store.begin({ operationId: 'legacy-begin', base });
   fsSync.mkdirSync(path.join(workspace.path, 'skills/a'), { recursive: true });
@@ -447,7 +459,7 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
     const original = descriptor(layout.repositoryDir);
     const creation = git(layout.repositoryDir, 'rev-parse', operationRef('locator-conflict'));
     const locator = `refs/version/workspace-records/${workspace.id}`;
-    git(layout.repositoryDir, 'update-ref', locator, base);
+    gitNoFsync(layout.repositoryDir, 'update-ref', locator, base);
     fsSync.writeFileSync(path.join(layout.repositoryDir, DESCRIPTOR), JSON.stringify({
       ...original,
       state: 'ready',
@@ -464,7 +476,7 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
     expect(git(layout.repositoryDir, 'rev-parse', locator)).toBe(base);
     expect(git(layout.repositoryDir, 'rev-parse', operationRef('locator-conflict'))).toBe(creation);
 
-    git(layout.repositoryDir, 'update-ref', '-d', locator);
+    gitNoFsync(layout.repositoryDir, 'update-ref', '-d', locator);
     await open(layout, { exec: REAL_EXEC });
     expect(descriptor(layout.repositoryDir)).toMatchObject({ state: 'ready', storageFormat: 3 });
     expect(git(layout.repositoryDir, 'rev-parse', locator)).toBe(creation);

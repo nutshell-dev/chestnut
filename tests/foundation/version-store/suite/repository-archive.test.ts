@@ -60,25 +60,6 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
     });
   });
 
-  it('rejects unknown, corrupt and incomplete descriptors without repairing them', async () => {
-    await withFixture(3, async fixture => {
-      const file = path.join(fixture.repositoryDir, DESCRIPTOR);
-      const original = fsSync.readFileSync(file, 'utf8');
-      const descriptor = JSON.parse(original) as Record<string, unknown>;
-      for (const bytes of [
-        JSON.stringify({ ...descriptor, storageFormat: 99 }),
-        '{broken',
-        JSON.stringify({ ...descriptor, state: 'initializing' }),
-      ]) {
-        fsSync.writeFileSync(file, bytes);
-        const before = treeFact(fixture.repositoryDir);
-        await expect(fixture.openArchive()).rejects.toMatchObject({ kind: 'repository_incompatible' });
-        expect(treeFact(fixture.repositoryDir)).toBe(before);
-      }
-      fsSync.writeFileSync(file, original);
-    });
-  });
-
   it('rejects a cross-kind legacy operation collision without selecting either fact', async () => {
     await withFixture(1, async fixture => {
       const saveDir = path.join(
@@ -143,6 +124,26 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
 
     afterAll(async () => {
       await fixture.cleanup();
+    });
+
+    it('rejects unknown, corrupt and incomplete descriptors without repairing them', async () => {
+      const file = path.join(fixture.repositoryDir, DESCRIPTOR);
+      const original = fsSync.readFileSync(file, 'utf8');
+      try {
+        const descriptor = JSON.parse(original) as Record<string, unknown>;
+        for (const bytes of [
+          JSON.stringify({ ...descriptor, storageFormat: 99 }),
+          '{broken',
+          JSON.stringify({ ...descriptor, state: 'initializing' }),
+        ]) {
+          fsSync.writeFileSync(file, bytes);
+          const before = treeFact(fixture.repositoryDir);
+          await expect(fixture.openArchive()).rejects.toMatchObject({ kind: 'repository_incompatible' });
+          expect(treeFact(fixture.repositoryDir)).toBe(before);
+        }
+      } finally {
+        fsSync.writeFileSync(file, original);
+      }
     });
 
     it('rejects export destinations that resolve into the source through a symlink', async () => {

@@ -7,7 +7,7 @@ import {
   inspectVersionRepository,
 } from '../../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../../helpers/audit.js';
-import { git, traceGit } from './helpers/git-trace.js';
+import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
   openRepository,
@@ -33,9 +33,9 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
     async variant => {
       await openRepository(layout, { openMode: 'create-if-absent' });
       if (variant === 'missing-marker') {
-        git(layout.repositoryDir, 'config', '--local', '--unset', 'chestnut.versionstore');
+        gitNoFsync(layout.repositoryDir, 'config', '--local', '--unset', 'chestnut.versionstore');
       } else {
-        git(layout.repositoryDir, 'config', '--local', 'chestnut.versionstore', 'other');
+        gitNoFsync(layout.repositoryDir, 'config', '--local', 'chestnut.versionstore', 'other');
       }
       const before = treeFact(layout.repositoryDir);
       const trace = traceGit();
@@ -69,7 +69,7 @@ describe('suite ADMISSION: production descriptor and legacy-marker rules', () =>
     async (_name, extra, accepted) => {
       await openRepository(layout, { openMode: 'create-if-absent' });
       fsSync.rmSync(path.join(layout.repositoryDir, DESCRIPTOR));
-      git(layout.repositoryDir, 'config', '--local', '--unset-all', 'chestnut.versionstore');
+      gitNoFsync(layout.repositoryDir, 'config', '--local', '--unset-all', 'chestnut.versionstore');
       fsSync.appendFileSync(path.join(layout.repositoryDir, '.git', 'config'), `\n${extra}`);
       const before = treeFact(layout.repositoryDir);
       const trace = traceGit();

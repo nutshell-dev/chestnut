@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 /** Minimal real format-1 repository used only by legacy history tests. */
 export function seedLegacyHistoryRepository(repositoryDir: string, metadata: string | undefined) {
   fs.mkdirSync(repositoryDir, { recursive: true });
-  const git = (args: string[], input?: string): string => execFileSync('git', args, {
+  const git = (args: string[], input?: string): string => execFileSync('git', ['-c', 'core.fsync=none', ...args], {
     cwd: repositoryDir,
     input,
     encoding: 'utf8',

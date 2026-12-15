@@ -16,7 +16,7 @@ import {
   injectGitFault,
   makeSignalFailure,
 } from './helpers/fault-injection.js';
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 import {
   createRepositoryFixture,
   treeFact,
@@ -198,7 +198,7 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
           receiptAttempts++;
           const successor = successors[guardChanges];
           if (successor !== undefined) {
-            git(f.repositoryDir, 'update-ref', PUBLISHED, successor, publishedGuard.expected);
+            gitNoFsync(f.repositoryDir, 'update-ref', PUBLISHED, successor, publishedGuard.expected);
             currentGeneration = successor;
             guardChanges++;
           }
@@ -306,11 +306,11 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       expect(treeFact(f.repositoryDir)).toBe(before);
       expect(await f.store.readPublished()).toBe(base);
 
-      const sameTreeCandidate = git(
+      const sameTreeCandidate = gitNoFsync(
         f.repositoryDir, 'commit-tree', git(f.repositoryDir, 'rev-parse', `${base}^{tree}`),
         '-p', base, '-m', 'root noChange with a distinct commit',
       ) as VersionId;
-      git(f.repositoryDir, 'update-ref', 'refs/version/candidates/root-nochange-same-tree', sameTreeCandidate);
+      gitNoFsync(f.repositoryDir, 'update-ref', 'refs/version/candidates/root-nochange-same-tree', sameTreeCandidate);
       await expect(f.store.publishRoot(input('root-nochange-same-tree-publish', sameTreeCandidate, base)))
         .resolves.toEqual({ kind: 'published', version: base });
       expect(await f.store.readPublished()).toBe(base);

@@ -5,7 +5,7 @@ import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
 import { createRepositoryFixture, treeFact } from './helpers/repository-fixture.js';
-import { GIT_ENV, git } from './helpers/git-trace.js';
+import { GIT_ENV, git, gitNoFsync } from './helpers/git-trace.js';
 
 const REAL_EXEC = realExec;
 
@@ -52,8 +52,8 @@ function corruptOperation(repositoryDir: string, operationId: string): string {
   const previous = git(repositoryDir, 'rev-parse', ref);
   const blob = gitInput(repositoryDir, '{broken-json', 'hash-object', '-w', '--stdin');
   const tree = gitInput(repositoryDir, `100644 blob ${blob}\trecord.json\n`, 'mktree');
-  const damaged = git(repositoryDir, 'commit-tree', tree, '-p', previous, '-m', 'test-only corruption');
-  git(repositoryDir, 'update-ref', ref, damaged, previous);
+  const damaged = gitNoFsync(repositoryDir, 'commit-tree', tree, '-p', previous, '-m', 'test-only corruption');
+  gitNoFsync(repositoryDir, 'update-ref', ref, damaged, previous);
   return damaged;
 }
 
@@ -135,7 +135,7 @@ describe('Phase2333 A2 WORKSPACE-SCOPE', () => {
     });
 
     const locator = workspaceLocator(workspace.id);
-    git(fixture.repositoryDir, 'update-ref', '-d', locator);
+    gitNoFsync(fixture.repositoryDir, 'update-ref', '-d', locator);
     await expect(reader.inspectOperation(operationId)).rejects.toMatchObject({
       kind: 'observation_failed', context: { operationId },
     });

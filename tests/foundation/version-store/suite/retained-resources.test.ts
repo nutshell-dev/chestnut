@@ -11,7 +11,7 @@ import {
   publishFiles,
   writeFiles,
 } from './helpers/workspace-fixture.js';
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 import { readOperationFact } from '../operation-test-helper.js';
 
 const REAL_EXEC = realExec;
@@ -85,7 +85,7 @@ describe('Phase2333 A4 RETAINED-RESOURCES', { timeout: VERSION_SUITE_LONG_RUNNER
       kind: 'publish', data: { status: 'completed', result: conflict },
     });
 
-    git(repositoryDir, 'gc', '--prune=now');
+    gitNoFsync(repositoryDir, 'gc', '--prune=now');
     expect(git(repositoryDir, 'show', `${loser.candidate}:skills/a/SKILL.md`)).toBe('loser retained');
     expect(git(repositoryDir, 'cat-file', '-t', loser.candidate)).toBe('commit');
     expect(git(repositoryDir, 'cat-file', '-t', base)).toBe('commit');

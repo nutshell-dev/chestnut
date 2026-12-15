@@ -9,8 +9,9 @@ import {
 } from '../../../../../src/foundation/version-store/index.js';
 import { convertOperationsToLegacyFixture } from '../../operation-test-helper.js';
 import { makeAudit } from '../../../../helpers/audit.js';
-import { git } from './git-trace.js';
+import { deleteRefsBatch } from './git-trace.js';
 import {
+  cloneEmptyTemplateRepository,
   createRepositoryLayout,
   openRepository,
   type RepositoryLayout,
@@ -37,15 +38,14 @@ function forceFormat2(repositoryDir: string): void {
   const descriptorPath = path.join(repositoryDir, '.version-store-repository.json');
   const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
   fsSync.writeFileSync(descriptorPath, JSON.stringify({ ...descriptor, state: 'ready', storageFormat: 2 }));
-  const locators = git(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/workspace-records/')
-    .split('\n').filter(Boolean);
-  for (const ref of locators) git(repositoryDir, 'update-ref', '-d', ref);
+  deleteRefsBatch(repositoryDir, 'refs/version/workspace-records/');
 }
 
 /** Build genuine modern facts, then downgrade only the on-disk fixture format. */
 export async function createArchiveFixture(format: ArchiveStorageFormat): Promise<ArchiveFixture> {
   const layout = await createRepositoryLayout(`version-archive-f${format}-`);
-  const { store } = await openRepository(layout, { openMode: 'create-if-absent' });
+  await cloneEmptyTemplateRepository(layout.repositoryDir);
+  const { store } = await openRepository(layout, { openMode: 'existing' });
   const base = await store.readPublished();
   const operationIds = {
     begin: `archive-f${format}-begin`,

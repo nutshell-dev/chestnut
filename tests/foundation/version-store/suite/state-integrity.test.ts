@@ -14,7 +14,7 @@ import {
 } from './helpers/repository-fixture.js';
 import { VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
-import { git, GIT_ENV } from './helpers/git-trace.js';
+import { git, gitNoFsync, GIT_ENV } from './helpers/git-trace.js';
 import { readOperationFact, replaceOperationFact } from '../operation-test-helper.js';
 
 // T-layer gap registered in G0: tsc has no negative gate for illegal save stages/field
@@ -30,8 +30,8 @@ function gitInput(repositoryDir: string, input: string, ...args: string[]): stri
 function replaceRecordJson(repositoryDir: string, operationId: string, revision: string, json: string): string {
   const blob = gitInput(repositoryDir, json, 'hash-object', '-w', '--stdin');
   const tree = gitInput(repositoryDir, `100644 blob ${blob}\trecord.json\n`, 'mktree');
-  const commit = git(repositoryDir, 'commit-tree', tree, '-m', 'untrusted operation record fixture');
-  git(repositoryDir, 'update-ref', operationRef(operationId), commit, revision);
+  const commit = gitNoFsync(repositoryDir, 'commit-tree', tree, '-m', 'untrusted operation record fixture');
+  gitNoFsync(repositoryDir, 'update-ref', operationRef(operationId), commit, revision);
   return commit;
 }
 
@@ -113,9 +113,9 @@ describe('Phase2333 A4 STATE-INTEGRITY', { timeout: VERSION_SUITE_LONG_RUNNER_TI
     });
 
     const tree = git(repositoryDir, 'rev-parse', `${result.version}^{tree}`);
-    const second = git(repositoryDir, 'commit-tree', tree, '-p', result.version,
+    const second = gitNoFsync(repositoryDir, 'commit-tree', tree, '-p', result.version,
       '-m', 'second applied attempt fixture') as VersionId;
-    git(repositoryDir, 'update-ref', 'refs/version/published', second);
+    gitNoFsync(repositoryDir, 'update-ref', 'refs/version/published', second);
     const head = await readOperationFact(repositoryDir, operationId);
     const record = completedPublishRecord(head.record);
     const corrupt = await replaceOperationFact(repositoryDir, head, {
@@ -150,8 +150,8 @@ describe('Phase2333 A4 STATE-INTEGRITY', { timeout: VERSION_SUITE_LONG_RUNNER_TI
     await expect(store.inspectOperation(operationId)).resolves.toMatchObject({ status: 'completed', result });
 
     const tree = git(repositoryDir, 'rev-parse', `${base}^{tree}`);
-    const otherParent = git(repositoryDir, 'commit-tree', tree, '-p', base, '-m', 'other parent');
-    const multiple = git(repositoryDir, 'commit-tree', tree, '-p', base, '-p', otherParent,
+    const otherParent = gitNoFsync(repositoryDir, 'commit-tree', tree, '-p', base, '-m', 'other parent');
+    const multiple = gitNoFsync(repositoryDir, 'commit-tree', tree, '-p', base, '-p', otherParent,
       '-m', 'multiple parents');
     const head = await readOperationFact(repositoryDir, operationId);
     const record = completedPublishRecord(head.record);

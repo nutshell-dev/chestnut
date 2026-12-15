@@ -10,7 +10,7 @@ import {
   publishFiles,
   writeFiles,
 } from './helpers/workspace-fixture.js';
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 
 describe('VERSION-CATALOG', () => {
   let fixture: RepositoryFixture;
@@ -55,10 +55,10 @@ describe('VERSION-CATALOG', () => {
         'root.txt': 'not a prefix\n',
       });
       const linked = path.join(root, 'linked');
-      git(root, 'init', '-q', 'linked');
-      git(linked, 'config', 'user.name', 'catalog fixture');
-      git(linked, 'config', 'user.email', 'catalog@example.invalid');
-      git(linked, 'commit', '--allow-empty', '-qm', 'top-level gitlink');
+      gitNoFsync(root, 'init', '-q', 'linked');
+      gitNoFsync(linked, 'config', 'user.name', 'catalog fixture');
+      gitNoFsync(linked, 'config', 'user.email', 'catalog@example.invalid');
+      gitNoFsync(linked, 'commit', '--allow-empty', '-qm', 'top-level gitlink');
     });
 
     const topLevel = git(fixture.repositoryDir, 'ls-tree', candidate);
