@@ -1,6 +1,6 @@
 /** Phase 2340 Step D：创建式安装的 CLI 参数、目标选择与输出契约。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { skillInstallClawCommand, skillInstallUserCommand } from '../../src/cli/commands/skill.js';
@@ -17,13 +17,10 @@ import { userCliEnv } from '../helpers/user-cli-env.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const skillMd = (name: string, desc: string, body: string): string =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
 
-describe.skipIf(!gitAvailable)('skill install create-only CLI scope', () => {
+describe('skill install create-only CLI scope', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let logSpy: ReturnType<typeof vi.spyOn>;
@@ -134,15 +131,16 @@ describe.skipIf(!gitAvailable)('skill install create-only CLI scope', () => {
         child.on('error', reject);
         child.on('close', code => resolve({ stdout, stderr, exitCode: code }));
       });
+    const mutuallyExclusive = await runCli(['skill', 'install', src, '--skill', 'myskill']);
+    expect(mutuallyExclusive.exitCode).not.toBe(0);
+    expect(mutuallyExclusive.stderr).toContain('mutually exclusive');
     for (const args of [
-      ['skill', 'install', src, '--skill', 'myskill'],
       ['skill', 'install', src, '--claw', 'bob'],
       ['skill', 'install', '--claw', 'bob'],
       ['skill', 'install'],
     ]) {
       expect((await runCli(args)).exitCode).not.toBe(0);
     }
-    expect((await runCli(['skill', 'install', src, '--skill', 'myskill'])).stderr).toContain('mutually exclusive');
     expect(fs.existsSync(motionSkillDir())).toBe(false);
     expect(fs.existsSync(workspaceSkillDir())).toBe(false);
     await expect(makePool().list()).resolves.toEqual([]);

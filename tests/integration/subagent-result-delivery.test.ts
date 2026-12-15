@@ -62,7 +62,7 @@ afterEach(async () => {
 }, D_RUNNER_TIMEOUT_MS);
 
 async function createFixture(): Promise<InheritedAccessFixture> {
-  const fixture = await InheritedAccessFixture.create();
+  const fixture = await InheritedAccessFixture.create({ ordinary: false });
   fixtures.push(fixture);
   return fixture;
 }
@@ -114,7 +114,6 @@ function expectedFailure(report: string, header: string): string {
 describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', () => {
   it('D01: a real summoned done refusal reaches postinput/envelope/result.txt/inbox verbatim', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d01');
     const motion = await fixture.root('motion');
     const childTag = 'd01-refusal-child';
     const report = 'Permission denied.\nNo files changed.';
@@ -169,7 +168,6 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
 
   it('D02: a long report survives the summary window in envelope/result.txt/inbox.result', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d02');
     const motion = await fixture.root('motion');
     const childTag = 'd02-long-child';
     const report = '多行报告\n'.repeat(200) + 'END-2289';
@@ -197,7 +195,6 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
 
   it('D03: async spawn text and async shadow done are delivered without a Summon wrapper', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d03');
     const motion = await fixture.root('motion');
 
     const spawnTag = 'd03-spawn-child';
@@ -290,7 +287,6 @@ function recoveryProcessor(fs: NodeFileSystem) {
 describe('Phase 2289 Step D: empty result and disk-state recovery slices', () => {
   it('D04: empty public text without a capture reaches real ATS/inbox; Summon emits only the fixed header', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d04');
     const motion = await fixture.root('motion');
 
     // fixedText('') does not invoke done. This chain proves the public empty
@@ -363,7 +359,6 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
 
   it('D05: input-only recovery replays the real processor once, then a sent terminal state never re-runs it', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d05');
     const motion = await fixture.root('motion');
     const report = 'recovery report D05\nsecond line';
     const source = await runRefusalChain(fixture, motion, 'd05-real-child', report);
@@ -405,7 +400,6 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
 
   it('D06: a committed envelope without a marker resends byte-identically and never invokes the processor', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d06');
     const motion = await fixture.root('motion');
     const report = 'recovery report D06';
     const source = await runRefusalChain(fixture, motion, 'd06-real-child', report);
@@ -454,7 +448,6 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
 
   it('D07: an old envelope is replayed byte-identically; input-only uses the current C rule and never reads raw capture', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2289-d07');
     const motion = await fixture.root('motion');
     const report = 'old raw reason must not be guessed into an envelope';
     const source = await runRefusalChain(fixture, motion, 'd07-real-child', report);
@@ -600,7 +593,6 @@ async function drainRealInbox(root: string, auditWriter: RootHandle['instances']
 for (const kind of STEP_E_RECEIPT_KINDS) {
   it(`P2292-I ${kind}: real input write is non-durable, next-FS file sync fails, third FS processes once`, async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence(`phase2292-I-${kind}`);
     const motion = await fixture.root('motion');
     const report = `phase2292 I ${kind} report\nEND-I-${kind}`;
     const source = await runRefusalChain(fixture, motion, `p2292-i-${kind}-child`, report);
@@ -659,7 +651,6 @@ for (const kind of STEP_E_RECEIPT_KINDS) {
 
   it(`P2292-E ${kind}: real envelope write is non-durable, next-FS parent sync fails, third FS reuses bytes`, async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence(`phase2292-E-${kind}`);
     const motion = await fixture.root('motion');
     const report = `phase2292 E ${kind} report`;
     const source = await runRefusalChain(fixture, motion, `p2292-e-${kind}-child`, report);
@@ -722,7 +713,6 @@ for (const kind of STEP_E_RECEIPT_KINDS) {
 
   it(`P2292-M ${kind}: real inbox succeeds, real marker write is non-durable, next-FS marker sync fails, third FS only settles`, async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence(`phase2292-M-${kind}`);
     const motion = await fixture.root('motion');
     const report = `phase2292 M ${kind} report`;
     const source = await runRefusalChain(fixture, motion, `p2292-m-${kind}-child`, report);

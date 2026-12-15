@@ -8,7 +8,6 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { dispatchSkillListCommand } from '../../src/cli/commands/dispatch-skill-list.js';
@@ -20,14 +19,10 @@ import { createSkillPool } from '../../src/foundation/skill-system/skill-pool.js
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
-
 const SKILL_MD = (name: string, desc: string, body: string) =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
 
-describe.skipIf(!gitAvailable)('dispatch-skill list（phase 1929 Step C）', () => {
+describe('dispatch-skill list（phase 1929 Step C）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let stdoutSpy: ReturnType<typeof vi.spyOn>;

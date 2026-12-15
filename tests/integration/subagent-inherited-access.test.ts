@@ -249,7 +249,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
   it.each(accessVariants)('V02 %s: ordinary alpha child really reaches beta and is denied Motion', async variant => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2286-g');
     const motion = await fixture.root('motion');
     const alpha = await fixture.root('alpha');
     const betaNeedle = 'phase2286-beta-target-needle';
@@ -351,7 +350,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
   it('V03/V16: Motion and ordinary shadow → synchronous spawn preserve two actor levels and reject shadow recursion', async () => {
     const fixture = await createFixture();
-    fixture.retainEvidence('phase2286-g');
     const betaNeedle = 'phase2286-nested-beta-needle';
     const alphaNeedle = 'phase2286-nested-alpha-needle';
     writeFileSync(path.join(fixture.chestnutRoot, 'claws', 'beta', 'clawspace', 'needle.txt'), betaNeedle);
@@ -907,7 +905,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
   }, INHERITED_ACCESS_RUNNER_TIMEOUT_MS);
   it('V21/E: accepted SubAgent M02 reaches sync Spawn runner and compatibility content verbatim', async () => {
     const fixture = await createFixture({ motion: false });
-    fixture.retainEvidence('phase2286-e');
     const alpha = await fixture.root('alpha');
     const tag = 'v21-spawn-context-m02';
     const mismatched = decodeAgentAccessBinding({ ...alpha.access, scope: 'c'.repeat(64) });
@@ -985,7 +982,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
   it('V22/E: an existing real-resume M03 ref is delivered verbatim by sync Spawn', async () => {
     const fixture = await createFixture({ motion: false });
-    fixture.retainEvidence('phase2286-e');
     const alpha = await fixture.root('alpha');
     const tag = 'v22-spawn-context-m03';
     const legacy = prepareLegacySubagentInput({
@@ -1039,7 +1035,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
   it('V23/F: accepted SubAgent M02 reaches sync Shadow runner and compatibility content verbatim', async () => {
     const fixture = await createFixture({ motion: false });
-    fixture.retainEvidence('phase2286-f');
     const alpha = await fixture.root('alpha');
     const tag = 'v23-shadow-context-m02';
     const mismatched = decodeAgentAccessBinding({ ...alpha.access, scope: 'c'.repeat(64) });
@@ -1108,7 +1103,6 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
 
   it('V24/F: an existing real-resume M03 ref is delivered verbatim by sync Shadow', async () => {
     const fixture = await createFixture({ motion: false });
-    fixture.retainEvidence('phase2286-f');
     const alpha = await fixture.root('alpha');
     const tag = 'v24-shadow-context-m03';
     const legacy = prepareLegacySubagentInput({

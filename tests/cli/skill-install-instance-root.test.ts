@@ -1,6 +1,6 @@
 /** Phase 2340 Step D：创建式安装仍只在实例内写入，不触碰实例父目录 skills。 */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execSync, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
@@ -11,14 +11,11 @@ import { userCliEnv } from '../helpers/user-cli-env.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const INSTANCE_ROOT_RUNNER_TIMEOUT_MS = 120_000;
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 const SKILL_MD = (name: string, desc: string, body: string): string =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
 
-describe.skipIf(!gitAvailable)('skill install create-only instance root', () => {
+describe('skill install create-only instance root', () => {
   let tmpDir: string;
   const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const parentSkillsDir = () => path.join(tmpDir, 'skills');

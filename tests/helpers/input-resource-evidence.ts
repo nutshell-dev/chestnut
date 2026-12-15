@@ -44,19 +44,13 @@ function filesUnder(root: string): EvidenceFile[] {
   return files.sort((left, right) => left.relativePath.localeCompare(right.relativePath));
 }
 
-/** Run a synthetic disk case and deliver a verified copy even when its assertion fails. */
+/** Run a synthetic disk case; retain a verified copy on failure or explicit export. */
 export async function withInputResourceEvidence<T>(
   options: EvidenceCase,
   body: (dir: string) => Promise<T>,
-): Promise<{ value?: T; manifestPath: string; directory: string }> {
+): Promise<{ value?: T; manifestPath?: string; directory?: string }> {
   const { dir, retention } = createScopedTempDirSync(`phase2326-${options.id.toLowerCase()}-`);
-  const artifactRoot = process.env.CHESTNUT_TEST_PHASE2326_ARTIFACT_DIR
-    ?? path.join(getRunRoot() as string, 'phase2326-evidence');
   const commandId = process.env.CHESTNUT_TEST_PHASE2326_COMMAND_ID ?? 'direct';
-  const target = path.join(
-    artifactRoot, options.id,
-    `${commandId}-${options.caseName.replace(/[^A-Za-z0-9_.-]/gu, '-')}-${randomUUID()}`,
-  );
   let value: T | undefined;
   let result = 'passed';
   let actual: unknown;
@@ -69,6 +63,18 @@ export async function withInputResourceEvidence<T>(
     actual = { error: error instanceof Error ? `${error.name}: ${error.message}` : String(error) };
     failure = error;
   }
+
+  const explicitArtifactRoot = process.env.CHESTNUT_TEST_PHASE2326_ARTIFACT_DIR;
+  if (failure === undefined && !explicitArtifactRoot) {
+    retention.complete();
+    await cleanupTempDir(dir);
+    return { value };
+  }
+  const artifactRoot = explicitArtifactRoot ?? path.join(getRunRoot() as string, 'phase2326-evidence');
+  const target = path.join(
+    artifactRoot, options.id,
+    `${commandId}-${options.caseName.replace(/[^A-Za-z0-9_.-]/gu, '-')}-${randomUUID()}`,
+  );
 
   try {
     mkdirSync(target, { recursive: true });

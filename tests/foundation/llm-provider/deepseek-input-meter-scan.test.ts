@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import tokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/deepseek-v41.tokenizer.json' with { type: 'json' };
@@ -15,8 +14,21 @@ const controlList = [...controls];
 const TEXT_CHUNK_CODE_POINTS = 25_000;
 type TokenizerInstance = InstanceType<typeof Tokenizer>;
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 function textChunkCount(text: string): number {
-  return Math.ceil([...text].length / TEXT_CHUNK_CODE_POINTS);
+  return Math.ceil(countCodePoints(text) / TEXT_CHUNK_CODE_POINTS);
 }
 
 function makeUniqueChunkText(codePointCount: number, fill: string): string {
@@ -77,11 +89,6 @@ function measureWithScanCount(
 
 function measureTextWithScanCount(meter: ModelInputMeter, text: string) {
   return measureWithScanCount(meter, textInput(text), text);
-}
-
-function median(samples: number[]): number {
-  const sorted = [...samples].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
 describe('DeepSeek successful text cache scan lifecycle', () => {
@@ -272,7 +279,7 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(2 * chunkCount);
   });
 
-  it('records chunked cold and warm scan and encode costs', () => {
+  it('verifies chunked cold and warm control scans across ascii, cjk and angle corpora', () => {
     const corpusDefinitions = [
       ['ascii-small', 'ordinary context ', 4_096],
       ['ascii-long', 'ordinary context ', 1_048_576],
@@ -282,57 +289,25 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
       ['angle-long', '<ordinary> context ', 1_048_576],
     ] as const;
     const rows: Array<Record<string, unknown>> = [];
-    try {
-      for (const [label, unit, utf16Units] of corpusDefinitions) {
-        const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
-        const chunkCount = textChunkCount(text);
-        const operations = makeFixture();
-        const coldOperations = measureTextWithScanCount(operations.meter, text);
-        const encodeAfterCold = operations.encode.mock.calls.length;
-        const warmOperations = measureTextWithScanCount(operations.meter, text);
+    for (const [label, unit, utf16Units] of corpusDefinitions) {
+      const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
+      const chunkCount = textChunkCount(text);
+      const operations = makeFixture();
+      const coldOperations = measureTextWithScanCount(operations.meter, text);
+      const encodeAfterCold = operations.encode.mock.calls.length;
+      const warmOperations = measureTextWithScanCount(operations.meter, text);
 
-        const timing = makeFixture();
-        const coldStart = performance.now();
-        const coldMeasurement = timing.meter.measure(textInput(text));
-        const coldMs = performance.now() - coldStart;
-        timing.meter.measure(textInput(text));
-        timing.meter.measure(textInput(text));
-        const warmSamplesMs: number[] = [];
-        let warmMeasurement: InputMeasurement | undefined;
-        for (let sample = 0; sample < 7; sample += 1) {
-          const start = performance.now();
-          warmMeasurement = timing.meter.measure(textInput(text));
-          warmSamplesMs.push(performance.now() - start);
-        }
-        rows.push({
-          label,
-          utf16Units: text.length,
-          utf8Bytes: Buffer.byteLength(text, 'utf8'),
-          chunkCount,
-          expectedScans: chunkCount * controls.size,
-          coldScans: coldOperations.scans,
-          warmScans: warmOperations.scans,
-          coldEncodeCalls: encodeAfterCold,
-          warmEncodeCalls: operations.encode.mock.calls.length - encodeAfterCold,
-          coldMs,
-          warmSamplesMs,
-          warmMedianMs: median(warmSamplesMs),
-          measurementsEqual: coldMeasurement === warmMeasurement
-            || JSON.stringify(coldMeasurement) === JSON.stringify(warmMeasurement),
-          operationMeasurementsEqual: JSON.stringify(coldOperations.measurement)
-            === JSON.stringify(warmOperations.measurement),
-        });
-      }
-    } finally {
-      console.log(JSON.stringify({
-        scope: 'Real DeepSeek meter with fixed fake encoder; timing has no includes spy. Cold scans every 25,000-code-point chunk and encodes cache misses; warm samples rescan controls while reusing chunk counts.',
-        node: process.version,
-        platform: process.platform,
-        arch: process.arch,
-        cpu: os.cpus()[0]?.model ?? 'unknown',
-        addedTokens: controls.size,
-        rows,
-      }));
+      rows.push({
+        label,
+        chunkCount,
+        expectedScans: chunkCount * controls.size,
+        coldScans: coldOperations.scans,
+        warmScans: warmOperations.scans,
+        coldEncodeCalls: encodeAfterCold,
+        warmEncodeCalls: operations.encode.mock.calls.length - encodeAfterCold,
+        operationMeasurementsEqual: JSON.stringify(coldOperations.measurement)
+          === JSON.stringify(warmOperations.measurement),
+      });
     }
 
     for (const row of rows) {
@@ -342,7 +317,6 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
       expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
       expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(row.chunkCount as number);
       expect(row.warmEncodeCalls, String(row.label)).toBe(0);
-      expect(row.measurementsEqual, String(row.label)).toBe(true);
       expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
     }
     expect(rows).toHaveLength(corpusDefinitions.length);
