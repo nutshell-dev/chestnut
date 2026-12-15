@@ -15,11 +15,12 @@ import { durableProviderCandidate, legacyProviderFactory } from './provider-test
  *
  * 风格：不用 vi.mock，走 providerFactory DI seam（同 in-process-sharing.test.ts）；
  * 定时器用 vi.useFakeTimers + advanceTimersByTimeAsync（async timer 惯例）。
+ * durable 用例仅验证进程内调度，使用免刷盘文件系统，不验证磁盘耐久。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import type {
@@ -113,12 +114,17 @@ function createOwner(
   return { owner, emitted };
 }
 
-async function createDurableOwner(adapterOrAdapters: ProviderAdapter | ProviderAdapter[]) {
-  const dir = await createTrackedTempDir('probe-scheduler-durable-');
-  return createOwner(adapterOrAdapters, {
-    mode: 'durable',
-    fs: new NodeFileSystem({ baseDir: dir }),
-  });
+const durableDirs: string[] = [];
+
+function durableFs() {
+  // 同步创建：不在 fake timers 下跑真实异步目录创建。
+  const dir = createTrackedTempDirSync('probe-scheduler-durable-');
+  durableDirs.push(dir);
+  return createNoFsyncFileSystem(dir);
+}
+
+function createDurableOwner(adapterOrAdapters: ProviderAdapter | ProviderAdapter[]) {
+  return createOwner(adapterOrAdapters, { mode: 'durable', fs: durableFs() });
 }
 
 /** 触发 0ms 定时器并冲刷 microtask 队列（probe 异步 continuation 落点）。 */
@@ -132,6 +138,7 @@ beforeEach(() => {
 
 afterEach(() => {
   vi.useRealTimers();
+  for (const dir of durableDirs.splice(0)) cleanupTempDirSync(dir);
 });
 
 describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
@@ -146,21 +153,13 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
 
   it('durable 构造后保留初始自主 probe', async () => {
     const mock = createControllableAdapter('primary', 'ok');
-    const dir = await createTrackedTempDir('probe-scheduler-durable-');
-    try {
-      const { owner } = createOwner(mock.adapter, {
-        mode: 'durable',
-        fs: new NodeFileSystem({ baseDir: dir }),
-      });
+    const { owner } = createOwner(mock.adapter, { mode: 'durable', fs: durableFs() });
 
-      await vi.advanceTimersByTimeAsync(LLM_PROVIDER_SELECTION_TTL_MS - 1);
-      expect(mock.calls()).toBe(0);
-      await vi.advanceTimersByTimeAsync(1);
-      expect(mock.calls()).toBe(1);
-      await owner.close();
-    } finally {
-      await cleanupTempDir(dir);
-    }
+    await vi.advanceTimersByTimeAsync(LLM_PROVIDER_SELECTION_TTL_MS - 1);
+    expect(mock.calls()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mock.calls()).toBe(1);
+    await owner.close();
   });
 
   it('时间下界：到点前不触发，到点恰触发一次 probe', async () => {
@@ -219,7 +218,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
 
   it('失败退避：持续失败 → durable probe 失败后按统一 retryAt 自动安排下一次', async () => {
     const mock = createControllableAdapter('primary', 'fail');
-    const { owner } = await createDurableOwner(mock.adapter);
+    const { owner } = createDurableOwner(mock.adapter);
 
     owner.scheduleProbe(Date.now());
     await flush();
@@ -239,7 +238,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
 
   it('失败退避（Retry-After）：durable typed Retry-After 直接决定统一 retryAt', async () => {
     const mock = createControllableAdapter('primary', 'rate_limit');  // Retry-After = 2s < RESET_MS
-    const { owner } = await createDurableOwner(mock.adapter);
+    const { owner } = createDurableOwner(mock.adapter);
 
     owner.scheduleProbe(Date.now());
     await flush();
@@ -254,7 +253,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
 
   it('成功唤醒：durable 失败一次后恢复 → probe 成功 → subscribeReady listener 恰一次', async () => {
     const mock = createControllableAdapter('primary', 'fail');
-    const { owner } = await createDurableOwner(mock.adapter);
+    const { owner } = createDurableOwner(mock.adapter);
     const listener = vi.fn();
     owner.subscribeReady(listener);
 
@@ -282,7 +281,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
 
   it('durable ready 后也按统一 TTL 持续自主 probe', async () => {
     const mock = createControllableAdapter('primary', 'ok');
-    const { owner } = await createDurableOwner(mock.adapter);
+    const { owner } = createDurableOwner(mock.adapter);
     owner.scheduleProbe(Date.now());
     await flush();
     expect(mock.calls()).toBe(1);
