@@ -161,6 +161,8 @@ export async function waitForCompleteFile(
 
   return new Promise<string>((resolve, reject) => {
     let settleRequested = false;
+    let settledOutcome: WaitOutcome<string> | undefined;
+    let inflight: Promise<void> | undefined;
     let watcher: Watcher | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pollInterval: ReturnType<typeof setInterval> | undefined;
@@ -173,18 +175,33 @@ export async function waitForCompleteFile(
     const onSettle = (outcome: WaitOutcome<string>): void => {
       if (settleRequested) return;
       settleRequested = true;
+      settledOutcome = outcome;
       stopTimers();
-      void finalizePollingOutcome(outcome, watcher, resolve, reject);
+      const drain = inflight ?? Promise.resolve();
+      void drain.then(() => finalizePollingOutcome(settledOutcome!, watcher, resolve, reject));
     };
 
-    const tryRead = async (): Promise<void> => {
-      if (settleRequested) return;
-      try {
-        const content = await readFile(filePath, 'utf-8');
-        if (regex.test(content)) onSettle({ kind: 'success', value: content });
-      } catch (e) {
-        if (!isMissing(e)) onSettle({ kind: 'failure', error: e });
+    const onReadError = (error: unknown): void => {
+      if (isMissing(error)) return;
+      if (!settleRequested) {
+        onSettle({ kind: 'failure', error });
+      } else if (settledOutcome?.kind === 'failure') {
+        settledOutcome.error = combineErrors([settledOutcome.error, error]);
       }
+    };
+
+    const tryRead = (): void => {
+      if (settleRequested || inflight) return;
+      inflight = (async () => {
+        try {
+          const content = await readFile(filePath, 'utf-8');
+          if (regex.test(content)) onSettle({ kind: 'success', value: content });
+        } catch (e) {
+          onReadError(e);
+        } finally {
+          inflight = undefined;
+        }
+      })();
     };
 
     timer = setTimeout(
@@ -201,19 +218,17 @@ export async function waitForCompleteFile(
         watcher = opts.watcherFactory(
           filePath,
           (event) => {
-            if (event.type === 'add' || event.type === 'change') void tryRead();
+            if (event.type === 'add' || event.type === 'change') tryRead();
           },
           { persistent: false, stability: 'immediate' },
         );
       } catch (error) {
-        settleRequested = true;
-        stopTimers();
-        reject(error);
+        onSettle({ kind: 'failure', error });
         return;
       }
     }
 
-    pollInterval = setInterval(() => { void tryRead(); }, pollMs);
+    pollInterval = setInterval(tryRead, pollMs);
   });
 }
 
@@ -429,6 +444,8 @@ export async function waitForAnyFile(
 
   return new Promise<string>((resolve, reject) => {
     let settleRequested = false;
+    let settledOutcome: WaitOutcome<string> | undefined;
+    let inflight: Promise<void> | undefined;
     let watcher: Watcher | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let pollInterval: ReturnType<typeof setInterval> | undefined;
@@ -441,19 +458,34 @@ export async function waitForAnyFile(
     const onSettle = (outcome: WaitOutcome<string>): void => {
       if (settleRequested) return;
       settleRequested = true;
+      settledOutcome = outcome;
       stopTimers();
-      void finalizePollingOutcome(outcome, watcher, resolve, reject);
+      const drain = inflight ?? Promise.resolve();
+      void drain.then(() => finalizePollingOutcome(settledOutcome!, watcher, resolve, reject));
     };
 
-    const tryCheck = async (): Promise<void> => {
-      if (settleRequested) return;
-      try {
-        const files = await readdir(dir);
-        const match = files.find(predicate);
-        if (match !== undefined) onSettle({ kind: 'success', value: match });
-      } catch (e) {
-        if (!isMissing(e)) onSettle({ kind: 'failure', error: e });
+    const onReadError = (error: unknown): void => {
+      if (isMissing(error)) return;
+      if (!settleRequested) {
+        onSettle({ kind: 'failure', error });
+      } else if (settledOutcome?.kind === 'failure') {
+        settledOutcome.error = combineErrors([settledOutcome.error, error]);
       }
+    };
+
+    const tryCheck = (): void => {
+      if (settleRequested || inflight) return;
+      inflight = (async () => {
+        try {
+          const files = await readdir(dir);
+          const match = files.find(predicate);
+          if (match !== undefined) onSettle({ kind: 'success', value: match });
+        } catch (e) {
+          onReadError(e);
+        } finally {
+          inflight = undefined;
+        }
+      })();
     };
 
     timer = setTimeout(
@@ -472,19 +504,17 @@ export async function waitForAnyFile(
           (event) => {
             if (event.type === 'add' || event.type === 'change') {
               const filename = path.basename(event.path);
-              if (predicate(filename)) void tryCheck();
+              if (predicate(filename)) tryCheck();
             }
           },
           { persistent: false, stability: 'immediate', recursive: false },
         );
       } catch (error) {
-        settleRequested = true;
-        stopTimers();
-        reject(error);
+        onSettle({ kind: 'failure', error });
         return;
       }
     }
 
-    pollInterval = setInterval(() => { void tryCheck(); }, pollMs);
+    pollInterval = setInterval(tryCheck, pollMs);
   });
 }

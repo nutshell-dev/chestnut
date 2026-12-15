@@ -140,6 +140,12 @@ function expectFailure(outcome: TrackedOutcome<string>): unknown {
   return outcome.error;
 }
 
+function createGate(): { promise: Promise<void>; release(): void } {
+  let release!: () => void;
+  const promise = new Promise<void>((resolve) => { release = resolve; });
+  return { promise, release };
+}
+
 
 describe('polling watcher close barrier and error fidelity', () => {
   let tempDir: string;
@@ -499,5 +505,134 @@ describe('polling watcher close barrier and error fidelity', () => {
         vi.useRealTimers();
       }
     });
+
+    it(`C08 ${kind}: overlapping events and polls keep reads single-flight`, async () => {
+      vi.useFakeTimers();
+      const harness = createPollingWatchHarness();
+      const tracked = trackSettlement(startPollingWait(kind, tempDir, harness.factory));
+      const readStarted = createGate();
+      const readReleased = createGate();
+      let activeReads = 0;
+      let maxActiveReads = 0;
+
+      try {
+        await harness.created;
+        const awaitReadRelease = async () => {
+          activeReads++;
+          maxActiveReads = Math.max(maxActiveReads, activeReads);
+          readStarted.release();
+          try {
+            await readReleased.promise;
+          } finally {
+            activeReads--;
+          }
+        };
+        if (kind === 'CompleteFile') {
+          vi.mocked(readFile).mockImplementation(async () => {
+            await awaitReadRelease();
+            return 'complete';
+          });
+        } else {
+          vi.mocked(readdir).mockImplementation(async () => {
+            await awaitReadRelease();
+            return ['match.txt'];
+          });
+        }
+        const ioMock = kind === 'CompleteFile' ? vi.mocked(readFile) : vi.mocked(readdir);
+
+        harness.emit(matchingEvent(kind, tempDir));
+        await readStarted.promise;
+        const callCountAfterFirstRead = ioMock.mock.calls.length;
+        harness.emit(matchingEvent(kind, tempDir));
+        harness.emit(matchingEvent(kind, tempDir));
+        await vi.advanceTimersByTimeAsync(NO_WATCHER_POLL_MS * REPEATED_POLL_WINDOWS);
+
+        expect(maxActiveReads).toBe(1);
+        expect(ioMock.mock.calls.length).toBe(callCountAfterFirstRead);
+        expect(harness.closeCalls()).toBe(0);
+        expect(tracked.isSettled()).toBe(false);
+
+        readReleased.release();
+        await harness.closeStarted;
+        harness.resolveClose();
+        expect(await tracked.result).toEqual({
+          kind: 'success',
+          value: kind === 'CompleteFile' ? 'complete' : 'match.txt',
+        });
+        expect(ioMock.mock.calls.length).toBe(callCountAfterFirstRead);
+        expect(harness.closeCalls()).toBe(1);
+      } finally {
+        readReleased.release();
+        harness.resolveClose();
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+
+    it(`C09 ${kind}: timeout drains an in-flight read and retains its late error`, async () => {
+      const realSetImmediate = globalThis.setImmediate;
+      vi.useFakeTimers();
+      const readError = new Error(`${kind} late EIO`);
+      const harness = createPollingWatchHarness();
+      const tracked = trackSettlement(startPollingWait(
+        kind,
+        tempDir,
+        harness.factory,
+        FAKE_TIMEOUT_MS,
+        FAKE_TIMEOUT_MS + TIMEOUT_POLL_MARGIN_MS,
+      ));
+      const readStarted = createGate();
+      const readReleased = createGate();
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+
+      try {
+        await harness.created;
+        if (kind === 'CompleteFile') {
+          vi.mocked(readFile).mockImplementation(async () => {
+            readStarted.release();
+            await readReleased.promise;
+            throw readError;
+          });
+        } else {
+          vi.mocked(readdir).mockImplementation(async () => {
+            readStarted.release();
+            await readReleased.promise;
+            throw readError;
+          });
+        }
+
+        harness.emit(matchingEvent(kind, tempDir));
+        await readStarted.promise;
+        await vi.advanceTimersByTimeAsync(FAKE_TIMEOUT_MS);
+        expect(tracked.isSettled()).toBe(false);
+        expect(harness.closeCalls()).toBe(0);
+
+        readReleased.release();
+        await harness.closeStarted;
+        expect(tracked.isSettled()).toBe(false);
+        expect(harness.closeCalls()).toBe(1);
+        harness.resolveClose();
+
+        const rejection = expectFailure(await tracked.result);
+        expect(rejection).toBeInstanceOf(AggregateError);
+        const errors = (rejection as AggregateError).errors;
+        expect(errors).toHaveLength(2);
+        expect(errors[0]).toBeInstanceOf(Error);
+        expect((errors[0] as Error).message).toContain(`waitFor${kind} timeout`);
+        expect(errors[1]).toBe(readError);
+
+        await new Promise<void>((resolve) => { realSetImmediate(resolve); });
+        expect(unhandled).toEqual([]);
+      } finally {
+        readReleased.release();
+        harness.resolveClose();
+        process.off('unhandledRejection', onUnhandled);
+        vi.clearAllTimers();
+        vi.useRealTimers();
+      }
+    });
+
   }
 });
