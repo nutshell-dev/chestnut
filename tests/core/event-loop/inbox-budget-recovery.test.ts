@@ -20,8 +20,6 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { promises as fsp } from 'fs';
 import * as fs from 'fs';
-import { tmpdir } from 'os';
-import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import type { FormattedInboxBatch, PreparedInboxBatch } from '../../../src/core/runtime/index.js';
 import { INBOX_BATCH_MAX_ITEMS, INBOX_BATCH_MAX_FORMATTED_BYTES, formattedMessageBytes, type InboxFormatBudget } from '../../../src/core/runtime/inbox-budget.js';
@@ -29,6 +27,7 @@ import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-ev
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { createMockLLMConfig } from '../_runtime-test-helpers.js';
 import { createInboxWriter, writeInboxAsync, decodeInbox, type InboxMessage } from '../../../src/foundation/messaging/index.js';
 
@@ -90,8 +89,7 @@ describe('inbox budget recovery matrix (Phase 1967 Step C)', () => {
   const runtimes: Runtime[] = [];
 
   beforeEach(async () => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    testTempDir = path.join(tmpdir(), `chestnut-inbox-budget-${randomUUID()}`);
+    testTempDir = await createTrackedTempDir('chestnut-inbox-budget-');
     testClawDir = path.join(testTempDir, 'claws', CLAW_ID);
     await fsp.mkdir(testClawDir, { recursive: true });
   });
@@ -100,7 +98,7 @@ describe('inbox budget recovery matrix (Phase 1967 Step C)', () => {
     for (const r of runtimes.splice(0)) {
       await r.stop().catch(() => { /* silent: shutdown */ });
     }
-    await fsp.rm(testTempDir, { recursive: true, force: true }).catch(() => { /* silent */ });
+    await cleanupTempDir(testTempDir);
     vi.restoreAllMocks();
   });
 
