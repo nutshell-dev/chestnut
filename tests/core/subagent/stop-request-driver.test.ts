@@ -1,8 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
-import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { NodeFileSystem, type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
 import { createWatcher, type Watcher, type WatcherFactory } from '../../../src/foundation/file-watcher/index.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import {
@@ -72,7 +71,7 @@ afterEach(async () => {
   while (roots.length > 0) await cleanupTempDir(roots.pop()!);
 });
 
-class ReceiverFaultFs extends NoFsyncFileSystem {
+class ReceiverFaultFs extends NodeFileSystem {
   requestFileSyncFailures = 0;
   requestParentSyncFailures = 0;
   ackFileSyncFailures = 0;
@@ -147,8 +146,8 @@ async function fixture(tag: string, options: {
 } = {}) {
   const root = await createTrackedTempDir(`chestnut-stop-receiver-${tag}-`);
   roots.push(root);
-  const fs = options.fs ?? options.fsFactory?.(root) ?? new NoFsyncFileSystem({ baseDir: root });
-  const requesterFs = options.requesterFs ?? options.requesterFsFactory?.(root) ?? new NoFsyncFileSystem({ baseDir: root });
+  const fs = options.fs ?? options.fsFactory?.(root) ?? new NodeFileSystem({ baseDir: root });
+  const requesterFs = options.requesterFs ?? options.requesterFsFactory?.(root) ?? new NodeFileSystem({ baseDir: root });
   const access = options.boundAccess ?? makeTestAgentAccess();
   const inputAccess = options.inputAccess ?? access;
   const completion = deferred<{ content: string }>();
@@ -207,7 +206,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
     roots.push(root);
     const listEntered = deferred<void>();
     const releaseList = deferred<void>();
-    class BlockingListFs extends NoFsyncFileSystem {
+    class BlockingListFs extends NodeFileSystem {
       private blocked = false;
       override async list(recordPath: string, options?: { includeDirs?: boolean }) {
         if (!this.blocked && recordPath.includes('/stop-requests')) {
@@ -266,7 +265,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
   it('P10: a failed acknowledgement confirmation retries the same request without a second local stop', async () => {
     const root = await createTrackedTempDir('chestnut-stop-receiver-p10-');
     roots.push(root);
-    class FailingAckSyncFs extends NoFsyncFileSystem {
+    class FailingAckSyncFs extends NodeFileSystem {
       private failures = 1;
       override syncSync(recordPath: string): void {
         if (recordPath.includes('/stop-acknowledgements/') && this.failures > 0) {
@@ -317,7 +316,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
   it('P11: a dead or unknown owner never gets a receiver, a new claim, or an outcome', async () => {
     const root = await createTrackedTempDir('chestnut-stop-receiver-p11-');
     roots.push(root);
-    const fs = new NoFsyncFileSystem({ baseDir: root });
+    const fs = new NodeFileSystem({ baseDir: root });
     const access = makeTestAgentAccess();
     const base = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
     const ref = await base.start({ runId: 'run-p11', resultDir: 'results/p11', input: prepared(access) });
@@ -340,7 +339,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
   it('P09: watcher error is observable and a later scan still consumes the request', async () => {
     const root = await createTrackedTempDir('chestnut-stop-receiver-p09-watch-');
     roots.push(root);
-    const fs = new NoFsyncFileSystem({ baseDir: root });
+    const fs = new NodeFileSystem({ baseDir: root });
     const access = makeTestAgentAccess();
     const completion = deferred<{ content: string }>();
     const signals: AbortSignal[] = [];
@@ -461,7 +460,7 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
   it('R3-07: close during ensureDir barrier prevents a late watcher and late abort', async () => {
     const entered = deferred<void>();
     const release = deferred<void>();
-    class BlockingEnsureDirFs extends NoFsyncFileSystem {
+    class BlockingEnsureDirFs extends NodeFileSystem {
       private blocked = false;
       override async ensureDir(recordPath: string): Promise<void> {
         if (!this.blocked && recordPath.endsWith('/stop-requests')) {
