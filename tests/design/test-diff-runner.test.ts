@@ -42,7 +42,12 @@ afterEach(() => {
 });
 
 function git(cwd: string, ...args: string[]): string {
-  const result = spawnSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' });
+  // 测试侧构造临时 diff 仓夹具无需物理刷盘，关闭 fsync 加速夹具建库。
+  const result = spawnSync('git', ['-c', 'core.fsync=none', ...args], {
+    cwd,
+    env: GIT_ENV,
+    encoding: 'utf8',
+  });
   if (result.status !== 0) {
     throw new Error(`git ${args.join(' ')} exited ${result.status}: ${result.stderr.trim()}`);
   }

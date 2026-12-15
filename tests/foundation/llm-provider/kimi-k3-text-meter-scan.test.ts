@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import provenance from '../../../src/foundation/llm-provider/tokenizers/kimi-k3.provenance.json' with { type: 'json' };
 import {
@@ -93,8 +92,21 @@ function measureTextWithScanCount(meter: ModelInputMeter, text: string) {
   return measureWithScanCount(meter, textInput(text), text);
 }
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 function chunkCount(text: string): number {
-  return Math.ceil(Array.from(text).length / MAX_CHUNK_CODE_POINTS);
+  return Math.ceil(countCodePoints(text) / MAX_CHUNK_CODE_POINTS);
 }
 
 function textWithUniqueChunks(utf16Length: number, label: string): string {
@@ -102,11 +114,6 @@ function textWithUniqueChunks(utf16Length: number, label: string): string {
     const size = Math.min(MAX_CHUNK_CODE_POINTS, utf16Length - index * MAX_CHUNK_CODE_POINTS);
     return `${label}:${index}:`.padEnd(size, 'x').slice(0, size);
   }).join('');
-}
-
-function median(samples: number[]): number {
-  const sorted = [...samples].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
 function measurementTokens(measurement: InputMeasurement | undefined): number | undefined {
@@ -351,7 +358,7 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(bodyEncode).toHaveBeenCalledTimes(chunkCount(text) * 2);
   });
 
-  it('records cold and warm scan cost for six corpus shapes', () => {
+  it('preserves cold and warm scan contracts across six corpus shapes', () => {
     const corpusDefinitions = [
       ['ascii-small', 'ordinary context ', 4_096],
       ['ascii-long', 'ordinary context ', 1_048_576],
@@ -360,73 +367,23 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
       ['angle-small', '<ordinary> context ', 4_096],
       ['angle-long', '<ordinary> context ', 1_048_576],
     ] as const;
-    const rows: Array<Record<string, unknown>> = [];
-    try {
-      for (const [label, unit, utf16Units] of corpusDefinitions) {
-        const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
-        const operations = makeFixture();
-        const coldOperations = measureTextWithScanCount(operations.meter, text);
-        const encodeAfterCold = operations.bodyEncode.mock.calls.length;
-        const warmOperations = measureTextWithScanCount(operations.meter, text);
-        const chunks = chunkCount(text);
 
-        const timing = makeFixture();
-        const coldStart = performance.now();
-        const coldMeasurement = timing.meter.measure(textInput(text));
-        const coldMs = performance.now() - coldStart;
-        timing.meter.measure(textInput(text));
-        timing.meter.measure(textInput(text));
-        const warmSamplesMs: number[] = [];
-        let warmMeasurement: InputMeasurement | undefined;
-        for (let sample = 0; sample < 7; sample += 1) {
-          const start = performance.now();
-          warmMeasurement = timing.meter.measure(textInput(text));
-          warmSamplesMs.push(performance.now() - start);
-        }
-        rows.push({
-          label,
-          utf16Units: text.length,
-          utf8Bytes: Buffer.byteLength(text, 'utf8'),
-          chunkCount: chunks,
-          coldScans: coldOperations.scans,
-          warmScans: warmOperations.scans,
-          coldEncodeCalls: encodeAfterCold,
-          warmEncodeCalls: operations.bodyEncode.mock.calls.length - encodeAfterCold,
-          coldTokens: measurementTokens(coldMeasurement),
-          warmTokens: measurementTokens(warmMeasurement),
-          coldMs,
-          warmSamplesMs,
-          warmTotalMs: warmSamplesMs.reduce((sum, sample) => sum + sample, 0),
-          warmMedianMs: median(warmSamplesMs),
-          measurementsEqual: JSON.stringify(coldMeasurement) === JSON.stringify(warmMeasurement),
-          operationMeasurementsEqual: JSON.stringify(coldOperations.measurement)
-            === JSON.stringify(warmOperations.measurement),
-        });
-      }
-    } finally {
-      console.log(JSON.stringify({
-        scope: 'Real Kimi K3 meter with length-only fake body encoder and four valid initialization controls. Operation and timing factories are independent; timing has no includes spy. Cold follows explicit empty-input initialization and includes scan plus all chunk encodes; warm rescans every chunk and reuses cached chunk counts. This whole-meter sample is not comparable with Phase 2224 Step A pure find/includes microbenchmarks.',
-        family: 'kimi-k3',
-        node: process.version,
-        platform: process.platform,
-        arch: process.arch,
-        cpu: os.cpus()[0]?.model ?? 'unknown',
-        controlTokens: controls.size,
-        construction: 'unit.repeat(Math.ceil(targetUtf16Units / unit.length)).slice(0, targetUtf16Units)',
-        rows,
-      }));
-    }
+    for (const [label, unit, utf16Units] of corpusDefinitions) {
+      const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
+      const chunks = chunkCount(text);
+      const operations = makeFixture();
+      const cold = measureTextWithScanCount(operations.meter, text);
+      const coldEncodeCalls = operations.bodyEncode.mock.calls.length;
+      const warm = measureTextWithScanCount(operations.meter, text);
+      const warmEncodeCalls = operations.bodyEncode.mock.calls.length - coldEncodeCalls;
 
-    for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBeGreaterThan(0);
-      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
-      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.chunkCount));
-      expect(row.warmEncodeCalls, String(row.label)).toBe(0);
-      expect(row.coldTokens, String(row.label)).toBe(row.warmTokens);
-      expect(row.measurementsEqual, String(row.label)).toBe(true);
-      expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
+      expect(cold.scans, label).toBeGreaterThan(0);
+      expect(warm.scans, label).toBe(cold.scans);
+      expect(coldEncodeCalls, label).toBeGreaterThan(0);
+      expect(coldEncodeCalls, label).toBeLessThanOrEqual(chunks);
+      expect(warmEncodeCalls, label).toBe(0);
+      expect(measurementTokens(cold.measurement), label).toBe(measurementTokens(warm.measurement));
+      expect(JSON.stringify(cold.measurement) === JSON.stringify(warm.measurement), label).toBe(true);
     }
-    expect(rows).toHaveLength(corpusDefinitions.length);
   });
 });

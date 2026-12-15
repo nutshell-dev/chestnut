@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import qwenTokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/qwen3.8.tokenizer.json' with { type: 'json' };
@@ -92,11 +91,6 @@ function uniqueChunkText(chunkCount: number, label: string): { text: string; chu
   const chunks = Array.from({ length: chunkCount }, (_, index) =>
     `${label}:${index}:`.padEnd(MAX_CHUNK_CODE_POINTS, 'x'));
   return { text: chunks.join(''), chunks };
-}
-
-function median(samples: number[]): number {
-  const sorted = [...samples].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
 function sameMeasurement(left: InputMeasurement | undefined, right: InputMeasurement | undefined): boolean {
@@ -317,7 +311,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
     const callsAfterEviction = encode.mock.calls.length;
     const afterEviction = measureTextWithScanCount(meter, first.text);
 
-    expect(first.chunks.every(chunk => [...chunk].length === MAX_CHUNK_CODE_POINTS)).toBe(true);
+    expect(first.chunks.every(chunk => chunk.length === MAX_CHUNK_CODE_POINTS)).toBe(true);
     expect(new Set([...first.chunks, ...second.chunks]).size).toBe(chunksPerText * 2);
     expect(cold.measurement.kind).toBe('estimated');
     expect(eviction.measurement.kind).toBe('estimated');
@@ -338,7 +332,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
     const callsAfterFirst = encode.mock.calls.length;
     const second = measureTextWithScanCount(meter, text);
 
-    expect(chunks.every(chunk => [...chunk].length === MAX_CHUNK_CODE_POINTS)).toBe(true);
+    expect(chunks.every(chunk => chunk.length === MAX_CHUNK_CODE_POINTS)).toBe(true);
     expect(new Set(chunks).size).toBe(chunksPerText);
     expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
     expect(first.measurement.kind).toBe('estimated');
@@ -350,7 +344,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(encode.mock.calls.length - callsAfterFirst).toBe(chunksPerText);
   });
 
-  it('records cold and warm scan cost for six corpora', () => {
+  it('preserves cold and warm scan contracts across six corpus shapes', () => {
     const corpusDefinitions = [
       ['ascii-small', 'ordinary context ', 4_096],
       ['ascii-long', 'ordinary context ', 1_048_576],
@@ -359,72 +353,23 @@ describe('Qwen successful text cache scan lifecycle', () => {
       ['angle-small', '<ordinary> context ', 4_096],
       ['angle-long', '<ordinary> context ', 1_048_576],
     ] as const;
-    const rows: Array<Record<string, unknown>> = [];
-    try {
-      for (const [label, unit, utf16Units] of corpusDefinitions) {
-        const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
-        const expectedChunks = Math.ceil(text.length / MAX_CHUNK_CODE_POINTS);
-        const operations = makeFixture();
-        const coldOperations = measureTextWithScanCount(operations.meter, text);
-        const encodeAfterCold = operations.encode.mock.calls.length;
-        const warmOperations = measureTextWithScanCount(operations.meter, text);
 
-        const timing = makeFixture();
-        const coldStart = performance.now();
-        const coldMeasurement = timing.meter.measure(textInput(text));
-        const coldMs = performance.now() - coldStart;
-        timing.meter.measure(textInput(text));
-        timing.meter.measure(textInput(text));
-        const warmSamplesMs: number[] = [];
-        let warmMeasurement: InputMeasurement | undefined;
-        for (let sample = 0; sample < 7; sample += 1) {
-          const start = performance.now();
-          warmMeasurement = timing.meter.measure(textInput(text));
-          warmSamplesMs.push(performance.now() - start);
-        }
-        rows.push({
-          label,
-          construction: 'unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units)',
-          utf16Units: text.length,
-          utf8Bytes: Buffer.byteLength(text, 'utf8'),
-          expectedChunks,
-          coldScans: coldOperations.scans,
-          warmScans: warmOperations.scans,
-          coldEncodeCalls: encodeAfterCold,
-          warmEncodeCalls: operations.encode.mock.calls.length - encodeAfterCold,
-          coldMs,
-          warmSamplesMs,
-          warmMedianMs: median(warmSamplesMs),
-          measurementsEqual: sameMeasurement(coldMeasurement, warmMeasurement),
-          operationMeasurementsEqual: sameMeasurement(
-            coldOperations.measurement,
-            warmOperations.measurement,
-          ),
-        });
-      }
-    } finally {
-      console.log(JSON.stringify({
-        scope: 'Real Qwen meter with fake {ids} encoder; empty-input initialization is excluded. Operation counts and timings use independent factories, and timing has no includes spy. Cold and warm both scan controls per chunk; cold encodes every uncached body chunk and warm reuses cached chunk counts without encoding. This whole-meter cost is not comparable with the Phase A isolated scan microbenchmark.',
-        family: 'qwen',
-        node: process.version,
-        platform: process.platform,
-        arch: process.arch,
-        cpu: os.cpus()[0]?.model ?? 'unknown',
-        addedTokens: controls.size,
-        rows,
-      }));
-    }
+    for (const [label, unit, utf16Units] of corpusDefinitions) {
+      const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
+      const expectedChunks = Math.ceil(text.length / MAX_CHUNK_CODE_POINTS);
+      const operations = makeFixture();
+      const cold = measureTextWithScanCount(operations.meter, text);
+      const coldEncodeCalls = operations.encode.mock.calls.length;
+      const warm = measureTextWithScanCount(operations.meter, text);
+      const warmEncodeCalls = operations.encode.mock.calls.length - coldEncodeCalls;
 
-    for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(Number(row.expectedChunks) * controls.size);
-      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
-      expect(row.warmScans, String(row.label)).toBeGreaterThan(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.expectedChunks));
-      expect(row.warmEncodeCalls, String(row.label)).toBe(0);
-      expect(row.measurementsEqual, String(row.label)).toBe(true);
-      expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
+      expect(cold.scans, label).toBe(expectedChunks * controls.size);
+      expect(warm.scans, label).toBe(cold.scans);
+      expect(warm.scans, label).toBeGreaterThan(0);
+      expect(coldEncodeCalls, label).toBeGreaterThan(0);
+      expect(coldEncodeCalls, label).toBeLessThanOrEqual(expectedChunks);
+      expect(warmEncodeCalls, label).toBe(0);
+      expect(sameMeasurement(cold.measurement, warm.measurement), label).toBe(true);
     }
-    expect(rows).toHaveLength(corpusDefinitions.length);
   });
 });
