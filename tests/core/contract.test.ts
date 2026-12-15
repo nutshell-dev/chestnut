@@ -9,13 +9,14 @@ import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
 import { completeSubtask } from '../helpers/contract-subtask.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const VERIFICATION_DRAIN_BUDGET_MS = 3_000; // afterEach 的有界审计 drain，非业务 timeout。
 
 async function createContract(
@@ -64,13 +65,13 @@ auth_level: notify
 
 describe('Contract System', () => {
   let tempDir: string;
-  let mockFs: NodeFileSystem;
+  let mockFs: FileSystem;
   let mockAudit: { write: ReturnType<typeof vi.fn> };
   let auditEmitter: EventEmitter;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    mockFs = new NodeFileSystem({ baseDir: tempDir });
+    mockFs = createNoFsyncFileSystem(tempDir);
     auditEmitter = new EventEmitter();
     mockAudit = {
       write: vi.fn((type: string, ...cols: string[]) => {

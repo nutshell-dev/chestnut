@@ -52,7 +52,8 @@ vi.mock('child_process', async (importOriginal) => {
 });
 
 import { ProcessManager } from '../../src/foundation/process-manager/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import { spawnSync, spawn } from 'child_process';  // phase 274: hoist 4 dyn imports (vi.mock above hoisted)
 import { makeFakeSpawnedChild } from '../helpers/fake-spawned-child.js';
@@ -60,11 +61,11 @@ import { seedOwnerIntent } from '../helpers/process-owner.js';
 import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 
 let tempDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: FileSystem;
 
 beforeEach(async () => {
   tempDir = await createTrackedTempDir('pm-spawn-p19-');
-  nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  nodeFs = createNoFsyncFileSystem(tempDir);
   vi.clearAllMocks();
   orphanQuery.calls = [];
   orphanQuery.impl = () => [];

@@ -28,7 +28,8 @@ import { createExecutionRecoveryStore, createExecutionRecoveryController, type E
 import { EventLoop } from '../../../src/core/event-loop/event-loop.js';
 import { EXECUTION_RECOVERY_DIR, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxReader, decodeInbox, writeInboxAsync } from '../../../src/foundation/messaging/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -65,7 +66,7 @@ interface Harness {
   rootDir: string;
   agentDir: string;
   pendingDir: string;
-  agentFs: NodeFileSystem;
+  agentFs: FileSystem;
   audit: ReturnType<typeof createMockAudit>;
   requests: ExecutionRecoveryDeliveryRequest[];
   loop: TestEventLoop;
@@ -94,13 +95,13 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     const agentDir = path.join(rootDir, 'claws', CLAW_ID);
     const pendingDir = path.join(agentDir, 'inbox', 'pending');
     fs.mkdirSync(pendingDir, { recursive: true });
-    const agentFs = new NodeFileSystem({ baseDir: agentDir });
+    const agentFs = createNoFsyncFileSystem(agentDir);
     const audit = createMockAudit();
     const requests: ExecutionRecoveryDeliveryRequest[] = [];
     // EventLoop 构造只用 agentDir 推导自身 fs；提供共享 agentFs 以便 Fs 边界注入。
     const loop = new TestEventLoop({
       runtime: {} as never,
-      fsFactory: (dir: string) => (dir === agentDir ? agentFs : new NodeFileSystem({ baseDir: dir })),
+      fsFactory: (dir: string) => (dir === agentDir ? agentFs : createNoFsyncFileSystem(dir)),
       agentDir,
       clawId: CLAW_ID,
       audit,

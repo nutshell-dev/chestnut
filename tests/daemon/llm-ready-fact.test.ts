@@ -35,7 +35,7 @@ import {
   writeChildPid,
   type ProcessGenerationRecord,
 } from '../../src/foundation/process-manager/generation.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import { testClawDaemonDir } from '../helpers/daemon-dir.js';
 import type { ProcessManagerContext } from '../../src/foundation/process-manager/types.js';
@@ -214,7 +214,7 @@ describe('createMotionLLMReadyFactPublisher（Phase 1945 Step C）', () => {
   it('真实 PM 集成：出生身份 A → 发布 B 后 ensureMotionLLMIdentity 放行 B、拒绝 A', async () => {
     const tempDir = await createTrackedTempDir('llm-ready-fact-publish-');
     try {
-      const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      const nodeFs = createNoFsyncFileSystem(tempDir);
       const daemonDir = testClawDaemonDir(tempDir, 'motion');
       const { audit } = makeAudit();
       const ctx = installLegacyProcessRefInspector({ fs: nodeFs, audit, getProcessStartTime: () => undefined });

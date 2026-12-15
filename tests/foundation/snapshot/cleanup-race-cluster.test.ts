@@ -9,7 +9,7 @@ import { execSync } from 'child_process';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 
@@ -34,7 +34,7 @@ describe.skipIf(!gitAvailable)('Snapshot cleanup race/safety cluster (phase 998)
   // ========================================================================
 
   it('H.1: preserves dir invariant during cleanup (never calls removeDir on the cleanup dir itself)', async () => {
-    const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+    const baseFs = createNoFsyncFileSystem(tmpDir);
     const fs = Object.create(baseFs);
     const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
     const subDir = path.join(scratchDir, 'nested');
@@ -68,7 +68,7 @@ describe.skipIf(!gitAvailable)('Snapshot cleanup race/safety cluster (phase 998)
   // ========================================================================
 
   it('H.2: sorts syncCleanupDirs by depth so deepest dir is cleared first', async () => {
-    const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+    const baseFs = createNoFsyncFileSystem(tmpDir);
     const fs = Object.create(baseFs);
     const parentDir = path.join(tmpDir, 'parent');
     const childDir = path.join(tmpDir, 'parent', 'sub');
@@ -102,7 +102,7 @@ describe.skipIf(!gitAvailable)('Snapshot cleanup race/safety cluster (phase 998)
   // ========================================================================
 
   it('H.3: rejects symlink cleanupDir pointing outside this.dir and audits traversal', async () => {
-    const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+    const baseFs = createNoFsyncFileSystem(tmpDir);
     const fs = Object.create(baseFs);
     const outsideDir = await createTrackedTempDir('snap-outside-');
     const symlinkDir = path.join(tmpDir, 'symlink-cleanup');

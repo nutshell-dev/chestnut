@@ -9,17 +9,18 @@ import {
   createDaemonTurnStateStore,
   readDaemonTurnState,
 } from '../../src/daemon/turn-state.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 describe('daemon turn-state store (phase 2135 Step B)', () => {
   let agentDir: string;
-  let agentFs: NodeFileSystem;
+  let agentFs: FileSystem;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     agentDir = path.join(os.tmpdir(), `daemon-turn-state-${randomUUID()}`);
     fs.mkdirSync(agentDir, { recursive: true });
-    agentFs = new NodeFileSystem({ baseDir: agentDir });
+    agentFs = createNoFsyncFileSystem(agentDir);
   });
 
   afterEach(() => {

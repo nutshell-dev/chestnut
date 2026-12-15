@@ -14,7 +14,8 @@ import * as path from 'path';
 import * as os from 'os';
 import { randomUUID } from 'crypto';
 
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { setAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
@@ -39,7 +40,7 @@ import {
 
 let tmpDir: string;
 let chestnutDir: string;
-let chestnutFs: NodeFileSystem;
+let chestnutFs: FileSystem;
 let auditWriter: AuditWriter;
 let auditLines: () => string;
 
@@ -57,8 +58,8 @@ beforeEach(() => {
   tmpDir = path.join(os.tmpdir(), `wd-ownership-${randomUUID()}`);
   chestnutDir = path.join(tmpDir, '.chestnut');
   fs.mkdirSync(chestnutDir, { recursive: true });
-  chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
-  auditWriter = new AuditWriter(new NodeFileSystem({ baseDir: chestnutDir }), 'audit.tsv', null);
+  chestnutFs = createNoFsyncFileSystem(chestnutDir);
+  auditWriter = new AuditWriter(createNoFsyncFileSystem(chestnutDir), 'audit.tsv', null);
   setAuditWriter(auditWriter);
   auditLines = () =>
     fs.existsSync(path.join(chestnutDir, 'audit.tsv'))

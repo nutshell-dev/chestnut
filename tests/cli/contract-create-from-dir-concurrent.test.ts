@@ -33,7 +33,7 @@ import { ContractValidationError } from '../../src/core/contract/errors.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { contractCreateFromDirCommand } from '../../src/cli/commands/contract-create-from-dir.js';
 import { makeContractId } from '../../src/core/contract/index.js';
 
@@ -56,14 +56,14 @@ afterEach(() => {
   fs.rmSync(testDir, { recursive: true, force: true });
 });
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 function makeManager() {
   const { audit } = makeAudit();
   return new ContractSystem({
     clawDir,
     clawId: 'alice',
-    fs: new NodeFileSystem({ baseDir: clawDir }),
+    fs: createNoFsyncFileSystem(clawDir),
     audit,
     toolRegistry: createToolRegistry(),
     fsFactory,

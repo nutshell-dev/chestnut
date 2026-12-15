@@ -15,7 +15,7 @@ import {
   makeLLMSetupWorkflowProbe,
   recheckLLMSetupIdentity,
 } from '../../src/cli/setup-provider-probe.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { llmProviderCall, llmProviderConfigContract } from '../../src/foundation/llm-provider/index.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
@@ -175,7 +175,7 @@ describe('setup commit protocol consistency', () => {
         { status: 200, headers: { 'content-type': 'text/event-stream' } },
       );
     });
-    const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
+    const deps = { fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir) };
     const store = createLLMConfigurationDocumentStore(deps);
     const probe = makeLLMSetupWorkflowProbe(deps);
     const draft = makeExplicitSetupDraft(createExplicitSetupDraft(findSetupProvider('openai')!, {

@@ -14,7 +14,8 @@ import {
   SUBMITTED_DIR,
 } from '../../../src/core/evolution-system/retrospective-store.js';
 import { RETRO_AUDIT_EVENTS } from '../../../src/core/evolution-system/retro-audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { RETRO_SUBAGENT_TIMEOUT_MS_DEFAULT } from '../../../src/core/evolution-system/index.js';
 import { makeContractId } from '../../../src/core/contract/types.js';
 import {
@@ -41,7 +42,7 @@ const { mockSchedulePrepared } = vi.hoisted(() => ({
 interface TestFixtures {
   tmpBase: string;
   motionDir: string;
-  motionFs: NodeFileSystem;
+  motionFs: FileSystem;
   clawsBaseDir: string;
   contractId: string;
   ctx: MotionReviewContext;
@@ -60,7 +61,7 @@ async function setupFixtures(overrides?: {
   const targetClaw = 'claw-a';
   const contractId = makeContractId('c-' + randomUUID());
 
-  const motionFs = new NodeFileSystem({ baseDir: motionDir });
+  const motionFs = createNoFsyncFileSystem(motionDir);
   const mockAudit = {
     write: vi.fn(),
     preview: vi.fn((s: string) => s),
@@ -85,7 +86,7 @@ async function setupFixtures(overrides?: {
     motionBaseDir: motionDir,
     motionAudit: { write: vi.fn() } as any,
     clawsBaseDir,
-    clawFsFactory: (clawDir: string) => new NodeFileSystem({ baseDir: clawDir }),
+    clawFsFactory: (clawDir: string) => createNoFsyncFileSystem(clawDir),
     clawContractManagerFactory: vi.fn().mockReturnValue({
       readContractYamlRaw: vi.fn().mockResolvedValue(`contract_id: ${contractId}\nintent: test`),
       getProgress: vi.fn().mockResolvedValue({ completed_at: new Date().toISOString() }),
@@ -103,7 +104,7 @@ async function cleanupFixtures(tmpBase: string) {
  * Phase 2291：用同一磁盘夹具构造全新 NodeFileSystem/EvolutionSystem，
  * 模拟进程重启后只依据持久 row/claim 的恢复路径。
  */
-function makeFreshSystem(fixtures: TestFixtures, motionFs: NodeFileSystem) {
+function makeFreshSystem(fixtures: TestFixtures, motionFs: FileSystem) {
   const ctx: MotionReviewContext = { ...fixtures.ctx, motionFs };
   const evolutionSystem = new EvolutionSystem({
     fs: motionFs,
@@ -441,7 +442,7 @@ describe('EvolutionSystem disk-state dispatch', () => {
       writeSpy.mockRestore();
 
       // 新 NodeFileSystem/EvolutionSystem 只读取原磁盘事实，采用 claim 中的原 task id。
-      const recoveredFs = new NodeFileSystem({ baseDir: motionDir });
+      const recoveredFs = createNoFsyncFileSystem(motionDir);
       const recovered = makeFreshSystem(fixtures, recoveredFs);
       const first = await recovered.evolutionSystem.observeContractCompleted(
         { contractId, executorId: 'claw-a' as any },

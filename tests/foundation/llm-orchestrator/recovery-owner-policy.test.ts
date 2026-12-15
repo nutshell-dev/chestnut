@@ -25,7 +25,7 @@ import { durableProviderCandidate, legacyProviderFactory, providerEntryId } from
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 import type {
   LLMCallOptions,
@@ -161,7 +161,7 @@ async function createDurableOwner(
   const dir = await createTrackedTempDir('recovery-owner-durable-');
   return createOwner(primary, fallbacks, configExtra, {
     mode: 'durable',
-    fs: new NodeFileSystem({ baseDir: dir }),
+    fs: createNoFsyncFileSystem(dir),
   });
 }
 
@@ -586,7 +586,7 @@ describe('Phase 1934 Step C：共享恢复判据归 LLM owner', () => {
     const byModel = new Map<string, ProviderAdapter>([['model-a', p.adapter], ['model-b', f.adapter]]);
     const dir = await createTrackedTempDir('recovery-owner-durable-');
     const owner = createLLMOrchestrator({
-      lifecycle: { mode: 'durable', fs: new NodeFileSystem({ baseDir: dir }) },
+      lifecycle: { mode: 'durable', fs: createNoFsyncFileSystem(dir) },
       primary: durableProviderCandidate(
         providerConfig('same-provider', { model: 'model-a', authentication: { kind: 'api_key' as const, value: 'key-a', identity: 'key-a' } }),
         providerEntryId('model-a'),

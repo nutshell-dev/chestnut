@@ -8,12 +8,12 @@ import {
   type SharedLLMInput,
 } from '../../../src/core/llm-configuration/index.js';
 import { getCredentialsFilePath } from '../../../src/core/llm-configuration/legacy-credentials/paths.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 import * as path from 'node:path';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const deps = { fsFactory };
 let projectDir: string;
 

@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, readFileSync, existsSync, rmSync, writeFileSync, readdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import {
   createViewportAudit,
   VIEWPORT_FILE_ROUTING,
@@ -34,7 +34,7 @@ describe('chat-viewport file routing (phase 1279)', () => {
   });
 
   it('owner 工厂：四个高频事件真实落 viewport.tsv（读内容，非仅存在性）', () => {
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
     const audit = createViewportAudit(fs, tmpDir);
 
     audit.write('viewport_render_batch', 'count=5');
@@ -72,7 +72,7 @@ describe('chat-viewport file routing (phase 1279)', () => {
   });
 
   it('fallback 不变：非分流 viewport 事件落默认 audit.tsv（无静默丢弃）', () => {
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
     const audit = createViewportAudit(fs, tmpDir);
 
     audit.write('viewport_unknown_event', 'payload=xyz');
@@ -91,7 +91,7 @@ describe('chat-viewport file routing (phase 1279)', () => {
   });
 
   it('bounds the live viewport file by rotating at the owner size threshold', () => {
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
     const audit = createViewportAudit(fs, tmpDir);
     writeFileSync(join(tmpDir, 'viewport.tsv'), Buffer.alloc(VIEWPORT_AUDIT_MAX_SIZE_MB * 1024 * 1024, 120));
 
@@ -103,7 +103,7 @@ describe('chat-viewport file routing (phase 1279)', () => {
   });
 
   it('prunes expired and excess viewport archives without touching audit archives', () => {
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
     const audit = createViewportAudit(fs, tmpDir);
     writeFileSync(join(tmpDir, 'viewport.20200101.tsv'), 'expired\n');
     writeFileSync(join(tmpDir, 'audit.20200101.tsv'), 'keep audit\n');
@@ -123,7 +123,7 @@ describe('chat-viewport file routing (phase 1279)', () => {
   });
 
   it('per-file seq 独立计数（viewport.tsv 与 audit.tsv 各自 seq=1 起）', () => {
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
     const audit = createViewportAudit(fs, tmpDir);
 
     audit.write('viewport_render_batch', 'count=1');

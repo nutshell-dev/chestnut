@@ -3,7 +3,8 @@ import * as fsNative from 'node:fs';
 import * as path from 'node:path';
 import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createAuditReader, createAuditWriter, type AuditRecord } from '../../../src/foundation/audit/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { readAll, StreamWriter } from '../../../src/foundation/stream/index.js';
 import { LLMAllProvidersFailedError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { loadLLMInstanceState } from '../../../src/foundation/llm-orchestrator/instance-state.js';
@@ -46,7 +47,7 @@ afterEach(async () => {
 async function realLogs() {
   const dir = await createTrackedTempDir('bound-lifecycle-');
   dirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const audit = createAuditWriter(fs, 'audit.tsv', null);
   const stream = new StreamWriter(fs, audit);
   stream.open();
@@ -94,8 +95,8 @@ function config(
   providerId: string,
   adapters: Record<string, LLMProvider>,
   sink: LLMOrchestratorConfig['events'],
-  fs: NodeFileSystem,
-): LLMOrchestratorConfig & { lifecycle: { mode: 'durable'; fs: NodeFileSystem } } {
+  fs: FileSystem,
+): LLMOrchestratorConfig & { lifecycle: { mode: 'durable'; fs: FileSystem } } {
   return {
     lifecycle: { mode: 'durable', fs },
     primary: candidate(providerId),

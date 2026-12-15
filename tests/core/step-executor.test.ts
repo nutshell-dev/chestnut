@@ -18,7 +18,7 @@ import type { IToolExecutor, ToolRegistry } from '../../src/foundation/tools/exe
 import { ExecContextImpl } from '../../src/foundation/tools/context.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { ToolExecutorImpl } from '../../src/foundation/tools/executor.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeExecContext } from '../helpers/exec-context.js';
 import { TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
@@ -119,7 +119,7 @@ const tmpDirs: string[] = [];
 async function makeRealCtx(opts: { signal?: AbortSignal } = {}): Promise<ExecContext> {
   const tmpDir = await createTrackedTempDir('step-exec-');
   tmpDirs.push(tmpDir);
-  const nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+  const nodeFs = createNoFsyncFileSystem(tmpDir);
   return new ExecContextImpl({
       access: makeTestAgentAccess(),
     clawId: 'test-claw',

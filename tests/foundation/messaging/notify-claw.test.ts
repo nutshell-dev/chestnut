@@ -10,19 +10,20 @@ import { createClawNotifier } from '../../../src/foundation/messaging/index.js';
 import { formatClawStatusHint } from '../../../src/cli-protocol/index.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 import { CLAW_TOPOLOGY_AUDIT_EVENTS } from '../../../src/core/claw-topology/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 describe('notify_claw tool', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   const targetClaw = 'worker-1';
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
     audit = makeAudit();
     // phase 895: pre-create target claw root（existsSync 预检需）
     await fs.ensureDir(path.join('claws', targetClaw));

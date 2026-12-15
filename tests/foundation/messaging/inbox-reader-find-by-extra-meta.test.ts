@@ -5,7 +5,8 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
@@ -21,7 +22,7 @@ describe('InboxReader.findByExtraMeta', () => {
   let doneDir: string;
   let failedDir: string;
   let inflightDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let reader: InboxReader;
   let writer: InboxWriter;
 
@@ -36,7 +37,7 @@ describe('InboxReader.findByExtraMeta', () => {
     await fsAsync.mkdir(doneDir, { recursive: true });
     await fsAsync.mkdir(failedDir, { recursive: true });
     await fsAsync.mkdir(inflightDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     const { audit } = makeAudit();
     reader = createInboxReader(fs, audit, root);
     writer = createInboxWriter(fs, root, audit, MESSAGING_WRITER_LIMITS_DEFAULT);
@@ -162,7 +163,7 @@ describe('InboxReader.findByExtraMeta', () => {
         }
         return (target as unknown as Record<string, unknown>)[prop];
       },
-    }) as unknown as NodeFileSystem;
+    }) as unknown as FileSystem;
     const { audit } = makeAudit();
     const fragileReader = createInboxReader(errFs, audit, root);
     await expect(fragileReader.findByExtraMeta('hash', 'abc')).rejects.toThrow();

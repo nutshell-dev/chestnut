@@ -11,10 +11,10 @@ import { getClawDir } from '../../src/foundation/claw-identity/index.js';
 import { getGlobalConfigPath } from '../../src/assembly/config/global-config-path.js';
 import { toProviderConfig } from '../../src/foundation/llm-provider/config-adapter.js';
 import { listCommand } from '../../src/cli/commands/claw.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const listDeps = { fsFactory, rootConfig: createRootConfig({ fsFactory }) };
 
 describe('CLI Config', () => {

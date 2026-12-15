@@ -10,7 +10,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'node:path';
 import * as fsPromises from 'node:fs/promises';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { stopProcess } from '../../../src/foundation/process-manager/stop.js';
 import {
   newProcessGeneration,
@@ -39,12 +40,12 @@ const CHILD_PID = 523100;
 
 describe('stop relocation race (phase 2280 E05)', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('stop-relocate-');
     await fsPromises.mkdir(tempDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
   });
 
   afterEach(async () => {

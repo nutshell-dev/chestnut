@@ -5,7 +5,7 @@ import type { llmProviderCall } from '../../../src/foundation/llm-provider/index
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import type { BoundInvocation } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
 import type { LLMCallOptions, LLMEvent, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { requestKeyForCall } from '../../../src/foundation/llm-orchestrator/recovery.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -60,7 +60,7 @@ afterEach(async () => {
 async function durableFixture(observe: (event: LLMEvent) => void = () => {}) {
   const dir = await createTrackedTempDir('bound-admission-step-k-');
   durableDirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
   const adapters = new Map(['alpha', 'beta', 'gamma'].map(name => [name, adapter(name)]));
   const configFor = (name: string): LLMOrchestratorConfig => ({

@@ -27,7 +27,8 @@ import {
   createMotionContractActionContext,
 } from '../../src/assembly/index.js';
 import type { MigratedExecTaskInfo, TaskReadError } from '../../src/core/async-task-system/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 // ── 边界 mock：stream reader（长驻 tail 不进真实循环）─────────────────────────
@@ -83,7 +84,7 @@ describe('claw motion routing (phase 1986 Step H)', () => {
   let chestnutRoot: string;
   let motionDir: string;
   let consoleLogSpy: ReturnType<typeof vi.spyOn>;
-  let fsInstanceFor: (dir: string) => NodeFileSystem | undefined;
+  let fsInstanceFor: (dir: string) => FileSystem | undefined;
   let stdoutSpy: ReturnType<typeof vi.spyOn>;
   let fsFactorySpy: ReturnType<typeof vi.fn>;
 
@@ -108,11 +109,11 @@ describe('claw motion routing (phase 1986 Step H)', () => {
     stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
     // streamCommand 注册 SIGINT/SIGTERM 监听——测试进程不真正接管信号
     vi.spyOn(process, 'on').mockImplementation(() => process);
-    const fsInstances = new Map<string, NodeFileSystem>();
+    const fsInstances = new Map<string, FileSystem>();
     fsFactorySpy = vi.fn((dir: string) => {
       let inst = fsInstances.get(dir);
       if (!inst) {
-        inst = new NodeFileSystem({ baseDir: dir });
+        inst = createNoFsyncFileSystem(dir);
         fsInstances.set(dir, inst);
       }
       return inst;
@@ -133,7 +134,7 @@ describe('claw motion routing (phase 1986 Step H)', () => {
 
   function deps() {
     return {
-      fsFactory: fsFactorySpy as unknown as (dir: string) => NodeFileSystem,
+      fsFactory: fsFactorySpy as unknown as (dir: string) => FileSystem,
       rootConfig: {
         loadGlobal: vi.fn(() => ({ viewport: {} }) as never),
         loadClaw: vi.fn((configPath: string) =>

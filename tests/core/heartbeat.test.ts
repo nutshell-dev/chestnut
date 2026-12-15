@@ -13,7 +13,7 @@ import * as path from 'path';
 import { Heartbeat, createHeartbeatCursorStore } from '../../src/core/heartbeat/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 import { makeAudit } from '../helpers/audit.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createSystemAudit } from '../../src/foundation/audit/index.js';
 import { createInboxReader, createClawNotifier } from '../../src/foundation/messaging/index.js';
 import type { InboxReader } from '../../src/foundation/messaging/index.js';
@@ -22,7 +22,7 @@ import { makeClawNotifyTargetResolver } from '../../src/core/claw-topology/index
 import { createTempDir, cleanupTempDirSync } from '../utils/temp.js';
 
 function createTestHeartbeat(tempDir: string, intervalSec?: number): Heartbeat {
-  const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  const nodeFs = createNoFsyncFileSystem(tempDir);
   const audit = createSystemAudit(nodeFs, tempDir);
   const inboxReader = createInboxReader(nodeFs, audit, path.join(tempDir, 'motion'));
   // phase 84: DI callback - bind chestnutRoot + MOTION_CLAW_ID + fs + audit at caller
@@ -248,7 +248,7 @@ describe('Heartbeat', () => {
       clock: { now: number },
       audit: AuditLog,
     ): Heartbeat {
-      const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      const nodeFs = createNoFsyncFileSystem(tempDir);
       const inboxReader = createInboxReader(nodeFs, audit, path.join(tempDir, 'motion'));
       const chestnutRoot = makeChestnutRoot(tempDir);
       return new Heartbeat({

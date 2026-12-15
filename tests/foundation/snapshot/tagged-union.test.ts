@@ -5,7 +5,7 @@ import { execSync } from 'child_process';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 
@@ -26,7 +26,7 @@ describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 S
 
   it('persists tagged-union shape after commit failures', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     const snapshot = new Snapshot(tmpDir, fs, audit, []);
     await snapshot.init();
@@ -49,7 +49,7 @@ describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 S
 
   it('resets to ok branch after successful commit', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     const snapshot = new Snapshot(tmpDir, fs, audit, []);
     await snapshot.init();
@@ -68,7 +68,7 @@ describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 S
 
   it('migrates legacy schema on load and emits audit', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     // pre-seed a git repo + legacy persist file
     const snapshot0 = new Snapshot(tmpDir, fs, audit, []);
@@ -101,7 +101,7 @@ describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 S
 
   it('migrates legacy partial-failure state (no degradedAt) with fallback timestamp', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     const snapshot0 = new Snapshot(tmpDir, fs, audit, []);
     await snapshot0.init();
@@ -144,7 +144,7 @@ describe.skipIf(!gitAvailable)('snapshot SnapshotState tagged union (phase 285 S
 
   it('DEGRADED still fires only on the 3rd consecutive failure', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     const snapshot = new Snapshot(tmpDir, fs, audit, []);
     await snapshot.init();

@@ -9,19 +9,20 @@ import {
   DAEMON_TURN_STATE_FILE,
 } from '../../src/daemon/index.js';
 import { recoverMotionTurnState } from '../../src/viewport/chat-viewport-turn-recovery.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 const NOW = 1_000_000;
 
 describe('motion viewport turn recovery (phase 2135 Step B)', () => {
   let agentDir: string;
-  let agentFs: NodeFileSystem;
+  let agentFs: FileSystem;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     agentDir = path.join(os.tmpdir(), `motion-turn-recovery-${randomUUID()}`);
     fs.mkdirSync(agentDir, { recursive: true });
-    agentFs = new NodeFileSystem({ baseDir: agentDir });
+    agentFs = createNoFsyncFileSystem(agentDir);
   });
 
   afterEach(() => {

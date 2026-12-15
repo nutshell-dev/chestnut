@@ -6,10 +6,10 @@ import {
   LLMConfigurationCredentialUnavailableError,
 } from '../../src/core/llm-configuration/index.js';
 import { createRootConfig } from '../../src/assembly/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const deps = { fsFactory };
 let tempDir: string;
 

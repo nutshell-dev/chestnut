@@ -9,7 +9,8 @@ import {
   type OutboxClaimHandle,
   type OutboxReader,
 } from '../../../src/foundation/messaging/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const noopAudit = { write: () => undefined };
@@ -29,7 +30,7 @@ describe('OutboxReader bound settlement and failed recovery', () => {
   let pendingDir: string;
   let processingDir: string;
   let failedDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let reader: OutboxReader;
   let events: Array<[string, ...unknown[]]>;
 
@@ -41,7 +42,7 @@ describe('OutboxReader bound settlement and failed recovery', () => {
     failedDir = path.join(clawRoot, 'outbox/failed');
     await fsAsync.mkdir(pendingDir, { recursive: true });
     await fsAsync.writeFile(path.join(pendingDir, 'message.md'), 'message body', 'utf8');
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     events = [];
     reader = createOutboxReader({
       clawRoot,

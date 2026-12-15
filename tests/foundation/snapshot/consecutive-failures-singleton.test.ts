@@ -13,7 +13,7 @@ import { execSync } from 'child_process';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../../src/foundation/snapshot/audit-events.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 
@@ -35,7 +35,7 @@ describe.skipIf(!gitAvailable)('consecutiveFailures singleton', () => {
 
   it('Case 2: DEGRADED trigger writes persist file with degradedAt', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     const snapshot = new Snapshot(tmpDir, fs, audit, []);
     await snapshot.init();
@@ -59,7 +59,7 @@ describe.skipIf(!gitAvailable)('consecutiveFailures singleton', () => {
 
   it('Case 3: persist file loaded on init, leading to faster DEGRADED', async () => {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tmpDir });
+    const fs = createNoFsyncFileSystem(tmpDir);
 
     // pre-seed a git repo + persist file with 2 prior failures
     const snapshot0 = new Snapshot(tmpDir, fs, audit, []);

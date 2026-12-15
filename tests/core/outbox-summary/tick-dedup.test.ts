@@ -25,7 +25,8 @@ import { runOutboxSummaryTick } from '../../../src/core/claw-topology/jobs/outbo
 import { SUMMARY_INBOX_TYPE } from '../../../src/core/claw-topology/jobs/outbox-summary/write.js';
 import { DEDUP_DONE_WINDOW_MS } from '../../../src/core/claw-topology/jobs/outbox-summary/dedup.js';
 import { decodeOutboxSummaryGuidance } from '../../../src/core/claw-topology/jobs/outbox-summary/guidance-state.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, createOutboxReader, type OutboxReader, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 import { INBOX_INFLIGHT_DIR } from '../../../src/foundation/messaging/dirs.js';
 
@@ -64,7 +65,7 @@ function makeAudit() {
 async function listSummaries(
   root: string,
   sub: 'pending' | 'done',
-  fs: NodeFileSystem,
+  fs: FileSystem,
 ): Promise<string[]> {
   try {
     const dir = path.join(root, 'motion/inbox', sub);
@@ -81,7 +82,7 @@ async function listSummaries(
 
 describe('phase 42: runOutboxSummaryTick orchestration', () => {
   let root: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>['audit'];
   let events: ReturnType<typeof makeAudit>['events'];
   let inboxReader: InboxReader;
@@ -97,7 +98,7 @@ describe('phase 42: runOutboxSummaryTick orchestration', () => {
     await fsAsync.mkdir(path.join(root, 'motion/inbox/done'), { recursive: true });
     await fsAsync.mkdir(path.join(root, 'motion/inbox/failed'), { recursive: true });
     await fsAsync.mkdir(path.join(root, 'motion', INBOX_INFLIGHT_DIR), { recursive: true });
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     ({ audit, events } = makeAudit());
     inboxReader = createInboxReader(fs, audit, path.join(root, 'motion'));
     inboxWriter = createInboxWriter(

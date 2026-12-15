@@ -10,7 +10,7 @@ import { randomUUID } from 'crypto';
 import { setAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/process-evidence.js';
 import type {
@@ -19,7 +19,7 @@ import type {
 } from '../../src/foundation/process-exec/index.js';
 import { sweepOrphanWatchdogs } from '../../src/watchdog/orphan-sweep.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 const mocks = vi.hoisted(() => ({
   chestnutRoot: '',
@@ -109,7 +109,7 @@ describe('watchdog orphan sweep — owner records only', () => {
     fs.mkdirSync(chestnutDir, { recursive: true });
     mocks.chestnutRoot = chestnutDir;
     mocks.watchdogPid = null;
-    auditWriter = new AuditWriter(new NodeFileSystem({ baseDir: chestnutDir }), 'audit.tsv', null);
+    auditWriter = new AuditWriter(createNoFsyncFileSystem(chestnutDir), 'audit.tsv', null);
     setAuditWriter(auditWriter);
     auditSpy = vi.spyOn(auditWriter, 'write');
   });

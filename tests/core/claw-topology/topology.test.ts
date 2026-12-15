@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { createClawTopology, enumerateOrdinaryClaws } from '../../../src/core/claw-topology/topology.js';
 import { CLAW_TOPOLOGY_AUDIT_EVENTS } from '../../../src/core/claw-topology/audit-events.js';
@@ -9,12 +10,12 @@ import { makeClawId } from '../../../src/foundation/claw-identity/claw-id.js';
 
 describe('createClawTopology', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let auditWrites: [string, ...(string | number)[]][];
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
     auditWrites = [];
   });
 

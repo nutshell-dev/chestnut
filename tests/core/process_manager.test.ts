@@ -26,7 +26,8 @@ vi.mock('child_process', async (importOriginal) => {
 
 import { ProcessManager } from '../../src/foundation/process-manager/index.js';
 import { ProcessListUnavailable } from '../../src/foundation/process-exec/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAudit } from '../helpers/audit.js';
 import { spawnSync, spawn } from 'child_process';  // phase 273: hoist 5 dyn imports (vi.mock above hoisted by vitest)
@@ -41,16 +42,16 @@ import type { ProcessTargetObservation } from '../../src/foundation/process-exec
 const aliveObservation = (): ProcessTargetObservation => ({
   kind: 'alive', evidence: { version: 1, atMs: 0, facts: [] },
 });
-const liveProcessManager = (fs: NodeFileSystem, audit: ReturnType<typeof makeAudit>['audit']) =>
+const liveProcessManager = (fs: FileSystem, audit: ReturnType<typeof makeAudit>['audit']) =>
   new ProcessManager(fs, audit, undefined, undefined, aliveObservation);
 
 describe('ProcessManager', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     // 重装 vi.mock factory default（restoreAllMocks 后 chained mockImplementation 失效）
     vi.mocked(spawnSync).mockImplementation(() =>
       ({ status: 1, stdout: Buffer.from(''), stderr: Buffer.from('') }) as ReturnType<typeof import('child_process').spawnSync>

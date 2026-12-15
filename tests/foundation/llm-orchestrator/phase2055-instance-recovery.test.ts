@@ -2,7 +2,7 @@ import { descriptorFor, durableProviderCandidate, legacyProviderFactory } from '
 import { afterEach, describe, expect, it } from 'vitest';
 import * as fsNative from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { providerIdentity } from '../../../src/foundation/llm-orchestrator/provider-identity.js';
@@ -38,7 +38,7 @@ function adapter(name: string, call: ProviderAdapter['call']): ProviderAdapter {
 async function fixture(primary: ProviderAdapter, fallbacks: ProviderAdapter[] = []) {
   const dir = await createTrackedTempDir('phase2055-recovery-');
   dirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const events: LLMEvent[] = [];
   const sink: LLMEventSink = { emit: event => { events.push(event); } };
   const adapters = new Map([primary, ...fallbacks].map(item => [item.name, item]));

@@ -10,7 +10,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fsSync from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { ContractSystem, ONBOARDING_CONTRACT_ID, type ContractTerminalFact, type QueryAuditSink } from '../../../src/core/contract/index.js';
@@ -67,7 +68,7 @@ describe('phase 2094 Step C/R: 真实创建 / 取消 / 续作链 → 交付前�
     fsSync.rmSync(tempDir, { recursive: true, force: true });
   });
 
-  const fsFactory = (dir: string): NodeFileSystem => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string): FileSystem => createNoFsyncFileSystem(dir);
 
   /** 真实 ContractSystem（motion 侧，带真实取消投递）。 */
   function makeSystem(): ContractSystem {

@@ -9,7 +9,7 @@ import {
   SNAPSHOT_MAINTENANCE_DEFAULT_GIT_WARN_BYTES,
   SNAPSHOT_MAINTENANCE_DEFAULT_LOOSE_OBJECT_WARN_COUNT,
 } from '../../../src/foundation/snapshot/maintenance.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { exec } from '../../../src/foundation/process-exec/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -34,7 +34,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
 
   it('packs objects with --no-prune, preserves history, and returns repository/disk facts', async () => {
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, []);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, []);
     await snapshot.init();
     const beforeHead = head(dir);
 
@@ -86,7 +86,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
 
   it('emits actionable threshold warnings with actual values', async () => {
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, []);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, []);
     await snapshot.init();
 
     const result = await snapshot.maintain({
@@ -124,7 +124,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
       }
       return exec(command, args, options);
     };
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, [], undefined, failingExec);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, [], undefined, failingExec);
     await snapshot.init();
 
     const result = await snapshot.maintain();
@@ -140,7 +140,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
 
   it('does not start gc when already cancelled', async () => {
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, []);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, []);
     await snapshot.init();
     const controller = new AbortController();
     controller.abort();
@@ -158,7 +158,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
 
   it('serializes maintenance and commit git operations', async () => {
     const audit = makeMockAudit();
-    await new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), makeMockAudit(), []).init();
+    await new Snapshot(dir, createNoFsyncFileSystem(dir), makeMockAudit(), []).init();
     let active = 0;
     let maxActive = 0;
     const trackedExec: typeof exec = async (command, args, options) => {
@@ -171,7 +171,7 @@ describe('Snapshot maintenance (phase 2196)', () => {
         active--;
       }
     };
-    const snapshot = new Snapshot(dir, new NodeFileSystem({ baseDir: dir }), audit, [], undefined, trackedExec);
+    const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, [], undefined, trackedExec);
     await writeFile(path.join(dir, 'data.txt'), 'commit during maintenance\n');
 
     const [maintenance, commit] = await Promise.all([

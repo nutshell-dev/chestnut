@@ -3,7 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type * as readline from 'node:readline';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { collectExplicitLLMConfig } from '../../src/cli/llm-config-editor.js';
 
 let root: string;
@@ -45,7 +45,7 @@ async function runEditor(answers: string[], name: string) {
   };
   const created: { ref: string; value: string }[] = [];
   const result = await collectExplicitLLMConfig(
-    { fsFactory: baseDir => new NodeFileSystem({ baseDir }) },
+    { fsFactory: baseDir => createNoFsyncFileSystem(baseDir) },
     rl,
     question,
     created,

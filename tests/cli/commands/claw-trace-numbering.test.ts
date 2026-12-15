@@ -17,13 +17,13 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { clawTraceCommand } from '../../../src/cli/commands/claw-trace.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CliError } from '../../../src/cli/errors.js';
 import { makeContractId } from '../../../src/core/contract/types.js';
 import { getClawDir, getClawConfigPath } from '../../../src/foundation/claw-identity/index.js';
 import { makeClawCommandDeps, type FakeClawCommandDeps } from '../../helpers/claw-command-deps.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 vi.mock('../../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../../src/foundation/claw-identity/instance-paths.js')>();

@@ -25,7 +25,7 @@ import {
 } from '../../../src/foundation/config-store/index.js';
 import type { ConfigSchema } from '../../../src/foundation/config-store/store.js';
 import type { ConfigStoreErrorCode } from '../../../src/foundation/config-store/errors.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 
 interface TestConfig {
@@ -54,7 +54,7 @@ const testSchema: ConfigSchema<TestConfig> = {
   },
 };
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 let tempDir: string;
 let configPath: string;
@@ -272,7 +272,7 @@ describe('config-store: writeYamlConfig', () => {
   });
 
   it('write 委托 FileSystem atomic writer', () => {
-    const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    const nodeFs = createNoFsyncFileSystem(tempDir);
     const spy = vi.spyOn(nodeFs, 'writeAtomicSync');
     writeYamlConfig({ fsFactory: () => nodeFs }, configPath, { name: 'chestnut' });
     expect(spy).toHaveBeenCalledOnce();

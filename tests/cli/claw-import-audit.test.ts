@@ -9,11 +9,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { importCommand } from '../../src/cli/commands/claw-import.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { CLI_AUDIT_EVENTS } from '../../src/cli/audit-events.js';
 import { makeClawCommandDeps } from '../helpers/claw-command-deps.js';
 
-const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 
 describe('claw import audit emit (phase 1452 Step B)', () => {
   let tmpDir: string;

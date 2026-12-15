@@ -9,7 +9,8 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
@@ -26,8 +27,8 @@ afterEach(() => {
 
 describe('ContractSystem - audit lifecycle + moveToArchive (phase 1347 split)', () => {
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  let nodeFs: FileSystem;
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(async () => {
     testDir = path.join(
@@ -41,7 +42,7 @@ describe('ContractSystem - audit lifecycle + moveToArchive (phase 1347 split)', 
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = createNoFsyncFileSystem(clawDir);
     const mockAudit = makeMockAudit();
     manager = new ContractSystem({ clawDir, clawId: 'test-claw', fs: nodeFs, audit: mockAudit, toolRegistry: createToolRegistry(), fsFactory,
     clawsDir: '/tmp/test/claws',
