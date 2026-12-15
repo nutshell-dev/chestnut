@@ -115,12 +115,12 @@ import { makeFakeSpawnedChild } from '../helpers/fake-spawned-child.js';
 import { setTimeout as setTimeoutP } from 'timers/promises';
 import { createProcessManagerForCLI } from '../../src/foundation/process-manager/factories.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { WATCHDOG_AUDIT_EVENTS } from '../../src/watchdog/audit-events.js';
 import { aliveLiveness, deadLiveness } from '../helpers/liveness-fixtures.js';
 import { aliveWatchdogProcessDeps, lifecycleForLiveness } from '../helpers/watchdog-loop.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 // ─── Existing: logWithAudit ──────────────────────────────────────────────────
 
@@ -141,7 +141,7 @@ describe('logWithAudit — A1 clearance', () => {
     });
 
     auditWriter = new AuditWriter(
-      new NodeFileSystem({ baseDir: chestnutDir }),
+      createNoFsyncFileSystem(chestnutDir),
       'audit.tsv',
       null,
     );
@@ -230,7 +230,7 @@ describe('shutdownWatchdog — fix 005: save state on signal', () => {
     });
 
     auditWriter = new AuditWriter(
-      new NodeFileSystem({ baseDir: chestnutDir }),
+      createNoFsyncFileSystem(chestnutDir),
       'audit.tsv',
       null,
     );
@@ -418,7 +418,7 @@ describe('startCommand', () => {
   });
 
   it('logs "already running" if watchdog is alive before spawn', async () => {
-    const chestnutFs = new NodeFileSystem({ baseDir: path.join(tmpDir, '.chestnut') });
+    const chestnutFs = createNoFsyncFileSystem(path.join(tmpDir, '.chestnut'));
     const owner = newWatchdogAttempt(process.pid);
     prepareCandidate(chestnutFs, owner);
     commitOwnership(chestnutFs, owner);

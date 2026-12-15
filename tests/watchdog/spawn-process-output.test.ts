@@ -6,7 +6,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { WATCHDOG_PATHS } from '../../src/watchdog/layout.js';
 import { _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import {
@@ -45,7 +46,7 @@ vi.mock('../../src/watchdog/watchdog-pid.js', async (importOriginal) => {
   };
 });
 
-const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir);
 const originalRoot = process.env.CHESTNUT_ROOT;
 let tmpDir: string;
 

@@ -8,7 +8,8 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import * as fsPromises from 'fs/promises';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { stopProcess } from '../../../src/foundation/process-manager/stop.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { PROCESS_MANAGER_AUDIT_EVENTS } from '../../../src/foundation/process-manager/audit-events.js';
@@ -76,20 +77,20 @@ interface Fixture {
 function makeCtx(baseDir: string, seams: Partial<ProcessManagerContext>): Fixture {
   const { audit, events } = makeAudit();
   return {
-    ctx: { fs: new NodeFileSystem({ baseDir }), audit, ...seams },
+    ctx: { fs: createNoFsyncFileSystem(baseDir), audit, ...seams },
     auditEvents: events as Array<[string, ...(string | number)[]]>,
   };
 }
 
 describe('stopProcess owner-session contract (phase 2280 E05)', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let daemonDir: ReturnType<typeof testClawDaemonDir>;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     tempDir = await createTrackedTempDir('stop-owner-');
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     daemonDir = testClawDaemonDir(tempDir, 'claw-stop');
     await fsPromises.mkdir(daemonDir, { recursive: true });
   });

@@ -1,6 +1,7 @@
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
@@ -17,7 +18,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 const POLL_INTERVAL_MS = 5;
 
 let tempDir: string | undefined;
-let nodeFs: NodeFileSystem;
+let nodeFs: FileSystem;
 let ctx: ProcessManagerContext;
 const daemonDir = () => testClawDaemonDir(tempDir!, 'claw-lifecycle');
 
@@ -61,7 +62,7 @@ async function nextFor(
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   tempDir = await createTrackedTempDir('lifecycle-observation-');
-  nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  nodeFs = createNoFsyncFileSystem(tempDir);
   const { audit } = makeAudit();
   ctx = { fs: nodeFs, audit };
   // Phase 2280 E05: production establishes the resource root before requests.

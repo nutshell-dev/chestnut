@@ -16,6 +16,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { TestRuntime } from '../helpers/test-runtime.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -102,7 +103,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('首 turn lastIdentityHash undefined / 不触发 archive', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -130,7 +131,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('turn 2 identityContent 不变 / 不触发 archive', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -158,7 +159,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('turn 2 identityContent 变 / archive + new instance + inherited all', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     // factorySpy BEFORE Runtime construction so the closure captures the spy
     const factorySpy = vi.spyOn(deps, 'dialogStoreFactory');
 
@@ -194,7 +195,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('strategy "none" / inherited 0 messages', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const factorySpy = vi.spyOn(deps, 'dialogStoreFactory');
 
     const runtime = new TestRuntime({
@@ -228,7 +229,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('strategy "last-turn" / inherited 最近 user msg 起切片', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const factorySpy = vi.spyOn(deps, 'dialogStoreFactory');
 
     const runtime = new TestRuntime({
@@ -274,7 +275,7 @@ describe('Runtime regime switch (phase 521)', () => {
   });
 
   it('regime_switch audit event 载荷完整', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,

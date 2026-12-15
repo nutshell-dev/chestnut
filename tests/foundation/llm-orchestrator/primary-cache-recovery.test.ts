@@ -2,7 +2,7 @@ import { descriptorFor, durableProviderCandidate, legacyProviderFactory } from '
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fsNative from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMOrchestrator, LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/index.js';
@@ -57,7 +57,7 @@ function ephemeral(adapters: ProviderAdapter[], resetTimeoutMs?: number, events?
 async function durable(adapters: ProviderAdapter[]) {
   const dir = await createTrackedTempDir('primary-cache-recovery-');
   dirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const makeOwner = (nextAdapters = adapters) => createLLMOrchestrator({
     lifecycle: { mode: 'durable', fs },
     primary: durableProviderCandidate(config(nextAdapters[0].name)),

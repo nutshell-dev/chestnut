@@ -24,7 +24,7 @@ import { RANDOM_DREAM_SYSTEM_PROMPT } from '../../../src/core/memory/prompts/ran
 import { SUBAGENT_WORKSPACE_PROMPT_TEMPLATE } from '../../../src/templates/prompts/subagent.js';
 import { prepareRandomDreamInputFixture } from './random-dream-prepare-fixture.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createClawTopology, MOTION_CLAW_ID } from '../../../src/core/claw-topology/index.js';
 import type { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -57,14 +57,14 @@ const mockAudit = {
 };
 
 function makeOpts(chestnutRoot: string, motionDir: string, notifyMotion?: RandomDreamOptions['notifyMotion']): RandomDreamOptions {
-  const fileSystem = new NodeFileSystem({ baseDir: chestnutRoot });
+  const fileSystem = createNoFsyncFileSystem(chestnutRoot);
   return {
     clawTopology: createClawTopology({ fs: fileSystem, chestnutRoot, motionDir }),
     motionDir: motionDir as any,
     taskSystem: makeMockTaskSystem(),
     prepareSubagentInput: prepareRandomDreamInputFixture,
     fs: fileSystem,
-    motionFs: new NodeFileSystem({ baseDir: motionDir }),
+    motionFs: createNoFsyncFileSystem(motionDir),
     get completionGate() { return fixtureCompletionGate(this.motionFs); },
     audit: mockAudit as any,
     notifyMotion: notifyMotion ?? vi.fn().mockResolvedValue(undefined),
@@ -249,7 +249,7 @@ describe('random-dream durable delivery (phase 1159 Step D)', () => {
       'utf-8'
     );
 
-    const motionFileSystem = new NodeFileSystem({ baseDir: motionDir });
+    const motionFileSystem = createNoFsyncFileSystem(motionDir);
     vi.spyOn(motionFileSystem, 'list').mockRejectedValue(Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' }));
     const notifyMotion = vi.fn().mockResolvedValue(undefined);
 

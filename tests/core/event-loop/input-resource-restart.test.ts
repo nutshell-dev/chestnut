@@ -6,6 +6,7 @@ import { CACHE_TTL_MS } from '../../../src/core/context_manager/constants.js';
 import { LLM_REQUEST_BLOCKED_STATE_FILE } from '../../../src/core/event-loop/constants.js';
 import type { LLMRequestBlockedState } from '../../../src/core/event-loop/types.js';
 import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
@@ -91,6 +92,7 @@ describe('input resource recovery across a real runtime restart', () => {
       try {
         const deps = await makeRuntimeDeps({
           clawId: 'phase2326', clawDir, llmConfig, auditOverride: auditWriter,
+          fsFactory: createNoFsyncFileSystem,
         });
         await deps.sessionManager.save({
           systemPrompt: 'fixture', messages: manyMessages(4), toolsForLLM: [],
@@ -167,6 +169,7 @@ describe('input resource recovery across a real runtime restart', () => {
 
         const restartedDeps = await makeRuntimeDeps({
           clawId: 'phase2326', clawDir, llmConfig, auditOverride: auditWriter,
+          fsFactory: createNoFsyncFileSystem,
         });
         const restarted = new Runtime({
           clawId: 'phase2326', clawDir, llmConfig, dependencies: restartedDeps,

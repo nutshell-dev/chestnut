@@ -32,7 +32,8 @@ import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { ASYNC_TASK_SYSTEM_INBOX_MESSAGE_TYPES } from '../../../src/core/async-task-system/inbox-formatter.js';
 import type { AsyncTaskSystemOptions } from '../../../src/core/async-task-system/system.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT, createInboxMessageTypeRegistry, registerInboxMessageTypes } from '../../../src/foundation/messaging/index.js';
 import { INBOX_INFLIGHT_DIR } from '../../../src/foundation/messaging/dirs.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
@@ -149,7 +150,7 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
   const systems: AsyncTaskSystem[] = [];
   let baseDir: string;
   let inboxPendingDir: string;
-  let realFs: NodeFileSystem;
+  let realFs: FileSystem;
   let audit: ReturnType<typeof makeAudit>['audit'];
   let events: ReturnType<typeof makeAudit>['events'];
 
@@ -165,7 +166,7 @@ describe('phase 1836: task_queue_overflow 超限通知新语义真实生产链',
     await fs.mkdir(path.join(baseDir, 'inbox', 'done'), { recursive: true });
     await fs.mkdir(path.join(baseDir, 'inbox', 'failed'), { recursive: true });
     await fs.mkdir(path.join(baseDir, INBOX_INFLIGHT_DIR), { recursive: true });
-    realFs = new NodeFileSystem({ baseDir });
+    realFs = createNoFsyncFileSystem(baseDir);
     ({ audit, events } = makeAudit());
   });
 

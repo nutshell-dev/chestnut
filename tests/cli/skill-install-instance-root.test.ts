@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { execSync, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { newUuid } from '../../src/foundation/node-utils/index.js';
@@ -20,7 +20,7 @@ const SKILL_MD = (name: string, desc: string, body: string): string =>
 
 describe.skipIf(!gitAvailable)('skill install create-only instance root', () => {
   let tmpDir: string;
-  const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const parentSkillsDir = () => path.join(tmpDir, 'skills');
   const motionSkillDir = () => path.join(tmpDir, '.chestnut', 'motion', 'skills', 'myskill');
 

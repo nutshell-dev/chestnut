@@ -13,6 +13,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import { TestRuntime } from '../helpers/test-runtime.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -100,7 +101,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('step 6 newSessionManager.save throws → oldSessionManager 不变（reorder 真生效）', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const originalFactory = deps.dialogStoreFactory;
 
     // Mock factory BEFORE Runtime construction so the closure captures it
@@ -144,7 +145,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('step 6 save throws → recovery file dump 到 dialog dir', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const originalFactory = deps.dialogStoreFactory;
 
     // Mock factory BEFORE Runtime construction
@@ -207,7 +208,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('save throws + dump throws → final fallback audit (phase=save_and_dump)', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const originalFactory = deps.dialogStoreFactory;
 
     // Mock factory BEFORE Runtime construction
@@ -265,7 +266,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('happy path：save 成功 → commit this.sessionManager + audit REGIME_SWITCH', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const originalFactory = deps.dialogStoreFactory;
 
     let capturedNewSessionManager: unknown;
@@ -324,7 +325,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('phase 1850 Step D ②: post-commit cleanup runs after switch commit + identity hash update', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const originalFactory = deps.dialogStoreFactory;
 
     let capturedNewSessionManager: unknown;
@@ -384,7 +385,7 @@ describe('Runtime regime switch atomicity (phase 600 / A.regime-switch-atomicity
   });
 
   it('phase 1850 Step D ④: cleanup throw does not roll back commit decision nor retrigger switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
 
     const runtime = new TestRuntime({
       clawId: 'test-claw',

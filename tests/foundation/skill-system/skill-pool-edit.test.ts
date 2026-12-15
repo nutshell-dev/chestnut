@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPoolEdit,
   type SkillPoolEdit,
@@ -39,7 +39,7 @@ describe('SkillPoolEdit', () => {
     const options = {
       poolDir,
       versionStoreRoot: root,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       audit,
     };
     pool = createSkillPool({ ...options, versionStore: world.access() });
@@ -101,7 +101,7 @@ describe('SkillPoolEdit', () => {
     const realPool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
-      fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: dir => createNoFsyncFileSystem(dir),
       audit: makeAudit().audit,
       versionStore: REAL_VERSION_STORE_ACCESS,
     });

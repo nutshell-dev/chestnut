@@ -38,6 +38,7 @@ import type { LLMResponse } from '../../../src/foundation/llm-provider/types.js'
 
 import { TestRuntime } from '../../helpers/test-runtime.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { processRuntimeMessage } from '../../helpers/process-runtime-message.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -120,7 +121,7 @@ describe('regime switch post-commit readFileState clear e2e (phase 1850 Step D /
     opts?: { archiveFails?: boolean },
   ) {
     const audit = makeAudit();
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', auditOverride: audit.audit });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', auditOverride: audit.audit, fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,

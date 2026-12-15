@@ -10,7 +10,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { ProcessManager, ProcessSpawnConflictError } from '../../src/foundation/process-manager/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { DEAD_PID } from '../helpers/dead-pid.js';
 import { writeActiveGenerationSync } from '../helpers/generation-fixtures.js';
 import type { ProcessRef, ProcessTargetObservation } from '../../src/foundation/process-exec/index.js';
@@ -23,14 +24,14 @@ const aliveObservation: ProcessTargetObservation = {
 
 describe('ProcessManager', () => {
   let tempDir: string;
-  let fsInstance: NodeFileSystem;
+  let fsInstance: FileSystem;
   let processManager: ProcessManager;
   let audit: { write: (...args: any[]) => void };
   let auditEvents: Array<[string, ...any[]]>;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fsInstance = new NodeFileSystem({ baseDir: tempDir });
+    fsInstance = createNoFsyncFileSystem(tempDir);
     auditEvents = [];
     audit = {
       write: (...args: any[]) => auditEvents.push(args as [string, ...any[]]),

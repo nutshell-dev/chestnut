@@ -11,6 +11,8 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import type { ProcessManagerContext, DaemonDir } from '../../../src/foundation/process-manager/types.js';
@@ -35,7 +37,7 @@ import { encodeProcessEvidence } from '../../../src/foundation/process-exec/proc
 
 describe('phase 1945 Step B: updateActiveBusinessFact（PM active 业务事实更新）', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let daemonDir: DaemonDir;
   let audit: ReturnType<typeof makeAudit>['audit'];
   let ctx: ProcessManagerContext;
@@ -45,7 +47,7 @@ describe('phase 1945 Step B: updateActiveBusinessFact（PM active 业务事实�
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('business-fact-update-');
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     daemonDir = testClawDaemonDir(tempDir, 'gen-a');
     ({ audit } = makeAudit());
     ctx = installLegacyProcessRefInspector({

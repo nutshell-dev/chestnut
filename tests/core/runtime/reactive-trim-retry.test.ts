@@ -12,6 +12,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
 import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
@@ -99,7 +100,7 @@ describe('runtime reactive trim+retry path', () => {
   });
 
   async function makeRuntime(contextTrimPolicy?: Partial<TrimRuntimePolicy>) {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new Runtime({
       clawId: 'test-claw',
       clawDir: testClawDir,
@@ -650,7 +651,7 @@ describe('Phase 2149 reactive persisted-candidate gate', () => {
     const testTempDir = await createTempDir('chestnut-phase2149-reactive-');
     const testClawDir = path.join(testTempDir, 'claws', 'test-claw');
     await fs.mkdir(testClawDir, { recursive: true });
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new Runtime({
       clawId: 'test-claw', clawDir: testClawDir, llmConfig: createMockLLMConfig(),
       dependencies: deps, idleTimeoutMs: 0, contextTrimmingEnabled: true,

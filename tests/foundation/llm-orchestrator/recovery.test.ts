@@ -8,7 +8,7 @@ import * as path from 'node:path';
 import * as fsNative from 'node:fs';
 import { vi } from 'vitest';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import {
   deriveLLMRecoverySchedule,
@@ -103,7 +103,7 @@ function controllerOf(owner: LLMOrchestratorOwner): LLMRecoveryControllerImpl {
 async function makeFixture(opts: FixtureOpts = {}) {
   const dir = await createTrackedTempDir('recovery-');
   cleanupDirs.push(dir);
-  const baseFs = new NodeFileSystem({ baseDir: dir });
+  const baseFs = createNoFsyncFileSystem(dir);
   const fs = opts.wrapFs ? opts.wrapFs(baseFs) : baseFs;
   const emitted: LLMEvent[] = [];
   const baseSink: LLMEventSink = { emit: event => { emitted.push(event); } };
@@ -1091,7 +1091,7 @@ describe('Phase 2245 entry-keyed scheduling', () => {
   it('keeps equal connections independent across quota failover, disk and restart', async () => {
     const dir = await createTrackedTempDir('recovery-equal-entries-');
     cleanupDirs.push(dir);
-    const fs = new NodeFileSystem({ baseDir: dir });
+    const fs = createNoFsyncFileSystem(dir);
     const input = providerConfig('shared');
     const calls: unknown[] = [];
     const sharedAdapter = makeAdapter('shared', async options => {

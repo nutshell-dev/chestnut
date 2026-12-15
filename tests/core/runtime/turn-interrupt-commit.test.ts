@@ -14,6 +14,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { StepAbortError } from '../../../src/core/step-executor/index.js';
 import type { InboxMessage, InboxHandle } from '../../../src/foundation/messaging/types.js';
 
@@ -128,7 +129,7 @@ describe('turn interrupt: graceful → commit (phase 1375)', () => {
   }
 
   async function makeInterruptRuntime() {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new InterruptTestRuntime({
       clawId: 'edge-claw',
       clawDir: testClawDir,

@@ -8,7 +8,8 @@ import {
 } from '../../src/core/subagent/index.js';
 import { TASKS_SYNC_SPAWN_DIR } from '../../src/core/spawn-system/index.js';
 import { TASKS_SYNC_SUBAGENT_DIR } from '../../src/core/subagent/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { NodeFileSystem, type FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { scanSubagentResults } from '../../src/cli/commands/subagent-helpers.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
@@ -40,11 +41,11 @@ function snapshot(root: string): Record<string, string> {
 
 describe('Phase 2248 Step J CLI execution status', () => {
   let tempDir: string;
-  let clawFs: NodeFileSystem;
+  let clawFs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTrackedTempDir('chestnut-cli-execution-status-');
-    clawFs = new NodeFileSystem({ baseDir: tempDir });
+    clawFs = createNoFsyncFileSystem(tempDir);
   });
 
   afterEach(async () => {
@@ -75,7 +76,7 @@ describe('Phase 2248 Step J CLI execution status', () => {
   }
 
   async function scan() {
-    return scanSubagentResults({ fsFactory: baseDir => new NodeFileSystem({ baseDir }) }, tempDir);
+    return scanSubagentResults({ fsFactory: baseDir => createNoFsyncFileSystem(baseDir) }, tempDir);
   }
 
   it.each([
@@ -210,7 +211,7 @@ describe('Phase 2248 Step J CLI execution status', () => {
     const entries = await scanSubagentResults({
       fsFactory: baseDir => baseDir === tempDir
         ? new ReadFailureFileSystem(baseDir, 'execution/input.json')
-        : new NodeFileSystem({ baseDir }),
+        : createNoFsyncFileSystem(baseDir),
     }, tempDir);
     expect(entries[0]).toMatchObject({ status: 'error', source: 'execution' });
     expect(entries[0].error?.reason).toContain('injected execution read failure');

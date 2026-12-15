@@ -10,13 +10,14 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
 
 
 describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: FileSystem;
   let auditCalls: Array<{ type: string; cols: string[] }>;
   let reader: InboxReader;
   let writer: InboxWriter;
@@ -26,7 +27,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     testDir = path.join(tmpdir(), `inbox-ack-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = createNoFsyncFileSystem(testDir);
     auditCalls = [];
     const audit = {
       write(type: string, ...cols: (string | number)[]) {

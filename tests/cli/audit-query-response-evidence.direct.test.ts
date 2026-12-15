@@ -14,7 +14,8 @@ import { createProviderInputFactory } from '../../src/foundation/llm-provider/pr
 import { createRequestEvidence } from '../../src/foundation/llm-provider/response-evidence.js';
 import { createAuditWriter } from '../../src/foundation/audit/factory.js';
 import { createAuditReader, type AuditRecord } from '../../src/foundation/audit/reader.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 
@@ -59,18 +60,18 @@ function frames(text: string): unknown[] {
   ];
 }
 
-function makeFixture(): { tempDir: string; motionDir: string; fs: NodeFileSystem; writer: ReturnType<typeof createAuditWriter> } {
+function makeFixture(): { tempDir: string; motionDir: string; fs: FileSystem; writer: ReturnType<typeof createAuditWriter> } {
   const tempDir = createTrackedTempDirSync('chestnut-phase2321-cli-direct-');
   const motionDir = path.join(tempDir, '.chestnut', 'motion');
   fsNative.mkdirSync(motionDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: motionDir });
+  const fs = createNoFsyncFileSystem(motionDir);
   const writer = createAuditWriter(fs, 'audit.tsv');
   return { tempDir, motionDir, fs, writer };
 }
 
 async function writeProductionEvidence(
   writer: ReturnType<typeof createAuditWriter>,
-  fs: NodeFileSystem,
+  fs: FileSystem,
   text: string,
   file = 'audit.tsv',
 ): Promise<{ requestId: string; rows: AuditRecord[] }> {
@@ -87,7 +88,7 @@ async function writeProductionEvidence(
   return { requestId: col(rows[0]!, 'request')!, rows };
 }
 
-async function readRows(fs: NodeFileSystem, file = 'audit.tsv'): Promise<AuditRecord[]> {
+async function readRows(fs: FileSystem, file = 'audit.tsv'): Promise<AuditRecord[]> {
   const reader = createAuditReader(fs, file);
   const rows: AuditRecord[] = [];
   try {
@@ -131,7 +132,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     process.env.CHESTNUT_ROOT = fixture.tempDir;
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: requestId }, json: true },
     );
 
@@ -179,7 +180,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     process.env.CHESTNUT_ROOT = fixture.tempDir;
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: 'req-f06-response' }, json: true },
     );
     const responseOutput = parseStdoutLines();
@@ -195,7 +196,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     stdoutSpy.mockClear();
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: 'req-f06-legacy' }, json: true },
     );
     const legacyOutput = parseStdoutLines();
@@ -213,7 +214,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     process.env.CHESTNUT_ROOT = fixture.tempDir;
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', allFiles: true, type: 'llm_response_evidence', json: true },
     );
 
@@ -230,7 +231,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     process.env.CHESTNUT_ROOT = fixture.tempDir;
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: requestId }, json: true },
     );
 
@@ -247,7 +248,7 @@ describe('Phase 2321 D — direct auditQueryCommand over durable evidence', () =
 
     process.env.CHESTNUT_ROOT = fixture.tempDir;
     await auditQueryCommand(
-      makeAuditCommandDeps(dir => new NodeFileSystem({ baseDir: dir })),
+      makeAuditCommandDeps(dir => createNoFsyncFileSystem(dir)),
       { claw: 'motion', file: 'audit', type: 'llm_response_evidence', col: { request: 'not-recorded' }, json: true },
     );
 

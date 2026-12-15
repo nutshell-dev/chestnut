@@ -17,7 +17,7 @@ import { readWorkspaceWatchdogConfig } from '../../src/watchdog/workspace-config
 import { ensureWatchdog } from '../../src/watchdog/ensure.js';
 import { setAuditWriter, _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { WatchdogOwnerInspectionError } from '../../src/watchdog/watchdog-pid.js';
 import {
   newWatchdogAttempt,
@@ -83,14 +83,14 @@ describe('ensureWatchdog 目录 authority', () => {
   let chestnutDir: string;
   let auditWriter: AuditWriter;
   const originalRoot = process.env.CHESTNUT_ROOT;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   /** mock spawnWatchdogCandidate 模拟子进程 commit：winner 占 active、并发 loser 不改 active */
   function mockSpawnSimulatesChildCommit(): void {
     spawnCount = 0;
     vi.mocked(spawnWatchdogCandidate).mockImplementation(async (_factory, admittedAttemptId) => {
       spawnCount++;
-      const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+      const chestnutFs = createNoFsyncFileSystem(chestnutDir);
       const admission = admittedAttemptId
         ? readWatchdogCandidateAdmission(chestnutFs, admittedAttemptId)
         : null;
@@ -131,7 +131,7 @@ describe('ensureWatchdog 目录 authority', () => {
     process.env.CHESTNUT_ROOT = '/test/root';
 
     auditWriter = new AuditWriter(
-      new NodeFileSystem({ baseDir: chestnutDir }),
+      createNoFsyncFileSystem(chestnutDir),
       'audit.tsv',
       null,
     );
@@ -151,7 +151,7 @@ describe('ensureWatchdog 目录 authority', () => {
   });
 
   it('alive fast-path：合法 alive active owner 存在时不 spawn', async () => {
-    const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const chestnutFs = createNoFsyncFileSystem(chestnutDir);
     const record = newWatchdogAttempt(process.pid);
     prepareCandidate(chestnutFs, record);
     commitOwnership(chestnutFs, record);
@@ -226,7 +226,7 @@ describe('ensureWatchdog 目录 authority', () => {
     expect(activeOwnerToken()).not.toBeNull();
 
     const windowId = spawned[0].kind === 'candidate_spawned' ? spawned[0].windowId : '';
-    const window = inspectWatchdogRecoveryWindow(new NodeFileSystem({ baseDir: chestnutDir }), windowId);
+    const window = inspectWatchdogRecoveryWindow(createNoFsyncFileSystem(chestnutDir), windowId);
     expect(window).toMatchObject({
       candidateCount: WATCHDOG_CANDIDATE_BUDGET,
       budget: WATCHDOG_CANDIDATE_BUDGET,

@@ -18,6 +18,7 @@ import { buildMotionSystemPrompt } from '../../src/core/runtime/create-runtime.j
 import { TestRuntime } from '../helpers/test-runtime.js';
 import type { LLMOrchestratorConfig } from '../../src/foundation/llm-orchestrator/types.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 // 测试用的 LLM 配置
 const mockLLMConfig: LLMOrchestratorConfig = {
@@ -49,7 +50,7 @@ async function cleanupDir(clawDir: string): Promise<void> {
 }
 
 async function createMotionRuntime(options: { clawId: string; clawDir: string; llmConfig: LLMOrchestratorConfig }) {
-  const deps = await makeRuntimeDeps({ clawDir: options.clawDir, clawId: options.clawId, llmConfig: options.llmConfig });
+  const deps = await makeRuntimeDeps({ clawDir: options.clawDir, clawId: options.clawId, llmConfig: options.llmConfig, fsFactory: createNoFsyncFileSystem });
   return new TestRuntime({
     ...options,
     dependencies: deps,

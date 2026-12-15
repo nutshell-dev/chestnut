@@ -14,6 +14,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   MaxStepsExceededError,
   WallTimeExceededError,
@@ -121,7 +122,7 @@ describe('Runtime crash handling (phase 1121 Step B)', () => {
   });
 
   async function makeCrashRuntime() {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new CrashTestRuntime({
       clawId: 'edge-claw',
       clawDir: testClawDir,

@@ -11,7 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem, isFileNotFound } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem, isFileNotFound, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { formatErr } from '../../../src/foundation/node-utils/index.js';
 import { EvolutionSystem, type MotionReviewContext } from '../../../src/core/evolution-system/system.js';
@@ -67,7 +68,7 @@ function auditEvent(
 interface Fixture {
   baseDir: string;
   motionDir: string;
-  motionFs: NodeFileSystem;
+  motionFs: FileSystem;
   clawsBaseDir: string;
   clawDir: string;
   contractId: ContractId;
@@ -79,7 +80,7 @@ interface Fixture {
 
 function managerFactory(): MotionReviewContext['clawContractManagerFactory'] {
   return (async (clawDir: string) => {
-    const clawFs = new NodeFileSystem({ baseDir: clawDir });
+    const clawFs = createNoFsyncFileSystem(clawDir);
     const readFirst = async (paths: string[]): Promise<string> => {
       for (const candidate of paths) {
         try {
@@ -117,7 +118,7 @@ async function createFixture(): Promise<Fixture> {
   const clawDir = path.join(clawsBaseDir, 'claw-a');
   const contractId = makeContractId(`c-${randomUUID()}`);
 
-  const clawFs = new NodeFileSystem({ baseDir: clawDir });
+  const clawFs = createNoFsyncFileSystem(clawDir);
   await clawFs.ensureDir(`contract/active/${contractId}`);
   await clawFs.writeAtomic(
     `contract/active/${contractId}/contract.yaml`,
@@ -134,7 +135,7 @@ async function createFixture(): Promise<Fixture> {
     }),
   );
 
-  const motionFs = new NodeFileSystem({ baseDir: motionDir });
+  const motionFs = createNoFsyncFileSystem(motionDir);
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(motionDir, motionFs, audit.audit as never);
   taskOwners.push(taskSystem);
@@ -144,7 +145,7 @@ async function createFixture(): Promise<Fixture> {
     motionBaseDir: motionDir,
     motionAudit: audit.audit,
     clawsBaseDir,
-    clawFsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    clawFsFactory: (dir: string) => createNoFsyncFileSystem(dir),
     clawContractManagerFactory: managerFactory(),
   };
   const system = new EvolutionSystem({
@@ -176,7 +177,7 @@ function outcomePath(contractId: ContractId): string {
   return `${ORPHAN_OUTCOMES_DIR}/${contractId}.json`;
 }
 
-async function readOptional(fs: NodeFileSystem, filePath: string): Promise<string | null> {
+async function readOptional(fs: FileSystem, filePath: string): Promise<string | null> {
   try {
     return await fs.read(filePath);
   } catch (err) {
@@ -185,7 +186,7 @@ async function readOptional(fs: NodeFileSystem, filePath: string): Promise<strin
   }
 }
 
-async function listNames(fs: NodeFileSystem, dir: string): Promise<string[]> {
+async function listNames(fs: FileSystem, dir: string): Promise<string[]> {
   try {
     return (await fs.list(dir, { includeDirs: false })).map(entry => entry.name).sort();
   } catch (err) {
@@ -194,7 +195,7 @@ async function listNames(fs: NodeFileSystem, dir: string): Promise<string[]> {
   }
 }
 
-async function taskFiles(fs: NodeFileSystem): Promise<string[]> {
+async function taskFiles(fs: FileSystem): Promise<string[]> {
   const files: string[] = [];
   for (const dir of [
     TASKS_QUEUES_PENDING_DIR,
@@ -221,7 +222,7 @@ interface ExistsProbe {
   restore: () => void;
 }
 
-function installExistsProbe(fs: NodeFileSystem, rules: ExistsRule[]): ExistsProbe {
+function installExistsProbe(fs: FileSystem, rules: ExistsRule[]): ExistsProbe {
   const calls: string[] = [];
   const counts = new Map<string, number>();
   const original = fs.exists.bind(fs);
@@ -251,7 +252,7 @@ interface MoveSpyOptions {
 }
 
 function armMoveFailure(
-  fs: NodeFileSystem,
+  fs: FileSystem,
   error: Error,
   options: MoveSpyOptions = {},
 ): ReturnType<typeof vi.spyOn<NodeFileSystem, 'move'>> {
@@ -304,7 +305,7 @@ async function dispatchingItem(f: Fixture): Promise<RetrospectiveWorkItem> {
 }
 
 async function archiveActiveContract(f: Fixture): Promise<void> {
-  const clawFs = new NodeFileSystem({ baseDir: f.clawDir });
+  const clawFs = createNoFsyncFileSystem(f.clawDir);
   await clawFs.moveDir(
     `contract/active/${f.contractId}`,
     `contract/archive/completed/${f.contractId}`,
@@ -312,7 +313,7 @@ async function archiveActiveContract(f: Fixture): Promise<void> {
 }
 
 async function freshSystem(f: Fixture): Promise<EvolutionSystem> {
-  const fs = new NodeFileSystem({ baseDir: f.motionDir });
+  const fs = createNoFsyncFileSystem(f.motionDir);
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(f.motionDir, fs, audit.audit as never);
   taskOwners.push(taskSystem);
@@ -643,7 +644,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
+      const recoveredFs = createNoFsyncFileSystem(f.motionDir);
       const recoveredStore = new RetrospectiveStore({
         fs: recoveredFs,
         audit: makeAudit().audit,
@@ -682,7 +683,7 @@ describe('Phase 2290 Step C: move failure + reconciliation query failure', () =>
       probe.restore();
       moveSpy.mockRestore();
 
-      const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
+      const recoveredFs = createNoFsyncFileSystem(f.motionDir);
       const recoveredStore = new RetrospectiveStore({
         fs: recoveredFs,
         audit: makeAudit().audit,

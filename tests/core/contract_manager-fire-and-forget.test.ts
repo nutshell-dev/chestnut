@@ -10,7 +10,8 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { ToolTimeoutError } from '../../src/foundation/tools/errors.js';  // phase 261: hoist (no vi.mock in this file)
 import { makeContractYaml } from '../helpers/contract-yaml.js';
@@ -58,8 +59,8 @@ async function completeSubtaskWithRetry(
 
 describe('ContractSystem - fire-and-forget 失败状态机 (phase 468 / feedback driven)', () => {
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  let nodeFs: FileSystem;
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(async () => {
     testDir = path.join(
@@ -73,7 +74,7 @@ describe('ContractSystem - fire-and-forget 失败状态机 (phase 468 / feedback
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = createNoFsyncFileSystem(clawDir);
     const mockAudit = makeMockAudit();
     manager = new ContractSystem({ clawDir, clawId: 'test-claw', fs: nodeFs, audit: mockAudit, toolRegistry: createToolRegistry(), fsFactory,
     clawsDir: '/tmp/test/claws',

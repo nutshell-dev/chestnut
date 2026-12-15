@@ -2,6 +2,8 @@ import * as path from 'node:path';
 import * as fsPromises from 'node:fs/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import { makeProcessRefCaptureForTest } from '../../helpers/process-ref-inspector.js';
@@ -66,7 +68,7 @@ function complete(checkpoint: string, outcome: 'gone' | 'still_alive'): Terminat
 
 interface Workspace {
   readonly tempDir: string;
-  readonly nodeFs: NodeFileSystem;
+  readonly nodeFs: FileSystem;
   readonly daemonDir: ReturnType<typeof testClawDaemonDir>;
   readonly ctx: ProcessManagerContext;
 }
@@ -75,7 +77,7 @@ let current: Workspace | undefined;
 
 async function makeWorkspace(label: string): Promise<Workspace> {
   const tempDir = await createTrackedTempDir(`disposition-${label}-`);
-  const nodeFs = new NodeFileSystem({ baseDir: tempDir });
+  const nodeFs = createNoFsyncFileSystem(tempDir);
   const daemonDir = testClawDaemonDir(tempDir, label);
   const { audit } = makeAudit();
   nodeFs.ensureDirSync(daemonDir);

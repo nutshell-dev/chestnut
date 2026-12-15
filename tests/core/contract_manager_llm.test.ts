@@ -86,7 +86,7 @@ const { mockRunSubagent } = vi.hoisted(() => ({
 
 // Now import the modules under test
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { LLMOrchestrator } from '../../src/foundation/llm-orchestrator/index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
@@ -267,8 +267,8 @@ describe('ContractSystem Acceptance Flow', () => {
     await fs.mkdir(clawDir, { recursive: true });
     tempDir = clawDir;  // 保持后续代码兼容
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
-    const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+    const nodeFs = createNoFsyncFileSystem(clawDir);
+    const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
     const logsDir = path.join(clawDir, 'logs');
     await fs.mkdir(logsDir, { recursive: true });
     auditEmitter = new EventEmitter();
@@ -514,8 +514,8 @@ describe('ContractSystem Acceptance Flow', () => {
     it('should return rejection when LLM is not injected in ContractSystem', async () => {
       const contractId = 'test-llm-not-injected';
       // manager without llm
-      const nodeFs = new NodeFileSystem({ baseDir: clawDir });
-      const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+      const nodeFs = createNoFsyncFileSystem(clawDir);
+      const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
       const noLLMManager = new ContractSystem({
       access: makeTestAgentAccess(),
       permissionChecker: makeTestPermissionChecker(),

@@ -16,6 +16,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import {
   createLLMConfiguration,
@@ -25,7 +26,7 @@ import { CliError } from '../../src/cli/errors.js';
 import { START_GATE_EXIT_CODE } from '../../src/cli/start-llm-gate.js';
 import { createAuthenticationSetup } from '../../src/core/llm-configuration/setup.js';
 
-const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 
 // ── readline mock（答案队列）───────────────────────────────────────────────────
 const h = vi.hoisted(() => ({ rlAnswers: { queue: [] as string[] } }));

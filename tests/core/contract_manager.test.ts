@@ -17,7 +17,8 @@ import * as os from 'os';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
 import { ContractValidationError, ContractArchiveReadError } from '../../src/core/contract/errors.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
@@ -44,8 +45,8 @@ afterEach(async () => {
 
 describe('ContractSystem', () => {
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  let nodeFs: FileSystem;
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(async () => {
     testDir = path.join(
@@ -59,7 +60,7 @@ describe('ContractSystem', () => {
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = createNoFsyncFileSystem(clawDir);
     const mockAudit = makeMockAudit();
     manager = new ContractSystem({ clawDir, clawId: 'test-claw', fs: nodeFs, audit: mockAudit, toolRegistry: createToolRegistry(), fsFactory,
     clawsDir: '/tmp/test/claws',
@@ -426,7 +427,7 @@ describe('ContractSystem', () => {
       const testManager = new ContractSystem({
         clawDir: testClawDir,
         clawId: 'test-claw',
-        fs: new NodeFileSystem({ baseDir: testClawDir }),
+        fs: createNoFsyncFileSystem(testClawDir),
         audit: mockAudit,
         toolRegistry: createToolRegistry(),
         fsFactory,

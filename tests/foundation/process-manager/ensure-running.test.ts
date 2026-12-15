@@ -18,6 +18,8 @@ import * as fsSync from 'fs';
 import { randomUUID } from 'crypto';
 
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { ensureRunning } from '../../../src/foundation/process-manager/ensure-running.js';
 import {
   activateGeneration,
@@ -112,7 +114,7 @@ vi.mock('../../../src/foundation/process-manager/find.js', async (importOriginal
 });
 
 function defaultCtx(
-  nodeFs: NodeFileSystem,
+  nodeFs: FileSystem,
   audit: ProcessManagerContext['audit'],
   overrides: Partial<ProcessManagerContext> = {},
 ): ProcessManagerContext {
@@ -164,14 +166,14 @@ async function activateWinnerFromSpawning(daemonDir: DaemonDir): Promise<void> {
 
 describe('ensureRunning', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     h.convergenceCalls = 0;
     tempDir = await createTrackedTempDir('ensure-running-');
     await fs.mkdir(tempDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     vi.clearAllMocks();
     orphanFind.impl = () => [];  // 默认无 orphan
     timing.bootDeadlineMs = 500; // 默认窄 deadline；join-success 用例按需放宽

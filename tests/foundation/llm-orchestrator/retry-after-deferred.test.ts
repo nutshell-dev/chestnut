@@ -2,7 +2,7 @@ import { durableProviderCandidate, legacyProviderFactory } from './provider-test
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fsNative from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMRecoveryWaitRequiredError } from '../../../src/foundation/llm-orchestrator/errors.js';
@@ -43,7 +43,7 @@ function adapter(name: string, behavior: () => Promise<LLMResponse>): ProviderAd
 async function fixture(adapters: ProviderAdapter[], maxAttempts = 3) {
   const dir = await createTrackedTempDir('retry-after-deferred-');
   dirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const events: LLMEvent[] = [];
   const makeOwner = (nextAdapters = adapters) => createLLMOrchestrator({
     lifecycle: { mode: 'durable', fs },

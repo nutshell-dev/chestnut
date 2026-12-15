@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { skillInstallClawCommand, skillInstallUserCommand } from '../../src/cli/commands/skill.js';
 import { skillListCommand } from '../../src/cli/commands/skill-list.js';
 import { CliError } from '../../src/cli/errors.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { SkillInstallationError } from '../../src/foundation/skill-system/index.js';
@@ -29,7 +29,7 @@ describe.skipIf(!gitAvailable)('skill install create-only CLI scope', () => {
   let logSpy: ReturnType<typeof vi.spyOn>;
   let stdoutSpy: ReturnType<typeof vi.spyOn>;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const motionSkills = () => path.join(tmpDir, '.chestnut', 'motion', 'skills');
   const motionSkillDir = () => path.join(motionSkills(), 'myskill');
   const workspaceSkillDir = () => path.join(tmpDir, 'skills', 'myskill');

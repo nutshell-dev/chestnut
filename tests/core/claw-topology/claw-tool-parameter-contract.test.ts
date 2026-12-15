@@ -17,7 +17,8 @@ import {
 import { makeClawId, type ClawId } from '../../../src/foundation/claw-identity/index.js';
 import { readTool, lsTool, searchTool } from '../../../src/foundation/file-tool/index.js';
 import { READ_STATE_FILE } from '../../../src/foundation/file-tool/file-state-persist.js';
-import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createToolExecutor,
   createToolRegistry,
@@ -142,10 +143,10 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
   function makeCtx(
     layout: Layout,
     clawId: string,
-    fsFactory: (baseDir: string) => FileSystem = (baseDir) => new NodeFileSystem({ baseDir }),
+    fsFactory: (baseDir: string) => FileSystem = (baseDir) => createNoFsyncFileSystem(baseDir),
     access: AgentAccessBinding = makeTestAgentAccess(),
   ): ExecContext {
-    const callerFs = new NodeFileSystem({ baseDir: layout.clawDir });
+    const callerFs = createNoFsyncFileSystem(layout.clawDir);
     return new ExecContextImpl({
       access,
       clawId,
@@ -195,7 +196,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     await seedNote(target, 'target needle');
     const topology = makeTopology({ owner: caller.clawDir, target: target.clawDir });
     const resolve = vi.spyOn(topology, 'resolve');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     const executor = makeExecutor(topology);
 
@@ -230,7 +231,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     const target = await makeLayout('target');
     await seedNote(caller, 'caller needle');
     await seedNote(target, 'target needle');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     const executor = makeExecutor(makeTopology({ owner: caller.clawDir, target: target.clawDir }));
 
@@ -251,7 +252,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
   it('B-M02/B03: all three tools reject the main caller own claw without touching FileTool state', async () => {
     const caller = await makeLayout('custom-owner-root');
     await seedNote(caller, 'caller needle');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     const executor = makeExecutor(makeTopology({ owner: caller.clawDir }));
 
@@ -269,7 +270,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
   it('B04: an ordinary subagent task ID is not mistaken for its claw name; custom workspace self access is rejected', async () => {
     const caller = await makeLayout('ordinary-owner', path.join('tasks', 'subagents', 'task-123'));
     await seedNote(caller, 'subagent needle');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'task-123', fsFactory);
     ctx.readFileState.set('sentinel', { hash: 'before', isFullRead: true });
     const before = new Map(ctx.readFileState);
@@ -287,7 +288,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
 
   it('B04: a Motion subagent task ID resolves self by clawDir with a non-default motionDir', async () => {
     const motion = await makeLayout('non-default-motion-home');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(motion, 'task-motion-9', fsFactory, motionAccess);
     const executor = makeExecutor(makeTopology({ motion: motion.clawDir }));
 
@@ -306,7 +307,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     const target = await makeLayout('target');
     await seedNote(caller, 'caller needle');
     await seedNote(target, 'target needle');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     ctx.readFileState.set('sentinel', { hash: 'before', isFullRead: true });
     const before = new Map(ctx.readFileState);
@@ -333,7 +334,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     const target = await makeLayout('target');
     const error = Object.assign(new Error('denied\n"root"'), { code: 'EACCES' });
     const topology = makeTopology({}, () => { throw error; });
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     const executor = makeExecutor(topology);
 
@@ -392,7 +393,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
   it('B-M04/B-M05/B-M06/B07: read/ls reject broadcast and unauthorized search retains the Motion-only message', async () => {
     const caller = await makeLayout('caller');
     const ctx = makeCtx(caller, 'owner');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     Object.assign(ctx, { fsFactory });
     const executor = makeExecutor(makeTopology({ owner: caller.clawDir }));
 
@@ -440,7 +441,7 @@ describe('Phase 2281 Step B: public claw tool parameter contract', () => {
     await seedNote(target, 'target needle');
     const topology = makeTopology({ owner: caller.clawDir, target: target.clawDir });
     const resolve = vi.spyOn(topology, 'resolve');
-    const fsFactory = vi.fn((baseDir: string) => new NodeFileSystem({ baseDir }));
+    const fsFactory = vi.fn((baseDir: string) => createNoFsyncFileSystem(baseDir));
     const ctx = makeCtx(caller, 'owner', fsFactory);
     const executor = makeExecutor(topology);
     const directTools = makeTools(topology);

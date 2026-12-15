@@ -7,6 +7,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import { Runtime } from '../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { createTestRuntime, createMockLLMConfig, createMockLLM } from './_runtime-test-helpers.js';
 import { processRuntimeMessage } from '../helpers/process-runtime-message.js';
@@ -55,7 +56,7 @@ describe('Runtime Init', () => {
 
   describe('Runtime AsyncTaskSystem business actions (phase155C)', () => {
     it('taskSystem.initialize() 失败 → audit task_system_init_failed + throw', async () => {
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new Runtime({
         clawId: 'test-claw',
         clawDir,
@@ -74,7 +75,7 @@ describe('Runtime Init', () => {
     });
 
     it('taskSystem.startDispatch() 失败 → audit task_system_start_dispatch_failed + throw', async () => {
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new Runtime({
         clawId: 'test-claw',
         clawDir,
@@ -95,7 +96,7 @@ describe('Runtime Init', () => {
     });
 
     it('顺序门控：initialize() 抛错时 startDispatch() 不被调用', async () => {
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new Runtime({
         clawId: 'test-claw',
         clawDir,
@@ -110,7 +111,7 @@ describe('Runtime Init', () => {
     });
 
     it('Runtime 调序：initialize → prepareTaskExecutionInputs → startDispatch', async () => {
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new Runtime({
         clawId: 'test-claw',
         clawDir,
@@ -134,7 +135,7 @@ describe('Runtime Init', () => {
     });
 
     it('audit 写发生在 throw 之前（时机契约）', async () => {
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new Runtime({
         clawId: 'test-claw',
         clawDir,

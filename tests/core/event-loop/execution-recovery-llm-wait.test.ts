@@ -16,7 +16,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as fsNative from 'fs';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { EventLoop } from '../../../src/core/event-loop/index.js';
 import { createExecutionRecoveryStore } from '../../../src/core/event-loop/execution-recovery.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
@@ -84,7 +85,7 @@ interface Fixture {
   dir: string;
   pendingDir: string;
   doneDir: string;
-  fs: NodeFileSystem;
+  fs: FileSystem;
   /** 停滞观察基线（sharedNow - 10*timeout，在 fixture 创建时冻结）。 */
   activityAt: number;
   readonly owner: LLMOrchestratorOwner;
@@ -111,7 +112,7 @@ async function makeFixture(failure: 'quota' | 'auth'): Promise<Fixture> {
   const pendingDir = path.join(dir, 'inbox', 'pending');
   const doneDir = path.join(dir, 'inbox', 'done');
   fsNative.mkdirSync(pendingDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
 
   let providerCalls = 0;
   let providerError: Error | undefined =
@@ -259,7 +260,7 @@ async function runLoop(f: Fixture): Promise<RunOutcome> {
   loop = new EventLoop({
     runtime: runtime as never,
     fsFactory: (baseDir: string) =>
-      baseDir === f.dir ? f.fs : new NodeFileSystem({ baseDir }),
+      baseDir === f.dir ? f.fs : createNoFsyncFileSystem(baseDir),
     agentDir: f.dir,
     clawId: CLAW_ID,
     audit: audit as never,

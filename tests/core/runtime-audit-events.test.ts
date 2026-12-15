@@ -20,6 +20,7 @@ import { promises as fs } from 'fs';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { writeSessionWithIncompleteToolUse } from '../helpers/session-fixtures.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { createTestRuntime, createMockLLMConfig, createMockLLM } from './_runtime-test-helpers.js';
@@ -102,7 +103,7 @@ describe('Runtime audit events', () => {
       await fs.mkdir(clawSubDir, { recursive: true });
       await writeSessionWithIncompleteToolUse(clawSubDir, 'repair-claw');
 
-      const deps = await makeRuntimeDeps({ clawId: 'repair-claw', clawDir: clawSubDir });
+      const deps = await makeRuntimeDeps({ clawId: 'repair-claw', clawDir: clawSubDir, fsFactory: createNoFsyncFileSystem });
       vi.spyOn(deps.taskSystem, 'initialize').mockResolvedValue(undefined);
       vi.spyOn(deps.taskSystem, 'startDispatch').mockImplementation(() => {});
 
@@ -135,7 +136,7 @@ describe('Runtime audit events', () => {
       await fs.mkdir(clawSubDir, { recursive: true });
       await writeSessionWithIncompleteToolUse(clawSubDir, 'repair-claw');
 
-      const deps = await makeRuntimeDeps({ clawId: 'repair-claw', clawDir: clawSubDir });
+      const deps = await makeRuntimeDeps({ clawId: 'repair-claw', clawDir: clawSubDir, fsFactory: createNoFsyncFileSystem });
       vi.spyOn(deps.taskSystem, 'initialize').mockResolvedValue(undefined);
       vi.spyOn(deps.taskSystem, 'startDispatch').mockImplementation(() => {});
 

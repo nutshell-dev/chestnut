@@ -20,7 +20,7 @@ import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import * as yaml from 'js-yaml';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import {
   createRootConfig,
   CLAW_CREATE_CLAIM_FILE,
@@ -30,7 +30,7 @@ import {
 import { CLAW_SPEC_FILE } from '../../src/foundation/claw-identity/index.js';
 import { buildAgentsMdTemplate } from '../../src/templates/prompts/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 const { createCommand } = await import('../../src/cli/commands/claw-create.js');
 

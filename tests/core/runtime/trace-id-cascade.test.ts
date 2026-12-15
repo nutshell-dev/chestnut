@@ -17,6 +17,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import type { InboxMessage, InboxHandle } from '../../../src/foundation/messaging/types.js';
@@ -119,7 +120,7 @@ describe('Runtime trace-id cascade (phase 1343 α-6)', () => {
   }
 
   async function makeTraceRuntime() {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'trace-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'trace-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TraceTestRuntime({
       clawId: 'trace-claw',
       clawDir: testClawDir,

@@ -21,7 +21,7 @@ import {
 } from '../../../src/cli/commands/skill-edit.js';
 import { CliError } from '../../../src/cli/errors.js';
 import { EXIT_EDIT_CONFLICT } from '../../../src/cli/commands/skill-edit.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillVersions,
@@ -69,7 +69,7 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
   let savedCallerEnv: string | undefined;
   let savedInvocationEnv: string | undefined;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const motionDir = () => path.join(tmpDir, '.chestnut', 'motion');
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
 
@@ -109,7 +109,7 @@ describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E�
       chestnutRoot: path.join(tmpDir, '.chestnut'),
       clawId: 'motion',
       clawDir: motionDir(),
-      fs: new NodeFileSystem({ baseDir: path.join(tmpDir, '.chestnut') }),
+      fs: createNoFsyncFileSystem(path.join(tmpDir, '.chestnut')),
     });
   }
 

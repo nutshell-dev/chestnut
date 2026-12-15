@@ -12,7 +12,8 @@ import {
   persistReadFileState,
   READ_STATE_FILE,
 } from '../../../src/foundation/file-tool/file-state-persist.js';
-import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createClawPermissionChecker } from '../../../src/core/permissions/claw-permissions.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import {
@@ -51,7 +52,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
   let tempDir: string;
   let workspaceDir: string;
   let targetPath: string;
-  let nfs: NodeFileSystem;
+  let nfs: FileSystem;
 
   beforeEach(async () => {
     tempDir = await createTempDir('chestnut-phase2281-c-recovery-');
@@ -59,7 +60,7 @@ describe('Phase 2281 Step C: public content state and recovery', () => {
     targetPath = path.join(workspaceDir, 'data.txt');
     await fs.mkdir(workspaceDir, { recursive: true });
     await fs.writeFile(targetPath, INITIAL);
-    nfs = new NodeFileSystem({ baseDir: tempDir });
+    nfs = createNoFsyncFileSystem(tempDir);
   });
 
   afterEach(async () => {
