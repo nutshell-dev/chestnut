@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CronRunner } from '../../../src/foundation/cron/runner.js';
 import { createExecutorSupervisorJob } from '../../../src/core/contract/jobs/executor-supervisor/index.js';
 import { runExecutorSupervisorTick } from '../../../src/core/contract/jobs/executor-supervisor/tick.js';
@@ -74,7 +74,7 @@ describe('Phase 2262 Step C: executor-supervisor cancel admission', () => {
         resolve: (clawId: ClawId) => ({ kind: 'local', clawDir: path.join(rootDir, 'claws', clawId as string) }),
       },
       motionClawId: makeClawId('motion'),
-      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
       recoveryStateFactory: () => store,
       audit: { write: vi.fn() },
       liveness: () => absentLiveness(),

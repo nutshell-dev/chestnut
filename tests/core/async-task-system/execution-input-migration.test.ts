@@ -9,7 +9,7 @@ import {
 } from '../../../src/core/async-task-system/execution-input-store.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { SubAgentTaskSchema } from '../../../src/core/async-task-system/task-schemas.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -43,7 +43,7 @@ function audit(): AuditLog {
 async function fixture() {
   const root = await createTempDir('ats-execution-input-');
   roots.push(root);
-  return { root, fs: new NodeFileSystem({ baseDir: root }) };
+  return { root, fs: new NoFsyncFileSystem({ baseDir: root }) };
 }
 
 function prepared(executorPayload?: unknown): PreparedSubagentSchedule {
@@ -59,7 +59,7 @@ function prepared(executorPayload?: unknown): PreparedSubagentSchedule {
   };
 }
 
-async function legacySystem(root: string, fs: NodeFileSystem): Promise<AsyncTaskSystem> {
+async function legacySystem(root: string, fs: NoFsyncFileSystem): Promise<AsyncTaskSystem> {
   const system = new AsyncTaskSystem(root, fs, {
     auditWriter: audit(), shortIdIndex: new InMemoryShortIdIndex(), registry: new ToolRegistryImpl(),
     fsFactory: () => fs,
@@ -71,7 +71,7 @@ async function legacySystem(root: string, fs: NodeFileSystem): Promise<AsyncTask
   return system;
 }
 
-async function seedPrepared(root: string, fs: NodeFileSystem, item: PreparedSubagentSchedule) {
+async function seedPrepared(root: string, fs: NoFsyncFileSystem, item: PreparedSubagentSchedule) {
   const writer = await legacySystem(root, fs);
   try { return await writer.schedulePrepared('subagent', item); }
   finally { await writer.requestShutdown().completion; }
@@ -497,6 +497,6 @@ describe('Phase 2248 F execution input migration', () => {
   });
 });
 
-async function storeHas(fs: NodeFileSystem, taskId: string): Promise<boolean> {
+async function storeHas(fs: NoFsyncFileSystem, taskId: string): Promise<boolean> {
   return fs.exists(`tasks/queues/results/${taskId}/${EXECUTION_INPUT_FILE}`);
 }

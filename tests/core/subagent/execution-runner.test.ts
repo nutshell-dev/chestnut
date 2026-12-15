@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import { existsSync } from 'node:fs';
-import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSubagentExecutionRunner,
   type SubagentExecutionDriver,
@@ -17,7 +18,7 @@ import { makeTestAgentAccess, makeTestPreparedSubagentInput } from '../../helper
 import type { SubagentExecutionView } from '../../../src/core/subagent/execution-types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
-class StopFailureFs extends NodeFileSystem {
+class StopFailureFs extends NoFsyncFileSystem {
   override async writeAtomic(recordPath: string, content: string): Promise<AtomicWriteResult> {
     if (recordPath.includes('/stops/.')) throw new Error('injected stop intent EIO');
     return super.writeAtomic(recordPath, content);
@@ -46,7 +47,7 @@ describe('Phase 2248 Step D self-owned execution runner', () => {
 
   async function setup(tag: string) {
     tempDir = await createTrackedTempDir(`chestnut-execution-runner-${tag}-`);
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     return { fs, runId: 'run-a', resultDir: 'results/run', input: { prompt: 'persisted input' } };
   }
 

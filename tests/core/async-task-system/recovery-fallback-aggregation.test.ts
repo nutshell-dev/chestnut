@@ -3,7 +3,7 @@ import * as os from 'os';
 import * as path from 'path';
 import * as fs from 'fs/promises';
 import { randomUUID } from 'crypto';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
@@ -47,12 +47,12 @@ function makeToolTask(id: string, parentClawId = 'parent'): ToolTask {
 
 describe('Phase 2150 B3: recovery fallback aggregation', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `phase2150-recovery-${randomUUID()}`);
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: tmpDir });
     await Promise.all([
       TASKS_QUEUES_PENDING_DIR,
       TASKS_QUEUES_RUNNING_DIR,

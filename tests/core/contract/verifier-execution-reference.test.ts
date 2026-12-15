@@ -23,7 +23,7 @@ import type {
 } from '../../../src/core/subagent/index.js';
 import { ToolTimeoutError } from '../../../src/foundation/tools/index.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit, makeMockAudit, waitForNextAuditEvent } from '../../helpers/audit.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { completeSubtask } from '../../helpers/contract-subtask.js';
@@ -177,7 +177,7 @@ async function makeManager(runVerifier: VerifierConfig['runVerifier']) {
   tempDirs.push(tempDir);
   const clawDir = path.join(tempDir, 'claws', 'test-claw');
   await fs.mkdir(clawDir, { recursive: true });
-  const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   const auditFixture = makeAudit();
   const manager = new ContractSystem({
       access: makeTestAgentAccess(),
@@ -188,7 +188,7 @@ async function makeManager(runVerifier: VerifierConfig['runVerifier']) {
     audit: auditFixture.audit,
     llm: {} as unknown as VerifierConfig['llm'],
     toolRegistry: createToolRegistry(),
-    fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+    fsFactory: (baseDir: string) => new NoFsyncFileSystem({ baseDir }),
     runVerifier,
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -61,7 +61,7 @@ afterEach(async () => {
 async function fixture(tag: string) {
   const root = await createTrackedTempDir(`cancellation-deadline-${tag}-`);
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = new NoFsyncFileSystem({ baseDir: root });
   const audit = makeMockAudit();
   const index = new InMemoryShortIdIndex();
   const makeOwner = (port: TaskExecutionPort) => new AsyncTaskSystem(root, fs, {
@@ -72,7 +72,7 @@ async function fixture(tag: string) {
   return { root, fs, audit, makeOwner };
 }
 
-async function seedTask(owner: AsyncTaskSystem, fs: NodeFileSystem, identity: TaskExecutionIdentity) {
+async function seedTask(owner: AsyncTaskSystem, fs: NoFsyncFileSystem, identity: TaskExecutionIdentity) {
   const short = await owner.schedule('subagent', {
     kind: 'subagent', intent: 'deadline recovery', parentClawId: 'motion',
     timeoutMs: TASK_TIMEOUT_MS,
@@ -172,7 +172,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
   it('S3-01: a publication gate failure keeps the fixed candidate path and cause', async () => {
     const root = await createTrackedTempDir('cancellation-s3-01-');
     roots.push(root);
-    class GateFaultFs extends NodeFileSystem {
+    class GateFaultFs extends NoFsyncFileSystem {
       failProtocol = true;
       override async read(recordPath: string): Promise<string> {
         if (this.failProtocol && recordPath === 'tasks/queues/protocol.json') {
@@ -205,7 +205,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
   it('T3-01: requesting and result phases keep separate fixed facts', async () => {
     const root = await createTrackedTempDir('cancellation-t3-phase-');
     roots.push(root);
-    const fs = new NodeFileSystem({ baseDir: root });
+    const fs = new NoFsyncFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const directory = cancellationAttemptsDir(TASK_ID);
     const base = {
@@ -231,7 +231,7 @@ describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
   it('F02: a visible but unconfirmed observation retries the same path and bytes', async () => {
     const root = await createTrackedTempDir('cancellation-f02-');
     roots.push(root);
-    class FaultSyncFs extends NodeFileSystem {
+    class FaultSyncFs extends NoFsyncFileSystem {
       failTargetSync = true;
       override syncSync(recordPath: string): void {
         if (this.failTargetSync && recordPath.includes('cancellation-attempts')

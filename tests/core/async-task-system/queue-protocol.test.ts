@@ -1,7 +1,7 @@
 /**
  * Phase 2296 Step B: root queue-protocol admission / rollback baseline.
  *
- * Positive cases use a real NodeFileSystem. Negative cases establish the marker
+ * Positive cases use a real NoFsyncFileSystem. Negative cases establish the marker
  * through the real filesystem and then exercise the real public entry points
  * (initialize / schedule / schedulePrepared / exec checkpoint). The EACCES case
  * injects one named read failure (protocol marker read) over the real FS; no
@@ -11,7 +11,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
@@ -67,7 +67,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-class ProtocolActivationFaultFs extends NodeFileSystem {
+class ProtocolActivationFaultFs extends NoFsyncFileSystem {
   fault: 'write' | 'file-sync' | 'parent-sync' | undefined;
   activationBarrier?: { entered: ReturnType<typeof deferred>; release: ReturnType<typeof deferred> };
 
@@ -105,7 +105,7 @@ function writeProtocol(clawDir: string, value: unknown): void {
 
 /** Real FS with one injected read failure for the protocol marker. */
 function fsWithProtocolReadError(inner: FileSystem, code: string): FileSystem {
-  return new Proxy(inner as NodeFileSystem, {
+  return new Proxy(inner as NoFsyncFileSystem, {
     get(target, prop) {
       if (prop === 'read') {
         return async (p: string, ...rest: unknown[]): Promise<string> => {
@@ -134,13 +134,13 @@ const SUBAGENT_PAYLOAD: Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'> = {
 describe('Phase 2296 Step B: queue protocol admission', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-queue-protocol-');
     clawDir = path.join(tmpDir, 'claw');
     fs.mkdirSync(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

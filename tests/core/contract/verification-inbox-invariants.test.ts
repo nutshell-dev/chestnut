@@ -14,7 +14,7 @@ import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { writeForceAcceptInbox, writeVerificationInbox, writeVerificationError } from '../../../src/core/contract/verification-notify.js';
 import * as verificationNotifyMod from '../../../src/core/contract/verification-notify.js';  // phase 263: hoist
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { VerificationContext } from '../../../src/core/contract/verification-types.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -38,7 +38,7 @@ const BACKGROUND_RESET_OBSERVE_BUDGET_MS = 10_000;
  * 本测试核 writeForceAcceptInbox 正确写 verification_result inbox + extraFields.force_accepted='true'.
  */
 describe('phase 1405 Fix 1: writeForceAcceptInbox', () => {
-  function makeMinimalCtx(clawDir: string, clawId: string, nodeFs: NodeFileSystem, chestnutRoot: string): VerificationContext {
+  function makeMinimalCtx(clawDir: string, clawId: string, nodeFs: NoFsyncFileSystem, chestnutRoot: string): VerificationContext {
     const audit = { write: () => {} , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any;
     return {
       clawDir: clawDir as any,
@@ -84,7 +84,7 @@ describe('phase 1405 Fix 1: writeForceAcceptInbox', () => {
     const inboxPending = path.join(clawDir, 'inbox', 'pending');
     fs.mkdirSync(inboxPending, { recursive: true });
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const ctx = makeMinimalCtx(clawDir, 'test-claw', nodeFs, chestnutRoot);
 
@@ -109,7 +109,7 @@ describe('phase 1405 Fix 1: writeForceAcceptInbox', () => {
     const inboxPending = path.join(clawDir, 'inbox', 'pending');
     fs.mkdirSync(inboxPending, { recursive: true });
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const ctx = makeMinimalCtx(clawDir, 'test-claw', nodeFs, chestnutRoot);
 
@@ -151,7 +151,7 @@ describe('phase 1829 verification inbox content invariants', () => {
     const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     const inboxPending = path.join(clawDir, 'inbox', 'pending');
     fs.mkdirSync(inboxPending, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const audit = { write: () => {}, preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as any;
     const ctx = {
@@ -431,7 +431,7 @@ describe('phase 1829 verification inbox content invariants', () => {
 });
 
 describe('phase 1388 Bug B: verification-notify Motion 端写正确 motion/inbox/pending', () => {
-  function makeMinimalCtx(clawDir: string, clawId: string, nodeFs: NodeFileSystem, chestnutRoot: string): VerificationContext {
+  function makeMinimalCtx(clawDir: string, clawId: string, nodeFs: NoFsyncFileSystem, chestnutRoot: string): VerificationContext {
     const audit = { write: () => {} , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any;
     return {
       clawDir: clawDir as any,
@@ -484,7 +484,7 @@ describe('phase 1388 Bug B: verification-notify Motion 端写正确 motion/inbox
     const motionDir = path.join(tempDir, '.chestnut', 'motion');
     fs.mkdirSync(path.join(motionDir, 'inbox', 'pending'), { recursive: true });
 
-    const nodeFs = new NodeFileSystem({ baseDir: motionDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: motionDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const ctx = makeMinimalCtx(motionDir, 'motion', nodeFs, chestnutRoot);
 
@@ -504,7 +504,7 @@ describe('phase 1388 Bug B: verification-notify Motion 端写正确 motion/inbox
     const motionDir = path.join(tempDir, '.chestnut', 'motion');
     fs.mkdirSync(path.join(motionDir, 'inbox', 'pending'), { recursive: true });
 
-    const nodeFs = new NodeFileSystem({ baseDir: motionDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: motionDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const ctx = makeMinimalCtx(motionDir, 'motion', nodeFs, chestnutRoot);
     (ctx.getProgress as ReturnType<typeof vi.fn>).mockResolvedValueOnce({
@@ -529,7 +529,7 @@ describe('phase 1388 Bug B: verification-notify Motion 端写正确 motion/inbox
     const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fs.mkdirSync(path.join(clawDir, 'inbox', 'pending'), { recursive: true });
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const chestnutRoot = path.join(tempDir, '.chestnut');
     const ctx = makeMinimalCtx(clawDir, 'test-claw', nodeFs, chestnutRoot);
 
@@ -554,11 +554,11 @@ describe('no verification path', () => {
    */
   let verificationRelease: (() => void) | undefined;
 
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => new NoFsyncFileSystem({ baseDir: dir });
 
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -569,7 +569,7 @@ describe('no verification path', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fsp.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -728,7 +728,7 @@ describe('no verification path', () => {
 describe('Phase 961 verification invariants', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -739,7 +739,7 @@ describe('Phase 961 verification invariants', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fsp.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -754,7 +754,7 @@ describe('Phase 961 verification invariants', () => {
       fs: nodeFs,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),

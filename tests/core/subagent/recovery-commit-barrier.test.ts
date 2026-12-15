@@ -27,7 +27,7 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
  * R2 反向：未 started 工具可继续（pending 可证明未开始 → 执行并严格完成）。
  * R3 反向：started 无 result 仍拒绝重执行（uncertain，不请求 LLM、不动游标）。
  *
- * 构造惯例同 recovery-resume.test.ts：真实 temp dir + NodeFileSystem + 真
+ * 构造惯例同 recovery-resume.test.ts：真实 temp dir + NoFsyncFileSystem + 真
  * DialogStore + 真 RecoveryStore + 真 runReact loop；仅 llm / toolExecutor
  * 为 fake；故障注入用可控 wrapper/spy seam（不 sleep、不以 finally 正常保存
  * 模拟硬中断）。
@@ -36,7 +36,7 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { promises as fsp } from 'node:fs';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createDialogStore, type DialogStore, type Message } from '../../../src/foundation/dialog-store/index.js';
 import type { ToolExecutor } from '../../../src/foundation/tools/index.js';
 import type { LLMOrchestrator, LLMStreamChunk, LLMCallOptions } from '../../../src/foundation/llm-orchestrator/index.js';
@@ -127,7 +127,7 @@ function makeFakeExecutor(impl: ExecuteImpl) {
 const AGENT_ID = 'barrier-agent';
 
 function makeAgent(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   resultDir: string,
   opts: {
     llm: LLMOrchestrator;
@@ -220,7 +220,7 @@ function endTurnResponseFact(): CompleteLLMResponse {
 }
 
 /** awaiting-tools checkpoint：两工具响应已提交；A 已 started+结果已提交，B 从未开始。 */
-async function buildAwaitingToolsCheckpoint(fs: NodeFileSystem, resultDir: string) {
+async function buildAwaitingToolsCheckpoint(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   await store.llmResponseCommitted(twoToolResponseFact());
   await store.toolStarted({ toolUseId: makeToolUseId('toolu_a'), toolName: 'tool_a', input: { x: 1 }, startedAtMs: Date.now() });
@@ -233,7 +233,7 @@ async function buildAwaitingToolsCheckpoint(fs: NodeFileSystem, resultDir: strin
 }
 
 /** awaiting-conversation-commit checkpoint：响应 + 两工具结果全部提交，对话从未落盘。 */
-async function buildConversationCommitCheckpoint(fs: NodeFileSystem, resultDir: string) {
+async function buildConversationCommitCheckpoint(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   await store.llmResponseCommitted(twoToolResponseFact());
   for (const t of [
@@ -252,7 +252,7 @@ async function buildConversationCommitCheckpoint(fs: NodeFileSystem, resultDir: 
 
 /** 默认续跑阶段：同 resultDir 新建 store/agent（fake llm 返回一次 end_turn）。 */
 async function runResumePhase(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   resultDir: string,
   opts: { scripts?: LlmScript[]; executeImpl?: ExecuteImpl } = {},
 ) {
@@ -289,7 +289,7 @@ function lastUserToolResultBlocks(llm: ReturnType<typeof makeFakeLlm>) {
 
 describe('Phase 1934 Step B: 严格恢复提交屏障（F-12）', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let resultDir: string;
 
   afterEach(async () => {
@@ -298,7 +298,7 @@ describe('Phase 1934 Step B: 严格恢复提交屏障（F-12）', () => {
 
   async function setup(tag: string) {
     tempDir = await createTrackedTempDir(`chestnut-barrier-${tag}-`);
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = new NoFsyncFileSystem({ baseDir: tempDir });
     resultDir = 'results/agent';
     return { tempDir, fs, resultDir };
   }

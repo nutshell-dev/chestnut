@@ -1,12 +1,13 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
-import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import type { SubagentExecutionView } from '../../../src/core/subagent/execution-types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 
-class InjectingFileSystem extends NodeFileSystem {
+class InjectingFileSystem extends NoFsyncFileSystem {
   constructor(baseDir: string, private readonly failStop: boolean) {
     super({ baseDir });
   }
@@ -27,7 +28,7 @@ describe('Phase 2248 Step C execution references', () => {
 
   async function setup(tag: string) {
     tempDir = await createTrackedTempDir(`chestnut-exec-ref-${tag}-`);
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     return { fs, resultDir: 'results/run', runId: 'run-a' };
   }
 

@@ -236,7 +236,7 @@ describe('suite INITIALIZATION-COORDINATION: real overlapping openers', () => {
   let layout: RepositoryLayout;
 
   beforeEach(async () => {
-    layout = await createRepositoryLayout('version-suite-coordination-');
+    layout = await createRepositoryLayout('version-suite-coordination-', { durability: 'real' });
   });
 
   afterEach(async () => {

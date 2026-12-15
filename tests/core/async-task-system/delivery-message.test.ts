@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import type { SubAgentTask, ToolTask } from '../../../src/core/async-task-system/types.js';
 import type { TaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
@@ -188,12 +188,12 @@ describe('Phase 2296 Step D: delivery message presentation', () => {
 describe('Phase 2296 Step D: durable delivery-result reference', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-message-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -257,6 +257,6 @@ describe('Phase 2296 Step D: durable delivery-result reference', () => {
         return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
       },
     });
-    await expect(ensureDeliveryResultReference(faulty as NodeFileSystem, completion())).rejects.toBeInstanceOf(DeliveryReferenceError);
+    await expect(ensureDeliveryResultReference(faulty as NoFsyncFileSystem, completion())).rejects.toBeInstanceOf(DeliveryReferenceError);
   });
 });

@@ -9,7 +9,7 @@ import { LLM_WAIT_FILE } from '../../../src/core/async-task-system/llm-wait-stat
 import { recoverTasks } from '../../../src/core/async-task-system/task-recovery.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { scanDeliveryPackets } from '../../../src/core/async-task-system/delivery-packet-store.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import {
@@ -39,7 +39,7 @@ function audit(): AuditLog {
 async function fixture() {
   const root = await createTempDir('ats-execution-reference-');
   roots.push(root);
-  return { root, fs: new NodeFileSystem({ baseDir: root }) };
+  return { root, fs: new NoFsyncFileSystem({ baseDir: root }) };
 }
 
 function task(overrides: Partial<SubAgentTask> = {}): SubAgentTask {

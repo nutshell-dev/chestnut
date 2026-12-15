@@ -22,7 +22,7 @@ import * as path from 'path';
 import * as fsp from 'fs/promises';
 import { runVerificationInBackground, runScriptVerification, runLLMVerification } from '../../../src/core/contract/verification.js';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -486,7 +486,7 @@ describe('verification-execution 系统失败上抛', () => {
     nodeFs.writeFileSync(path.join(contractDir, 'prompt.md'), '{{evidence}}');
     const providerErr = new Error('all providers failed');
     const ctx = makeCtx({
-      fs: new NodeFileSystem({ baseDir: contractDir }),
+      fs: new NoFsyncFileSystem({ baseDir: contractDir }),
       clawDir: contractDir,
       llm: {} as VerificationContext['llm'],
       runVerifierWithCancel: vi.fn().mockRejectedValue(providerErr),
@@ -500,7 +500,7 @@ describe('verification-execution 系统失败上抛', () => {
     const contractDir = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'phase1934-llm-io-'));
     cleanups.push(contractDir);
     nodeFs.writeFileSync(path.join(contractDir, 'prompt.md'), '{{evidence}}');
-    const base = new NodeFileSystem({ baseDir: contractDir });
+    const base = new NoFsyncFileSystem({ baseDir: contractDir });
     const eioErr = Object.assign(new Error('read EIO'), { code: 'EIO' });
     const failingFs = {
       ...base,
@@ -517,7 +517,7 @@ describe('verification-execution 系统失败上抛', () => {
     ).rejects.toBe(eioErr);
 
     const ctxMissing = makeCtx({
-      fs: new NodeFileSystem({ baseDir: contractDir }),
+      fs: new NoFsyncFileSystem({ baseDir: contractDir }),
       clawDir: contractDir,
       llm: {} as VerificationContext['llm'],
     });
@@ -542,10 +542,10 @@ describe('boot replay of execution_unavailable outcomes', () => {
     return new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),

@@ -1,6 +1,7 @@
 /** Real cancellation admission, durable intent and completion contracts (2296 R1). */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { atsLifecycleFixture, barrier } from '../../helpers/ats-lifecycle-fixture.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { readCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
@@ -11,7 +12,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const fixture of fixtures.splice(0)) await fixture.dispose();
 });
-async function fixture(options?: Parameters<typeof atsLifecycleFixture>[0]) { const value = await atsLifecycleFixture(options); fixtures.push(value); return value; }
+async function fixture(options?: Parameters<typeof atsLifecycleFixture>[0]) { const value = await atsLifecycleFixture({ fsFactory: createNoFsyncFileSystem, ...options }); fixtures.push(value); return value; }
 
 function activeExecution(f: Awaited<ReturnType<typeof fixture>>) {
   const started = barrier<TaskExecutionRef>();

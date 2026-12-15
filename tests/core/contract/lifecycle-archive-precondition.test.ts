@@ -12,7 +12,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -39,14 +39,14 @@ describe('Phase 1198 Step E: completed precondition failure preserves request fa
     manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: {
         write: (type: string) => {
           auditTypes.push(type);
         },
       } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: path.join(tempDir, 'claws'),
       deliverCancellation: async () => {},
       notifyClaw: () => Promise.resolve(),
@@ -85,7 +85,7 @@ describe('Phase 1198 Step E: completed precondition failure preserves request fa
 
     // 1. The immutable completed intent is persisted for boot observation.
     const { intents, issues } = await readLifecycleIntentsForContract(
-      new NodeFileSystem({ baseDir: clawDir }),
+      new NoFsyncFileSystem({ baseDir: clawDir }),
       { write: () => {} } as any,
       clawDir,
       contractId as ContractId,

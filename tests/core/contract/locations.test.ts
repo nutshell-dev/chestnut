@@ -7,7 +7,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
@@ -21,11 +21,11 @@ import { ContractLocationAmbiguityError } from '../../../src/core/contract/error
 
 describe('listPhysicalActiveContractIds', () => {
   let tmpDir: string;
-  let fsNode: NodeFileSystem;
+  let fsNode: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTempDir('chestnut-locations-');
-    fsNode = new NodeFileSystem({ baseDir: tmpDir });
+    fsNode = new NoFsyncFileSystem({ baseDir: tmpDir });
   });
 
   afterEach(async () => {
@@ -93,7 +93,7 @@ describe('listPhysicalActiveContractIds', () => {
 
     await expect(
       listPhysicalActiveContractIds({
-        fs: brokenFs as unknown as NodeFileSystem,
+        fs: brokenFs as unknown as NoFsyncFileSystem,
         activeDir: 'contract/active',
       }),
     ).rejects.toThrow('disk read failed');
@@ -129,13 +129,13 @@ describe('listPhysicalActiveContractIds', () => {
 describe('resolveActiveContractLocation', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTempDir('chestnut-resolve-active-');
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -203,13 +203,13 @@ describe('resolveActiveContractLocation', () => {
 describe('resolveContractLocation', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTempDir('chestnut-resolve-location-');
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -308,13 +308,13 @@ describe('resolveContractLocation', () => {
 describe('resolveContractLocationSync', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTempDir('chestnut-resolve-location-sync-');
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

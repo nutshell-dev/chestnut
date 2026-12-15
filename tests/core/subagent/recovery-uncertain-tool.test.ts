@@ -15,14 +15,14 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
  * ⑤ 外部工具成功但结果丢失：started=[A]、A 的 result 文件损坏 →
  *    停在 uncertain + audit 留证，不删文件、不全新重启。
  *
- * 构造惯例同 recovery-resume.test.ts：真实 temp dir + NodeFileSystem + 真 DialogStore
+ * 构造惯例同 recovery-resume.test.ts：真实 temp dir + NoFsyncFileSystem + 真 DialogStore
  * + 真 RecoveryStore + 真 runReact loop；仅 llm 与 toolExecutor 为 fake。
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { promises as fsp } from 'node:fs';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createDialogStore, type Message } from '../../../src/foundation/dialog-store/index.js';
 import type { ToolExecutor } from '../../../src/foundation/tools/index.js';
 import type { LLMOrchestrator, LLMStreamChunk, LLMCallOptions } from '../../../src/foundation/llm-orchestrator/index.js';
@@ -97,7 +97,7 @@ function makeFakeExecutor(impl: (toolName: string, args: Record<string, unknown>
 const AGENT_ID = 'uncertain-agent';
 
 function makeAgent(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   resultDir: string,
   opts: { llm: LLMOrchestrator; executor: ToolExecutor; auditRows: unknown[][] },
 ) {
@@ -168,7 +168,7 @@ function twoToolResponseFact(): CompleteLLMResponse {
 }
 
 /** 构造 checkpoint：单工具响应已提交 + A 已 started、无 A 结果（「执行中崩溃」窗口）。 */
-async function buildOneToolStartedNoResult(fs: NodeFileSystem, resultDir: string) {
+async function buildOneToolStartedNoResult(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   await store.llmResponseCommitted(oneToolResponseFact());
   await store.toolStarted({
@@ -198,7 +198,7 @@ function lastUserToolResultBlocks(llm: ReturnType<typeof makeFakeLlm>) {
 
 describe('Phase 1933 Step G: 恢复游标安全边界 —— 不确定副作用', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let resultDir: string;
 
   afterEach(async () => {
@@ -207,7 +207,7 @@ describe('Phase 1933 Step G: 恢复游标安全边界 —— 不确定副作用'
 
   async function setup(tag: string) {
     tempDir = await createTrackedTempDir(`chestnut-unc-${tag}-`);
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = new NoFsyncFileSystem({ baseDir: tempDir });
     resultDir = 'results/agent';
     return { tempDir, fs, resultDir };
   }

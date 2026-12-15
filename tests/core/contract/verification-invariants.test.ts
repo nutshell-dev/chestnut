@@ -18,7 +18,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { makeAudit, waitForAuditEvent, makeMockAudit } from '../../helpers/audit.js';
@@ -329,7 +329,7 @@ describe('archiveAndEmit (phase 951)', () => {
 describe('verification pipeline concurrent reject (phase 1371 sub-3 / 1201 step D)', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -340,7 +340,7 @@ describe('verification pipeline concurrent reject (phase 1371 sub-3 / 1201 step 
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -355,7 +355,7 @@ describe('verification pipeline concurrent reject (phase 1371 sub-3 / 1201 step 
       fs: nodeFs,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),});
@@ -394,7 +394,7 @@ describe('verification pipeline concurrent reject (phase 1371 sub-3 / 1201 step 
 describe('force-accept state transition valid (phase 1399)', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -405,7 +405,7 @@ describe('force-accept state transition valid (phase 1399)', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -420,7 +420,7 @@ describe('force-accept state transition valid (phase 1399)', () => {
       fs: nodeFs,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),});
@@ -471,7 +471,7 @@ describe('force-accept state transition valid (phase 1399)', () => {
 describe('verification outcome observability (phase 1371 sub-4)', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -482,7 +482,7 @@ describe('verification outcome observability (phase 1371 sub-4)', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -497,7 +497,7 @@ describe('verification outcome observability (phase 1371 sub-4)', () => {
       fs: nodeFs,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),});
@@ -575,7 +575,7 @@ describe('verification outcome observability (phase 1371 sub-4)', () => {
 describe('archiveAndEmit failure recovery (phase 1132 Step D)', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -586,7 +586,7 @@ describe('archiveAndEmit failure recovery (phase 1132 Step D)', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -601,7 +601,7 @@ describe('archiveAndEmit failure recovery (phase 1132 Step D)', () => {
       fs: nodeFs,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),});

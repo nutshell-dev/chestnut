@@ -6,7 +6,7 @@ import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.j
 import { createContractNotificationDelivery } from '../../../src/core/contract/notification-delivery.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
 import { makeContractId, makeSubtaskId } from '../../../src/core/contract/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeClawId } from '../../../src/foundation/claw-identity/index.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
@@ -33,7 +33,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
 
   function makeManager(
     onNotify?: (event: ContractNotification) => void,
-    fsImpl = new NodeFileSystem({ baseDir: clawDir }),
+    fsImpl = new NoFsyncFileSystem({ baseDir: clawDir }),
   ): ContractSystem {
     return new ContractSystem({
       clawDir,
@@ -41,7 +41,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
       fs: fsImpl,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       notifyClaw: vi.fn(),
       deliverCancellation: async () => {},
       onNotify,
@@ -209,7 +209,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
   });
 
   it('does not call the sink when the write-ahead persist fails and permits a later retry', () => {
-    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    const fsImpl = new NoFsyncFileSystem({ baseDir: clawDir });
     const writeAtomicSync = fsImpl.writeAtomicSync.bind(fsImpl);
     let fail = true;
     vi.spyOn(fsImpl, 'writeAtomicSync').mockImplementation((target, content) => {
@@ -229,7 +229,7 @@ describe('Phase 2193 C2: durable contract notification delivery', () => {
   });
 
   it('returns sink and non-durable write failures without claiming a durable pending receipt', async () => {
-    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    const fsImpl = new NoFsyncFileSystem({ baseDir: clawDir });
     vi.spyOn(fsImpl, 'writeAtomicSync').mockReturnValue({
       kind: 'committed_platform_limited',
       error: new Error('SYNC_NOT_DURABLE'),

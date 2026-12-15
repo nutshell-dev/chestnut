@@ -13,7 +13,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
@@ -26,7 +26,7 @@ describe('phase 1217 (r131 C fork) B.1 — ContractSystem.close() true disposabl
   let testDir: string;
   let clawDir: string;
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let emitter: EventEmitter;
   let events: Array<[string, ...(string | number)[]]>;
 
@@ -40,7 +40,7 @@ describe('phase 1217 (r131 C fork) B.1 — ContractSystem.close() true disposabl
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     // phase 376: makeAudit 拿 emitter + events、test 用 waitForNextAuditEvent + events.find 替原 polling + spy
     const audit = makeAudit();
     const mockAudit = audit.audit;
@@ -54,7 +54,7 @@ describe('phase 1217 (r131 C fork) B.1 — ContractSystem.close() true disposabl
       audit: mockAudit as any,
       llm: mockLlm,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       runContractVerifier: mockRunContractVerifier,
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
@@ -173,7 +173,7 @@ describe('phase 1217 (r131 C fork) B.1 — ContractSystem.close() true disposabl
       fs: nodeFs,
       audit: makeMockAudit() as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       runContractVerifier: mockRunContractVerifier,
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
@@ -239,11 +239,11 @@ describe('phase 1860 (RT-D5) — close() returns typed ContractCloseOutcome', ()
     manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: audit.audit as any,
       llm: { id: 'mock-llm' } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -267,11 +267,11 @@ describe('phase 1860 (RT-D5) — close() returns typed ContractCloseOutcome', ()
     const managerWithFailingAuditor = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: makeAudit().audit as any,
       llm: { id: 'mock-llm' } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),

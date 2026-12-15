@@ -1,14 +1,14 @@
 /**
  * Phase 2296 Step D: immutable delivery packets and single-source allocation.
  *
- * Real NodeFileSystem; every assertion re-reads packet.json with a fresh FS
+ * Real NoFsyncFileSystem; every assertion re-reads packet.json with a fresh FS
  * instance instead of trusting the preparer's in-memory return value.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import type { ToolTask } from '../../../src/core/async-task-system/types.js';
@@ -99,12 +99,12 @@ function writeTerminalTask(clawDir: string, input: DeliveryItemInput): void {
 describe('Phase 2296 Step D: delivery packets', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-packets-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -128,7 +128,7 @@ describe('Phase 2296 Step D: delivery packets', () => {
     expect(packet.message.to).toBe(PARENT);
     expect(packet.message.priority).toBe('normal');
 
-    const freshFs = new NodeFileSystem({ baseDir: clawDir });
+    const freshFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const read = await readDeliveryPacket(freshFs, packet.packetId);
     expect(read.kind).toBe('found');
     if (read.kind !== 'found') throw new Error('unexpected read');
@@ -250,7 +250,7 @@ describe('Phase 2296 Step D: delivery packets', () => {
       },
     });
 
-    await expect(createDeliveryPacketPreparer({ fs: faulty as NodeFileSystem }).preparePackets([input]))
+    await expect(createDeliveryPacketPreparer({ fs: faulty as NoFsyncFileSystem }).preparePackets([input]))
       .rejects.toThrow();
     const visible = await scanDeliveryPackets(nodeFs);
     expect(visible.packets).toHaveLength(1);

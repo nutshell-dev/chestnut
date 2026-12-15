@@ -2,7 +2,7 @@
  * Phase 1974 Step B: ContractSystem executor-supervisor job 单测。
  *
  * 注入面完全 fake（clawTopology/liveness/ensureDaemon/stopDaemon/readHeartbeat），
- * contract 扫描走真实 temp workspace + NodeFileSystem（不读 ambient CHESTNUT_ROOT）。
+ * contract 扫描走真实 temp workspace + NoFsyncFileSystem（不读 ambient CHESTNUT_ROOT）。
  * 矩阵见 `coding plan/phase1974/Phase 1974 Step D` §4（单元部分）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -10,7 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { runExecutorSupervisorTick } from '../../../src/core/contract/jobs/executor-supervisor/tick.js';
 import {
   createExecutorSupervisorJob,
@@ -112,7 +112,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     stopDaemon?: (rawClawId: string) => Promise<StopProcessOutcome>;
     resolve?: (clawId: ClawId) => Location;
     enumerate?: () => ClawId[];
-    fsFactory?: (baseDir: string) => NodeFileSystem;
+    fsFactory?: (baseDir: string) => NoFsyncFileSystem;
     recoveryStateFactory?: ExecutorSupervisorDeps['recoveryStateFactory'];
     now?: () => number;
   }
@@ -129,7 +129,7 @@ describe('Phase 1974 Step B: executor-supervisor job', () => {
     const deps: ExecutorSupervisorDeps = {
       clawTopology: topology,
       motionClawId: makeClawId('motion'),
-      fsFactory: opts.fsFactory ?? ((baseDir) => new NodeFileSystem({ baseDir })),
+      fsFactory: opts.fsFactory ?? ((baseDir) => new NoFsyncFileSystem({ baseDir })),
       recoveryStateFactory: opts.recoveryStateFactory ?? createSupervisorRecoveryStore,
       audit: { write: (event: string, ...cols: (string | number)[]) => audits.push({ event, cols: cols.map(String) }) },
       liveness: opts.liveness ?? (() => absentLiveness()),

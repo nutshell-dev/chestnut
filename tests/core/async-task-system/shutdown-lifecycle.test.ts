@@ -21,7 +21,7 @@ import {
   type TaskExecutionView,
   type TaskSourceOutcome,
 } from '../../../src/core/async-task-system/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { WatcherFactory } from '../../../src/foundation/file-watcher/index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -120,7 +120,7 @@ interface SystemOptions {
 async function makeSystem(options: SystemOptions) {
   const root = await createTempDir('ats-shutdown-lifecycle-');
   roots.push(root);
-  const fs = options.fs ?? options.createFs?.(root) ?? new NodeFileSystem({ baseDir: root });
+  const fs = options.fs ?? options.createFs?.(root) ?? new NoFsyncFileSystem({ baseDir: root });
   const audit = makeAudit();
   const system = new AsyncTaskSystem(root, fs, {
     auditWriter: audit.audit,
@@ -226,7 +226,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     const releaseMove = deferred();
     const pendingPath = `${TASKS_QUEUES_PENDING_DIR}/${task.id}.json`;
     const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
-    class MoveGateFs extends NodeFileSystem {
+    class MoveGateFs extends NoFsyncFileSystem {
       override async move(from: string, to: string): Promise<void> {
         if (from === pendingPath && to === runningPath) {
           moveStarted.resolve();
@@ -285,7 +285,7 @@ describe('Phase 2257 Step B: ATS shutdown work ownership', () => {
     const releaseFinally = deferred();
     const finallyError = new Error('injected terminal persistence failure');
     const runningPath = `${TASKS_QUEUES_RUNNING_DIR}/${task.id}.json`;
-    class FinallyGateFs extends NodeFileSystem {
+    class FinallyGateFs extends NoFsyncFileSystem {
       override async writeAtomic(path: string, content: string) {
         const terminalWrite = path.endsWith(`/${RESULT_ENVELOPE_FILE}`);
         if (terminalWrite) {

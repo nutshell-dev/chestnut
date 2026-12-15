@@ -14,7 +14,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import * as yaml from 'js-yaml';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -43,14 +43,14 @@ describe('ContractSystem lifecycle (Phase 966)', () => {
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: { write: vi.fn(), preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -256,7 +256,7 @@ describe('ContractSystem lifecycle race (phase 791 / P0.16 + P0.18)', () => {
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     auditCalls = [];
     const captureAudit = {
       write: (type: string, ...args: string[]) => {
@@ -269,7 +269,7 @@ describe('ContractSystem lifecycle race (phase 791 / P0.16 + P0.18)', () => {
       fs: nodeFs,
       audit: captureAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -323,7 +323,7 @@ describe('ContractSystem lifecycle race (phase 791 / P0.16 + P0.18)', () => {
       audit: manager['audit'] as any,
       llm: mockLLM,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -410,7 +410,7 @@ describe('phase 1121 Step C: markCorrupted', () => {
   let tempDir: string;
   let clawDir: string;
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let notifyCalls: ContractNotification[];
   let auditWrites: string[][];
 
@@ -418,7 +418,7 @@ describe('phase 1121 Step C: markCorrupted', () => {
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     notifyCalls = [];
     auditWrites = [];
     const captureAudit = {
@@ -432,7 +432,7 @@ describe('phase 1121 Step C: markCorrupted', () => {
       fs: nodeFs,
       audit: captureAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),
@@ -560,7 +560,7 @@ describe('phase 1121 Step C: markCorrupted', () => {
       fs: nodeFs,
       audit: audit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});

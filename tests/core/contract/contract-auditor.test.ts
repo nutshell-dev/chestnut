@@ -18,7 +18,7 @@ import * as fs from 'fs/promises';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { ContractAuditor, parseVerdict } from '../../../src/core/contract/contract-auditor.js';
 import { createInboxWriter, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT } from '../../../src/foundation/messaging/index.js';
 
@@ -81,7 +81,7 @@ describe('parseVerdict', () => {
 
 describe('ContractAuditor', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: NoFsyncFileSystem;
   let inboxDir: string;
   let inbox: InboxWriter;
   const clawId = 'test-claw';
@@ -93,7 +93,7 @@ describe('ContractAuditor', () => {
     await fs.mkdir(testDir, { recursive: true });
     inboxDir = path.join(testDir, 'inbox', 'pending');
     await fs.mkdir(inboxDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = new NoFsyncFileSystem({ baseDir: testDir });
   });
 
   afterEach(async () => {

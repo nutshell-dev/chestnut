@@ -17,7 +17,7 @@ import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { makeContractId, makeSubtaskId } from '../../../src/core/contract/types.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -196,7 +196,7 @@ describe('ContractSystem progress mutation queue owner wiring (phase 1201 step A
   // typed transition 走 queue（queued/started/finished audit），不同 contract 不共享 FIFO。
   async function makeManagerWithContract(tempDir: string) {
     const audit = makeMockAudit();
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     const manager = new ContractSystem({
       clawDir: tempDir,
       clawId: 'claw-queue',
@@ -205,7 +205,7 @@ describe('ContractSystem progress mutation queue owner wiring (phase 1201 step A
       deliverCancellation: async () => {},
       notifyClaw: () => Promise.resolve(),
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     });
     const contractId = makeContractId(await manager.create(makeContractYaml({
       subtasks: [{ id: 'st1', description: 'S1' }],

@@ -5,21 +5,21 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
 import { reconcileArchiveStaleEntries } from '../../../../src/core/contract/jobs/archive-reconciler.js';
-import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../../utils/temp.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../../src/core/contract/audit-events.js';
 
 describe('Phase 188 Step C: reconcileArchiveStaleEntries', () => {
   let tempDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let auditCalls: Array<{ type: string; args: string[] }>;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     auditCalls = [];
   });
 

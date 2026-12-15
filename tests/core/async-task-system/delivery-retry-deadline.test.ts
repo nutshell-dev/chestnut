@@ -1,7 +1,7 @@
 /**
  * Phase 2296 Step R4: per-packet retry deadlines survive wake/scan churn.
  *
- * Real NodeFileSystem and real packet/attempt records. The scheduler is a dual
+ * Real NoFsyncFileSystem and real packet/attempt records. The scheduler is a dual
  * wall/monotonic clock: timers fire on the monotonic timeline, while persisted
  * `nextAt` values are wall-clock. No test calls runScanNow to prove normal timer
  * expiry; only the callbacks the driver registered are advanced.
@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { waitFor } from '../../helpers/wait-for.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { writeInboxAsync } from '../../../src/foundation/messaging/index.js';
@@ -158,13 +158,13 @@ function errorWith(code: string, message: string): NodeJS.ErrnoException {
 describe('Phase 2296 Step R4: delivery retry deadlines', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let clock: DualClock;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-deadline-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     clock = new DualClock();
   });
 

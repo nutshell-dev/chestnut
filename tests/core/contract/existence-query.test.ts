@@ -17,19 +17,19 @@ import { resolveContractLocation } from '../../../src/core/contract/locations.js
 import { makeContractId } from '../../../src/core/contract/types.js';
 import { CONTRACT_ACTIVE_DIR, CONTRACT_ARCHIVE_DIR } from '../../../src/core/contract/dirs.js';
 import { makeArchiveDir } from '../../../src/core/contract/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 const CONTRACT_ID = '1700000000000-abcd';
 
 describe('phase 1872 Step E: queryContractExistence', () => {
   let rootDir: string;
-  let fsImpl: NodeFileSystem;
+  let fsImpl: NoFsyncFileSystem;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     rootDir = path.join(os.tmpdir(), `contract-existence-${randomUUID()}`);
     fs.mkdirSync(rootDir, { recursive: true });
-    fsImpl = new NodeFileSystem({ baseDir: rootDir });
+    fsImpl = new NoFsyncFileSystem({ baseDir: rootDir });
   });
 
   afterEach(() => {

@@ -19,7 +19,7 @@ import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-tas
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
@@ -114,7 +114,7 @@ describe('phase 886', () => {
   it('commits rejected completion and delivers the overflow result through the owner packet', async () => {
     setupBaseDir();
     const { audit } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -163,7 +163,7 @@ describe('phase 886', () => {
   it('keeps the pending artifact and retries only the task move through the owner', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
 
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -229,7 +229,7 @@ describe('phase 886', () => {
   it('does not report race-lost when task was backed up as corrupt', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -270,7 +270,7 @@ describe('phase 886', () => {
   it('accepts the MAX-th task and rejects the MAX+1-th (off-by-one fix)', async () => {
     setupBaseDir();
     const { audit } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -397,7 +397,7 @@ describe('phase 887', () => {
   it('does not dispatch task with terminalState=failed (notified marker exists)', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -439,7 +439,7 @@ describe('phase 887', () => {
   it('imports an overflow failure into unified completion without a legacy notification gate', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -480,7 +480,7 @@ describe('phase 887', () => {
   it('commits terminal failure even when the legacy fallback sender is down', async () => {
     setupBaseDir();
     const { audit } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -528,7 +528,7 @@ describe('phase 887', () => {
   it('does not report race-lost when cancel quarantines a corrupt file (backup created during cancel)', async () => {
     setupBaseDir();
     const { audit, events } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -958,8 +958,8 @@ describe('phase 902', () => {
       writeToolPendingFile(baseDir, `${String(i + 1).padStart(8, '0')}-e29b-41d4-a716-446655440000`);
     }
 
-    const { NodeFileSystem } = await import('../../../src/foundation/fs/node-fs.js');
-    const realFs = new NodeFileSystem({ baseDir });
+    const { NoFsyncFileSystem } = await import('../../utils/no-fsync-fs.js');
+    const realFs = new NoFsyncFileSystem({ baseDir });
 
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -1017,8 +1017,8 @@ describe('phase 902', () => {
     const taskId = '550e8400-e29b-41d4-a716-446655440001';
     writeSubagentPendingFile(baseDir, taskId, { terminalState: 'failed' });
 
-    const { NodeFileSystem } = await import('../../../src/foundation/fs/node-fs.js');
-    const realFs = new NodeFileSystem({ baseDir });
+    const { NoFsyncFileSystem } = await import('../../utils/no-fsync-fs.js');
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const originalExists = realFs.exists.bind(realFs);
     const fsExists = vi.spyOn(realFs, 'exists').mockImplementation(async (p: string) => {
       if (p.includes(`${taskId}/result.txt.notified`)) {
@@ -1077,8 +1077,8 @@ describe('phase 902', () => {
     const events: Array<{ event: string; payload: Record<string, unknown> }> = [];
     const auditWriter = { write: (event: string, payload: Record<string, unknown>) => events.push({ event, payload }) };
 
-    const { NodeFileSystem } = await import('../../../src/foundation/fs/node-fs.js');
-    const fsImpl = new NodeFileSystem({ baseDir: tmpDir });
+    const { NoFsyncFileSystem } = await import('../../utils/no-fsync-fs.js');
+    const fsImpl = new NoFsyncFileSystem({ baseDir: tmpDir });
     const index = new PersistentShortIdIndex(fsImpl);
     index.load(auditWriter);
 
@@ -1342,7 +1342,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
 
   async function seedCrashArtifacts(exitContent: string | ((taskId: string) => string), resultContent = 'durable output\n') {
     const taskId = randomUUID();
-    const firstFs = new NodeFileSystem({ baseDir });
+    const firstFs = new NoFsyncFileSystem({ baseDir });
     const task = {
       kind: 'tool',
       id: taskId,
@@ -1375,7 +1375,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
     return { taskId, task };
   }
 
-  async function recoverWithFreshInstance(audit: AuditLog, sendToolResult: ReturnType<typeof vi.fn>, recoveryFs = new NodeFileSystem({ baseDir })) {
+  async function recoverWithFreshInstance(audit: AuditLog, sendToolResult: ReturnType<typeof vi.fn>, recoveryFs = new NoFsyncFileSystem({ baseDir })) {
     system = new AsyncTaskSystem(baseDir, recoveryFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit,
@@ -1465,7 +1465,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
 
   it('keeps running and audits exit.json EIO rather than treating it as ENOENT', async () => {
     const { taskId } = await seedCrashArtifacts(JSON.stringify({ completedAt: new Date().toISOString() }));
-    const recoveryFs = new NodeFileSystem({ baseDir });
+    const recoveryFs = new NoFsyncFileSystem({ baseDir });
     const realRead = recoveryFs.read.bind(recoveryFs);
     vi.spyOn(recoveryFs, 'read').mockImplementation(async file => {
       if (file === `${TASKS_QUEUES_RESULTS_DIR}/${taskId}/exit.json`) {
@@ -1487,7 +1487,7 @@ describe('phase 2146 B5: migrated exec disk restart recovery', () => {
 
   it('sent marker alone cannot fabricate execution completion when exit evidence is malformed', async () => {
     const { taskId } = await seedCrashArtifacts('not-json');
-    const firstFs = new NodeFileSystem({ baseDir });
+    const firstFs = new NoFsyncFileSystem({ baseDir });
     await firstFs.writeAtomic(`${TASKS_QUEUES_RESULTS_DIR}/${taskId}/result.txt.sent`, '1');
     const sendToolResult = vi.fn().mockResolvedValue(undefined);
     const { audit } = makeAudit();

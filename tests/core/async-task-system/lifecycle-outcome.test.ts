@@ -9,7 +9,7 @@
  * 保证 drain 后仍 pending；abort-settle executor 保证 grace 内 settle 归 converged。
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { LLMOrchestrator } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import type { TaskLifecycleOutcome } from '../../../src/core/async-task-system/index.js';
@@ -77,7 +77,7 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
 
   async function setup(llm?: LLMOrchestrator) {
     tempDir = await createTempDir();
-    const mockFs = new NodeFileSystem({ baseDir: tempDir });
+    const mockFs = new NoFsyncFileSystem({ baseDir: tempDir });
     const { factory: createWatcher } = createMockWatcherFactory(mockFs);
     await mockFs.ensureDir('tasks');
     system = createTestTaskSystem(tempDir, mockFs, makeAudit().audit, llm, { createWatcher });
@@ -86,7 +86,7 @@ describe('phase 1814: AsyncTaskSystem 生命周期 typed outcome（AT-D3）', ()
     return { mockFs, system };
   }
 
-  async function scheduleRunning(sys: AsyncTaskSystem, mockFs: NodeFileSystem): Promise<string> {
+  async function scheduleRunning(sys: AsyncTaskSystem, mockFs: NoFsyncFileSystem): Promise<string> {
     const taskId = await sys.scheduleSubAgent({
       kind: 'subagent',
       mode: 'standard',

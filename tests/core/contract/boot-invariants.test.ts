@@ -16,7 +16,7 @@ import * as fs from 'fs/promises';
 import * as nodeFs from 'node:fs';
 import * as os from 'os';
 import { ContractSystem, createContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -60,14 +60,14 @@ describe('ContractSystem.init() boot reconcile', () => {
   });
 
   function makeManager() {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     return new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: { write: auditWrite , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -473,7 +473,7 @@ describe('ContractSystem.init() boot reconcile', () => {
 describe('phase 1405 Fix 3: boot migration archive skipped audit', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -484,7 +484,7 @@ describe('phase 1405 Fix 3: boot migration archive skipped audit', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: clawDir });
+    nfs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -496,7 +496,7 @@ describe('phase 1405 Fix 3: boot migration archive skipped audit', () => {
     return new ContractSystem({
       clawDir, clawId: 'test-claw', fs: nfs, audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),});
@@ -564,7 +564,7 @@ describe('CONTRACT_AUDIT_EVENTS.COMPLETED single emit (phase 791 / P0.17)', () =
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fsAuditCompleted.mkdir(clawDir, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     auditCalls = [];
     const captureAudit = {
       write: (type: string, ...args: string[]) => {
@@ -577,7 +577,7 @@ describe('CONTRACT_AUDIT_EVENTS.COMPLETED single emit (phase 791 / P0.17)', () =
       fs: nodeFs,
       audit: captureAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -628,10 +628,10 @@ describe('boot replay-then-reset ordering (phase 1201 step C)', () => {
     return new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -728,14 +728,14 @@ describe('createContractSystem bootReconcile opt-in（phase 1445 Step D）', () 
   });
 
   function makeDeps(bootReconcile?: boolean) {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     return {
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: { write: auditWrite, preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       notifyClaw: vi.fn(),
       deliverCancellation: async () => {},

@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { rmSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import {
   createInboxMessageTypeRegistry,
@@ -76,7 +76,7 @@ function makeTask(): SubAgentTask {
 
 interface Harness {
   readonly root: string;
-  readonly fs: NodeFileSystem;
+  readonly fs: NoFsyncFileSystem;
   readonly task: SubAgentTask;
   readonly resultDir: string;
   readonly noticePath: string;
@@ -89,7 +89,7 @@ interface Harness {
 async function harness(): Promise<Harness> {
   const root = await createTempDir('ats-execution-notice-');
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = new NoFsyncFileSystem({ baseDir: root });
   const task = makeTask();
   const resultDir = `tasks/queues/results/${task.id}`;
   const { audit, events } = makeAudit();

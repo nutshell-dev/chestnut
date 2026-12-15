@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -44,13 +44,13 @@ function payload(intent: string): Omit<SubAgentTask, 'id' | 'shortId' | 'created
 describe('Phase 2296 Step H: ATS terminal dispositions', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   const systems: AsyncTaskSystem[] = [];
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-terminal-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_FAILED_DIR]) {
       fs.mkdirSync(path.join(clawDir, dir), { recursive: true });
     }
@@ -63,7 +63,7 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
 
   function makeSystem(opts: {
     pendingQueueMax?: number;
-    sendFallbackResult?: (fs: NodeFileSystem, audit: AuditLog, task: SubAgentTask, result: unknown, deps: unknown) => Promise<unknown>;
+    sendFallbackResult?: (fs: NoFsyncFileSystem, audit: AuditLog, task: SubAgentTask, result: unknown, deps: unknown) => Promise<unknown>;
   } = {}) {
     const audit = makeAudit();
     const system = new AsyncTaskSystem(clawDir, nodeFs, {

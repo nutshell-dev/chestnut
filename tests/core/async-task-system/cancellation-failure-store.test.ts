@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createCancellationFailureStore } from '../../../src/core/async-task-system/cancellation-failure-store.js';
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
@@ -27,7 +27,7 @@ describe('Phase 2307 S5 cancellation failure store', () => {
   it('S5-01: different failures keep independent identities and evidence', async () => {
     const root = await createTrackedTempDir('cancellation-failure-store-');
     roots.push(root);
-    const fs = new NodeFileSystem({ baseDir: root });
+    const fs = new NoFsyncFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const store = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 1000 });
     const first = store.capture('scan', safeError('first', 'E_FIRST'), 'task-1');
@@ -46,7 +46,7 @@ describe('Phase 2307 S5 cancellation failure store', () => {
   it('S5-02: audit throw is retained as a separate attempt and keeps unsafe', async () => {
     const root = await createTrackedTempDir('cancellation-failure-audit-');
     roots.push(root);
-    const fs = new NodeFileSystem({ baseDir: root });
+    const fs = new NoFsyncFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const store = createCancellationFailureStore({ fs, auditWriter: auditThat(true), now: () => 2000 });
     const id = store.capture('request', new Error('business failure'), 'task-2');
@@ -64,7 +64,7 @@ describe('Phase 2307 S5 cancellation failure store', () => {
   it('S5-04: a fresh store recovers confirmed facts without treating them as pending', async () => {
     const root = await createTrackedTempDir('cancellation-failure-recover-');
     roots.push(root);
-    const fs = new NodeFileSystem({ baseDir: root });
+    const fs = new NoFsyncFileSystem({ baseDir: root });
     await activateQueueProtocol(fs, 3);
     const first = createCancellationFailureStore({ fs, auditWriter: auditThat(), now: () => 3000 });
     first.capture('scan', safeError('recoverable'), 'task-3');

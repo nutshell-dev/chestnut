@@ -13,7 +13,7 @@ import * as fs from 'fs/promises';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { createExecutionFailureSink } from '../../../src/core/contract/execution-failure.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -48,7 +48,7 @@ describe('Phase 1878 Step D: createExecutionFailureSink（窄 capability，0-ful
     const audit = { write: auditWrite, preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s } as any;
     notifies = [];
     sink = createExecutionFailureSink({
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit,
       clawDir,
       clawId: EXECUTOR_ID,
@@ -57,10 +57,10 @@ describe('Phase 1878 Step D: createExecutionFailureSink（窄 capability，0-ful
     manager = new ContractSystem({
       clawDir,
       clawId: EXECUTOR_ID,
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       deliverCancellation: async () => {},
       notifyClaw: () => Promise.resolve(),
     });
@@ -130,7 +130,7 @@ describe('Phase 1878 Step D: createExecutionFailureSink（窄 capability，0-ful
 
   it('rename retryable → retryable{error}；恢复后重试经同一 intent 闭合 committed', async () => {
     const failMoves = { current: true };
-    class FlakyMoveFs extends NodeFileSystem {
+    class FlakyMoveFs extends NoFsyncFileSystem {
       override async moveDir(fromPath: string, toPath: string): Promise<void> {
         if (failMoves.current && fromPath.includes(`active${path.sep}`)) {
           throw new Error('mock move failure');

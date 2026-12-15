@@ -10,6 +10,8 @@ import type {
   TaskShutdownObservation,
 } from '../../src/core/async-task-system/index.js';
 import { TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 /**
  * Convert LLMResponse to stream chunks for mock
@@ -42,12 +44,14 @@ export async function createTestRuntime(options: {
   maxConcurrentTasks?: number;
   /** phase 379: optional AuditLog override (passed through to makeRuntimeDeps) */
   auditOverride?: AuditLog;
+  fsFactory?: (baseDir: string) => FileSystem;
 }) {
   const deps = await makeRuntimeDeps({
     clawDir: options.clawDir,
     clawId: options.clawId,
     llmConfig: options.llmConfig,
     auditOverride: options.auditOverride,
+    fsFactory: options.fsFactory ?? createNoFsyncFileSystem,
   });
   return new Runtime({
     ...options,

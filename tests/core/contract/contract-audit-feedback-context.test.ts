@@ -15,7 +15,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { ContractAuditor } from '../../../src/core/contract/contract-auditor.js';
 import { createInboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT, createInboxMessageTypeRegistry, registerInboxMessageTypes } from '../../../src/foundation/messaging/index.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
@@ -117,13 +117,13 @@ function makeLLM(response: LLMResponse, captured?: CapturedCall[]): LLMOrchestra
 
 describe('phase 1830: 契约审阅反馈 → inbox → Runtime → provider + 真实审计往返', () => {
   let rootDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: NoFsyncFileSystem;
   let audit: AuditLog;
   let inboxDir: string;
 
   beforeEach(async () => {
     rootDir = await createTempDir('phase1830-audit-');
-    nfs = new NodeFileSystem({ baseDir: rootDir });
+    nfs = new NoFsyncFileSystem({ baseDir: rootDir });
     // 真实 AuditWriter 落盘（auditor footprint 也读同一 audit.tsv，同生产形态）
     audit = createAuditWriter(nfs, 'audit.tsv');
     inboxDir = path.join(rootDir, 'inbox', 'pending');

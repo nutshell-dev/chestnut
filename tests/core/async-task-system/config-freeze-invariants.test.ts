@@ -13,7 +13,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import type { PostProcessor } from '../../../src/core/async-task-system/post-processors/types.js';
 import { createTestTaskSystem } from '../../helpers/task-system.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 
 const FROZEN_RE = /frozen after initialize \(phase 1863 AT-D4\)/;
@@ -27,7 +27,7 @@ describe('AsyncTaskSystem dependency freeze (phase 1863 AT-D4)', () => {
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     const audit = makeAudit();
     system = createTestTaskSystem(tempDir, fs, audit.audit);
   });

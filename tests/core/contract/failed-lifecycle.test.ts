@@ -11,7 +11,7 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -42,7 +42,7 @@ async function fileExists(p: string): Promise<boolean> {
   }
 }
 
-async function setup(overrides?: { makeFs?: (clawDir: string) => NodeFileSystem }): Promise<Fixture> {
+async function setup(overrides?: { makeFs?: (clawDir: string) => NoFsyncFileSystem }): Promise<Fixture> {
   const tempDir = await createTempDir('phase1396-failed-');
   const clawDir = path.join(tempDir, 'claws', EXECUTOR_ID);
   await fs.mkdir(clawDir, { recursive: true });
@@ -53,10 +53,10 @@ async function setup(overrides?: { makeFs?: (clawDir: string) => NodeFileSystem 
   const manager = new ContractSystem({
     clawDir,
     clawId: EXECUTOR_ID,
-    fs: overrides?.makeFs ? overrides.makeFs(clawDir) : new NodeFileSystem({ baseDir: clawDir }),
+    fs: overrides?.makeFs ? overrides.makeFs(clawDir) : new NoFsyncFileSystem({ baseDir: clawDir }),
     audit,
     toolRegistry: createToolRegistry(),
-    fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: path.join(tempDir, 'claws'),
     deliverCancellation: async () => {},
     notifyClaw: () => Promise.resolve(),
@@ -215,7 +215,7 @@ describe('Phase 1396 Step D: boot reconcile replays failed intents', () => {
     const contractId = 'boot-failed-intent';
     await seedActiveContract(contractId, 'todo');
     const intent = buildFailedIntent(contractId as ContractId, 'fail-boot-1', FAILURE);
-    await persistLifecycleIntent(new NodeFileSystem({ baseDir: fx.clawDir }), fx.audit, fx.clawDir, intent);
+    await persistLifecycleIntent(new NoFsyncFileSystem({ baseDir: fx.clawDir }), fx.audit, fx.clawDir, intent);
 
     await fx.manager.init();
 
@@ -302,7 +302,7 @@ describe('Phase 1803 Step B: ContractSystem.failActiveForExecutor (typed ReportO
   it('returns retryable when the terminal rename is retryable, keeps the intent, and the retry closes the same intent', async () => {
     // 注入 moveDir 失败：rename 失败、contract 仍 active → retryable outcome。
     const failMoves = { current: true };
-    class FlakyMoveFs extends NodeFileSystem {
+    class FlakyMoveFs extends NoFsyncFileSystem {
       override async moveDir(fromPath: string, toPath: string): Promise<void> {
         if (failMoves.current && fromPath.includes(`active${path.sep}`)) {
           throw new Error('mock move failure');
@@ -333,7 +333,7 @@ describe('Phase 1803 Step B: ContractSystem.failActiveForExecutor (typed ReportO
 
   it('processes remaining active contracts when an earlier one is retryable; retry only touches still-active contracts', async () => {
     const failMoves = { current: true };
-    class PartialMoveFs extends NodeFileSystem {
+    class PartialMoveFs extends NoFsyncFileSystem {
       failFor = '';
       override async moveDir(fromPath: string, toPath: string): Promise<void> {
         if (failMoves.current && this.failFor !== '' && fromPath.includes(`active${path.sep}${this.failFor}`)) {

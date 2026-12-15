@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 async function layout(prefix: string): Promise<RepositoryLayout> {
-  const value = await createRepositoryLayout(prefix);
+  const value = await createRepositoryLayout(prefix, { durability: 'real' });
   cleanups.push(value.cleanup);
   return value;
 }

@@ -45,7 +45,7 @@ describe('Phase2333 A2 WORKSPACE-BINDING', () => {
   let fixture: Awaited<ReturnType<typeof createRepositoryFixture>>;
 
   beforeEach(async () => {
-    fixture = await createRepositoryFixture({ prefix: 'phase2333-workspace-binding-' });
+    fixture = await createRepositoryFixture({ prefix: 'phase2333-workspace-binding-', durability: 'real' });
   });
 
   afterEach(async () => {

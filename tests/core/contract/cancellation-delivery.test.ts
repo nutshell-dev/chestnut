@@ -9,7 +9,7 @@ import type {
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { makeContractId } from '../../../src/core/contract/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -39,10 +39,10 @@ describe('Phase 2091: ContractSystem cancellation delivery', () => {
     return new ContractSystem({
       clawDir,
       clawId: 'worker-1',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: opts.audit ?? makeMockAudit(),
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       notifyClaw: vi.fn(),
       deliverCancellation: opts.deliverCancellation,
       onNotify: opts.onNotify,

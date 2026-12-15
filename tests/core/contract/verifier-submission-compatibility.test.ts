@@ -24,7 +24,7 @@ import {
   type SubagentSettlementInput,
 } from '../../../src/core/subagent/index.js';
 import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type {
   LLMCallOptions,
   LLMOrchestrator,
@@ -98,14 +98,14 @@ function executionLocation(runId: string): SubagentExecutionLocation {
 }
 
 const CLAW_ID = 'phase2249-claw';
-const nodeFsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
+const nodeFsFactory = (baseDir: string): NoFsyncFileSystem => new NoFsyncFileSystem({ baseDir });
 
 function rawVerdict(passed: boolean, reason: string) {
   return { text: '', capturedResult: { result: JSON.stringify({ passed, reason }) } };
 }
 
 async function seedLegacyExecution(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   location: SubagentExecutionLocation,
   options: { resultText: string; outcome?: SubagentSettlementInput },
 ) {
@@ -131,7 +131,7 @@ async function seedLegacyExecution(
   return { writer: claimed.writer };
 }
 
-async function queryFound(fs: NodeFileSystem, location: SubagentExecutionLocation) {
+async function queryFound(fs: NoFsyncFileSystem, location: SubagentExecutionLocation) {
   const observation = await querySubagentExecution(fs, location);
   if (observation.kind !== 'found') {
     throw new Error(`expected execution at ${location.resultDir}, got ${observation.kind}`);
@@ -198,7 +198,7 @@ async function fixture(
   }
   const clawDir = options.realClawPath ? getClawDir(CLAW_ID) : path.join(root, 'claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const gate = gatedTool(`compat_gate_${tag}`);
   gates.push(gate);
   const registry = new ToolRegistryImpl();

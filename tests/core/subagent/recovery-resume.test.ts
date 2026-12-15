@@ -24,7 +24,7 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
  * uncertain 矩阵（见 recovery-uncertain-tool.test.ts）；本文件 awaiting-tools 场景
  * 改为构造「A 结果提交后、B 开始前」的崩溃窗口（B 可证明未开始）。
  *
- * 构造惯例：真实 temp dir + NodeFileSystem + 真 DialogStore + 真 RecoveryStore +
+ * 构造惯例：真实 temp dir + NoFsyncFileSystem + 真 DialogStore + 真 RecoveryStore +
  * 真 runReact loop；仅 llm（async generator stream）与 toolExecutor 为 fake
  * （崩溃注入需要 executor 面 seam——真 ToolExecutor 会把工具错误收敛为失败 ToolResult，
  * 无法制造 run 级崩溃）。
@@ -33,7 +33,7 @@ import { makeTestAgentAccess, makeTestPermissionChecker } from '../../helpers/ag
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { promises as fsp } from 'node:fs';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createDialogStore, type DialogStore, type Message } from '../../../src/foundation/dialog-store/index.js';
 import { createToolRegistry, type ToolExecutor } from '../../../src/foundation/tools/index.js';
 import type { LLMOrchestrator, LLMStreamChunk, LLMCallOptions } from '../../../src/foundation/llm-orchestrator/index.js';
@@ -131,7 +131,7 @@ function makeFakeExecutor(impl: ExecuteImpl, log?: string[]) {
 const AGENT_ID = 'rec-agent';
 
 function makeAgent(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   resultDir: string,
   opts: {
     llm: LLMOrchestrator;
@@ -208,7 +208,7 @@ function twoToolResponseFact(): CompleteLLMResponse {
  * 工具 A 已 started + 结果已提交，工具 B 从未开始（pending）——等价于
  * 「A 结果提交后、B 开始前」的崩溃窗口。
  */
-async function buildAwaitingToolsCheckpoint(fs: NodeFileSystem, resultDir: string) {
+async function buildAwaitingToolsCheckpoint(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   await store.llmResponseCommitted(twoToolResponseFact());
   await store.toolStarted({ toolUseId: makeToolUseId('toolu_a'), toolName: 'tool_a', input: { x: 1 }, startedAtMs: Date.now() });
@@ -221,7 +221,7 @@ async function buildAwaitingToolsCheckpoint(fs: NodeFileSystem, resultDir: strin
 }
 
 /** 构造 awaiting-conversation-commit checkpoint：响应 + 两工具结果全部提交，对话从未落盘。 */
-async function buildConversationCommitCheckpoint(fs: NodeFileSystem, resultDir: string) {
+async function buildConversationCommitCheckpoint(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   await store.llmResponseCommitted(twoToolResponseFact());
   for (const t of [
@@ -239,7 +239,7 @@ async function buildConversationCommitCheckpoint(fs: NodeFileSystem, resultDir: 
 }
 
 /** next-llm + dangling assistant 尾部：工具事实已提交，配对 tool_result 对话尚未落盘。 */
-async function buildNextLlmDanglingCheckpoint(fs: NodeFileSystem, resultDir: string) {
+async function buildNextLlmDanglingCheckpoint(fs: NoFsyncFileSystem, resultDir: string) {
   const store = createSubAgentRecoveryStore({ fs, resultDir });
   const fact = twoToolResponseFact();
   await store.llmResponseCommitted(fact);
@@ -269,7 +269,7 @@ async function buildNextLlmDanglingCheckpoint(fs: NodeFileSystem, resultDir: str
 
 /** 阶段 2：同 resultDir 新建 store/agent 续跑（fake llm 第二步返回 end_turn）。 */
 async function runResumePhase(
-  fs: NodeFileSystem,
+  fs: NoFsyncFileSystem,
   resultDir: string,
   opts: { log?: string[]; signal?: AbortSignal; executeImpl?: ExecuteImpl } = {},
 ) {
@@ -300,7 +300,7 @@ function lastUserToolResultBlocks(llm: ReturnType<typeof makeFakeLlm>) {
 
 describe('Phase 1933 Step D: SubAgent 通用安全续跑', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let resultDir: string;
 
   afterEach(async () => {
@@ -309,7 +309,7 @@ describe('Phase 1933 Step D: SubAgent 通用安全续跑', () => {
 
   async function setup(tag: string) {
     tempDir = await createTrackedTempDir(`chestnut-rec-${tag}-`);
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = new NoFsyncFileSystem({ baseDir: tempDir });
     resultDir = 'results/agent';
     return { tempDir, fs, resultDir };
   }
@@ -410,7 +410,7 @@ describe('Phase 1933 Step D: SubAgent 通用安全续跑', () => {
     await setup('corrupt-io');
     // 有效 checkpoint 在场，但读路径注入 EACCES（只拦截 cursor.json 的 read）
     await buildAwaitingToolsCheckpoint(fs, resultDir);
-    class CursorIoFailFs extends NodeFileSystem {
+    class CursorIoFailFs extends NoFsyncFileSystem {
       override async read(p: string): Promise<string> {
         if (p.endsWith(path.join('recovery', 'cursor.json'))) {
           throw new Error('EACCES: injected cursor read failure');

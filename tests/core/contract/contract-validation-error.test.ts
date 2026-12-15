@@ -7,14 +7,14 @@ import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { ContractValidationError } from '../../../src/core/contract/errors.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 
 let tmpDir: string;
 let clawDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: NoFsyncFileSystem;
 
 beforeEach(async () => {
   tmpDir = path.join(
@@ -25,7 +25,7 @@ beforeEach(async () => {
   clawDir = path.join(tmpDir, 'claws', 'test-claw');
   await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
   await fs.mkdir(clawDir, { recursive: true });
-  nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
 });
 
 afterEach(async () => {
@@ -40,7 +40,7 @@ function setupManager() {
     fs: nodeFs,
     audit,
     toolRegistry: createToolRegistry(),
-    fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: () => {},});

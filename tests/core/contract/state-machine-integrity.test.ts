@@ -8,7 +8,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import { archiveAndEmit, writeVerificationError } from '../../../src/core/contract/verification.js';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -403,7 +403,7 @@ describe('phase 1038 C-3 Contract state machine integrity (W3-B α-1+α-4+α-7)'
     });
 
     function makeManager(overrides: { moveToArchiveThrows?: boolean } = {}) {
-      const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+      const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
       const audit = {
         write: (type: string, ...args: (string | number)[]) => {
           auditCalls.push([type, ...args]);
@@ -418,7 +418,7 @@ describe('phase 1038 C-3 Contract state machine integrity (W3-B α-1+α-4+α-7)'
         fs: nodeFs,
         audit: audit as any,
         toolRegistry: createToolRegistry(),
-        fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir })
+        fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir })
       });
       if (overrides.moveToArchiveThrows) {
         vi.spyOn(manager as any, 'moveToArchive').mockRejectedValue(new Error('archive mock error'));

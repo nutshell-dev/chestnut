@@ -8,11 +8,12 @@
 
 import * as path from 'path';
 import { EventLoop } from '../../src/core/event-loop/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
 import type { Runtime } from '../../src/core/runtime/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 import type { StreamEvent, StreamWriter } from '../../src/foundation/stream/index.js';
 import type { RuntimeTestInternals } from './runtime-test-internals.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 
 export interface TestEventLoopOptions {
   runtime: Runtime;
@@ -24,13 +25,14 @@ export interface TestEventLoopOptions {
   fallbackTimeoutMs?: number;
   /** Phase 1978: 结构化 stream 事件捕获（trim retry/blocked 断言用）。 */
   streamWriter?: { write(event: StreamEvent): void };
+  fsFactory?: (baseDir: string) => FileSystem;
 }
 
 /** 装配真实 EventLoop，驱动一次 run() = 一轮 begin → drain/chain → finish。 */
 export function createTestEventLoop(options: TestEventLoopOptions): EventLoop {
   return new EventLoop({
     runtime: options.runtime,
-    fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+    fsFactory: options.fsFactory ?? createNoFsyncFileSystem,
     agentDir: options.clawDir,
     clawId: options.clawId,
     audit: options.audit ?? (options.runtime as unknown as RuntimeTestInternals).auditWriter,

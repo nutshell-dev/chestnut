@@ -6,7 +6,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as yaml from 'js-yaml';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { readArchivePayload, projectFailedFailure } from '../../../src/core/contract/archive-reader.js';
@@ -14,7 +14,7 @@ import type { PersistedContractYaml, ContractLocation, ArchiveState } from '../.
 
 let tmpDir: string;
 let clawDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: NoFsyncFileSystem;
 
 beforeEach(async () => {
   tmpDir = path.join(
@@ -25,7 +25,7 @@ beforeEach(async () => {
   clawDir = path.join(tmpDir, 'claws', 'test-claw');
   await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent */ });
   await fs.mkdir(clawDir, { recursive: true });
-  nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
 });
 
 afterEach(async () => {

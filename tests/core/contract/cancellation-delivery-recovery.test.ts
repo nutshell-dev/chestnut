@@ -7,7 +7,7 @@ import type { CancellationDeliveryRecord } from '../../../src/core/contract/inde
 import { makeContractId } from '../../../src/core/contract/types.js';
 import { createContractCancellationDelivery } from '../../../src/assembly/contract-cancellation-delivery.js';
 import { makeClawNotifyTargetResolver } from '../../../src/core/claw-topology/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createClawNotifier,
   createInboxReader,
@@ -37,7 +37,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
 
   function realDelivery(): CancellationDelivery {
     const notifier = createClawNotifier({
-      fs: new NodeFileSystem({ baseDir: root }),
+      fs: new NoFsyncFileSystem({ baseDir: root }),
       audit,
       resolveTarget: makeClawNotifyTargetResolver(root),
     });
@@ -49,7 +49,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
 
   function makeManager(
     deliverCancellation: CancellationDelivery = realDelivery(),
-    fsImpl = new NodeFileSystem({ baseDir: clawDir }),
+    fsImpl = new NoFsyncFileSystem({ baseDir: clawDir }),
   ): ContractSystem {
     return new ContractSystem({
       clawDir,
@@ -57,7 +57,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
       fs: fsImpl,
       audit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       notifyClaw: vi.fn(),
       deliverCancellation,
     });
@@ -86,7 +86,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
   }
 
   it('persists stop_requested before the terminal rename and never treats it as confirmed', async () => {
-    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    const fsImpl = new NoFsyncFileSystem({ baseDir: clawDir });
     const writeAtomic = fsImpl.writeAtomic.bind(fsImpl);
     let initial: CancellationDeliveryRecord | undefined;
     vi.spyOn(fsImpl, 'writeAtomic').mockImplementation(async (target: string, content: string) => {
@@ -175,7 +175,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
     const contractId = await manager.create(makeContractYaml());
     await manager.cancel(makeContractId(contractId), 'stop');
 
-    const reader = createInboxReader(new NodeFileSystem({ baseDir: clawDir }), audit, clawDir);
+    const reader = createInboxReader(new NoFsyncFileSystem({ baseDir: clawDir }), audit, clawDir);
     await reader.init();
     const drained = await reader.drainAndDeliver();
     for (const handle of drained.handles) await reader.ack(handle);
@@ -197,7 +197,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
     const contractId = await first.create(makeContractYaml());
     await first.cancel(makeContractId(contractId), 'stop');
 
-    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    const fsImpl = new NoFsyncFileSystem({ baseDir: clawDir });
     const stat = fsImpl.stat.bind(fsImpl);
     let injected = false;
     vi.spyOn(fsImpl, 'stat').mockImplementation(async (target: string) => {
@@ -222,7 +222,7 @@ describe('Phase 2151 B4: durable cancellation delivery recovery', () => {
   it('does not mistake a legacy unkeyed envelope for the current delivery', async () => {
     const manager = makeManager();
     const contractId = await manager.create(makeContractYaml());
-    const fsImpl = new NodeFileSystem({ baseDir: clawDir });
+    const fsImpl = new NoFsyncFileSystem({ baseDir: clawDir });
     await writeInboxAsync(fsImpl, clawDir, {
       id: `contract:${contractId}:cancelled`,
       type: 'contract_cancelled',

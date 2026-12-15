@@ -1,7 +1,7 @@
 /**
  * Phase 2296 Step C: unified completion commit.
  *
- * Real NodeFileSystem throughout. Durability variants are produced by writing
+ * Real NoFsyncFileSystem throughout. Durability variants are produced by writing
  * the real envelope first and then returning a limited/unknown receipt or by
  * throwing at a named sync/move point over the real filesystem.
  */
@@ -9,7 +9,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -64,7 +64,7 @@ interface Faults {
   envelopeWriteGate?: EnvelopeWriteGate;
 }
 
-function faultyFs(inner: NodeFileSystem, faults: Faults): FileSystem {
+function faultyFs(inner: NoFsyncFileSystem, faults: Faults): FileSystem {
   return new Proxy(inner, {
     get(target, prop) {
       if (prop === 'writeAtomic') {
@@ -159,7 +159,7 @@ function readEnvelope(clawDir: string, id = ID): TaskCompletionRecord {
 describe('Phase 2296 Step C: unified completion commit', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-completion-');
@@ -167,7 +167,7 @@ describe('Phase 2296 Step C: unified completion commit', () => {
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
       fs.mkdirSync(path.join(clawDir, dir), { recursive: true });
     }
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
