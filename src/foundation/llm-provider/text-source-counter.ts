@@ -22,6 +22,29 @@ function assertCount(count: number): void {
 }
 
 /**
+ * Return the trailing `maxCodePoints` Unicode code points of `text` without
+ * allocating an intermediate code-point array. Matches `[...text].slice(-n).join('')`
+ * for all `n > 0`, including surrogate pairs and unpaired surrogates.
+ */
+function trailingCodePoints(text: string, maxCodePoints: number): string {
+  if (maxCodePoints <= 0 || text.length === 0) return '';
+  let index = text.length;
+  let remaining = maxCodePoints;
+  while (index > 0 && remaining > 0) {
+    index -= 1;
+    const unit = text.charCodeAt(index);
+    if (unit >= 0xdc00 && unit <= 0xdfff && index > 0) {
+      const prev = text.charCodeAt(index - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        index -= 1;
+      }
+    }
+    remaining -= 1;
+  }
+  return text.slice(index);
+}
+
+/**
  * Count one complete logical source. Fragment boundaries never determine encoder
  * chunks; at most one 25,000-code-point chunk and a short control tail are retained.
  */
@@ -40,6 +63,7 @@ export function countTextSource(
 
   const flush = (): void => {
     if (!chunk) return;
+    scanControls(chunk);
     const cached = cache?.read(chunk);
     if (cached !== undefined) {
       assertCount(cached);
@@ -63,15 +87,10 @@ export function countTextSource(
         throw new TextSourceCounterUnsupported(`control_token_in_text:${token}`);
       }
     }
-    if (maximumTailCodePoints === 0) {
-      controlTail = '';
-    } else {
-      controlTail = [...scanned].slice(-maximumTailCodePoints).join('');
-    }
+    controlTail = trailingCodePoints(scanned, maximumTailCodePoints);
   };
 
   const appendCharacter = (character: string): void => {
-    scanControls(character);
     chunk += character;
     chunkCodePoints += 1;
     if (chunkCodePoints === TEXT_COUNTER_CHUNK_CODE_POINTS) flush();
@@ -83,7 +102,6 @@ export function countTextSource(
     while (offset < run.length) {
       const length = Math.min(run.length - offset, TEXT_COUNTER_CHUNK_CODE_POINTS - chunkCodePoints);
       const part = run.slice(offset, offset + length);
-      scanControls(part);
       chunk += part;
       chunkCodePoints += length;
       offset += length;
