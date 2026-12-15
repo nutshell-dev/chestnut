@@ -260,6 +260,10 @@ export interface SessionOptions {
   readonly terminateWrapper?: typeof terminateExecutionTarget;
   /** Test-only ordering boundary for the two session-owned timers, never L1 or cleanup timers. */
   readonly scheduleSessionTimer?: ScheduleSessionTimer;
+  /** Test-only override for deliberate ready-timeout expiry cases; defaults to READY_TIMEOUT_MS (5000ms). */
+  readonly readyTimeoutMs?: number;
+  /** Test-only override for deliberate wrapper-close deadline cases; defaults to WRAPPER_CLOSE_TIMEOUT_MS (5000ms). */
+  readonly wrapperCloseTimeoutMs?: number;
 }
 
 function shellQuote(value: string): string {
@@ -747,9 +751,10 @@ export async function runConfigRepairSession(
   if (signal.aborted) onAbort();
 
   try {
+    const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
     readyRaw = await waitForReady(
       readyPath,
-      Math.min(deadline, Date.now() + READY_TIMEOUT_MS),
+      Math.min(deadline, Date.now() + readyTimeoutMs),
       options.readReady ?? (file => JSON.parse(fs.readFileSync(file, 'utf8')) as unknown),
       stopped,
       () => firstStop !== undefined,
@@ -872,7 +877,8 @@ export async function runConfigRepairSession(
     }
   };
 
-  const cleanupDeadline = Date.now() + WRAPPER_CLOSE_TIMEOUT_MS;
+  const wrapperCloseTimeoutMs = options.wrapperCloseTimeoutMs ?? WRAPPER_CLOSE_TIMEOUT_MS;
+  const cleanupDeadline = Date.now() + wrapperCloseTimeoutMs;
   let closeTimer: NodeJS.Timeout | undefined;
   const wrapperWait = Promise.race([
     closed.then(() => 'closed' as const),
@@ -1078,6 +1084,8 @@ interface ConfigRepairServerOptions {
   readonly readAddress?: (server: http.Server) => ReturnType<http.Server['address']>;
   /** Test-only request persistence boundary. */
   readonly appendRequest?: (recordPath: string, request: ConfigRepairRequest) => void;
+  /** Test-only override for deliberate server-close deadline cases; defaults to SERVER_CLOSE_TIMEOUT_MS (5000ms). */
+  readonly closeTimeoutMs?: number;
 }
 
 type ConfigRepairServerState = 'created' | 'listening' | 'closing' | 'closed' | 'unconfirmed';
@@ -1279,11 +1287,12 @@ export async function startConfigRepairServer(
       recordError('server.closeAllConnections', error);
     }
 
+    const closeTimeoutMs = options.closeTimeoutMs ?? SERVER_CLOSE_TIMEOUT_MS;
     let timer: NodeJS.Timeout | undefined;
     const confirmation = await Promise.race([
       Promise.all([callback, ...socketClosures.values()]).then(() => 'confirmed' as const),
       new Promise<'deadline'>(resolve => {
-        timer = setTimeout(() => resolve('deadline'), SERVER_CLOSE_TIMEOUT_MS);
+        timer = setTimeout(() => resolve('deadline'), closeTimeoutMs);
       }),
     ]);
     if (timer) clearTimeout(timer);
@@ -1293,7 +1302,7 @@ export async function startConfigRepairServer(
       closeFacts.state = 'unconfirmed';
       recordError(
         'server.close_deadline',
-        new Error(`HTTP fixture close was not confirmed within ${SERVER_CLOSE_TIMEOUT_MS}ms`),
+        new Error(`HTTP fixture close was not confirmed within ${closeTimeoutMs}ms`),
       );
       for (const socket of sockets) {
         try {
