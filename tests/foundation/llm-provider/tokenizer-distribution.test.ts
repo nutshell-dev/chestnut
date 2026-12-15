@@ -187,7 +187,15 @@ async function expectHelp(filename: string, context: TestContext): Promise<void>
 }
 
 describe.sequential('tokenizer distribution demand loading', () => {
+  let markIntactAssetsFinished: () => void;
+  const intactAssetsFinished = new Promise<void>(resolve => {
+    markIntactAssetsFinished = resolve;
+  });
+
   describe.concurrent('intact distribution assets', () => {
+    afterAll(() => {
+      markIntactAssetsFinished();
+    });
     for (const format of FORMATS) {
       for (const family of FAMILIES) {
         it(`${format} loads only ${family.family} after descriptor and meter creation`, async context => {
@@ -232,6 +240,9 @@ describe.sequential('tokenizer distribution demand loading', () => {
 
   describe.concurrent('private missing and malformed assets', () => {
     beforeAll(async () => {
+      // Vitest may start a later concurrent suite before an earlier one has drained.
+      // Do not damage the shared copy until every intact-asset child has exited.
+      await intactAssetsFinished;
       await rm(path.join(artifacts(), 'tokenizers', TOKENIZER_FILES.deepseek));
       await writeFile(path.join(artifacts(), 'tokenizers', TOKENIZER_FILES.qwen), '{"added_tokens":');
     });
