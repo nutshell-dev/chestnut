@@ -3,19 +3,14 @@ import { getHostTmpDir } from '../utils/run-root.js';
 import { join } from 'node:path';
 import { connect as netConnect, type Server, type Socket } from 'node:net';
 import { randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { existsSync, promises as fs } from 'node:fs';
 import { UnixDomainSocketTransport } from '../../src/foundation/transport/unix-socket.js';
 import type { Connection } from '../../src/foundation/transport/types.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { waitFor as waitForCondition } from '../helpers/wait-for.js';
 
 /** Test-level safety deadline (2s). 远大于 unix-domain socket I/O 实测 << 100ms / 防 hang */
 const TIMEOUT_MS = 2000;
-
-/**
- * 等 OS 释放 socket file（仅 `rejects new connections after close` 一处用、其他时序均 event-driven）.
- * Derivation: handle queue flush + onMessage callback ≈ 10-20ms / ×3 safety = 50ms.
- */
-const MSG_PROCESS_BUDGET_MS = 50;
 
 const createdSockets: string[] = [];
 
@@ -418,12 +413,12 @@ describe('UnixDomainSocketTransport', () => {
   });
 
   it('rejects new connections after close', async () => {
-    const path = makeSocketPath();
-    const t = makeTransport(path);
+    const socketPath = makeSocketPath();
+    const t = makeTransport(socketPath);
     await t.listen();
     await t.close();
-    await new Promise(r => setTimeout(r, MSG_PROCESS_BUDGET_MS)); // 等 OS 释放 socket
-    await expect(connectClient(path)).rejects.toThrow();
+    await waitForCondition(() => !existsSync(socketPath));
+    await expect(connectClient(socketPath)).rejects.toThrow();
   });
 
   it('close during pending listen rejects listen', async () => {

@@ -1139,7 +1139,8 @@ describe('createAsyncExecWrapper', () => {
         failures,
       }).then(() => { completed = true; });
 
-      await sleepMs(20);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await new Promise<void>(resolve => setImmediate(resolve));
       expect(completed).toBe(false);
       resolveSettlement({ kind: 'rejected', error: expectedAbort });
       await cleanup;
