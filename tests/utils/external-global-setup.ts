@@ -6,8 +6,6 @@ import ts from 'typescript';
 const SOURCES = [
   '.config/vitest-global-setup.ts',
   'tests/utils/resource-retention.ts',
-  'tests/utils/process-action-evidence.ts',
-  'src/foundation/process-exec/process-evidence.ts',
 ] as const;
 
 /** Create a self-contained, same-version ESM snapshot for an independent Node consumer. */

@@ -40,7 +40,6 @@ import * as os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import type { TestProject } from 'vitest/node';
 import { inspectRetention, RETENTION_RECORD_FILENAME } from '../tests/utils/resource-retention.js';
-import { archiveRunEvidence } from '../tests/utils/process-action-evidence.js';
 
 // 在重定向 TMPDIR 前保存真实系统 tmpdir，供 teardown/reclaim 使用。
 // watch 热重载时复用首次捕获的 CHESTNUT_HOST_TMPDIR，防止二次重定向到 run root。
@@ -238,20 +237,6 @@ function isRunRootStale(runPath: string): boolean {
 
 export function createRunRootTeardown(manifest: RunManifest): () => Promise<void> {
   return async function teardown() {
-    const archived = archiveRunEvidence({
-      invocationId: manifest.invocationId,
-      pid: manifest.pid,
-      worktree: manifest.worktree,
-      startedAt: manifest.startedAt,
-      runRoot: manifest.runRoot,
-    });
-    if (archived.kind === 'blocked') {
-      throw new Error(
-        `[vitest-teardown] Process evidence archive incomplete; preserving run root ${manifest.runRoot}: ` +
-        `${String(archived.error)}`,
-        { cause: archived.error },
-      );
-    }
     const failureMarker = path.join(manifest.runRoot, RETENTION_RECORD_FILENAME);
     const retention = inspectRetention(manifest.runRoot);
     if (retention.kind === 'indeterminate') {

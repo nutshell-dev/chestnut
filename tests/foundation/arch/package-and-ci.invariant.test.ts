@@ -283,34 +283,18 @@ describe('CI workflow runs-on + setup-node cache invariant (phase 643)', () => {
     const cacheOffenders: string[] = [];
     const runsOnRe = /runs-on:\s+(\S+)/g;
     const setupNodeCacheRe = /uses:\s+actions\/setup-node@v\d+[\s\S]*?cache:\s+['"]?([^'"\s]+)['"]?/g;
-    // Phase 2279 Step D: the dedicated process-termination acceptance workflow
-    // intentionally spans Linux + macOS. Keep the Linux-only ratchet for every
-    // other workflow; its matrix is validated by the acceptance tooling test.
-    const crossPlatformAcceptance = new Map([
-      ['process-termination-acceptance.yml', new Set(['${{'])],
-    ]);
-
     for (const f of files) {
       const rawText = fs.readFileSync(path.join(wfDir, f), 'utf-8');
       // Phase 2140: only the dedicated real Windows host-script evidence job may
       // use a non-Linux runner. Remove that exact job header before the ratchet;
       // any additional Windows job or a changed runs-on value remains an offender.
-      const text = rawText
-        .replace('  windows-host-scripts:\n    runs-on: windows-latest\n', '')
-        // Phase 2280 E08: the acceptance matrix is the only cross-platform job;
-        // its matrix is validated by the acceptance tooling tests.
-        .replace('    runs-on: ${{ matrix.os }}\n', '');
+      const text = rawText.replace('  windows-host-scripts:\n    runs-on: windows-latest\n', '');
       if (f === 'ci.yml') {
-        // Phase 2280 E08: the weak duplicate isolation job is gone; the unified
-        // acceptance workflow owns the real workspace suite on all three cells.
         expect(rawText).not.toContain('process-workspace-isolation:');
-      }
-      if (f === 'process-termination-acceptance.yml') {
-        expect(rawText).toContain('bash scripts/process-termination-ci.sh workspace');
       }
       let m: RegExpExecArray | null;
       while ((m = runsOnRe.exec(text)) !== null) {
-        if (m[1] !== 'ubuntu-latest' && !crossPlatformAcceptance.get(f)?.has(m[1])) {
+        if (m[1] !== 'ubuntu-latest') {
           runsOnOffenders.push(`${f}: runs-on=${m[1]}`);
         }
       }

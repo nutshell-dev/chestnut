@@ -4,10 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   archiveFixtureEvidence,
-  archiveRunEvidence,
   assertNoUnauthorizedSentinelSignals,
-  EVIDENCE_METADATA,
-  finalizeRunRoot,
   PROCESS_ACTION_LEDGER,
   recordProcessAction,
   recordSentinelObservation,
@@ -52,10 +49,9 @@ afterEach(() => {
   }
 });
 
-describe('process action evidence archive', () => {
-  it('keeps source, dist, run and per-target facts for a successful action set', () => {
+describe('process action evidence', () => {
+  it('keeps run and per-target facts in the run-root ledger', () => {
     const runRoot = makeRoot('evidence-run-');
-    const evidenceRoot = makeRoot('evidence-out-');
     const identity = identityFor(runRoot);
     const sharedError = new Error('generic termination failure');
 
@@ -72,22 +68,7 @@ describe('process action evidence archive', () => {
       error: sharedError,
     });
 
-    const archived = archiveRunEvidence(identity, { evidenceRoot });
-    expect(archived.kind).toBe('durable');
-    if (archived.kind !== 'durable') return;
-
-    const metadata = JSON.parse(
-      fs.readFileSync(path.join(archived.archiveDir, EVIDENCE_METADATA), 'utf8'),
-    ) as Record<string, any>;
-    expect(metadata.run.invocationId).toBe(identity.invocationId);
-    expect(metadata.run.runRoot).toBe(runRoot);
-    expect(metadata.source.kind).toBe('known');
-    expect(metadata.source.commit).toMatch(/^[0-9a-f]{40}$/);
-    expect(metadata.dist.kind).toBe('known');
-    expect(metadata.dist.sha256).toMatch(/^sha256:[0-9a-f]{64}$/);
-    expect(fs.existsSync(path.join(archived.archiveDir, 'manifest.json'))).toBe(true);
-
-    const rows = readLedger(archived.archiveDir, PROCESS_ACTION_LEDGER);
+    const rows = readLedger(runRoot, PROCESS_ACTION_LEDGER);
     expect(rows).toHaveLength(2);
     expect(rows[0]).toMatchObject({
       version: 1,
@@ -105,37 +86,8 @@ describe('process action evidence archive', () => {
     expect(rows[1].recordedAt).not.toBeUndefined();
   });
 
-  it('does not remove the run root when the archive is blocked', () => {
-    const runRoot = makeRoot('evidence-blocked-run-');
-    const blockerRoot = makeRoot('evidence-blocked-out-');
-    const blocker = path.join(blockerRoot, 'not-a-directory');
-    fs.writeFileSync(blocker, 'occupied');
-    const identity = identityFor(runRoot);
-    recordProcessAction(identity, {
-      action: 'signal',
-      target: { kind: 'process', processRef: 'ref-gamma', pid: 333 },
-      outcome: 'sent',
-    });
-
-    let removed = false;
-    const blocked = finalizeRunRoot(identity, () => { removed = true; }, { evidenceRoot: blocker });
-    expect(blocked.kind).toBe('blocked');
-    expect(removed).toBe(false);
-    expect(fs.existsSync(runRoot)).toBe(true);
-    expect(fs.readFileSync(path.join(runRoot, PROCESS_ACTION_LEDGER), 'utf8')).toContain('ref-gamma');
-
-    const successfulRemoval = finalizeRunRoot(identity, () => {
-      removed = true;
-      fs.rmSync(runRoot, { recursive: true, force: true });
-    }, { evidenceRoot: blockerRoot });
-    expect(successfulRemoval.kind).toBe('durable');
-    expect(removed).toBe(true);
-    expect(fs.existsSync(runRoot)).toBe(false);
-  });
-
   it('encodes error causes and aggregate members losslessly', () => {
     const runRoot = makeRoot('evidence-error-run-');
-    const evidenceRoot = makeRoot('evidence-error-out-');
     const identity = identityFor(runRoot);
     const aggregate = new AggregateError(
       [new Error('inner member failure')],
@@ -150,10 +102,7 @@ describe('process action evidence archive', () => {
       error: aggregate,
     });
 
-    const archived = archiveRunEvidence(identity, { evidenceRoot });
-    expect(archived.kind).toBe('durable');
-    if (archived.kind !== 'durable') return;
-    const [row] = readLedger(archived.archiveDir, PROCESS_ACTION_LEDGER);
+    const [row] = readLedger(runRoot, PROCESS_ACTION_LEDGER);
     expect(row.error).toMatchObject({
       name: 'AggregateError',
       message: 'aggregate boom',
@@ -207,9 +156,8 @@ describe('process action evidence archive', () => {
     expect(blocked.error).toBeInstanceOf(Error);
   });
 
-  it('archives sentinel observations and rejects unauthorized signals', () => {
+  it('records sentinel observations and rejects unauthorized signals', () => {
     const runRoot = makeRoot('evidence-sentinel-run-');
-    const evidenceRoot = makeRoot('evidence-sentinel-out-');
     const identity = identityFor(runRoot);
     const observation = {
       sentinelId: 'sentinel-a',
@@ -230,10 +178,7 @@ describe('process action evidence archive', () => {
       signals: [{ signal: 'SIGTERM', approved: true }],
     })).not.toThrow();
 
-    const archived = archiveRunEvidence(identity, { evidenceRoot });
-    expect(archived.kind).toBe('durable');
-    if (archived.kind !== 'durable') return;
-    const rows = readLedger(archived.archiveDir, SENTINEL_LEDGER);
+    const rows = readLedger(runRoot, SENTINEL_LEDGER);
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({
       runId: identity.invocationId,
@@ -244,16 +189,4 @@ describe('process action evidence archive', () => {
     expect(rows[0].signals).toEqual(observation.signals);
   });
 
-  it('removes the run root without an archive when no process action occurred', () => {
-    const runRoot = makeRoot('evidence-empty-run-');
-    const identity = identityFor(runRoot);
-    let removed = false;
-    const archived = finalizeRunRoot(identity, () => {
-      removed = true;
-      fs.rmSync(runRoot, { recursive: true, force: true });
-    });
-    expect(archived.kind).toBe('not_applicable');
-    expect(removed).toBe(true);
-    expect(fs.existsSync(runRoot)).toBe(false);
-  });
 });
