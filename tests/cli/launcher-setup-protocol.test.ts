@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 import { LAUNCHER_SETUP_PROTOCOL, parseLauncherSetupRequest } from '../../src/cli-protocol/launcher-setup.js';
@@ -29,7 +29,7 @@ const {
   findSetupProvider,
   makeExplicitSetupProvider,
 } = await import('../../src/cli/setup-provider-catalog.js');
-const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 let root: string;
 let deps: ReturnType<typeof makeDeps>;
 let requestCounter = 0;

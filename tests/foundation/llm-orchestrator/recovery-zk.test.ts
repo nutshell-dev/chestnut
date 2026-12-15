@@ -6,7 +6,7 @@ import { durableProviderCandidate, legacyProviderFactory } from './provider-test
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { vi } from 'vitest';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import {
   LLMRecoveryControllerImpl,
@@ -60,7 +60,7 @@ interface FixtureOpts {
 async function makeFixture(opts: FixtureOpts = {}) {
   const dir = await createTrackedTempDir('recovery-zk-');
   cleanupDirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const events: LLMEventSink = { emit: () => {} };
   let count = 0;
   const errors = opts.primaryError ?? (() => new LLMNetworkError('p', new Error('offline')));

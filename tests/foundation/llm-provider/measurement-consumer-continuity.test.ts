@@ -6,7 +6,7 @@ import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.
 import { observeInputBudget, timeoutInputTokens } from '../../../src/foundation/llm-orchestrator/input-budget.js';
 import type { LLMCallOptions } from '../../../src/foundation/llm-orchestrator/types.js';
 import { AuditWriter } from '../../../src/foundation/audit/writer.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { manyMessages, offlineAnthropicResponse } from '../../helpers/input-resource-fixtures.js';
 import { withInputResourceEvidence } from '../../helpers/input-resource-evidence.js';
 import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
@@ -26,7 +26,7 @@ describe('measurement consumer continuity', () => {
       id: 'R19', caseName: 'adapter-timeout-usage',
       expected: { measurement: 'estimated', usageInput: 15, usageOutput: 1, meterRevision: 'sha256' },
     }, async directory => {
-      const auditWriter = new AuditWriter(new NodeFileSystem({ baseDir: directory }), 'audit.tsv', null);
+      const auditWriter = new AuditWriter(createNoFsyncFileSystem(directory), 'audit.tsv', null);
       const options = {
         system: 'fixture', messages: manyMessages(4_103), tools: [],
       } as unknown as LLMCallOptions;

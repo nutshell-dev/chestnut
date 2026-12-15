@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { MaxStepsExceededError } from '../../src/core/agent-executor/errors.js';
 
 import type { Message } from '../../src/foundation/dialog-store/index.js';
@@ -97,7 +98,7 @@ describe('Runtime RetryOutboxInterrupt', () => {
     }
 
     async function makeTestRuntime() {
-      const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw' });
+      const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw', fsFactory: createNoFsyncFileSystem });
       return new TestRuntime({
         clawId: 'edge-claw',
         clawDir: testClawDir,

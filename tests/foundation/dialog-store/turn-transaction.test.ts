@@ -5,14 +5,15 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { DialogStore } from '../../../src/foundation/dialog-store/store.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { DIALOG_AUDIT_EVENTS } from '../../../src/foundation/dialog-store/audit-events.js';
 
 describe('DialogStore turn transaction (phase 1285)', () => {
   let tempDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: DialogStore;
   const filename = 'current.json';
@@ -20,7 +21,7 @@ describe('DialogStore turn transaction (phase 1285)', () => {
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    fs = new NodeFileSystem({ baseDir: tempDir });
+    fs = createNoFsyncFileSystem(tempDir);
     audit = makeAudit();
     store = new DialogStore(fs, '', audit.audit, filename, clawId);
   });

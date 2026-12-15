@@ -320,7 +320,7 @@ describe('inbox budget recovery matrix (Phase 1967 Step C)', () => {
 
     // 重启：新 Runtime/reader，initialize 的 startup reconcile 把 inflight 回 pending
     const audit2 = createMockAudit();
-    const deps2 = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit2 });
+    const deps2 = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit2, fsFactory: createNoFsyncFileSystem });
     const runtime2 = new BudgetTestRuntime({
       clawId: CLAW_ID,
       clawDir: testClawDir,
@@ -350,7 +350,7 @@ describe('inbox budget recovery matrix (Phase 1967 Step C)', () => {
 
   it('oversized 单条：显式单独放行 + 审计，正文逐字节不变；后续消息下一轮继续', { timeout: INBOX_RECOVERY_RUNNER_TIMEOUT_MS }, async () => {
     const audit = createMockAudit();
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit, fsFactory: createNoFsyncFileSystem });
     // 超 64KiB 格式化预算的单条：绕过默认写 cap（模拟 cap 调大/历史遗留的大消息）
     const bigContent = 'x'.repeat(100 * 1024);
     const writer = createInboxWriter(

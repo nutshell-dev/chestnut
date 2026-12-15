@@ -19,7 +19,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createInboxReader, writeInboxAsync, decodeInbox, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
 import { EXECUTION_RECOVERY_MESSAGE_TYPE, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/runtime/inbox-message-types.js';
 import { makeContractId, readContractTerminalFact } from '../../../src/core/contract/index.js';
@@ -55,7 +56,7 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
   let inboxBaseDir: string;
   let pendingDir: string;
   let doneDir: string;
-  let fsImpl: NodeFileSystem;
+  let fsImpl: FileSystem;
   let audit: ReturnType<typeof createMockAudit>;
   let factQuery: ReturnType<typeof vi.fn<(contractId: string) => Promise<ContractTerminalFact>>>;
 
@@ -64,7 +65,7 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
     inboxBaseDir = path.join(rootDir, 'inbox');
     pendingDir = path.join(inboxBaseDir, 'pending');
     doneDir = path.join(inboxBaseDir, 'done');
-    fsImpl = new NodeFileSystem({ baseDir: rootDir });
+    fsImpl = createNoFsyncFileSystem(rootDir);
     await fsImpl.ensureDir(pendingDir);
     await fsImpl.ensureDir(doneDir);
     audit = createMockAudit();

@@ -15,7 +15,7 @@ import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { startDaemonLoop } from '../../src/daemon/daemon-loop.js';
 import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { EventLoop } from '../../src/core/event-loop/index.js';
 import type { Watcher, WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
 import { INTERRUPT_POLL_MAX_ERRORS } from '../../src/daemon/constants.js';
@@ -58,7 +58,7 @@ function closeFailedEntries(audit: ReturnType<typeof createMockAudit>, context?:
 
 describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
   let agentDir: string;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests

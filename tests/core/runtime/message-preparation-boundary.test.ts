@@ -39,7 +39,7 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type LLMResponse = llmProviderCall.LLMResponse;
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -153,7 +153,7 @@ async function makeRealChain(opts?: {
 function makeLoop(chain: RealChain): EventLoop {
   return new EventLoop({
     runtime: chain.runtime,
-    fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+    fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir),
     agentDir: chain.clawDir,
     clawId: CLAW_ID,
     audit: chain.audit,

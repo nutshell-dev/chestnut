@@ -19,6 +19,7 @@ import * as path from 'path';
 import { promises as fs } from 'fs';
 import { Runtime } from '../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 // phase 1780: misrouted 路径走 owner 常量（messaging dirs.ts barrel），不内联复制
 import { INBOX_MISROUTED_DIR } from '../../src/foundation/messaging/dirs.js';
 
@@ -362,7 +363,7 @@ Test message`;
         }
       }
 
-      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+      const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = trackRuntime(new UserInterruptRuntime({
         clawId: 'test-claw',
         clawDir,

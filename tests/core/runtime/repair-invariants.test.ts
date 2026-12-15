@@ -14,7 +14,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { Runtime } from '../../../src/core/runtime/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../../src/foundation/audit/writer.js';
 import { Snapshot } from '../../../src/foundation/snapshot/index.js';
 import { SNAPSHOT_IGNORE_PATTERNS } from '../../../src/assembly/config/snapshot-patterns.js';
@@ -75,9 +75,9 @@ describe('repair-session-load-audit', () => {
     });
 
     async function makeDeps(clawDir: string) {
-      const systemFs = new NodeFileSystem({ baseDir: clawDir });
+      const systemFs = createNoFsyncFileSystem(clawDir);
       initializeClawLayout(systemFs);
-      const clawFs = new NodeFileSystem({ baseDir: clawDir });
+      const clawFs = createNoFsyncFileSystem(clawDir);
       const auditWriter = new AuditWriter(systemFs, 'audit.tsv', null);
 
       const snapshot = new Snapshot(clawDir, systemFs, auditWriter, SNAPSHOT_IGNORE_PATTERNS);
@@ -119,7 +119,7 @@ describe('repair-session-load-audit', () => {
         execContext: {} as any,
         dialogStoreFactory: vi.fn(),
         formatterRegistry: {} as any,
-        fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+        fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         permissionChecker: {} as any,
         skillRegistry: {} as any,
       };
@@ -256,7 +256,7 @@ describe('userinterrupt-system-message-no-redrive', () => {
     }
 
     async function makeInterruptRuntime() {
-      const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw' });
+      const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw', fsFactory: createNoFsyncFileSystem });
       const runtime = new InterruptTestRuntime({
         clawId: 'edge-claw',
         clawDir: testClawDir,

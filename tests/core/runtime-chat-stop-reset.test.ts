@@ -13,6 +13,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { TestRuntime } from '../helpers/test-runtime.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -95,7 +96,7 @@ describe('runtime stopRequested reset (phase 900)', () => {
   });
 
   it('resets execContext.stopRequested from true to false at chat() entry', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,

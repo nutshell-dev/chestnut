@@ -19,7 +19,7 @@ import {
 import * as path from 'node:path';
 import { runChildProcess, type ChildProcessResult } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeFullTaskId, makeShortTaskId } from '../../src/core/async-task-system/types.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -102,7 +102,7 @@ function writeRecord(root: string, record: TaskCompletionRecord): void {
 
 async function writePacket(root: string, packetId: string, taskId: string): Promise<void> {
   const createdAt = '2026-12-02T01:00:01.000Z';
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = createNoFsyncFileSystem(root);
   await publishDeliveryPacket(fs, {
     version: 1,
     packetId,
@@ -125,7 +125,7 @@ async function writePacket(root: string, packetId: string, taskId: string): Prom
 }
 
 async function writeSubmission(root: string, packetId: string): Promise<void> {
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = createNoFsyncFileSystem(root);
   await writeDeliverySubmission(fs, {
     version: 1,
     packetId,

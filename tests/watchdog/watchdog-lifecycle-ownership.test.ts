@@ -55,6 +55,7 @@ vi.mock('../../src/foundation/process-manager/factories.js', async (importOrigin
 });
 
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { ProcessManager } from '../../src/foundation/process-manager/index.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { getNamedSubrootDir } from '../../src/foundation/claw-identity/index.js';
@@ -95,7 +96,7 @@ import {
 } from '../../src/watchdog/watchdog-pid.js';
 
 const DEAD_PID = 999999999;
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 let tmpDir: string;
 let chestnutDir: string;
@@ -117,7 +118,7 @@ function activeOwner(): WatchdogOwnerRecord | null {
 
 /** 以外部 record 占住 active（模拟另一进程已 commit） */
 function seedActive(record: WatchdogOwnerRecord): void {
-  const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+  const chestnutFs = createNoFsyncFileSystem(chestnutDir);
   prepareCandidate(chestnutFs, record);
   commitOwnership(chestnutFs, record);
 }
@@ -147,7 +148,7 @@ beforeEach(() => {
     interval_ms: 5_000,
   });
   process.env.CHESTNUT_ROOT = tmpDir;
-  auditWriter = new AuditWriter(new NodeFileSystem({ baseDir: chestnutDir }), 'audit.tsv', null);
+  auditWriter = new AuditWriter(createNoFsyncFileSystem(chestnutDir), 'audit.tsv', null);
   setAuditWriter(auditWriter);
 });
 
@@ -457,7 +458,7 @@ describe('stale recovery 补记 unclean terminal', () => {
   });
 
   it('现场序列重放：ownership_lost → unclean → stale_recovery → new winner，不伪造 crash loop', () => {
-    const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const chestnutFs = createNoFsyncFileSystem(chestnutDir);
     const oldFirst = admitWatchdogCandidate(chestnutFs, null, { budget: 3, nowMs: 1_000 });
     const oldSecond = admitWatchdogCandidate(chestnutFs, null, { budget: 3, nowMs: 2_000 });
     expect(oldFirst.kind).toBe('admitted');
@@ -525,7 +526,7 @@ describe('stale recovery 补记 unclean terminal', () => {
   it('已有 crashed terminal 时，recovery 不覆盖为 unclean，仍 retire 并接管', () => {
     const stale = newWatchdogAttempt(DEAD_PID);
     seedActive(stale);
-    const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const chestnutFs = createNoFsyncFileSystem(chestnutDir);
     fs.writeFileSync(
       path.join(chestnutDir, WATCHDOG_ACTIVE_DIR, 'terminal.json'),
       JSON.stringify({ kind: 'crashed', reason: 'test', recorded_at: new Date().toISOString() }),
@@ -605,7 +606,7 @@ describe('stale recovery 补记 unclean terminal', () => {
   it('unclean terminal 已被另一 reclaimer 写下时，本 reclaimer 仍成功接管', () => {
     const stale = newWatchdogAttempt(DEAD_PID);
     seedActive(stale);
-    const chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const chestnutFs = createNoFsyncFileSystem(chestnutDir);
     fs.writeFileSync(
       path.join(chestnutDir, WATCHDOG_ACTIVE_DIR, 'terminal.json'),
       JSON.stringify({ kind: 'unclean', detected_at: new Date().toISOString(), detected_by_pid: 111111 }),

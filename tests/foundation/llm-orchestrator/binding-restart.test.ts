@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as fsNative from 'node:fs';
 import * as path from 'node:path';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLM_INSTANCE_STATE_FILE, type LLMInstanceStateV5 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
@@ -41,7 +42,7 @@ interface ConfigPatch {
   entryId?: string;
 }
 
-function config(name: string, fs: NodeFileSystem, patch: ConfigPatch = {}): LLMOrchestratorConfig {
+function config(name: string, fs: FileSystem, patch: ConfigPatch = {}): LLMOrchestratorConfig {
   const model = patch.model ?? `model-${name}`;
   const adapter: LLMProvider = { name, model, call: async () => OK };
   const candidate = durableProviderCandidate(connection(name, {
@@ -76,7 +77,7 @@ async function admitted(
 async function fixture() {
   const dir = await createTrackedTempDir('binding-restart-');
   dirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const statePath = path.join(dir, 'status', LLM_INSTANCE_STATE_FILE);
   const track = <T extends LLMOrchestratorImpl>(owner: T): T => {
     owners.push(owner);

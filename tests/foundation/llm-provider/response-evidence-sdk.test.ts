@@ -10,7 +10,8 @@ import { loadPiAiRuntime } from '../../../src/foundation/llm-provider/pi-ai-supp
 import { ExternalAbortError } from '../../../src/foundation/llm-provider/abort-helper.js';
 import { createAuditWriter } from '../../../src/foundation/audit/factory.js';
 import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { LLMError, LLMEmptyResponseError, LLMNetworkError, LLMAuthError } from '../../../src/foundation/llm-provider/errors.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 
@@ -25,14 +26,14 @@ afterEach(() => {
 
 interface Harness {
   dir: string;
-  fs: NodeFileSystem;
+  fs: FileSystem;
   writer: ReturnType<typeof createAuditWriter>;
   create: ReturnType<typeof createProviderInputFactory>['create'];
 }
 
 function harness(sink?: { write(event: string, ...details: string[]): void }): Harness {
   const dir = createTrackedTempDirSync('chestnut-phase2321-b-');
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const writer = createAuditWriter(fs, 'audit.tsv');
   const factory = createProviderInputFactory({}, { auditLog: sink ?? writer });
   return { dir, fs, writer, create: factory.create };
@@ -118,7 +119,7 @@ function framesEmpty(): unknown[] {
   ];
 }
 
-async function readRows(fs: NodeFileSystem): Promise<AuditRecord[]> {
+async function readRows(fs: FileSystem): Promise<AuditRecord[]> {
   const reader = createAuditReader(fs, 'audit.tsv');
   const rows: AuditRecord[] = [];
   try {

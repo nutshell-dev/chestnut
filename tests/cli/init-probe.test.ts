@@ -10,12 +10,12 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import { createAuthenticationSetup } from '../../src/core/llm-configuration/setup.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const commandDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),

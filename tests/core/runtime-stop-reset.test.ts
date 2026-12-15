@@ -13,6 +13,7 @@ import { randomUUID } from 'crypto';
 import { promises as fs } from 'fs';
 import { Runtime } from '../../src/core/runtime/runtime.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -100,7 +101,7 @@ describe('runtime stopRequested per-turn reset (phase 786 / P0.14)', () => {
   });
 
   it('resets stopRequested to false at the start of each _runReact turn', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new Runtime({
       clawId: 'test-claw',
       clawDir,
@@ -136,7 +137,7 @@ describe('runtime stopRequested per-turn reset (phase 786 / P0.14)', () => {
   });
 
   it('regression: turn N done call does not silence turn N+1', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new Runtime({
       clawId: 'test-claw',
       clawDir,

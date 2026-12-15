@@ -10,7 +10,7 @@ import * as path from 'path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { Snapshot } from '../../src/foundation/snapshot/index.js';
 import { SNAPSHOT_IGNORE_PATTERNS } from '../../src/assembly/config/snapshot-patterns.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { SNAPSHOT_AUDIT_EVENTS } from '../../src/foundation/snapshot/audit-events.js';
 import * as processExecMod from '../../src/foundation/process-exec/index.js';  // phase 275: hoist 5 dyn imports
 import { makeMockAudit } from '../helpers/audit.js';
@@ -40,7 +40,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init creates .git with .gitignore and initial commit', async () => {
-      const result = await new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), ['stream.jsonl', 'audit.tsv', 'tasks/queues/results/']).init();
+      const result = await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['stream.jsonl', 'audit.tsv', 'tasks/queues/results/']).init();
       expect(result.ok).toBe(true);
 
       // .git 目录存在
@@ -70,7 +70,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init is idempotent — second call is no-op', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
       // 手动写一个文件作为标记
       await fsp.writeFile(path.join(tmpDir, 'marker.txt'), 'test');
@@ -96,7 +96,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init writes .gitignore with only DEFAULT_IGNORES when ignorePatterns is empty', async () => {
-      await new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []).init();
+      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []).init();
 
       const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
       expect(gitignore).toBe('logs/\n*.tmp\n');
@@ -115,7 +115,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init preserves duplicate patterns (Snapshot does not dedup)', async () => {
-      await new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), ['x', 'x', 'y']).init();
+      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['x', 'x', 'y']).init();
 
       const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
       expect(gitignore).toBe('x\nx\ny\nlogs/\n*.tmp\n');
@@ -134,7 +134,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init writes injected patterns before DEFAULT_IGNORES', async () => {
-      await new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), ['injected1', 'injected2']).init();
+      await new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), ['injected1', 'injected2']).init();
 
       const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
       expect(gitignore).toBe('injected1\ninjected2\nlogs/\n*.tmp\n');
@@ -153,7 +153,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('init writes tasks/subagents/ into .gitignore (phase 512)', async () => {
-      const s = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), SNAPSHOT_IGNORE_PATTERNS);
+      const s = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), SNAPSHOT_IGNORE_PATTERNS);
       await s.init();
 
       const gitignore = await fsp.readFile(path.join(tmpDir, '.gitignore'), 'utf-8');
@@ -173,7 +173,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit is no-op when no changes', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
 
       const logBefore = execSync('git log --oneline', { cwd: tmpDir, encoding: 'utf-8' }).trim();
@@ -198,7 +198,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit creates snapshot when there are changes', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
 
       // 创建一个文件
@@ -224,7 +224,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit returns Result.err on expected failure', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
       await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
 
@@ -252,7 +252,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit upgrades to error after 3 consecutive failures', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
       await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
 
@@ -282,7 +282,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit message with special characters works correctly', async () => {
-      const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+      const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
       await snapshot.init();
       await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
 
@@ -308,7 +308,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit cleans only whitelisted sync scratch dirs, leaving lifecycle dirs intact', async () => {
-      const fs = new NodeFileSystem({ baseDir: tmpDir });
+      const fs = createNoFsyncFileSystem(tmpDir);
       const audit = makeMockAudit();
       const scratchDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
       const lifecycleDir = path.join(tmpDir, 'tasks', 'sync', 'shadow');
@@ -348,7 +348,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit cleans multiple whitelisted dirs independently', async () => {
-      const fs = new NodeFileSystem({ baseDir: tmpDir });
+      const fs = createNoFsyncFileSystem(tmpDir);
       const execDir = path.join(tmpDir, 'tasks', 'sync', 'exec');
       const writeDir = path.join(tmpDir, 'tasks', 'sync', 'write');
       const spawnDir = path.join(tmpDir, 'tasks', 'sync', 'spawn');
@@ -385,7 +385,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit skips cleanup + emits audit when caller mis-configures syncCleanupDirs with agent dir itself', async () => {
-      const fs = new NodeFileSystem({ baseDir: tmpDir });
+      const fs = createNoFsyncFileSystem(tmpDir);
       const audit = makeMockAudit();
       // mis-config: syncCleanupDirs contains agent dir itself → relDir === ''
       const snapshot = new Snapshot(tmpDir, fs, audit, [], [tmpDir]);
@@ -425,7 +425,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       });
 
       it('commit skips cleanup when realpath(this.dir) fails', async () => {
-      const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+      const baseFs = createNoFsyncFileSystem(tmpDir);
       const fs = Object.create(baseFs);
       const eioErr = Object.assign(new Error('EIO'), { code: 'EIO' });
       fs.realpath = vi.fn().mockImplementation(async (dir: string) => {
@@ -499,7 +499,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
     });
 
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), audit, []);
+    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
     const result = await snapshot.init();
 
     expect(result.ok).toBe(false);
@@ -520,7 +520,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
       throw err;
     });
 
-    const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), makeMockAudit(), []);
+    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), makeMockAudit(), []);
     await expect(snapshot.init()).rejects.toThrow();
     });
 
@@ -544,7 +544,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
     });
 
     // 注入一个 fs 实现 / removeDir 抛
-    const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+    const baseFs = createNoFsyncFileSystem(tmpDir);
     const fs = Object.create(baseFs);
     fs.removeDir = vi.fn().mockRejectedValue(new Error('mock cleanup failure'));
 
@@ -586,7 +586,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
 
     it('commit writes snapshot_degraded audit at exactly 3 consecutive failures', async () => {
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), audit, []);
+    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
     await snapshot.init();
     await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
 
@@ -619,7 +619,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
 
     it('commit does not write snapshot_degraded on 4th+ failure', async () => {
     const audit = makeMockAudit();
-    const snapshot = new Snapshot(tmpDir, new NodeFileSystem({ baseDir: tmpDir }), audit, []);
+    const snapshot = new Snapshot(tmpDir, createNoFsyncFileSystem(tmpDir), audit, []);
     await snapshot.init();
     await fsp.writeFile(path.join(tmpDir, 'data.txt'), 'hello');
     await fsp.rm(path.join(tmpDir, '.git', 'HEAD'));
@@ -647,7 +647,7 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
     });
 
     it('commit() syncDir double-fail emits both SYNC_CLEAN_FAILED + SYNC_RESTORE_FAILED', async () => {
-    const baseFs = new NodeFileSystem({ baseDir: tmpDir });
+    const baseFs = createNoFsyncFileSystem(tmpDir);
     let ensureDirCallCount = 0;
     const fs = Object.create(baseFs);
     // phase 998 H.3: realpath is called first, then list. Mock realpath to succeed and list to fail

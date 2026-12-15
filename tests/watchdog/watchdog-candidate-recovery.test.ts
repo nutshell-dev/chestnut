@@ -5,6 +5,8 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import {
   admitWatchdogCandidate,
   inspectWatchdogRecoveryWindow,
@@ -26,14 +28,14 @@ import {
 
 let tmpDir: string;
 let chestnutDir: string;
-let chestnutFs: NodeFileSystem;
+let chestnutFs: FileSystem;
 
 beforeEach(() => {
   // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
   tmpDir = path.join(os.tmpdir(), `wd-candidate-recovery-${randomUUID()}`);
   chestnutDir = path.join(tmpDir, '.chestnut');
   fs.mkdirSync(chestnutDir, { recursive: true });
-  chestnutFs = new NodeFileSystem({ baseDir: chestnutDir });
+  chestnutFs = createNoFsyncFileSystem(chestnutDir);
 });
 
 afterEach(() => {
@@ -116,7 +118,7 @@ describe('watchdog candidate recovery windows', () => {
     expect(first.window).toMatchObject({ candidateCount: 1, state: 'open' });
 
     // No child and no candidate owner: the durable admission itself is the crash fact.
-    const freshFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const freshFs = createNoFsyncFileSystem(chestnutDir);
     const second = admitWatchdogCandidate(freshFs, null, { budget: 2, nowMs: 2_000 });
     expect(second.kind).toBe('admitted');
     if (second.kind !== 'admitted') return;
@@ -127,7 +129,7 @@ describe('watchdog candidate recovery windows', () => {
       state: 'exhausted',
     });
 
-    const third = admitWatchdogCandidate(new NodeFileSystem({ baseDir: chestnutDir }), null, {
+    const third = admitWatchdogCandidate(createNoFsyncFileSystem(chestnutDir), null, {
       budget: 2,
       nowMs: 3_000,
     });
@@ -157,7 +159,7 @@ describe('watchdog candidate recovery windows', () => {
     prepareCandidate(chestnutFs, owner);
     recordWatchdogCandidateSpawned(chestnutFs, owner);
 
-    const freshFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const freshFs = createNoFsyncFileSystem(chestnutDir);
     const recovered = inspectWatchdogRecoveryWindow(freshFs, admitted.admission.windowId);
     expect(recovered).toMatchObject({ candidateCount: 1, state: 'open' });
     const spawned = JSON.parse(fs.readFileSync(path.join(
@@ -196,7 +198,7 @@ describe('watchdog candidate recovery windows', () => {
       WATCHDOG_ACTIVE_DIR,
     );
 
-    const freshFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const freshFs = createNoFsyncFileSystem(chestnutDir);
     expect(inspectWatchdogRecoveryWindow(freshFs, admitted.admission.windowId)).toMatchObject({
       candidateCount: 1,
       state: 'winner_committed',
@@ -263,7 +265,7 @@ describe('watchdog candidate recovery windows', () => {
     expect(Buffer.byteLength(admitted.admission.attemptId, 'utf8')).toBe(68);
     expect(admitted.window).toMatchObject({ candidateCount: 2, budget: 2, state: 'exhausted' });
 
-    const freshFs = new NodeFileSystem({ baseDir: chestnutDir });
+    const freshFs = createNoFsyncFileSystem(chestnutDir);
     expect(readWatchdogCandidateAdmission(freshFs, old.attemptId)).toEqual(old);
     expect(readWatchdogCandidateAdmission(freshFs, admitted.admission.attemptId)).toEqual(admitted.admission);
     expect(fs.readFileSync(oldMirror)).toEqual(oldBytes);
@@ -313,7 +315,7 @@ describe('watchdog candidate recovery windows', () => {
       path.join(windowPath(next.admission.windowId), 'window.json'), 'utf8'));
     expect(seed).toMatchObject({ schemaVersion: 2, generation: 9, predecessor });
     expect(fs.readFileSync(path.join(windowPath(LONG_WINDOW_ID), 'window.json'))).toEqual(oldSeed);
-    expect(readWatchdogCandidateAdmission(new NodeFileSystem({ baseDir: chestnutDir }), old.attemptId))
+    expect(readWatchdogCandidateAdmission(createNoFsyncFileSystem(chestnutDir), old.attemptId))
       .toEqual(old);
   });
 
@@ -322,7 +324,7 @@ describe('watchdog candidate recovery windows', () => {
     let previous = seedCommittedAdmission(LONG_WINDOW_ID, 0);
 
     for (let generation = 9; generation <= 12; generation++) {
-      const freshFs = new NodeFileSystem({ baseDir: chestnutDir });
+      const freshFs = createNoFsyncFileSystem(chestnutDir);
       const next = admitWatchdogCandidate(freshFs, {
         attempt_id: previous.attemptId,
         owner_token: `token-${generation}`,
@@ -364,7 +366,7 @@ describe('watchdog candidate recovery windows', () => {
     expect(next.window).toMatchObject({ budget: 2, candidateCount: 2, state: 'exhausted' });
     expect(fs.readFileSync(path.join(windowPath(legacyId), 'attempts', '0', 'admission.json')))
       .toEqual(oldBytes);
-    expect(readWatchdogCandidateAdmission(new NodeFileSystem({ baseDir: chestnutDir }), old.attemptId))
+    expect(readWatchdogCandidateAdmission(createNoFsyncFileSystem(chestnutDir), old.attemptId))
       .toEqual(old);
   });
 

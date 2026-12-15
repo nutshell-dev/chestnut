@@ -7,7 +7,8 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createTempDir, cleanupTempDirSync } from '../utils/temp.js';
 import { ProcessManager, ProcessRunIntentNotRunningError } from '../../src/foundation/process-manager/index.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { makeAudit } from '../helpers/audit.js';
 import { FAKE_LIVE_PID } from '../helpers/test-pids.js';
 import { makeProcessRefCaptureForTest } from '../helpers/process-ref-inspector.js';
@@ -39,7 +40,7 @@ import { makeFakeSpawnedChild } from '../helpers/fake-spawned-child.js';
 
 describe('ProcessManager - spawn defaults', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   function makeManager(): ProcessManager {
     const { audit } = makeAudit();
@@ -51,7 +52,7 @@ describe('ProcessManager - spawn defaults', () => {
 
   beforeEach(async () => {
     tempDir = await createTempDir();
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
 
     // Setup mock process（phase 1763: spawnDetached 提交点由 'spawn' 事件定义，
     // double 需自动交付 spawn 事件，见 makeFakeSpawnedChild）

@@ -36,7 +36,8 @@ import {
 } from '../../../src/core/event-loop/execution-recovery.js';
 import { EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { LLMRecoverySchedule } from '../../../src/foundation/llm-orchestrator/index.js';
 
@@ -61,7 +62,7 @@ function createMockAudit(): AuditLog & { entries: [string, ...(string | number)[
 describe('execution-recovery controller', () => {
   let rootDir: string;
   let agentDir: string;
-  let agentFs: NodeFileSystem;
+  let agentFs: FileSystem;
   let audit: ReturnType<typeof createMockAudit>;
   let currentNow: number;
   let resumeCalls: ExecutionRecoveryDeliveryRequest[];
@@ -96,7 +97,7 @@ describe('execution-recovery controller', () => {
     // agentDir 形如 <root>/claws/<clawId>：local record 落 agentDir。
     agentDir = path.join(rootDir, 'claws', 'claw-1');
     fs.mkdirSync(agentDir, { recursive: true });
-    agentFs = new NodeFileSystem({ baseDir: agentDir });
+    agentFs = createNoFsyncFileSystem(agentDir);
     audit = createMockAudit();
     currentNow = BASE_NOW;
     resumeCalls = [];

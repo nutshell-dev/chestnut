@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillInstallations,
@@ -16,7 +16,7 @@ import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { createVersionStoreWorld, type VersionStoreWorld } from './doubles/version-store-world.js';
 
 const originalCreateSkillPool = skillPoolModule.createSkillPool;
-const defaultFactory = (baseDir: string): FileSystem => new NodeFileSystem({ baseDir });
+const defaultFactory = (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir);
 const skillMd = (name: string, body: string): string =>
   `---\nname: ${name}\ndescription: ${name} description\n---\n${body}`;
 

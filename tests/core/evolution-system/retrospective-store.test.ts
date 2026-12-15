@@ -4,7 +4,8 @@ import path from 'node:path';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { rmSync, mkdirSync, writeFileSync, existsSync, renameSync, promises as fsp } from 'node:fs';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NodeFileSystem, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   type EnsureRetrospectiveInput,
 } from '../../../src/core/evolution-system/index.js';
@@ -37,7 +38,7 @@ function makeInput(overrides?: Partial<EnsureRetrospectiveInput>): EnsureRetrosp
 
 describe('RetrospectiveStore (Phase 1206 Step B)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
   let taskIdSeq: number;
@@ -45,7 +46,7 @@ describe('RetrospectiveStore (Phase 1206 Step B)', () => {
   beforeEach(async () => {
     baseDir = await createTempDir('retro-store-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     taskIdSeq = 0;
     store = new RetrospectiveStore({
@@ -266,7 +267,7 @@ describe('RetrospectiveStore (Phase 1206 Step B)', () => {
 
 describe('RetrospectiveStore.ensure concurrency (Phase 1902 Step C)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
   let taskIdSeq: number;
@@ -274,7 +275,7 @@ describe('RetrospectiveStore.ensure concurrency (Phase 1902 Step C)', () => {
   beforeEach(async () => {
     baseDir = await createTempDir('retro-store-race-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     taskIdSeq = 0;
     store = new RetrospectiveStore({
@@ -881,14 +882,14 @@ describe('RetrospectiveStore.ensure concurrency (Phase 1902 Step C)', () => {
 
 describe('RetrospectiveStore ready row stable read (Phase 1921 Step B)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
 
   beforeEach(async () => {
     baseDir = await createTempDir('retro-row-stable-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     store = new RetrospectiveStore({ fs, audit: audit.audit });
   });
@@ -1024,14 +1025,14 @@ describe('RetrospectiveStore ready row stable read (Phase 1921 Step B)', () => {
 
 describe('RetrospectiveStore claim identity binding (Phase 1908 Step C)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
 
   beforeEach(async () => {
     baseDir = await createTempDir('retro-claim-binding-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     store = new RetrospectiveStore({ fs, audit: audit.audit });
   });
@@ -1141,14 +1142,14 @@ describe('RetrospectiveStore claim identity binding (Phase 1908 Step C)', () => 
 
 describe('RetrospectiveStore markSubmitted concurrency (Phase 1912 Step F)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
 
   beforeEach(async () => {
     baseDir = await createTempDir('retro-store-submit-race-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     store = new RetrospectiveStore({ fs, audit: audit.audit });
   });
@@ -1280,14 +1281,14 @@ describe('RetrospectiveStore markSubmitted concurrency (Phase 1912 Step F)', () 
 
 describe('RetrospectiveStore archived orphan outcomes (Phase 2185)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let audit: ReturnType<typeof makeAudit>;
   let store: RetrospectiveStore;
 
   beforeEach(async () => {
     baseDir = await createTempDir('retro-orphan-store-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = createNoFsyncFileSystem(baseDir);
     audit = makeAudit();
     store = new RetrospectiveStore({ fs, audit: audit.audit });
   });

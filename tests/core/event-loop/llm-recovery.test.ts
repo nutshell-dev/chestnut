@@ -19,7 +19,7 @@ import * as fsNative from 'fs';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { flushRealEventLoop, TestEventSignal } from './recovery-test-driver.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxReader } from '../../../src/foundation/messaging/index.js';
 import { encodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
@@ -124,7 +124,7 @@ interface Harness {
 async function makeHarness(opts?: { dualProvider?: boolean }): Promise<Harness> {
   const dir = await createTrackedTempDir('llm-recovery-combo-');
   cleanupDirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const inboxDir = path.join(dir, 'inbox');
   const pendingDir = path.join(inboxDir, 'pending');
   fsNative.mkdirSync(pendingDir, { recursive: true });
@@ -255,7 +255,7 @@ async function makeHarness(opts?: { dualProvider?: boolean }): Promise<Harness> 
   const interventionPeekSignal = new TestEventSignal<void>();
   const eventLoop = new EventLoop({
     runtime: runtime as never,
-    fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+    fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir),
     agentDir: dir,
     clawId: 'claw-1',
     audit: {
@@ -351,7 +351,7 @@ async function makeRuntimeHarness(opts?: {
 }): Promise<RuntimeHarness> {
   const dir = await createTrackedTempDir('llm-recovery-runtime-combo-');
   cleanupDirs.push(dir);
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const inboxDir = path.join(dir, 'inbox');
   const pendingDir = path.join(inboxDir, 'pending');
   fsNative.mkdirSync(pendingDir, { recursive: true });
@@ -501,7 +501,7 @@ async function makeRuntimeHarness(opts?: {
 
   const eventLoop = new EventLoop({
     runtime: runtime as never,
-    fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
+    fsFactory: (baseDir: string) => createNoFsyncFileSystem(baseDir),
     agentDir: dir,
     clawId: 'claw-1',
     audit: { write: () => {} } as never,

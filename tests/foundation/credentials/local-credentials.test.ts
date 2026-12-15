@@ -16,10 +16,10 @@ import {
   CredentialsError,
 } from '../../../src/core/llm-configuration/legacy-credentials/errors.js';
 import { isCredentialRefName } from '../../../src/core/llm-configuration/legacy-credentials/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 let homeDir: string;
 let projectDir: string;

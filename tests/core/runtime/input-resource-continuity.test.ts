@@ -16,7 +16,7 @@ import { testProviderConnection } from '../../helpers/llm-provider.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
 import { writeInboxAsync } from '../../../src/foundation/messaging/index.js';
 import { AuditWriter } from '../../../src/foundation/audit/writer.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createLLMEventSink } from '../../../src/assembly/llm-event-sink.js';
 import { createProviderFromInput } from '../../../src/foundation/llm-provider/provider-factory.js';
 import { manyMessages, offlineAnthropicResponse } from '../../helpers/input-resource-fixtures.js';
@@ -47,7 +47,7 @@ describe('input resource continuity through the production runtime', () => {
       id: 'R14', caseName: 'offline-runtime-success',
       expected: { requests: 1, done: 3, pending: 0, inflight: 0, historyMessages: 4103 },
     }, async clawDir => {
-      const fixtureFs = new NodeFileSystem({ baseDir: clawDir });
+      const fixtureFs = createNoFsyncFileSystem(clawDir);
       const auditWriter = new AuditWriter(fixtureFs, 'audit.tsv', null);
       const streamPath = path.join(clawDir, 'stream.jsonl');
       writeFileSync(streamPath, '');
@@ -93,6 +93,7 @@ describe('input resource continuity through the production runtime', () => {
       try {
         const deps = await makeRuntimeDeps({
           clawId: 'phase2326', clawDir, llmConfig, auditOverride: auditWriter,
+          fsFactory: createNoFsyncFileSystem,
         });
         const history = manyMessages(4_101);
         history.push(
@@ -202,7 +203,7 @@ describe('input resource continuity through the production runtime', () => {
       id: 'R16', caseName: 'real-meter-archive',
       expected: { archived: true, originalMessages: 4, latestUserPreserved: true },
     }, async directory => {
-      const nodeFs = new NodeFileSystem({ baseDir: directory });
+      const nodeFs = createNoFsyncFileSystem(directory);
       const auditWriter = new AuditWriter(nodeFs, 'audit.tsv', null);
       const store = new DialogStore(nodeFs, 'dialog', auditWriter, 'current.json', 'phase2326-r16');
       const meter = createDeepseekV41Meter({
@@ -276,7 +277,7 @@ describe('input resource persistence failures', () => {
         id: 'R17', caseName: `persist-${stage}`,
         expected: { stage, submitted: false, originalRecoverable: true },
       }, async directory => {
-        const nodeFs = new NodeFileSystem({ baseDir: directory });
+        const nodeFs = createNoFsyncFileSystem(directory);
         const auditWriter = new AuditWriter(nodeFs, 'audit.tsv', null);
         const store = new DialogStore(nodeFs, 'dialog', auditWriter, 'current.json', `phase2326-${stage}`);
         const now = 1_700_000_000_000;

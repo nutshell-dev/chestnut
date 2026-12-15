@@ -10,6 +10,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { writeSessionWithIncompleteToolUse } from '../helpers/session-fixtures.js';
 
 import type { Message } from '../../src/foundation/dialog-store/index.js';
@@ -84,7 +85,7 @@ describe('Runtime SignalAudit', () => {
     });
 
     async function makeSignalRuntime() {
-      const deps = await makeRuntimeDeps({ clawDir: clawDir2, clawId: 'sig-claw' });
+      const deps = await makeRuntimeDeps({ clawDir: clawDir2, clawId: 'sig-claw', fsFactory: createNoFsyncFileSystem });
       const r = new SignalTestRuntime({
         clawId: 'sig-claw',
         clawDir: clawDir2,

@@ -15,6 +15,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MaxStepsExceededError } from '../../../src/core/agent-executor/errors.js';
 import type { InboxMessage, InboxHandle } from '../../../src/foundation/messaging/types.js';
 
@@ -143,7 +144,7 @@ describe('Runtime processBatch orchestrator (phase 1285)', () => {
   }
 
   async function makeInterruptRuntime() {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'edge-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new InterruptTestRuntime({
       clawId: 'edge-claw',
       clawDir: testClawDir,

@@ -18,6 +18,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { TestRuntime } from '../helpers/test-runtime.js';
 import { makeRuntimeDeps } from '../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import type { LLMOrchestratorConfig, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/types.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -105,7 +106,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('MEMORY.md edit does NOT trigger regime switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -136,7 +137,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('contract subtask checkbox does NOT trigger regime switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -168,7 +169,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('contract title/goal change does NOT trigger regime switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -200,7 +201,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('AGENTS.md edit DOES trigger regime switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const factorySpy = vi.spyOn(deps, 'dialogStoreFactory');
 
     const runtime = new TestRuntime({
@@ -235,7 +236,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('skill register/unregister DOES trigger regime switch', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,
@@ -267,7 +268,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('switch failure does not abort turn', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const auditSpy = vi.spyOn(deps.auditWriter, 'write');
 
     // Mock factory to throw BEFORE Runtime construction so the closure captures the spy
@@ -306,7 +307,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('switch failure auto-retries next turn', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const auditSpy = vi.spyOn(deps.auditWriter, 'write');
 
     let throwCount = 0;
@@ -367,7 +368,7 @@ describe('phase 539: identity-only diff', () => {
   });
 
   it('custom systemPromptBuilder falls back to full-prompt diff', async () => {
-    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new TestRuntime({
       clawId: 'test-claw',
       clawDir,

@@ -1,14 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createRootConfig } from '../../src/assembly/index.js';
 import { createLLMConfiguration } from '../../src/core/llm-configuration/index.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { CLI_AUDIT_EVENTS } from '../../src/cli/audit-events.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 const configDeps = {
   fsFactory,
   rootConfig: createRootConfig({ fsFactory }),

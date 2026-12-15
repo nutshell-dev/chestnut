@@ -13,7 +13,7 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { dispatchSkillListCommand } from '../../src/cli/commands/dispatch-skill-list.js';
 import { CliError } from '../../src/cli/errors.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createSkillVersions, SkillVersionError } from '../../src/foundation/skill-system/index.js';
 import { createSkillPool } from '../../src/foundation/skill-system/skill-pool.js';
@@ -32,7 +32,7 @@ describe.skipIf(!gitAvailable)('dispatch-skill list（phase 1929 Step C）', () 
   let savedRoot: string | undefined;
   let stdoutSpy: ReturnType<typeof vi.spyOn>;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
 
   beforeEach(async () => {

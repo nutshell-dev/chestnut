@@ -16,6 +16,7 @@ import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps, TEST_LLM_RETRY_DELAY_MS } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { testProviderConnection } from '../../helpers/llm-provider.js';
 import { TEST_LLM_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import * as loopModule from '../../../src/core/agent-executor/loop.js';
@@ -148,7 +149,7 @@ describe('Runtime read-state step boundary (Phase 1229 Step A)', () => {
   }
 
   async function makeRuntime() {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new ReadStateTestRuntime({
       clawId: 'test-claw',
       clawDir: testClawDir,

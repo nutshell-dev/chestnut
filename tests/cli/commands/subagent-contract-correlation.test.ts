@@ -10,14 +10,15 @@ import {
   type SubagentJsonValue,
 } from '../../../src/core/subagent/index.js';
 import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const CLAW_ID = 'contract-correlation';
 const CONTRACT_A = 'contract-a';
 const CONTRACT_B = 'contract-b';
 const EXECUTION_NOW_MS = 1_700_000_000_000;
-const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir);
 
 type ListOptions = Parameters<typeof subagentListCommand>[1];
 interface ListPayload {
@@ -38,7 +39,7 @@ interface ListPayload {
 describe('Phase 2249 Step E: CLI contract correlation', () => {
   let tempDir: string;
   let clawDir: string;
-  let clawFs: NodeFileSystem;
+  let clawFs: FileSystem;
   let originalRoot: string | undefined;
   let consoleLog: ReturnType<typeof vi.spyOn>;
 

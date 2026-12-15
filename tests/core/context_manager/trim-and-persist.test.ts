@@ -12,7 +12,7 @@ import { estimateMessagesTokens } from '../../../src/foundation/llm-provider/tok
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import type { DialogStore } from '../../../src/foundation/dialog-store/index.js';
 import { DialogStore as RealDialogStore } from '../../../src/foundation/dialog-store/store.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit as makeRealAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
@@ -259,7 +259,7 @@ describe('trimAndPersist', () => {
   it('10. 真实 DialogStore：archive 保存完整裁前输入，current 只含提交后的候选', async () => {
     const tempDir = await createTempDir('chestnut-trim-persist-');
     try {
-      const fs = new NodeFileSystem({ baseDir: tempDir });
+      const fs = createNoFsyncFileSystem(tempDir);
       const { audit } = makeRealAudit();
       const store = new RealDialogStore(fs, 'dialog', audit, 'current.json', 'trim-test');
       const oldSystem = {
@@ -402,7 +402,7 @@ describe('trimAndPersist additive measurement lifecycle (phase 2138)', () => {
 describe('Phase 2149 real DialogStore failure recovery', () => {
   async function makeFixture() {
     const tempDir = await createTempDir('chestnut-phase2149-persist-');
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = createNoFsyncFileSystem(tempDir);
     const { audit, events } = makeRealAudit();
     const store = new RealDialogStore(fs, 'dialog', audit, 'current.json', 'trim-test');
     const oldSystem: Message = {

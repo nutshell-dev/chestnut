@@ -24,7 +24,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import {
   newProcessGeneration,
   prepareGeneration,
@@ -158,7 +158,7 @@ vi.mock('../../src/foundation/process-manager/find.js', async (importOriginal) =
   };
 });
 
-const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
+const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
 const startDeps = () => ({
   fsFactory,
   rootConfig: {
@@ -234,7 +234,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     // --- Watchdog 侧：真实存活 child + 真实 generation 协议提交 spawning winner ---
     const { audit: winnerAudit } = makeAudit();
     const winnerCtx: ProcessManagerContext = {
-      fs: new NodeFileSystem({ baseDir: tmpDir }),
+      fs: createNoFsyncFileSystem(tmpDir),
       audit: winnerAudit,
     };
     seedOwnerIntent(winnerCtx, motionDaemonDir, 'running');
@@ -322,7 +322,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     //     模拟旧 daemon 或早期版本的 watchdog winner）---
     const { audit: winnerAudit } = makeAudit();
     const winnerCtx: ProcessManagerContext = {
-      fs: new NodeFileSystem({ baseDir: tmpDir }),
+      fs: createNoFsyncFileSystem(tmpDir),
       audit: winnerAudit,
     };
     seedOwnerIntent(winnerCtx, motionDaemonDir, 'running');

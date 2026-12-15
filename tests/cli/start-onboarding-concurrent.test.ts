@@ -25,7 +25,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import * as path from 'path';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
@@ -37,7 +37,7 @@ import { ensureOnboardingContract } from '../../src/cli/commands/start.js';
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const ONBOARDING_CONCURRENCY_RUNNER_TIMEOUT_MS = 15_000;
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
   let tempDir: string;
@@ -49,7 +49,7 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     return new ContractSystem({
       clawDir: motionDir,
       clawId: 'motion',
-      fs: new NodeFileSystem({ baseDir: motionDir }),
+      fs: createNoFsyncFileSystem(motionDir),
       audit: {
         write: (...args: string[]) => { auditWrites.push(args); },
         preview: (s: string) => s,

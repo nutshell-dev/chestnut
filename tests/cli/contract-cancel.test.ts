@@ -14,7 +14,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 import { contractCancelCommand } from '../../src/cli/commands/contract.js';
 import { ContractSystem } from '../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
 import { CliError } from '../../src/cli/errors.js';
@@ -23,7 +23,7 @@ import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { readLifecycleIntentsForContract } from '../../src/core/contract/lifecycle-intent.js';
 import * as assembly from '../../src/assembly/index.js';
 
-const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
 const CLAW_ID = 'test-cancel-claw';
 
@@ -33,7 +33,7 @@ let prevRoot: string | undefined;
 let logSpy: ReturnType<typeof vi.spyOn>;
 
 async function seedActiveContract(): Promise<string> {
-  const clawFs = new NodeFileSystem({ baseDir: clawDir });
+  const clawFs = createNoFsyncFileSystem(clawDir);
   const manager = new ContractSystem({
     clawDir,
     clawId: CLAW_ID,
@@ -49,7 +49,7 @@ async function seedActiveContract(): Promise<string> {
 
 function makeFailingInboxFsFactory(failure: Error) {
   return (dir: string): FileSystem => {
-    const nodeFs = new NodeFileSystem({ baseDir: dir });
+    const nodeFs = createNoFsyncFileSystem(dir);
     return new Proxy(nodeFs as unknown as FileSystem, {
       get(target, prop) {
         if (prop === 'writeAtomicSync') {
@@ -110,7 +110,7 @@ describe('contractCancelCommand (phase 1471)', () => {
     // Phase 1198 Step E: terminal commit performs zero progress mutation.
     expect(progress.checkpoint).toBeNull();
 
-    const clawFs = new NodeFileSystem({ baseDir: clawDir });
+    const clawFs = createNoFsyncFileSystem(clawDir);
     const { intents } = await readLifecycleIntentsForContract(
       clawFs,
       audit,

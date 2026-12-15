@@ -15,7 +15,8 @@ import { SHADOW_TOOL_NAME } from '../../../src/core/shadow-system/constants.js';
 import type { ToolDefinition, LLMResponse } from '../../../src/foundation/llm-provider/types.js';
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -47,7 +48,7 @@ describe('shadow-signal-propagation', () => {
 
   describe('shadow signal propagation (phase 874)', () => {
     let tempDir: string;
-    let fs: NodeFileSystem;
+    let fs: FileSystem;
     let audit: ReturnType<typeof makeAudit>;
     let shadowTool: ReturnType<typeof createShadowTool>;
 
@@ -101,7 +102,7 @@ describe('shadow-signal-propagation', () => {
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      fs = new NodeFileSystem({ baseDir: tempDir });
+      fs = createNoFsyncFileSystem(tempDir);
       audit = makeAudit();
       shadowTool = createShadowTool({
         getTurnSnapshot: () => ({
@@ -200,7 +201,7 @@ describe('shadow-integration', () => {
 
   describe('shadow integration (phase 784, real SubAgent path)', () => {
     let tempDir: string;
-    let fs: NodeFileSystem;
+    let fs: FileSystem;
     let registry: ToolRegistryImpl;
     let shadowTool: ReturnType<typeof createShadowTool>;
 
@@ -210,7 +211,7 @@ describe('shadow-integration', () => {
 
     beforeEach(async () => {
       tempDir = await createTempDir('phase784-shadow-');
-      fs = new NodeFileSystem({ baseDir: tempDir });
+      fs = createNoFsyncFileSystem(tempDir);
       registry = new ToolRegistryImpl();
       registry.register(createDoneTool());
       shadowTool = createShadowTool({
@@ -397,13 +398,13 @@ describe('shadow-di-restrictions', () => {
 
   describe('shadow DI restrictions (phase 807)', () => {
     let tempDir: string;
-    let fs: NodeFileSystem;
+    let fs: FileSystem;
     let audit: ReturnType<typeof makeAudit>;
     let baseCtx: ExecContextImpl;
 
     beforeEach(async () => {
       tempDir = await createTempDir();
-      fs = new NodeFileSystem({ baseDir: tempDir });
+      fs = createNoFsyncFileSystem(tempDir);
       audit = makeAudit();
       baseCtx = new ExecContextImpl({
       access: makeTestAgentAccess(),

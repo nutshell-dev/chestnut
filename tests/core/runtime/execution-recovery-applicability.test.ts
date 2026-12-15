@@ -17,7 +17,8 @@ import * as path from 'path';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createInboxReader, writeInboxAsync, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
 import { EXECUTION_RECOVERY_MESSAGE_TYPE, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/runtime/inbox-message-types.js';
 import { EXECUTION_RECOVERY_MESSAGE_TYPE as EVENTLOOP_MESSAGE_TYPE, EXECUTION_RECOVERY_DELIVERY_META_KEY as EVENTLOOP_DELIVERY_META_KEY } from '../../../src/core/event-loop/constants.js';
@@ -52,7 +53,7 @@ describe('phase 1869 Step G: 消费适用性判定', () => {
   let inboxBaseDir: string;
   let pendingDir: string;
   let doneDir: string;
-  let fsImpl: NodeFileSystem;
+  let fsImpl: FileSystem;
   let audit: ReturnType<typeof createMockAudit>;
   let factQuery: ReturnType<typeof vi.fn<(contractId: string) => Promise<ContractTerminalFact>>>;
 
@@ -61,7 +62,7 @@ describe('phase 1869 Step G: 消费适用性判定', () => {
     inboxBaseDir = path.join(rootDir, 'inbox');
     pendingDir = path.join(inboxBaseDir, 'pending');
     doneDir = path.join(inboxBaseDir, 'done');
-    fsImpl = new NodeFileSystem({ baseDir: rootDir });
+    fsImpl = createNoFsyncFileSystem(rootDir);
     await fsImpl.ensureDir(pendingDir);
     await fsImpl.ensureDir(doneDir);
     audit = createMockAudit();

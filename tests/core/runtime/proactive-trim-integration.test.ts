@@ -6,6 +6,7 @@ import { randomUUID } from 'crypto';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import type { PreparedInboxBatch, FormattedInboxBatch } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import type { InboxMessage, InboxHandle } from '../../../src/foundation/messaging/types.js';
@@ -119,7 +120,7 @@ describe('runtime proactive trim integration', () => {
     contextTrimmingEnabled?: boolean,
     contextTrimPolicy?: Record<string, number>,
   ) {
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw' });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: 'test-claw', fsFactory: createNoFsyncFileSystem });
     const runtime = new ProactiveTrimTestRuntime({
       clawId: 'test-claw',
       clawDir: testClawDir,

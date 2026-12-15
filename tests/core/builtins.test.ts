@@ -22,7 +22,8 @@ import { createExecTool } from '../../src/foundation/command-tool/exec.js';
 import { createSpawnTool } from '../../src/core/spawn-system/index.js';
 import { ExecContextImpl } from '../../src/foundation/tools/context.js';
 
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { OutboxWriter } from '../../src/foundation/messaging/index.js';
 import { createOutboxWriter } from '../../src/foundation/messaging/index.js';
 import { MESSAGING_WRITER_LIMITS_DEFAULT } from '../../src/foundation/messaging/index.js';
@@ -44,8 +45,8 @@ const MTIME_TICK_GUARD_MS = 15;
 
 describe('Builtin Tools', () => {
   let tempDir: string;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
-  let mockFs: NodeFileSystem;
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
+  let mockFs: FileSystem;
   let ctx: ExecContextImpl;
   let outboxWriter: OutboxWriter;
 
@@ -54,7 +55,7 @@ describe('Builtin Tools', () => {
     tempDir = await createTempDir();
     // exec tool default cwd = clawspace; ensure it exists for subprocess tests
     await fs.mkdir(path.join(tempDir, 'clawspace'), { recursive: true });
-    mockFs = new NodeFileSystem({ baseDir: tempDir });
+    mockFs = createNoFsyncFileSystem(tempDir);
     outboxWriter = createOutboxWriter('test-claw', tempDir, mockFs, makeAudit().audit, MESSAGING_WRITER_LIMITS_DEFAULT);
     ctx = new ExecContextImpl({
       access: makeTestAgentAccess(),
@@ -65,7 +66,7 @@ describe('Builtin Tools', () => {
       syncDir: path.join(tempDir, 'tasks', 'sync'),
       profile: 'full',
       fs: mockFs,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
     });
 
@@ -839,7 +840,7 @@ describe('Builtin Tools', () => {
         workspaceDir: path.join(tempDir, 'clawspace'),
         profile: 'full',
         fs: mockFs,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         signal: controller.signal,
         permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
       });
@@ -875,8 +876,8 @@ describe('Builtin Tools', () => {
         syncDir: path.join(tempDir, 'nonexistent-dir-xyz', 'tasks', 'sync'),
         profile: 'full',
         fs: mockFs,
-        fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
-        permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: path.join(tempDir, 'nonexistent-dir-xyz'), strict: true, fs: new NodeFileSystem({ baseDir: path.join(tempDir, 'nonexistent-dir-xyz') }) }),
+        fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
+        permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: path.join(tempDir, 'nonexistent-dir-xyz'), strict: true, fs: createNoFsyncFileSystem(path.join(tempDir, 'nonexistent-dir-xyz')) }),
       });
 
       const result = await execTool.execute({ command: 'echo hi' }, missingDirCtx);
@@ -922,7 +923,7 @@ describe('Builtin Tools', () => {
         profile: 'subagent',
         callerType: 'spawn_subagent',
         fs: mockFs,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
       });
       const result = await execTool.execute({ command: 'pwd' }, subagentCtx);
@@ -944,7 +945,7 @@ describe('Builtin Tools', () => {
         profile: 'subagent',
         callerType: 'spawn_subagent',
         fs: mockFs,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
       });
 
@@ -969,7 +970,7 @@ describe('Builtin Tools', () => {
         profile: 'subagent',
         callerType: 'spawn_subagent',
         fs: mockFs,
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
       });
 
@@ -1031,7 +1032,7 @@ describe('Builtin Tools', () => {
         workspaceDir: path.join(tempDir, 'clawspace'),
         profile: 'full',
         fs: mockFs,
-        fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+        fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
         outboxWriter,
         permissionChecker: createClawPermissionChecker({ audit: makeMockAudit(), clawDir: tempDir, strict: true, fs: mockFs }),
       });
