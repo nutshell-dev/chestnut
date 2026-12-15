@@ -15,7 +15,6 @@ const ISOLATED_LIST_NAMES = [
   'INTEGRATION_PROCESS_FILES',
   'INTEGRATION_IO_FILES',
   'INFRA_FILES',
-  'ARCH_COMPILE_FILES',
 ];
 
 function canStartRegex(output) {

@@ -416,8 +416,6 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/core/llm-configuration/provider-replace-interruption.integration.test.ts',
   // Phase 2223 Step C: real Vitest resolution of every project's final worker cap.
   'tests/utils/vitest-worker-cap.integration.test.ts',
-  // Phase 2223 Step D: real cost samples must report resolved project worker facts.
-  'tests/utils/test-cost-workers.integration.test.ts',
   // Phase 2280 D03: real dual-workspace owner disposition with fixture sentinels.
   // Runs only in the dedicated CI isolation job (CHESTNUT_ISOLATION_JOB).
   'tests/cli/process-workspace-isolation.integration.test.ts',
@@ -486,31 +484,6 @@ const INFRA_FILES = [
   // phase 1988: 真实 timer + 握手窗敏感；fast isolate:false 全量并发下 N=3 flake；
   // 归 infra（isolate + maxWorkers:1 + 60s）隔离负载。
   'tests/foundation/llm-orchestrator/stream-idle-probe.test.ts',
-];
-
-/**
- * phase 1880 Step B: tsc-API 编译族（TS compiler API 编译全仓模块图的 arch 测试）
- * 这些 file 单测即 1.6s–10s CPU 密集固定成本（ts.createProgram 族）；混跑 fast
- * project（isolate:false + 全量高并发）时并行装载放大编译成本、超 15s 预算
- * （l2_process_manager.md §9 #1–#4 登记 flaky：N=3 + N=1×3，隔离复跑全绿）。
- * 归专用 arch-compile project（isolate:true + maxWorkers:2 + testTimeout 60s）
- * 与其余测试负载隔离；仍在默认运行面（test:run / test:diff / test:preflight）。
- * 维护: 新增经 TS compiler API 编译全仓模块图的测试需加此列表
- * 判据: 测试内 import 'typescript' 并 ts.createProgram / ts.createSourceFile 编译面
- *   （grep: tests/ 下 `typescript|ts\\.createProgram`；eslint-config.invariant 为例外
- *    登记——同族重负载观察随族迁移，防回 fast 混跑）
- */
-const ARCH_COMPILE_FILES = [
-  'tests/foundation/arch/process-manager-failure-surface.test.ts',
-  'tests/foundation/arch/eslint-config.invariant.test.ts',
-  'tests/foundation/arch/messaging-message-direction-surface.test.ts',
-  'tests/foundation/arch/messaging-message-kind-surface.test.ts',
-  'tests/foundation/arch/llm-provider-capability-surface.test.ts',
-  'tests/foundation/arch/llm-complete-candidate-surface.test.ts',
-  // Phase 2279 Step B: self-compiling neutral step surface (rejects bare PID/owner inputs).
-  'tests/foundation/arch/termination-step-boundary.test.ts',
-  // Phase 2335 Step C: archive read facade rejects all write capabilities at compile time.
-  'tests/foundation/arch/version-store-archive-surface.test.ts',
 ];
 
 /**
@@ -602,7 +575,6 @@ export default defineConfig({
             ...INTEGRATION_PROCESS_FILES,
             ...INTEGRATION_IO_FILES,
             ...INFRA_FILES,
-            ...ARCH_COMPILE_FILES, // phase 1880: tsc-API 编译族归 arch-compile project
             '**/.chestnut/**',
             '**/node_modules/**',
             '**/dist/**',
@@ -630,26 +602,6 @@ export default defineConfig({
           isolate: false,
           testTimeout: 15000,
           hookTimeout: 10000,
-        },
-      },
-      {
-        plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
-        test: {
-          // phase 1880 Step B: tsc-API 编译族专用 project——编译是 CPU 密集固定成本，
-          // isolate + 低并发（2 worker）使其不与其余测试争 worker；60s 预算 =
-          // 隔离峰值（~5.5s 实测 / 登记观察 ~10s）的 6-10×，防并行装载再超时。
-          name: 'arch-compile',
-          setupFiles: ['.config/vitest-child-cache.ts'],
-          sequence: { groupOrder: 1 },
-          globals: true,
-          environment: 'node',
-          include: ARCH_COMPILE_FILES,
-          exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
-          pool: 'threads',
-          maxWorkers: resourceMaxWorkers,
-          isolate: true,
-          testTimeout: 60000,
-          hookTimeout: 15000,
         },
       },
       {
@@ -751,7 +703,6 @@ export {
   INTEGRATION_IO_FILES,
   INFRA_FILES,
   RESOURCE_FILES,
-  ARCH_COMPILE_FILES,
   ISOLATED_FILES,
   PROCESS_OUTPUT_FILES,
 };
