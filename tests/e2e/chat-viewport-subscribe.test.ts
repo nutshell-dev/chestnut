@@ -10,13 +10,7 @@ import { VIEWPORT_AUDIT_EVENTS } from '../../src/viewport/viewport-audit-events.
 import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
 import { createMainTurnUI, type MainTurnUIController } from '../../src/viewport/main-turn-ui.js';
 import { createTaskEventHandler } from '../../src/viewport/chat-viewport-task-events.js';
-
-/**
- * Stream reader settle / events propagate 间隔 (150ms).
- * Derivation: > chokidar add ready (~80ms) + reader callback budget / 给 e2e settle margin.
- * 同语义 = let stream reader start, or let events propagate before assertion.
- */
-const STREAM_SETTLE_BUDGET_MS = 150;
+import { waitFor } from '../helpers/wait-for.js';
 
 function previewTextOf(mainUI: MainTurnUIController): string {
   return mainUI.getPreviewLines().map(l => l.text).join('\n');
@@ -173,12 +167,26 @@ describe('chat-viewport 主 UI 隔离（phase162）', () => {
       new Promise<void>((r) => { mainReaderReady = r; }),
       new Promise<void>((r) => { taskReaderReady = r; }),
     ]);
+    let mainTurnEnded!: () => void;
+    let taskTurnEnded!: () => void;
+    const mainDoneP = new Promise<void>(r => { mainTurnEnded = r; });
+    const taskDoneP = new Promise<void>(r => { taskTurnEnded = r; });
+    const mainEvents: StreamEvent[] = [];
+    const taskEvents: StreamEvent[] = [];
     const mainReader = createStreamReader(mainFs, STREAM_FILE,
-      (ev) => mainUI.withScope('main', () => dispatchMainEvent(ev, mainUI)),
+      (ev) => {
+        mainEvents.push(ev);
+        mainUI.withScope('main', () => dispatchMainEvent(ev, mainUI));
+        if (ev.type === 'turn_end') mainTurnEnded();
+      },
       audit,
       { onReady: () => mainReaderReady() });
     const taskReader = createStreamReader(taskFs, STREAM_FILE,
-      (ev) => mainUI.withScope('task', () => taskHandler(taskId, ev)),
+      (ev) => {
+        taskEvents.push(ev);
+        mainUI.withScope('task', () => taskHandler(taskId, ev));
+        if (ev.type === 'turn_end') taskTurnEnded();
+      },
       audit,
       { onReady: () => taskReaderReady() });
     cleanups.push(() => mainReader.stop());
@@ -196,7 +204,15 @@ describe('chat-viewport 主 UI 隔离（phase162）', () => {
     await appendJsonl(taskStreamPath, { type: 'turn_end' });
     await appendJsonl(mainStreamPath, { type: 'text_delta', delta: ' world' });
     await appendJsonl(mainStreamPath, { type: 'turn_end' });
-    await new Promise(r => setTimeout(r, STREAM_SETTLE_BUDGET_MS)); // sleep: let events propagate before assertion
+    // 两路都以实际收到 turn_end 为完成证据；waitFor 只提供有界超时，避免缺失事件时死等。
+    await waitFor(async () => {
+      await Promise.all([mainDoneP, taskDoneP]);
+      return true;
+    });
+    expect(mainEvents.map(ev => ev.type)).toEqual([
+      'turn_start', 'llm_start', 'text_delta', 'text_delta', 'turn_end',
+    ]);
+    expect(taskEvents.map(ev => ev.type)).toEqual(['tool_call', 'tool_result', 'turn_end']);
 
     const crossPollution = events.filter(e => e[0] === VIEWPORT_AUDIT_EVENTS.UI_CROSS_POLLUTION);
     expect(crossPollution).toHaveLength(0);

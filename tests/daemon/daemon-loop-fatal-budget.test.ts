@@ -9,9 +9,7 @@
  * - stop() 可中断退避等待、不拖延退出。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as os from 'os';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 
 vi.mock('../../src/daemon/constants.js', async (importOriginal) => {
@@ -27,15 +25,20 @@ vi.mock('../../src/daemon/constants.js', async (importOriginal) => {
 
 import { startDaemonLoop } from '../../src/daemon/daemon-loop.js';
 import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
-import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
+import { waitFor } from '../helpers/wait-for.js';
 import type { EventLoop } from '../../src/core/event-loop/index.js';
 import type { Watcher, WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
 
-function createMockAudit() {
+function createMockAudit(onWrite?: (type: string, cols: (string | number)[]) => void) {
   const entries: [string, ...(string | number)[]][] = [];
   return {
     entries,
-    write: (type: string, ...cols: (string | number)[]) => { entries.push([type, ...cols]); },
+    write: (type: string, ...cols: (string | number)[]) => {
+      entries.push([type, ...cols]);
+      onWrite?.(type, cols);
+    },
   };
 }
 
@@ -49,16 +52,15 @@ function createFakeWatcher(): Watcher {
 
 describe('phase 1873 Step I: daemon-loop fatal 有界恢复', () => {
   let agentDir: string;
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(() => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    agentDir = path.join(os.tmpdir(), `daemon-fatal-budget-${randomUUID()}`);
+    agentDir = createTrackedTempDirSync('daemon-fatal-budget-');
     fs.mkdirSync(path.join(agentDir, 'inbox', 'pending'), { recursive: true });
   });
 
   afterEach(() => {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    cleanupTempDirSync(agentDir);
     vi.restoreAllMocks();
   });
 
@@ -107,37 +109,37 @@ describe('phase 1873 Step I: daemon-loop fatal 有界恢复', () => {
   });
 
   it('正常 tick 后计数归零：reject→resolve→reject 的 consecutive 回到 1', async () => {
-    const audit = createMockAudit();
-    // 每次 tick 带真实耗时（防成功路径自旋；同既有 harness 的 EVENTLOOP_TICK_MS 模式）
-    const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+    let markTwoFatals!: () => void;
+    const twoFatalsAudited = new Promise<void>(r => { markTwoFatals = r; });
+    let crashCount = 0;
+    const audit = createMockAudit((type, cols) => {
+      if (type === DAEMON_AUDIT_EVENTS.LOOP_FATAL && cols.some(c => String(c) === 'reason=eventloop_crash')) {
+        crashCount += 1;
+        if (crashCount === 2) markTwoFatals();
+      }
+    });
+    let releaseFinalRun!: () => void;
+    const finalRun = new Promise<void>(r => { releaseFinalRun = r; });
     const run = vi.fn()
-      .mockImplementationOnce(async () => { await sleep(20); throw new Error('crash-1'); })
-      .mockImplementationOnce(async () => { await sleep(20); })                 // 正常返回 → 归零
-      .mockImplementationOnce(async () => { await sleep(20); throw new Error('crash-2'); })
-      .mockImplementation(async () => { await sleep(500); });
+      .mockRejectedValueOnce(new Error('crash-1'))
+      .mockResolvedValueOnce(undefined) // 正常返回 → 归零
+      .mockRejectedValueOnce(new Error('crash-2'))
+      // 若 stop 前退避已结束，释放此 gate 让循环能看到 stopped 并退出。
+      .mockImplementation(() => finalRun);
     const onFatalExhausted = vi.fn().mockResolvedValue(undefined);
 
     const { promise, stop } = startWith(run, audit, onFatalExhausted);
-    /**
-     * 等第 3 次 run（第 2 次 fatal）落地。
-     * Derivation: 20ms(tick) + 10ms(退避) + 20ms(tick) + 20ms(tick 起跑) + 余量。
-     */
-    // Fatal audit writes are the completion evidence; do not infer progress from elapsed time.
-    const waitBudgetMs = 5_000;
-    const deadline = Date.now() + waitBudgetMs;
-    let observedFatals = fatalEntries(audit).length;
-    while (observedFatals < 2) {
-      if (Date.now() >= deadline) {
-        throw new Error(`second fatal audit timed out after ${waitBudgetMs}ms; observed=${observedFatals}`);
-      }
-      await new Promise<void>(resolve => setImmediate(resolve));
-      observedFatals = fatalEntries(audit).length;
+    try {
+      // audit 回调是完成证据；waitFor 仅为事件屏障提供有界超时，不做轮询等待。
+      await waitFor(() => twoFatalsAudited.then(() => true));
+    } finally {
+      stop();
+      releaseFinalRun();
+      await promise;
     }
-    stop();
-    await promise.catch(() => { /* silent: teardown */ });
 
     const fatals = fatalEntries(audit);
-    expect(fatals.length).toBeGreaterThanOrEqual(2);
+    expect(fatals).toHaveLength(2);
     expect(fatals[0].some(c => String(c) === 'consecutive=1')).toBe(true);
     // 中间一次正常返回已归零 → 第二次 fatal 的 consecutive 仍为 1（而非 2）
     expect(fatals[1].some(c => String(c) === 'consecutive=1')).toBe(true);
@@ -145,22 +147,27 @@ describe('phase 1873 Step I: daemon-loop fatal 有界恢复', () => {
   });
 
   it('stop() 可中断退避等待（不拖延退出）', async () => {
-    const audit = createMockAudit();
+    let markFirstFatal!: () => void;
+    const firstFatalAudited = new Promise<void>(r => { markFirstFatal = r; });
+    const audit = createMockAudit((type, cols) => {
+      if (type === DAEMON_AUDIT_EVENTS.LOOP_FATAL && cols.some(c => String(c) === 'reason=eventloop_crash')) {
+        markFirstFatal();
+      }
+    });
     const run = vi.fn().mockRejectedValue(new Error('loop crash'));
+    // 缺省会 process.exit(1)；即使测试时序异常也不能杀死 Vitest worker。
+    const onFatalExhausted = vi.fn().mockResolvedValue(undefined);
 
-    const { promise, stop } = startWith(run, audit);
-    /**
-     * 等首个 fatal 落 audit 并进入退避。
-     * Derivation: tick 起跑 + fatal catch 的微任务链 ≪ 退避首段（10ms）前的观察窗。
-     */
-    const FIRST_FATAL_ARRIVE_MS = 15;
-    await new Promise(r => setTimeout(r, FIRST_FATAL_ARRIVE_MS));
+    const { promise, stop } = startWith(run, audit, onFatalExhausted);
+    // audit.write 返回后同轮武装退避 timer；此屏障在下一微任务精确 stop。
+    await waitFor(() => firstFatalAudited.then(() => true));
     const before = fatalEntries(audit).length;
-    expect(before).toBeGreaterThanOrEqual(1);
+    expect(before).toBe(1);
 
     stop();
     await promise;   // 退避被中断 → 立即 resolve（无 hang）
     // 停止后不再有新 fatal
     expect(fatalEntries(audit).length).toBe(before);
+    expect(onFatalExhausted).not.toHaveBeenCalled();
   });
 });
