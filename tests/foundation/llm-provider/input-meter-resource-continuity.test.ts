@@ -52,6 +52,19 @@ function estimated(input: CompleteInput, meter: ModelInputMeter): number {
   return result.kind === 'estimated' ? result.tokens : -1;
 }
 
+function countCodePoints(text: string): number {
+  let count = 0;
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index);
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length) {
+      const next = text.charCodeAt(index + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+    }
+    count += 1;
+  }
+  return count;
+}
+
 describe('input meter resource continuity', () => {
   it('R08 produces identical bounded chunks across fragmentations and preserves surrogate edge cases', () => {
     const text = `${'a'.repeat(24_999)}😀\ud800\udfff${'b'.repeat(25_100)}tail`;
@@ -106,7 +119,7 @@ describe('input meter resource continuity', () => {
         chunks += 1;
         units += chunk.length;
         hash.update(chunk);
-        return [...chunk].length;
+        return countCodePoints(chunk);
       }, []);
       expect(count).toBe(size);
       expect(units).toBe(size);
@@ -185,7 +198,7 @@ describe('input meter resource continuity', () => {
     let calls = 0;
     const { meter } = fakeDeepseek(chunk => {
       calls += 1;
-      return [...chunk].length;
+      return countCodePoints(chunk);
     });
     const input = { messages: [{ role: 'user' as const, content: text }] };
     expect(estimated(input, meter)).toBe(text.length);
@@ -193,7 +206,7 @@ describe('input meter resource continuity', () => {
     expect(calls).toBeLessThanOrEqual(Math.ceil(text.length / TEXT_COUNTER_CHUNK_CODE_POINTS) * 2);
     expect(calls).toBeGreaterThan(0);
 
-    const independent = fakeDeepseek(chunk => [...chunk].length).meter;
+    const independent = fakeDeepseek(chunk => countCodePoints(chunk)).meter;
     expect(estimated(input, independent)).toBe(text.length);
   });
 

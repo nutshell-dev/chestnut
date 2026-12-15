@@ -11,7 +11,6 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { execSync } from 'child_process';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { buildRetroSubagentPayload } from '../../../src/core/evolution-system/retro-scheduler.js';
@@ -48,10 +47,6 @@ import {
 } from '../../../src/foundation/command-tool/index.js';
 import { describeAgentExecutionAccess } from '../../../src/assembly/index.js';
 
-const gitAvailable = (() => {
-  try { execSync('which git', { stdio: 'ignore' }); return true; } catch { return false; }
-})();
-
 const SKILL_MD = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} desc\n---\n${body}`;
 const CONTRACT_ID = 'c-retro-1';
 
@@ -62,7 +57,7 @@ const CONTRACT_ID = 'c-retro-1';
  */
 const WORKFLOW_TEST_TIMEOUT_MS = 60_000;
 
-describe.skipIf(!gitAvailable)('复盘分支编辑工作流（phase 1919 Step E）', () => {
+describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let savedTaskEnv: string | undefined;

@@ -1,6 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
-import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import * as path from 'node:path';
 import { onTestFailed, onTestFinished, vi } from 'vitest';
 import { assemble, type Instances } from '../../src/assembly/index.js';
@@ -30,7 +28,7 @@ import { prepareSubagentInput, type SubagentInputDeclaration } from '../../src/c
 import { runChildProcess } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 import { beginRetentionScope, type RetentionScope } from '../utils/resource-retention.js';
-import { getHostTmpDir, getRunRoot } from '../utils/run-root.js';
+import { getRunRoot } from '../utils/run-root.js';
 import { TEST_CLI_PROCESS_TIMEOUT_MS } from './test-timeouts.js';
 
 const CLI_ENTRY = path.resolve('dist/cli.js');
@@ -277,9 +275,6 @@ export class InheritedAccessFixture {
   private readonly evidenceDir: string;
   private readonly evidence: Array<Record<string, unknown>> = [];
   private failurePreserve = false;
-  private retainRequested = false;
-  private retainReason?: string;
-  private successEvidencePathValue?: string;
   private disposed = false;
   private evidenceFinalized = false;
   private readonly disposeFailures: unknown[] = [];
@@ -330,9 +325,8 @@ export class InheritedAccessFixture {
       mkdirSync(path.join(clawDir, 'clawspace'), { recursive: true });
       writeFileSync(path.join(clawDir, 'config.yaml'), `name: ${id}\ntool_profile: full\nmax_concurrent_tasks: 1\n`);
     }
-    const sha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: process.cwd(), encoding: 'utf8' }).trim();
     writeFileSync(path.join(this.evidenceDir, 'run.json'), JSON.stringify({
-      phase: '2286-step-g', sha, node: process.version, cli: CLI_ENTRY,
+      phase: '2286-step-g', node: process.version, cli: CLI_ENTRY,
       chestnutRoot: this.chestnutRoot, fixedSupplier: FIXED_LLM_URL,
     }, null, 2));
     const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
@@ -465,26 +459,8 @@ export class InheritedAccessFixture {
     return found!;
   }
 
-  /**
-   * Retain this workspace's owner/CLI evidence even when the case succeeds.
-   * The request is recorded before any write can fail. A failed case uses the
-   * failure retention protocol; a successful case is archived outside the run
-   * root so the invocation can still exit 0 without deleting the evidence.
-   */
-  retainEvidence(reason: string): void {
-    this.retainRequested = true;
-    this.retainReason = reason;
-    const pathname = path.join(this.evidenceDir, 'retention.json');
-    writeFileSync(pathname, JSON.stringify({ reason, retained: true, disposition: 'pending' }, null, 2));
-  }
-
-  /** Set only after a successful archive of a passing case's evidence. */
-  get successEvidencePath(): string | undefined {
-    return this.successEvidencePathValue;
-  }
-
   private retainFailureEvidence(failures: readonly unknown[]): void {
-    const reason = this.retainReason ?? 'test_failed';
+    const reason = 'test_failed';
     const runRoot = getRunRoot();
     if (!runRoot) throw new Error('failure evidence retention requires CHESTNUT_RUN_ROOT');
     if (this.retentionScope === undefined) {
@@ -505,27 +481,6 @@ export class InheritedAccessFixture {
       ...(failures.length > 0 ? { error: failures.map(String) } : {}),
     }, null, 2));
     console.error(`[Phase 2286 failure evidence] ${this.workspace}`);
-  }
-
-  private archiveSuccessEvidence(): void {
-    const reason = this.retainReason ?? 'success_evidence';
-    const archiveRoot = path.join(getHostTmpDir(), 'phase2286-success-evidence');
-    mkdirSync(archiveRoot, { recursive: true });
-    const archivePath = path.join(
-      archiveRoot,
-      `${path.basename(this.workspace)}-${randomUUID()}`,
-    );
-    cpSync(this.workspace, archivePath, { recursive: true });
-    const archivedEvidence = path.join(archivePath, '.phase2286-evidence');
-    mkdirSync(archivedEvidence, { recursive: true });
-    writeFileSync(path.join(archivedEvidence, 'retention.json'), JSON.stringify({
-      reason,
-      retained: true,
-      disposition: 'success',
-      archivePath,
-    }, null, 2));
-    this.successEvidencePathValue = archivePath;
-    console.log(`[Phase 2286 success evidence] ${archivePath}`);
   }
 
   /**
@@ -612,7 +567,7 @@ export class InheritedAccessFixture {
   /**
    * Make the final success/failure retention decision exactly once. Vitest calls
    * onTestFinished after afterEach, so this is the first point where a failed
-   * retained test is reliably distinguishable from a passing retained test.
+   * test is reliably distinguishable from a passing test.
    */
   private async finalizeEvidence(failed: boolean): Promise<void> {
     if (this.evidenceFinalized) return;
@@ -628,22 +583,7 @@ export class InheritedAccessFixture {
       return;
     }
 
-    if (this.retainRequested) {
-      try {
-        this.archiveSuccessEvidence();
-        this.retentionScope?.complete();
-      } catch (error) {
-        failures.push(error);
-        try {
-          this.retainFailureEvidence(failures);
-        } catch (retentionError) {
-          failures.push(retentionError);
-        }
-        throw new AggregateError(failures, 'fixture success evidence archive failed');
-      }
-    }
-
+    this.retentionScope?.complete();
     await cleanupTempDir(this.workspace);
-    if (failures.length > 0) throw new AggregateError(failures, 'fixture dispose failed');
   }
 }
