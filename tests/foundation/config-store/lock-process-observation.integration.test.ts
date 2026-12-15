@@ -21,7 +21,9 @@ const WAIT_LIMIT_MS = 30_000; // 子进程 ready barrier 与退出后夺锁共�
 const WAIT_POLL_MS = 10; // ready barrier 的本地轮询间隔。
 const FIXTURE_BUILD_RUNNER_TIMEOUT_MS = 60_000; // 仅限制 Vitest beforeAll 的 fixture 编译，不是锁业务预算。
 // Self capture and holder inspection each have their own bounded OS query.
-const CONTENTION_TIMEOUT_MS = 5_000;
+// 配合 CONTENTION_POLL_MS = 10 至少容纳多轮真实 inspectProcessRef 存活查询，
+// 确认 alive 证据落盘并触发 lock_timeout，无需硬等 5 秒。
+const CONTENTION_TIMEOUT_MS = 300;
 const CONTENTION_POLL_MS = 10;
 
 function resolveEsbuildBin(): string {

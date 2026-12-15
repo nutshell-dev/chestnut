@@ -11,7 +11,7 @@ import * as path from 'path';
 import * as fsPromises from 'fs/promises';
 import { randomUUID } from 'crypto';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { spawnProcess } from '../../../src/foundation/process-manager/spawn.js';
 import {
   ProcessOwnedActionError,
@@ -29,6 +29,7 @@ import {
 } from '../../helpers/process-ref-inspector.js';
 import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   GENERATION_FILE,
   PID_FILE,
@@ -62,13 +63,13 @@ vi.mock('../../../src/foundation/process-manager/find.js', async (importOriginal
 
 describe('spawn lifecycle invariants (phase 2280 E05)', () => {
   let tempDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     vi.restoreAllMocks();
     tempDir = await createTrackedTempDir('spawn-inv-');
     await fsPromises.mkdir(tempDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tempDir });
+    nodeFs = createNoFsyncFileSystem(tempDir);
     vi.clearAllMocks();
   });
 
@@ -184,11 +185,12 @@ describe('spawn lifecycle invariants (phase 2280 E05)', () => {
     const daemonDir = await preparedDir(clawId);
     const ctx = makeCtx();
     await primeIntent(ctx, daemonDir, 'running');
+    const writeAtomicExisting = nodeFs.writeAtomicExisting.bind(nodeFs);
     vi.spyOn(nodeFs, 'writeAtomicExisting').mockImplementation(async (file, content) => {
       if (file.endsWith(path.join('spawning', PID_FILE))) {
         throw new Error('pid fact write failed');
       }
-      return NodeFileSystem.prototype.writeAtomicExisting.call(nodeFs, file, content);
+      return writeAtomicExisting(file, content);
     });
 
     const error = await spawnProcess(ctx, daemonDir, options(clawId)).catch(e => e);
