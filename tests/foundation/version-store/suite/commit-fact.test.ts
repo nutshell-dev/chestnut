@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import * as processExec from '../../../../src/foundation/process-exec/index.js';
@@ -17,20 +17,6 @@ import { git, traceGit } from './helpers/git-trace.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
-
-/** Keep retained fault/tracer helpers on the real exec while the public factory is spied. */
-async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
-  const unwound: typeof REAL_EXEC = async (file, args, options) => {
-    const spy = vi.mocked(processExec.exec);
-    spy.mockImplementation(REAL_EXEC);
-    try {
-      return await execute(file, args, options);
-    } finally {
-      spy.mockImplementation(unwound);
-    }
-  };
-  return fixture.reopen({ exec: unwound });
-}
 
 describe('A4 COMMIT-FACT', () => {
   let fixture: RepositoryFixture;
@@ -57,7 +43,7 @@ describe('A4 COMMIT-FACT', () => {
       args => args.includes('commit-tree') && args.at(-1)?.startsWith('publish skills/a\n') === true,
       { cause },
     );
-    const store = await reopenWithExec(fixture, injected.execute);
+    const store = await fixture.reopen({ exec: injected.execute });
 
     const error = await store.publish(input).catch((caught: unknown) => caught);
 
@@ -82,7 +68,7 @@ describe('A4 COMMIT-FACT', () => {
       if (match) faultHits++;
       return match;
     });
-    const store = await reopenWithExec(fixture, exec);
+    const store = await fixture.reopen({ exec });
     const workspace = await store.begin({ operationId: 'save-receipt-begin', base: fixture.published });
     writeFiles(workspace.path, { 'skills/a/SKILL.md': 'first captured bytes\n' });
     const input = { workspaceId: workspace.id, operationId: 'save-receipt-save', message: 'save receipt' };
@@ -110,7 +96,7 @@ describe('A4 COMMIT-FACT', () => {
     writeFiles(workspace.path, { 'skills/a/SKILL.md': 'must not be recaptured\n' });
     armed.value = false;
     const trace = traceGit();
-    const reopened = await reopenWithExec(fixture, trace.execute);
+    const reopened = await fixture.reopen({ exec: trace.execute });
     const actionStart = trace.calls.length;
     await expect(reopened.save(input)).resolves.toBe(appliedVersion);
 
@@ -131,7 +117,7 @@ describe('A4 COMMIT-FACT', () => {
       if (match) faultHits++;
       return match;
     });
-    const store = await reopenWithExec(fixture, exec);
+    const store = await fixture.reopen({ exec });
     const { candidate } = await beginEdit(store, base, 'publish-receipt', root => {
       writeFiles(root, { 'skills/a/SKILL.md': 'published original\n' });
     });
@@ -160,7 +146,7 @@ describe('A4 COMMIT-FACT', () => {
 
     armed.value = false;
     const trace = traceGit();
-    const reopened = await reopenWithExec(fixture, trace.execute);
+    const reopened = await fixture.reopen({ exec: trace.execute });
     const actionStart = trace.calls.length;
     await expect(reopened.publish(input)).resolves.toEqual({
       kind: 'published', version: appliedVersion,
@@ -187,7 +173,7 @@ describe('A4 COMMIT-FACT', () => {
     const injected = injectGitFault(
       args => args.includes('rev-list') && args.includes('--first-parent'), { cause },
     );
-    const store = await reopenWithExec(fixture, injected.execute);
+    const store = await fixture.reopen({ exec: injected.execute });
 
     const error = await store.publish(input).catch((caught: unknown) => caught);
 

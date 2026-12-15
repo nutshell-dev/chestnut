@@ -19,19 +19,6 @@ import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 const REAL_EXEC = processExec.exec;
 const FILE = 'skills/a/SKILL.md';
 
-async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
-  const unwound: typeof REAL_EXEC = async (file, args, options) => {
-    const spy = vi.mocked(processExec.exec);
-    spy.mockImplementation(REAL_EXEC);
-    try {
-      return await execute(file, args, options);
-    } finally {
-      spy.mockImplementation(unwound);
-    }
-  };
-  return fixture.reopen({ exec: unwound });
-}
-
 function input(operationId: string, candidate: VersionId, expected: VersionId): RootPublishInput {
   return { operationId, candidate, expected, metadata: `metadata:${operationId}\n原文` };
 }
@@ -112,7 +99,7 @@ describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOU
       if (match) faultHits++;
       return match;
     });
-    const interrupted = await reopenWithExec(fixture, exec);
+    const interrupted = await fixture.reopen({ exec });
 
     const error = await interrupted.publishRoot(request).catch((caught: unknown) => caught);
 

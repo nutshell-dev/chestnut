@@ -1,14 +1,14 @@
 import { createHash } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { NodeFileSystem } from '../../../../src/foundation/fs/index.js';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { VersionStoreArchive } from '../../../../src/foundation/version-store/index.js';
 import {
   createArchiveFixture,
   type ArchiveFixture,
   type ArchiveStorageFormat,
 } from './helpers/archive-fixture.js';
+import { createNoFsyncFileSystem } from '../../../utils/no-fsync-fs.js';
 import { openRepository, treeFact } from './helpers/repository-fixture.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
@@ -123,7 +123,7 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
       const before = treeFact(repositoryDir);
       const archive = await fixture.openArchive({
         repositoryDir,
-        fs: new NodeFileSystem({ baseDir: repositoryDir }),
+        fs: createNoFsyncFileSystem(repositoryDir),
         originalRepositoryDir,
       });
 
@@ -134,8 +134,18 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
     });
   });
 
-  it('rejects export destinations that resolve into the source through a symlink', async () => {
-    await withFixture(3, async fixture => {
+  describe('read-only format-3 rejection guards', () => {
+    let fixture: ArchiveFixture;
+
+    beforeAll(async () => {
+      fixture = await createArchiveFixture(3);
+    });
+
+    afterAll(async () => {
+      await fixture.cleanup();
+    });
+
+    it('rejects export destinations that resolve into the source through a symlink', async () => {
       const link = path.join(fixture.root, 'export-link');
       fsSync.symlinkSync(fixture.repositoryDir, link, 'dir');
       const archive = await fixture.openArchive();
@@ -146,25 +156,25 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
         expect(treeFact(fixture.repositoryDir)).toBe(before);
       }
     });
-  });
 
-  it('rejects a missing scratchDir and every scratchDir inside the source repository', async () => {
-    await withFixture(3, async fixture => {
+    it('rejects a missing scratchDir and every scratchDir inside the source repository', async () => {
       const insideScratch = path.join(fixture.repositoryDir, 'scratch-inside');
       fsSync.mkdirSync(insideScratch);
-      for (const scratchDir of [
-        path.join(fixture.root, 'missing-scratch'),
-        insideScratch,
-      ]) {
-        const before = treeFact(fixture.repositoryDir);
-        await expect(fixture.openArchive({ scratchDir })).rejects.toMatchObject({ kind: 'invalid_argument' });
-        expect(treeFact(fixture.repositoryDir)).toBe(before);
+      try {
+        for (const scratchDir of [
+          path.join(fixture.root, 'missing-scratch'),
+          insideScratch,
+        ]) {
+          const before = treeFact(fixture.repositoryDir);
+          await expect(fixture.openArchive({ scratchDir })).rejects.toMatchObject({ kind: 'invalid_argument' });
+          expect(treeFact(fixture.repositoryDir)).toBe(before);
+        }
+      } finally {
+        fsSync.rmSync(insideScratch, { recursive: true, force: true });
       }
     });
-  });
 
-  it('exposes no write method in the runtime facade', async () => {
-    await withFixture(3, async fixture => {
+    it('exposes no write method in the runtime facade', async () => {
       const archive = await fixture.openArchive();
       for (const method of ['begin', 'save', 'publish', 'publishRoot']) {
         expect(archive).not.toHaveProperty(method);

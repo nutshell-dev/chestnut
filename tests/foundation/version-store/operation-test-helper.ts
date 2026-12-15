@@ -4,12 +4,13 @@ import { execFileSync } from 'child_process';
 import { createHash } from 'crypto';
 import * as fsSync from 'fs';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { exec as realExec, ProcessExecError } from '../../../src/foundation/process-exec/index.js';
 import { GitOperationJournal } from '../../../src/foundation/version-store/operation-journal.js';
 import { scanLegacyOperationRecords } from '../../../src/foundation/version-store/legacy-records.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { wrapNoFsyncGitExec } from '../../utils/no-fsync-git-exec.js';
 import type {
   OperationHead,
   OperationRecord,
@@ -103,9 +104,9 @@ export function makeOperationJournal(repositoryDir: string): GitOperationJournal
   return new GitOperationJournal({
     repositoryDir,
     realGitDir: fsSync.realpathSync(path.join(repositoryDir, '.git')),
-    fs: new NodeFileSystem({ baseDir: repositoryDir }),
+    fs: createNoFsyncFileSystem(repositoryDir),
     audit: makeAudit().audit,
-    execute: realExec,
+    execute: wrapNoFsyncGitExec(realExec),
   });
 }
 
@@ -249,8 +250,8 @@ export async function importOneLegacyFact(repositoryDir: string): Promise<void> 
   const facts = await scanLegacyOperationRecords({
     repositoryDir,
     realGitDir: fsSync.realpathSync(path.join(repositoryDir, '.git')),
-    fs: new NodeFileSystem({ baseDir: repositoryDir }),
-    execute: realExec,
+    fs: createNoFsyncFileSystem(repositoryDir),
+    execute: wrapNoFsyncGitExec(realExec),
     diagnostics: { kind: 'readonly' },
   });
   expectValidLegacyFacts(facts.evidence);

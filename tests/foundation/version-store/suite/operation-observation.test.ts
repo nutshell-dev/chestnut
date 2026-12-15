@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createHash } from 'node:crypto';
 import * as processExec from '../../../../src/foundation/process-exec/index.js';
 import type { PublishInput } from '../../../../src/foundation/version-store/index.js';
@@ -13,20 +13,6 @@ import { git } from './helpers/git-trace.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
-
-/** Keep retained fault helpers on the real exec while the public factory is spied. */
-async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
-  const unwound: typeof REAL_EXEC = async (file, args, options) => {
-    const spy = vi.mocked(processExec.exec);
-    spy.mockImplementation(REAL_EXEC);
-    try {
-      return await execute(file, args, options);
-    } finally {
-      spy.mockImplementation(unwound);
-    }
-  };
-  return fixture.reopen({ exec: unwound });
-}
 
 describe('A4 OPERATION-OBSERVATION', () => {
   let fixture: RepositoryFixture;
@@ -77,7 +63,7 @@ describe('A4 OPERATION-OBSERVATION', () => {
       if (match) faultHits++;
       return match;
     });
-    const interrupted = await reopenWithExec(fixture, exec);
+    const interrupted = await fixture.reopen({ exec });
     const workspace = await interrupted.begin({
       operationId: 'observe-original-begin', base: fixture.published,
     });
@@ -139,7 +125,7 @@ describe('A4 OPERATION-OBSERVATION', () => {
     const injected = injectGitFault(
       args => args.includes('rev-parse') && args.includes(operationRef), { cause },
     );
-    const unreadable = await reopenWithExec(fixture, injected.execute);
+    const unreadable = await fixture.reopen({ exec: injected.execute });
 
     const error = await unreadable.inspectOperation(operationId).catch((caught: unknown) => caught);
 

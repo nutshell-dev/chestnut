@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { OperationRecord } from '../../../../src/foundation/version-store/operation-records.js';
@@ -64,12 +65,25 @@ function isCompletedRecordUpdate(
     record.data.status === 'completed';
 }
 
-function advancePublished(repositoryDir: string, message: string): string {
+function advancePublishedMany(repositoryDir: string, count: number, labelPrefix: string): void {
   const head = publishedRef(repositoryDir);
-  const tree = git(repositoryDir, 'rev-parse', `${head}^{tree}`);
-  const commit = git(repositoryDir, 'commit-tree', tree, '-p', head, '-m', message);
-  git(repositoryDir, 'update-ref', 'refs/version/published', commit, head);
-  return commit;
+  const lines: string[] = [];
+  for (let index = 0; index < count; index++) {
+    const msg = `${labelPrefix} ${index}`;
+    lines.push(
+      'commit refs/version/published',
+      `mark :${index + 1}`,
+      `committer Chestnut <chestnut@local> ${1_700_000_000 + index} +0000`,
+      `data ${Buffer.byteLength(msg)}`,
+      msg,
+      `from ${index === 0 ? head : `:${index}`}`,
+    );
+  }
+  execFileSync('git', ['-c', 'core.fsync=none', 'fast-import', '--quiet'], {
+    cwd: repositoryDir,
+    env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1', LC_ALL: 'C' },
+    input: `${lines.join('\n')}\n`,
+  });
 }
 
 describe('Phase2333 A4 OPERATION-JOURNAL', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
@@ -147,7 +161,7 @@ describe('Phase2333 A4 OPERATION-JOURNAL', { timeout: VERSION_SUITE_LONG_RUNNER_
     expect(stalled.record.kind === 'publish' && stalled.record.data).toMatchObject({
       status: 'prepared', attempts: [{ commit: applied, base }], metadata: input.metadata,
     });
-    for (let index = 0; index < 35; index++) advancePublished(repositoryDir, `padding ${index}`);
+    advancePublishedMany(repositoryDir, 35, 'padding');
     expect(Number(git(repositoryDir, 'rev-list', '--count',
       `${applied}..refs/version/published`))).toBeGreaterThan(32);
 
