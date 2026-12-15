@@ -840,20 +840,30 @@ export class RetrospectiveStore {
     const hasRetired = await this.fs.exists(retiredPath);
 
     if (hasDispatching && hasRetired) {
-      throw new Error(`Archived retrospective orphan for ${contractId} exists in both dispatching and retired`);
+      // dispatching -> retired 是单向原子 move。若两次 exists 之间并发方已完成
+      // move，复查源路径已消失则按已提交事实收敛；真实双态仍 fail-closed。
+      if (await this.fs.exists(dispatchingPath)) {
+        throw new Error(`Archived retrospective orphan for ${contractId} exists in both dispatching and retired`);
+      }
+      return this._confirmAlreadyRetired(contractId, outcomePath);
     }
     if (!hasDispatching) {
       if (!hasRetired) {
         throw new Error(`Cannot retire archived retrospective orphan: no dispatching row for ${contractId}`);
       }
-      const committed = await this.readOrphanOutcome(contractId);
-      if (!committed || committed.outcome !== 'retired_archived') {
-        throw new Error(`Retired retrospective orphan for ${contractId} has no committed outcome`);
-      }
-      return { kind: 'already_retired', outcomePath };
+      return this._confirmAlreadyRetired(contractId, outcomePath);
     }
 
-    const dispatchingBytes = await this.fs.read(dispatchingPath);
+    let dispatchingBytes: string;
+    try {
+      dispatchingBytes = await this.fs.read(dispatchingPath);
+    } catch (err) {
+      // exists -> read 窗口内并发方已完成 dispatching -> retired。
+      if (isFileNotFound(err) && await this._existsAfterFailure(retiredPath, err)) {
+        return this._confirmAlreadyRetired(contractId, outcomePath);
+      }
+      throw err;
+    }
     const dispatchingSha256 = sha256Hex(dispatchingBytes);
     const candidate: ArchivedOrphanOutcome = {
       schema_version: 1,
@@ -878,7 +888,9 @@ export class RetrospectiveStore {
       await this.fs.writeExclusive(outcomePath, JSON.stringify(candidate, null, 2));
     } catch (err) {
       if (!isAlreadyExists(err)) throw err;
-      const existing = await this.readOrphanOutcome(contractId);
+      // writeExclusive 的 O_EXCL 路径发布早于 writeFile/sync；loser 必须有界
+      // 退让重读，避免把 winner 的在途空文件误判为永久损坏。
+      const existing = await this._readOrphanOutcomeStable(contractId);
       if (!existing) {
         throw new Error(`Archived retrospective orphan outcome for ${contractId} is not readable after EEXIST`);
       }
@@ -907,6 +919,56 @@ export class RetrospectiveStore {
     return { kind: 'retired_archived', outcomePath };
   }
 
+  private async _confirmAlreadyRetired(
+    contractId: ContractId,
+    outcomePath: string,
+  ): Promise<{ kind: 'already_retired'; outcomePath: string }> {
+    const committed = await this._readOrphanOutcomeStable(contractId);
+    if (!committed || committed.outcome !== 'retired_archived') {
+      throw new Error(`Retired retrospective orphan for ${contractId} has no committed outcome`);
+    }
+    return { kind: 'already_retired', outcomePath };
+  }
+
+  /**
+   * 对称 _readRow：writeExclusive 先发布路径再落笔，EEXIST loser 可能读到
+   * 在途空文件或截断 JSON。仅 JSON.parse 失败在有限预算内退让；文件缺失、
+   * I/O 异常及已解析内容的 schema/hash 错误均不退让。超预算仍不可解析则
+   * 按崩溃半写/真损坏 fail-closed。
+   */
+  private async _readOrphanOutcomeStable(contractId: ContractId): Promise<ArchivedOrphanOutcome | null> {
+    const path = `${ORPHAN_OUTCOMES_DIR}/${contractId}.json`;
+    let parsed: unknown = null;
+    let lastParseErr: unknown = null;
+    let parseOk = false;
+
+    for (let attempt = 0; attempt < ROW_STABLE_READ_ATTEMPTS; attempt++) {
+      let raw: string;
+      try {
+        raw = await this.fs.read(path);
+      } catch (err) {
+        if (isFileNotFound(err)) return null;
+        throw err;
+      }
+      try {
+        parsed = JSON.parse(raw);
+        parseOk = true;
+        break;
+      } catch (err) {
+        // silent: 仅在循环外超预算后统一抛 corrupt；半写窗口内需保留最后一次解析错误。
+        lastParseErr = err;
+        if (attempt + 1 < ROW_STABLE_READ_ATTEMPTS) {
+          await new Promise<void>((resolve) => { setTimeout(resolve, ROW_STABLE_READ_DELAY_MS); });
+        }
+      }
+    }
+
+    if (!parseOk) {
+      throw new Error(`Archived retrospective orphan outcome for ${contractId} is corrupt: ${formatErr(lastParseErr)}`);
+    }
+    return this._validateOrphanOutcome(contractId, parsed);
+  }
+
   async readOrphanOutcome(contractId: ContractId): Promise<ArchivedOrphanOutcome | null> {
     const path = `${ORPHAN_OUTCOMES_DIR}/${contractId}.json`;
     let raw: string;
@@ -923,6 +985,10 @@ export class RetrospectiveStore {
     } catch (err) {
       throw new Error(`Archived retrospective orphan outcome for ${contractId} is corrupt: ${formatErr(err)}`);
     }
+    return this._validateOrphanOutcome(contractId, parsed);
+  }
+
+  private _validateOrphanOutcome(contractId: ContractId, parsed: unknown): ArchivedOrphanOutcome {
     if (parsed === null || typeof parsed !== 'object') {
       throw new Error(`Archived retrospective orphan outcome for ${contractId} is not an object`);
     }
