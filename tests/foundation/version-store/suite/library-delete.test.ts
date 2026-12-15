@@ -4,7 +4,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { AuditLog } from '../../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../../src/foundation/fs/index.js';
 import {
-  createVersionStore,
   deleteVersionStoreLibrary,
   inspectVersionRepository,
   VersionStoreError,
@@ -14,7 +13,9 @@ import {
 import { makeAudit } from '../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../utils/temp.js';
 import {
+  cloneEmptyTemplateRepository,
   libraryAt,
+  openRepository,
   treeFact,
   type LibraryAddress,
 } from './helpers/repository-fixture.js';
@@ -33,14 +34,15 @@ async function address(prefix: string, id = 'library'): Promise<LibraryAddress> 
   return libraryAt(ownerRoot, id);
 }
 
-function open(address: LibraryAddress, audit = makeAudit().audit): Promise<VersionStore> {
-  return createVersionStore({
-    ownerRoot: address.ownerRoot,
-    libraryId: address.libraryId,
-    fsFactory: address.fsFactory,
-    audit,
-    openMode: 'create-if-absent',
-  });
+async function open(address: LibraryAddress, audit = makeAudit().audit): Promise<VersionStore> {
+  await cloneEmptyTemplateRepository(address.repositoryDir);
+  const { store } = await openRepository({
+    ...address,
+    root: address.ownerRoot,
+    fs: address.fsFactory(address.repositoryDir),
+    cleanup: async () => {},
+  }, { audit, openMode: 'existing' });
+  return store;
 }
 
 function inspect(address: LibraryAddress) {

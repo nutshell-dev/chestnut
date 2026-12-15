@@ -10,7 +10,7 @@ import type {
 import { createBarrier } from './helpers/barrier.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import { decodeRefCommands, injectGitFault } from './helpers/fault-injection.js';
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 import {
   createRepositoryFixture,
   publishedRef,
@@ -172,7 +172,7 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
         expect(loser.kind === 'conflict' && loser.current).not.toBe(revision);
         expect(git(f.repositoryDir, 'show', `${current}:${FILE}`)).toBe('winner');
 
-        git(f.repositoryDir, 'gc', '--prune=now');
+        gitNoFsync(f.repositoryDir, 'gc', '--prune=now');
         expect(git(f.repositoryDir, 'show', `${candidateB}:${FILE}`)).toBe('loser');
         expect(await storeB.publish(requestB)).toEqual(loser);
         expect(await f.store.readPublished()).toBe(current);
@@ -355,7 +355,7 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
       expect(() => git(f.repositoryDir, 'show', `${seeded.version}:skills/other/SKILL.md`))
         .toThrow();
 
-      git(f.repositoryDir, 'gc', '--prune=now');
+      gitNoFsync(f.repositoryDir, 'gc', '--prune=now');
       expect(git(f.repositoryDir, 'show', `${candidate}:${FILE}`)).toBe('v2');
       expect(git(f.repositoryDir, 'show', `${candidate}:skills/other/SKILL.md`)).toBe('outside');
     });

@@ -9,6 +9,30 @@ export function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, { cwd, env: GIT_ENV, encoding: 'utf8' }).trim();
 }
 
+/** 仅限非耐久测试夹具侧使用：关闭 Git 物理刷盘以加速造数与清理。 */
+export function gitNoFsync(cwd: string, ...args: string[]): string {
+  return execFileSync('git', ['-c', 'core.fsync=none', ...args], {
+    cwd,
+    env: GIT_ENV,
+    encoding: 'utf8',
+  }).trim();
+}
+
+/** 批量删除指定前缀下的全部 refs（单次 update-ref --stdin 替代 N 次串行 spawn）。 */
+export function deleteRefsBatch(cwd: string, prefix: string): void {
+  const refs = git(cwd, 'for-each-ref', '--format=%(refname)', prefix)
+    .split('\n')
+    .filter(Boolean);
+  if (refs.length === 0) return;
+  const input = `${refs.map(ref => `delete ${ref}`).join('\n')}\n`;
+  execFileSync('git', ['-c', 'core.fsync=none', 'update-ref', '--stdin'], {
+    cwd,
+    env: GIT_ENV,
+    input,
+    encoding: 'utf8',
+  });
+}
+
 export interface GitCall {
   args: readonly string[];
   stdout?: string;

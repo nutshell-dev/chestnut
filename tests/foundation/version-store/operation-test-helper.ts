@@ -187,12 +187,19 @@ export function convertOperationsToLegacyFixture(
   repositoryDir: string,
   options: LegacyConversionOptions = {},
 ): void {
-  const refs = versionGit(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/operations/')
-    .split('\n').filter(Boolean);
-  const records = refs.map(ref => {
-    const revision = versionGit(repositoryDir, 'rev-parse', ref);
-    return JSON.parse(versionGit(repositoryDir, 'cat-file', 'blob', `${revision}:record.json`)) as OperationRecord;
+  const refs = versionGit(
+    repositoryDir,
+    'for-each-ref',
+    '--format=%(refname) %(objectname)',
+    'refs/version/operations/',
+  ).split('\n').filter(Boolean).map(line => {
+    const [ref, revision] = line.split(' ');
+    if (ref === undefined || revision === undefined) throw new Error('Invalid operation ref fixture');
+    return { ref, revision };
   });
+  const records = refs.map(({ revision }) =>
+    JSON.parse(versionGit(repositoryDir, 'cat-file', 'blob', `${revision}:record.json`)) as OperationRecord);
+  const refCommands: string[] = [];
   for (const record of records) {
     if (record.kind === 'begin') {
       if (record.state !== 'ready') continue;
@@ -212,8 +219,9 @@ export function convertOperationsToLegacyFixture(
         ...data, ...(options.saveWithoutStatus ? { status: undefined } : {}),
       });
       if (data.candidate !== undefined) {
-        versionGit(repositoryDir, 'update-ref',
-          `refs/version/attempts/save-${data.workspaceId}-${oldHash.slice(0, 16)}`, data.candidate);
+        refCommands.push(
+          `update refs/version/attempts/save-${data.workspaceId}-${oldHash.slice(0, 16)} ${data.candidate}`,
+        );
       }
       continue;
     }
@@ -229,14 +237,21 @@ export function convertOperationsToLegacyFixture(
     const oldHash = createHash('sha256').update(`publish:${data.operationId}`).digest('hex');
     writeJson(path.join(repositoryDir, '.git', 'version-store', 'publishes', `${oldHash}.json`), data);
     data.attempts.forEach((attempt, index) => {
-      versionGit(repositoryDir, 'update-ref',
-        `refs/version/attempts/publish-${oldHash.slice(0, 16)}-${index}`, attempt.commit);
+      refCommands.push(`update refs/version/attempts/publish-${oldHash.slice(0, 16)}-${index} ${attempt.commit}`);
     });
   }
-  for (const ref of refs) versionGit(repositoryDir, 'update-ref', '-d', ref);
+  for (const { ref } of refs) refCommands.push(`delete ${ref}`);
   const locators = versionGit(repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/workspace-records/')
     .split('\n').filter(Boolean);
-  for (const ref of locators) versionGit(repositoryDir, 'update-ref', '-d', ref);
+  for (const ref of locators) refCommands.push(`delete ${ref}`);
+  if (refCommands.length > 0) {
+    execFileSync('git', ['-c', 'core.fsync=none', 'update-ref', '--stdin'], {
+      cwd: repositoryDir,
+      env: GIT_ENV,
+      input: `${refCommands.join('\n')}\n`,
+      encoding: 'utf8',
+    });
+  }
   const descriptorPath = path.join(repositoryDir, '.version-store-repository.json');
   const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
   descriptor.state = 'ready';

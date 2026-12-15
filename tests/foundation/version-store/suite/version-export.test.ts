@@ -27,7 +27,7 @@ function checkoutInterruptionExec(cause: Error): { execute: typeof REAL_EXEC; fa
   }) as typeof REAL_EXEC;
   return { execute, faultHit: () => hits === 1 };
 }
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 import { makeAudit } from '../../../helpers/audit.js';
 
 describe('VERSION-EXPORT', () => {
@@ -126,10 +126,10 @@ describe('VERSION-EXPORT', () => {
     const edit = await beginEdit(fixture.store, fixture.published, 'export-gitlink', root => {
       writeFiles(root, { [`${prefix}/SKILL.md`]: 'content\n' });
       const linked = path.join(root, prefix, 'linked');
-      git(root, 'init', '-q', `${prefix}/linked`);
-      git(linked, 'config', 'user.name', 'export fixture');
-      git(linked, 'config', 'user.email', 'export@example.invalid');
-      git(linked, 'commit', '--allow-empty', '-qm', 'nested gitlink');
+      gitNoFsync(root, 'init', '-q', `${prefix}/linked`);
+      gitNoFsync(linked, 'config', 'user.name', 'export fixture');
+      gitNoFsync(linked, 'config', 'user.email', 'export@example.invalid');
+      gitNoFsync(linked, 'commit', '--allow-empty', '-qm', 'nested gitlink');
     });
     expect(git(fixture.repositoryDir, 'ls-tree', edit.candidate, '--', `${prefix}/linked`))
       .toContain('160000 commit');

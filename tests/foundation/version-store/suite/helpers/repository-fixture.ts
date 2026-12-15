@@ -142,6 +142,16 @@ async function getEmptyTemplateRepositoryDir(): Promise<string> {
   return emptyTemplatePromise;
 }
 
+export async function cloneEmptyTemplateRepository(repositoryDir: string): Promise<void> {
+  const templateRepoDir = await getEmptyTemplateRepositoryDir();
+  fsSync.mkdirSync(repositoryDir, { recursive: true });
+  fsSync.cpSync(templateRepoDir, repositoryDir, { recursive: true, force: true });
+  const descriptorPath = path.join(repositoryDir, '.version-store-repository.json');
+  const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
+  descriptor.repositoryId = randomUUID();
+  fsSync.writeFileSync(descriptorPath, JSON.stringify(descriptor, null, 2));
+}
+
 export async function createRepositoryFixture(options: {
   prefix?: string;
   exec?: typeof processExec.exec;
@@ -150,12 +160,7 @@ export async function createRepositoryFixture(options: {
   const layout = await createRepositoryLayout(options.prefix, { durability: options.durability });
   let opened: Awaited<ReturnType<typeof openRepository>>;
   if (layout.durability !== 'real' && options.exec === undefined) {
-    const templateRepoDir = await getEmptyTemplateRepositoryDir();
-    fsSync.cpSync(templateRepoDir, layout.repositoryDir, { recursive: true, force: true });
-    const descriptorPath = path.join(layout.repositoryDir, '.version-store-repository.json');
-    const descriptor = JSON.parse(fsSync.readFileSync(descriptorPath, 'utf8')) as Record<string, unknown>;
-    descriptor.repositoryId = randomUUID();
-    fsSync.writeFileSync(descriptorPath, JSON.stringify(descriptor, null, 2));
+    await cloneEmptyTemplateRepository(layout.repositoryDir);
     opened = await openRepository(layout, { openMode: 'existing' });
   } else {
     opened = await openRepository(layout, {
