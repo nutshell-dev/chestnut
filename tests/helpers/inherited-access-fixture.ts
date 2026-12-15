@@ -267,6 +267,13 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+export interface InheritedAccessFixtureOptions {
+  motion?: boolean;
+  ordinary?: boolean;
+  memory?: boolean;
+  lifecycle?: 'per-test' | 'suite';
+}
+
 export class InheritedAccessFixture {
   readonly workspace: string;
   readonly chestnutRoot: string;
@@ -280,26 +287,28 @@ export class InheritedAccessFixture {
   private readonly disposeFailures: unknown[] = [];
   private retentionScope?: RetentionScope;
 
-  private constructor(workspace: string) {
+  private constructor(workspace: string, lifecycle: 'per-test' | 'suite' = 'per-test') {
     this.workspace = workspace;
     this.chestnutRoot = path.join(workspace, '.chestnut');
     this.evidenceDir = path.join(workspace, '.phase2286-evidence');
     mkdirSync(this.evidenceDir, { recursive: true });
-    onTestFailed(() => {
-      this.failurePreserve = true;
-    });
-    // afterEach normally calls dispose() before Vitest marks the test result.
-    // Defer the success/failure decision until onTestFinished, where the actual
-    // test state is known; otherwise a failed retained case would be archived as
-    // a success before the failure is visible.
-    onTestFinished(async context => {
-      await this.finalizeEvidence(context.task.result?.state === 'fail');
-    });
+    if (lifecycle === 'per-test') {
+      onTestFailed(() => {
+        this.failurePreserve = true;
+      });
+      // afterEach normally calls dispose() before Vitest marks the test result.
+      // Defer the success/failure decision until onTestFinished, where the actual
+      // test state is known; otherwise a failed retained case would be archived as
+      // a success before the failure is visible.
+      onTestFinished(async context => {
+        await this.finalizeEvidence(context.task.result?.state === 'fail');
+      });
+    }
   }
 
-  static async create(options: { motion?: boolean; ordinary?: boolean; memory?: boolean } = {}): Promise<InheritedAccessFixture> {
+  static async create(options: InheritedAccessFixtureOptions = {}): Promise<InheritedAccessFixture> {
     const workspace = await createTrackedTempDir('phase2284-inherited-access-');
-    const fixture = new InheritedAccessFixture(workspace);
+    const fixture = new InheritedAccessFixture(workspace, options.lifecycle ?? 'per-test');
     try {
       await fixture.initialize(options);
       return fixture;
@@ -314,7 +323,7 @@ export class InheritedAccessFixture {
     }
   }
 
-  private async initialize(options: { motion?: boolean; ordinary?: boolean; memory?: boolean }): Promise<void> {
+  private async initialize(options: InheritedAccessFixtureOptions): Promise<void> {
     vi.stubEnv('CHESTNUT_ROOT', this.workspace);
     vi.stubEnv('NODE_ENV', 'test');
     vi.stubEnv('CHESTNUT_PHASE2284_FIXED_API_KEY', 'offline-fixed-key');
@@ -545,6 +554,21 @@ export class InheritedAccessFixture {
     this.evidence.push({ args, command: [process.execPath, CLI_ENTRY, ...args], exit: result.status, stdoutPath, stderrPath });
     writeFileSync(path.join(this.evidenceDir, 'cases.json'), JSON.stringify(this.evidence, null, 2));
     return result;
+  }
+
+  markFailed(): void {
+    this.failurePreserve = true;
+  }
+
+  async disposeAndFinalize(failed = false): Promise<void> {
+    let disposeError: unknown;
+    try {
+      await this.dispose();
+    } catch (error) {
+      disposeError = error;
+    }
+    await this.finalizeEvidence(failed || this.failurePreserve || disposeError !== undefined);
+    if (disposeError !== undefined) throw disposeError;
   }
 
   async dispose(): Promise<void> {
