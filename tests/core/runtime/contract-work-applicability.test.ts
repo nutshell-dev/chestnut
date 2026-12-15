@@ -59,6 +59,8 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
   let fsImpl: FileSystem;
   let audit: ReturnType<typeof createMockAudit>;
   let factQuery: ReturnType<typeof vi.fn<(contractId: string) => Promise<ContractTerminalFact>>>;
+  let msgBaseMs = 0;
+  let msgSeq = 0;
 
   beforeEach(async () => {
     rootDir = await createTempDir();
@@ -71,6 +73,8 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
     audit = createMockAudit();
     factQuery = vi.fn<(contractId: string) => Promise<ContractTerminalFact>>()
       .mockResolvedValue({ kind: 'unconfirmed' });
+    msgBaseMs = Date.now();
+    msgSeq = 0;
   });
 
   afterEach(async () => {
@@ -106,6 +110,7 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
     from?: string;
     contractId?: string;
     content?: string;
+    timestamp?: string;
   }): Promise<void> {
     await writeInboxAsync(fsImpl, rootDir, {
       id: opts.id,
@@ -114,7 +119,8 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
       to: '',
       priority: 'normal',
       content: opts.content ?? `work ${opts.id}`,
-      timestamp: new Date().toISOString(),
+      // 稳定单调时间戳：消除免刷盘下同毫秒写入退化为随机 UUID 排序
+      timestamp: opts.timestamp ?? new Date(msgBaseMs + (msgSeq++) * 1_000).toISOString(),
       ...(opts.contractId !== undefined
         ? { metadata: { contract_id: opts.contractId } }
         : {}),
