@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, promises as fsp } from 'node:fs';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -164,6 +164,83 @@ describe('EvolutionSystem archived orphan recovery (Phase 2185)', () => {
     expect(results.every(result => result.failed === 0)).toBe(true);
     expect(f.schedulePrepared).not.toHaveBeenCalled();
     expect(f.audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
+    expect(await f.motionFs.list(RETIRED_DIR, { includeDirs: false })).toHaveLength(1);
+    expect(await f.motionFs.list(ORPHAN_OUTCOMES_DIR, { includeDirs: false })).toHaveLength(1);
+  });
+
+  it('concurrent boot recovery tolerates the outcome writeExclusive half-write barrier', async () => {
+    const f = fixture!;
+    const clawFs = new NodeFileSystem({ baseDir: f.clawDir });
+    await clawFs.ensureDir('contract/archive/completed/onboarding');
+    const motionBaseDir = path.join(f.baseDir, 'motion');
+    const outcomePath = `${ORPHAN_OUTCOMES_DIR}/onboarding.json`;
+    let release!: () => void;
+    let opened!: () => void;
+    let loserSawPartial!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const pathPublished = new Promise<void>((resolve) => { opened = resolve; });
+    const partialSeen = new Promise<void>((resolve) => { loserSawPartial = resolve; });
+
+    class HeldOutcomeFs extends NodeFileSystem {
+      private armed = true;
+      partialReads = 0;
+      override async writeExclusive(p: string, content: string): Promise<void> {
+        if (this.armed && p === outcomePath) {
+          this.armed = false;
+          const fd = await fsp.open(path.join(motionBaseDir, p), 'wx');
+          opened();
+          await held;
+          try {
+            await fd.writeFile(content);
+            await fd.sync();
+          } finally {
+            await fd.close();
+          }
+          return;
+        }
+        return super.writeExclusive(p, content);
+      }
+      override async read(p: string): Promise<string> {
+        const out = await super.read(p);
+        if (!this.armed && p === outcomePath && out === '') {
+          this.partialReads += 1;
+          loserSawPartial();
+        }
+        return out;
+      }
+    }
+
+    const heldFs = new HeldOutcomeFs({ baseDir: motionBaseDir });
+    const recoveryCtx: MotionReviewContext = { ...f.ctx, motionFs: heldFs };
+    const makeRecoveringSystem = () => new EvolutionSystem({
+      fs: heldFs,
+      audit: f.audit.audit,
+      taskSystem: { schedulePrepared: f.schedulePrepared } as any,
+      prepareSubagentInput: prepareRetroInputForTest,
+      contractManager: {} as any,
+      motionReviewContext: recoveryCtx,
+      skillVersions: { formatPublishedForContext: () => 'No skills loaded' } as any,
+    });
+    const firstSystem = makeRecoveringSystem();
+    const secondSystem = makeRecoveringSystem();
+    const BARRIER_RELEASE_FALLBACK_MS = 5_000;
+
+    const first = firstSystem.recoverRetrospectives(recoveryCtx);
+    await pathPublished;
+    const second = secondSystem.recoverRetrospectives(recoveryCtx);
+    await Promise.race([
+      partialSeen,
+      new Promise<void>((resolve) => { setTimeout(resolve, BARRIER_RELEASE_FALLBACK_MS); }),
+    ]);
+    release();
+
+    const results = await Promise.all([first, second]);
+    expect(heldFs.partialReads).toBeGreaterThanOrEqual(1);
+    expect(results.every(result => result.failed === 0)).toBe(true);
+    expect(results.reduce((sum, result) => sum + result.retired, 0)).toBe(1);
+    expect(f.schedulePrepared).not.toHaveBeenCalled();
+    expect(f.audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
+    expect(f.audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_RECOVERY_FAILED)).toEqual([]);
     expect(await f.motionFs.list(RETIRED_DIR, { includeDirs: false })).toHaveLength(1);
     expect(await f.motionFs.list(ORPHAN_OUTCOMES_DIR, { includeDirs: false })).toHaveLength(1);
   });

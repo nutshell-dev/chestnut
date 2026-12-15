@@ -1391,4 +1391,166 @@ describe('RetrospectiveStore archived orphan outcomes (Phase 2185)', () => {
     expect(await fs.list(ORPHAN_OUTCOMES_DIR, { includeDirs: false })).toHaveLength(1);
     expect(audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
   });
+
+  it('converges when an EEXIST loser reads the winner outcome during its half-write window', async () => {
+    const { item } = await makeDispatchingItem();
+    const outcomePath = `${ORPHAN_OUTCOMES_DIR}/onboarding.json`;
+    let release!: () => void;
+    let opened!: () => void;
+    let loserSawPartial!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const pathPublished = new Promise<void>((resolve) => { opened = resolve; });
+    const partialSeen = new Promise<void>((resolve) => { loserSawPartial = resolve; });
+
+    // O_EXCL 已创建空 outcome，但 winner 的 writeFile/sync 被确定性暂停。
+    class HeldOutcomeFs extends NodeFileSystem {
+      private armed = true;
+      partialReads = 0;
+      override async writeExclusive(p: string, content: string): Promise<void> {
+        if (this.armed && p === outcomePath) {
+          this.armed = false;
+          const fd = await fsp.open(path.join(baseDir, p), 'wx');
+          opened();
+          await held;
+          try {
+            await fd.writeFile(content);
+            await fd.sync();
+          } finally {
+            await fd.close();
+          }
+          return;
+        }
+        return super.writeExclusive(p, content);
+      }
+      override async read(p: string): Promise<string> {
+        const out = await super.read(p);
+        if (!this.armed && p === outcomePath && out === '') {
+          this.partialReads += 1;
+          loserSawPartial();
+        }
+        return out;
+      }
+    }
+
+    const heldFs = new HeldOutcomeFs({ baseDir });
+    const winnerStore = new RetrospectiveStore({ fs: heldFs, audit: audit.audit });
+    const loserStore = new RetrospectiveStore({ fs: heldFs, audit: audit.audit });
+    const BARRIER_RELEASE_FALLBACK_MS = 5_000;
+
+    const winner = winnerStore.retireArchivedOrphan(item, evidence);
+    await pathPublished;
+    const loser = loserStore.retireArchivedOrphan(item, evidence);
+    await Promise.race([
+      partialSeen,
+      new Promise<void>((resolve) => { setTimeout(resolve, BARRIER_RELEASE_FALLBACK_MS); }),
+    ]);
+    release();
+
+    const results = await Promise.all([winner, loser]);
+    expect(heldFs.partialReads).toBeGreaterThanOrEqual(1);
+    expect(results.map(r => r.kind).sort()).toEqual(['already_retired', 'retired_archived']);
+    expect(audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
+    expect(await fs.list(RETIRED_DIR, { includeDirs: false })).toHaveLength(1);
+    expect(await fs.list(ORPHAN_OUTCOMES_DIR, { includeDirs: false })).toHaveLength(1);
+  });
+
+  it('converges when the winner moves dispatching to retired between the two exists checks', async () => {
+    const { item } = await makeDispatchingItem();
+    const dispatchingPath = `${DISPATCHING_DIR}/onboarding.json`;
+    const concurrentWinner = new RetrospectiveStore({ fs, audit: audit.audit });
+
+    class MoveBetweenExistsFs extends NodeFileSystem {
+      private armed = true;
+      override async exists(p: string): Promise<boolean> {
+        if (this.armed && p === dispatchingPath) {
+          const existed = await super.exists(p);
+          if (existed) {
+            this.armed = false;
+            // 源状态已观察为 true，但在结果返回前由并发 winner 完成提交和 move。
+            await concurrentWinner.retireArchivedOrphan(item, evidence);
+          }
+          return existed;
+        }
+        return super.exists(p);
+      }
+    }
+
+    const raceStore = new RetrospectiveStore({ fs: new MoveBetweenExistsFs({ baseDir }), audit: audit.audit });
+    const result = await raceStore.retireArchivedOrphan(item, evidence);
+
+    expect(result.kind).toBe('already_retired');
+    expect(await fs.exists(dispatchingPath)).toBe(false);
+    expect(await fs.exists(`${RETIRED_DIR}/onboarding.json`)).toBe(true);
+    expect(audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
+  });
+
+  it('converges when the winner moves dispatching to retired immediately before the dispatching read', async () => {
+    const { item } = await makeDispatchingItem();
+    const dispatchingPath = `${DISPATCHING_DIR}/onboarding.json`;
+    const concurrentWinner = new RetrospectiveStore({ fs, audit: audit.audit });
+
+    class MoveBeforeReadFs extends NodeFileSystem {
+      private armed = true;
+      override async read(p: string): Promise<string> {
+        if (this.armed && p === dispatchingPath) {
+          this.armed = false;
+          await concurrentWinner.retireArchivedOrphan(item, evidence);
+        }
+        return super.read(p);
+      }
+    }
+
+    const raceStore = new RetrospectiveStore({ fs: new MoveBeforeReadFs({ baseDir }), audit: audit.audit });
+    const result = await raceStore.retireArchivedOrphan(item, evidence);
+
+    expect(result.kind).toBe('already_retired');
+    expect(await fs.exists(dispatchingPath)).toBe(false);
+    expect(await fs.exists(`${RETIRED_DIR}/onboarding.json`)).toBe(true);
+    expect(audit.events.filter(e => e[0] === RETRO_AUDIT_EVENTS.RETRO_ORPHAN_ARCHIVED)).toHaveLength(1);
+  });
+
+  it('still fails closed when dispatching and retired genuinely coexist', async () => {
+    const { item } = await makeDispatchingItem();
+    const dispatchingPath = `${DISPATCHING_DIR}/onboarding.json`;
+    const retiredPath = `${RETIRED_DIR}/onboarding.json`;
+    await fs.ensureDir(RETIRED_DIR);
+    await fs.writeAtomic(retiredPath, await fs.read(dispatchingPath));
+
+    await expect(store.retireArchivedOrphan(item, evidence)).rejects.toThrow(/exists in both dispatching and retired/);
+    expect(await fs.exists(dispatchingPath)).toBe(true);
+    expect(await fs.exists(retiredPath)).toBe(true);
+  });
+
+  it('still fails closed when an existing outcome remains permanently corrupt', async () => {
+    const { item } = await makeDispatchingItem();
+    const outcomePath = `${ORPHAN_OUTCOMES_DIR}/onboarding.json`;
+    await fs.ensureDir(ORPHAN_OUTCOMES_DIR);
+    await fs.writeAtomic(outcomePath, 'not-json');
+
+    await expect(store.retireArchivedOrphan(item, evidence)).rejects.toThrow(/is corrupt/);
+    expect(await fs.read(outcomePath)).toBe('not-json');
+    expect(await fs.exists(`${DISPATCHING_DIR}/onboarding.json`)).toBe(true);
+    expect(await fs.exists(`${RETIRED_DIR}/onboarding.json`)).toBe(false);
+  });
+
+  it('still fails closed when dispatching vanishes without a retired row', async () => {
+    const { item } = await makeDispatchingItem();
+    const dispatchingPath = `${DISPATCHING_DIR}/onboarding.json`;
+
+    class DeleteBeforeReadFs extends NodeFileSystem {
+      private armed = true;
+      override async read(p: string): Promise<string> {
+        if (this.armed && p === dispatchingPath) {
+          this.armed = false;
+          await super.delete(p);
+        }
+        return super.read(p);
+      }
+    }
+
+    const raceStore = new RetrospectiveStore({ fs: new DeleteBeforeReadFs({ baseDir }), audit: audit.audit });
+    await expect(raceStore.retireArchivedOrphan(item, evidence)).rejects.toThrow(/File not found/);
+    expect(await fs.exists(dispatchingPath)).toBe(false);
+    expect(await fs.exists(`${RETIRED_DIR}/onboarding.json`)).toBe(false);
+  });
 });
