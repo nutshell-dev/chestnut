@@ -41,6 +41,10 @@ const CONTROLLED_INPUT_GUARD_TIMEOUT_MS = 5_000;
 const CONTROLLED_GATE_TEST_TIMEOUT_MS = 20;
 const CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS = 20;
 const CONTROLLED_ANSWER_WATCHDOG_TEST_TIMEOUT_MS = 1_000;
+// Deliberately short budgets for cases whose sole expectation is hitting ready/close deadline expiry.
+// Ready expiry still spawns a real child that writes worker-identity.json before timing out, so keep 800ms headroom.
+const DELIBERATE_READY_TIMEOUT_MS = 800;
+const DELIBERATE_CLOSE_TIMEOUT_MS = 300;
 type IsolatedHost = {
   host: string;
   runRoot: string;
@@ -1239,6 +1243,7 @@ describe('config repair session process lifecycle', () => {
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'finite', lifetimeMs: 30_000,
+        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
         readReady: () => { throw readyFault; },
         spawnPty: (command, env, cwd) => {
           const options = { cwd, env, stdio: 'pipe' as const, detached: true };
@@ -1729,6 +1734,7 @@ describe('Phase 2237 Z04 HTTP lifecycle regressions', () => {
     let releaseClose: (() => void) | undefined;
     let released = false;
     const server = await startConfigRepairServer({
+      closeTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
       onListening: instance => {
         const address = instance.address();
         if (address === null || typeof address === 'string') throw new Error('server has no port');
@@ -1893,6 +1899,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'no-ready', lifetimeMs: 30_000,
+        readyTimeoutMs: DELIBERATE_READY_TIMEOUT_MS,
       }).catch(error => error);
       expect(failure).toBeInstanceOf(ConfigRepairSessionError);
       result = (failure as ConfigRepairSessionError).result;
@@ -2032,6 +2039,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'hold-wrapper', lifetimeMs: 30_000,
+        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
         spawnPty: (command, env, cwd) => {
           child = spawnControlledWrapper(command, env, cwd);
           return child;
@@ -2505,6 +2513,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'hold-wrapper', lifetimeMs: 30_000,
+        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
         spawnPty: (command, env, cwd) => {
           child = spawnControlledWrapper(command, env, cwd);
           return child;
@@ -2542,6 +2551,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
     try {
       const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
         mode: 'hold-wrapper', lifetimeMs: 30_000,
+        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
         onReady: () => { throw primary; },
         terminateTarget: async () => { throw workerFault; },
         terminateWrapper: async () => { throw wrapperFault; },
@@ -3021,7 +3031,7 @@ describe('Phase 2250 E late prompt gate ownership regressions', () => {
     try {
       const failure = await runConfigRepairSession(
         workspace, [], [], new AbortController().signal, false,
-        { mode: 'no-ready', lifetimeMs: 30_000 },
+        { mode: 'no-ready', lifetimeMs: 30_000, readyTimeoutMs: DELIBERATE_READY_TIMEOUT_MS },
       ).catch(error => error);
       expect(failure).toBeInstanceOf(ConfigRepairSessionError);
       result = (failure as ConfigRepairSessionError).result;
@@ -3455,6 +3465,7 @@ describe('Phase 2250 F final execution observation regressions', () => {
   it('2250 F06 retains wrapper close timeout even when final group observation is gone', async () => {
     await runObservedSession({
       mode: 'hold-wrapper',
+      wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
       spawnPty: spawnControlledWrapper,
       terminateWrapper: async target => indeterminateTermination(target, 'controlled_F06_close_timeout'),
       observeWrapper: target => {
