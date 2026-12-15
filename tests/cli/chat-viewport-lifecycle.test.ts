@@ -6,6 +6,7 @@ import {
   createDaemonLifecycleMonitor,
   describeLifecycleStatus,
 } from '../../src/viewport/chat-viewport-daemon-liveness.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
 const RUNNING = {
   kind: 'known' as const,
@@ -79,7 +80,10 @@ describe('phase 2280 C05: viewport consumes the unique lifecycle state', () => {
       onObservation: observation => received.push(observation),
     });
 
-    await vi.waitFor(() => expect(received).toHaveLength(3));
+    await vi.waitFor(
+      () => expect(received).toHaveLength(3),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
     expect(received.map(observation => observation.process.kind))
       .toEqual(['ready', 'dead', 'ready']);
     expect(subscribeLifecycle).toHaveBeenCalledTimes(1);

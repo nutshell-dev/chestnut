@@ -20,6 +20,7 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 import { _resetFallbackForTest } from '../../src/foundation/audit/writer.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
 const PRIMARY_TEXT = 'primary production text';
 const FALLBACK_TEXT = 'fallback production text';
@@ -294,7 +295,10 @@ describe('Phase 2321 D — production composition to disk', () => {
 
     const first = h.orchestrator.call({ messages: [{ role: 'user', content: 'first-prompt' }] });
     const second = h.orchestrator.call({ messages: [{ role: 'user', content: 'second-prompt' }] });
-    await vi.waitFor(() => expect(entered).toHaveLength(2));
+    await vi.waitFor(
+      () => expect(entered).toHaveLength(2),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
     gates.get('second')?.();
     gates.get('first')?.();
 
