@@ -74,6 +74,9 @@ afterEach(async () => {
 class ReceiverFaultFs extends NodeFileSystem {
   requestFileSyncFailures = 0;
   requestParentSyncFailures = 0;
+  /** 测试控制的故障门：为 true 时持续失败，测试显式放行。 */
+  holdRequestFileSync = false;
+  holdRequestParentSync = false;
   ackFileSyncFailures = 0;
   ackParentSyncFailures = 0;
   ackWriteFailures = 0;
@@ -86,12 +89,14 @@ class ReceiverFaultFs extends NodeFileSystem {
   override syncSync(recordPath: string): void {
     if (recordPath.includes('/stop-requests/') && recordPath.endsWith('.json')) {
       this.requestFileSyncs += 1;
+      if (this.holdRequestFileSync) throw new Error('injected request file sync failure (held)');
       if (this.requestFileSyncFailures > 0) {
         this.requestFileSyncFailures -= 1;
         throw new Error('injected request file sync failure');
       }
     } else if (recordPath.endsWith('/stop-requests')) {
       this.requestParentSyncs += 1;
+      if (this.holdRequestParentSync) throw new Error('injected request parent sync failure (held)');
       if (this.requestParentSyncFailures > 0) {
         this.requestParentSyncFailures -= 1;
         throw new Error('injected request parent sync failure');
@@ -378,8 +383,8 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
       const f = await fixture(`r3-${target}`, {
         fsFactory: root => {
           const fs = new ReceiverFaultFs({ baseDir: root });
-          if (target === 'file') fs.requestFileSyncFailures = 1;
-          else fs.requestParentSyncFailures = 1;
+          if (target === 'file') fs.holdRequestFileSync = true;
+          else fs.holdRequestParentSync = true;
           return fs;
         },
       });
@@ -390,8 +395,11 @@ describe('Phase 2302 Step C original-owner stop receiver', () => {
       expect(requested.kind, target).toBe('requested');
       await vi.waitFor(() => expect(target === 'file' ? ownerFs.requestFileSyncs : ownerFs.requestParentSyncs)
         .toBeGreaterThan(0));
+      // 故障门仍关着：确认失败期间信号必须保持清除（确定性观察点）。
       expect(f.signals[0]?.aborted, target).toBe(false);
-      // The receiver retries on the named cadence; the fault is now cleared.
+      // 显式放行，接收方按既有重试节奏完成确认并 abort。
+      if (target === 'file') ownerFs.holdRequestFileSync = false;
+      else ownerFs.holdRequestParentSync = false;
       await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
       f.completion.resolve({ content: `${target} confirmed once` });
       await f.ref.completion;

@@ -189,7 +189,8 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
     const runtime = makeRuntime();
     const prepared = await runtime.testPrepareInbox();
 
-    expect(prepared.entries.map(e => e.message.id)).toEqual(['w-0', 'w-1']);
+    // 同毫秒写入的交付顺序不属本用例契约，只断言集合。
+    expect(prepared.entries.map(e => e.message.id).sort()).toEqual(['w-0', 'w-1']);
     expect(doneFiles()).toHaveLength(0);
     expect(rows(RUNTIME_AUDIT_EVENTS.INBOX_CONTRACT_TERMINAL)).toHaveLength(0);
   });
