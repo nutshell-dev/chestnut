@@ -14,12 +14,14 @@ export function resolveProjectMaxWorkers(defaultCap: number, override?: string):
     : defaultCap;
 }
 
-const FAST_WORKER_CAP = Math.min(os.cpus().length, 4);
-const RESOURCE_WORKER_CAP = 2;
+// 单模块层（fast + isolated）共享并发上限 4（保障多 worktree 并行开发同时跑全量测试）；
+// 外部 VITEST_MAX_WORKERS 只允许向下收紧，不可突破。
+const UNIT_WORKER_CAP = Math.min(os.cpus().length, 4);
+const INTEGRATION_WORKER_CAP = 2;
 const INFRA_WORKER_CAP = 1;
 
-const fastMaxWorkers = resolveProjectMaxWorkers(FAST_WORKER_CAP);
-const resourceMaxWorkers = resolveProjectMaxWorkers(RESOURCE_WORKER_CAP);
+const unitMaxWorkers = resolveProjectMaxWorkers(UNIT_WORKER_CAP);
+const integrationMaxWorkers = resolveProjectMaxWorkers(INTEGRATION_WORKER_CAP);
 const infraMaxWorkers = resolveProjectMaxWorkers(INFRA_WORKER_CAP);
 
 // Vitest resolves native env/CLI options after loading this exported object.
@@ -335,18 +337,6 @@ const VI_DOMOCK_FILES = [
 const VI_GLOBALS_FILES: string[] = [];
 
 /**
- * phase 2217 Step G: verified real-IO workloads that retain fast's shared-worker
- * semantics but run in the low-concurrency resource group. This is an explicit
- * migration list, not a claim that every other filesystem test is lightweight.
- */
-const RESOURCE_FILES = [
-  'tests/utils/resource-retention.test.ts',
-  'tests/cli/program-top-level-help-claw-term.test.ts',
-  'tests/cli/dispatch-skill-command.test.ts',
-  'tests/cli/skill-install-version.test.ts',
-];
-
-/**
  * phase 1006 Step B: OS-integration tests that need real process/spawn/ps/pgrep.
  * These run in a dedicated vitest project with isolate:true and limited concurrency.
  */
@@ -421,6 +411,10 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/process-workspace-isolation.integration.test.ts',
   // Phase 2280 E07: real Watchdog/PM recovery combinations (same isolation job).
   'tests/watchdog/process-owner-recovery.integration.test.ts',
+  // Phase 2348 Step D: real CLI subprocess tests formerly in the resource project.
+  'tests/cli/program-top-level-help-claw-term.test.ts',
+  'tests/cli/dispatch-skill-command.test.ts',
+  'tests/cli/skill-install-version.test.ts',
 ];
 
 /**
@@ -558,10 +552,10 @@ export default defineConfig({
     teardownTimeout: 10000,
     // phase 1897: vitest 4 调度模型——同 sequence.groupOrder 的项目同组并行、组间按
     // groupOrder 从小到大串行；同组项目必须同 maxWorkers（v4 硬校验）。phase 2215 将
-    // fast 与 isolated/真实 IO 分层：0=fast（至多 4）、1=低并发组（至多 2）、2=infra。
+    // fast 与 isolated 同属单模块层：0=单模块（至多 4）、1=集成（至多 2）、2=infra。
     projects: [
       {
-        plugins: [workerCapPlugin(FAST_WORKER_CAP)],
+        plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
         test: {
           name: 'fast',
           setupFiles: ['.config/vitest-child-cache.ts'],
@@ -571,7 +565,6 @@ export default defineConfig({
           include: ['tests/**/*.test.ts'],
           exclude: [
             ...ISOLATED_FILES,
-            ...RESOURCE_FILES,
             ...INTEGRATION_PROCESS_FILES,
             ...INTEGRATION_IO_FILES,
             ...INFRA_FILES,
@@ -580,7 +573,7 @@ export default defineConfig({
             '**/dist/**',
           ],
           pool: 'threads',
-          maxWorkers: fastMaxWorkers,
+          maxWorkers: unitMaxWorkers,
           isolate: false,
           testTimeout: 15000,
           hookTimeout: 10000,
@@ -588,28 +581,11 @@ export default defineConfig({
         },
       },
       {
-        plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
-        test: {
-          name: 'resource',
-          setupFiles: ['.config/vitest-child-cache.ts'],
-          sequence: { groupOrder: 1 },
-          globals: true,
-          environment: 'node',
-          include: RESOURCE_FILES,
-          exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
-          pool: 'threads',
-          maxWorkers: resourceMaxWorkers,
-          isolate: false,
-          testTimeout: 15000,
-          hookTimeout: 10000,
-        },
-      },
-      {
-        plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
+        plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
         test: {
           name: 'isolated',
           setupFiles: ['.config/vitest-child-cache.ts'],
-          sequence: { groupOrder: 1 },
+          sequence: { groupOrder: 0 },
           globals: true,
           environment: 'node',
           include: ISOLATED_FILES,
@@ -623,14 +599,14 @@ export default defineConfig({
             'tests/cli/already-running-sentinel.test.ts',
           ],
           pool: 'threads',
-          maxWorkers: resourceMaxWorkers,
+          maxWorkers: unitMaxWorkers,
           isolate: true,
           testTimeout: 15000,
           hookTimeout: 10000,
         },
       },
       {
-        plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
+        plugins: [workerCapPlugin(INTEGRATION_WORKER_CAP)],
         test: {
           name: 'integration-process',
           setupFiles: ['.config/vitest-child-cache.ts'],
@@ -640,14 +616,14 @@ export default defineConfig({
           include: INTEGRATION_PROCESS_FILES,
           exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
           pool: 'threads',
-          maxWorkers: resourceMaxWorkers,
+          maxWorkers: integrationMaxWorkers,
           isolate: true,
           testTimeout: 30000,
           hookTimeout: 15000,
         },
       },
       {
-        plugins: [workerCapPlugin(RESOURCE_WORKER_CAP)],
+        plugins: [workerCapPlugin(INTEGRATION_WORKER_CAP)],
         test: {
           name: 'integration-io',
           setupFiles: ['.config/vitest-child-cache.ts'],
@@ -657,7 +633,7 @@ export default defineConfig({
           include: INTEGRATION_IO_FILES,
           exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
           pool: 'threads',
-          maxWorkers: resourceMaxWorkers,
+          maxWorkers: integrationMaxWorkers,
           isolate: true,
           testTimeout: 15000,
           hookTimeout: 10000,
@@ -702,7 +678,6 @@ export {
   INTEGRATION_PROCESS_FILES,
   INTEGRATION_IO_FILES,
   INFRA_FILES,
-  RESOURCE_FILES,
   ISOLATED_FILES,
   PROCESS_OUTPUT_FILES,
 };
