@@ -8,8 +8,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fsNative from 'fs';
 import * as path from 'path';
-import * as os from 'os';
-import { randomUUID } from 'crypto';
 import { startDaemonLoop } from '../../src/daemon/daemon-loop.js';
 import {
   DAEMON_HEARTBEAT_FILE,
@@ -31,6 +29,7 @@ import type { ToolDefinition } from '../../src/foundation/llm-provider/types.js'
 import type { Message } from '../../src/foundation/dialog-store/index.js';
 import type { InboxHandle, InboxMessage } from '../../src/foundation/messaging/types.js';
 import { makeAudit, waitForNthAuditEvent } from '../helpers/audit.js';
+import { createTrackedTempDirSync, cleanupTempDirSync } from '../utils/temp.js';
 
 
 
@@ -46,16 +45,14 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
   const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
   beforeEach(() => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    agentDir = path.join(os.tmpdir(), `daemon-loop-test-${randomUUID()}`);
-    fsNative.mkdirSync(agentDir, { recursive: true });
+    agentDir = createTrackedTempDirSync('daemon-loop-test-');
     inboxPendingDir = path.join(agentDir, 'inbox', 'pending');
     fsNative.mkdirSync(inboxPendingDir, { recursive: true });
     fsNative.mkdirSync(path.join(agentDir, 'contract', 'active'), { recursive: true });
   });
 
   afterEach(() => {
-    fsNative.rmSync(agentDir, { recursive: true, force: true });
+    cleanupTempDirSync(agentDir);
     vi.useRealTimers();
     vi.restoreAllMocks();
   });
@@ -130,11 +127,6 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
   // --------------------------------------------------------------------------
 
   describe('startDaemonLoop', () => {
-    // phase 783: mock eventLoop.run() wall time budget、防止 while 循环空转导致 watcher 堆积
-    const EVENTLOOP_TICK_MS = 30;
-    // daemon-loop startup settle budget / stop() 前给 while tick 足够启动
-    const EVENTLOOP_STARTUP_MS = 10;
-
     interface FakeWatcher extends Watcher {
       close: ReturnType<typeof vi.fn>;
       _setCallback: (cb: (event: WatchEvent) => void) => void;
@@ -155,10 +147,15 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
     it('stop() 后 promise resolve + 不再起新 tick', async () => {
       const audit = createMockAudit();
       const fakeWatcher = createFakeWatcher();
-      const run = vi.fn().mockImplementation(async () => {
-        await new Promise(r => setTimeout(r, EVENTLOOP_TICK_MS));
+      let markRunEntered!: () => void;
+      let releaseRun!: () => void;
+      const runEntered = new Promise<void>(r => { markRunEntered = r; });
+      const run = vi.fn().mockImplementation(() => {
+        markRunEntered();
+        return new Promise<void>(r => { releaseRun = r; });
       });
-      const abort = vi.fn();
+      const abort = vi.fn(() => { releaseRun?.(); });
+      const onFatalExhausted = vi.fn().mockResolvedValue(undefined);
       const eventLoop = { run, abort } as unknown as EventLoop;
 
       const { promise, stop } = startDaemonLoop({
@@ -169,22 +166,29 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         label: '[test daemon]',
         audit,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted,
       });
 
-      await new Promise(r => setTimeout(r, EVENTLOOP_STARTUP_MS));
+      await runEntered;
       stop();
       await promise;
 
       expect(run).toHaveBeenCalledTimes(1);
       expect(abort).toHaveBeenCalledTimes(1);
       expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
+      expect(onFatalExhausted).not.toHaveBeenCalled();
     });
 
     it('interrupt watcher 触发时调用 eventLoop.abort()', async () => {
       const audit = createMockAudit();
       const fakeWatcher = createFakeWatcher();
-      let blockResolve: (() => void) | undefined;
-      const run = vi.fn().mockImplementation(() => new Promise<void>(r => { blockResolve = r; }));
+      let markRunEntered!: () => void;
+      let releaseRun: (() => void) | undefined;
+      const runEntered = new Promise<void>(r => { markRunEntered = r; });
+      const run = vi.fn().mockImplementation(() => {
+        markRunEntered();
+        return new Promise<void>(r => { releaseRun = r; });
+      });
       const abort = vi.fn();
       const eventLoop = { run, abort } as unknown as EventLoop;
 
@@ -199,9 +203,10 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
           fakeWatcher._setCallback(callback);
           return fakeWatcher;
         },
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
-      await new Promise(r => setTimeout(r, EVENTLOOP_STARTUP_MS));
+      await runEntered;
 
       // 模拟 interrupt 文件出现，触发 watcher callback
       fsNative.writeFileSync(path.join(agentDir, 'interrupt'), 'abort');
@@ -209,8 +214,8 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
       expect(abort).toHaveBeenCalledTimes(1);
 
       stop();
-      expect(blockResolve).toBeDefined();
-      blockResolve!();
+      expect(releaseRun).toBeDefined();
+      releaseRun!();
       await promise;
 
       expect(fakeWatcher.close).toHaveBeenCalledTimes(1);
@@ -237,6 +242,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         audit,
         heartbeatIdentity,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       try {
@@ -279,6 +285,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         label: '[test daemon]',
         audit,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       try {
@@ -327,6 +334,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         audit,
         heartbeatIdentity: { generationId: 'generation-a', startTime: 'start-a' },
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       try {
@@ -382,6 +390,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         label: '[test daemon]',
         audit,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       try {
@@ -450,6 +459,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         label: '[test daemon]',
         audit,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       // deliver 正在 pre-query await → stop → 释放查询
@@ -549,6 +559,7 @@ describe('daemon-loop dedicated unit (phase 1157 / r127 H fork)', () => {
         label: '[test daemon]',
         audit,
         createWatcher: () => fakeWatcher,
+        onFatalExhausted: vi.fn().mockResolvedValue(undefined),
       });
 
       // finally 必要：helper timeout、断言前异常或 daemon 异常都不得遗留运行句柄。
