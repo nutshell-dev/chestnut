@@ -30,10 +30,13 @@ import {
   serializeCreationIntent,
 } from '../../src/core/contract/creation.js';
 import { ContractValidationError } from '../../src/core/contract/errors.js';
+import { CONTRACT_AUDIT_EVENTS } from '../../src/core/contract/audit-events.js';
+import type { AuditLog } from '../../src/foundation/audit/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createToolRegistry } from '../../src/foundation/tools/index.js';
-import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { createNoFsyncFileSystem, NoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { contractCreateFromDirCommand } from '../../src/cli/commands/contract-create-from-dir.js';
 import { makeContractId } from '../../src/core/contract/index.js';
 
@@ -58,12 +61,14 @@ afterEach(() => {
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
-function makeManager() {
-  const { audit } = makeAudit();
+function makeManager(
+  fsImpl: FileSystem = createNoFsyncFileSystem(clawDir),
+  audit: AuditLog = makeAudit().audit,
+) {
   return new ContractSystem({
     clawDir,
     clawId: 'alice',
-    fs: createNoFsyncFileSystem(clawDir),
+    fs: fsImpl,
     audit,
     toolRegistry: createToolRegistry(),
     fsFactory,
@@ -269,6 +274,100 @@ describe('contract-create-from-dir asset-consistent publish (phase 1911 Step F)'
     expect(
       fs.readFileSync(path.join(root, 'verification', 'check.sh'), 'utf-8'),
     ).toBe(assets[0].content);
+  });
+
+  it('staging exists->read 窗口被并发 winner 落位并删除：复核 dest 收敛，不误报 incomplete', async () => {
+    const assets = [{ name: 'check.sh', content: '#!/bin/sh\nexit 0\n' }];
+    const root = setupCrashWindow('asset-staged-read-race', assets);
+    const stagedPath = path.join(root, CREATION_ASSETS_STAGING_DIR, 'check.sh');
+    const destPath = path.join(root, 'verification', 'check.sh');
+
+    class WinnerMovedStagingFs extends NoFsyncFileSystem {
+      moved = false;
+
+      override async read(p: string): Promise<string> {
+        if (this.resolve(p) === stagedPath && !this.moved) {
+          this.moved = true;
+          this.linkExclusiveSync(stagedPath, destPath);
+          await this.delete(stagedPath);
+        }
+        return super.read(p);
+      }
+    }
+
+    const rigged = new WinnerMovedStagingFs({ baseDir: clawDir });
+    const { audit, events } = makeAudit();
+    expect(await makeManager(rigged, audit).recoverCreation(makeContractId('asset-staged-read-race')))
+      .toBe('recovered');
+
+    expect(rigged.moved).toBe(true);
+    expect(fs.readFileSync(destPath, 'utf-8')).toBe(assets[0].content);
+    expect(events.some(([type]) => type === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED))
+      .toBe(false);
+  });
+
+  it('claim exists->read 窗口被并发 winner 删除：按已发布收敛，不写假失败审计', async () => {
+    const assets = [{ name: 'check.sh', content: 'placed\n' }];
+    const root = setupCrashWindow('asset-claim-read-race', assets);
+    const claimPath = path.join(root, CREATION_CLAIM_FILE);
+
+    class WinnerDeletedClaimFs extends NoFsyncFileSystem {
+      deleted = false;
+
+      override async read(p: string): Promise<string> {
+        if (this.resolve(p) === claimPath && !this.deleted) {
+          this.deleted = true;
+          await this.delete(claimPath);
+        }
+        return super.read(p);
+      }
+    }
+
+    const rigged = new WinnerDeletedClaimFs({ baseDir: clawDir });
+    const { audit, events } = makeAudit();
+    expect(await makeManager(rigged, audit).recoverCreation(makeContractId('asset-claim-read-race')))
+      .toBe('recovered');
+
+    expect(rigged.deleted).toBe(true);
+    expect(events.some(([type]) => type === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED))
+      .toBe(false);
+  });
+
+  it('staged 真损坏与 claim 真实 EIO：保持 fail-closed 并保留失败审计', async () => {
+    const assets = [{ name: 'check.sh', content: 'expected\n' }];
+    const corruptRoot = setupCrashWindow('asset-staged-corrupt', assets);
+    fs.writeFileSync(
+      path.join(corruptRoot, CREATION_ASSETS_STAGING_DIR, 'check.sh'),
+      'tampered\n',
+    );
+    const corruptAudit = makeAudit();
+    expect(await makeManager(undefined, corruptAudit.audit)
+      .recoverCreation(makeContractId('asset-staged-corrupt'))).toBe('failed');
+    expect(fs.existsSync(path.join(corruptRoot, CREATION_CLAIM_FILE))).toBe(true);
+    expect(corruptAudit.events.some(([type, ...cols]) => (
+      type === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED
+      && cols.includes('reason=assets_incomplete')
+    ))).toBe(true);
+
+    const eioRoot = setupCrashWindow('asset-claim-eio', assets);
+    const claimPath = path.join(eioRoot, CREATION_CLAIM_FILE);
+    class ClaimReadEioFs extends NoFsyncFileSystem {
+      override async read(p: string): Promise<string> {
+        if (this.resolve(p) === claimPath) {
+          throw Object.assign(new Error('injected claim read EIO'), { code: 'EIO' });
+        }
+        return super.read(p);
+      }
+    }
+    const eioAudit = makeAudit();
+    const eioFs = new ClaimReadEioFs({ baseDir: clawDir });
+    expect(await makeManager(eioFs, eioAudit.audit)
+      .recoverCreation(makeContractId('asset-claim-eio'))).toBe('failed');
+    expect(fs.existsSync(claimPath)).toBe(true);
+    expect(eioAudit.events.some(([type, ...cols]) => (
+      type === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED
+      && cols.includes('reason=claim_read_failed')
+    ))).toBe(true);
   });
 
   it('dest 已出现且内容相同（同 size 亦同 hash）：幂等收敛发布，不替换', async () => {
