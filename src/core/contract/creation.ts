@@ -203,10 +203,22 @@ export async function materializeVerificationAssets(opts: {
 
     if (!(await fs.exists(stagedPath))) {
       // staged 缺失：并发同 intent 可能在两次读之间已发布 → 复核 dest 收敛
-      if ((await fs.exists(destPath)) && (await matchesManifest(entry, destPath))) continue;
+      if (await fs.exists(destPath)) {
+        if (await matchesManifest(entry, destPath)) continue;
+        return 'conflict';
+      }
       return 'incomplete';
     }
-    if (!(await matchesManifest(entry, stagedPath))) return 'incomplete';
+    if (!(await matchesManifest(entry, stagedPath))) {
+      // exists(stagedPath) -> read(stagedPath) 窗口内，并发 winner 可能已完成
+      // linkExclusiveSync + delete(stagedPath)。仅在 staged 确已消失且 dest 存在时
+      // 复核 dest；staged 仍在则属于真损坏，维持 incomplete fail-closed。
+      if (!(await fs.exists(stagedPath)) && (await fs.exists(destPath))) {
+        if (await matchesManifest(entry, destPath)) continue;
+        return 'conflict';
+      }
+      return 'incomplete';
+    }
 
     try {
       fs.linkExclusiveSync(stagedPath, destPath); // no-replace 原子提交
@@ -218,7 +230,10 @@ export async function materializeVerificationAssets(opts: {
       }
       if (isFileNotFound(err)) {
         // staged 被并发 winner 清走：复核 dest 收敛
-        if ((await fs.exists(destPath)) && (await matchesManifest(entry, destPath))) continue;
+        if (await fs.exists(destPath)) {
+          if (await matchesManifest(entry, destPath)) continue;
+          return 'conflict';
+        }
         return 'incomplete';
       }
       throw err;
@@ -369,6 +384,9 @@ export async function recoverUnpublishedCreation(opts: {
   try {
     raw = await fs.read(claimPath);
   } catch (err) {
+    // 并发 winner 可能在 exists -> read 窗口完成 publish 并删除 claim。
+    // 仅对 ENOENT 且 claim 确已消失静默收敛；真实 I/O 错误仍留证。
+    if (isFileNotFound(err) && !(await fs.exists(claimPath))) return;
     audit.write(
       CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED,
       `contractId=${contractId}`,
