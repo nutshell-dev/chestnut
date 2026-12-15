@@ -1,4 +1,3 @@
-import os from 'node:os';
 import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import glmTokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/glm53.tokenizer.json' with { type: 'json' };
@@ -81,11 +80,6 @@ function uniqueChunkedAscii(utf16Units: number, namespace: string): string {
     chunks.push(`${prefix}${'x'.repeat(chunkLength)}`.slice(0, chunkLength));
   }
   return chunks.join('');
-}
-
-function median(samples: number[]): number {
-  const sorted = [...samples].sort((a, b) => a - b);
-  return sorted[Math.floor(sorted.length / 2)] ?? 0;
 }
 
 describe('GLM successful text cache scan lifecycle', () => {
@@ -320,7 +314,7 @@ describe('GLM successful text cache scan lifecycle', () => {
     expect(secondEncodeCalls).toBe(firstEncodeCalls);
   });
 
-  it('records cold and warm scan cost', () => {
+  it('preserves cold and warm scan contracts across six corpus shapes', () => {
     const corpusDefinitions = [
       ['ascii-small', 'ordinary context ', 4_096],
       ['ascii-long', 'ordinary context ', 1_048_576],
@@ -329,73 +323,24 @@ describe('GLM successful text cache scan lifecycle', () => {
       ['angle-small', '<ordinary> context ', 4_096],
       ['angle-long', '<ordinary> context ', 1_048_576],
     ] as const;
-    const rows: Array<Record<string, unknown>> = [];
-    try {
-      for (const [label, unit, utf16Units] of corpusDefinitions) {
-        const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
-        const operations = makeInitializedFixture();
-        const coldOperations = measureTextWithScanCount(operations.meter, text);
-        const encodeAfterCold = operations.encode.mock.calls.length;
-        const warmOperations = measureTextWithScanCount(operations.meter, text);
 
-        const timing = makeInitializedFixture();
-        const coldStart = performance.now();
-        const coldMeasurement = timing.meter.measure(textInput(text));
-        const coldMs = performance.now() - coldStart;
-        timing.meter.measure(textInput(text));
-        timing.meter.measure(textInput(text));
-        const warmSamplesMs: number[] = [];
-        let warmMeasurement: InputMeasurement | undefined;
-        for (let sample = 0; sample < 7; sample += 1) {
-          const start = performance.now();
-          warmMeasurement = timing.meter.measure(textInput(text));
-          warmSamplesMs.push(performance.now() - start);
-        }
-        rows.push({
-          label,
-          construction: `repeat ${JSON.stringify(unit)} and slice to ${utf16Units} UTF-16 code units`,
-          utf16Units: text.length,
-          utf8Bytes: Buffer.byteLength(text, 'utf8'),
-          coldScans: coldOperations.scans,
-          warmScans: warmOperations.scans,
-          coldChunks: Math.ceil(text.length / 25_000),
-          coldEncodeCalls: encodeAfterCold,
-          warmEncodeCalls: operations.encode.mock.calls.length - encodeAfterCold,
-          coldMs,
-          warmSamplesMs,
-          warmMedianMs: median(warmSamplesMs),
-          timingMeasurementsEqual: JSON.stringify(coldMeasurement) === JSON.stringify(warmMeasurement),
-          operationMeasurementsEqual: JSON.stringify(coldOperations.measurement)
-            === JSON.stringify(warmOperations.measurement),
-          crossFixtureMeasurementsEqual: JSON.stringify(coldOperations.measurement)
-            === JSON.stringify(coldMeasurement),
-        });
-      }
-    } finally {
-      console.log(JSON.stringify({
-        scope: 'Real GLM meter with fixed fake encoder, pre-initialized on empty input. Operations and timing use independent factories; timing has no includes spy. Cold scans every chunk and encodes cache misses, while warm samples rescan controls and reuse available per-chunk counts. This is not the Phase 2224 Step A pure find/includes microbenchmark.',
-        family: 'glm53',
-        node: process.version,
-        platform: process.platform,
-        arch: process.arch,
-        cpu: os.cpus()[0]?.model ?? 'unknown',
-        addedTokens: controls.size,
-        rows,
-      }));
-    }
+    for (const [label, unit, utf16Units] of corpusDefinitions) {
+      const text = unit.repeat(Math.ceil(utf16Units / unit.length)).slice(0, utf16Units);
+      const coldChunks = Math.ceil(text.length / 25_000);
+      const operations = makeInitializedFixture();
+      const cold = measureTextWithScanCount(operations.meter, text);
+      const coldEncodeCalls = operations.encode.mock.calls.length;
+      const warm = measureTextWithScanCount(operations.meter, text);
+      const warmEncodeCalls = operations.encode.mock.calls.length - coldEncodeCalls;
 
-    for (const row of rows) {
-      expect(row.coldScans, String(row.label)).toBe(Number(row.coldChunks) * controls.size);
-      expect(row.warmScans, String(row.label)).toBe(row.coldScans);
-      expect(row.warmScans, String(row.label)).toBeGreaterThan(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBeGreaterThan(0);
-      expect(row.coldEncodeCalls, String(row.label)).toBeLessThanOrEqual(Number(row.coldChunks));
-      expect(row.coldChunks, String(row.label)).toBe(Math.ceil(Number(row.utf16Units) / 25_000));
-      expect(row.warmEncodeCalls, String(row.label)).toBe(0);
-      expect(row.timingMeasurementsEqual, String(row.label)).toBe(true);
-      expect(row.operationMeasurementsEqual, String(row.label)).toBe(true);
-      expect(row.crossFixtureMeasurementsEqual, String(row.label)).toBe(true);
+      expect(cold.scans, label).toBe(coldChunks * controls.size);
+      expect(warm.scans, label).toBe(cold.scans);
+      expect(warm.scans, label).toBeGreaterThan(0);
+      expect(coldEncodeCalls, label).toBeGreaterThan(0);
+      expect(coldEncodeCalls, label).toBeLessThanOrEqual(coldChunks);
+      expect(coldChunks, label).toBe(Math.ceil(text.length / 25_000));
+      expect(warmEncodeCalls, label).toBe(0);
+      expect(JSON.stringify(cold.measurement) === JSON.stringify(warm.measurement), label).toBe(true);
     }
-    expect(rows).toHaveLength(corpusDefinitions.length);
   });
 });
