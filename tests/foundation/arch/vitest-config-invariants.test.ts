@@ -449,7 +449,7 @@ describe('vitest project resource topology invariant (phase 2215)', () => {
     const projects = mod.default?.test?.projects ?? [];
     const byName = new Map(projects.map(project => [project.test?.name, project.test]));
     const fast = byName.get('fast');
-    const resourceNames = ['resource', 'arch-compile', 'isolated', 'integration-process', 'integration-io'];
+    const resourceNames = ['resource', 'isolated', 'integration-process', 'integration-io'];
     const resourceProjects = resourceNames.map(name => byName.get(name));
 
     for (const project of projects) {
@@ -497,7 +497,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     'tests/cli/skill-install-version.test.ts',
   ];
   const DEFAULT_PROJECT_NAMES = new Set([
-    'fast', 'resource', 'isolated', 'arch-compile', 'integration-process', 'integration-io',
+    'fast', 'resource', 'isolated', 'integration-process', 'integration-io',
   ]);
   // Step C added helper cases to this existing file, so it has no collection delta.
   const PHASE_2217_HELPER_TEST_FILES = ['tests/utils/child-process.test.ts'];

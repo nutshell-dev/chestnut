@@ -23,7 +23,6 @@ import {
   INTEGRATION_PROCESS_FILES,
   INTEGRATION_IO_FILES,
   INFRA_FILES,
-  ARCH_COMPILE_FILES,
   ISOLATED_FILES,
   PROCESS_OUTPUT_FILES,
 } from '../../.config/vitest.config.js';
@@ -908,7 +907,6 @@ describe('process-output-global-state-isolation-invariant', () => {
       ...INTEGRATION_PROCESS_FILES,
       ...INTEGRATION_IO_FILES,
       ...INFRA_FILES,
-      ...ARCH_COMPILE_FILES,
     ];
     const unisolated = result.hits
       .filter((hit) => !isolatedPatterns.some((pattern) =>
@@ -920,7 +918,6 @@ describe('process-output-global-state-isolation-invariant', () => {
       ...INTEGRATION_PROCESS_FILES,
       ...INTEGRATION_IO_FILES,
       ...INFRA_FILES,
-      ...ARCH_COMPILE_FILES,
     ];
     const duplicateProjectEntries = PROCESS_OUTPUT_FILES.filter((file) =>
       otherIsolatedProjectPatterns.some((pattern) =>

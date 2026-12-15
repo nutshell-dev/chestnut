@@ -8,7 +8,6 @@ const CHILD_TIMEOUT_MS = 25_000;
 const PROJECT_NAMES = [
   'fast',
   'resource',
-  'arch-compile',
   'isolated',
   'integration-process',
   'integration-io',
@@ -46,7 +45,6 @@ interface WorkerCase {
 const DEFAULT_CAPS: Record<ProjectName, number> = {
   fast: Math.min(os.cpus().length, 4),
   resource: 2,
-  'arch-compile': 2,
   isolated: 2,
   'integration-process': 2,
   'integration-io': 2,
@@ -57,7 +55,6 @@ const EXPECTED_TOPOLOGY: Record<ProjectName, Omit<ResolvedProject,
   'name' | 'maxWorkers' | 'fileParallelism'>> = {
   fast: { pool: 'threads', isolate: false, groupOrder: 0, testTimeout: 15_000, hookTimeout: 10_000 },
   resource: { pool: 'threads', isolate: false, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
-  'arch-compile': { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 60_000, hookTimeout: 15_000 },
   isolated: { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
   'integration-process': { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 30_000, hookTimeout: 15_000 },
   'integration-io': { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
