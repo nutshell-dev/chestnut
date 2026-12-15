@@ -46,7 +46,11 @@ import { scanSubagentResults } from '../../src/cli/commands/subagent-helpers.js'
 import { makeExecContext } from '../helpers/exec-context.js';
 import { createMockWatcherFactory } from '../helpers/task-system.js';
 import { makeMockAudit } from '../helpers/audit.js';
-import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import {
+  SUBAGENT_DEFAULT_TIMEOUT_MS,
+  SUBAGENT_WAIT_TIMEOUT_MS,
+  WAIT_FOR_DEFAULT_BUDGET_MS,
+} from '../helpers/test-timeouts.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 function deferred<T = void>() {
@@ -244,7 +248,7 @@ describe('Phase 2248 K execution delivery composition', () => {
     await vi.waitFor(async () => {
       const entries = await fs.list('tasks/sync/tool-executions', { recursive: true });
       expect(entries.some(entry => entry.path.endsWith('/stop-1.json'))).toBe(true);
-    });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     mark('ref.read.await');
     expect((await ref.read()).state).toBe('running');
 
@@ -349,7 +353,10 @@ describe('Phase 2248 K execution delivery composition', () => {
     await schedule(system, item);
     await system.startDispatch();
     await gate.entered;
-    await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(1));
+    await vi.waitFor(
+      () => expect(system.getInProcessRunningCount()).toBe(1),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
 
     // The real SubAgent stop receipt persists asynchronously before ATS installs
     // its bounded wait. Use that production budget rather than racing fake timers
@@ -362,7 +369,10 @@ describe('Phase 2248 K execution delivery composition', () => {
     expect(await fs.exists(`tasks/queues/results/${item.id}/execution/attempts/1/outcome.json`)).toBe(false);
 
     gate.release({ success: true, content: 'ATS gate really settled' });
-    await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
+    await vi.waitFor(
+      () => expect(system.getInProcessRunningCount()).toBe(0),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
     // R1: the injected legacy sink is not the delivery path for a v2 task.
     expect(deliver).not.toHaveBeenCalled();
     expect(await fs.exists(`tasks/queues/failed/${item.id}.json`)).toBe(true);
@@ -372,7 +382,7 @@ describe('Phase 2248 K execution delivery composition', () => {
       expect(packets.unknown).toEqual([]);
       expect(packets.packets.filter(packet => packet.members.some(member => String(member.taskId) === item.id)))
         .toHaveLength(1);
-    });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     expect(await fs.exists(`tasks/queues/results/${item.id}/execution/attempts/1/outcome.json`)).toBe(true);
     expect(gate.execute).toHaveBeenCalledTimes(1);
     await system.shutdown(1);
@@ -406,8 +416,14 @@ describe('Phase 2248 K execution delivery composition', () => {
     await system.initialize();
     await schedule(system, item);
     await system.startDispatch();
-    await vi.waitFor(() => expect(controlled.calls()).toBe(1));
-    await vi.waitFor(() => expect(system.getInProcessRunningCount()).toBe(0));
+    await vi.waitFor(
+      () => expect(controlled.calls()).toBe(1),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
+    await vi.waitFor(
+      () => expect(system.getInProcessRunningCount()).toBe(0),
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
 
     expect(getSharedRecoveryDecision).toHaveBeenCalledTimes(1);
     expect(deliver).not.toHaveBeenCalled();

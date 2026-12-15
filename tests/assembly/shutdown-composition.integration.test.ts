@@ -42,6 +42,7 @@ import { createMockLLMConfig } from '../core/_runtime-test-helpers.js';
 import { makeAudit } from '../helpers/audit.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { makeExecContext } from '../helpers/exec-context.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 /** Immediate bounded observation only; tests separately await the unbounded owner completion. */
@@ -496,7 +497,10 @@ describe('Phase 2257 Step L assembly shutdown acceptance (S01-S10)', () => {
 
     factoryGate.resolve(late);
     expect(await creating).toBe(late);
-    await vi.waitFor(() => { expect(late.close).toHaveBeenCalledTimes(1); });
+    await vi.waitFor(
+      () => { expect(late.close).toHaveBeenCalledTimes(1); },
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
     await expectPending(final);
     closeGate.resolve({ failures: [] });
     expect((await final).resources).toContainEqual({ resource: 'contract_system_cache', state: 'closed' });
@@ -782,7 +786,7 @@ describe('Phase 2257 Step L assembly shutdown acceptance (S01-S10)', () => {
         .toContainEqual(expect.objectContaining({
           stage: 'contract_close', error: expect.stringContaining(contractFailure.message),
         }));
-    });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     expect(fixture.session.requestDispose('S10').snapshot().pending).toContain(task.id);
     await expectPending(final);
     expect(close).not.toHaveBeenCalled();

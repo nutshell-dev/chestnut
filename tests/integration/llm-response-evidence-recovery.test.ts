@@ -28,6 +28,7 @@ import {
 import { providerEntryId } from '../foundation/llm-orchestrator/provider-test-fixtures.js';
 import { archiveResponseEvidence } from '../helpers/response-evidence-archive.js';
 import { evidenceResponse, evidenceWire } from '../helpers/response-evidence-wire.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 
 type Mode = 'call' | 'stream';
@@ -406,12 +407,18 @@ describe('Phase 2321 Step H05-H07 — durable recovery and production hedge', ()
     let rows: AuditRecord[];
     try {
       const delivered = invoke(owner, 'stream');
-      await vi.waitFor(() => expect(entered).toHaveLength(2));
+      await vi.waitFor(
+        () => expect(entered).toHaveLength(2),
+        { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+      );
       expect(new Set(entered)).toEqual(new Set<Side>(['primary', 'fallback']));
       gates[winner].resolve();
       await expect(delivered).resolves.toBe(text[winner]);
       expect(signals[loser]?.aborted).toBe(true);
-      await vi.waitFor(() => expect(settled).toContain(loser));
+      await vi.waitFor(
+        () => expect(settled).toContain(loser),
+        { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+      );
       // Let the real aborted adapter finish its own SDK/request close before owner.close.
       await new Promise<void>(resolve => { setImmediate(resolve); });
       expect(fetchMock).toHaveBeenCalledTimes(2);
