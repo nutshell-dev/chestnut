@@ -18,7 +18,7 @@ import * as fs from 'node:fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { loadContractYaml } from '../../../src/core/contract/persistence.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -37,7 +37,7 @@ describe('phase 311: contract.yaml schema_version invariant (Zod literal(1))', (
     const tmpDir = path.join(os.tmpdir(), `.test-contract-version-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
     const clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
 
     const mockAudit = makeMockAudit();
     const contractId = 'version-test';
@@ -77,7 +77,7 @@ describe('phase 311: contract.yaml schema_version invariant (Zod literal(1))', (
     const tmpDir = path.join(os.tmpdir(), `.test-contract-missing-version-${process.pid}-${Math.random().toString(36).slice(2, 10)}`);
     const clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
 
     const mockAudit = makeMockAudit();
     const contractId = 'missing-version-test';
@@ -195,11 +195,11 @@ describe('phase 1235 r132 B.3: typed emit empty contractId invariant', () => {
  * Phase 1134 — progress.json schema_version invariant + legacy compatibility
  */
 describe('progress.json schema_version invariant — phase 1134', () => {
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => new NoFsyncFileSystem({ baseDir: dir });
 
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -210,7 +210,7 @@ describe('progress.json schema_version invariant — phase 1134', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

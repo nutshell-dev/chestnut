@@ -6,7 +6,7 @@ import * as path from 'node:path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import type { ProgressData } from '../../../src/core/contract/types.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeAudit, waitForNextAuditEvent } from '../../helpers/audit.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -35,7 +35,7 @@ async function fixture(tag: string, options: { sync?: boolean } = {}) {
   tempDirs.push(root);
   const clawDir = path.join(root, 'claws', 'admission-claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const registry = createToolRegistry();
   const audit = makeAudit();
   const runVerifier = vi.fn();
@@ -48,7 +48,7 @@ async function fixture(tag: string, options: { sync?: boolean } = {}) {
     audit: audit.audit,
     llm: {} as never,
     toolRegistry: registry,
-    fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+    fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
     runVerifier,
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),

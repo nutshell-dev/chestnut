@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex, PersistentShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -21,7 +21,7 @@ function makeAudit(): AuditLog {
 }
 
 function makeSystem(clawDir: string) {
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   return new AsyncTaskSystem(clawDir, fs, {
     auditWriter: makeAudit(),
     shortIdIndex: new InMemoryShortIdIndex(),
@@ -157,7 +157,7 @@ describe('Phase 868 legacy task file migration', () => {
       shortId: legacyId,
     }));
 
-    const system = new AsyncTaskSystem(clawDir, new NodeFileSystem({ baseDir: clawDir }), {
+    const system = new AsyncTaskSystem(clawDir, new NoFsyncFileSystem({ baseDir: clawDir }), {
       auditWriter: makeAudit(),
       shortIdIndex,
       ...makeTaskSystemDeps(),
@@ -182,7 +182,7 @@ describe('Phase 868 legacy task file migration', () => {
 
     const { events, writer: auditWriter } = captureAudit();
 
-    const system = new AsyncTaskSystem(clawDir, new NodeFileSystem({ baseDir: clawDir }), {
+    const system = new AsyncTaskSystem(clawDir, new NoFsyncFileSystem({ baseDir: clawDir }), {
       auditWriter,
       shortIdIndex,
       ...makeTaskSystemDeps(),
@@ -200,7 +200,7 @@ describe('Phase 868 legacy task file migration', () => {
 
     const { events, writer: auditWriter } = captureAudit();
 
-    const system = new AsyncTaskSystem(clawDir, new NodeFileSystem({ baseDir: clawDir }), {
+    const system = new AsyncTaskSystem(clawDir, new NoFsyncFileSystem({ baseDir: clawDir }), {
       auditWriter,
       shortIdIndex: new InMemoryShortIdIndex(),
       ...makeTaskSystemDeps(),
@@ -221,7 +221,7 @@ describe('Phase 868 legacy task file migration', () => {
 
     const { events, writer: auditWriter } = captureAudit();
 
-    const system = new AsyncTaskSystem(clawDir, new NodeFileSystem({ baseDir: clawDir }), {
+    const system = new AsyncTaskSystem(clawDir, new NoFsyncFileSystem({ baseDir: clawDir }), {
       auditWriter,
       shortIdIndex: new InMemoryShortIdIndex(),
       ...makeTaskSystemDeps(),
@@ -250,7 +250,7 @@ describe('Phase 868 legacy task file migration', () => {
 
     const { events, writer: auditWriter } = captureAudit();
 
-    const system = new AsyncTaskSystem(clawDir, new NodeFileSystem({ baseDir: clawDir }), {
+    const system = new AsyncTaskSystem(clawDir, new NoFsyncFileSystem({ baseDir: clawDir }), {
       auditWriter,
       shortIdIndex,
       ...makeTaskSystemDeps(),
@@ -266,7 +266,7 @@ describe('Phase 868 legacy task file migration', () => {
     const legacyId = 'abcdef12';
     const fullId = '550e8400-e29b-41d4-a716-446655440000';
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const shortIdIndex = new PersistentShortIdIndex(nodeFs);
     shortIdIndex.add(makeShortTaskId(legacyId), makeFullTaskId('660e8400-e29b-41d4-a716-446655440000'));
     shortIdIndex.save();

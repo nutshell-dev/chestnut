@@ -6,7 +6,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs/promises';
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { queryArchiveContracts } from '../../../src/core/contract/archive-query.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -25,8 +25,8 @@ afterEach(async () => {
   await cleanupTempDir(chestnutDir);
 });
 
-function fsRoot(): NodeFileSystem {
-  return new NodeFileSystem({ baseDir: chestnutDir });
+function fsRoot(): NoFsyncFileSystem {
+  return new NoFsyncFileSystem({ baseDir: chestnutDir });
 }
 
 function clawDir(clawId: string): string {

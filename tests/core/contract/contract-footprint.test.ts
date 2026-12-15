@@ -10,19 +10,19 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { contractFootprint } from '../../../src/core/contract/contract-footprint.js';
 
 describe('contractFootprint', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     testDir = path.join(tmpdir(), `contract-footprint-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = new NoFsyncFileSystem({ baseDir: testDir });
   });
 
   afterEach(async () => {

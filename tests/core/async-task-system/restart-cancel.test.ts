@@ -6,7 +6,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
@@ -102,7 +102,7 @@ afterEach(async () => {
 async function setup(tag: string) {
   const root = await createTrackedTempDir(`phase2302-restart-cancel-${tag}-`);
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = new NoFsyncFileSystem({ baseDir: root });
   const audit = makeMockAudit();
   const index = new InMemoryShortIdIndex();
   const makeOwner = (port: TaskExecutionPort) => new AsyncTaskSystem(root, fs, {
@@ -128,7 +128,7 @@ function payload(overrides: Partial<SubAgentTask> = {}): Omit<SubAgentTask, 'id'
   } as Omit<SubAgentTask, 'id' | 'shortId' | 'createdAt'>;
 }
 
-async function seed(owner: AsyncTaskSystem, fs: NodeFileSystem, options: {
+async function seed(owner: AsyncTaskSystem, fs: NoFsyncFileSystem, options: {
   taskOverrides?: Partial<SubAgentTask>;
   identity?: TaskExecutionIdentity;
   link?: 'valid' | 'corrupt' | 'absent';

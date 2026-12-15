@@ -10,7 +10,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
@@ -38,7 +38,7 @@ describe('Contract creation exclusive publish (Phase 1197 Step B)', () => {
   });
 
   function makeManager(audit?: ReturnType<typeof makeAudit>['audit']) {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const { audit: defaultAudit } = makeAudit();
     return new ContractSystem({
       clawDir,
@@ -46,7 +46,7 @@ describe('Contract creation exclusive publish (Phase 1197 Step B)', () => {
       fs: nodeFs,
       audit: audit ?? defaultAudit,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),

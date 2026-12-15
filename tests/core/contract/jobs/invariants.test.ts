@@ -13,7 +13,7 @@ import * as fsAsync from 'fs/promises';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { ContractSystem } from '../../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../../utils/temp.js';
 import { makeContractYaml } from '../../../helpers/contract-yaml.js';
 import { createToolRegistry } from '../../../../src/foundation/tools/index.js';
@@ -45,7 +45,7 @@ describe('Phase 188 Step C: init integration — archive sweep on boot', () => {
   });
 
   function makeManager() {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const captureAudit = {
       write: (type: string, ...args: string[]) => {
         auditCalls.push({ type, args });
@@ -57,7 +57,7 @@ describe('Phase 188 Step C: init integration — archive sweep on boot', () => {
       fs: nodeFs,
       audit: captureAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: () => {},
@@ -141,13 +141,13 @@ describe('Phase 188 Step C: init integration — archive sweep on boot', () => {
  */
 describe('phase 949: event-collector cursor / schema / active-state fixes', () => {
   let chestnutRoot: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     chestnutRoot = path.join(tmpdir(), `event-collector-phase949-${randomUUID()}`);
     await fsAsync.mkdir(chestnutRoot, { recursive: true });
-    fs = new NodeFileSystem({ baseDir: chestnutRoot });
+    fs = new NoFsyncFileSystem({ baseDir: chestnutRoot });
   });
 
   afterEach(async () => {

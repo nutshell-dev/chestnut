@@ -16,7 +16,7 @@ import { describe, it, expect, afterEach } from 'vitest';
 import * as path from 'path';
 import * as fsp from 'fs/promises';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -47,7 +47,7 @@ async function setup(overrides?: { onNotify?: (event: ContractNotification) => v
   const clawDir = path.join(tempDir, 'claws', 'race-claw');
   await fsp.mkdir(clawDir, { recursive: true });
   const { audit, events, emitter } = makeAudit();
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const manager = new ContractSystem({
     clawDir,
     clawId: 'race-claw',
@@ -56,7 +56,7 @@ async function setup(overrides?: { onNotify?: (event: ContractNotification) => v
     deliverCancellation: async () => {},
     notifyClaw: () => {},
     toolRegistry: createToolRegistry(),
-    fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     ...(overrides?.onNotify ? { onNotify: overrides.onNotify } : {}),
   });
   return { tempDir, clawDir, fs, manager, auditEvents: events, auditEmitter: emitter };

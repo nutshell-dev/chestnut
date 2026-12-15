@@ -16,7 +16,7 @@ import {
   TASKS_SYNC_SUBAGENT_DIR,
   type SubagentExecutionLocation,
 } from '../../../src/core/subagent/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { getClawDir } from '../../../src/foundation/claw-identity/index.js';
 import type {
   LLMCallOptions,
@@ -97,7 +97,7 @@ function executionLocation(runId: string): SubagentExecutionLocation {
   return { runId, resultDir: `${TASKS_SYNC_SUBAGENT_DIR}/${runId}` };
 }
 
-async function queryFound(fs: NodeFileSystem, location: SubagentExecutionLocation) {
+async function queryFound(fs: NoFsyncFileSystem, location: SubagentExecutionLocation) {
   const observation = await querySubagentExecution(fs, location);
   if (observation.kind !== 'found') {
     throw new Error(`expected execution at ${location.resultDir}, got ${observation.kind}`);
@@ -130,7 +130,7 @@ async function fixture(tag: string, scripts: readonly (readonly LLMStreamChunk[]
   process.env.CHESTNUT_ROOT = root;
   const clawDir = getClawDir('phase2249-claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const registry = new ToolRegistryImpl();
   if (gate) registry.register(gate.tool);
   const controlled = fakeLlm(scripts);
@@ -144,7 +144,7 @@ async function fixture(tag: string, scripts: readonly (readonly LLMStreamChunk[]
     audit: auditFixture.audit,
     llm: controlled.llm,
     toolRegistry: registry,
-    fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+    fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),
     // 不注入 runVerifier/runContractVerifier：提交必须走真实默认执行链。
@@ -241,7 +241,7 @@ describe('Phase 2249 Step C verifier submission identity', () => {
     const consoleLog = vi.spyOn(console, 'log').mockImplementation(() => {});
     try {
       await subagentListCommand({
-        fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+        fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
       }, { claw: 'phase2249-claw', contract: f.contractId, json: true });
       const filtered = JSON.parse(consoleLog.mock.calls[0][0]);
       expect(filtered.entries).toEqual(expect.arrayContaining([
@@ -261,7 +261,7 @@ describe('Phase 2249 Step C verifier submission identity', () => {
 
       consoleLog.mockClear();
       await subagentListCommand({
-        fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+        fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
       }, { claw: 'phase2249-claw', contract: 'contract-other', json: true });
       const excluded = JSON.parse(consoleLog.mock.calls[0][0]);
       expect(excluded.entries).toEqual([]);
@@ -269,7 +269,7 @@ describe('Phase 2249 Step C verifier submission identity', () => {
 
       consoleLog.mockClear();
       await subagentListCommand({
-        fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+        fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
       }, { claw: 'phase2249-claw', contract: f.contractId });
       const text = consoleLog.mock.calls.flat().join('\n');
       expect(text).toContain('Total: 2 entries');
@@ -339,7 +339,7 @@ describe('Phase 2249 Step C verifier submission identity', () => {
   it('V05/V06: reconnecting one frozen execution is idempotent and changed input still conflicts', async () => {
     const root = await createTrackedTempDir('chestnut-phase2249-reconnect-');
     tempDirs.push(root);
-    const fs = new NodeFileSystem({ baseDir: root });
+    const fs = new NoFsyncFileSystem({ baseDir: root });
     const registry = new ToolRegistryImpl();
     const controlled = fakeLlm([textChunks('completed once')]);
     const runner = createDefaultSubagentExecutionRunner({

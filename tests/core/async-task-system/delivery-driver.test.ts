@@ -1,7 +1,7 @@
 /**
  * Phase 2296 Step E: unified delivery driver.
  *
- * Real NodeFileSystem for packet/attempt/submission records; the clock/timer
+ * Real NoFsyncFileSystem for packet/attempt/submission records; the clock/timer
  * and Messaging sender are controlled so retry/backoff and concurrency are
  * deterministic. No task execution is involved: a delivery failure never
  * touches a task directory.
@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { waitFor } from '../../helpers/wait-for.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
@@ -136,7 +136,7 @@ function makePacket(n: number, overrides: { content?: string } = {}): DeliveryPa
 }
 
 function fsWithWriteFailure(
-  inner: NodeFileSystem,
+  inner: NoFsyncFileSystem,
   predicate: (p: string) => boolean,
   failures: number,
 ): { fs: FileSystem; remaining: () => number } {
@@ -164,13 +164,13 @@ function fsWithWriteFailure(
 describe('Phase 2296 Step E: delivery driver', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let clock: ManualClock;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-driver-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     clock = new ManualClock();
   });
 

@@ -5,7 +5,7 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as fsp from 'fs/promises';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
 import {
@@ -29,7 +29,7 @@ async function setup() {
   cleanups.push(tempDir);
   const clawDir = path.join(tempDir, 'claws', 'claw-1');
   await fsp.mkdir(clawDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const { audit, events } = makeAudit();
   return { tempDir, clawDir, fs, audit, events };
 }

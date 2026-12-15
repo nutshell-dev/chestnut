@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_RESULTS_DIR,
 } from '../../../src/core/async-task-system/dirs.js';
@@ -18,12 +18,12 @@ const ID = '550e8401-e29b-41d4-a716-446655440701';
 const FULL = makeFullTaskId(ID);
 
 describe('Phase 2296 Step J: completion query', () => {
-  let tmpDir: string; let clawDir: string; let nodeFs: NodeFileSystem;
+  let tmpDir: string; let clawDir: string; let nodeFs: NoFsyncFileSystem;
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-query-');
     clawDir = path.join(tmpDir, 'claw');
     fs.mkdirSync(path.join(clawDir, TASKS_QUEUES_RESULTS_DIR), { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
   afterEach(async () => { await cleanupTempDir(tmpDir); });
 
@@ -79,7 +79,7 @@ describe('Phase 2296 Step J: completion query', () => {
       const v = Reflect.get(target, prop, target) as unknown;
       return typeof v === 'function' ? (v as (...a: unknown[]) => unknown).bind(target) : v;
     } });
-    expect((await readSubagentLog(faulty as NodeFileSystem, location)).kind).toBe('unknown');
+    expect((await readSubagentLog(faulty as NoFsyncFileSystem, location)).kind).toBe('unknown');
   });
 });
 

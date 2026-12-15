@@ -5,7 +5,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { persistCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
@@ -30,7 +30,7 @@ function idFor(n: number): string {
 async function fixture(tag: string) {
   const root = await createTrackedTempDir(`chestnut-cancel-query-${tag}-`);
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = new NoFsyncFileSystem({ baseDir: root });
   await activateQueueProtocol(fs, 3);
   const id = idFor(tag.length);
   const identity = {
@@ -79,7 +79,7 @@ async function targetAndObservation(
   return requestId;
 }
 
-async function snapshot(fs: NodeFileSystem): Promise<string> {
+async function snapshot(fs: NoFsyncFileSystem): Promise<string> {
   const entries = await fs.list('tasks', { recursive: true, includeDirs: true });
   return entries.map(entry => `${entry.path}:${entry.size}:${entry.mtime.getTime()}`).join('\n');
 }

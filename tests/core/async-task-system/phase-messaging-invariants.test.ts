@@ -1,4 +1,5 @@
 import { atsLifecycleFixture } from '../../helpers/ats-lifecycle-fixture.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 /**
  * Merged test file (mechanical consolidation, no assertion changes).
  * Sources (all shared the same messaging vi.mock — kept once at top):
@@ -200,7 +201,7 @@ describe('phase881.test.ts', () => {
 
   describe('phase 881: cancel error propagation through v2 authority', () => {
     it.each(['EACCES', 'ENOENT'])('preserves %s rename failure without reporting cancellation or inventing dispatch', async code => {
-      const fixture = await atsLifecycleFixture();
+      const fixture = await atsLifecycleFixture({ fsFactory: createNoFsyncFileSystem });
       const id = await fixture.schedule();
       const move = vi.spyOn(fixture.fs, 'move').mockRejectedValue(Object.assign(new Error(code), { code }));
       try {

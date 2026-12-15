@@ -28,6 +28,7 @@ import { INBOX_BATCH_MAX_ITEMS, INBOX_BATCH_MAX_FORMATTED_BYTES, formattedMessag
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
 import { createTestEventLoop } from '../../helpers/test-event-loop.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createMockLLMConfig } from '../_runtime-test-helpers.js';
 import { createInboxWriter, writeInboxAsync, decodeInbox, type InboxMessage } from '../../../src/foundation/messaging/index.js';
 
@@ -144,7 +145,7 @@ describe('inbox budget recovery matrix (Phase 1967 Step C)', () => {
 
   async function makeHarness(opts: { seedCount: number; seedOpts?: (i: number) => Partial<InboxMessage> }) {
     const audit = createMockAudit();
-    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit });
+    const deps = await makeRuntimeDeps({ clawDir: testClawDir, clawId: CLAW_ID, auditOverride: audit, fsFactory: createNoFsyncFileSystem });
     for (let i = 0; i < opts.seedCount; i++) {
       await writeInboxAsync(deps.systemFs, '.', makeSeedMessage(i, opts.seedOpts?.(i)), audit);
     }

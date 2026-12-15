@@ -7,7 +7,7 @@
  *  3. 仅 legacy paused 或 flat archive（progress 宣称 completed 亦然）→ unconfirmed
  *  4. active+archive（含 .creating）/ 双 archive / legacy+current → ContractLocationAmbiguityError
  *  5. archive payload 丢失或坏 JSON 仍 terminal；候选根为文件 → ContractLayoutCorruptedError 且磁盘不变
- *  6. 真 NodeFileSystem 缺失（FileNotFoundError）与注入 ENOENT → unconfirmed；
+ *  6. 真 NoFsyncFileSystem 缺失（FileNotFoundError）与注入 ENOENT → unconfirmed；
  *     EACCES/EIO/ENOTDIR 原异常上抛（含已发现 archive 后的后续候选失败）
  *  7. 非法 ID 拒绝且 stat 零调用；跨 claw 同 ID 只查询注入的根
  *  8. 成功/失败查询前后目录清单与文件字节不变；接口只需真实 stat
@@ -18,7 +18,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { FileNotFoundError, type FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import {
@@ -60,7 +60,7 @@ import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 let tmpDir: string;
 let clawDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: NoFsyncFileSystem;
 
 /** 查询只注入真实 stat 的窄对象，证明接口不需要 FileSystem 的其他能力。 */
 let statOnly: Pick<FileSystem, 'stat'>;
@@ -71,7 +71,7 @@ beforeEach(async () => {
   tmpDir = await createTempDir('test-terminal-fact-');
   clawDir = path.join(tmpDir, 'claws', 'test-claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   statOnly = { stat: (p: string) => nodeFs.stat(p) };
 });
 
@@ -274,7 +274,7 @@ describe('phase 1846 Step B: readContractTerminalFact', () => {
   });
 
   // 矩阵 6：缺席与 IO 失败严格区分
-  it('real NodeFileSystem: missing candidates raise FileNotFoundError and fold to unconfirmed', async () => {
+  it('real NoFsyncFileSystem: missing candidates raise FileNotFoundError and fold to unconfirmed', async () => {
     const contractId = makeContractId('c-absent');
     await expect(nodeFs.stat(`${CONTRACT_ACTIVE_DIR}/${contractId}`)).rejects.toBeInstanceOf(FileNotFoundError);
     await expect(readContractTerminalFact(statOnly, contractId)).resolves.toEqual({ kind: 'unconfirmed' });
@@ -322,7 +322,7 @@ describe('phase 1846 Step B: readContractTerminalFact', () => {
   it('same id in two claws: only the injected root is queried', async () => {
     const otherClawDir = path.join(tmpDir, 'claws', 'other-claw');
     await fsp.mkdir(otherClawDir, { recursive: true });
-    const otherFs = new NodeFileSystem({ baseDir: otherClawDir });
+    const otherFs = new NoFsyncFileSystem({ baseDir: otherClawDir });
     const contractId = makeContractId('c-shared');
 
     await nodeFs.ensureDir(`${CONTRACT_ARCHIVE_DIR}/completed/${contractId}`);

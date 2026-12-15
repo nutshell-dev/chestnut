@@ -8,7 +8,7 @@ import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { collectContractEvents } from '../../../src/core/contract/jobs/event-collector.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 function makeAudit() {
   return { write: () => {} };
@@ -27,14 +27,14 @@ function makeProgress(opts: {
 
 describe('phase 1487: collectContractEvents result shape', () => {
   let chestnutRoot: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   const sinceTs = new Date('2026-01-01').getTime();
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     chestnutRoot = path.join(tmpdir(), `event-collector-${randomUUID()}`);
     await fsAsync.mkdir(chestnutRoot, { recursive: true });
-    fs = new NodeFileSystem({ baseDir: chestnutRoot });
+    fs = new NoFsyncFileSystem({ baseDir: chestnutRoot });
   });
 
   afterEach(async () => {

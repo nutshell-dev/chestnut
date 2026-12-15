@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createContractNotificationAdapter } from '../../../src/assembly/contract-notification-adapter.js';
@@ -150,7 +150,7 @@ describe('phase 1832: 契约完成通知 → inbox → Runtime/指导 → provid
       const emit = createContractNotificationAdapter({
         streamWriter: { write: streamWrite } as unknown as StreamWriter,
         clawId,
-        systemFs: new NodeFileSystem({ baseDir: rootDir }),
+        systemFs: new NoFsyncFileSystem({ baseDir: rootDir }),
         selfClawRoot,
         auditWriter: audit,
       });
@@ -231,13 +231,13 @@ describe('phase 1832: 契约完成通知 → inbox → Runtime/指导 → provid
   describe('路二：observer 观察其他 claw（M05 event-collector/contract-observer）', () => {
     let motionDir: string;
     let motionPendingDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: NoFsyncFileSystem;
 
     beforeEach(async () => {
       motionDir = path.join(rootDir, 'motion');
       motionPendingDir = path.join(motionDir, 'inbox', 'pending');
       await fs.mkdir(motionPendingDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: rootDir });
+      nodeFs = new NoFsyncFileSystem({ baseDir: rootDir });
       // observer state v7：bootstrapDone=true 使首个 tick 即投递
       await fs.mkdir(path.join(motionDir, 'status'), { recursive: true });
       await fs.writeFile(path.join(motionDir, 'status', 'contract-observer-state.json'), JSON.stringify({

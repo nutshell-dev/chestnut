@@ -11,7 +11,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { loadContractYaml } from '../../../src/core/contract/persistence.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { isolateCorruptedFile } from '../../../src/core/contract/_isolation-helper.js';
 import * as nodeUtils from '../../../src/foundation/node-utils/index.js';
@@ -27,11 +27,11 @@ import { createToolRegistry } from '../../../src/foundation/tools/index.js';
  * 3. same-millisecond isolation → unique backup filenames
  */
 describe('Phase 958 corruption isolation', () => {
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => new NoFsyncFileSystem({ baseDir: dir });
 
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -42,7 +42,7 @@ describe('Phase 958 corruption isolation', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -171,11 +171,11 @@ describe('Phase 958 corruption isolation', () => {
  * 3. existing backup path → retry with new UUID instead of overwrite
  */
 describe('Phase 959 corruption isolation follow-up', () => {
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+  const fsFactory = (dir: string) => new NoFsyncFileSystem({ baseDir: dir });
 
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -186,7 +186,7 @@ describe('Phase 959 corruption isolation follow-up', () => {
     clawDir = path.join(tmpDir, 'claws', 'test-claw');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

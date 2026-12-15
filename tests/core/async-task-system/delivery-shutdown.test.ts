@@ -10,7 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { waitFor } from '../../helpers/wait-for.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
@@ -79,12 +79,12 @@ async function settle(): Promise<void> {
 describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-shutdown-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -269,12 +269,12 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
 describe('Phase 2296 Step E: system delivery-driver lifecycle', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-delivery-lifecycle-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     fs.mkdirSync(clawDir, { recursive: true });
   });
 

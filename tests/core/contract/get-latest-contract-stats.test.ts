@@ -8,7 +8,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import { getLatestContractStats } from '../../../src/core/contract/lightweight-query.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 describe('getLatestContractStats', () => {
   let testDir: string;
@@ -30,7 +30,7 @@ describe('getLatestContractStats', () => {
   });
 
   it('returns null when no active or archived contract exists', () => {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     expect(getLatestContractStats(nodeFs, '.')).toBeNull();
   });
 
@@ -39,7 +39,7 @@ describe('getLatestContractStats', () => {
     await fs.mkdir(activeDir, { recursive: true });
     await fs.writeFile(path.join(activeDir, 'contract.yaml'), 'title: Active Contract\n');
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const stats = getLatestContractStats(nodeFs, '.');
 
     expect(stats).toEqual({
@@ -82,7 +82,7 @@ describe('getLatestContractStats', () => {
     await fs.utimes(path.join(oldDir, 'contract.yaml'), now / 1000 - 10, now / 1000 - 10);
     await fs.utimes(path.join(newDir, 'contract.yaml'), now / 1000, now / 1000);
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const stats = getLatestContractStats(nodeFs, '.');
 
     expect(stats).toEqual({
@@ -103,7 +103,7 @@ describe('getLatestContractStats', () => {
       JSON.stringify({ schema_version: 1, subtasks: {} }),
     );
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const stats = getLatestContractStats(nodeFs, '.');
 
     expect(stats).toEqual({
@@ -128,7 +128,7 @@ describe('getLatestContractStats', () => {
       JSON.stringify({ schema_version: 1, subtasks: { a: { status: 'completed' } } }),
     );
 
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const stats = getLatestContractStats(nodeFs, '.');
 
     expect(stats?.title).toBe('Active Contract');

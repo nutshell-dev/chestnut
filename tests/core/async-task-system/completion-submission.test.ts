@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
-import { NodeFileSystem, type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { type AtomicWriteResult, type FileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from '../../../src/core/async-task-system/completion-owner.js';
 import { createDeliveryDriver, type DeliveryDriver } from '../../../src/core/async-task-system/delivery-driver.js';
 import {
@@ -26,7 +27,7 @@ import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 const TASK_ID = '901ac802-e29b-41d4-a716-446655440002';
 const OPTIONS = { terminal: 'done', disposition: 'returned', delivery: 'inbox' } as const;
 
-class SubmissionFaultFs extends NodeFileSystem {
+class SubmissionFaultFs extends NoFsyncFileSystem {
   failEnvelopeWrites = 0;
   failSubmissionWrites = 0;
   failSubmissionFileSyncs = 0;
@@ -168,7 +169,7 @@ describe('Phase 2302 Step R2A completion submission ownership', () => {
     await f.owner.complete(taskFor(), { content: 'submitted-before-crash', isError: false }, OPTIONS);
     expect(await readTaskCompletionRecord(f.fs, TASK_ID)).toBeUndefined();
 
-    const secondFs = new NodeFileSystem({ baseDir: f.root });
+    const secondFs = new NoFsyncFileSystem({ baseDir: f.root });
     const audit = makeMockAudit();
     const secondDriver = createDeliveryDriver({
       fs: secondFs, auditWriter: audit, writeInboxAsync: vi.fn(async () => undefined),

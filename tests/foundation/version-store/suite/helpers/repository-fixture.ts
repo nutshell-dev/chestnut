@@ -13,17 +13,24 @@ import {
 } from '../../../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../../../utils/temp.js';
+import { createNoFsyncFileSystem } from '../../../../utils/no-fsync-fs.js';
 import { git } from './git-trace.js';
+
+export type RepositoryDurability = 'real' | 'no-fsync';
 
 export interface LibraryAddress {
   ownerRoot: string;
   libraryId: string;
-  fsFactory(baseDir: string): NodeFileSystem;
+  fsFactory(baseDir: string): FileSystem;
   repositoryDir: string;
   workspaceParent: string;
 }
 
-export function libraryAt(ownerRoot: string, libraryId = 'library'): LibraryAddress {
+export function libraryAt(
+  ownerRoot: string,
+  libraryId = 'library',
+  options: { durability?: RepositoryDurability } = {},
+): LibraryAddress {
   const libraryDir = path.join(ownerRoot, 'version-store', libraryId);
   const repositoryDir = path.join(libraryDir, 'repository');
   return {
@@ -31,13 +38,15 @@ export function libraryAt(ownerRoot: string, libraryId = 'library'): LibraryAddr
     libraryId,
     repositoryDir,
     workspaceParent: path.join(libraryDir, 'workspaces'),
-    fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+    fsFactory: options.durability === 'real'
+      ? baseDir => new NodeFileSystem({ baseDir })
+      : createNoFsyncFileSystem,
   };
 }
 
 export interface RepositoryLayout extends LibraryAddress {
   root: string;
-  fs: NodeFileSystem;
+  fs: FileSystem;
   cleanup: () => Promise<void>;
 }
 
@@ -49,9 +58,12 @@ export interface RepositoryFixture extends RepositoryLayout {
   reopen: (options?: { exec?: typeof processExec.exec; audit?: AuditLog; fs?: FileSystem }) => Promise<VersionStore>;
 }
 
-export async function createRepositoryLayout(prefix = 'version-suite-'): Promise<RepositoryLayout> {
+export async function createRepositoryLayout(
+  prefix = 'version-suite-',
+  options: { durability?: RepositoryDurability } = {},
+): Promise<RepositoryLayout> {
   const root = await createTrackedTempDir(prefix);
-  const address = libraryAt(root);
+  const address = libraryAt(root, 'library', options);
   fsSync.mkdirSync(address.repositoryDir, { recursive: true });
   return {
     ...address,
@@ -89,8 +101,9 @@ export async function openRepository(
 export async function createRepositoryFixture(options: {
   prefix?: string;
   exec?: typeof processExec.exec;
+  durability?: RepositoryDurability;
 } = {}): Promise<RepositoryFixture> {
-  const layout = await createRepositoryLayout(options.prefix);
+  const layout = await createRepositoryLayout(options.prefix, { durability: options.durability });
   const { store, audit, events } = await openRepository(layout, {
     exec: options.exec,
     openMode: 'create-if-absent',

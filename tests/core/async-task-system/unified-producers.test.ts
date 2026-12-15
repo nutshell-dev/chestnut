@@ -2,7 +2,7 @@
  * Phase 2296 Step F: ordinary tool and subagent producers enter the v2
  * completion contract without any delivery send in the execution control flow.
  *
- * Real NodeFileSystem + real completion committer. A send spy proves the producer
+ * Real NoFsyncFileSystem + real completion committer. A send spy proves the producer
  * never sends; directory position and the v2 envelope prove the final consumer
  * state. Execution retries remain execution-owner behavior.
  */
@@ -10,7 +10,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -83,7 +83,7 @@ function subagentTask(overrides: Partial<SubAgentTask> = {}): SubAgentTask {
 describe('Phase 2296 Step F: unified producers', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let audit: AuditLog;
   let port: UnifiedCompletionPort;
 
@@ -93,7 +93,7 @@ describe('Phase 2296 Step F: unified producers', () => {
     for (const dir of [TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
       fs.mkdirSync(path.join(clawDir, dir), { recursive: true });
     }
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     audit = makeAudit();
     port = createUnifiedCompletionPort({ fs: nodeFs, now: () => '2026-12-02T01:00:00.000Z' });
   });

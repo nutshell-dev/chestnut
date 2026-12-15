@@ -1,12 +1,12 @@
 /**
  * Phase 2296 Step I: root-version ordering, explicit v1->v2 migration, legacy
- * terminal history and rollback baseline. Real NodeFileSystem.
+ * terminal history and rollback baseline. Real NoFsyncFileSystem.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -61,7 +61,7 @@ function task(overrides: Partial<ToolTask> = {}): ToolTask {
 describe('Phase 2296 Step I: startup migration and activation ordering', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-recovery-');
@@ -69,7 +69,7 @@ describe('Phase 2296 Step I: startup migration and activation ordering', () => {
     for (const dir of [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR]) {
       fs.mkdirSync(path.join(clawDir, dir), { recursive: true });
     }
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

@@ -14,7 +14,7 @@ import { TASKS_QUEUES_PENDING_DIR } from '../../../src/core/async-task-system/di
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { InboxWriter } from '../../../src/foundation/messaging/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { tmpdir } from 'node:os';
 import { createHash, randomUUID } from 'node:crypto';
 import * as path from 'node:path';
@@ -87,7 +87,7 @@ describe('pending queue overflow motion notify', () => {
       writeSync: vi.fn((msg) => { inboxWrites.push(msg as Record<string, unknown>); }),
     } as unknown as InboxWriter;
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
 
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -125,7 +125,7 @@ describe('pending queue overflow motion notify', () => {
   it('反向 2: selfInbox 未传 -> 保持既有行为 (0 writeSync, 0 audit NOTIFIED, 0 throw, audit OVERFLOW still emitted)', async () => {
     const { audit, writes } = makeMockAudit();
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
 
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
@@ -172,7 +172,7 @@ describe('pending queue overflow motion notify', () => {
       intent: 'test',
     }));
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
 
     const mockInbox: InboxWriter = {
       writeSync: vi.fn(),
@@ -208,7 +208,7 @@ describe('pending queue overflow motion notify', () => {
       writeSync: vi.fn((msg) => { inboxWrites.push(msg as Record<string, unknown>); }),
     } as unknown as InboxWriter;
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit, llm: {} as any, contractManager: {} as any,
@@ -311,7 +311,7 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
       writeSync: vi.fn((msg) => { inboxWrites.push(msg as Record<string, unknown>); }),
     } as unknown as InboxWriter;
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit, llm: {} as any, contractManager: {} as any,
@@ -344,7 +344,7 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
       writeSync: vi.fn((msg) => { inboxWrites.push(msg as Record<string, unknown>); }),
     } as unknown as InboxWriter;
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit, llm: {} as any, contractManager: {} as any,
@@ -386,7 +386,7 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
       writeSync: vi.fn((msg) => { inboxWrites.push(msg as Record<string, unknown>); }),
     } as unknown as InboxWriter;
 
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit, llm: {} as any, contractManager: {} as any,
@@ -421,7 +421,7 @@ describe('phase 7: overflow dedup (system-level overload, 1 notif per window)', 
 
   it('default pendingQueueMax falls back to PENDING_QUEUE_MAX (1000)', async () => {
     const { audit } = makeAudit();
-    const realFs = new NodeFileSystem({ baseDir });
+    const realFs = new NoFsyncFileSystem({ baseDir });
     const system = new AsyncTaskSystem(baseDir, realFs, {
       shortIdIndex: new InMemoryShortIdIndex(),
       auditWriter: audit, llm: {} as any, contractManager: {} as any,

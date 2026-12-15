@@ -5,7 +5,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs/promises';
 
 import * as path from 'path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { commitTerminalLifecycle } from '../../../src/core/contract/lifecycle.js';
 import { buildCancelledIntent, buildCompletedIntent } from '../../../src/core/contract/lifecycle-intent.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -13,13 +13,13 @@ import { makeContractId } from '../../../src/core/contract/types.js';
 
 let tmpDir: string;
 let clawDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: NoFsyncFileSystem;
 
 beforeEach(async () => {
   tmpDir = await createTempDir('test-lifecycle-commit-');
   clawDir = path.join(tmpDir, 'claws', 'test-claw');
   await fs.mkdir(clawDir, { recursive: true });
-  nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
 });
 
 afterEach(async () => {

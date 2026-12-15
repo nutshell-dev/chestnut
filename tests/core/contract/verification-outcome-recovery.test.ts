@@ -13,7 +13,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import * as fsp from 'fs/promises';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -28,14 +28,14 @@ afterEach(async () => {
 });
 
 let clawDir: string;
-let nodeFs: NodeFileSystem;
+let nodeFs: NoFsyncFileSystem;
 
 async function setup() {
   const tempDir = await createTempDir('phase1201-recovery-');
   cleanups.push(tempDir);
   clawDir = path.join(tempDir, 'claws', 'test-claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  nodeFs = new NodeFileSystem({ baseDir: clawDir });
+  nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   return { tempDir, clawDir };
 }
 
@@ -46,7 +46,7 @@ function makeManager(audit: any) {
     fs: nodeFs,
     audit,
     toolRegistry: createToolRegistry(),
-    fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),

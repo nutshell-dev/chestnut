@@ -18,7 +18,7 @@ import { createUnifiedCompletionPort } from '../../../src/core/async-task-system
  * 7. pending 消费：resume 意图残留须清理完成才执行业务（dispatch 驱动）。
  *
  * 构造惯例 mirror llm-wait-recovery.test.ts / llm-wait-wakeup.test.ts
- * （Map 手实现 FileSystem 子集）；dispatch 驱动用 NodeFileSystem + tempdir
+ * （Map 手实现 FileSystem 子集）；dispatch 驱动用 NoFsyncFileSystem + tempdir
  * （mirror lifecycle-outcome.test.ts）。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -33,7 +33,7 @@ import { activateQueueProtocol } from '../../../src/core/async-task-system/queue
 import type { SubAgentTask } from '../../../src/core/async-task-system/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   makeTaskSystemDeps,
   makeTaskExecutionStub,
@@ -800,7 +800,7 @@ describe('pending 消费确认 resume 意图清理完成再执行业务', () => 
 
   async function seedPendingWithIntent(opts?: { clearFails?: boolean }) {
     tempDir = await createTempDir();
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     const { factory: createWatcher } = createMockWatcherFactory(fs);
     const task = makeValidTask();
     const now = Date.now();

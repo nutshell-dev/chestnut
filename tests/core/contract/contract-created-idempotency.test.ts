@@ -15,13 +15,13 @@ import { randomUUID } from 'crypto';
 import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGING_WRITER_LIMITS_DEFAULT, renderStandardInboxMessage } from '../../../src/foundation/messaging/index.js';
 
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { contractCreatedInboxFormatter } from '../../../src/core/contract/inbox-formatters.js';
 import { contractCreatedNotificationBody } from '../../../src/templates/messages/index.js';
 
 describe('Phase 1955 Step D: contract_created idempotency', () => {
   let testDir: string;
-  let nfs: NodeFileSystem;
+  let nfs: NoFsyncFileSystem;
   let auditCalls: Array<{ type: string; cols: string[] }>;
   let reader: InboxReader;
   let writer: InboxWriter;
@@ -31,7 +31,7 @@ describe('Phase 1955 Step D: contract_created idempotency', () => {
     testDir = path.join(tmpdir(), `contract-idem-${randomUUID()}`);
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(testDir, { recursive: true });
-    nfs = new NodeFileSystem({ baseDir: testDir });
+    nfs = new NoFsyncFileSystem({ baseDir: testDir });
     auditCalls = [];
     const audit = {
       write(type: string, ...cols: (string | number)[]) {

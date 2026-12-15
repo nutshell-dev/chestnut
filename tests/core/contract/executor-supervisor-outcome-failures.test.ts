@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CronRunner } from '../../../src/foundation/cron/runner.js';
 import { CRON_AUDIT_EVENTS } from '../../../src/foundation/cron/audit-events.js';
 import { createExecutorSupervisorJob } from '../../../src/core/contract/jobs/executor-supervisor/index.js';
@@ -82,7 +82,7 @@ describe('Phase 2262 Step B/D: executor-supervisor outcomes and failures', () =>
         resolve: (clawId: ClawId) => ({ kind: 'local', clawDir: path.join(rootDir, 'claws', clawId as string) }),
       },
       motionClawId: makeClawId('motion'),
-      fsFactory: baseDir => new NodeFileSystem({ baseDir }),
+      fsFactory: baseDir => new NoFsyncFileSystem({ baseDir }),
       recoveryStateFactory: () => ({
         load: async (): Promise<SupervisorRecoveryLoad> => ({ kind: 'missing' }),
         save,

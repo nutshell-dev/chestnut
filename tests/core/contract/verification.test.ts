@@ -12,7 +12,7 @@ import { expectedHostScriptInvocation, hostScriptFile } from '../../helpers/host
 import { formatRejectionFeedback, runScriptVerification, runLLMVerification, runVerificationInBackground, runVerificationPipeline } from '../../../src/core/contract/verification.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { ProcessExecError } from '../../../src/foundation/process-exec/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { VerificationContext } from '../../../src/core/contract/verification.js';
 
@@ -130,7 +130,7 @@ describe('runScriptVerification (phase 990)', () => {
     const linkPath = path.join(contractDir, 'check.sh');
     nodeFs.symlinkSync(outsideFile, linkPath);
     try {
-      const ctx = makeCtx({ fs: new NodeFileSystem({ baseDir: contractDir }) });
+      const ctx = makeCtx({ fs: new NoFsyncFileSystem({ baseDir: contractDir }) });
       const result = await runScriptVerification(ctx, 'check.sh', contractDir);
       expect(result.passed).toBe(false);
       expect(result.feedback).toContain('安全拒绝');
@@ -164,7 +164,7 @@ describe('runLLMVerification (phase 963)', () => {
     try {
       const ctx = makeCtx({
         signal: controller.signal,
-        fs: new NodeFileSystem({ baseDir: contractDir }),
+        fs: new NoFsyncFileSystem({ baseDir: contractDir }),
         clawDir: contractDir,
         llm: {} as VerificationContext['llm'],
         toolRegistry: {} as VerificationContext['toolRegistry'],
@@ -185,7 +185,7 @@ describe('runLLMVerification (phase 963)', () => {
     const runVerifierWithCancel = vi.fn().mockResolvedValue({ passed: true, feedback: 'ok' });
     try {
       const ctx = makeCtx({
-        fs: new NodeFileSystem({ baseDir: contractDir }),
+        fs: new NoFsyncFileSystem({ baseDir: contractDir }),
         clawDir: contractDir,
         llm: {} as VerificationContext['llm'],
         runVerifierWithCancel,

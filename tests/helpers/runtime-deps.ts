@@ -1,6 +1,7 @@
 import * as path from 'path';
 import { makeTestAgentAccess } from './agent-access.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import type { AuditLog } from '../../src/foundation/audit/types.js';
 import { Snapshot } from '../../src/foundation/snapshot/index.js';
@@ -51,13 +52,15 @@ interface MakeRuntimeDepsInput {
    * If omitted, defaults to a real AuditWriter writing to <clawDir>/audit.tsv.
    */
   auditOverride?: AuditLog;
+  fsFactory?: (baseDir: string) => FileSystem;
 }
 
 export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<RuntimeDependencies> {
   const { clawDir, clawId = TEST_CLAW_ID } = input;
-  const systemFs = new NodeFileSystem({ baseDir: clawDir });
+  const fsFactory = input.fsFactory ?? ((dir: string) => new NodeFileSystem({ baseDir: dir }));
+  const systemFs = fsFactory(clawDir);
   initializeClawLayout(systemFs);
-  const clawFs = new NodeFileSystem({ baseDir: clawDir });
+  const clawFs = fsFactory(clawDir);
   const auditWriter = input.auditOverride ?? new AuditWriter(systemFs, 'audit.tsv', null);
   const snapshot = new Snapshot(clawDir, systemFs, auditWriter, SNAPSHOT_IGNORE_PATTERNS);
   const sessionManager = new DialogStore(systemFs, 'dialog', auditWriter, 'current.json', clawId);
@@ -94,7 +97,6 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
   // phase 1872 Step G: 工厂内完成首载（async 工厂）
   const skillRegistry = await createSkillSystem(systemFs, 'skills', auditWriter);
   const verifierRegistry = new ToolRegistryImpl();
-  const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
   const agentAccess = makeTestAgentAccess({ subject: clawId });
   const permissionChecker = createClawPermissionChecker({ clawDir, strict: true, audit: auditWriter, fs: clawFs });
   const contractManager = new ContractSystem({

@@ -2,7 +2,7 @@
  * Phase 2290 Step B: ordinary retrospective state queries must propagate the
  * original I/O failure instead of being folded into "absent".
  *
- * Every test uses the real NodeFileSystem, RetrospectiveStore and
+ * Every test uses the real NoFsyncFileSystem, RetrospectiveStore and
  * EvolutionSystem over a per-test temporary directory. Failures are injected
  * only at the FileSystem boundary; disk bytes and audit arguments are the
  * assertions.
@@ -11,7 +11,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { NodeFileSystem, isFileNotFound } from '../../../src/foundation/fs/index.js';
+import { isFileNotFound } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { EvolutionSystem, type MotionReviewContext } from '../../../src/core/evolution-system/system.js';
 import {
@@ -66,7 +67,7 @@ function auditEvent(
 interface Fixture {
   baseDir: string;
   motionDir: string;
-  motionFs: NodeFileSystem;
+  motionFs: NoFsyncFileSystem;
   clawsBaseDir: string;
   clawDir: string;
   contractId: ContractId;
@@ -78,7 +79,7 @@ interface Fixture {
 
 function managerFactory(): MotionReviewContext['clawContractManagerFactory'] {
   return (async (clawDir: string) => {
-    const clawFs = new NodeFileSystem({ baseDir: clawDir });
+    const clawFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const readFirst = async (paths: string[]): Promise<string> => {
       for (const candidate of paths) {
         try {
@@ -116,7 +117,7 @@ async function createFixture(): Promise<Fixture> {
   const clawDir = path.join(clawsBaseDir, 'claw-a');
   const contractId = makeContractId(`c-${randomUUID()}`);
 
-  const clawFs = new NodeFileSystem({ baseDir: clawDir });
+  const clawFs = new NoFsyncFileSystem({ baseDir: clawDir });
   await clawFs.ensureDir(`contract/active/${contractId}`);
   await clawFs.writeAtomic(
     `contract/active/${contractId}/contract.yaml`,
@@ -133,7 +134,7 @@ async function createFixture(): Promise<Fixture> {
     }),
   );
 
-  const motionFs = new NodeFileSystem({ baseDir: motionDir });
+  const motionFs = new NoFsyncFileSystem({ baseDir: motionDir });
   const audit = makeAudit();
   const taskSystem = createTestTaskSystem(motionDir, motionFs, audit.audit as never);
   taskOwners.push(taskSystem);
@@ -143,7 +144,7 @@ async function createFixture(): Promise<Fixture> {
     motionBaseDir: motionDir,
     motionAudit: audit.audit,
     clawsBaseDir,
-    clawFsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+    clawFsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawContractManagerFactory: managerFactory(),
   };
   const system = new EvolutionSystem({
@@ -177,7 +178,7 @@ interface ExistsProbe {
   restore: () => void;
 }
 
-function installExistsProbe(fs: NodeFileSystem, rules: ExistsRule[]): ExistsProbe {
+function installExistsProbe(fs: NoFsyncFileSystem, rules: ExistsRule[]): ExistsProbe {
   const calls: string[] = [];
   const counts = new Map<string, number>();
   const original = fs.exists.bind(fs);
@@ -207,7 +208,7 @@ function rowPath(contractId: ContractId, dir: 'ready' | 'dispatching' | 'submitt
   return `${base}/${contractId}.json`;
 }
 
-async function readOptional(fs: NodeFileSystem, filePath: string): Promise<string | null> {
+async function readOptional(fs: NoFsyncFileSystem, filePath: string): Promise<string | null> {
   try {
     return await fs.read(filePath);
   } catch (err) {
@@ -216,7 +217,7 @@ async function readOptional(fs: NodeFileSystem, filePath: string): Promise<strin
   }
 }
 
-async function rowSnapshot(fs: NodeFileSystem, contractId: ContractId): Promise<Record<string, string | null>> {
+async function rowSnapshot(fs: NoFsyncFileSystem, contractId: ContractId): Promise<Record<string, string | null>> {
   const paths = [
     rowPath(contractId, 'ready'),
     rowPath(contractId, 'dispatching'),
@@ -230,7 +231,7 @@ async function rowSnapshot(fs: NodeFileSystem, contractId: ContractId): Promise<
   return snapshot;
 }
 
-async function listNames(fs: NodeFileSystem, dir: string): Promise<string[]> {
+async function listNames(fs: NoFsyncFileSystem, dir: string): Promise<string[]> {
   try {
     return (await fs.list(dir, { includeDirs: false })).map(entry => entry.name).sort();
   } catch (err) {
@@ -239,7 +240,7 @@ async function listNames(fs: NodeFileSystem, dir: string): Promise<string[]> {
   }
 }
 
-async function taskFiles(fs: NodeFileSystem): Promise<string[]> {
+async function taskFiles(fs: NoFsyncFileSystem): Promise<string[]> {
   const dirs = [
     TASKS_QUEUES_PENDING_DIR,
     TASKS_QUEUES_RUNNING_DIR,
@@ -760,7 +761,7 @@ describe('Phase 2290 Step B: ordinary retrospective query failures', () => {
         expect(await taskFiles(f.motionFs)).toEqual([]);
         probe.restore();
 
-        const recoveredFs = new NodeFileSystem({ baseDir: f.motionDir });
+        const recoveredFs = new NoFsyncFileSystem({ baseDir: f.motionDir });
         const recoveredAudit = makeAudit();
         const recoveredTasks = createTestTaskSystem(f.motionDir, recoveredFs, recoveredAudit.audit as never);
         taskOwners.push(recoveredTasks);

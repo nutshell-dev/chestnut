@@ -1,7 +1,7 @@
 // Fixture execution guard only; explicit barriers and terminal observations control ordering.
 const FIXTURE_EXECUTION_BUDGET_MS = 30_000;
 import { vi } from 'vitest';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { NodeFileSystem, type FileSystem } from '../../src/foundation/fs/index.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
@@ -16,16 +16,20 @@ export function barrier<T = void>() {
 }
 
 /** Real owner + real filesystem. Only execution and watching are controlled edges. */
-export async function atsLifecycleFixture(options: { waitGate?: import('../../src/core/async-task-system/llm-wait-state.js').LLMWaitGate } = {}) {
+export async function atsLifecycleFixture(options: {
+  waitGate?: import('../../src/core/async-task-system/llm-wait-state.js').LLMWaitGate;
+  fsFactory?: (baseDir: string) => FileSystem;
+} = {}) {
   const root = await createTrackedTempDir('ats-lifecycle-');
-  const fs = new NodeFileSystem({ baseDir: root });
+  const { fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir }), ...systemOptions } = options;
+  const fs = fsFactory(root);
   const audit = makeMockAudit();
   const registry = new ToolRegistryImpl();
   const execution = makeTaskExecutionStub();
   const index = new InMemoryShortIdIndex();
   const writeInbox = vi.fn(async () => undefined);
   const createOwner = () => new AsyncTaskSystem(root, fs, {
-    ...options,
+    ...systemOptions,
     ...makeTaskSystemDeps(undefined, fs, root),
     auditWriter: audit, shortIdIndex: index, registry, execution,
     createWatcher: createMockWatcherFactory(fs).factory,

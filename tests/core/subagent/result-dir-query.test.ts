@@ -18,7 +18,7 @@ import {
   resolveSubagentRunDir,
   type SubagentJsonValue,
 } from '../../../src/core/subagent/index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
@@ -81,7 +81,7 @@ async function seedExecution(input: (resultDir: string) => unknown, tag = 'query
   tempDirs.push(root);
   const clawDir = path.join(root, 'claw');
   await fsp.mkdir(clawDir, { recursive: true });
-  const fs = new NodeFileSystem({ baseDir: clawDir });
+  const fs = new NoFsyncFileSystem({ baseDir: clawDir });
   const location = {
     runId: 'verifier-attempt-11111111-1111-1111-1111-111111111111',
     resultDir: 'tasks/sync/subagent/verifier-attempt-11111111-1111-1111-1111-111111111111',

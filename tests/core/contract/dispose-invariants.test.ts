@@ -18,7 +18,7 @@ import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeAudit, makeMockAudit, waitForNextAuditEvent, waitForNthAuditEvent } from '../../helpers/audit.js';
 import { waitFor } from '../../helpers/wait-for.js';
@@ -70,7 +70,7 @@ describe('ContractSystem.close() async await verifier termination', () => {
   let testDir: string;
   let clawDir: string;
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let emitter: EventEmitter;
 
   beforeEach(async () => {
@@ -83,7 +83,7 @@ describe('ContractSystem.close() async await verifier termination', () => {
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     // phase 376: makeAudit 拿 emitter、test 用 waitForNextAuditEvent 替原 polling
     const { audit: mockAudit, emitter: em } = makeAudit();
     emitter = em;
@@ -95,7 +95,7 @@ describe('ContractSystem.close() async await verifier termination', () => {
       audit: mockAudit as any,
       llm: mockLlm,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -167,7 +167,7 @@ describe('ContractSystem.close() async await verifier termination', () => {
       fs: nodeFs,
       audit: makeMockAudit() as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),});
@@ -218,13 +218,13 @@ describe('phase 1152 G.5: cancelContract saveProgress before abort order', () =>
   let manager: ContractSystem;
   /** phase 1872 Step F: 构造期 onNotify holder（测试在断言前指向当次收集器）。 */
   let onNotifySink: ((event: { type: string }) => void) | undefined;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tempDir = await createTempDir();
     clawDir = path.join(tempDir, 'claws', 'test-claw');
     await fs.mkdir(clawDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const captureAudit = {
       write: () => {},
     };
@@ -235,7 +235,7 @@ describe('phase 1152 G.5: cancelContract saveProgress before abort order', () =>
       fs: nodeFs,
       audit: captureAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},
     notifyClaw: vi.fn(),
@@ -363,7 +363,7 @@ describe('phase 1020 / r124 C fork — cancel propagation 装配端真实施', (
   let testDir: string;
   let clawDir: string;
   let manager: ContractSystem;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
   let emitter: EventEmitter;
 
   beforeEach(async () => {
@@ -376,7 +376,7 @@ describe('phase 1020 / r124 C fork — cancel propagation 装配端真实施', (
     await fs.rm(testDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(clawDir, { recursive: true });
 
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     // phase 376: makeAudit 拿 emitter、test 用 waitForNextAuditEvent 替原 polling
     const { audit: mockAudit, emitter: em } = makeAudit();
     emitter = em;
@@ -388,7 +388,7 @@ describe('phase 1020 / r124 C fork — cancel propagation 装配端真实施', (
       audit: mockAudit as any,
       llm: mockLlm,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       runContractVerifier: mockRunContractVerifier,
     clawsDir: '/tmp/test/claws',
     deliverCancellation: async () => {},

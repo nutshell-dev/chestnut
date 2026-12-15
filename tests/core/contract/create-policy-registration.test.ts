@@ -11,7 +11,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { promises as fs } from 'fs';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -37,7 +37,7 @@ describe('phase 1862 Step H (CT-D9): create policy registration surface', () => 
     manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: {
         write: (...args: string[]) => { auditWrites.push(args); },
         preview: (s: string) => s,
@@ -45,7 +45,7 @@ describe('phase 1862 Step H (CT-D9): create policy registration surface', () => 
         summary: (s: string) => s,
       } as never,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: `${tempDir}/claws`,
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),

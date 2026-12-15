@@ -16,7 +16,7 @@
  *   （SoT 归 running 目录 + task-recovery 处置），不代表本进程在途。
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { LLMOrchestrator } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { readTaskQueueCounts } from '../../../src/core/async-task-system/index.js';
@@ -59,7 +59,7 @@ describe('phase 1869 Step E: queued 生命周期核证（合法等待事实）',
 
   async function setup() {
     tempDir = await createTempDir();
-    const mockFs = new NodeFileSystem({ baseDir: tempDir });
+    const mockFs = new NoFsyncFileSystem({ baseDir: tempDir });
     const { factory: createWatcher } = createMockWatcherFactory(mockFs);
     await mockFs.ensureDir('tasks');
     system = createTestTaskSystem(tempDir, mockFs, makeAudit().audit, createHangingMockLLM(), { createWatcher });

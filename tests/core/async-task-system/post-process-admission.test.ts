@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
-import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from '../../../src/core/async-task-system/completion-owner.js';
 import { createDeliveryDriver, type DeliveryDriver } from '../../../src/core/async-task-system/delivery-driver.js';
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
@@ -16,7 +17,7 @@ const OPTIONS = { terminal: 'done', disposition: 'returned', delivery: 'inbox' }
 const ADMISSION_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; admission is event-driven.
 const OUTCOME: TaskExecutionOutcome = { content: 'raw-output', sourceIsError: false, sourceKind: 'completed' };
 
-class ProcessingFaultFs extends NodeFileSystem {
+class ProcessingFaultFs extends NoFsyncFileSystem {
   failEnvelopeWrites = 0;
   failStartedSyncs = 0;
   failDeferWrites = 0;

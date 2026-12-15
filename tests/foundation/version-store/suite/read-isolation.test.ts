@@ -75,7 +75,7 @@ describe('Phase2333 A4 READ-ISOLATION', { timeout: VERSION_SUITE_LONG_RUNNER_TIM
   });
 
   it('keeps completed journal read and public inspection zero-write zero-sync', async () => {
-    layout = await createRepositoryLayout('phase2333-read-completed-');
+    layout = await createRepositoryLayout('phase2333-read-completed-', { durability: 'real' });
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });
     const base = await setup.store.readPublished();
     const workspace = await setup.store.begin({ operationId: 'read-completed-begin', base });
@@ -108,7 +108,7 @@ describe('Phase2333 A4 READ-ISOLATION', { timeout: VERSION_SUITE_LONG_RUNNER_TIM
   });
 
   it('keeps interleaved query and owned-action diagnostics separate per invocation', async () => {
-    layout = await createRepositoryLayout('phase2333-read-diagnostics-');
+    layout = await createRepositoryLayout('phase2333-read-diagnostics-', { durability: 'real' });
     const setup = await openRepository(layout, { openMode: 'create-if-absent' });
     const base = await setup.store.readPublished();
     const workspace = await setup.store.begin({ operationId: 'read-diagnostic-begin', base });

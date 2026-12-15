@@ -10,7 +10,7 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import type { ContractNotification } from '../../../src/core/contract/notification.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeContractYaml } from '../../helpers/contract-yaml.js';
@@ -76,10 +76,10 @@ async function setupRace(): Promise<RaceFixture> {
     const manager = new ContractSystem({
       clawDir,
       clawId: 'race-claw',
-      fs: new NodeFileSystem({ baseDir: clawDir }),
+      fs: new NoFsyncFileSystem({ baseDir: clawDir }),
       audit: { write: () => {} } as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: path.join(tempDir, 'claws'),
       deliverCancellation: async () => {},
       notifyClaw: () => Promise.resolve(),
@@ -135,7 +135,7 @@ describe('Phase 1198 Step D: terminal lifecycle races', () => {
   }
 
   async function assertBothIntentsPreserved(contractId: string, expectedStates: ArchiveState[]) {
-    const clawFs = new NodeFileSystem({ baseDir: fx.clawDir });
+    const clawFs = new NoFsyncFileSystem({ baseDir: fx.clawDir });
     const { intents } = await readLifecycleIntentsForContract(
       clawFs,
       { write: () => {} } as any,

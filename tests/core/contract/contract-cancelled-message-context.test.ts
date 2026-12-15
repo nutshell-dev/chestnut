@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as path from 'path';
 import { promises as fs } from 'fs';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
@@ -129,8 +129,8 @@ function expectNoFabrication(content: string): void {
   expect(content).not.toContain('重做');
 }
 
-/** FS 包装：仅对指定目录的 async list 注入失败，其余方法委托真实 NodeFileSystem。 */
-function wrapListFailure(nodeFs: NodeFileSystem, failDir: string): FileSystem {
+/** FS 包装：仅对指定目录的 async list 注入失败，其余方法委托真实 NoFsyncFileSystem。 */
+function wrapListFailure(nodeFs: NoFsyncFileSystem, failDir: string): FileSystem {
   return new Proxy(nodeFs as unknown as FileSystem, {
     get(_t, prop) {
       if (prop === 'list') {
@@ -173,7 +173,7 @@ describe('phase 1833: 契约取消通知 → inbox → Runtime/指导 → provid
       await fs.mkdir(clawRoot, { recursive: true });
       const streamWrite = vi.fn();
       const { audit } = makeAudit();
-      const nodeFs = new NodeFileSystem({ baseDir: rootDir });
+      const nodeFs = new NoFsyncFileSystem({ baseDir: rootDir });
       const emit = createContractNotificationAdapter({
         streamWriter: { write: streamWrite } as unknown as StreamWriter,
         clawId,
@@ -258,14 +258,14 @@ describe('phase 1833: 契约取消通知 → inbox → Runtime/指导 → provid
   describe('路二：observer 观察其他 claw 的取消（M05）', () => {
     let motionDir: string;
     let motionPendingDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: NoFsyncFileSystem;
     const CLAW = 'claw-1';
 
     beforeEach(async () => {
       motionDir = path.join(rootDir, 'motion');
       motionPendingDir = path.join(motionDir, 'inbox', 'pending');
       await fs.mkdir(motionPendingDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: rootDir });
+      nodeFs = new NoFsyncFileSystem({ baseDir: rootDir });
       await fs.mkdir(path.join(motionDir, 'status'), { recursive: true });
       await fs.writeFile(path.join(motionDir, 'status', 'contract-observer-state.json'), JSON.stringify({
         version: 7,

@@ -18,7 +18,8 @@ import {
 import { SubAgent } from '../../src/core/subagent/agent.js';
 import { NoopStreamWriter, NoopAuditWriter } from '../../src/core/subagent/noop-writers.js';
 import { createDialogStore } from '../../src/foundation/dialog-store/index.js';
-import { IGNORE_PATTERN, NodeFileSystem, isFileNotFound } from '../../src/foundation/fs/index.js';
+import { IGNORE_PATTERN, isFileNotFound } from '../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { decodeInbox, writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
@@ -465,7 +466,7 @@ describe('Task System + SubAgent', () => {
         if (attempts.length === 1) throw new Error('reference delivery rejected by fixture');
         await writeInboxAsync(...args);
       };
-      const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
+      const patchedFs = new NoFsyncFileSystem({ baseDir: ctx.tempDir });
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
       const failSystem = createTestTaskSystem(ctx.tempDir, patchedFs, audit, createMockLLM([{
         content: [{ type: 'text', text: largeText }],
@@ -502,7 +503,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('move failure preserves pending work and original error; retry executes once without a fabricated result', async ({ ctx }) => {
-      const patchedFs = new NodeFileSystem({ baseDir: ctx.tempDir });
+      const patchedFs = new NoFsyncFileSystem({ baseDir: ctx.tempDir });
       const originalMove = patchedFs.move.bind(patchedFs);
       const moveError = new Error('Simulated move failure');
       let failMove = true;

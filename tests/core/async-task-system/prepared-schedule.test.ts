@@ -6,7 +6,7 @@ import { rmSync, mkdirSync, statSync } from 'node:fs';
 
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { PREPARED_CLAIM_STAGING_PREFIX } from '../../../src/core/async-task-system/constants.js';
 import {
@@ -86,14 +86,14 @@ async function placeTaskFile(
 
 describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let system: AsyncTaskSystem;
   let audit: ReturnType<typeof makeAudit>;
 
   beforeEach(async () => {
     baseDir = await createTempDir('prepared-schedule-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = new NoFsyncFileSystem({ baseDir });
     audit = makeAudit();
     system = await ready(createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
   });
@@ -124,7 +124,7 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
       await stopOwners();
       rmSync(baseDir, { recursive: true, force: true });
       mkdirSync(baseDir, { recursive: true });
-      fs = new NodeFileSystem({ baseDir });
+      fs = new NoFsyncFileSystem({ baseDir });
       audit = makeAudit();
       system = await ready(createTestTaskSystem(baseDir, fs, audit.audit as import('../../../src/foundation/audit/writer.js').AuditWriter));
 
@@ -275,13 +275,13 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
 
 describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let audit: ReturnType<typeof makeAudit>;
 
   beforeEach(async () => {
     baseDir = await createTempDir('prepared-schedule-race-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = new NoFsyncFileSystem({ baseDir });
     audit = makeAudit();
   });
 
@@ -347,7 +347,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
 
     // 模拟并发 winner + dispatcher：loser exclusive create 时 winner 已提交
     // pending 且被 claim 移到 running，随后报告 EEXIST。
-    class WinnerClaimedFs extends NodeFileSystem {
+    class WinnerClaimedFs extends NoFsyncFileSystem {
       override async writeExclusive(p: string, content: string): Promise<void> {
         if (p.startsWith(TASKS_QUEUES_PENDING_DIR)) {
           await super.writeAtomic(p, JSON.stringify(winnerTask, null, 2));
@@ -380,7 +380,7 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
   it('fails closed with typed indeterminate when EEXIST conflicts but the winner never becomes readable', async () => {
     const prepared = makePrepared();
 
-    class PhantomConflictFs extends NodeFileSystem {
+    class PhantomConflictFs extends NoFsyncFileSystem {
       override async writeExclusive(p: string, content: string): Promise<void> {
         if (p.startsWith(TASKS_QUEUES_PENDING_DIR)) {
           const err = new Error('file already exists') as NodeJS.ErrnoException;
@@ -436,13 +436,13 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
 
 describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let audit: ReturnType<typeof makeAudit>;
 
   beforeEach(async () => {
     baseDir = await createTempDir('prepared-claim-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = new NoFsyncFileSystem({ baseDir });
     audit = makeAudit();
   });
 
@@ -456,7 +456,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
   }
 
   /** winner 在 claim 落盘后、task 发布前崩潰（claim 已提交、task 从未发布）。 */
-  class CrashAfterClaimFs extends NodeFileSystem {
+  class CrashAfterClaimFs extends NoFsyncFileSystem {
     override async writeExclusive(p: string, content: string): Promise<void> {
       if (p.startsWith(TASKS_QUEUES_PENDING_DIR)) {
         throw new Error('simulated crash before task publish');
@@ -478,7 +478,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
     // 屏障：L 的首次四态扫描看不到任何 task file（扫描发生在 W 创建之前），
     // 直到 L 自己的 claim O_EXCL 之后才恢复真实视图。
-    class ScanBlindFs extends NodeFileSystem {
+    class ScanBlindFs extends NoFsyncFileSystem {
       private blind = true;
       override async exists(p: string): Promise<boolean> {
         if (this.blind && !p.startsWith(TASKS_QUEUES_CLAIMS_DIR)) return false;
@@ -537,7 +537,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
     // Phase 1947 Step B：新发布协议（staging + link）下 claim 路径可见即完整；
     // 本用例保留为 legacy/外部损坏 claim 的读取侧防御——首读为空串、重读得到完整 claim。
-    class PartialClaimFs extends NodeFileSystem {
+    class PartialClaimFs extends NoFsyncFileSystem {
       private servedPartial = false;
       override async read(p: string): Promise<string> {
         if (!this.servedPartial && p.startsWith(TASKS_QUEUES_CLAIMS_DIR)) {
@@ -573,7 +573,7 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
     // Phase 1947 Step B：claim 由 linkExclusiveSync 原子发布——拦截点迁到 link 层
     // （override writeExclusive 会误拦 staging 写入而非 claim 发布）。
-    class PhantomClaimFs extends NodeFileSystem {
+    class PhantomClaimFs extends NoFsyncFileSystem {
       override linkExclusiveSync(from: string, to: string): void {
         if (to.startsWith(TASKS_QUEUES_CLAIMS_DIR)) {
           const err = new Error('file already exists') as NodeJS.ErrnoException;
@@ -656,13 +656,13 @@ describe('AsyncTaskSystem.schedulePrepared stable claim (Phase 1904 Step D)', ()
 
 describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step B)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let audit: ReturnType<typeof makeAudit>;
 
   beforeEach(async () => {
     baseDir = await createTempDir('prepared-claim-atomic-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = new NoFsyncFileSystem({ baseDir });
     audit = makeAudit();
   });
 
@@ -690,7 +690,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
     let signalEntered!: () => void;
     const stagingEntered = new Promise<void>(resolve => { signalEntered = resolve; });
     const stagingRelease = new Promise<void>(resolve => { releaseStaging = resolve; });
-    class BarrierFs extends NodeFileSystem {
+    class BarrierFs extends NoFsyncFileSystem {
       override async writeExclusive(p: string, content: string): Promise<void> {
         if (p.startsWith(TASKS_QUEUES_CLAIMS_DIR) && path.basename(p).startsWith(PREPARED_CLAIM_STAGING_PREFIX)) {
           signalEntered();
@@ -762,7 +762,7 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
 
   it('staging 清理失败：schedule 仍成功且写 prepared_claim_staging_cleanup_failed audit（不静默）', async () => {
     const prepared = makePrepared();
-    class StagingDeleteFailsFs extends NodeFileSystem {
+    class StagingDeleteFailsFs extends NoFsyncFileSystem {
       override async delete(p: string): Promise<void> {
         if (path.basename(p).startsWith(PREPARED_CLAIM_STAGING_PREFIX)) {
           throw new Error('EIO injected');
@@ -787,13 +787,13 @@ describe('AsyncTaskSystem.schedulePrepared claim atomic publish (Phase 1947 Step
 
 describe('AsyncTaskSystem.schedulePrepared path/content identity binding (Phase 1908 Step D)', () => {
   let baseDir: string;
-  let fs: NodeFileSystem;
+  let fs: NoFsyncFileSystem;
   let audit: ReturnType<typeof makeAudit>;
 
   beforeEach(async () => {
     baseDir = await createTempDir('prepared-binding-');
     mkdirSync(baseDir, { recursive: true });
-    fs = new NodeFileSystem({ baseDir });
+    fs = new NoFsyncFileSystem({ baseDir });
     audit = makeAudit();
   });
 

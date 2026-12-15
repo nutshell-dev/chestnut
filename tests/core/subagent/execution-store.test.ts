@@ -1,14 +1,15 @@
 import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import * as path from 'node:path';
-import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSubagentExecutionStore,
   SubagentExecutionStoreError,
 } from '../../../src/core/subagent/execution-store.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
-class InjectingFileSystem extends NodeFileSystem {
+class InjectingFileSystem extends NoFsyncFileSystem {
   constructor(
     baseDir: string,
     private readonly inject: (
@@ -32,9 +33,9 @@ describe('Phase 2248 Step C execution store', () => {
     tempDir = undefined;
   });
 
-  async function setup(tag: string, fs?: NodeFileSystem) {
+  async function setup(tag: string, fs?: NoFsyncFileSystem) {
     tempDir = await createTrackedTempDir(`chestnut-exec-store-${tag}-`);
-    const filesystem = fs ?? new NodeFileSystem({ baseDir: tempDir });
+    const filesystem = fs ?? new NoFsyncFileSystem({ baseDir: tempDir });
     const resultDir = 'results/run';
     const location = { runId: 'run-a', resultDir };
     const left = createSubagentExecutionStore({ fs: filesystem, resultDir, newAttemptId: () => 'opaque-left' });
@@ -219,7 +220,7 @@ describe('Phase 2289 Step B execution-store content boundary', () => {
 
   it('B09: new outcome reads back verbatim and an old captured outcome stays byte-identical', async () => {
     tempDir = await createTrackedTempDir('chestnut-exec-store-phase2289-b09-');
-    const fs = new NodeFileSystem({ baseDir: tempDir });
+    const fs = new NoFsyncFileSystem({ baseDir: tempDir });
     const location = { runId: 'b09-new', resultDir: 'results/b09-new' };
     const store = createSubagentExecutionStore({ fs, resultDir: location.resultDir });
     const input = await store.prepareInput(location, makeTestPreparedSubagentInput('b09 new'));

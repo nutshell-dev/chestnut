@@ -14,7 +14,7 @@ import * as os from 'os';
 import * as path from 'path';
 import { ContractSystem } from '../../../src/core/contract/manager.js';
 import { ContractAuditor } from '../../../src/core/contract/contract-auditor.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.js';
 import { loadAllActiveContracts, loadActiveContract } from '../../../src/core/contract/discovery.js';
@@ -183,14 +183,14 @@ describe('maybeAuditStep loadActive silent catch audit emit (phase 160)', () => 
 
   // phase 1872 Step F: auditor 构造参数一次固定（attachAuditor setter 退役）
   function makeManager(overrides?: { auditor?: unknown }) {
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     return new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: { write: auditWrite, __brand: 'AuditLog' , preview: (s: string) => s, message: (s: string) => s, summary: (s: string) => s} as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -305,14 +305,14 @@ describe('contract_id derive (phase 282 Step B)', () => {
 
   it('loadProgress returns ProgressData with contract_id from caller', async () => {
     const mockAudit = makeMockAudit();
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: mockAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -332,14 +332,14 @@ describe('contract_id derive (phase 282 Step B)', () => {
 
   it('legacy contract_id field in JSON → migration emit + ignored', async () => {
     const mockAudit = makeMockAudit();
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: mockAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -374,14 +374,14 @@ describe('contract_id derive (phase 282 Step B)', () => {
 
   it('saveProgress does not write contract_id or status fields', async () => {
     const mockAudit = makeMockAudit();
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: mockAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -402,14 +402,14 @@ describe('contract_id derive (phase 282 Step B)', () => {
 
   it('load ignores legacy status field and derives from subtasks', async () => {
     const mockAudit = makeMockAudit();
-    const nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    const nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
     const manager = new ContractSystem({
       clawDir,
       clawId: 'test-claw',
       fs: nodeFs,
       audit: mockAudit as any,
       toolRegistry: createToolRegistry(),
-      fsFactory: (dir: string) => new NodeFileSystem({ baseDir: dir }),
+      fsFactory: (dir: string) => new NoFsyncFileSystem({ baseDir: dir }),
       clawsDir: '/tmp/test/claws',
       deliverCancellation: async () => {},
       notifyClaw: vi.fn(),
@@ -453,7 +453,7 @@ describe('Contract discovery (phase 1194 Step A)', () => {
   let tmpDir: string;
   let clawDir: string;
   let activeDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -465,7 +465,7 @@ describe('Contract discovery (phase 1194 Step A)', () => {
     activeDir = path.join(clawDir, 'contract', 'active');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(activeDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {
@@ -745,7 +745,7 @@ describe('creation visibility boundary — lightweight query (Phase 1197 Step A)
   let tmpDir: string;
   let clawDir: string;
   let activeDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: NoFsyncFileSystem;
 
   beforeEach(async () => {
     tmpDir = path.join(
@@ -757,7 +757,7 @@ describe('creation visibility boundary — lightweight query (Phase 1197 Step A)
     activeDir = path.join(clawDir, 'contract', 'active');
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent: cleanup */ });
     await fs.mkdir(activeDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = new NoFsyncFileSystem({ baseDir: clawDir });
   });
 
   afterEach(async () => {

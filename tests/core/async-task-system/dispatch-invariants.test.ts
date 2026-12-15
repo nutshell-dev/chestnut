@@ -1,4 +1,5 @@
 import { atsLifecycleFixture } from '../../helpers/ats-lifecycle-fixture.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 /**
  * Merged test file (mechanical consolidation, no assertion changes).
@@ -260,7 +261,7 @@ describe('phase 871: move failure keeps running file', () => {
 
 describe('missing tool uses completion authority and retains failed queue moves', () => {
   it.each([false, true])('missing tool, injected rename failure=%s', async failMove => {
-    const f = await atsLifecycleFixture();
+    const f = await atsLifecycleFixture({ fsFactory: createNoFsyncFileSystem });
     let move: ReturnType<typeof vi.spyOn> | undefined;
     try {
       const id = '550e8400-e29b-41d4-a716-446655440884';

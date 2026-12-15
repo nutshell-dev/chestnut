@@ -5,7 +5,8 @@
  * via replaceTaskSystem() for tests that need custom mockLLM / audit setups.
  */
 import { test as base } from 'vitest';
-import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
@@ -15,7 +16,7 @@ import type { WatcherFactory } from '../../src/foundation/file-watcher/index.js'
 
 export interface TaskTestCtx {
   readonly tempDir: string;
-  readonly mockFs: NodeFileSystem;
+  readonly mockFs: FileSystem;
   readonly registry: ToolRegistryImpl;
   readonly taskSystem: AsyncTaskSystem;
   readonly createWatcher: WatcherFactory;
@@ -25,7 +26,7 @@ export interface TaskTestCtx {
 export const test = base.extend<{ ctx: TaskTestCtx }>({
   ctx: async ({}, use) => {
     const tempDir = await createTempDir();
-    const mockFs = new NodeFileSystem({ baseDir: tempDir });
+    const mockFs = createNoFsyncFileSystem(tempDir);
     const { factory: createWatcher } = createMockWatcherFactory(mockFs);
     await mockFs.ensureDir('tasks');
     let currentSystem = createTestTaskSystem(tempDir, mockFs, makeAudit().audit, undefined, { createWatcher });
