@@ -20,7 +20,6 @@ import {
 } from '../utils/temp.js';
 import type { RetentionScope } from '../utils/resource-retention.js';
 import {
-  archiveRunEvidence,
   readRunIdentity,
   recordProcessAction,
 } from '../utils/process-action-evidence.js';
@@ -125,13 +124,6 @@ export async function finishConfigRepairCase<T>(
     }
   }, async () => {
     if (completionFailed) return;
-    const identity = readRunIdentity();
-    if (identity !== undefined) {
-      const archived = archiveRunEvidence(identity);
-      if (archived.kind === 'blocked') {
-        return retainAndThrow(new Error('process evidence archive incomplete', { cause: archived.error }));
-      }
-    }
     try {
       await cleanupTempDir(workspace.root);
     } catch (cleanup) {

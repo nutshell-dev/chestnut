@@ -423,8 +423,6 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/process-workspace-isolation.integration.test.ts',
   // Phase 2280 E07: real Watchdog/PM recovery combinations (same isolation job).
   'tests/watchdog/process-owner-recovery.integration.test.ts',
-  // Phase 2279 D2: real Node verify CLI over synthetic acceptance evidence; no product processes.
-  'tests/design/process-termination-acceptance.integration.test.ts',
 ];
 
 /**
