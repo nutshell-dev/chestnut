@@ -2,15 +2,10 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FileSystem } from '../../../../src/foundation/fs/index.js';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
-import * as processExec from '../../../../src/foundation/process-exec/index.js';
-import {
-  createVersionStore,
-  type VersionStore,
-} from '../../../../src/foundation/version-store/index.js';
-import { makeAudit } from '../../../helpers/audit.js';
+import type { VersionStore } from '../../../../src/foundation/version-store/index.js';
 import { seedLegacyHistoryRepository } from '../legacy-history-fixture.js';
 import {
   convertOperationsToLegacyFixture,
@@ -22,6 +17,7 @@ import { git } from './helpers/git-trace.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import {
   createRepositoryLayout,
+  openRepository,
   type RepositoryLayout,
 } from './helpers/repository-fixture.js';
 
@@ -37,14 +33,12 @@ interface OpenOptions {
 }
 
 async function open(layout: RepositoryLayout, options: OpenOptions = {}): Promise<VersionStore> {
-  if (options.exec !== undefined) vi.spyOn(processExec, 'exec').mockImplementation(options.exec);
-  return createVersionStore({
-    ownerRoot: layout.ownerRoot,
-    libraryId: layout.libraryId,
-    fsFactory: baseDir => options.fs ?? layout.fsFactory(baseDir),
-    audit: makeAudit().audit,
+  const { store } = await openRepository(layout, {
+    exec: options.exec,
+    fs: options.fs,
     openMode: 'create-if-absent',
   });
+  return store;
 }
 
 function descriptor(repositoryDir: string): Record<string, unknown> {

@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as fsSync from 'node:fs';
 import * as processExec from '../../../../src/foundation/process-exec/index.js';
 import type { PublishInput } from '../../../../src/foundation/version-store/index.js';
@@ -12,20 +12,6 @@ import { traceGit } from './helpers/git-trace.js';
 import { beginEdit, writeFiles } from './helpers/workspace-fixture.js';
 
 const REAL_EXEC = processExec.exec;
-
-/** Keep retained fault/tracer helpers on the real exec while the public factory is spied. */
-async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
-  const unwound: typeof REAL_EXEC = async (file, args, options) => {
-    const spy = vi.mocked(processExec.exec);
-    spy.mockImplementation(REAL_EXEC);
-    try {
-      return await execute(file, args, options);
-    } finally {
-      spy.mockImplementation(unwound);
-    }
-  };
-  return fixture.reopen({ exec: unwound });
-}
 
 describe('A4 OPERATION-IDENTITY', () => {
   let fixture: RepositoryFixture;
@@ -55,7 +41,7 @@ describe('A4 OPERATION-IDENTITY', () => {
     const repositoryBefore = treeFact(fixture.repositoryDir);
     const workspacesBefore = treeFact(fixture.workspaceParent);
     const trace = traceGit();
-    const reopened = await reopenWithExec(fixture, trace.execute);
+    const reopened = await fixture.reopen({ exec: trace.execute });
     const mutationStart = trace.calls.length;
 
     await expect(reopened.begin(beginInput)).resolves.toEqual(workspace);

@@ -31,19 +31,6 @@ const FILE = 'skills/a/SKILL.md';
 const PUBLISHED = 'refs/version/published';
 const OPERATIONS = 'refs/version/operations/';
 
-async function reopenWithExec(fixture: RepositoryFixture, execute: typeof REAL_EXEC) {
-  const unwound: typeof REAL_EXEC = async (file, args, options) => {
-    const spy = vi.mocked(processExec.exec);
-    spy.mockImplementation(REAL_EXEC);
-    try {
-      return await execute(file, args, options);
-    } finally {
-      spy.mockImplementation(unwound);
-    }
-  };
-  return fixture.reopen({ exec: unwound });
-}
-
 async function withRepository(
   prefix: string,
   run: (fixture: RepositoryFixture) => Promise<void>,
@@ -149,7 +136,7 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const injected = injectGitFault(
         (args, stdin) => isPublishedCas(args, stdin), { cause: failure.cause }, barrier,
       );
-      const losingStore = await reopenWithExec(f, injected.execute);
+      const losingStore = await f.reopen({ exec: injected.execute });
       const pending = losingStore.publishRoot(request);
       try {
         await barrier.waitUntilReached();
@@ -218,7 +205,7 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         }
         return REAL_EXEC(file, args, options);
       };
-      const losingStore = await reopenWithExec(f, exec);
+      const losingStore = await f.reopen({ exec });
 
       const finalGeneration = currentGeneration;
       const result = {
