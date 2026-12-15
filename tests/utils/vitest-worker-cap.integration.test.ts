@@ -7,7 +7,6 @@ import { runChildProcess } from './child-process.js';
 const CHILD_TIMEOUT_MS = 25_000;
 const PROJECT_NAMES = [
   'fast',
-  'resource',
   'isolated',
   'integration-process',
   'integration-io',
@@ -44,8 +43,7 @@ interface WorkerCase {
 
 const DEFAULT_CAPS: Record<ProjectName, number> = {
   fast: Math.min(os.cpus().length, 4),
-  resource: 2,
-  isolated: 2,
+  isolated: Math.min(os.cpus().length, 4),
   'integration-process': 2,
   'integration-io': 2,
   infra: 1,
@@ -54,8 +52,7 @@ const DEFAULT_CAPS: Record<ProjectName, number> = {
 const EXPECTED_TOPOLOGY: Record<ProjectName, Omit<ResolvedProject,
   'name' | 'maxWorkers' | 'fileParallelism'>> = {
   fast: { pool: 'threads', isolate: false, groupOrder: 0, testTimeout: 15_000, hookTimeout: 10_000 },
-  resource: { pool: 'threads', isolate: false, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
-  isolated: { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
+  isolated: { pool: 'threads', isolate: true, groupOrder: 0, testTimeout: 15_000, hookTimeout: 10_000 },
   'integration-process': { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 30_000, hookTimeout: 15_000 },
   'integration-io': { pool: 'threads', isolate: true, groupOrder: 1, testTimeout: 15_000, hookTimeout: 10_000 },
   infra: { pool: 'threads', isolate: true, groupOrder: 2, testTimeout: 60_000, hookTimeout: 30_000 },
@@ -114,7 +111,7 @@ function expectResolvedConfiguration(observation: Observation, workerCase: Worke
 
   const publishFile = path.resolve(__dirname, '../utils/resource-retention.test.ts');
   expect(observation.files.filter(([, moduleId]) => path.resolve(moduleId) === publishFile)
-    .map(([project]) => project)).toEqual(['resource']);
+    .map(([project]) => project)).toEqual(['fast']);
   expect(observation.files.length).toBeGreaterThan(0);
   const fileKeys = observation.files.map(([project, moduleId]) => `${project}\0${moduleId}`);
   expect(new Set(fileKeys).size).toBe(fileKeys.length);

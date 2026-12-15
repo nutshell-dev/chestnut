@@ -195,23 +195,18 @@ export function loadConfiguredIsolatedFiles(configSource) {
   return loadConfiguredFiles(configSource, ISOLATED_LIST_NAMES);
 }
 
-export function loadConfiguredResourceFiles(configSource) {
-  return loadConfiguredFiles(configSource, ['RESOURCE_FILES']);
-}
-
 function matchesConfiguredFile(file, patterns) {
   return [...patterns].some((pattern) =>
     pattern === file || (pattern.includes('*') && matchesTestPattern(file, pattern)));
 }
 
-export function classifyAuditHits(hits, isolatedFiles, resourceFiles = new Set()) {
+export function classifyAuditHits(hits, isolatedFiles) {
   return hits.map((hit) => {
     const isolated = matchesConfiguredFile(hit.file, isolatedFiles);
-    const resource = matchesConfiguredFile(hit.file, resourceFiles);
     return {
       ...hit,
       isolated,
-      project: isolated ? 'isolated' : resource ? 'resource' : 'fast',
+      project: isolated ? 'isolated' : 'fast',
     };
   });
 }
@@ -223,8 +218,7 @@ async function main() {
     scanProcessOutputGlobalState(repo),
   ]);
   const isolated = loadConfiguredIsolatedFiles(config);
-  const resource = loadConfiguredResourceFiles(config);
-  const hits = classifyAuditHits(result.hits, isolated, resource);
+  const hits = classifyAuditHits(result.hits, isolated);
   const unregistered = hits.filter((hit) => !hit.isolated);
   console.log(JSON.stringify({
     count: hits.length,
