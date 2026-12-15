@@ -9,9 +9,7 @@
  * fake watcher（mirror daemon-loop-fatal-budget.test.ts），真 timer、真常量。
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import * as os from 'os';
 import * as path from 'path';
-import { randomUUID } from 'crypto';
 import * as fs from 'fs';
 import { startDaemonLoop } from '../../src/daemon/daemon-loop.js';
 import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
@@ -19,6 +17,8 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { EventLoop } from '../../src/core/event-loop/index.js';
 import type { Watcher, WatchEvent, WatcherFactory } from '../../src/foundation/file-watcher/index.js';
 import { INTERRUPT_POLL_MAX_ERRORS } from '../../src/daemon/constants.js';
+import { createTrackedTempDirSync, cleanupTempDirSync } from '../utils/temp.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
 function createMockAudit() {
   const entries: [string, ...(string | number)[]][] = [];
@@ -61,15 +61,14 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
   const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   beforeEach(() => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    agentDir = path.join(os.tmpdir(), `daemon-close-fail-${randomUUID()}`);
+    agentDir = createTrackedTempDirSync('daemon-close-fail-');
     fs.mkdirSync(path.join(agentDir, 'inbox', 'pending'), { recursive: true });
     lastCaptured = undefined;
     closeImpl.mockClear();
   });
 
   afterEach(() => {
-    fs.rmSync(agentDir, { recursive: true, force: true });
+    cleanupTempDirSync(agentDir);
     vi.restoreAllMocks();
   });
 
@@ -83,6 +82,7 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
       label: '[test daemon]',
       audit: audit as never,
       createWatcher: failingCloseWatcherFactory,
+      onFatalExhausted: vi.fn().mockResolvedValue(undefined),
     });
   }
 
@@ -132,14 +132,17 @@ describe('phase 1952 Step B: interrupt watcher close 次失败留证', () => {
     const handle = startWith(run, audit);
 
     // 等 watcher 创建（首个 tick 启动）
-    await vi.waitFor(() => { expect(lastCaptured?.onError).toBeDefined(); });
+    await vi.waitFor(
+      () => { expect(lastCaptured?.onError).toBeDefined(); },
+      { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
+    );
     for (let i = 0; i < INTERRUPT_POLL_MAX_ERRORS; i++) {
       lastCaptured!.onError!(new Error(`poll err ${i}`));
     }
 
     await vi.waitFor(() => {
       expect(closeFailedEntries(audit, 'disable').length).toBe(1);
-    });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     expect(closeFailedEntries(audit, 'disable')[0].some(c => String(c).includes('close boom'))).toBe(true);
     // disable 主事实仍保留，close 次失败独立留证
     expect(audit.entries.some(e => e[0] === DAEMON_AUDIT_EVENTS.LOOP_INTERRUPT_POLLER_DISABLED)).toBe(true);

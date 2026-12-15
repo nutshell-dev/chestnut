@@ -11,7 +11,7 @@
  * 生命周期，LLM retry / chain iteration 等调度语义迁至 tests/core/event-loop。
  */
 
-import { describe, it, expect, vi, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { startDaemonLoop } from '../../src/daemon/daemon-loop.js';
 import { waitForInbox } from '../../src/core/event-loop/inbox-watcher.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
@@ -20,6 +20,7 @@ import type { FileSystem } from '../../src/foundation/fs/types.js';
 import { createWatcher } from '../../src/foundation/file-watcher/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { EventLoop } from '../../src/core/event-loop/index.js';
+import { createTrackedTempDirSync, cleanupTempDirSync } from '../utils/temp.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 
@@ -36,36 +37,48 @@ vi.mock('../../src/foundation/file-watcher/index.js', () => ({
 // ─── daemon-loop lifecycle ────────────────────────────────────────────────────
 
 describe('startDaemonLoop - EventLoop delegation', () => {
-  const EVENTLOOP_TICK_MS = 30;   // mock run wall time budget
-  const EVENTLOOP_STARTUP_MS = 10; // daemon-loop startup settle budget
+  let agentDir: string;
+
+  beforeEach(() => {
+    agentDir = createTrackedTempDirSync('daemon-delegation-test-');
+  });
 
   afterEach(() => {
+    cleanupTempDirSync(agentDir);
     vi.useRealTimers();
     vi.clearAllMocks();
   });
 
   it('delegates each tick to eventLoop.run() and stops cleanly', async () => {
     const mockAudit = { write: vi.fn(), preview: vi.fn((s: string) => s), message: vi.fn((s: string) => s), summary: vi.fn((s: string) => s) };
-    const run = vi.fn().mockImplementation(async () => {
-      await new Promise(r => setTimeout(r, EVENTLOOP_TICK_MS));
+    let markRunEntered!: () => void;
+    let releaseRun!: () => void;
+    const runEntered = new Promise<void>(r => { markRunEntered = r; });
+    const run = vi.fn().mockImplementation(() => {
+      markRunEntered();
+      return new Promise<void>(r => { releaseRun = r; });
     });
-    const abort = vi.fn();
+    const abort = vi.fn(() => { releaseRun?.(); });
+    const onFatalExhausted = vi.fn().mockResolvedValue(undefined);
     const eventLoop = { run, abort } as unknown as EventLoop;
 
-    const { stop } = startDaemonLoop({
+    const { promise, stop } = startDaemonLoop({
       fsFactory,
       eventLoop,
-      agentDir: '/tmp/daemon-delegation-test',
+      agentDir,
       clawId: 'daemon-delegation-test',
       label: '[delegation-test]',
       audit: mockAudit as unknown as AuditLog,
+      onFatalExhausted,
     });
 
-    await new Promise(r => setTimeout(r, EVENTLOOP_STARTUP_MS));
+    await runEntered;
     stop();
+    await promise;
 
     expect(run).toHaveBeenCalledTimes(1);
     expect(abort).toHaveBeenCalledTimes(1);
+    expect(onFatalExhausted).not.toHaveBeenCalled();
   });
 });
 
