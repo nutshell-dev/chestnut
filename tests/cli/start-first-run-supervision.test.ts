@@ -12,26 +12,37 @@
  * 4. ensure 失败：init 产物保留，Motion 后续动作零次，错误显式暴露。
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { cleanupTempDirSync, createTrackedTempDirSync } from '../utils/temp.js';
+
+interface SupervisionRunState {
+  readonly order: string[];
+  failSetup: boolean;
+  configExistsAtEnsure: boolean | undefined;
+  readonly workspaceRoot: string;
+  closed: boolean;
+}
 
 const h = vi.hoisted(() => ({
-  order: [] as string[],
-  failSetup: false,
-  configExistsAtEnsure: undefined as boolean | undefined,
-  workspaceRoot: '',
+  current: null as SupervisionRunState | null,
 }));
+
+function recordStep(run: SupervisionRunState | null, step: string): void {
+  if (run && !run.closed) run.order.push(step);
+}
 
 vi.mock('../../src/cli/first-run-setup.js', () => ({
   runFirstRunSetup: vi.fn(async () => {
-    h.order.push('setup');
-    if (h.failSetup) throw new Error('setup boom');
+    const run = h.current;
+    recordStep(run, 'setup');
+    if (run?.failSetup) throw new Error('setup boom');
+    if (!run) throw new Error('runFirstRunSetup requires an active supervision run');
     // 模拟 probe-before-commit 的成功提交：写真实 global config，ensure 时必须已存在
-    const chestnutDir = path.join(h.workspaceRoot, '.chestnut');
+    const chestnutDir = path.join(run.workspaceRoot, '.chestnut');
     fs.mkdirSync(chestnutDir, { recursive: true });
     fs.writeFileSync(path.join(chestnutDir, 'config.yaml'), 'version: "1"\n');
     return {
@@ -51,14 +62,21 @@ vi.mock('../../src/cli/start-llm-gate.js', () => ({
   applyStartLLMOptions: vi.fn(async () => {}),
   START_GATE_EXIT_CODE: 3,
   ensureStartLLMVerified: vi.fn(async () => {
-    h.order.push('llm-gate');
+    const run = h.current;
+    recordStep(run, 'llm-gate');
     return { snapshot: { config: {}, identity: 'test-gate-identity', operationalIdentity: 'test-gate-identity' }, probe: { model: 'test-model' }, via: 'start' };
   }),
 }));
 
 vi.mock('../../src/cli/commands/motion.js', () => ({
-  initCommand: vi.fn(async () => { h.order.push('motion-init'); }),
-  chatCommand: vi.fn(async () => { h.order.push('chat'); }),
+  initCommand: vi.fn(async () => {
+    const run = h.current;
+    recordStep(run, 'motion-init');
+  }),
+  chatCommand: vi.fn(async () => {
+    const run = h.current;
+    recordStep(run, 'chat');
+  }),
   stopCommand: vi.fn(async () => {}),
   motionOutboxCommand: vi.fn(async () => {}),
 }));
@@ -72,28 +90,31 @@ vi.mock('../../src/foundation/process-manager/index.js', async (importOriginal) 
     ...actual,
     // phase 1282 Step B: start 只消费 ensureRunning（ready-winner convergence），
     // 不再组合 isAlive+spawn。
-    createProcessManagerForCLI: vi.fn(() => ({
-      requestRunMode: vi.fn(async () => ({
-        kind: 'committed',
-        requestId: 'request-1',
-        intent: { revision: 1, mode: 'running', requestId: 'request-1' },
-        targetGenerationId: null,
-        evidenceId: 'intent:1',
-      })),
-      ensureRunning: vi.fn(async () => {
-        h.order.push('daemon-spawn');
-        return { kind: 'spawned', pid: 4242 };
-      }),
-      readActiveBusinessFact: vi.fn(() => ({
-        kind: 'ok',
-        generationId: 'gen-test',
-        raw: encodeMotionLLMReadyFact({
-          generationId: 'gen-test',
-          llmIdentity: 'test-gate-identity',
-          committedAt: '2026-09-29T00:00:00.000Z',
+    createProcessManagerForCLI: vi.fn(() => {
+      const run = h.current;
+      return {
+        requestRunMode: vi.fn(async () => ({
+          kind: 'committed',
+          requestId: 'request-1',
+          intent: { revision: 1, mode: 'running', requestId: 'request-1' },
+          targetGenerationId: null,
+          evidenceId: 'intent:1',
+        })),
+        ensureRunning: vi.fn(async () => {
+          recordStep(run, 'daemon-spawn');
+          return { kind: 'spawned', pid: 4242 };
         }),
-      })),
-    })),
+        readActiveBusinessFact: vi.fn(() => ({
+          kind: 'ok',
+          generationId: 'gen-test',
+          raw: encodeMotionLLMReadyFact({
+            generationId: 'gen-test',
+            llmIdentity: 'test-gate-identity',
+            committedAt: '2026-09-29T00:00:00.000Z',
+          }),
+        })),
+      };
+    }),
   };
 });
 
@@ -105,13 +126,16 @@ vi.mock('../../src/core/contract/index.js', async (importOriginal) => {
     // （createMotionContractActionContext 内经 createContractSystem 工厂构造）——
     // mock 目标随装配收口从 ContractSystem 类迁到 createContractSystem 工厂。
     // phase 1901 Step B: motion context 注册 summon-verify policy，mock 补 registerCreatePolicy。
-    createContractSystem: vi.fn(async () => ({
-      registerCreatePolicy: vi.fn(),
-      create: async (): Promise<string> => {
-        h.order.push('contract-create');
-        return 'onboarding-test';
-      },
-    })),
+    createContractSystem: vi.fn(async () => {
+      const run = h.current;
+      return {
+        registerCreatePolicy: vi.fn(),
+        create: async (): Promise<string> => {
+          recordStep(run, 'contract-create');
+          return 'onboarding-test';
+        },
+      };
+    }),
   };
 });
 
@@ -120,11 +144,14 @@ vi.mock('../../src/foundation/messaging/index.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/foundation/messaging/index.js')>();
   return {
     ...actual,
-    createClawNotifier: vi.fn(() => ({
-      notify: vi.fn(() => { h.order.push('notify'); }),
-      notifyAsync: vi.fn(async () => {}),
-      notifyIntentAsync: vi.fn(async () => {}),
-    })),
+    createClawNotifier: vi.fn(() => {
+      const run = h.current;
+      return {
+        notify: vi.fn(() => { recordStep(run, 'notify'); }),
+        notifyAsync: vi.fn(async () => {}),
+        notifyIntentAsync: vi.fn(async () => {}),
+      };
+    }),
   };
 });
 
@@ -136,17 +163,17 @@ vi.mock('readline', () => ({
 }));
 
 const fsFactory = (baseDir: string) => createNoFsyncFileSystem(baseDir);
-const startDeps = () => ({
+const startDeps = (run: SupervisionRunState) => ({
   fsFactory,
   rootConfig: {
-    isInitialized: () => fs.existsSync(path.join(h.workspaceRoot, '.chestnut', 'config.yaml')),
+    isInitialized: () => fs.existsSync(path.join(run.workspaceRoot, '.chestnut', 'config.yaml')),
     loadGlobal: vi.fn(),
     saveGlobal: vi.fn(),
     patchPrimary: vi.fn(),
     // Phase 1911 Step D：typed 初始化状态面（本测试治监督边界，非 init 协议，
     // mock 保持「config 在 = ready」的旧语义）
     inspectInitialization: () => ({
-      state: fs.existsSync(path.join(h.workspaceRoot, '.chestnut', 'config.yaml'))
+      state: fs.existsSync(path.join(run.workspaceRoot, '.chestnut', 'config.yaml'))
         ? 'ready' as const
         : 'absent' as const,
     }),
@@ -154,47 +181,57 @@ const startDeps = () => ({
   },
 });
 
-let tmpDir: string;
+let currentRun: SupervisionRunState;
 let savedRoot: string | undefined;
+let startCommand: typeof import('../../src/cli/commands/start.js').startCommand;
 
-function makeEnsureSupervision(fail = false) {
+function makeEnsureSupervision(run: SupervisionRunState, fail = false) {
   return vi.fn(async () => {
-    h.order.push('ensure');
-    h.configExistsAtEnsure = fs.existsSync(
-      path.join(h.workspaceRoot, '.chestnut', 'config.yaml'),
+    recordStep(run, 'ensure');
+    run.configExistsAtEnsure = fs.existsSync(
+      path.join(run.workspaceRoot, '.chestnut', 'config.yaml'),
     );
     if (fail) throw new Error('watchdog spawn failed');
   });
 }
 
+beforeAll(async () => {
+  ({ startCommand } = await import('../../src/cli/commands/start.js'));
+});
+
 beforeEach(() => {
-  h.order = [];
-  h.failSetup = false;
-  h.configExistsAtEnsure = undefined;
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'phase1280-start-'));
-  h.workspaceRoot = tmpDir;
+  const workspaceRoot = createTrackedTempDirSync('phase1280-start-');
+  currentRun = {
+    order: [],
+    failSetup: false,
+    configExistsAtEnsure: undefined,
+    workspaceRoot,
+    closed: false,
+  };
+  h.current = currentRun;
   savedRoot = process.env.CHESTNUT_ROOT;
-  process.env.CHESTNUT_ROOT = tmpDir;
+  process.env.CHESTNUT_ROOT = workspaceRoot;
   vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 
 afterEach(() => {
+  currentRun.closed = true;
+  h.current = null;
   if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
   else process.env.CHESTNUT_ROOT = savedRoot;
-  fs.rmSync(tmpDir, { recursive: true, force: true });
+  cleanupTempDirSync(currentRun.workspaceRoot);
   vi.restoreAllMocks();
 });
 
 describe('start first-run deferred supervision (phase 1280)', () => {
   it('全新 workspace：setup 提交后 ensure 一次，再进入 Motion 动作', async () => {
-    const { startCommand } = await import('../../src/cli/commands/start.js');
-    const ensureSupervision = makeEnsureSupervision();
+    const ensureSupervision = makeEnsureSupervision(currentRun);
 
-    await startCommand(startDeps(), { ensureSupervision });
+    await startCommand(startDeps(currentRun), { ensureSupervision });
 
     expect(ensureSupervision).toHaveBeenCalledTimes(1);
     // 严格顺序：setup 提交 < ensure < Motion 后续动作（无 pre-init spawn）
-    expect(h.order).toEqual([
+    expect(currentRun.order).toEqual([
       'setup',
       'llm-gate',
       'ensure',
@@ -205,20 +242,19 @@ describe('start first-run deferred supervision (phase 1280)', () => {
       'chat',
     ]);
     // ensure 时 bootstrap config 已完整落盘
-    expect(h.configExistsAtEnsure).toBe(true);
+    expect(currentRun.configExistsAtEnsure).toBe(true);
   });
 
   it('已初始化 workspace：不执行 init，ensure 一次后进入 Motion 动作', async () => {
-    fs.mkdirSync(path.join(tmpDir, '.chestnut'), { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, '.chestnut', 'config.yaml'), 'version: "1"\n');
-    const { startCommand } = await import('../../src/cli/commands/start.js');
-    const ensureSupervision = makeEnsureSupervision();
+    fs.mkdirSync(path.join(currentRun.workspaceRoot, '.chestnut'), { recursive: true });
+    fs.writeFileSync(path.join(currentRun.workspaceRoot, '.chestnut', 'config.yaml'), 'version: "1"\n');
+    const ensureSupervision = makeEnsureSupervision(currentRun);
 
-    await startCommand(startDeps(), { ensureSupervision });
+    await startCommand(startDeps(currentRun), { ensureSupervision });
 
     expect(ensureSupervision).toHaveBeenCalledTimes(1);
     // 严格顺序：ensure < Motion 后续动作；零 init
-    expect(h.order).toEqual([
+    expect(currentRun.order).toEqual([
       'llm-gate',
       'ensure',
       'motion-init',
@@ -227,30 +263,43 @@ describe('start first-run deferred supervision (phase 1280)', () => {
       'notify',
       'chat',
     ]);
-    expect(h.configExistsAtEnsure).toBe(true);
+    expect(currentRun.configExistsAtEnsure).toBe(true);
   });
 
   it('setup 失败：ensure 零次、Motion 后续动作零次，错误显式暴露', async () => {
-    h.failSetup = true;
-    const { startCommand } = await import('../../src/cli/commands/start.js');
-    const ensureSupervision = makeEnsureSupervision();
+    currentRun.failSetup = true;
+    const ensureSupervision = makeEnsureSupervision(currentRun);
 
-    await expect(startCommand(startDeps(), { ensureSupervision }))
+    await expect(startCommand(startDeps(currentRun), { ensureSupervision }))
       .rejects.toThrow(/chestnut start failed/);
 
     expect(ensureSupervision).not.toHaveBeenCalled();
-    expect(h.order).toEqual(['setup']);
+    expect(currentRun.order).toEqual(['setup']);
   });
 
   it('ensure 失败：setup 产物保留，Motion 后续动作零次，错误显式暴露', async () => {
-    const { startCommand } = await import('../../src/cli/commands/start.js');
-    const ensureSupervision = makeEnsureSupervision(true);
+    const ensureSupervision = makeEnsureSupervision(currentRun, true);
 
-    await expect(startCommand(startDeps(), { ensureSupervision }))
+    await expect(startCommand(startDeps(currentRun), { ensureSupervision }))
       .rejects.toThrow(/chestnut start failed.*watchdog spawn failed/);
 
-    expect(h.order).toEqual(['setup', 'llm-gate', 'ensure']);
+    expect(currentRun.order).toEqual(['setup', 'llm-gate', 'ensure']);
     // setup 产物保留
-    expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'config.yaml'))).toBe(true);
+    expect(fs.existsSync(path.join(currentRun.workspaceRoot, '.chestnut', 'config.yaml'))).toBe(true);
+  });
+
+  it('关闭的 RunState 拒绝迟到步骤，不污染当前 invocation', () => {
+    const staleRun: SupervisionRunState = {
+      order: [],
+      failSetup: false,
+      configExistsAtEnsure: undefined,
+      workspaceRoot: currentRun.workspaceRoot,
+      closed: true,
+    };
+
+    recordStep(staleRun, 'late');
+
+    expect(staleRun.order).toEqual([]);
+    expect(currentRun.order).toEqual([]);
   });
 });
