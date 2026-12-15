@@ -245,6 +245,8 @@ const VI_MOCK_FILES = [
   // 'tests/foundation/process/stop-race.test.ts',
   // phase 2280 E05: stop-real-race no longer uses vi.mock; the list follows real sites.
   'tests/foundation/process-manager/ensure-running.test.ts',  // phase 1282 Step A: vi.mock constants
+  'tests/foundation/process-manager/spawn-invariants.test.ts',  // phase 2350 Step C: pure fake/vi.mock, moved from integration-process
+  'tests/foundation/process-manager/spawn-lifecycle-invariants.test.ts',  // phase 2350 Step C: pure fake/vi.mock, moved from integration-process
   // phase 2280: orphan-cleanup uses injected disposition seams, no vi.mock constants.
   'tests/daemon/pre-assemble-admission.test.ts',  // phase 2280 B03: vi.mock claw-identity/topology/audit
   'tests/daemon/daemon-entry-admission.test.ts',  // phase 2280 E05: vi.mock daemon/assembly entry seams
@@ -373,8 +375,7 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/foundation/process-exec.test.ts',
   'tests/foundation/process-exec/**/*.test.ts',
   'tests/foundation/process/**/*.test.ts',
-  'tests/foundation/process-manager/*spawn*.test.ts',
-  'tests/foundation/process-manager/ready-spawn*.test.ts',
+  // Phase 2350 Step C: pure fake spawn suites moved to VI_MOCK_FILES; dead ready-spawn pattern removed.
   'tests/cli/daemon.test.ts',
   'tests/cli/already-running-sentinel.test.ts',
   'tests/core/async-task-system/migrated-exec.test.ts',

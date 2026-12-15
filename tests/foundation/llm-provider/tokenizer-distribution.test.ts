@@ -187,48 +187,50 @@ async function expectHelp(filename: string, context: TestContext): Promise<void>
 }
 
 describe.sequential('tokenizer distribution demand loading', () => {
-  for (const format of FORMATS) {
-    for (const family of FAMILIES) {
-      it(`${format} loads only ${family.family} after descriptor and meter creation`, async context => {
-        const observation = await observeBridge(format, family.family, context);
+  describe.concurrent('intact distribution assets', () => {
+    for (const format of FORMATS) {
+      for (const family of FAMILIES) {
+        it(`${format} loads only ${family.family} after descriptor and meter creation`, async context => {
+          const observation = await observeBridge(format, family.family, context);
+          expect(observation.importedAssets).toEqual([]);
+          expect(observation.initialAssets).toEqual([]);
+          expect(observation.importedRuntimes).toEqual([]);
+          expect(observation.initialRuntimes).toEqual([]);
+          expect(observation.descriptor.method).toBe(family.method);
+          expect(observation.descriptor.assetRevision).toBeTruthy();
+          expectEstimated(observation, family.method);
+          expectOnlyAsset(observation, family.family);
+        });
+      }
+
+      it(`${format} keeps legacy unknown models free of all four tokenizer assets`, async context => {
+        const observation = await observeBridge(format, 'unknown', context);
         expect(observation.importedAssets).toEqual([]);
         expect(observation.initialAssets).toEqual([]);
         expect(observation.importedRuntimes).toEqual([]);
         expect(observation.initialRuntimes).toEqual([]);
-        expect(observation.descriptor.method).toBe(family.method);
-        expect(observation.descriptor.assetRevision).toBeTruthy();
-        expectEstimated(observation, family.method);
-        expectOnlyAsset(observation, family.family);
+        expectEstimated(observation, 'legacy-cl100k');
+        expect(observation.afterMeasureAssets).toEqual([]);
+        expect(observation.afterRepeatAssets).toEqual([]);
+        expect(observation.afterMeasureRuntimes).toEqual([]);
+        expect(observation.afterRepeatRuntimes).toEqual([]);
       });
     }
 
-    it(`${format} keeps legacy unknown models free of all four tokenizer assets`, async context => {
-      const observation = await observeBridge(format, 'unknown', context);
-      expect(observation.importedAssets).toEqual([]);
-      expect(observation.initialAssets).toEqual([]);
-      expect(observation.importedRuntimes).toEqual([]);
-      expect(observation.initialRuntimes).toEqual([]);
-      expectEstimated(observation, 'legacy-cl100k');
-      expect(observation.afterMeasureAssets).toEqual([]);
-      expect(observation.afterRepeatAssets).toEqual([]);
-      expect(observation.afterMeasureRuntimes).toEqual([]);
-      expect(observation.afterRepeatRuntimes).toEqual([]);
+    it('imports the real ESM SDK without loading tokenizer JSON', async context => {
+      await importSdk(path.join(DIST, 'index.js'), 'esm', context);
     });
-  }
 
-  it('imports the real ESM SDK without loading tokenizer JSON', async context => {
-    await importSdk(path.join(DIST, 'index.js'), 'esm', context);
+    it('imports the real CJS SDK without loading tokenizer JSON', async context => {
+      await importSdk(path.join(DIST, 'index.cjs'), 'cjs', context);
+    });
+
+    it('runs the real CLI help without loading tokenizer assets', async context => {
+      await expectHelp(path.join(DIST, 'cli.js'), context);
+    });
   });
 
-  it('imports the real CJS SDK without loading tokenizer JSON', async context => {
-    await importSdk(path.join(DIST, 'index.cjs'), 'cjs', context);
-  });
-
-  it('runs the real CLI help without loading tokenizer assets', async context => {
-    await expectHelp(path.join(DIST, 'cli.js'), context);
-  });
-
-  describe.sequential('private missing and malformed assets', () => {
+  describe.concurrent('private missing and malformed assets', () => {
     beforeAll(async () => {
       await rm(path.join(artifacts(), 'tokenizers', TOKENIZER_FILES.deepseek));
       await writeFile(path.join(artifacts(), 'tokenizers', TOKENIZER_FILES.qwen), '{"added_tokens":');

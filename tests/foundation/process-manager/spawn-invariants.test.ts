@@ -9,9 +9,7 @@ import * as path from 'path';
 import * as fs from 'fs/promises';
 import * as fsSync from 'fs';
 import { randomUUID } from 'crypto';
-import { execSync } from 'node:child_process';
-
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { spawnProcess } from '../../../src/foundation/process-manager/spawn.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { FAKE_LIVE_PID } from '../../helpers/test-pids.js';
@@ -24,6 +22,7 @@ import { ProcessOrphanCleanupError } from '../../../src/foundation/process-manag
 import type { ProcessManagerContext } from '../../../src/foundation/process-manager/types.js';
 import { ProcessListUnavailable } from '../../../src/foundation/process-exec/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { testClawDaemonDir } from '../../helpers/daemon-dir.js';
 import {
   GENERATION_FILE,
@@ -71,7 +70,7 @@ function spawnWithIntent(
 }
 
 function defaultCtx(
-  nodeFs: NodeFileSystem,
+  nodeFs: FileSystem,
   audit: ProcessManagerContext['audit'],
   overrides: Partial<ProcessManagerContext> = {},
 ): ProcessManagerContext {
@@ -92,13 +91,13 @@ function defaultCtx(
 describe('spawn', () => {
   describe('spawn generation commit fail-closed', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-gen-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -164,6 +163,7 @@ describe('spawn', () => {
 
       // 模拟并发：precheck 通过（无 spawning），另一进程在 move 前留下 malformed spawning
       let moveCallCount = 0;
+      const moveDirSync = nodeFs.moveDirSync.bind(nodeFs);
       vi.spyOn(nodeFs, 'moveDirSync').mockImplementation((src: string, dest: string) => {
         if (src.includes('/candidates/')) {
           moveCallCount++;
@@ -176,7 +176,7 @@ describe('spawn', () => {
             throw err;
           }
         }
-        return (NodeFileSystem.prototype as any).moveDirSync.call(nodeFs, src, dest);
+        return moveDirSync(src, dest);
       });
 
       const ctx = defaultCtx(nodeFs, audit);
@@ -207,13 +207,13 @@ describe('spawn', () => {
    */
   describe('spawn-fast-fail-child-died', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-fast-fail-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -267,13 +267,13 @@ describe('spawn', () => {
    */
   describe('spawn-event-driven-readiness', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-event-driven-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -321,19 +321,29 @@ describe('spawn', () => {
       ).rejects.toThrow(/died during boot/);
     });
 
-    it('grep ban PROCESS_SPAWN_CONFIRM_MS in src/ and tests/ (excluding this file)', () => {
-      const testFileName = 'spawn-invariants.test.ts';
-      let out = '';
-      try {
-        out = execSync(
-          `grep -rn "PROCESS_SPAWN_CONFIRM_MS" src/ tests/ --include="*.ts" --exclude="${testFileName}"`,
-          { encoding: 'utf-8', cwd: process.cwd() },
-        ).trim();
-      } catch (err: any) {
-        if (err.status !== 1) throw err;
-        out = '';
-      }
-      expect(out, `Forbidden PROCESS_SPAWN_CONFIRM_MS reference:\n${out}`).toBe('');
+    it('ban PROCESS_SPAWN_CONFIRM_MS in src/ and tests/ (excluding this file)', () => {
+      const hits: string[] = [];
+      const walk = (dir: string): void => {
+        for (const entry of fsSync.readdirSync(dir, { withFileTypes: true })) {
+          const full = path.join(dir, entry.name);
+          if (entry.isDirectory()) {
+            walk(full);
+            continue;
+          }
+          if (!entry.isFile() || !entry.name.endsWith('.ts') || entry.name === 'spawn-invariants.test.ts') {
+            continue;
+          }
+          const lines = fsSync.readFileSync(full, 'utf8').split('\n');
+          lines.forEach((line, index) => {
+            if (line.includes('PROCESS_SPAWN_CONFIRM_MS')) {
+              hits.push(`${path.relative(process.cwd(), full)}:${index + 1}:${line.trim()}`);
+            }
+          });
+        }
+      };
+      walk(path.join(process.cwd(), 'src'));
+      walk(path.join(process.cwd(), 'tests'));
+      expect(hits.join('\n'), `Forbidden PROCESS_SPAWN_CONFIRM_MS reference:\n${hits.join('\n')}`).toBe('');
     });
   });
 
@@ -344,13 +354,13 @@ describe('spawn', () => {
     const SPAWN_READY_MIN_ACCUMULATED_MS = 150;
 
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-duration-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -444,13 +454,13 @@ describe('spawn', () => {
    */
   describe('spawn-generation-commit', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-gen-commit-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -564,6 +574,7 @@ describe('spawn', () => {
 
       // 模拟并发：precheck 后另一进程先 commit，本进程 move 时 collision
       let moveCallCount = 0;
+      const moveDirSync = nodeFs.moveDirSync.bind(nodeFs);
       vi.spyOn(nodeFs, 'moveDirSync').mockImplementation((src: string, dest: string) => {
         if (src.includes('/candidates/')) {
           moveCallCount++;
@@ -587,7 +598,7 @@ describe('spawn', () => {
             throw err;
           }
         }
-        return (NodeFileSystem.prototype as any).moveDirSync.call(nodeFs, src, dest);
+        return moveDirSync(src, dest);
       });
 
       const ctx = defaultCtx(nodeFs, audit);
@@ -615,13 +626,13 @@ describe('spawn', () => {
    */
   describe('spawn-failure-disposition', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-fail-disp-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
     });
 
@@ -669,13 +680,13 @@ describe('spawn', () => {
    */
   describe('orphan-cleanup-spawn-gate (phase 1779)', () => {
     let tempDir: string;
-    let nodeFs: NodeFileSystem;
+    let nodeFs: FileSystem;
 
     beforeEach(async () => {
       vi.restoreAllMocks();
       tempDir = await createTrackedTempDir('spawn-orphan-gate-');
       await fs.mkdir(tempDir, { recursive: true });
-      nodeFs = new NodeFileSystem({ baseDir: tempDir });
+      nodeFs = createNoFsyncFileSystem(tempDir);
       vi.clearAllMocks();
       orphanFind.impl = () => [];  // 默认无 orphan
     });
