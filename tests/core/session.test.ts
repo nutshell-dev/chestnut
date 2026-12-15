@@ -18,12 +18,6 @@ import type { Message } from '../../src/foundation/dialog-store/index.js';
 import { makeSession } from '../helpers/session-fixtures.js';
 import { DIALOG_AUDIT_EVENTS } from '../../src/foundation/dialog-store/audit-events.js';
 
-/**
- * 时间戳可区分最小间隔 (5ms): 保 createdAt 严格 > old createdAt.
- * Derivation: > APFS/ext4 ms 时间精度 / archive 后再 save 给跨 tick window.
- */
-const DISTINGUISHABLE_TIMESTAMP_GAP_MS = 5;
-
 describe('Session Persistence', () => {
   let testDir: string;
   beforeEach(async () => {
@@ -311,23 +305,24 @@ describe('DialogStore unit tests', () => {
   });
 
   it('archive: resets createdAt so next save() gets a fresh timestamp', async () => {
-    // First session
-    await sm.save({ systemPrompt: 'test-system-prompt', messages: [{ role: 'user', content: 'old' }], toolsForLLM: [] });
-    const { session: first } = await sm.load();
-    const oldCreatedAt = first.createdAt;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+      await sm.save({ systemPrompt: 'test-system-prompt', messages: [{ role: 'user', content: 'old' }], toolsForLLM: [] });
+      const { session: first } = await sm.load();
+      const oldCreatedAt = first.createdAt;
 
-    await sm.archive();
+      await sm.archive();
+      vi.setSystemTime(new Date('2026-01-01T00:00:01.000Z'));
 
-    // Small delay so timestamps are distinguishable
-    await new Promise(r => setTimeout(r, DISTINGUISHABLE_TIMESTAMP_GAP_MS));
+      await sm.save({ systemPrompt: 'test-system-prompt', messages: [{ role: 'user', content: 'new' }], toolsForLLM: [] });
+      const { session: second } = await sm.load();
 
-    // New session after archive
-    await sm.save({ systemPrompt: 'test-system-prompt', messages: [{ role: 'user', content: 'new' }], toolsForLLM: [] });
-    const { session: second } = await sm.load();
-
-    // createdAt must be later than the archived session's createdAt
-    expect(second.createdAt).not.toBe(oldCreatedAt);
-    expect(new Date(second.createdAt).getTime()).toBeGreaterThan(new Date(oldCreatedAt).getTime());
+      expect(second.createdAt).not.toBe(oldCreatedAt);
+      expect(new Date(second.createdAt).getTime()).toBeGreaterThan(new Date(oldCreatedAt).getTime());
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   // --- load() with archive recovery ---
