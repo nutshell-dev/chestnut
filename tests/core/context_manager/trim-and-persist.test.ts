@@ -278,6 +278,23 @@ describe('trimAndPersist', () => {
         messages,
         systemPrompt: 'sys',
         toolsForLLM: [],
+        measurementCapability: {
+          kind: 'message_additive' as const,
+          measureFixed: () => ({
+            kind: 'estimated' as const, tokens: 10, method: 'legacy-cl100k' as const, reason: 'deterministic-test-meter',
+          }),
+          measureMessage: (message: Message) => {
+            const raw = typeof message.content === 'string'
+              ? message.content
+              : JSON.stringify(message.content) ?? '';
+            return {
+              kind: 'estimated' as const,
+              tokens: Math.ceil(Buffer.byteLength(raw, 'utf8') / 2),
+              method: 'legacy-cl100k' as const,
+              reason: 'deterministic-test-meter',
+            };
+          },
+        },
         contextWindow: 1_000,
         recentWindowMs: RECENT_WINDOW_MS,
         previewBytes: 100,
