@@ -6,6 +6,7 @@ import * as path from 'node:path';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
 import { createRepositoryFixture, treeFact } from './helpers/repository-fixture.js';
 import { GIT_ENV, git, gitNoFsync } from './helpers/git-trace.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = realExec;
 
@@ -58,7 +59,7 @@ function corruptOperation(repositoryDir: string, operationId: string): string {
 }
 
 /** WORKSPACE-SCOPE: exact target reads, no journal scan, fresh observations, loud failures. */
-describe('Phase2333 A2 WORKSPACE-SCOPE', () => {
+describe('Phase2333 A2 WORKSPACE-SCOPE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   let fixture: Awaited<ReturnType<typeof createRepositoryFixture>>;
 
   beforeEach(async () => {

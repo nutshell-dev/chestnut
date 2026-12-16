@@ -6,11 +6,12 @@ import { exec as realExec } from '../../../../src/foundation/process-exec/index.
 import { createRepositoryFixture } from './helpers/repository-fixture.js';
 import { createBarrier } from './helpers/barrier.js';
 import { git } from './helpers/git-trace.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = realExec;
 
 /** CANDIDATE: immutable saved bytes and deterministic same-workspace contention. */
-describe('Phase2333 A2 CANDIDATE', () => {
+describe('Phase2333 A2 CANDIDATE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   let fixture: Awaited<ReturnType<typeof createRepositoryFixture>>;
 
   beforeEach(async () => {

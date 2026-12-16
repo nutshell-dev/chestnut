@@ -10,6 +10,7 @@ import {
   writeFiles,
 } from './helpers/workspace-fixture.js';
 import { exec as processExec } from '../../../../src/foundation/process-exec/index.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const REAL_EXEC = processExec;
 
@@ -26,7 +27,7 @@ function historyWarningExec(): { execute: typeof REAL_EXEC; faultHit: () => bool
   return { execute, faultHit: () => hits === 1 };
 }
 
-describe('PUBLICATION-HISTORY', () => {
+describe('PUBLICATION-HISTORY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   let fixture: RepositoryFixture;
 
   beforeEach(async () => {

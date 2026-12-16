@@ -29,8 +29,9 @@ function checkoutInterruptionExec(cause: Error): { execute: typeof REAL_EXEC; fa
 }
 import { git, gitNoFsync } from './helpers/git-trace.js';
 import { makeAudit } from '../../../helpers/audit.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
-describe('VERSION-EXPORT', () => {
+describe('VERSION-EXPORT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   let fixture: RepositoryFixture;
 
   beforeEach(async () => {

@@ -5,8 +5,9 @@ import {
   type RepositoryFixture,
 } from './helpers/repository-fixture.js';
 import { createVersionLineage } from './helpers/workspace-fixture.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
-describe('VERSION-IDENTITY', () => {
+describe('VERSION-IDENTITY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   const fixtures: RepositoryFixture[] = [];
 
   afterEach(async () => {

@@ -11,7 +11,7 @@ import {
 } from '../../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../../helpers/audit.js';
 import { createBarrier } from './helpers/barrier.js';
-import { git } from './helpers/git-trace.js';
+import { git, gitNoFsync } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
   treeFact,
@@ -78,7 +78,7 @@ describe('suite OPEN: explicit intent, revalidation and recoverable failure', ()
   });
 
   it('create-if-absent creates an independent repository usable through the public protocol', async () => {
-    git(layout.root, 'init');
+    gitNoFsync(layout.root, 'init');
     const store = await open(layout, { openMode: 'create-if-absent' });
     expect(git(layout.repositoryDir, 'rev-parse', '--show-toplevel'))
       .toBe(fsSync.realpathSync(layout.repositoryDir));
@@ -116,7 +116,7 @@ describe('suite OPEN: explicit intent, revalidation and recoverable failure', ()
     try {
       await barrier.waitUntilReached();
       barrier.assertReached();
-      git(layout.repositoryDir, 'init');
+      gitNoFsync(layout.repositoryDir, 'init');
       fsSync.writeFileSync(path.join(layout.repositoryDir, 'foreign.txt'), 'preserve me\n');
     } finally {
       if (barrier.reached()) barrier.release();
