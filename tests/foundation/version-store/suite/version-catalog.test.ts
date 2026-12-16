@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import * as path from 'node:path';
+import { type VersionId } from '../../../../src/foundation/version-store/index.js';
 import {
   createRepositoryFixture,
   type RepositoryFixture,
@@ -10,7 +11,7 @@ import {
   publishFiles,
   writeFiles,
 } from './helpers/workspace-fixture.js';
-import { git, gitNoFsync } from './helpers/git-trace.js';
+import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 describe('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
@@ -70,5 +71,44 @@ describe('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => 
     expect(await fixture.store.listPrefixes(candidate)).toEqual(['alpha', 'middle', 'z-last']);
     expect(await fixture.store.listPrefixes(fixture.published)).toEqual([]);
 
+  });
+
+  it('uses one containment probe per version and excludes operation journal commits', async () => {
+    const prefix = 'skills/a';
+    const lineage = await createVersionLineage(fixture.store, 'catalog-containment', prefix);
+    expect(git(
+      fixture.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/workspaces/',
+    ).split('\n').filter(Boolean).length).toBeGreaterThan(1);
+    expect(git(
+      fixture.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/candidates/',
+    ).split('\n').filter(Boolean).length).toBeGreaterThan(1);
+    const operationRef = git(
+      fixture.repositoryDir, 'for-each-ref', '--format=%(refname)', 'refs/version/operations/',
+    ).split('\n').find(Boolean);
+    if (operationRef === undefined) throw new Error('operation journal ref required');
+    const operationCommit = git(fixture.repositoryDir, 'rev-parse', operationRef) as VersionId;
+
+    const trace = traceGit();
+    const store = await fixture.reopen({ exec: trace.execute });
+    const containsHits = () => trace.hits(args =>
+      args.includes('for-each-ref') && args.includes('--contains'));
+    const mergeBaseHits = () => trace.hits(args => args.includes('merge-base'));
+
+    trace.calls.length = 0;
+    await expect(store.listPrefixes(lineage.v1)).resolves.toEqual(['skills']);
+    expect(containsHits()).toBe(1);
+    expect(mergeBaseHits()).toBe(0);
+
+    trace.calls.length = 0;
+    await expect(store.pathRevision(lineage.v1, prefix)).resolves.toBe(lineage.v1);
+    expect(containsHits()).toBe(1);
+    expect(mergeBaseHits()).toBe(0);
+
+    trace.calls.length = 0;
+    await expect(store.listPrefixes(operationCommit)).rejects.toMatchObject({ kind: 'unknown_version' });
+    expect(containsHits()).toBe(1);
+    expect(mergeBaseHits()).toBe(0);
+    expect(trace.calls.some(call => call.args.includes('cat-file') && call.args.includes('-t') &&
+      call.args.at(-1) === operationCommit)).toBe(true);
   });
 });
