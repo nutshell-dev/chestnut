@@ -44,6 +44,27 @@ function trailingCodePoints(text: string, maxCodePoints: number): string {
   return text.slice(index);
 }
 
+const frozenMaximumTailCache = new WeakMap<readonly string[], number>();
+
+function computeMaximumTailCodePoints(forbidden: readonly string[]): number {
+  let maximum = 0;
+  for (const token of forbidden) {
+    const tail = [...token].length - 1;
+    if (tail > maximum) maximum = tail;
+  }
+  return maximum;
+}
+
+function resolveMaximumTailCodePoints(forbidden: readonly string[]): number {
+  if (forbidden.length === 0) return 0;
+  if (!Object.isFrozen(forbidden)) return computeMaximumTailCodePoints(forbidden);
+  const cached = frozenMaximumTailCache.get(forbidden);
+  if (cached !== undefined) return cached;
+  const computed = computeMaximumTailCodePoints(forbidden);
+  frozenMaximumTailCache.set(forbidden, computed);
+  return computed;
+}
+
 /**
  * Count one complete logical source. Fragment boundaries never determine encoder
  * chunks; at most one 25,000-code-point chunk and a short control tail are retained.
@@ -54,7 +75,7 @@ export function countTextSource(
   forbidden: readonly string[],
   cache?: TextSourceCountCache,
 ): number {
-  const maximumTailCodePoints = Math.max(0, ...forbidden.map(token => [...token].length - 1));
+  const maximumTailCodePoints = resolveMaximumTailCodePoints(forbidden);
   let chunk = '';
   let chunkCodePoints = 0;
   let controlTail = '';
