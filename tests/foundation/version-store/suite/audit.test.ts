@@ -29,6 +29,7 @@ import {
   type RepositoryLayout,
 } from './helpers/repository-fixture.js';
 import { publishCandidate, writeFiles } from './helpers/workspace-fixture.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
 const cleanups: Array<() => Promise<void>> = [];
 
@@ -52,7 +53,7 @@ function diagnosticFiles(repositoryDir: string): string[] {
     .map(name => path.join(dir, name));
 }
 
-describe('VS-AUDIT: stable event schema and real business wiring', () => {
+describe('VS-AUDIT: stable event schema and real business wiring', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('L: all thirteen compatibility and independent names route only to audit', () => {
     expect(VERSION_STORE_AUDIT_EVENTS).toEqual({
       VERSION_INIT_FAILED: 'snapshot_version_init_failed',

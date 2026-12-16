@@ -12,7 +12,7 @@ import {
   injectGitFault,
   makeSignalFailure,
 } from './helpers/fault-injection.js';
-import { git, traceGit } from './helpers/git-trace.js';
+import { gitNoFsync, traceGit } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
   openRepository,
@@ -108,7 +108,7 @@ describe('suite OBSERVATION: neutral four-state repository facts', () => {
   });
 
   it('incompatible foreign Git is not adopted or given ownership metadata', async () => {
-    git(layout.repositoryDir, 'init');
+    gitNoFsync(layout.repositoryDir, 'init');
     fsSync.writeFileSync(path.join(layout.repositoryDir, 'foreign.txt'), 'foreign\n');
     const before = treeFact(layout.repositoryDir);
 

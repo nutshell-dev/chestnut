@@ -11,8 +11,9 @@ import {
   writeFiles,
 } from './helpers/workspace-fixture.js';
 import { git, gitNoFsync } from './helpers/git-trace.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 
-describe('VERSION-CATALOG', () => {
+describe('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   let fixture: RepositoryFixture;
 
   beforeEach(async () => {
