@@ -15,6 +15,7 @@ import {
   untrackTempDir,
 } from '../utils/temp.js';
 import { runChildProcess } from '../utils/child-process.js';
+import { getHostTmpDir, getRunRoot } from '../utils/run-root.js';
 
 const INVARIANTS = 'tests/design/invariants.test.ts';
 const INTEGRATION_PROJECTS = ['integration-process', 'integration-io'];
@@ -28,6 +29,7 @@ const TIMING_CLI_RUNNER_MS = TIMING_CLI_PROCESS_MS
   + FULL_LANE_TEST_TIMEOUT_MS - FULL_LANE_SUBPROCESS_TIMEOUT_MS;
 const TEST_DIFF_RUNNER = fileURLToPath(new URL('../../scripts/test-diff.mjs', import.meta.url));
 const tempDirs: string[] = [];
+let baseTemplateRepoDir: string | undefined;
 const GIT_ENV: NodeJS.ProcessEnv = {
   ...process.env,
   GIT_CONFIG_NOSYSTEM: '1',
@@ -67,14 +69,28 @@ function commitFile(cwd: string, file: string, content: string, message = `chang
   return head(cwd);
 }
 
+function getBaseTemplateRepoDir(): string {
+  if (baseTemplateRepoDir === undefined) {
+    const parent = getRunRoot() ?? getHostTmpDir();
+    const root = fs.mkdtempSync(path.join(parent, 'test-diff-base-template-'));
+    process.once('exit', () => {
+      try { fs.rmSync(root, { recursive: true, force: true }); } catch { /* best-effort exit cleanup */ }
+    });
+    const repo = path.join(root, 'repo');
+    mkdirSync(repo);
+    git(repo, 'init', '--initial-branch=main');
+    git(repo, 'config', 'commit.gpgsign', 'false');
+    commitFile(repo, 'README.md', 'base\n', 'base');
+    baseTemplateRepoDir = repo;
+  }
+  return baseTemplateRepoDir;
+}
+
 function createRepository(): string {
   const tempDir = createTrackedTempDirSync('test-diff-runner-');
   tempDirs.push(tempDir);
   const cwd = path.join(tempDir, 'repo');
-  mkdirSync(cwd);
-  git(cwd, 'init', '--initial-branch=main');
-  git(cwd, 'config', 'commit.gpgsign', 'false');
-  commitFile(cwd, 'README.md', 'base\n', 'base');
+  fs.cpSync(getBaseTemplateRepoDir(), cwd, { recursive: true });
   return cwd;
 }
 
