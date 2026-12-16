@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
 import {
@@ -9,7 +10,7 @@ import {
 } from '../../../../../src/foundation/version-store/index.js';
 import { convertOperationsToLegacyFixture } from '../../operation-test-helper.js';
 import { makeAudit } from '../../../../helpers/audit.js';
-import { deleteRefsBatch } from './git-trace.js';
+import { deleteRefsBatch, GIT_ENV, gitNoFsync } from './git-trace.js';
 import {
   cloneEmptyTemplateRepository,
   createRepositoryLayout,
@@ -32,6 +33,52 @@ export interface ArchiveFixture extends RepositoryLayout {
   operationIds: { begin: string; save: string; publish: string };
   workspaceId: string;
   openArchive: (options?: Partial<ArchiveOptions>) => Promise<VersionStoreArchive>;
+}
+
+function appendPublishedFollowUpCommit(
+  repositoryDir: string,
+  parent: VersionId,
+  prefix: string,
+  textContent: string,
+  operationId: string,
+): VersionId {
+  const newTextBlob = execFileSync(
+    'git',
+    ['-c', 'core.fsync=none', 'hash-object', '-w', '--stdin'],
+    { cwd: repositoryDir, env: GIT_ENV, input: textContent, encoding: 'utf8' },
+  ).trim();
+  const bytesBlob = gitNoFsync(repositoryDir, 'rev-parse', `${parent}:${prefix}/bytes.bin`);
+  const subTree = execFileSync(
+    'git',
+    ['-c', 'core.fsync=none', 'mktree'],
+    {
+      cwd: repositoryDir,
+      env: GIT_ENV,
+      input: `100644 blob ${bytesBlob}\tbytes.bin\n100644 blob ${newTextBlob}\ttext.txt\n`,
+      encoding: 'utf8',
+    },
+  ).trim();
+  const rootTree = execFileSync(
+    'git',
+    ['-c', 'core.fsync=none', 'mktree'],
+    {
+      cwd: repositoryDir,
+      env: GIT_ENV,
+      input: `040000 tree ${subTree}\t${prefix}\n`,
+      encoding: 'utf8',
+    },
+  ).trim();
+  const commit = gitNoFsync(
+    repositoryDir,
+    'commit-tree',
+    rootTree,
+    '-p',
+    parent,
+    '-m',
+    `publish ${prefix}\n\noperation-id: ${operationId}`,
+  );
+  gitNoFsync(repositoryDir, 'update-ref', 'refs/version/published', commit, parent);
+  return commit as VersionId;
 }
 
 function forceFormat2(repositoryDir: string): void {
@@ -71,21 +118,13 @@ export async function createArchiveFixture(format: ArchiveStorageFormat): Promis
   });
   if (result.kind !== 'published') throw new Error('archive fixture publication failed');
   const fixedVersion = result.version;
-  const later = await store.begin({ operationId: `${operationIds.begin}-v2`, base: fixedVersion });
-  writeFiles(later.path, { [`${prefix}/text.txt`]: `archive format ${format} v2\n` });
-  const laterCandidate = await store.save({
-    workspaceId: later.id,
-    operationId: `${operationIds.save}-v2`,
-    message: 'archive fixture later save',
-  });
-  const laterResult = await store.publish({
-    operationId: `${operationIds.publish}-v2`,
-    candidate: laterCandidate,
+  const later = appendPublishedFollowUpCommit(
+    layout.repositoryDir,
+    fixedVersion,
     prefix,
-    expectedPathRevision: fixedVersion,
-    metadata: 'archive fixture later metadata',
-  });
-  if (laterResult.kind !== 'published') throw new Error('later archive fixture publication failed');
+    `archive format ${format} v2\n`,
+    `${operationIds.publish}-v2`,
+  );
   if (format === 1) convertOperationsToLegacyFixture(layout.repositoryDir);
   if (format === 2) forceFormat2(layout.repositoryDir);
 
@@ -97,7 +136,7 @@ export async function createArchiveFixture(format: ArchiveStorageFormat): Promis
     store,
     scratchDir,
     exportDir: path.join(layout.root, 'export'),
-    published: laterResult.version,
+    published: later,
     fixedVersion,
     prefix,
     bytes,
