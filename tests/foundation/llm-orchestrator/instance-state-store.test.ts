@@ -94,6 +94,56 @@ describe('InstanceStateStore commits', () => {
     expect(f.makeStore().load()).toEqual(store.state);
   });
 
+  it('isolates committed evidence and snapshots while equivalent recommits stay unchanged', async () => {
+    const f = await fixture();
+    const store = f.makeStore();
+    const loaded = store.load();
+    const evidence = structuredClone(loaded.configurationEvidence);
+    evidence.activeViewId = 'view-1';
+    evidence.views.push({
+      viewId: 'view-1', generation: 1, createdAtMs: 1_000,
+      candidates: [{
+        providerId: 'entry:a', operationalIdentity: 'op-a', ordinal: 0, role: 'primary',
+        name: 'entry-a', model: 'model-a', callDefaults: {}, baseTimeoutMs: 0,
+      }],
+      maxAttempts: 2, retryDelayMs: 0,
+    });
+
+    const first = store.commit('initial_evidence', {
+      providers: [{ providerId: 'entry:a', status: 'available', lastSuccessAt: 10, cacheValidUntil: 20 }],
+      recovery: loaded.recovery,
+      configurationEvidence: evidence,
+    });
+    expect(first).toEqual({ kind: 'durable', revision: 1, notifications: [] });
+
+    evidence.activeViewId = 'mutated-by-caller';
+    evidence.views.push({
+      viewId: 'leaked', generation: 2, createdAtMs: 2_000, candidates: [], maxAttempts: 1, retryDelayMs: 0,
+    });
+    expect(store.state.configurationEvidence.activeViewId).toBe('view-1');
+    expect(store.state.configurationEvidence.views).toHaveLength(1);
+
+    const snapshot = store.snapshot();
+    snapshot.configurationEvidence.activeViewId = 'mutated-snapshot';
+    snapshot.configurationEvidence.views.push({
+      viewId: 'snapshot-leak', generation: 3, createdAtMs: 3_000, candidates: [], maxAttempts: 1, retryDelayMs: 0,
+    });
+    expect(store.state.configurationEvidence.activeViewId).toBe('view-1');
+    expect(store.state.configurationEvidence.views).toHaveLength(1);
+
+    const committedEvidence = store.state.configurationEvidence;
+    const committedRaw = fsNative.readFileSync(f.statePath, 'utf8');
+    const unchanged = store.commit('noop_evidence', {
+      providers: store.state.providers,
+      recovery: store.state.recovery,
+      configurationEvidence: structuredClone(store.state.configurationEvidence),
+    });
+    expect(unchanged).toEqual({ kind: 'unchanged', revision: 1, notifications: [] });
+    expect(store.state.configurationEvidence).toBe(committedEvidence);
+    expect(fsNative.readFileSync(f.statePath, 'utf8')).toBe(committedRaw);
+    expect(f.makeStore().load().configurationEvidence.views).toHaveLength(1);
+  });
+
   it('does not publish memory when the atomic write fails', async () => {
     const f = await fixture();
     let fail = false;

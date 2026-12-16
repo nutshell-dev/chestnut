@@ -259,30 +259,43 @@ export class LLMInstanceStateStore implements InstanceStateStore {
   ): InstanceStateCommitResult {
     const providerIds = options.providerIds ?? this.providerIds;
     const operationalIdentities = options.operationalIdentities ?? this.operationalIdentities;
-    const current = this.project({
-      providers: this.current.providers,
-      recovery: this.current.recovery,
-    }, providerIds, operationalIdentities, this.current.revision, '');
-    const comparable = this.project(candidate, providerIds, operationalIdentities, this.current.revision, '');
+    const currentProviders = this.projectProviders(
+      this.current.providers,
+      providerIds,
+      operationalIdentities,
+    );
+    const nextProviders = this.projectProviders(candidate.providers, providerIds, operationalIdentities);
+    const candidateEvidence = candidate.configurationEvidence;
+    const hasDistinctEvidence = candidateEvidence !== undefined
+      && candidateEvidence !== this.current.configurationEvidence;
     const persistentChanged = options.force === true
-      || JSON.stringify(current.providers) !== JSON.stringify(comparable.providers)
-      || JSON.stringify(current.recovery) !== JSON.stringify(comparable.recovery)
-      || JSON.stringify(current.configurationEvidence) !== JSON.stringify(comparable.configurationEvidence);
+      || JSON.stringify(currentProviders) !== JSON.stringify(nextProviders)
+      || JSON.stringify(this.current.recovery) !== JSON.stringify(candidate.recovery)
+      || (hasDistinctEvidence
+        && JSON.stringify(this.current.configurationEvidence) !== JSON.stringify(candidateEvidence));
 
     if (!persistentChanged) {
-      this.current = this.project(candidate, providerIds, operationalIdentities, this.current.revision, this.current.updatedAt);
+      this.current = {
+        ...this.current,
+        providers: nextProviders,
+      };
       this.providerIds = [...providerIds];
       this.operationalIdentities = [...operationalIdentities];
       return { kind: 'unchanged', revision: this.current.revision, notifications: [] };
     }
 
-    const next = this.project(
-      candidate,
-      providerIds,
-      operationalIdentities,
-      this.current.revision + 1,
-      new Date(this.now()).toISOString(),
-    );
+    const next: LLMInstanceStateV5 = {
+      schema_version: 5,
+      instanceId: this.current.instanceId,
+      revision: this.current.revision + 1,
+      updatedAt: new Date(this.now()).toISOString(),
+      providers: nextProviders,
+      recovery: candidate.recovery,
+      configurationEvidence: hasDistinctEvidence
+        ? structuredClone(candidateEvidence)
+        : this.current.configurationEvidence,
+      ...(this.current.migration !== undefined ? { migration: this.current.migration } : {}),
+    };
     if (this.options.mode === 'ephemeral') {
       this.current = next;
       this.providerIds = [...providerIds];
@@ -320,32 +333,21 @@ export class LLMInstanceStateStore implements InstanceStateStore {
     return { kind: 'durable', revision: next.revision, notifications: [] };
   }
 
-  private project(
-    candidate: InstanceStateCandidate,
+  private projectProviders(
+    providers: readonly LLMProviderRecoveryState[],
     providerIds: readonly string[],
     operationalIdentities: readonly string[],
-    revision: number,
-    updatedAt: string,
-  ): LLMInstanceStateV5 {
-    const byId = new Map(candidate.providers.map(provider => [provider.providerId, provider]));
-    return {
-      schema_version: 5,
-      instanceId: this.current.instanceId,
-      revision,
-      updatedAt,
-      providers: providerIds.flatMap((providerId, index) => {
-        const provider = byId.get(providerId);
-        if (!provider) return [];
-        const operationalIdentity = operationalIdentities[index] ?? provider.operationalIdentity;
-        if (operationalIdentity === undefined) {
-          throw new Error(`Missing operational identity for ${providerId}`);
-        }
-        return [{ ...provider, providerId, operationalIdentity }];
-      }),
-      recovery: candidate.recovery,
-      configurationEvidence: structuredClone(candidate.configurationEvidence ?? this.current.configurationEvidence),
-      ...(this.current.migration !== undefined ? { migration: this.current.migration } : {}),
-    };
+  ): LLMInstanceStateV5['providers'] {
+    const byId = new Map(providers.map(provider => [provider.providerId, provider]));
+    return providerIds.flatMap((providerId, index) => {
+      const provider = byId.get(providerId);
+      if (!provider) return [];
+      const operationalIdentity = operationalIdentities[index] ?? provider.operationalIdentity;
+      if (operationalIdentity === undefined) {
+        throw new Error(`Missing operational identity for ${providerId}`);
+      }
+      return [{ ...provider, providerId, operationalIdentity }];
+    });
   }
 
   private planLegacyMigration(providers: readonly LLMProviderRecoveryState[]): MigrationPlan {
