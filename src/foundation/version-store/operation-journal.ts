@@ -8,7 +8,7 @@
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import { FileNotFoundError, type FileSystem } from '../fs/index.js';
-import { formatErr, sha256Hex } from '../node-utils/index.js';
+import { formatErr, sha1Hex, sha256Hex } from '../node-utils/index.js';
 import { exec as defaultExec, type ProcessExecError } from '../process-exec/index.js';
 import {
   assertOperationRecord,
@@ -38,6 +38,44 @@ import {
 export const OPERATION_REF_PREFIX = 'refs/version/operations/';
 const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA1_RE = /^[0-9a-f]{40}$/;
+const CAT_FILE_BATCH_CHUNK_SIZE = 64;
+const SINGLE_RECORD_TREE_ENTRY_PREFIX = Buffer.from('100644 record.json\0', 'ascii');
+const COMMIT_TREE_LINE_RE = /^tree ([0-9a-f]{40})\n/;
+
+type BatchObjectEntry =
+  | { readonly missing: true }
+  | { readonly missing: false; readonly oid: string; readonly type: string; readonly body: Buffer };
+
+function expectedSingleRecordTreeSha1(blobOid: string): string {
+  const entry = Buffer.concat([SINGLE_RECORD_TREE_ENTRY_PREFIX, Buffer.from(blobOid, 'hex')]);
+  return sha1Hex(Buffer.concat([Buffer.from(`tree ${entry.length}\0`, 'ascii'), entry]));
+}
+
+/** Split UTF-8 cat-file output at byte boundaries; malformed framing falls back to legacy reads. */
+function parseCatFileBatchOutput(raw: string, expectedCount: number): BatchObjectEntry[] | null {
+  const buf = Buffer.from(raw, 'utf8');
+  const entries: BatchObjectEntry[] = [];
+  let offset = 0;
+  for (let index = 0; index < expectedCount; index++) {
+    const lf = buf.indexOf(0x0a, offset);
+    if (lf === -1) return null;
+    const header = buf.subarray(offset, lf).toString('utf8');
+    offset = lf + 1;
+    if (header.endsWith(' missing')) {
+      entries.push({ missing: true });
+      continue;
+    }
+    const parts = header.split(' ');
+    if (parts.length !== 3 || !SHA1_RE.test(parts[0])) return null;
+    const size = Number(parts[2]);
+    if (!Number.isInteger(size) || size < 0 || offset + size >= buf.length) return null;
+    const body = buf.subarray(offset, offset + size);
+    if (buf[offset + size] !== 0x0a) return null;
+    offset += size + 1;
+    entries.push({ missing: false, oid: parts[0], type: parts[1], body });
+  }
+  return offset === buf.length ? entries : null;
+}
 
 type Exec = typeof defaultExec;
 type NodeExecError = Error & Partial<ProcessExecError> & { stdout?: string };
@@ -213,7 +251,8 @@ export class GitOperationJournal implements OperationJournal {
     return result.stdout;
   }
 
-  private async readRevision(
+  /** Original byte-faithful path, retained for non-UTF-8 or malformed batch framing. */
+  private async readRevisionLegacy(
     revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
   ): Promise<OperationHead> {
     if (!SHA1_RE.test(revision)) {
@@ -221,12 +260,6 @@ export class GitOperationJournal implements OperationJournal {
     }
     const type = await this.git(['cat-file', '-t', revision], policy, operationId);
     if (type !== 'commit') throw error('record_corrupt', 'operation ref target is not a commit', operationId);
-    return this.readCommitRevision(revision, operationId, policy);
-  }
-
-  private async readCommitRevision(
-    revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
-  ): Promise<OperationHead> {
     const listing = await this.git(['ls-tree', '-z', revision], policy, operationId, undefined, true);
     const entries = listing.split('\0').filter(value => value.length > 0);
     if (entries.length !== 1 || !/^100644 blob [0-9a-f]{40}\trecord\.json$/.test(entries[0])) {
@@ -242,19 +275,93 @@ export class GitOperationJournal implements OperationJournal {
     return { revision, record: assertOperationRecord(parsed, operationId) };
   }
 
+  private async readRevisionsBatch(
+    requests: ReadonlyArray<{ revision: string; operationId?: string }>,
+    policy: GitDiagnosticPolicy,
+  ): Promise<OperationHead[]> {
+    for (const request of requests) {
+      if (!SHA1_RE.test(request.revision)) {
+        throw error(
+          'record_corrupt', 'operation ref does not contain a commit OID', request.operationId,
+          undefined, [`revision=${request.revision}`],
+        );
+      }
+    }
+    const heads: OperationHead[] = [];
+    for (let start = 0; start < requests.length; start += CAT_FILE_BATCH_CHUNK_SIZE) {
+      const chunk = requests.slice(start, start + CAT_FILE_BATCH_CHUNK_SIZE);
+      const stdin = chunk.map(request => `${request.revision}\n${request.revision}:record.json\n`).join('');
+      const raw = await this.git(
+        ['cat-file', '--batch'], policy, chunk.length === 1 ? chunk[0].operationId : undefined, stdin, true,
+      );
+      const entries = parseCatFileBatchOutput(raw, chunk.length * 2);
+      if (entries === null) {
+        for (const request of chunk) {
+          heads.push(await this.readRevisionLegacy(request.revision, request.operationId, policy));
+        }
+        continue;
+      }
+      for (let index = 0; index < chunk.length; index++) {
+        const request = chunk[index];
+        const commitEntry = entries[index * 2];
+        const blobEntry = entries[index * 2 + 1];
+        if (commitEntry.missing || commitEntry.type !== 'commit' || commitEntry.oid !== request.revision) {
+          throw error('record_corrupt', 'operation ref target is not a commit', request.operationId);
+        }
+        const treeMatch = COMMIT_TREE_LINE_RE.exec(commitEntry.body.toString('utf8'));
+        if (treeMatch === null) {
+          throw error('record_corrupt', 'operation commit does not contain a valid tree', request.operationId);
+        }
+        if (blobEntry.missing || blobEntry.type !== 'blob' ||
+            treeMatch[1] !== expectedSingleRecordTreeSha1(blobEntry.oid)) {
+          throw error(
+            'record_corrupt', 'operation commit tree must contain only record.json', request.operationId,
+          );
+        }
+        const rawRecord = blobEntry.body.toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawRecord);
+        } catch (cause) {
+          throw error('record_corrupt', 'operation record.json is not valid JSON', request.operationId, cause, [rawRecord]);
+        }
+        heads.push({ revision: request.revision, record: assertOperationRecord(parsed, request.operationId) });
+      }
+    }
+    return heads;
+  }
+
+  private async readRevision(
+    revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
+  ): Promise<OperationHead> {
+    return (await this.readRevisionsBatch([{ revision, operationId }], policy))[0];
+  }
+
+  private async readCommitRevision(
+    revision: string, operationId: string | undefined, policy: GitDiagnosticPolicy,
+  ): Promise<OperationHead> {
+    return (await this.readRevisionsBatch([{ revision, operationId }], policy))[0];
+  }
+
+  private async rejectLooseSymbolicRef(ref: string, operationId: string): Promise<void> {
+    let raw: string;
+    try {
+      raw = await this.options.fs.read(this.relativeGitPath(...ref.split('/')));
+    } catch (cause) {
+      if (cause instanceof FileNotFoundError) return;
+      throw error('observation_failed', 'failed to inspect operation ref kind',
+        operationId, cause, [`ref=${ref}`]);
+    }
+    if (raw.startsWith('ref:')) {
+      throw error('record_corrupt', 'operation ref must be a direct ref',
+        operationId, undefined, [`ref=${ref}`, `target=${raw.slice(4).trim()}`]);
+    }
+  }
+
   private async readWithPolicy(operationId: string, policy: GitDiagnosticPolicy): Promise<OperationHead | null> {
     validateOperationIdentity(operationId);
     const ref = operationRef(operationId);
-    const symbolic = await this.gitExec(['symbolic-ref', '--quiet', ref], policy, {}, operationId);
-    if (symbolic.ok) {
-      throw error('record_corrupt', 'operation ref must be a direct ref',
-        operationId, undefined, [`ref=${ref}`, `target=${symbolic.stdout}`]);
-    }
-    if (symbolic.exitCode !== 1 || (symbolic.stdout ?? '') !== '' ||
-        (symbolic.stderr ?? '') !== '') {
-      throw error('observation_failed', 'failed to inspect operation ref kind',
-        operationId, symbolic.cause, gitEvidence(symbolic));
-    }
+    await this.rejectLooseSymbolicRef(ref, operationId);
     const result = await this.gitExec(['rev-parse', '--verify', '--quiet', ref], policy, {}, operationId);
     if (!result.ok) {
       if (result.exitCode === 1 && (result.stdout ?? '') === '' &&
@@ -278,18 +385,24 @@ export class GitOperationJournal implements OperationJournal {
     if (!raw.endsWith('\n')) {
       throw error('record_corrupt', 'incomplete archive operation ref listing', undefined, undefined, [raw]);
     }
-    const heads: OperationHead[] = [];
+    const entries: Array<{ ref: string; revision: string }> = [];
     for (const line of raw.slice(0, -1).split('\n')) {
       const fields = line.split('\0');
       if (fields.length !== 2 || !/^refs\/version\/operations\/[0-9a-f]{64}$/.test(fields[0])) {
         throw error('record_corrupt', 'invalid archive operation ref', undefined, undefined, [line]);
       }
-      const head = await this.readRevision(fields[1], undefined, { kind: 'readonly' });
-      if (fields[0] !== operationRef(head.record.operationId)) {
+      entries.push({ ref: fields[0], revision: fields[1] });
+    }
+    const heads = await this.readRevisionsBatch(
+      entries.map(({ revision }) => ({ revision })), { kind: 'readonly' },
+    );
+    for (let index = 0; index < entries.length; index++) {
+      const entry = entries[index];
+      const head = heads[index];
+      if (entry.ref !== operationRef(head.record.operationId)) {
         throw error('record_corrupt', 'archive operation ref does not match its record identity',
-          head.record.operationId, undefined, [fields[0]]);
+          head.record.operationId, undefined, [entry.ref]);
       }
-      heads.push(head);
     }
     return heads;
   }
@@ -359,13 +472,16 @@ export class GitOperationJournal implements OperationJournal {
   }
 
   /** Caller has already confirmed the operation ref and its immutable objects. */
-  private async ensureWorkspaceLocator(head: OperationHead): Promise<void> {
+  private async ensureWorkspaceLocator(
+    head: OperationHead, opts: { canonicalConfirmed?: boolean } = {},
+  ): Promise<void> {
     const record = head.record;
     if (record.kind !== 'begin' || record.state !== 'ready') return;
     const ref = this.workspaceRef(record.data.workspaceId);
     const canonical = operationRef(record.operationId);
     const policy = this.ownedPolicy();
-    if (await this.directCommitRef(canonical, policy, record.operationId) !== head.revision) {
+    if (opts.canonicalConfirmed !== true &&
+        await this.directCommitRef(canonical, policy, record.operationId) !== head.revision) {
       throw error('record_corrupt', 'workspace creation operation changed', record.operationId,
         undefined, [canonical, head.revision]);
     }
@@ -516,13 +632,12 @@ export class GitOperationJournal implements OperationJournal {
       }
     }
     const effective = recordedFact ?? fact;
-    const tree = await this.git(
-      ['rev-parse', `${head.revision}^{tree}`], this.ownedPolicy(), record.operationId, undefined, false, effective,
+    const resolved = await this.git(
+      ['rev-parse', `${head.revision}^{tree}`, `${head.revision}:record.json`],
+      this.ownedPolicy(), record.operationId, undefined, false, effective,
     );
-    const blob = await this.git(
-      ['rev-parse', `${head.revision}:record.json`], this.ownedPolicy(), record.operationId, undefined, false, effective,
-    );
-    if (!SHA1_RE.test(tree) || !SHA1_RE.test(blob)) {
+    const [tree = '', blob = '', extra] = resolved.split('\n');
+    if (extra !== undefined || !SHA1_RE.test(tree) || !SHA1_RE.test(blob)) {
       const message = 'operation record object identities are invalid';
       const evidence = [`tree=${tree}`, `blob=${blob}`];
       if (effective !== undefined) {
@@ -732,7 +847,7 @@ export class GitOperationJournal implements OperationJournal {
     if (cas.ok) {
       const head = { revision: commit, record: checked };
       await this.confirmDurability(next.operationId, [blob, tree, commit], fact);
-      await this.ensureWorkspaceLocator(head);
+      await this.ensureWorkspaceLocator(head, { canonicalConfirmed: true });
       return { kind: 'written', head };
     }
     return this.reconcileFailedWrite(expected, next, blob, tree, commit, fact, guard, cas);
@@ -825,8 +940,12 @@ export class GitOperationJournal implements OperationJournal {
         for (const digit of '0123456789abcdef') await visit(prefix + digit);
         return;
       }
-      for (const [ref, revision] of rows) {
-        const head = await this.readRevision(revision, undefined, this.ownedPolicy());
+      const heads = await this.readRevisionsBatch(
+        rows.map(([, revision]) => ({ revision })), this.ownedPolicy(),
+      );
+      for (let index = 0; index < rows.length; index++) {
+        const [ref, revision] = rows[index];
+        const head = heads[index];
         if (ref !== operationRef(head.record.operationId)) {
           throw error('record_corrupt', 'migration operation identity is not bound to its canonical ref',
             head.record.operationId, undefined, [ref, revision]);
