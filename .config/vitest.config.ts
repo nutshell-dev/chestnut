@@ -376,7 +376,6 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/foundation/process-exec/**/*.test.ts',
   'tests/foundation/process/**/*.test.ts',
   // Phase 2350 Step C: pure fake spawn suites moved to VI_MOCK_FILES; dead ready-spawn pattern removed.
-  'tests/cli/daemon.test.ts',
   'tests/cli/already-running-sentinel.test.ts',
   'tests/core/async-task-system/migrated-exec.test.ts',
   // Phase 2136 Step B: real ContractSystem host-script success/failure/unsupported
