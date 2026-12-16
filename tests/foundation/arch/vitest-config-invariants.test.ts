@@ -491,6 +491,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
   const DEFAULT_PROJECT_NAMES = new Set([
     'fast', 'isolated', 'integration-process', 'integration-io',
   ]);
+  const NON_DEFAULT_PROJECT_NAMES = new Set(['infra', 'arch']);
   // Step C added helper cases to this existing file, so it has no collection delta.
   const PHASE_2217_HELPER_TEST_FILES = ['tests/utils/child-process.test.ts'];
 
@@ -554,7 +555,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
 
     const currentDefault = files.filter(file => projects.some(project =>
       DEFAULT_PROJECT_NAMES.has(project.test?.name ?? '') && selects(project, file, rootExclude)));
-    const expectedDefault = files.filter(file => owners.get(file)?.[0] !== 'infra');
+    const expectedDefault = files.filter(file => !NON_DEFAULT_PROJECT_NAMES.has(owners.get(file)?.[0] ?? ''));
     expect(currentDefault).toEqual(expectedDefault);
   });
 

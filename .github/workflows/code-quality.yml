@@ -35,6 +35,9 @@ jobs:
       - name: Lint (eslint)
         run: pnpm run lint:lint
 
+      - name: Static source invariants (arch)
+        run: pnpm run lint:source
+
       - name: Check for console.log statements
         run: |
           if grep -r "console.log" src/ --include="*.ts" | grep -v "console.warn\|console.error"; then
