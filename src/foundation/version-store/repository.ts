@@ -35,6 +35,29 @@ const ZERO_SHA = '0000000000000000000000000000000000000000';
 const SHA1_RE = /^[0-9a-f]{40}$/;
 const VERSION_OPEN_WAIT_MS = 10_000;
 const VERSION_OPEN_POLL_MS = 20;
+const REQUIRED_LOCAL_CONFIG = [
+  ['user.name', 'chestnut'],
+  ['user.email', 'chestnut@local'],
+  ['chestnut.versionstore', '1918'],
+  ['core.fsync', 'all'],
+  ['core.fsyncMethod', 'fsync'],
+] as const;
+const REQUIRED_LOCAL_CONFIG_REGEX =
+  '^(user\\.name|user\\.email|chestnut\\.versionstore|core\\.fsync|core\\.fsyncmethod)$';
+
+function parseNullConfigMap(raw: string): Map<string, string> {
+  const values = new Map<string, string>();
+  for (const entry of raw.split('\0')) {
+    if (entry.length === 0) continue;
+    const sep = entry.indexOf('\n');
+    if (sep === -1) {
+      values.set(entry.toLowerCase(), '');
+    } else {
+      values.set(entry.slice(0, sep).toLowerCase(), entry.slice(sep + 1));
+    }
+  }
+  return values;
+}
 
 interface RepositoryDescriptor {
   schema: 1;
@@ -280,41 +303,44 @@ async function probeGit(
       ]),
     };
   }
-  const gitDir = await observationGit(
+  const probe = await observationGit(
     execute, repositoryDir, realGitDir, realRoot, policy,
-    ['rev-parse', '--path-format=absolute', '--git-dir'],
+    ['rev-parse', '--path-format=absolute', '--git-dir', '--show-toplevel', '--show-object-format'],
+    true,
   );
-  if (!gitDir.ok || gitDir.stdout !== realGitDir) {
+  if (!probe.ok) {
     return {
       inspection: incompatible('repository is not a valid local Git repository', [
         `resolvedGitDir=${realGitDir}`,
-        ...(gitDir.ok ? [`gitDir=${gitDir.stdout}`] : gitFailureEvidence(gitDir)),
+        ...gitFailureEvidence(probe),
       ]),
     };
   }
-  const top = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot, policy,
-    ['rev-parse', '--path-format=absolute', '--show-toplevel'],
-  );
-  if (!top.ok || top.stdout !== realRoot) {
+  if (probe.stdout === `${realGitDir}\n${realRoot}\nsha1\n`) {
+    return { probe: { realGitDir } };
+  }
+  const lines = probe.stdout.endsWith('\n') ? probe.stdout.slice(0, -1).split('\n') : [];
+  if (lines.length !== 3 || lines[0] !== realGitDir) {
+    return {
+      inspection: incompatible('repository is not a valid local Git repository', [
+        `resolvedGitDir=${realGitDir}`,
+        `gitDir=${lines[0] ?? probe.stdout}`,
+      ]),
+    };
+  }
+  if (lines[1] !== realRoot) {
     return {
       inspection: incompatible('repository is not an independent Git root', [
         `realRoot=${realRoot}`,
-        ...(top.ok ? [`topLevel=${top.stdout}`] : gitFailureEvidence(top)),
+        `topLevel=${lines[1]}`,
       ]),
     };
   }
-  const format = await observationGit(
-    execute, repositoryDir, realGitDir, realRoot, policy, ['rev-parse', '--show-object-format'],
-  );
-  if (!format.ok || format.stdout !== 'sha1') {
-    return {
-      inspection: incompatible('repository object format is not sha1', [
-        ...(format.ok ? [`objectFormat=${format.stdout}`] : gitFailureEvidence(format)),
-      ]),
-    };
-  }
-  return { probe: { realGitDir } };
+  return {
+    inspection: incompatible('repository object format is not sha1', [
+      `objectFormat=${lines[2]}`,
+    ]),
+  };
 }
 
 /** Read one last value; retain diagnostics and distinguish absence from failure. */
@@ -622,7 +648,7 @@ class GitRepositoryLifecycle {
 
   private async gitExec(
     args: readonly string[],
-    opts: { gitDir?: string; stdin?: string; commit?: string } = {},
+    opts: { gitDir?: string; stdin?: string; commit?: string; raw?: boolean } = {},
   ): Promise<GitResult> {
     const fullArgs = opts.gitDir === undefined ? [...args] : ['--git-dir', opts.gitDir, ...args];
     try {
@@ -641,7 +667,7 @@ class GitRepositoryLifecycle {
             : { kind: 'applied', version: opts.commit as never },
         },
       );
-      return { ok: true, stdout: result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };
+      return { ok: true, stdout: opts.raw ? result.stdout : result.stdout.trim(), stderr: result.stderr?.trim() ?? '' };
     } catch (error) {
       if (error instanceof VersionStoreError) throw error;
       const execError = error as NodeExecError;
@@ -974,35 +1000,40 @@ class GitRepositoryLifecycle {
       createPublished = true;
     }
 
-    for (const [key, value] of [
-      ['user.name', 'chestnut'],
-      ['user.email', 'chestnut@local'],
-      ['chestnut.versionstore', '1918'],
-      ['core.fsync', 'all'],
-      ['core.fsyncMethod', 'fsync'],
-    ] as const) {
-      // Format upgrade validates data, not stored runtime preferences.
-      if (intent === 'upgrade') continue;
-      const current = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
-      if (current.ok && current.stdout === value) continue;
-      if (!current.ok && current.exitCode !== 1) {
+    // Format upgrade validates data, not stored runtime preferences.
+    if (intent !== 'upgrade') {
+      const existingResult = await this.gitExec(
+        ['config', '--local', '--null', '--get-regexp', REQUIRED_LOCAL_CONFIG_REGEX],
+        { gitDir: realGitDir, raw: true },
+      );
+      if (!existingResult.ok && !(
+        existingResult.exitCode === 1 &&
+        (existingResult.stdout ?? '') === '' &&
+        (existingResult.stderr ?? '') === ''
+      )) {
         throw openFailure(
           'repo_init_failed',
-          `git config ${key} read failed; site preserved`,
-          current.cause,
-          gitFailureEvidence(current),
+          'git config read failed; site preserved',
+          existingResult.cause,
+          gitFailureEvidence(existingResult),
         );
       }
-      const set = await this.gitExec(['config', '--local', key, value], { gitDir: realGitDir });
-      if (!set.ok) {
-        const recheck = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
-        if (!(recheck.ok && recheck.stdout === value)) {
-          throw openFailure(
-            'repo_init_failed',
-            `git config ${key} failed: ${set.output.slice(0, 300)}`,
-            set.cause,
-            gitFailureEvidence(set),
-          );
+      const existingValues = existingResult.ok
+        ? parseNullConfigMap(existingResult.stdout)
+        : new Map<string, string>();
+      for (const [key, value] of REQUIRED_LOCAL_CONFIG) {
+        if (existingValues.get(key.toLowerCase()) === value) continue;
+        const set = await this.gitExec(['config', '--local', key, value], { gitDir: realGitDir });
+        if (!set.ok) {
+          const recheck = await this.gitExec(['config', '--local', '--get', key], { gitDir: realGitDir });
+          if (!(recheck.ok && recheck.stdout === value)) {
+            throw openFailure(
+              'repo_init_failed',
+              `git config ${key} failed: ${set.output.slice(0, 300)}`,
+              set.cause,
+              gitFailureEvidence(set),
+            );
+          }
         }
       }
     }
@@ -1065,6 +1096,7 @@ class GitRepositoryLifecycle {
         finalEvidence,
       );
     }
+    let backendVerified = true;
     if (descriptor.storageFormat === 1) {
       // The initialization lock is held across validation, create-only import,
       // complete verification and the single descriptor format transition.
@@ -1083,23 +1115,32 @@ class GitRepositoryLifecycle {
           legacy.evidence,
         );
       }
-      const journal = new GitOperationJournal({
-        repositoryDir: this.options.repositoryDir,
-        realGitDir,
-        fs: this.options.fs,
-        audit: this.options.audit,
-        execute: this.execute,
-      });
-      await importLegacyOperationRecords(journal, legacy);
+      if (legacy.records.length > 0) {
+        const journal = new GitOperationJournal({
+          repositoryDir: this.options.repositoryDir,
+          realGitDir,
+          fs: this.options.fs,
+          audit: this.options.audit,
+          execute: this.execute,
+        });
+        await importLegacyOperationRecords(journal, legacy);
+        backendVerified = false;
+      }
     }
-    return this.finishWorkspaceLocatorUpgrade(descriptor, realGitDir);
+    return this.finishWorkspaceLocatorUpgrade(descriptor, realGitDir, { backendVerified });
   }
 
-  private async finishWorkspaceLocatorUpgrade(descriptor: RepositoryDescriptor, realGitDir: string): Promise<string> {
-    const backend = await probeGit(this.options, this.execute, this.ownedPolicy());
-    if (backend.probe === undefined) throw openFailure('repository_incompatible', 'locator upgrade lost its backend');
-    const evidence = await operationalEvidence(this.options, this.execute, this.ownedPolicy(), backend.probe, 2);
-    if (evidence.length > 0) throw openFailure('repo_init_failed', 'locator upgrade backend is incomplete', undefined, evidence);
+  private async finishWorkspaceLocatorUpgrade(
+    descriptor: RepositoryDescriptor,
+    realGitDir: string,
+    opts: { backendVerified?: boolean } = {},
+  ): Promise<string> {
+    if (opts.backendVerified !== true) {
+      const backend = await probeGit(this.options, this.execute, this.ownedPolicy());
+      if (backend.probe === undefined) throw openFailure('repository_incompatible', 'locator upgrade lost its backend');
+      const evidence = await operationalEvidence(this.options, this.execute, this.ownedPolicy(), backend.probe, 2);
+      if (evidence.length > 0) throw openFailure('repo_init_failed', 'locator upgrade backend is incomplete', undefined, evidence);
+    }
     await this.writeDescriptor({ ...descriptor, state: 'initializing', storageFormat: 2 });
     await this.confirmDescriptor();
     const journal = new GitOperationJournal({ repositoryDir: this.options.repositoryDir, realGitDir,

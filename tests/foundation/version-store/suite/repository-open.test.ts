@@ -11,7 +11,7 @@ import {
 } from '../../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../../helpers/audit.js';
 import { createBarrier } from './helpers/barrier.js';
-import { git, gitNoFsync } from './helpers/git-trace.js';
+import { git, gitNoFsync, traceGit } from './helpers/git-trace.js';
 import {
   createRepositoryLayout,
   treeFact,
@@ -183,6 +183,83 @@ describe('suite OPEN: explicit intent, revalidation and recoverable failure', ()
     failRelease = false;
     const resumed = await open(layout, { fs, exec: REAL_EXEC });
     expect(await resumed.readPublished()).toMatch(/^[0-9a-f]{40}$/);
+    expect(descriptor(layout.repositoryDir)).toMatchObject({
+      repositoryId: interrupted.repositoryId,
+      state: 'ready',
+      storageFormat: 3,
+    });
+  });
+
+  it('batched probes and config reads preserve creation, ready reopen, and precise resume repair', async () => {
+    const trace = traceGit();
+    const requiredConfig = [
+      ['user.name', 'chestnut'],
+      ['user.email', 'chestnut@local'],
+      ['chestnut.versionstore', '1918'],
+      ['core.fsync', 'all'],
+      ['core.fsyncMethod', 'fsync'],
+    ] as const;
+    const expectLocalConfig = (): void => {
+      for (const [key, value] of requiredConfig) {
+        expect(git(layout.repositoryDir, 'config', '--local', '--get', key)).toBe(value);
+      }
+      expect(git(layout.repositoryDir, 'symbolic-ref', 'HEAD')).toBe('refs/version/published');
+    };
+
+    await open(layout, { openMode: 'create-if-absent', exec: trace.execute });
+
+    const createProbes = trace.calls.map(call => call.args).filter(args =>
+      args.includes('rev-parse') && args.includes('--path-format=absolute'));
+    expect(createProbes).toHaveLength(2);
+    for (const args of createProbes) {
+      expect(args).toEqual(expect.arrayContaining([
+        '--git-dir', '--show-toplevel', '--show-object-format',
+      ]));
+    }
+    const createConfigReads = trace.calls.map(call => call.args).filter(args =>
+      args.includes('config') && args.includes('--get-regexp'));
+    expect(createConfigReads).toHaveLength(1);
+    expect(createConfigReads[0]).toEqual(expect.arrayContaining([
+      'config', '--local', '--null', '--get-regexp',
+    ]));
+    expect(trace.calls.filter(call =>
+      call.args.includes('config') && !call.args.includes('--get') && !call.args.includes('--get-regexp')),
+    ).toHaveLength(5);
+    expectLocalConfig();
+
+    trace.calls.length = 0;
+    await open(layout, { exec: trace.execute });
+
+    const readyProbes = trace.calls.map(call => call.args).filter(args =>
+      args.includes('rev-parse') && args.includes('--path-format=absolute'));
+    expect(readyProbes).toHaveLength(1);
+    expect(readyProbes[0]).toEqual(expect.arrayContaining([
+      '--git-dir', '--show-toplevel', '--show-object-format',
+    ]));
+    expect(trace.calls.filter(call => call.args.includes('config'))).toEqual([]);
+    expect(trace.calls.filter(call => call.args.includes('for-each-ref'))).toEqual([]);
+
+    const interrupted = descriptor(layout.repositoryDir);
+    fsSync.writeFileSync(path.join(layout.repositoryDir, DESCRIPTOR), JSON.stringify({
+      schema: 1,
+      repositoryId: interrupted.repositoryId,
+      backend: 'git',
+      state: 'initializing',
+      storageFormat: 1,
+    }));
+    gitNoFsync(layout.repositoryDir, 'config', '--local', 'core.fsync', 'none');
+    trace.calls.length = 0;
+
+    await open(layout, { exec: trace.execute });
+
+    expect(trace.calls.filter(call =>
+      call.args.includes('config') && call.args.includes('--get-regexp')),
+    ).toHaveLength(1);
+    const resumeConfigWrites = trace.calls.map(call => call.args).filter(args =>
+      args.includes('config') && !args.includes('--get') && !args.includes('--get-regexp'));
+    expect(resumeConfigWrites).toHaveLength(1);
+    expect(resumeConfigWrites[0]?.slice(-4)).toEqual(['config', '--local', 'core.fsync', 'all']);
+    expectLocalConfig();
     expect(descriptor(layout.repositoryDir)).toMatchObject({
       repositoryId: interrupted.repositoryId,
       state: 'ready',
