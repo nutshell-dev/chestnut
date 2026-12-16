@@ -476,18 +476,17 @@ class GitVersionStore implements VersionStore {
       );
     }
     const refs = await this.gitExec([
-      'for-each-ref', '--format=%(refname) %(objectname)',
+      'for-each-ref', '--count=1', '--format=%(refname) %(objectname)', '--contains', sha,
       PUBLISHED_REF, WORKSPACE_REF_PREFIX, 'refs/version/attempts/', CANDIDATE_REF_PREFIX,
     ], { failure: context });
     if (!refs.ok) throw gitBackendFailure('failed to enumerate content version refs', refs, context);
-    for (const line of refs.stdout.split('\n').filter(Boolean)) {
-      const match = line.match(/^(refs\/version\/(?:published|workspaces\/|attempts\/|candidates\/).*) ([0-9a-f]{40})$/);
+    const lines = refs.stdout.split('\n').filter(Boolean);
+    if (lines.length > 0) {
+      const match = lines[0].match(/^(refs\/version\/(?:published|workspaces\/|attempts\/|candidates\/).*) ([0-9a-f]{40})$/);
       if (match === null) {
-        throw structuredFailure('observation_failed', 'malformed content ref listing', withEvidence(context, [line]));
+        throw structuredFailure('observation_failed', 'malformed content ref listing', withEvidence(context, [lines[0]]));
       }
-      const reachable = await this.gitExec(['merge-base', '--is-ancestor', sha, match[2]], { failure: context });
-      if (reachable.ok) return asVersionId(sha);
-      if (reachable.exitCode !== 1) throw gitBackendFailure('failed to validate content version reachability', reachable, context);
+      return asVersionId(sha);
     }
     throw structuredFailure(
       'unknown_version', `${what} is not reachable from a content version ref: ${sha}`,
@@ -629,6 +628,22 @@ class GitVersionStore implements VersionStore {
     return r.stdout;
   }
 
+  private async probeWorktreeGitDirAndHead(
+    wsPath: string,
+    failure: VersionFailureContext,
+  ): Promise<{ gitDir: string; head: string } | null> {
+    const r = await this.gitExec(
+      ['-C', wsPath, 'rev-parse', '--path-format=absolute', '--git-dir', '--verify', 'HEAD^{commit}'],
+      { discovery: true, raw: true, failure },
+    );
+    if (!r.ok || !r.stdout.endsWith('\n')) return null;
+    const lines = r.stdout.slice(0, -1).split('\n');
+    if (lines.length !== 2) return null;
+    const [gitDir, head] = lines;
+    if (!gitDir.startsWith(this.worktreesPrefix()) || !SHA1_RE.test(head)) return null;
+    return { gitDir, head };
+  }
+
   // ========================================================================
   // begin：开启（或幂等重开）分支工作区
   // ========================================================================
@@ -687,31 +702,31 @@ class GitVersionStore implements VersionStore {
       }
     }
 
-    let gitDir = await this.probeWorktreeGitDir(wsPath);
-    if (gitDir === null) {
+    const beginFailure = failureContext('begin', notApplied(), input.operationId);
+    const observeFailure = failureContext('observe', notApplied(), input.operationId);
+    let worktree = await this.probeWorktreeGitDirAndHead(wsPath, beginFailure);
+    if (worktree === null) {
       const add = await this.gitExec(['worktree', 'add', '--detach', wsPath, base], {
-        failure: failureContext('begin', notApplied(), input.operationId),
+        failure: beginFailure,
       });
-      if (!add.ok) {
-        gitDir = await this.probeWorktreeGitDir(wsPath);
+      worktree = await this.probeWorktreeGitDirAndHead(wsPath, observeFailure);
+      if (!add.ok && worktree === null) {
+        const gitDir = await this.probeWorktreeGitDir(wsPath);
         if (gitDir === null) {
-          throw gitBackendFailure(`git worktree add failed: ${add.output.slice(0, 300)}`, add,
-            failureContext('begin', notApplied(), input.operationId));
+          throw gitBackendFailure(`git worktree add failed: ${add.output.slice(0, 300)}`, add, beginFailure);
         }
+        throw structuredFailure('observation_failed', 'registered worktree does not match the planned begin base',
+          withEvidence(observeFailure, [`workspacePath=${wsPath}`, `base=${base}`, 'head=<unreadable>']));
       }
     }
-    if (gitDir === null) gitDir = await this.probeWorktreeGitDir(wsPath);
-    if (gitDir === null) {
+    if (worktree === null) {
       throw structuredFailure('observation_failed', `worktree registration probe failed: ${wsPath}`,
-        failureContext('observe', notApplied(), input.operationId, [`workspacePath=${wsPath}`]));
+        withEvidence(observeFailure, [`workspacePath=${wsPath}`]));
     }
-    const worktreeHead = await this.gitExec(['-C', wsPath, 'rev-parse', '--verify', 'HEAD^{commit}'], {
-      discovery: true, failure: failureContext('observe', notApplied(), input.operationId),
-    });
-    if (!worktreeHead.ok || worktreeHead.stdout !== base) {
+    const { gitDir, head: worktreeHead } = worktree;
+    if (worktreeHead !== base) {
       throw structuredFailure('observation_failed', 'registered worktree does not match the planned begin base',
-        failureContext('observe', notApplied(), input.operationId,
-          [`workspacePath=${wsPath}`, `base=${base}`, `head=${worktreeHead.ok ? worktreeHead.stdout : '<unreadable>'}`]));
+        withEvidence(observeFailure, [`workspacePath=${wsPath}`, `base=${base}`, `head=${worktreeHead}`]));
     }
 
     for (let attempt = 0; attempt < OPERATION_RECORD_MAX_ATTEMPTS; attempt++) {
@@ -912,6 +927,24 @@ class GitVersionStore implements VersionStore {
     return this.replaceSave(head, { ...record, status: 'captured', tree, baseTip }, message);
   }
 
+  private async readCommitTreeAndParents(
+    commit: string,
+    context: VersionFailureContext,
+    diagnostics?: GitDiagnosticPolicy,
+  ): Promise<{ tree: string; parentsLine: string; parents: string[] }> {
+    const out = (await this.git(
+      ['rev-list', '--no-commit-header', '--format=%T%n%H %P', '-n', '1', commit],
+      { failure: context, diagnostics },
+    )).stdout;
+    const [tree = '', rawParentsLine = '', extra] = out.split('\n');
+    const parentsLine = rawParentsLine.trim();
+    if (extra !== undefined || !SHA1_RE.test(tree) || parentsLine === '') {
+      throw structuredFailure('observation_failed', 'malformed commit tree/parents listing',
+        withEvidence(context, [`commit=${commit}`, `output=${out}`]));
+    }
+    return { tree, parentsLine, parents: parentsLine.split(/\s+/) };
+  }
+
   private async validateSaveCandidate(candidate: string, record: SaveRecord): Promise<void> {
     if (record.tree === undefined || record.baseTip === undefined) {
       throw structuredFailure(
@@ -921,8 +954,7 @@ class GitVersionStore implements VersionStore {
       );
     }
     const context = failureContext('observe', unknownCommit(), record.operationId);
-    const tree = (await this.git(['rev-parse', '--verify', `${candidate}^{tree}`], { failure: context })).stdout;
-    const parents = (await this.git(['rev-list', '--parents', '-n', '1', candidate], { failure: context })).stdout;
+    const { tree, parentsLine: parents } = await this.readCommitTreeAndParents(candidate, context);
     if (tree !== record.tree || parents !== `${candidate} ${record.baseTip}`) {
       throw structuredFailure(
         'record_corrupt',
@@ -941,6 +973,7 @@ class GitVersionStore implements VersionStore {
     operationId: string,
     diagnostics: GitDiagnosticPolicy,
   ): Promise<boolean> {
+    if (candidate === tip) return true;
     const won = await this.gitExec(['merge-base', '--is-ancestor', candidate, tip], {
       failure: failureContext('observe', unknownCommit(), operationId), diagnostics,
     });
@@ -1257,8 +1290,7 @@ operation-id: ${record.operationId}
     commit: string, record: PublishRecord, indexFile: string,
   ): Promise<{ commit: string; base: string }> {
     const context = failureContext('publish_commit', unknownCommit(), record.operationId);
-    const parents = (await this.git(['rev-list', '--parents', '-n', '1', commit],
-      { failure: context })).stdout.split(/\s+/);
+    const { tree: actualTree, parents } = await this.readCommitTreeAndParents(commit, context);
     if (parents.length !== 2 || parents[0] !== commit || !SHA1_RE.test(parents[1])) {
       throw structuredFailure('record_corrupt', 'retained publish candidate must have one parent',
         withEvidence(context, [`commit=${commit}`, `parents=${parents.join(' ')}`]));
@@ -1266,8 +1298,6 @@ operation-id: ${record.operationId}
     const base = parents[1];
     const expectedTree = await this.composeTree(base, record.candidate,
       record.prefix, indexFile, context);
-    const actualTree = (await this.git(['rev-parse', `${commit}^{tree}`],
-      { failure: context })).stdout;
     if (actualTree !== expectedTree) {
       throw structuredFailure('record_corrupt', 'retained publish candidate has an unexpected tree',
         withEvidence(context, [`commit=${commit}`, `base=${base}`,
@@ -1456,6 +1486,7 @@ operation-id: ${record.operationId}
     operationId: string,
     diagnostics: GitDiagnosticPolicy,
   ): Promise<boolean> {
+    if (version === publishedHead) return true;
     const context = failureContext('observe', unknownCommit(), operationId,
       [`version=${version}`, `publishedHead=${publishedHead}`]);
     const ancestor = await this.gitExec(
@@ -1950,12 +1981,14 @@ metadata-sha256: ${record.metadataSha256}
       );
     }
     const context = failureContext('observe', applied(result.version), record.operationId);
-    const expectedTree = (await this.git(['rev-parse', `${record.expected}^{tree}`], {
+    const trees = (await this.git(['rev-parse', `${record.expected}^{tree}`, `${record.candidate}^{tree}`], {
       failure: context, diagnostics,
-    })).stdout;
-    const candidateTree = (await this.git(['rev-parse', `${record.candidate}^{tree}`], {
-      failure: context, diagnostics,
-    })).stdout;
+    })).stdout.split('\n');
+    const [expectedTree = '', candidateTree = '', extraTree] = trees;
+    if (extraTree !== undefined || !SHA1_RE.test(expectedTree) || !SHA1_RE.test(candidateTree)) {
+      throw structuredFailure('observation_failed', 'malformed root publication tree listing',
+        withEvidence(context, trees));
+    }
     if (expectedTree !== candidateTree) {
       throw structuredFailure(
         'record_corrupt', 'completed root noChange result does not match candidate tree',
@@ -2037,9 +2070,7 @@ metadata-sha256: ${record.metadataSha256}
       }
 
       const context = failureContext('validate', notApplied(), input.operationId);
-      const parents = (await this.git(['rev-list', '--parents', '-n', '1', record.candidate], {
-        failure: context,
-      })).stdout.split(/\s+/);
+      const { tree: candidateTree, parents } = await this.readCommitTreeAndParents(record.candidate, context);
       if (parents.length !== 2 || parents[0] !== record.candidate || parents[1] !== record.expected) {
         const failure = structuredFailure(
           'invalid_argument', 'root publish candidate must have expected as its sole parent',
@@ -2067,9 +2098,6 @@ metadata-sha256: ${record.metadataSha256}
 
       const commitContext = failureContext('publish_commit', notApplied(), input.operationId);
       const expectedTree = (await this.git(['rev-parse', `${record.expected}^{tree}`], {
-        failure: commitContext,
-      })).stdout;
-      const candidateTree = (await this.git(['rev-parse', `${record.candidate}^{tree}`], {
         failure: commitContext,
       })).stdout;
       if (candidateTree === expectedTree) {
