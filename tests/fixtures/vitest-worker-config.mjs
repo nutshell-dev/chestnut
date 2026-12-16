@@ -7,6 +7,7 @@ const options = {
   config: '.config/vitest.config.ts',
   watch: false,
 };
+let skipFiles = false;
 
 for (const argument of process.argv.slice(2)) {
   if (argument.startsWith('--max-workers=')) {
@@ -14,6 +15,8 @@ for (const argument of process.argv.slice(2)) {
     options.maxWorkers = value.endsWith('%') ? value : Number(value);
   } else if (argument === '--no-file-parallelism') {
     options.fileParallelism = false;
+  } else if (argument === '--skip-files') {
+    skipFiles = true;
   } else {
     throw new Error(`Unknown fixture argument: ${argument}`);
   }
@@ -21,7 +24,6 @@ for (const argument of process.argv.slice(2)) {
 
 const context = await createVitest('test', options);
 try {
-  const specifications = await context.globTestSpecifications();
   const projects = context.projects.map(project => ({
     name: project.name,
     maxWorkers: project.config.maxWorkers,
@@ -32,9 +34,11 @@ try {
     testTimeout: project.config.testTimeout,
     hookTimeout: project.config.hookTimeout,
   }));
-  const files = specifications
-    .map(specification => [specification.project.name, specification.moduleId])
-    .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+  const files = skipFiles
+    ? []
+    : (await context.globTestSpecifications())
+        .map(specification => [specification.project.name, specification.moduleId])
+        .sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
   process.stdout.write(`${JSON.stringify({
     vitestVersion: require('vitest/package.json').version,
     projects,

@@ -31,9 +31,10 @@
     "test:diff": "node scripts/test-diff.mjs --config .config/vitest.config.ts",
     "check:drift-backlog": "node scripts/check-drift-backlog.mjs",
     "typecheck": "tsc --noEmit && tsc -p .config/tsconfig.json && node scripts/check-compile-surfaces.mjs",
-    "lint": "pnpm run typecheck && pnpm run lint:arch && pnpm run lint:lint",
+    "lint": "pnpm run typecheck && pnpm run lint:arch && pnpm run lint:lint && pnpm run lint:source",
     "lint:arch": "node scripts/lint-arch.mjs",
-    "lint:lint": "eslint src/ tests/ --config .config/eslint.config.js"
+    "lint:lint": "eslint src/ tests/ --config .config/eslint.config.js",
+    "lint:source": "vitest run --config .config/vitest.config.ts --project=arch"
   },
   "keywords": [
     "ai",

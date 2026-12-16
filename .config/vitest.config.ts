@@ -568,6 +568,7 @@ export default defineConfig({
             ...INTEGRATION_PROCESS_FILES,
             ...INTEGRATION_IO_FILES,
             ...INFRA_FILES,
+            'tests/foundation/arch/**/*.test.ts',
             '**/.chestnut/**',
             '**/node_modules/**',
             '**/dist/**',
@@ -578,6 +579,23 @@ export default defineConfig({
           testTimeout: 15000,
           hookTimeout: 10000,
           maxConcurrency: 20, // phase 300: lift default 5 → 20 for describe.concurrent blocks
+        },
+      },
+      {
+        plugins: [workerCapPlugin(UNIT_WORKER_CAP)],
+        test: {
+          name: 'arch',
+          setupFiles: ['.config/vitest-child-cache.ts'],
+          sequence: { groupOrder: 0 },
+          globals: true,
+          environment: 'node',
+          include: ['tests/foundation/arch/**/*.test.ts'],
+          exclude: ['**/.chestnut/**', '**/node_modules/**', '**/dist/**'],
+          pool: 'threads',
+          maxWorkers: unitMaxWorkers,
+          isolate: false,
+          testTimeout: 15000,
+          hookTimeout: 10000,
         },
       },
       {
