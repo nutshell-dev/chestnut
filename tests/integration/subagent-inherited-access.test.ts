@@ -19,19 +19,20 @@ import { runSpawnSync } from '../../src/core/spawn-system/system.js';
 import { runShadow } from '../../src/core/shadow-system/system.js';
 import { spawnShadowSubagent } from '../../src/core/shadow-system/index.js';
 import { runRandomDream } from '../../src/core/memory/random-dream.js';
-import { createClawTopology } from '../../src/core/claw-topology/index.js';
+import { MEMORY_AUDIT_EVENTS } from '../../src/core/memory/audit-events.js';
+import { createClawTopology, makeClawNotifyTargetResolver } from '../../src/core/claw-topology/index.js';
 import {
   createExecutionInputStore,
   EXECUTION_LINK_FILE,
   makeFullTaskId,
   makeShortTaskId,
-  PersistentShortIdIndex,
+  readFullTaskId,
   type SubAgentTask,
 } from '../../src/core/async-task-system/index.js';
 import { consumeTaskExecution } from '../../src/core/async-task-system/execution-consumer.js';
 import { executeSubAgentTask } from '../../src/core/async-task-system/subagent-executor.js';
 import { recoverTasks } from '../../src/core/async-task-system/task-recovery.js';
-import { createInboxReader, createInboxWriter } from '../../src/foundation/messaging/index.js';
+import { createClawNotifier, createInboxReader } from '../../src/foundation/messaging/index.js';
 import { scheduleRetro } from '../../src/core/evolution-system/retro-scheduler.js';
 import { runContractVerifier } from '../../src/core/contract/verifier-job.js';
 import { makeSubtaskId } from '../../src/core/contract/types.js';
@@ -707,24 +708,43 @@ describe('Phase 2284 Step G real inherited-access creation chains', () => {
       motionDir: 'motion',
       sink: motion.instances.auditWriter,
     });
-    fixture.network.script(dreamTag, [fixedText('No parseable dream output; declaration execution is sufficient.')]);
-    await runRandomDream({
-      clawTopology: topology,
-      motionDir: motion.clawDir,
-      taskSystem: motion.taskSystem,
-      prepareSubagentInput: declaration => fixture.prepareRootInput(motion, declaration),
+    fixture.network.script(dreamTag, [fixedText(
+      `[DREAM_OUTPUT contract_id="${dreamContractId}"]Real dream output[/DREAM_OUTPUT]`,
+    )]);
+    const clawNotifier = createClawNotifier({
       fs: chestnutFs,
-      motionFs,
-      completionGate: createMemoryCompletionGate(motionFs),
       audit: motion.instances.auditWriter,
-      pulseIntervalMs: 10,
-      subagentTimeoutMs: 10_000,
-      subagentMaxSteps: 2,
-      notifyMotion: message => createInboxWriter(
-        motionFs, motion.clawDir, motion.instances.auditWriter,
-      ).write(message),
-      shortIdIndex: new PersistentShortIdIndex(motionFs),
+      resolveTarget: makeClawNotifyTargetResolver(makeChestnutRoot(fixture.chestnutRoot)),
     });
+    const dreamAuditSpy = vi.spyOn(motion.instances.auditWriter, 'write');
+    try {
+      await runRandomDream({
+        clawTopology: topology,
+        motionDir: motion.clawDir,
+        taskSystem: motion.taskSystem,
+        prepareSubagentInput: declaration => fixture.prepareRootInput(motion, declaration),
+        fs: chestnutFs,
+        motionFs,
+        completionGate: createMemoryCompletionGate(motionFs),
+        audit: motion.instances.auditWriter,
+        pulseIntervalMs: 10,
+        subagentTimeoutMs: 10_000,
+        subagentMaxSteps: 2,
+        notifyMotion: message => clawNotifier.notifyAsync('motion', message),
+        shortIdIndex: {
+          resolve: shortId => readFullTaskId(motion.taskSystem.resolveFullTaskId(shortId)),
+        },
+      });
+      expect(dreamAuditSpy.mock.calls.some(
+        call => call[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_JOB && call.includes('step=finished'),
+      )).toBe(true);
+      expect(dreamAuditSpy.mock.calls.some(
+        call => call[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_WAIT_TIMEOUT
+          || call[0] === MEMORY_AUDIT_EVENTS.RANDOM_DREAM_LATE_SETTLE_PENDING,
+      )).toBe(false);
+    } finally {
+      dreamAuditSpy.mockRestore();
+    }
     const dream = await fixture.observation(motion, dreamTag);
     expectInherited(dream, motion);
     expect(dream.input.toolProfile).toBe('subagent');
