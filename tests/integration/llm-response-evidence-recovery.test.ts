@@ -29,6 +29,7 @@ import { providerEntryId } from '../foundation/llm-orchestrator/provider-test-fi
 import { archiveResponseEvidence } from '../helpers/response-evidence-archive.js';
 import { evidenceResponse, evidenceWire } from '../helpers/response-evidence-wire.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { expectBuffersEqual } from '../helpers/buffer-assert.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 
 type Mode = 'call' | 'stream';
@@ -292,8 +293,8 @@ describe('Phase 2321 Step H05-H07 — durable recovery and production hedge', ()
       expect(failed.requestId).not.toBe(recovered.requestId);
       expect(sdkDoneText(failed.rows)).toBe('');
       expect(sdkDoneText(recovered.rows)).toBe(RECOVERED_TEXT);
-      expect(bodyBytes(failed.rows)).toEqual(Buffer.from(emptyWire, 'utf8'));
-      expect(bodyBytes(recovered.rows)).toEqual(Buffer.from(successWire, 'utf8'));
+      expectBuffersEqual(bodyBytes(failed.rows), Buffer.from(emptyWire, 'utf8'));
+      expectBuffersEqual(bodyBytes(recovered.rows), Buffer.from(successWire, 'utf8'));
       expect(closeOf(failed.rows)).toMatchObject({ sdkTerminal: true });
       expect(closeOf(recovered.rows)).toMatchObject({ sdkTerminal: true });
 
@@ -434,7 +435,7 @@ describe('Phase 2321 Step H05-H07 — durable recovery and production hedge', ()
     const entries = [...groups.entries()].map(([requestId, requestRows]) => ({ requestId, rows: requestRows }));
     const winning = only(entries.filter(entry => sdkDoneText(entry.rows) === text[winner]), 'winner request');
     const losing = only(entries.filter(entry => entry.requestId !== winning.requestId), 'loser request');
-    expect(bodyBytes(winning.rows)).toEqual(Buffer.from(wire[winner], 'utf8'));
+    expectBuffersEqual(bodyBytes(winning.rows), Buffer.from(wire[winner], 'utf8'));
     expect(bodyBytes(losing.rows)).toHaveLength(0);
     expect(closeOf(winning.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
     expect(closeOf(losing.rows)).toMatchObject({ cleanupStatus: 'complete' });
@@ -541,8 +542,8 @@ function expectK01Evidence(rows: AuditRecord[]) {
   expect(primary.requestId).not.toBe(fallback.requestId);
   expect(closeOf(primary.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
   expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
-  expect(bodyBytes(primary.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', PRIMARY_TEXT), 'utf8'));
-  expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+  expectBuffersEqual(bodyBytes(primary.rows), Buffer.from(evidenceWire('openai-responses', 'text', PRIMARY_TEXT), 'utf8'));
+  expectBuffersEqual(bodyBytes(fallback.rows), Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
   expect(sdkDoneText(primary.rows)).toBe(PRIMARY_TEXT);
   expect(sdkDoneText(fallback.rows)).toBe(FALLBACK_TEXT);
 
@@ -711,7 +712,7 @@ describe('Phase 2321 Step K — real hedge terminal evidence on disk', () => {
       const fallback = entryWithText(groups, FALLBACK_TEXT);
       expect(closeOf(primary.rows)).toMatchObject({ outcome: 'consumer_closed', cleanupStatus: 'complete' });
       expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
-      expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+      expectBuffersEqual(bodyBytes(fallback.rows), Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
       const attempts = typeRows(rows, 'llm_call_attempt_result');
       expect(attempts).toHaveLength(2);
       const primaryAttempt = attemptFor(attempts, primary.requestId);
@@ -751,7 +752,7 @@ describe('Phase 2321 Step K — real hedge terminal evidence on disk', () => {
       const fallback = entryWithText(groups, FALLBACK_TEXT);
       expect(closeOf(primary.rows).outcome).not.toBe('completed');
       expect(closeOf(fallback.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
-      expect(bodyBytes(fallback.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+      expectBuffersEqual(bodyBytes(fallback.rows), Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
       const attempts = typeRows(rows, 'llm_call_attempt_result');
       expect(attempts).toHaveLength(2);
       const primaryAttempt = attemptFor(attempts, primary.requestId);
@@ -851,8 +852,8 @@ describe('Phase 2321 Step K — real hedge terminal evidence on disk', () => {
       'B1 HTTP 503 request');
       expect(closeOf(fallback1.rows).outcome).not.toBe('completed');
       expect(closeOf(fallback2.rows)).toMatchObject({ outcome: 'completed', cleanupStatus: 'complete' });
-      expect(bodyBytes(fallback1.rows)).toEqual(Buffer.from('P2321-K05-UPSTREAM-503', 'utf8'));
-      expect(bodyBytes(fallback2.rows)).toEqual(Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
+      expectBuffersEqual(bodyBytes(fallback1.rows), Buffer.from('P2321-K05-UPSTREAM-503', 'utf8'));
+      expectBuffersEqual(bodyBytes(fallback2.rows), Buffer.from(evidenceWire('openai-responses', 'text', FALLBACK_TEXT), 'utf8'));
 
       const attempts = typeRows(rows, 'llm_call_attempt_result');
       expect(attempts).toHaveLength(3);

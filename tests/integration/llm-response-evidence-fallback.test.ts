@@ -14,6 +14,7 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 import { createTrackedTempDirSync } from '../utils/temp.js';
 import { evidenceResponse, evidenceWire } from '../helpers/response-evidence-wire.js';
+import { expectBuffersEqual } from '../helpers/buffer-assert.js';
 
 const realTmpdir = vi.hoisted(() => {
   const { tmpdir: fn } = require('node:os');
@@ -123,7 +124,7 @@ function expectRecoveredEvidence(
   for (const row of [response, ...chunks, onlyKind(requestRows, 'transport', 'body_eof')]) {
     expect(payloadOf(row).exchange_seq).toBe(1);
   }
-  expect(bodyBytes(requestRows)).toEqual(sourceWire);
+  expectBuffersEqual(bodyBytes(requestRows), sourceWire);
   const bodyEof = onlyKind(requestRows, 'transport', 'body_eof');
   expect(payloadOf(bodyEof)).toMatchObject({
     exchange_seq: 1,
@@ -223,7 +224,7 @@ describe('Phase 2321 H08 — real fallback dump and reconcile', () => {
       expect(dirname(dump.path)).toBe(fallbackDir);
       const dumpBytes = readFileSync(dump.path);
       expect(dumpBytes.length).toBeGreaterThan(0);
-      expect(dumpBytes).toEqual(Buffer.from(
+      expectBuffersEqual(dumpBytes, Buffer.from(
         pendingRows.map(row => `${auditPath}\t${row}`).join(''),
         'utf8',
       ));
@@ -248,7 +249,7 @@ describe('Phase 2321 H08 — real fallback dump and reconcile', () => {
       const second = await reconcileFallbackDumps(gate.fs);
       expect(second).toEqual({ ok: true, scanned: 0, retained: 0, malformed: [], dumps: [] });
       expect(gate.attempts).toBe(attemptsAfterFirstReconcile);
-      expect(readFileSync(auditPath)).toEqual(recoveredBytes);
+      expectBuffersEqual(readFileSync(auditPath), recoveredBytes);
       expect(await readRows(realFs, auditPath)).toEqual(recoveredRows);
     } finally {
       gate.failAppend = false;

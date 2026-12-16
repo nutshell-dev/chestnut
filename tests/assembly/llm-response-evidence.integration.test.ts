@@ -28,6 +28,7 @@ import {
   type AuditRecord,
 } from '../../src/foundation/audit/index.js';
 import { evidenceResponse, evidenceWire } from '../helpers/response-evidence-wire.js';
+import { expectBuffersEqual } from '../helpers/buffer-assert.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const CLAW_ID = 'phase2321-test';
@@ -233,7 +234,7 @@ describe('Phase 2321 Step H09 — real Assembly response evidence', () => {
     expect(sdkDoneText(findKind(requestRows, 'sdk', 'done'))).toBe(TEXT);
     expect(payloadOf(findKind(requestRows, 'adapter', 'call_result')).content)
       .toEqual([{ type: 'text', text: TEXT }]);
-    expect(bodyBytes(requestRows)).toEqual(Buffer.from(evidenceWire('openai', 'text', TEXT), 'utf8'));
+    expectBuffersEqual(bodyBytes(requestRows), Buffer.from(evidenceWire('openai', 'text', TEXT), 'utf8'));
     expect(payloadOf(findKind(requestRows, 'lifecycle', 'request_closed'))).toMatchObject({
       outcome: 'completed',
       sdkTerminal: true,

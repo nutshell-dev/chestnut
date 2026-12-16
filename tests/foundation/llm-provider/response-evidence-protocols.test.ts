@@ -18,6 +18,7 @@ import {
   type EvidenceContent,
   type EvidenceProtocol,
 } from '../../helpers/response-evidence-wire.js';
+import { expectBuffersEqual } from '../../helpers/buffer-assert.js';
 
 const PROTOCOLS = ['openai', 'openai-responses', 'anthropic'] as const;
 const MODES = ['call', 'stream'] as const;
@@ -194,7 +195,7 @@ describe('Phase 2321 H — protocol evidence from real factory, SDK and disk', (
           const request = onlyRequest(executed.rows);
 
           expect(executed.fetchMock).toHaveBeenCalledTimes(1);
-          expect(bodyForExchange(request.rows, 1)).toEqual(Buffer.from(evidenceWire(protocol, kind), 'utf8'));
+          expectBuffersEqual(bodyForExchange(request.rows, 1), Buffer.from(evidenceWire(protocol, kind), 'utf8'));
           expectSdkDone(request.rows, protocol, kind);
           if ('call' in executed.result) expectCallResult(executed.result.call, protocol, kind);
           else expectStreamChunks(executed.result.stream, protocol, kind);
@@ -313,8 +314,8 @@ describe('Phase 2321 H — protocol evidence from real factory, SDK and disk', (
       const responses = rowsOfKind(request.rows, 'response').map(payloadOf);
       expect(responses.map(response => response.exchange_seq)).toEqual([1, 2]);
       expect(responses.map(response => response.status)).toEqual([500, 200]);
-      expect(bodyForExchange(request.rows, 1)).toEqual(Buffer.from(errorBody, 'utf8'));
-      expect(bodyForExchange(request.rows, 2)).toEqual(Buffer.from(successWire, 'utf8'));
+      expectBuffersEqual(bodyForExchange(request.rows, 1), Buffer.from(errorBody, 'utf8'));
+      expectBuffersEqual(bodyForExchange(request.rows, 2), Buffer.from(successWire, 'utf8'));
       expect([...new Set(rowsOfKind(request.rows, 'body_chunk').map(row => payloadOf(row).exchange_seq))])
         .toEqual([1, 2]);
       expect(payloadOf(rowsOfKind(request.rows, 'request_closed')[0]!)).toMatchObject({
@@ -341,7 +342,7 @@ describe('Phase 2321 H — protocol evidence from real factory, SDK and disk', (
     const responses = rowsOfKind(request.rows, 'response').map(payloadOf);
     expect(responses.map(response => response.exchange_seq)).toEqual([1]);
     expect(responses.map(response => response.status)).toEqual([500]);
-    expect(bodyForExchange(request.rows, 1)).toEqual(Buffer.from(errorBody, 'utf8'));
+    expectBuffersEqual(bodyForExchange(request.rows, 1), Buffer.from(errorBody, 'utf8'));
     expect(rowsOfKind(request.rows, 'body_chunk').some(row => payloadOf(row).exchange_seq === 2)).toBe(false);
     expect(payloadOf(rowsOfKind(request.rows, 'request_closed')[0]!)).toMatchObject({
       outcome: 'failed', exchanges: 1, sdkStarted: true,
