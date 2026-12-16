@@ -173,13 +173,20 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const winnerVersion = await publishedVersion(f.store, input('root-guard-winner-publish', winnerCandidate, base));
 
       const successors: VersionId[] = [];
+      const winnerTree = gitNoFsync(f.repositoryDir, 'rev-parse', `${winnerVersion}^{tree}`);
       let currentGeneration = winnerVersion;
       for (let index = 0; index < OPERATION_RECORD_MAX_ATTEMPTS + 1; index++) {
-        const { candidate } = await beginEdit(f.store, currentGeneration, `root-guard-successor-${index}`, root => {
-          writeFiles(root, { [FILE]: `successor ${index}\n` });
-        });
-        successors.push(candidate);
-        currentGeneration = candidate;
+        const next = gitNoFsync(
+          f.repositoryDir,
+          'commit-tree',
+          winnerTree,
+          '-p',
+          currentGeneration,
+          '-m',
+          `root-guard-successor-${index}`,
+        ) as VersionId;
+        successors.push(next);
+        currentGeneration = next;
       }
 
       const request = input('root-guard-loser-publish', loserCandidate, base);

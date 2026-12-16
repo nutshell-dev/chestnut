@@ -39,24 +39,57 @@ async function readArchiveFacts(archive: VersionStoreArchive, fixture: ArchiveFi
   };
 }
 
+async function expectReadExportUpgrade(fixture: ArchiveFixture): Promise<void> {
+  const before = treeFact(fixture.repositoryDir);
+  const archive = await fixture.openArchive();
+  expect(treeFact(fixture.repositoryDir)).toBe(before);
+  const facts = await readArchiveFacts(archive, fixture);
+  expect(treeFact(fixture.repositoryDir)).toBe(before);
+  await archive.exportVersion(fixture.fixedVersion, fixture.prefix, fixture.exportDir);
+
+  expect(treeFact(fixture.repositoryDir)).toBe(before);
+  expect(fsSync.readFileSync(path.join(fixture.exportDir, 'bytes.bin'))).toEqual(fixture.bytes);
+  expect(fsSync.readFileSync(path.join(fixture.exportDir, 'text.txt'), 'utf8'))
+    .toBe(`archive format ${fixture.format}\n`);
+
+  // Only after the zero-write evidence is captured may the ordinary factory upgrade the same repository.
+  const ordinary = (await openRepository(fixture)).store;
+  expect(await readArchiveFacts(ordinary, fixture)).toEqual(facts);
+}
+
 describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
-  it.each([1, 2, 3] as const)('format %i reads and exports without changing source bytes, listing or mtime', async format => {
-    await withFixture(format, async fixture => {
-      const before = treeFact(fixture.repositoryDir);
-      const archive = await fixture.openArchive();
-      expect(treeFact(fixture.repositoryDir)).toBe(before);
-      const facts = await readArchiveFacts(archive, fixture);
-      expect(treeFact(fixture.repositoryDir)).toBe(before);
-      await archive.exportVersion(fixture.fixedVersion, fixture.prefix, fixture.exportDir);
+  describe('format-1 preserved paths', () => {
+    let fixture: ArchiveFixture;
+    let originalRepositoryDir: string;
+    let renamedRepositoryDir: string;
 
-      expect(treeFact(fixture.repositoryDir)).toBe(before);
-      expect(fsSync.readFileSync(path.join(fixture.exportDir, 'bytes.bin'))).toEqual(fixture.bytes);
-      expect(fsSync.readFileSync(path.join(fixture.exportDir, 'text.txt'), 'utf8'))
-        .toBe(`archive format ${format}\n`);
+    beforeAll(async () => {
+      fixture = await createArchiveFixture(1);
+      originalRepositoryDir = fsSync.realpathSync(fixture.repositoryDir);
+      renamedRepositoryDir = path.join(fixture.root, 'renamed-repository');
+      fsSync.cpSync(fixture.repositoryDir, renamedRepositoryDir, { recursive: true });
+    });
 
-      // Only after the zero-write evidence is captured may the ordinary factory upgrade the same repository.
-      const ordinary = (await openRepository(fixture)).store;
-      expect(await readArchiveFacts(ordinary, fixture)).toEqual(facts);
+    afterAll(async () => {
+      await fixture.cleanup();
+    });
+
+    it('maps an already decoded format-1 workspace exactly once after a preserved rename', async () => {
+      const before = treeFact(renamedRepositoryDir);
+      const archive = await fixture.openArchive({
+        repositoryDir: renamedRepositoryDir,
+        fs: createNoFsyncFileSystem(renamedRepositoryDir),
+        originalRepositoryDir,
+      });
+
+      await expect(archive.inspectOperation(fixture.operationIds.begin)).resolves.toMatchObject({
+        kind: 'workspace', operationId: fixture.operationIds.begin, workspaceId: fixture.workspaceId,
+      });
+      expect(treeFact(renamedRepositoryDir)).toBe(before);
+    });
+
+    it('format 1 reads and exports without changing source bytes, listing or mtime', async () => {
+      await expectReadExportUpgrade(fixture);
     });
   });
 
@@ -82,8 +115,18 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
     });
   });
 
-  it('rejects an inexact originalRepositoryDir alias instead of applying a prefix mapping', async () => {
-    await withFixture(2, async fixture => {
+  describe('format-2 shared fixture', () => {
+    let fixture: ArchiveFixture;
+
+    beforeAll(async () => {
+      fixture = await createArchiveFixture(2);
+    });
+
+    afterAll(async () => {
+      await fixture.cleanup();
+    });
+
+    it('rejects an inexact originalRepositoryDir alias instead of applying a prefix mapping', async () => {
       const wrongAlias = fixture.repositoryDir.slice(0, -1);
       const before = treeFact(fixture.repositoryDir);
       const archive = await fixture.openArchive({ originalRepositoryDir: wrongAlias });
@@ -93,25 +136,9 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
       });
       expect(treeFact(fixture.repositoryDir)).toBe(before);
     });
-  });
 
-  it('maps an already decoded format-1 workspace exactly once after a preserved rename', async () => {
-    await withFixture(1, async fixture => {
-      const sourceRepositoryDir = fixture.repositoryDir;
-      const originalRepositoryDir = fsSync.realpathSync(sourceRepositoryDir);
-      const repositoryDir = path.join(fixture.root, 'renamed-repository');
-      fsSync.renameSync(sourceRepositoryDir, repositoryDir);
-      const before = treeFact(repositoryDir);
-      const archive = await fixture.openArchive({
-        repositoryDir,
-        fs: createNoFsyncFileSystem(repositoryDir),
-        originalRepositoryDir,
-      });
-
-      await expect(archive.inspectOperation(fixture.operationIds.begin)).resolves.toMatchObject({
-        kind: 'workspace', operationId: fixture.operationIds.begin, workspaceId: fixture.workspaceId,
-      });
-      expect(treeFact(repositoryDir)).toBe(before);
+    it('format 2 reads and exports without changing source bytes, listing or mtime', async () => {
+      await expectReadExportUpgrade(fixture);
     });
   });
 
@@ -124,6 +151,10 @@ describe('VERSION-STORE-ARCHIVE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, 
 
     afterAll(async () => {
       await fixture.cleanup();
+    });
+
+    it('format 3 reads and exports without changing source bytes, listing or mtime', async () => {
+      await expectReadExportUpgrade(fixture);
     });
 
     it('rejects unknown, corrupt and incomplete descriptors without repairing them', async () => {
