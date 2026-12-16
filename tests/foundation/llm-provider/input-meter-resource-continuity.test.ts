@@ -258,6 +258,24 @@ describe('input meter resource continuity', () => {
     });
   });
 
+  it('R09 preserves cross-chunk control detection for frozen cached and mutated forbidden lists', () => {
+    const frozen = Object.freeze(['<|short|>', '<|long-frozen-control|>']);
+    const boundaryText = `${'a'.repeat(TEXT_COUNTER_CHUNK_CODE_POINTS - 3)}<|long-frozen-control|>tail`;
+    expect(countTextSource(['clean-first-call'], chunk => chunk.length, frozen)).toBe('clean-first-call'.length);
+    expect(() => countTextSource([boundaryText], chunk => chunk.length, frozen)).toThrowError(
+      expect.objectContaining({ reason: 'control_token_in_text:<|long-frozen-control|>' }),
+    );
+
+    const mutable = ['<|a|>'];
+    expect(countTextSource(['clean-mutable'], chunk => chunk.length, mutable)).toBe('clean-mutable'.length);
+    const longer = '<|mutated-longer-control-token|>';
+    mutable.push(longer);
+    const mutatedBoundary = `${'b'.repeat(TEXT_COUNTER_CHUNK_CODE_POINTS - 2)}${longer}end`;
+    expect(() => countTextSource([mutatedBoundary], chunk => chunk.length, mutable)).toThrowError(
+      expect.objectContaining({ reason: `control_token_in_text:${longer}` }),
+    );
+  });
+
   it('R08 exposes invalid counts and aggregate overflow as explicit counter failures', () => {
     expect(() => countTextSource(['x'.repeat(25_001)], () => Number.MAX_SAFE_INTEGER, [])).toThrowError(
       expect.objectContaining({ reason: 'token_count_overflow' }),
