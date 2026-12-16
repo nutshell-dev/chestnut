@@ -5,7 +5,10 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { FileSystem } from '../../../../src/foundation/fs/index.js';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
-import type { VersionStore } from '../../../../src/foundation/version-store/index.js';
+import {
+  openVersionStoreArchive,
+  type VersionStore,
+} from '../../../../src/foundation/version-store/index.js';
 import { seedLegacyHistoryRepository } from '../legacy-history-fixture.js';
 import {
   convertOperationsToLegacyFixture,
@@ -13,7 +16,7 @@ import {
   replaceOperationFact,
 } from '../operation-test-helper.js';
 import { decodeRefCommands, failOperationRecordExec } from './helpers/fault-injection.js';
-import { deleteRefsBatch, git, gitNoFsync } from './helpers/git-trace.js';
+import { deleteRefsBatch, GIT_ENV, git, gitNoFsync } from './helpers/git-trace.js';
 import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from './helpers/time-budgets.js';
 import {
   cloneEmptyTemplateRepository,
@@ -21,6 +24,7 @@ import {
   openRepository,
   type RepositoryLayout,
 } from './helpers/repository-fixture.js';
+import { makeAudit } from '../../../helpers/audit.js';
 
 const REAL_EXEC = realExec;
 const DESCRIPTOR = '.version-store-repository.json';
@@ -69,6 +73,12 @@ function cloneReadyBegin(template: OperationRecord, operationId: string, parent:
       path: path.join(parent, id),
     },
   };
+}
+
+function gitInput(repositoryDir: string, input: string, ...args: string[]): string {
+  return execFileSync('git', args, {
+    cwd: repositoryDir, env: GIT_ENV, encoding: 'utf8', input,
+  }).trim();
 }
 
 function operationSnapshot(repositoryDir: string): string {
@@ -377,6 +387,11 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
     const resumedUpdates: string[] = [];
     const resumeExec: Exec = async (file, args, options) => {
       if (args.includes('ls-tree') && args.includes('-z')) reads.add(args.at(-1) ?? '');
+      if (args.includes('cat-file') && args.includes('--batch') && typeof options?.stdin === 'string') {
+        for (const line of options.stdin.split('\n')) {
+          if (/^[0-9a-f]{40}$/.test(line)) reads.add(line);
+        }
+      }
       for (const command of decodeRefCommands(args, options?.stdin)) {
         if (command.kind === 'update' && command.ref.startsWith('refs/version/workspace-records/')) {
           resumedUpdates.push(command.ref);
@@ -516,5 +531,78 @@ describe('suite FORMAT: real legacy history, migration interruption and in-fligh
     expect(git(layout.repositoryDir, 'rev-parse', 'refs/version/published')).toBe(published);
     expect(git(layout.repositoryDir, 'rev-parse', `refs/version/workspaces/${facts.workspace.id}`))
       .toBe(facts.version);
+  });
+
+  it('rejects a loose symbolic operation ref without following its target', async () => {
+    const store = await open(layout);
+    const operationId = 'format-d-loose-symref';
+    const base = await store.readPublished();
+    await store.begin({ operationId, base });
+    const ref = operationRef(operationId);
+    const refPath = path.join(layout.repositoryDir, '.git', ...ref.split('/'));
+    fsSync.writeFileSync(refPath, 'ref: refs/version/published\n');
+
+    await expect(store.inspectOperation(operationId)).rejects.toMatchObject({
+      kind: 'record_corrupt',
+      message: 'operation ref must be a direct ref',
+      context: { operationId },
+    });
+    expect(fsSync.readFileSync(refPath, 'utf8')).toBe('ref: refs/version/published\n');
+  });
+
+  it.each(['extra file', '100755 mode'] as const)(
+    'rejects an operation commit tree with %s', async corruption => {
+      const store = await open(layout);
+      const operationId = `format-d-tree-${corruption === 'extra file' ? 'extra' : 'mode'}`;
+      const base = await store.readPublished();
+      await store.begin({ operationId, base });
+      const original = await readOperationFact(layout.repositoryDir, operationId);
+      const blob = git(layout.repositoryDir, 'rev-parse', `${original.revision}:record.json`);
+      const listing = corruption === 'extra file'
+        ? `100644 blob ${blob}\textra.txt\n100644 blob ${blob}\trecord.json\n`
+        : `100755 blob ${blob}\trecord.json\n`;
+      const tree = gitInput(layout.repositoryDir, listing, 'mktree');
+      const damaged = gitNoFsync(
+        layout.repositoryDir, 'commit-tree', tree, '-p', original.revision, '-m', 'test-only invalid operation tree',
+      );
+      gitNoFsync(layout.repositoryDir, 'update-ref', operationRef(operationId), damaged, original.revision);
+
+      await expect(store.inspectOperation(operationId)).rejects.toMatchObject({
+        kind: 'record_corrupt',
+        message: 'operation commit tree must contain only record.json',
+        context: { operationId },
+      });
+      expect(git(layout.repositoryDir, 'rev-parse', operationRef(operationId))).toBe(damaged);
+    },
+  );
+
+  it('preserves Chinese and emoji metadata through batched archive reads', async () => {
+    const store = await open(layout);
+    const base = await store.readPublished();
+    const workspace = await store.begin({ operationId: 'format-d-utf8-begin', base });
+    fsSync.mkdirSync(path.join(workspace.path, 'skills/a'), { recursive: true });
+    fsSync.writeFileSync(path.join(workspace.path, 'skills/a/SKILL.md'), 'utf8 archive fixture\n');
+    const candidate = await store.save({
+      workspaceId: workspace.id, operationId: 'format-d-utf8-save', message: '批量读取 🌰',
+    });
+    const operationId = 'format-d-utf8-publish';
+    const metadata = '归档依据：中文与 emoji 🌰🚀\n第二行 ✓';
+    const published = await store.publish({
+      operationId, candidate, prefix: 'skills/a', expectedPathRevision: null, metadata,
+    });
+    expect(published.kind).toBe('published');
+    const scratchDir = path.join(layout.root, 'format-d-archive-scratch');
+    fsSync.mkdirSync(scratchDir);
+
+    const archive = await openVersionStoreArchive({
+      repositoryDir: layout.repositoryDir,
+      scratchDir,
+      fs: layout.fs,
+      audit: makeAudit().audit,
+    });
+
+    await expect(archive.inspectOperation(operationId)).resolves.toMatchObject({
+      kind: 'publish', operationId, status: 'completed', metadata,
+    });
   });
 });

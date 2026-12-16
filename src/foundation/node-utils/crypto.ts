@@ -1,13 +1,23 @@
 /**
  * @module L1.NodeUtils
  *
- * 哈希计算 owner（M#3 资源归一、M#7 接口最小）：sha256 唯一封装。
- * 其他模块经本模块 API 计算 sha256、不直 import node:crypto。
+ * 哈希计算 owner（M#3 资源归一、M#7 接口最小）：sha1/sha256 唯一封装。
+ * 其他模块经本模块 API 计算哈希、不直 import node:crypto。
  *
  * phase 712 并入 L1.NodeUtils。
  */
 
 import { createHash } from 'node:crypto';
+
+/**
+ * 一次性计算 sha1 hex digest。
+ *
+ * 用作：与外部协议/存储格式对齐的确定性内容指纹（如 Git SHA-1 对象校验）。
+ * 不用于安全签名或密码学认证场景。
+ */
+export function sha1Hex(content: string | Buffer): string {
+  return createHash('sha1').update(content).digest('hex');
+}
 
 /**
  * 一次性计算 sha256 hex digest。
