@@ -21,6 +21,7 @@ import { createTrackedTempDirSync } from '../utils/temp.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 import { _resetFallbackForTest } from '../../src/foundation/audit/writer.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { expectBuffersEqual } from '../helpers/buffer-assert.js';
 
 const PRIMARY_TEXT = 'primary production text';
 const FALLBACK_TEXT = 'fallback production text';
@@ -487,7 +488,7 @@ describe('Phase 2321 D — production composition to disk', () => {
       expect(partialTexts[0]).not.toContain('P2321-H10-CHUNK-01');
       expect(partialTexts[15]).toBe(fullText);
       expect(doneText(requestRows)).toBe(fullText);
-      expect(bodyBytes(requestRows)).toEqual(Buffer.from(`${prefixWire}${restWire}`));
+      expectBuffersEqual(bodyBytes(requestRows), Buffer.from(`${prefixWire}${restWire}`));
       const close = closeOf(requestRows);
       const sdkEvents = requestRows.filter(row => col(row, 'layer') === 'sdk').length;
       const bodyChunks = requestRows.filter(row => col(row, 'kind') === 'body_chunk').length;
@@ -577,7 +578,7 @@ describe('Phase 2321 D — production composition to disk', () => {
     const requestRows = [...l1Requests(rows).values()][0]!;
     const bytes = bodyBytes(requestRows);
     expect(bytes.length).toBeGreaterThanOrEqual(1_048_576);
-    expect(bytes).toEqual(wireBytes);
+    expectBuffersEqual(bytes, wireBytes);
     expect(bytes.toString('utf8')).toContain('P'.repeat(1000));
     console.info('[phase2321-d] large response retained', {
       bodyBytes: bytes.length,

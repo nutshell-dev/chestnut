@@ -10,6 +10,7 @@ import {
 } from '../../../src/foundation/llm-provider/response-evidence-fetch.js';
 import { piAiFetchCapability } from '../../../src/foundation/llm-provider/pi-ai-capture.js';
 import type { AuditSink } from '../../../src/foundation/llm-provider/types.js';
+import { expectBuffersEqual } from '../../helpers/buffer-assert.js';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -103,7 +104,7 @@ describe('Step C response body observation', () => {
     expect(observed.headers.get('x-visible')).toBe('yes');
     expect(await observed.text()).toBe(source.toString('utf8'));
 
-    expect(decodeChunks(rows)).toEqual(source);
+    expectBuffersEqual(decodeChunks(rows), source);
     expect(kind(rows, 'body_eof')).toHaveLength(1);
     const facts = evidence.facts();
     expect(facts.transport).toMatchObject({ state: 'observed_eof', bytes: source.length, chunks: source.length });
@@ -115,9 +116,9 @@ describe('Step C response body observation', () => {
     const { rows, evidence } = fixture();
     const observed = await observeResponseBody(responseWithStream(byteStream(source)), evidence, 1);
 
-    expect(Buffer.from(await observed.arrayBuffer())).toEqual(source);
-    expect(decodeChunks(rows)).toEqual(source);
-    expect(Buffer.concat(kind(rows, 'body_chunk').map(row => Buffer.from(String(payload(row).base64), 'base64')))).toEqual(source);
+    expectBuffersEqual(Buffer.from(await observed.arrayBuffer()), source);
+    expectBuffersEqual(decodeChunks(rows), source);
+    expectBuffersEqual(Buffer.concat(kind(rows, 'body_chunk').map(row => Buffer.from(String(payload(row).base64), 'base64'))), source);
   });
 
   it('[P2321-F03] preserves a token and UTF-8 characters split across HTTP chunks byte for byte', async () => {
@@ -136,10 +137,10 @@ describe('Step C response body observation', () => {
     evidence.setSecret(token);
     const observed = await observeResponseBody(responseWithStream(stream), evidence, 1);
 
-    expect(Buffer.from(await observed.arrayBuffer())).toEqual(source);
+    expectBuffersEqual(Buffer.from(await observed.arrayBuffer()), source);
     const chunks = kind(rows, 'body_chunk');
     expect(chunks.length).toBe(parts.length);
-    expect(decodeChunks(rows)).toEqual(source);
+    expectBuffersEqual(decodeChunks(rows), source);
     expect(chunks.every(row => col(row, 'payload')!.includes('response-verbatim-v1'))).toBe(true);
     expect(chunks.every(row => (JSON.parse(col(row, 'payload')!) as { redactions: { total_count: number } }).redactions.total_count === 0)).toBe(true);
   });
