@@ -309,6 +309,84 @@ export function configureChildCompileCache(
   };
 }
 
+const DARWIN_SHIM_BIN_DIR = '/usr/bin';
+const DARWIN_SHIM_GIT = path.posix.join(DARWIN_SHIM_BIN_DIR, 'git');
+
+export interface DirectGitPathDeps {
+  platform?: NodeJS.Platform;
+  isExecutable?: (filePath: string) => boolean;
+  resolveRealGit?: () => string | null;
+}
+
+function defaultIsExecutable(filePath: string): boolean {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function defaultResolveRealGit(): string | null {
+  try {
+    const result = spawnSync('xcrun', ['-f', 'git'], { encoding: 'utf-8', timeout: 2000 });
+    if (result.status !== 0) return null;
+    const resolved = result.stdout.trim();
+    return resolved.length > 0 ? resolved : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Avoid the macOS /usr/bin/git xcrun shim only when it is the first git on PATH.
+ * The real binary's directory goes immediately before /usr/bin, preserving all
+ * higher-priority user and test PATH entries.
+ */
+export function configureDirectGitPath(
+  env: NodeJS.ProcessEnv = process.env,
+  deps: DirectGitPathDeps = {},
+): () => void {
+  const noop = () => {};
+  const platform = deps.platform ?? process.platform;
+  if (platform !== 'darwin' || env.CHESTNUT_DISABLE_DIRECT_GIT_PATH === '1') return noop;
+
+  const previousPath = env.PATH;
+  if (!previousPath) return noop;
+
+  const entries = previousPath.split(path.posix.delimiter);
+  const usrBinIndex = entries.indexOf(DARWIN_SHIM_BIN_DIR);
+  if (usrBinIndex < 0) return noop;
+
+  const isExecutable = deps.isExecutable ?? defaultIsExecutable;
+  let firstGitDir: string | undefined;
+  for (const dir of entries) {
+    if (!dir) continue;
+    if (isExecutable(path.posix.join(dir, 'git'))) {
+      firstGitDir = dir;
+      break;
+    }
+  }
+  if (firstGitDir !== DARWIN_SHIM_BIN_DIR) return noop;
+
+  const realGit = (deps.resolveRealGit ?? defaultResolveRealGit)();
+  if (!realGit || realGit === DARWIN_SHIM_GIT || !isExecutable(realGit)) return noop;
+
+  const realDir = path.posix.dirname(realGit);
+  if (!realDir || realDir === DARWIN_SHIM_BIN_DIR) return noop;
+  if (entries[usrBinIndex - 1] === realDir) return noop;
+
+  const cleaned = entries.filter(entry => entry !== realDir);
+  const targetIndex = cleaned.indexOf(DARWIN_SHIM_BIN_DIR);
+  if (targetIndex < 0) return noop;
+  cleaned.splice(targetIndex, 0, realDir);
+  env.PATH = cleaned.join(path.posix.delimiter);
+
+  return () => {
+    env.PATH = previousPath;
+  };
+}
+
 export default function globalSetup(project: TestProject): () => Promise<void> {
   // 先创建运行根目录，让 worker 在测试运行期间可读取 CHESTNUT_RUN_ROOT
   const manifest = createRunRoot();
@@ -317,6 +395,7 @@ export default function globalSetup(project: TestProject): () => Promise<void> {
   process.env.TMPDIR = manifest.runRoot;
   process.env.TMP = manifest.runRoot;
   process.env.TEMP = manifest.runRoot;
+  const restoreDirectGitPath = configureDirectGitPath(process.env);
 
   const cwd = process.cwd();
   const distCli = path.join(cwd, 'dist', 'cli.js');
@@ -350,6 +429,7 @@ export default function globalSetup(project: TestProject): () => Promise<void> {
   const teardown = createRunRootTeardown(manifest);
   return async () => {
     const errors: unknown[] = [];
+    try { restoreDirectGitPath(); } catch (error) { errors.push(error); }
     try { await releaseCache(); } catch (error) { errors.push(error); }
     try { await teardown(); } catch (error) { errors.push(error); }
     if (errors.length === 1) throw errors[0];
