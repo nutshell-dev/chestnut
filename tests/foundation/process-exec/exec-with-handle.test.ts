@@ -6,6 +6,8 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import {
   execWithHandle,
   ProcessExecError,
@@ -20,6 +22,7 @@ import {
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import { isProcessGroupAlive } from '../../../src/foundation/process-exec/execution-group.js';
 import * as os from 'os';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 /**
  * Subprocess one-minute hang: keeps the child alive far beyond every test
@@ -79,28 +82,46 @@ describe('execWithHandle', () => {
   });
 
   it('opt-in replay delivers early and subsequent output once without gaps or duplicates', async () => {
-    // 50ms keeps the early-output window deterministic without slowing the suite.
-    const LATE_OUTPUT_DELAY_MS = 50;
-    const handle = execWithHandle(
-      process.execPath,
-      ['-e', `process.stdout.write('EARLY'); setTimeout(() => process.stderr.write('LATE'), ${LATE_OUTPUT_DELAY_MS})`],
-      {
-        // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-        cwd: os.tmpdir(),
-      },
-    );
-    await waitForMatch(handle, /EARLY/);
+    const dir = await createTrackedTempDir('exec-replay-');
+    const releasePath = path.join(dir, 'release');
+    const RELEASE_POLL_INTERVAL_MS = 10;
+    const script = [
+      "const fs = require('node:fs');",
+      'const [releasePath] = process.argv.slice(1);',
+      "process.stdout.write('EARLY');",
+      'const timer = setInterval(() => {',
+      '  if (!fs.existsSync(releasePath)) return;',
+      '  clearInterval(timer);',
+      "  process.stderr.write('LATE');",
+      `}, ${RELEASE_POLL_INTERVAL_MS});`,
+    ].join('\n');
+    const handle = execWithHandle(process.execPath, ['-e', script, releasePath], {
+      cwd: dir,
+    });
+    let unsubscribe: (() => void) | undefined;
+    try {
+      await waitForMatch(handle, /EARLY/);
 
-    const chunks: Buffer[] = [];
-    const unsubscribe = handle.subscribeOutput(
-      chunk => chunks.push(chunk),
-      { replay: true },
-    );
-    const result = await handle.promise;
-    unsubscribe();
+      const chunks: Buffer[] = [];
+      unsubscribe = handle.subscribeOutput(
+        chunk => chunks.push(chunk),
+        { replay: true },
+      );
+      // Replay delivers ONLY early output before release; late output arrives live.
+      expect(Buffer.concat(chunks).toString('utf8')).toBe('EARLY');
 
-    expect(Buffer.concat(chunks).toString('utf8')).toBe('EARLYLATE');
-    expect(Buffer.concat(chunks).toString('utf8')).toBe(result.output);
+      fs.writeFileSync(releasePath, 'go');
+      const result = await handle.promise;
+
+      expect(Buffer.concat(chunks).toString('utf8')).toBe('EARLYLATE');
+      expect(Buffer.concat(chunks).toString('utf8')).toBe(result.output);
+    } finally {
+      unsubscribe?.();
+      if (handle.identity && isProcessGroupAlive(handle.identity.processGroupId)) {
+        await handle.terminate().catch(() => { /* best-effort cleanup */ });
+      }
+      await cleanupTempDir(dir);
+    }
   });
 
   it('should reject ProcessExecError for non-zero exit', async () => {

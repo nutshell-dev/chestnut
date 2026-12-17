@@ -35,22 +35,11 @@ import { requireProcessListCapability } from '../helpers/process-list-capability
 const SUBPROC_HANG_MS = 60_000;
 
 /**
- * Mid-flight abort schedule (phase 1269 Step C tests): lets the child finish
- * spawn/startup and print its leader/descendant markers, still far earlier
- * than the natural 30s/SUBPROC_HANG exit — the abort always lands mid-flight.
- * Derivation: 200ms ≫ realistic sh/node startup, ≪ 30_000ms natural exit;
- * ≥ __testMinTimeoutMs clamps used below so racing timeouts can also fire.
- */
-const ABORT_AFTER_START_MS = 200;
-
-/**
  * Subprocess short sleep: below MIN timeout clamp (1000ms), so the test exec returns success.
  * Derivation: 100ms < PROCESS_EXEC_TIMEOUT_MIN_MS=1000ms → exec finishes before clamp deadline.
  */
 const SUBPROC_SHORT_SLEEP_MS = 100;
 
-// Short timeout for exercising timeout behavior without a production-length wait.
-const FAST_EXEC_TIMEOUT_MS = 100;
 // Test-only lower clamp; deliberately not the production minimum.
 const TEST_MIN_TIMEOUT_MS = 100;
 // Short test-only TERM→KILL grace; deliberately not the production default.
@@ -226,20 +215,30 @@ describe('ProcessExec exec', () => {
   // ── timeout precedence over exit code ───────────────────────────────────
 
   it.concurrent('rejects on timeout even when process exits with code 0', async () => {
-    // Child catches SIGTERM and exits 0; exec must still report timeout/killed.
-    const script = `process.on('SIGTERM', () => { process.exit(0); }); setTimeout(() => {}, ${SUBPROC_HANG_MS});`;
-    try {
-      await exec('node', ['-e', script], {
-        cwd: workDir,
-        timeout: FAST_EXEC_TIMEOUT_MS,
-        __testMinTimeoutMs: TEST_MIN_TIMEOUT_MS,
-        __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS,
-      });
-      expect.fail('should have thrown');
-    } catch (err) {
-      expect(err).toBeInstanceOf(ProcessExecError);
-      expect((err as ProcessExecError).killed).toBe(true);
-    }
+    // Observe READY before terminating so the SIGTERM trap is guaranteed installed,
+    // then verify both exitCode=0 and handler output to rule out a false pass.
+    const script = [
+      "const fs = require('node:fs');",
+      "process.on('SIGTERM', () => { fs.writeSync(1, 'CAUGHT_SIGTERM\\n'); process.exit(0); });",
+      "console.log('READY');",
+      `setTimeout(() => {}, ${SUBPROC_HANG_MS});`,
+    ].join(' ');
+    const handle = execWithHandle('node', ['-e', script], {
+      cwd: workDir,
+      __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS,
+    });
+    const result = handle.promise.catch((err: unknown) => err);
+    await waitForProcessOutput(handle, /READY/);
+    const outcome = await handle.terminate('timeout');
+    const err = await result;
+
+    expect(err).toBeInstanceOf(ProcessExecError);
+    const error = err as ProcessExecError;
+    expect(error.killed).toBe(true);
+    expect(error.exitCode).toBe(0);
+    expect(error.output).toContain('CAUGHT_SIGTERM');
+    expect(error.termination?.trigger).toBe('timeout');
+    expect(outcome.status).toBe('gone');
   });
 
   // ── maxBuffer single-chunk truncation ───────────────────────────────────
@@ -506,36 +505,43 @@ describe('phase 1269 Step C: exec abort convergence', () => {
   }, CASE_TIMEOUT_MS);
 
   it.concurrent('abort and timeout racing do not produce a second TERM sequence nor rewrite the first trigger (反向 2)', async () => {
-    const controller = new AbortController();
     const killSpy = vi.spyOn(process, 'kill');
-    let leaderPid: number | undefined;
-    let firstTrigger: string | undefined;
     try {
-      const p = exec('node', ['-e', `setTimeout(() => {}, ${SUBPROC_HANG_MS})`], {
-        cwd: workDir,
-        signal: controller.signal,
-        // Race point: the exec timeout fires at the same moment as the abort
-        // schedule below (single semantic source — no numeric drift).
-        timeout: ABORT_AFTER_START_MS,
-        __testMinTimeoutMs: TEST_MIN_TIMEOUT_MS,
-        __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS,
-      });
-      // Fire abort at the same moment the timeout fires.
-      setTimeout(() => controller.abort(), ABORT_AFTER_START_MS);
-      await p;
-      expect.fail('should have thrown');
-    } catch (err) {
-      expect(err).toBeInstanceOf(ProcessExecError);
-      const error = err as ProcessExecError;
-      firstTrigger = error.termination!.trigger;
-      expect(['timeout', 'abort']).toContain(firstTrigger);
-      leaderPid = error.termination!.identity!.leaderPid;
+      for (const first of ['timeout', 'abort'] as const) {
+        const controller = new AbortController();
+        const handle = execWithHandle(
+          'node',
+          ['-e', `console.log('READY'); setTimeout(() => {}, ${SUBPROC_HANG_MS})`],
+          {
+            cwd: workDir,
+            signal: controller.signal,
+            __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS,
+          },
+        );
+        const result = handle.promise.catch((err: unknown) => err);
+        await waitForProcessOutput(handle, /READY/);
+
+        if (first === 'timeout') {
+          void handle.terminate('timeout');
+          controller.abort();
+        } else {
+          controller.abort();
+          void handle.terminate('timeout');
+        }
+
+        const err = await result;
+        expect(err).toBeInstanceOf(ProcessExecError);
+        const error = err as ProcessExecError;
+        expect(error.termination!.trigger).toBe(first);
+        const leaderPid = error.termination!.identity!.leaderPid;
+        const groupTerms = killSpy.mock.calls.filter(
+          ([pid, sig]) => pid === -leaderPid && sig === 'SIGTERM',
+        );
+        expect(groupTerms).toHaveLength(1);
+      }
+    } finally {
+      killSpy.mockRestore();
     }
-    const groupTerms = killSpy.mock.calls.filter(
-      ([pid, sig]) => pid === -leaderPid! && sig === 'SIGTERM',
-    );
-    expect(groupTerms).toHaveLength(1);
-    killSpy.mockRestore();
   }, CASE_TIMEOUT_MS);
 });
 
