@@ -13,6 +13,8 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import { ToolError } from '../../foundation/tools/index.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import { SKILL_PUBLISH_MARKER } from './skill-paths.js';
+import { SkillParseError, SKILL_NAME_NAMESPACE_PATTERN } from './skill-format.js';
+export { SkillParseError } from './skill-format.js';
 // phase 1909 Step C（M17）：技能段字面归 templates/messages 单源（层中性资源，foundation 可引用）
 import {
   AVAILABLE_SKILLS_HEADING,
@@ -20,9 +22,6 @@ import {
   SKILL_NO_DESCRIPTION,
   skillLine,
 } from '../../templates/messages/index.js';
-
-// phase 1235 B.1: namespace pattern + duplicate reject
-const SKILL_NAME_NAMESPACE_PATTERN = /^[a-z0-9-]+(\/[a-z0-9-]+)?$/;
 
 /**
  * Minimal semver prefix match: accepts X.Y.Z + optional pre-release / build metadata.
@@ -42,19 +41,6 @@ export class SkillDuplicateError extends Error {
     super(
       `Skill duplicate registration rejected: ${skillName} (existing=${existingDir}, attempted=${attemptedDir}). per DP 不丢弃 + M#3 资源唯一归属`,
     );
-  }
-}
-
-/**
- * Phase 1084: 校验/解析失败（frontmatter 损坏、namespace 非法等）。
- * 这类错误在 loadAll 中按单个坏 skill skip（audit LOAD_FAILED），不影响整轮快照。
- */
-export class SkillParseError extends Error {
-  constructor(
-    public readonly skillDir: string,
-    message: string,
-  ) {
-    super(`Skill parse/validation failed: ${skillDir}: ${message}`);
   }
 }
 

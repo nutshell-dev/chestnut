@@ -1,6 +1,5 @@
 import { vi } from 'vitest';
-import type { SkillVersions } from '../../src/foundation/skill-system/index.js';
-import type { SkillVersionsOptions } from '../../src/foundation/skill-system/index.js';
+import type { SkillVersions, SkillVersionsOptions } from '../../src/core/evolution-system/index.js';
 
 /**
  * Test helper (Phase 1919 Step B): mock SkillVersions 固定版本服务。
@@ -8,6 +7,9 @@ import type { SkillVersionsOptions } from '../../src/foundation/skill-system/ind
  */
 export function makeMockSkillVersions(overrides?: Partial<SkillVersions>): SkillVersions {
   return {
+    createSkill: vi.fn(async () => {
+      throw new Error('mock skill versions: createSkill not configured');
+    }),
     readPublished: vi.fn(async (name: string) => {
       throw new Error(`dispatch skill "${name}" has no published version`);
     }),

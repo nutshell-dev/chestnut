@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
-import { createSkillVersions } from '../../../src/foundation/skill-system/skill-versions.js';
+import { createSkillVersions } from '../../../src/core/evolution-system/skill-versions.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 
@@ -14,7 +14,7 @@ describe('SkillVersions delete facade', () => {
     const poolDir = path.join(root, 'pool');
     await fs.mkdir(path.join(poolDir, 'alpha'), { recursive: true });
     const { audit, events } = makeAudit();
-    const versions = await createSkillVersions({ poolDir, versionStoreRoot: root, fsFactory, audit });
+    const versions = await createSkillVersions({ poolDir, versionStoreRoot: root, rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'), fsFactory, audit });
 
     await versions.deleteSkill('alpha');
 
@@ -26,7 +26,7 @@ describe('SkillVersions delete facade', () => {
   it('audits failed deletion and preserves the typed error', async () => {
     const root = await createTrackedTempDir('skill-versions-delete-failed-');
     const { audit, events } = makeAudit();
-    const versions = await createSkillVersions({ poolDir: path.join(root, 'pool'), versionStoreRoot: root, fsFactory, audit });
+    const versions = await createSkillVersions({ poolDir: path.join(root, 'pool'), versionStoreRoot: root, rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'), fsFactory, audit });
 
     await expect(versions.deleteSkill('missing')).rejects.toMatchObject({ kind: 'not_found' });
 
@@ -50,7 +50,7 @@ describe('SkillVersions delete facade', () => {
       return real;
     };
     const { audit, events } = makeAudit();
-    const versions = await createSkillVersions({ poolDir, versionStoreRoot: root, fsFactory: failingFsFactory, audit });
+    const versions = await createSkillVersions({ poolDir, versionStoreRoot: root, rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'), fsFactory: failingFsFactory, audit });
 
     await expect(versions.deleteSkill('alpha')).rejects.toMatchObject({
       kind: 'store_error',

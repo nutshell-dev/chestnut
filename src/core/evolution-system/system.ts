@@ -4,7 +4,7 @@ import { formatErr } from '../../foundation/node-utils/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { loadSubAgentTask, type PreparedSubAgentTaskScheduler } from '../async-task-system/index.js';
 import { archiveContainerDir, ContractSystem, readContractTerminalFact } from '../contract/index.js';
-import type { SkillVersions } from '../../foundation/skill-system/index.js';
+import type { SkillVersions } from './version-types.js';
 import {
   buildRetroSubagentPayload,
   type PrepareRetroSubagentInput,

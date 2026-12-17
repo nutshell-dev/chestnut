@@ -10,8 +10,6 @@ import * as path from 'path';
 import { formatErr, newShortUuid, sha256Hex } from '../node-utils/index.js';
 import { copyDirectoryConfirmed, isFileNotFound, type FileSystem } from '../fs/index.js';
 import type { AuditLog } from '../audit/index.js';
-import { SkillVersionError } from './version-types.js';
-import type { SkillPool } from './skill-pool.js';
 import { SKILL_AUDIT_EVENTS } from './audit-events.js';
 import { SKILL_PUBLISH_MARKER, SKILL_SOURCE_SNAPSHOT_PREFIX } from './skill-paths.js';
 import {
@@ -357,7 +355,7 @@ async function createSkillDir(
 export interface RunCreateInstallTarget {
   id: string;
   absPath: string;
-  kind: 'directory' | 'version_pool';
+  kind: 'directory';
 }
 
 export async function runCreateInstall(
@@ -367,8 +365,6 @@ export async function runCreateInstall(
     srcAbs: string;
     snapshotParentAbs: string;
     targets: RunCreateInstallTarget[];
-    pool: SkillPool;
-    pinned: boolean;
     diagnostics: SkillInstallationDiagnostic[];
     audit: AuditLog;
     requestId: string;
@@ -380,12 +376,10 @@ export async function runCreateInstall(
     directory: target.absPath,
     state: 'pending',
   }));
-  let sourceVersion: string | undefined;
   const ctx: InstallProtocolContext = {
     name: opts.skillName,
     requestId: opts.requestId,
     operationId,
-    get sourceVersion(): string | undefined { return sourceVersion; },
     targets,
     diagnostics: opts.diagnostics,
     audit: opts.audit,
@@ -404,39 +398,17 @@ export async function runCreateInstall(
 
   const snapName = `${SKILL_SOURCE_SNAPSHOT_PREFIX}${operationId}`;
   const snapAbs = path.join(opts.snapshotParentAbs, snapName);
-  let manifest: SkillSourceManifestEntry[];
-  if (!opts.pinned) {
-    manifest = await materializeSourceSnapshot(deps, opts.srcAbs, snapAbs, null, ctx);
-  } else {
-    let published;
-    try {
-      published = await opts.pool.readPublished(opts.skillName);
-    } catch (error) {
-      if (error instanceof SkillVersionError && error.kind === 'not_found') {
-        throw installationError(ctx, 'source_version_unavailable',
-          `Skill "${opts.skillName}" has no published source version`,
-          { cause: error, evidence: error.evidence, targets });
-      }
-      throw error;
-    }
-    sourceVersion = published.sourceVersion;
-    await opts.pool.exportPublished({ name: opts.skillName, version: sourceVersion, destination: snapAbs });
-    manifest = computeSkillSourceManifest(deps.fsFactory(snapAbs));
-  }
+  const manifest = await materializeSourceSnapshot(deps, opts.srcAbs, snapAbs, null, ctx);
   emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_SOURCE_FIXED, {
     source: opts.srcAbs,
-    source_version: sourceVersion ?? null,
+    source_version: null,
     manifest_hash: sha256Hex(JSON.stringify(manifest)),
   });
 
   for (let index = 0; index < opts.targets.length; index++) {
     const target = opts.targets[index];
     try {
-      if (target.kind === 'directory') {
-        await createSkillDir(deps, snapAbs, target.absPath, manifest, operationId, ctx);
-      } else {
-        await opts.pool.createSkill({ name: opts.skillName, sourceDir: snapAbs, note: null });
-      }
+      await createSkillDir(deps, snapAbs, target.absPath, manifest, operationId, ctx);
       targets[index] = { ...targets[index], state: 'published' };
       emitInstallEvent(ctx, SKILL_AUDIT_EVENTS.INSTALL_TARGET, {
         target: target.absPath,
@@ -457,10 +429,7 @@ export async function runCreateInstall(
           targets,
         });
       }
-      const kind = error instanceof SkillVersionError && error.kind === 'already_exists'
-        ? 'target_exists'
-        : 'io_failed';
-      throw installationError(ctx, kind,
+      throw installationError(ctx, 'io_failed',
         `Skill installation target "${target.absPath}" could not be created (${formatErr(error)})`,
         { cause: error, evidence: [target.absPath], targets });
     }
@@ -477,5 +446,5 @@ export async function runCreateInstall(
     resource: snapAbs,
     result: cleanupResult,
   });
-  return { operationId, sourceVersion, targets };
+  return { operationId, targets };
 }

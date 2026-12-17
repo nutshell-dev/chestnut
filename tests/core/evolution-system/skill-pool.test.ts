@@ -5,8 +5,8 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPool,
   type SkillPool,
-} from '../../../src/foundation/skill-system/skill-pool.js';
-import { SkillVersionError } from '../../../src/foundation/skill-system/version-types.js';
+} from '../../../src/core/evolution-system/skill-pool.js';
+import { SkillVersionError } from '../../../src/core/evolution-system/version-types.js';
 import {
   createVersionStoreWorld,
   type VersionStoreWorld,
@@ -32,6 +32,7 @@ describe('SkillPool', () => {
     pool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
+      rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: dir => createNoFsyncFileSystem(dir),
       audit,
       versionStore: world.access(),

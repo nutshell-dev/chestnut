@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import * as path from 'node:path';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import {
   createVersionStore,
@@ -6,11 +7,11 @@ import {
   inspectVersionRepository,
   openVersionStoreArchive,
 } from '../../../src/foundation/version-store/index.js';
-import { createSkillPool } from '../../../src/foundation/skill-system/skill-pool.js';
+import { createSkillPool } from '../../../src/core/evolution-system/skill-pool.js';
 import {
   REAL_VERSION_STORE_ACCESS,
   type VersionStoreAccess,
-} from '../../../src/foundation/skill-system/version-store-access.js';
+} from '../../../src/core/evolution-system/version-store-access.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 
@@ -19,7 +20,12 @@ const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ base
 
 function pool(root: string, versionStore: VersionStoreAccess) {
   return createSkillPool({
-    poolDir: root, versionStoreRoot: root, fsFactory, audit: makeAudit().audit, versionStore,
+    poolDir: root,
+    versionStoreRoot: root,
+    rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
+    fsFactory,
+    audit: makeAudit().audit,
+    versionStore,
   });
 }
 

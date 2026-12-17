@@ -25,14 +25,14 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import {
   createSkillVersions,
   type SkillVersions,
-} from '../../../src/foundation/skill-system/index.js';
+} from '../../../src/core/evolution-system/index.js';
 import {
   deriveShortIdFromTaskId,
   makeFullTaskId,
   TASKS_QUEUES_PENDING_DIR,
 } from '../../../src/core/async-task-system/index.js';
 import { newUuid } from '../../../src/foundation/node-utils/index.js';
-import { createSkillPool } from '../../../src/foundation/skill-system/skill-pool.js';
+import { createSkillPool } from '../../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { readSkillEditWorkspace } from '../../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
@@ -112,6 +112,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
     return createSkillVersions({
       poolDir: dispatchDir(),
       versionStoreRoot: motionDir(),
+      rosterPath: path.join(motionDir(), 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });
@@ -122,7 +123,11 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
     fsSync.mkdirSync(sourceDir, { recursive: true });
     fsSync.writeFileSync(path.join(sourceDir, 'SKILL.md'), SKILL_MD(name, `# ${name} v1\n`));
     await createSkillPool({
-      poolDir: dispatchDir(), versionStoreRoot: motionDir(), fsFactory: deps.fsFactory, audit: makeAudit().audit,
+      poolDir: dispatchDir(),
+      versionStoreRoot: motionDir(),
+      rosterPath: path.join(motionDir(), 'clawspace', 'evolution', 'dispatch-skills.json'),
+      fsFactory: deps.fsFactory,
+      audit: makeAudit().audit,
     })
       .createSkill({ name, sourceDir, note: null });
   }

@@ -5,13 +5,13 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import {
   createSkillPoolEdit,
   type SkillPoolEdit,
-} from '../../../src/foundation/skill-system/skill-pool-edit.js';
+} from '../../../src/core/evolution-system/skill-pool-edit.js';
 import {
   createSkillPool,
   type SkillPool,
-} from '../../../src/foundation/skill-system/skill-pool.js';
-import { SkillVersionError, type SkillEditHandle } from '../../../src/foundation/skill-system/version-types.js';
-import { REAL_VERSION_STORE_ACCESS } from '../../../src/foundation/skill-system/version-store-access.js';
+} from '../../../src/core/evolution-system/skill-pool.js';
+import { SkillVersionError, type SkillEditHandle } from '../../../src/core/evolution-system/version-types.js';
+import { REAL_VERSION_STORE_ACCESS } from '../../../src/core/evolution-system/version-store-access.js';
 import { VersionStoreError } from '../../../src/foundation/version-store/index.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
@@ -39,6 +39,7 @@ describe('SkillPoolEdit', () => {
     const options = {
       poolDir,
       versionStoreRoot: root,
+      rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: (dir: string) => createNoFsyncFileSystem(dir),
       audit,
     };
@@ -101,6 +102,7 @@ describe('SkillPoolEdit', () => {
     const realPool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
+      rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: dir => createNoFsyncFileSystem(dir),
       audit: makeAudit().audit,
       versionStore: REAL_VERSION_STORE_ACCESS,

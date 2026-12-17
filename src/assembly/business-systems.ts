@@ -43,7 +43,7 @@ import { createSkillTool } from '../foundation/skill-system/index.js';
 import {
   createSkillVersions as defaultCreateSkillVersions,
   type SkillVersions,
-} from '../foundation/skill-system/index.js';
+} from '../core/evolution-system/index.js';
 import { CLAWS_DIR } from '../foundation/claw-identity/index.js';
 import { createSendTool } from '../foundation/messaging/index.js';
 import { formatClawStatusHint } from '../cli-protocol/index.js';
@@ -249,6 +249,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
       skillVersions = await createSkillVersionsFn({
         poolDir: path.join(motionClawspace, DISPATCH_SKILLS_SUBDIR),
         versionStoreRoot: clawDir,
+        rosterPath: path.join(motionClawspace, 'evolution', 'dispatch-skills.json'),
         fsFactory,
         audit: auditWriter,
       });

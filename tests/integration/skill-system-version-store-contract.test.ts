@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
-import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from '../../src/foundation/skill-system/version-store-access.js';
+import { REAL_VERSION_STORE_ACCESS, type VersionStoreAccess } from '../../src/core/evolution-system/version-store-access.js';
 import {
   VersionStoreError,
   type EditWorkspace,
@@ -11,7 +11,7 @@ import {
   type VersionId,
   type VersionStore,
 } from '../../src/foundation/version-store/index.js';
-import { createVersionStoreWorld, type VersionStoreWorld } from '../foundation/skill-system/doubles/version-store-world.js';
+import { createVersionStoreWorld, type VersionStoreWorld } from '../core/evolution-system/doubles/version-store-world.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir } from '../utils/temp.js';
 
@@ -72,7 +72,7 @@ const subjects = [
   { name: 'double', make: () => makeSubject('double') },
 ] as const;
 
-describe.each(subjects)('VersionStore contract used by SkillSystem: $name', ({ make }) => {
+describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', ({ make }) => {
   it('observes absence, creates a stable identity, and rejects an existing open of an absent repository', async () => {
     const s = await make();
     const inspect = () => s.access.inspectRepository({

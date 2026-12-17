@@ -10,7 +10,7 @@ import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { SkillInstallationError } from '../../src/foundation/skill-system/index.js';
-import { createSkillPool, type SkillPool } from '../../src/foundation/skill-system/skill-pool.js';
+import { createSkillPool, type SkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../helpers/audit.js';
 import { userCliEnv } from '../helpers/user-cli-env.js';
@@ -34,6 +34,7 @@ describe('skill install create-only CLI scope', () => {
   const makePool = (): SkillPool => createSkillPool({
     poolDir: poolDir(),
     versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
+    rosterPath: path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'evolution', 'dispatch-skills.json'),
     fsFactory: deps.fsFactory,
     audit: makeAudit().audit,
   });
@@ -90,6 +91,22 @@ describe('skill install create-only CLI scope', () => {
     expect(failure).toBeInstanceOf(CliError);
     expect((failure as CliError).cause).toBeInstanceOf(SkillInstallationError);
     expect(((failure as CliError).cause as SkillInstallationError).kind).toBe('target_exists');
+    expect(logSpy).not.toHaveBeenCalled();
+  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
+
+  it('池发布失败保留已安装的 Motion 副本且不输出成功日志', async () => {
+    await makePool().createSkill({
+      name: 'myskill',
+      sourceDir: makeSkillSource('existing', 'existing', 'v0'),
+      note: null,
+    });
+
+    const failure = await skillInstallUserCommand(deps, makeSkillSource('new', 'new', 'v1'))
+      .then(() => undefined, (error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(CliError);
+    expect((failure as Error).message).toContain('was installed, but dispatch pool publication failed');
+    expect(fs.readFileSync(path.join(motionSkillDir(), 'SKILL.md'), 'utf8')).toContain('# myskill v1');
     expect(logSpy).not.toHaveBeenCalled();
   }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
 

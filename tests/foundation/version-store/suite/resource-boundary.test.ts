@@ -46,7 +46,7 @@ describe('VS-RESOURCE-BOUNDARY: unique Assembly and consumer joints', () => {
         /(?:^|\/)version-store\/index\.js$/.test(specifier));
     });
     expect(consumers.map(relative)).toEqual(expect.arrayContaining([
-      'src/foundation/skill-system/skill-pool.ts',
+      'src/core/evolution-system/skill-pool.ts',
       'src/assembly/file-routing-aggregator.ts',
       'src/assembly/config/snapshot-patterns.ts',
     ]));

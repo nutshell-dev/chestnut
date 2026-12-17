@@ -5,8 +5,8 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import {
   createSkillPool,
   type SkillPool,
-} from '../../src/foundation/skill-system/skill-pool.js';
-import { REAL_VERSION_STORE_ACCESS } from '../../src/foundation/skill-system/version-store-access.js';
+} from '../../src/core/evolution-system/skill-pool.js';
+import { REAL_VERSION_STORE_ACCESS } from '../../src/core/evolution-system/version-store-access.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir } from '../utils/temp.js';
 
@@ -32,6 +32,7 @@ describe('Phase 2340 integration: skill pool with real VersionStore', () => {
     pool = createSkillPool({
       poolDir,
       versionStoreRoot: root,
+      rosterPath: path.join(root, 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: dir => new NodeFileSystem({ baseDir: dir }),
       audit: makeAudit().audit,
       versionStore: REAL_VERSION_STORE_ACCESS,

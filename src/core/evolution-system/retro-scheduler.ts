@@ -17,7 +17,7 @@ import { formatErr } from "../../foundation/node-utils/index.js";
 import { MOTION_CLAW_ID } from '../claw-topology/index.js';
 import type { SubAgentTaskScheduler } from '../async-task-system/index.js';
 import type { SubAgentTask } from '../async-task-system/index.js';
-import type { SkillVersions } from '../../foundation/skill-system/index.js';
+import type { SkillVersions } from './version-types.js';
 // phase 1490: 不再传 maxSteps、task.maxSteps optional / undefined 透传到 SubAgent boundary fallback。
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';

@@ -6,3 +6,4 @@
  */
 export const DISPATCH_SKILLS_SUBDIR = 'dispatch-skills' as const;
 export const DISPATCH_SKILLS_PATH = `clawspace/${DISPATCH_SKILLS_SUBDIR}` as const;
+export const SKILL_POOL_SNAPSHOT_IGNORE: readonly string[] = ['*/tmp/', '.tmp-*/'];

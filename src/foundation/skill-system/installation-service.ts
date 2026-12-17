@@ -2,19 +2,16 @@
  * @module L2c.SkillSystem.InstallationService
  * L2 SkillSystem → 安装业务能力（Phase 2304 Step C）。
  *
- * 两条生产链（本地目录→普通副本+版本池；版本池固定版本→指定副本）都经本
- * owner 完成：来源固定、逐目标创建、清理与结果交付。
+ * 本地目录安装经本 owner 完成：来源固定、目标创建、清理与结果交付。
  * CLI 只绑定授权资源、发一次安装请求并呈现结果。
  *
- * 构造零 I/O：不调用 fsFactory、ensureDir 或版本库；技能池延迟到实际
- * 读取、导出或创建动作需要它时构造。
+ * 构造零 I/O：不调用 fsFactory 或 ensureDir。
  */
 
 import * as path from 'path';
 import type { AuditLog } from '../audit/index.js';
 import type { FileSystem } from '../fs/index.js';
 import { newShortUuid } from '../node-utils/index.js';
-import { createSkillPool, type SkillPool } from './skill-pool.js';
 import {
   emitInstallEvent,
   projectInstallationDiagnostics,
@@ -37,8 +34,6 @@ interface InstallationOptions {
   audit: AuditLog;
   localSkillsDirectory: string;
   snapshotDirectory: string;
-  poolDir: string;
-  versionStoreRoot: string;
 }
 
 const SKILL_NAME_PATTERN_MESSAGE = (name: string): string => JSON.stringify(name);
@@ -69,18 +64,7 @@ function serviceError(
 }
 
 class SkillInstallationService implements SkillInstallations {
-  private pool: SkillPool | undefined;
-
   constructor(private readonly opts: InstallationOptions) {}
-
-  private getPool(): SkillPool {
-    return this.pool ??= createSkillPool({
-      poolDir: this.opts.poolDir,
-      versionStoreRoot: this.opts.versionStoreRoot,
-      fsFactory: this.opts.fsFactory,
-      audit: this.opts.audit,
-    });
-  }
 
   async installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult> {
     const name = path.basename(input.sourceDirectory);
@@ -129,16 +113,7 @@ class SkillInstallationService implements SkillInstallations {
     }
 
     const targetDefs: RunCreateInstallTarget[] = [
-      {
-        id: 'user',
-        absPath: path.join(this.opts.localSkillsDirectory, name),
-        kind: 'directory',
-      },
-      {
-        id: 'dispatch',
-        absPath: path.join(this.opts.poolDir, name),
-        kind: 'version_pool',
-      },
+      { id: 'user', absPath: path.join(this.opts.localSkillsDirectory, name), kind: 'directory' },
     ];
 
     try {
@@ -149,8 +124,6 @@ class SkillInstallationService implements SkillInstallations {
           srcAbs: sourceAbs,
           snapshotParentAbs: this.opts.snapshotDirectory,
           targets: targetDefs,
-          pool: this.getPool(),
-          pinned: false,
           diagnostics,
           audit: this.opts.audit,
           requestId,
@@ -168,77 +141,6 @@ class SkillInstallationService implements SkillInstallations {
     }
   }
 
-  async installPublished(input: { name: string; targetSkillsDirectory: string }): Promise<SkillInstallationResult> {
-    const name = input.name;
-    const requestId = newShortUuid();
-    const diagnostics: SkillInstallationDiagnostic[] = [];
-    emitInstallEvent({
-      name,
-      requestId,
-      targets: [],
-      diagnostics,
-      audit: this.opts.audit,
-    }, SKILL_AUDIT_EVENTS.INSTALL_REQUESTED, {
-      scope: 'published',
-      target_skills_directory: input.targetSkillsDirectory,
-    });
-    try {
-      const result = await this.installPublishedInner(input, requestId, diagnostics);
-      return this.finish(name, requestId, result);
-    } catch (error) {
-      throw this.failure(name, requestId, diagnostics, error);
-    }
-  }
-
-  private async installPublishedInner(
-    input: { name: string; targetSkillsDirectory: string },
-    requestId: string,
-    diagnostics: SkillInstallationDiagnostic[],
-  ): Promise<SkillInstallationResult> {
-    const name = input.name;
-    if (!isSafeSkillName(name)) {
-      throw serviceError(name, 'invalid_input', `Invalid skill name: ${SKILL_NAME_PATTERN_MESSAGE(name)}`);
-    }
-    const targetSkillsDirectory = input.targetSkillsDirectory;
-    if (typeof targetSkillsDirectory !== 'string' || targetSkillsDirectory === ''
-      || !path.isAbsolute(targetSkillsDirectory)) {
-      throw serviceError(
-        name,
-        'invalid_input',
-        `Skill target skills directory must be an absolute path: ${JSON.stringify(targetSkillsDirectory)}`,
-      );
-    }
-
-    const targetAbs = path.join(targetSkillsDirectory, name);
-    const targetDef: RunCreateInstallTarget = { id: 'target', absPath: targetAbs, kind: 'directory' };
-    const srcAbs = `dispatch://${name}`;
-
-    try {
-      const result = await runCreateInstall(
-        { fsFactory: this.opts.fsFactory },
-        {
-          skillName: name,
-          srcAbs,
-          snapshotParentAbs: targetSkillsDirectory,
-          targets: [targetDef],
-          pool: this.getPool(),
-          pinned: true,
-          diagnostics,
-          audit: this.opts.audit,
-          requestId,
-        },
-      );
-      return { name, diagnostics, ...result };
-    } catch (error) {
-      if (error instanceof SkillInstallationError) throw error;
-      throw serviceError(name, 'io_failed', `Skill "${name}" installation failed`, {
-        cause: error,
-        evidence: [targetAbs],
-        targets: resultTargets([targetDef]),
-        diagnostics,
-      });
-    }
-  }
   /**
    * 成功回执门槛：owner INSTALL_COMPLETED 与 CLI 成功只有全部必要清理完成、
    * 审计写未失败这一个门槛。审计失败不回滚已 published 目标，但交付结构化失败。

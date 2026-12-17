@@ -3,7 +3,7 @@ import type { Tool, ExecContext } from '../../../foundation/tools/index.js';
 import type { ToolResult } from '../../../foundation/tool-protocol/index.js';
 import { formatErr } from '../../../foundation/node-utils/index.js';
 import type { FileSystem } from '../../../foundation/fs/index.js';
-import type { SkillVersions } from '../../../foundation/skill-system/index.js';
+import type { SkillVersions } from '../version-types.js';
 import { DISPATCH_SKILLS_PATH } from '../dispatch-skills-paths.js';
 
 type SkillScope = 'self' | 'dispatch';

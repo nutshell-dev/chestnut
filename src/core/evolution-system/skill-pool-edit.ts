@@ -1,13 +1,13 @@
 import * as path from 'path';
-import type { AuditLog } from '../audit/index.js';
-import type { FileSystem } from '../fs/index.js';
-import { newUuid } from '../node-utils/index.js';
+import type { AuditLog } from '../../foundation/audit/index.js';
+import type { FileSystem } from '../../foundation/fs/index.js';
+import { newUuid } from '../../foundation/node-utils/index.js';
 import {
   VersionStoreError,
   type OperationInspection,
   type PublishResult,
-} from '../version-store/index.js';
-import { SKILL_AUDIT_EVENTS } from './audit-events.js';
+} from '../../foundation/version-store/index.js';
+import { DISPATCH_SKILL_AUDIT_EVENTS } from './dispatch-skill-audit-events.js';
 import {
   assertSkillName,
   SKILL_CONTENT_PREFIX,
@@ -81,12 +81,12 @@ export function createSkillPoolEdit(deps: {
   function auditResult(editId: string, skillName: string, result: SubmitEditResult): void {
     if (result.kind === 'published') {
       deps.audit.write(
-        SKILL_AUDIT_EVENTS.VERSION_EDIT_PUBLISHED,
+        DISPATCH_SKILL_AUDIT_EVENTS.VERSION_EDIT_PUBLISHED,
         `skill=${skillName}`, `editId=${editId}`, `version=${result.version}`,
       );
     } else if (result.kind === 'conflict') {
       deps.audit.write(
-        SKILL_AUDIT_EVENTS.VERSION_EDIT_CONFLICT,
+        DISPATCH_SKILL_AUDIT_EVENTS.VERSION_EDIT_CONFLICT,
         `skill=${skillName}`, `editId=${editId}`, `base=${result.base}`,
         `current=${result.current}`, `candidate=${result.candidate}`,
       );
@@ -103,7 +103,7 @@ export function createSkillPoolEdit(deps: {
       const workspace = await lib.store.begin({ operationId: beginOp(editId), base });
       await deps.fsFactory(workspace.path).ensureDir(SKILL_CONTENT_PREFIX);
       deps.audit.write(
-        SKILL_AUDIT_EVENTS.VERSION_EDIT_BEGAN,
+        DISPATCH_SKILL_AUDIT_EVENTS.VERSION_EDIT_BEGAN,
         `skill=${skillName}`, `editId=${editId}`, `base=${base}`,
       );
       return {

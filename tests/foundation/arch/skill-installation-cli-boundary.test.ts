@@ -43,7 +43,7 @@ describe('phase 2304 Step G: CLI installation boundary', () => {
     const userFn = namedFunctionText(SKILL_COMMAND, 'skillInstallUserCommand');
     const clawFn = namedFunctionText(SKILL_COMMAND, 'skillInstallClawCommand');
     expect(userFn).toContain('installFromDirectory');
-    expect(clawFn).toContain('installPublished');
+    expect(clawFn).toContain('installFromDirectory');
     for (const [label, text] of [['skillInstallUserCommand', userFn], ['skillInstallClawCommand', clawFn]] as const) {
       for (const pattern of forbidden) {
         expect(pattern.test(text), `${label} must not match ${pattern}`).toBe(false);
