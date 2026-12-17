@@ -363,7 +363,10 @@ vi.mock('../../src/foundation/tools/executor.js', () => ({
   }),
 }));
 
-vi.mock('../../src/core/evolution-system/index.js', () => ({
+vi.mock('../../src/core/evolution-system/index.js', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('../../src/core/evolution-system/index.js')>();
+  return {
+  ...mod,
   EvolutionSystem: vi.fn(function () {
     return {
       notifyContractCompleted: vi.fn().mockResolvedValue({ status: 'submitted' }),
@@ -391,7 +394,8 @@ vi.mock('../../src/core/evolution-system/index.js', () => ({
   DISPATCH_SKILLS_PATH: 'clawspace/dispatch-skills',
   DISPATCH_SKILLS_SUBDIR: 'dispatch-skills',
   RETRO_AUDIT_EVENTS: { RETRO_TRIGGERED: 'retro_triggered' },
-}));
+  };
+});
 
 vi.mock('../../src/core/contract/manager.js', () => {
   const ContractSystem = vi.fn(function () {
