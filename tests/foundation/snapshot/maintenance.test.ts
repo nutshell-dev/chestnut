@@ -14,9 +14,6 @@ import { exec } from '../../../src/foundation/process-exec/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-/** Short deterministic overlap window; only proves operations never run concurrently. */
-const GC_COMPLETION_DELAY_MS = 25;
-
 function head(dir: string): string {
   return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
 }
@@ -161,26 +158,48 @@ describe('Snapshot maintenance (phase 2196)', () => {
     await new Snapshot(dir, createNoFsyncFileSystem(dir), makeMockAudit(), []).init();
     let active = 0;
     let maxActive = 0;
+    const seenOps: string[] = [];
+    let markGcEntered!: () => void;
+    let releaseGc!: () => void;
+    const gcEntered = new Promise<void>(resolve => { markGcEntered = resolve; });
+    const gcGate = new Promise<void>(resolve => { releaseGc = resolve; });
+
     const trackedExec: typeof exec = async (command, args, options) => {
       active++;
       maxActive = Math.max(maxActive, active);
+      seenOps.push(args[0] ?? '');
       try {
-        if (args[0] === 'gc') await new Promise(resolve => setTimeout(resolve, GC_COMPLETION_DELAY_MS));
+        if (args[0] === 'gc') {
+          markGcEntered();
+          await gcGate;
+        }
         return await exec(command, args, options);
       } finally {
         active--;
       }
     };
+
     const snapshot = new Snapshot(dir, createNoFsyncFileSystem(dir), audit, [], undefined, trackedExec);
     await writeFile(path.join(dir, 'data.txt'), 'commit during maintenance\n');
 
-    const [maintenance, commit] = await Promise.all([
-      snapshot.maintain(),
-      snapshot.commit('serialized commit'),
-    ]);
+    const maintenanceP = snapshot.maintain();
+    let commitP!: ReturnType<Snapshot['commit']>;
+    try {
+      await gcEntered;
+      commitP = snapshot.commit('serialized commit');
+      // Yield microtasks + one check phase: if commit bypassed runGitExclusive it would enter trackedExec now.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(active).toBe(1);
+      expect(maxActive).toBe(1);
+      expect(seenOps).not.toContain('status');
+    } finally {
+      releaseGc();
+    }
 
+    const [maintenance, commit] = await Promise.all([maintenanceP, commitP]);
     expect(maintenance.kind).toBe('completed');
     expect(commit.ok).toBe(true);
     expect(maxActive).toBe(1);
+    expect(seenOps.indexOf('status')).toBeGreaterThan(seenOps.indexOf('gc'));
   });
 });
