@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
-import { rmSync, mkdirSync, statSync } from 'node:fs';
+import { rmSync, mkdirSync, statSync, utimesSync } from 'node:fs';
 
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
@@ -22,6 +22,8 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { PreparedSubagentSchedule } from '../../../src/core/async-task-system/types.js';
 import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
+
+const MTIME_BACKDATE_MS = 5_000;
 
 const owners: AsyncTaskSystem[] = [];
 async function ready(system: AsyncTaskSystem): Promise<AsyncTaskSystem> {
@@ -237,14 +239,14 @@ describe('AsyncTaskSystem.schedulePrepared (Phase 1206 Step A)', () => {
     const prepared = makePrepared();
     await placeTaskFile(fs, TASKS_QUEUES_PENDING_DIR, prepared.id, prepared.payload, prepared.createdAt);
 
-    const beforeStat = statSync(path.join(baseDir, `${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`));
-    // Allow filesystem timestamp to advance before re-checking mtime idempotency.
-    const MTIME_ADVANCE_WAIT_MS = 20;
-    await new Promise(r => setTimeout(r, MTIME_ADVANCE_WAIT_MS));
+    const pendingPath = path.join(baseDir, `${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`);
+    const past = new Date(Date.now() - MTIME_BACKDATE_MS);
+    utimesSync(pendingPath, past, past);
+    const beforeStat = statSync(pendingPath);
 
     await system.schedulePrepared('subagent', prepared);
 
-    const afterStat = statSync(path.join(baseDir, `${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`));
+    const afterStat = statSync(pendingPath);
     expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
   });
 
@@ -419,9 +421,9 @@ describe('AsyncTaskSystem.schedulePrepared concurrency (Phase 1902 Step D)', () 
     expect(first.disposition).toBe('created');
 
     const pendingPath = path.join(baseDir, `${TASKS_QUEUES_PENDING_DIR}/${prepared.id}.json`);
+    const past = new Date(Date.now() - MTIME_BACKDATE_MS);
+    utimesSync(pendingPath, past, past);
     const beforeMtime = statSync(pendingPath).mtimeMs;
-    const MTIME_ADVANCE_WAIT_MS = 20;
-    await new Promise(r => setTimeout(r, MTIME_ADVANCE_WAIT_MS));
 
     // index save 失败后的重试：exclusive create 已裁决 winner，replay 不覆盖
     const retrySystem = await makeRaceSystem();
