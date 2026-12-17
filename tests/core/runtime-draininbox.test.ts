@@ -62,6 +62,24 @@ describe('Runtime DrainInbox', () => {
     return fs.writeFile(path.join(clawDir, 'inbox', 'pending', filename), content);
   }
 
+  const anchor = Date.parse('2026-01-01T12:00:00Z');
+
+  async function runWithFixedFormatTime() {
+    const original = sharedRuntime.formatPreparedInbox.bind(sharedRuntime);
+    const format = vi.spyOn(sharedRuntime, 'formatPreparedInbox')
+      .mockImplementation(async (...args) => {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(anchor);
+        try { return await original(...args); }
+        finally { clock.mockRestore(); }
+      });
+    try {
+      await createTestEventLoop({ runtime: sharedRuntime, clawDir, clawId: 'test-claw' }).run();
+      expect(format).toHaveBeenCalled();
+    } finally {
+      format.mockRestore();
+    }
+  }
+
   function validMsgContent(id: string, body: string, priority = 'normal') {
     return `---\nid: ${id}\ntype: message\nfrom: motion\npriority: ${priority}\ntimestamp: ${new Date().toISOString()}\n---\n\n${body}\n`;
   }
@@ -395,8 +413,7 @@ Test message`;
     });
 
     it('injected message includes time-ago suffix when timestamp is set', async () => {
-      // 15 分钟前的消息
-      const fifteenMinAgo = new Date(Date.now() - 15 * 60 * 1000).toISOString();
+      const fifteenMinAgo = new Date(anchor - 15 * 60_000).toISOString();
       await writePendingMsg(
         'old.md',
         `---\nid: m1\ntype: message\nfrom: motion\npriority: normal\ntimestamp: ${fifteenMinAgo}\n---\n\nHello`,
@@ -404,15 +421,14 @@ Test message`;
 
       const mockLLM = createMockLLM([{ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }]);
       (sharedRuntime as unknown as RuntimeTestInternals).llm = mockLLM;
-      await createTestEventLoop({ runtime: sharedRuntime, clawDir, clawId: 'test-claw' }).run();
+      await runWithFixedFormatTime();
 
       const userMsg = mockLLM.call.mock.calls[0][0].messages.find((m: any) => m.role === 'user');
-      expect(userMsg?.content).toContain('15m ago');
+      expect(userMsg?.content).toContain('(15m ago)');
     });
 
     it('injected message shows seconds for very recent timestamp', async () => {
-      // 5 秒前
-      const fiveSecsAgo = new Date(Date.now() - 5_000).toISOString();
+      const fiveSecsAgo = new Date(anchor - 5_000).toISOString();
       await writePendingMsg(
         'fresh.md',
         `---\nid: m2\ntype: message\nfrom: motion\npriority: normal\ntimestamp: ${fiveSecsAgo}\n---\n\nFresh`,
@@ -420,14 +436,14 @@ Test message`;
 
       const mockLLM = createMockLLM([{ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }]);
       (sharedRuntime as unknown as RuntimeTestInternals).llm = mockLLM;
-      await createTestEventLoop({ runtime: sharedRuntime, clawDir, clawId: 'test-claw' }).run();
+      await runWithFixedFormatTime();
 
       const userMsg = mockLLM.call.mock.calls[0][0].messages.find((m: any) => m.role === 'user');
-      expect(userMsg?.content).toMatch(/\ds ago/);
+      expect(userMsg?.content).toContain('(5s ago)');
     });
 
     it('injected message shows hours for timestamps over 60 minutes old', async () => {
-      const twoHoursAgo = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      const twoHoursAgo = new Date(anchor - 2 * 3_600_000).toISOString();
       await writePendingMsg(
         'old2.md',
         `---\nid: m3\ntype: message\nfrom: motion\npriority: normal\ntimestamp: ${twoHoursAgo}\n---\n\nBody`,
@@ -435,10 +451,10 @@ Test message`;
 
       const mockLLM = createMockLLM([{ content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' }]);
       (sharedRuntime as unknown as RuntimeTestInternals).llm = mockLLM;
-      await createTestEventLoop({ runtime: sharedRuntime, clawDir, clawId: 'test-claw' }).run();
+      await runWithFixedFormatTime();
 
       const userMsg = mockLLM.call.mock.calls[0][0].messages.find((m: any) => m.role === 'user');
-      expect(userMsg?.content).toContain('2h ago');
+      expect(userMsg?.content).toContain('(2h ago)');
     });
 
     it('phase 1847: prepareInbox 不发 inbox_inject；formatPreparedInbox 单项格式化成功后才发（file=原文件名）', async () => {
