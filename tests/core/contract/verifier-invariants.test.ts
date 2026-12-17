@@ -33,6 +33,8 @@ import { ToolTimeoutError } from '../../../src/foundation/tools/errors.js';
 import { makeAudit, makeMockAudit } from '../../helpers/audit.js';
 import type { VerifierConfig, ContractYaml } from '../../../src/core/contract/types.js';
 
+const VERIFIER_TIMEOUT_MS = 100;
+
 const { mockRunSubagentSignalAudit } = vi.hoisted(() => ({
   mockRunSubagentSignalAudit: vi.fn(),
 }));
@@ -105,11 +107,15 @@ describe('phase 993: verifier-job D.1 signal + D.2 catch audit emit', () => {
 
   it('ToolTimeoutError → execution error propagates with VERIFIER_FAILED audit (kind=timeout)', async () => {
     const { audit, events } = makeAudit();
-    const cause = new ToolTimeoutError('timeout', { timeoutMs: 100 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    const cause = new ToolTimeoutError('timeout', VERIFIER_TIMEOUT_MS);
 
     mockRunSubagentSignalAudit.mockRejectedValue(cause);
 
-    await expect(runContractVerifier(makeConfig({ audit }))).rejects.toBe(cause);
+    const pending = runContractVerifier(makeConfig({ audit }));
+    await expect(pending).rejects.toBe(cause);
+    await expect(pending).rejects.toMatchObject({
+      code: 'TOOL_TIMEOUT', context: { timeoutMs: VERIFIER_TIMEOUT_MS },
+    });
 
     const failedRow = events.find(e => e[0] === CONTRACT_AUDIT_EVENTS.VERIFIER_FAILED);
     expect(failedRow).toBeDefined();
@@ -666,9 +672,13 @@ describe('runContractVerifier (phase 990)', () => {
   });
 
   it('propagates ToolTimeoutError without manufacturing a business rejection', async () => {
-    const cause = new ToolTimeoutError('timeout', { timeoutMs: 100 }); // time-fixture: configuration/payload round-trip input, not an independent wait budget
+    const cause = new ToolTimeoutError('timeout', VERIFIER_TIMEOUT_MS);
     mockRunSubagentUnit.mockRejectedValue(cause);
-    await expect(runContractVerifier(makeUnitConfig())).rejects.toBe(cause);
+    const pending = runContractVerifier(makeUnitConfig());
+    await expect(pending).rejects.toBe(cause);
+    await expect(pending).rejects.toMatchObject({
+      code: 'TOOL_TIMEOUT', context: { timeoutMs: VERIFIER_TIMEOUT_MS },
+    });
   });
 
   it('propagates the original generic execution error', async () => {
