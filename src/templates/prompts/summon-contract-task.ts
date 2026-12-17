@@ -72,8 +72,9 @@ export function buildSummonContractTask(
 - \`scope: "self"\`：Motion 自己用的技能（如 \`chestnut-guide\`）
 - \`scope: "dispatch"\`：可安装到 claw 的任务模板，摘要已在上方列出
 
-如需查看某个 dispatch 模板的完整内容：
+如需读取某个 dispatch 模板的完整内容（SKILL.md 及 references/、scripts/ 等）：
 skill: { "name": "<skill-name>", "scope": "dispatch" }
+返回的是该技能已发布版本内容的访问路径（含版本）；用 read 读取该路径下的 SKILL.md 及它引用的文件。同名技能下次调用会替换该路径，以最近一次返回的路径为准。
 
 如需将 dispatch 模板安装到目标 claw（来源 = dispatch 池已发布固定版本，目标 = 指定 claw 的自有 skills；不会改动池版本）：
 exec: chestnut skill install --skill <name> --claw <id>
