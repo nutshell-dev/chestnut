@@ -7,6 +7,7 @@ import {
   ChildProcessLifecycleError,
   ChildProcessTimeoutError,
   type ChildProcessFailureDetails,
+  type ChildProcessTimers,
   runChildProcess,
   withCleanupPreservingError,
 } from './child-process.js';
@@ -14,21 +15,74 @@ import { getRunRoot } from './run-root.js';
 import { createTrackedTempDir, cleanupTempDir, untrackTempDir } from './temp.js';
 import { inspectRetention } from './resource-retention.js';
 
-const CHILD_TIMEOUT_MS = 100;
-const CHILD_KILL_GRACE_MS = 100;
-const CHILD_EXIT_CONFIRM_MS = 500;
-const CANCELLATION_EXECUTION_TIMEOUT_MS = 5_000;
-const CANCEL_RUNNING_CHILD_AFTER_MS = 50;
+const NOMINAL_TIMEOUT_MS = 30_000;
+const NOMINAL_KILL_GRACE_MS = 2_000;
+const NOMINAL_EXIT_CONFIRM_MS = 1_500;
 const KEEP_ALIVE_INTERVAL_MS = 1_000;
+const HANDSHAKE_TIMEOUT_MS = 6_000;
 const OWNED_PROCESS_REAP_TIMEOUT_MS = 5_000;
 const PROCESS_POLL_INTERVAL_MS = 20;
-const DESCENDANT_EXECUTION_TIMEOUT_MS = 250;
-const DESCENDANT_KILL_GRACE_MS = 100;
-const DESCENDANT_EXIT_CONFIRM_MS = 150;
-const DESCENDANT_SCHEDULING_MARGIN_MS = 500;
-const DESCENDANT_NATURAL_EXIT_MS = 700;
-const DESCENDANT_HANDSHAKE_TIMEOUT_MS = 6_000;
-const OWNED_CHILD_NATURAL_EXIT_MS = 5_000;
+
+interface ScheduledTimer {
+  id: number;
+  delayMs: number;
+  callback: () => void;
+}
+
+function createControlledTimers() {
+  let nextId = 1;
+  const scheduled = new Map<number, ScheduledTimer>();
+  const waiters = new Set<() => void>();
+
+  const notify = (): void => {
+    for (const waiter of [...waiters]) waiter();
+  };
+
+  const timers: ChildProcessTimers = {
+    setTimeout(callback, delayMs) {
+      const id = nextId++;
+      scheduled.set(id, { id, delayMs, callback });
+      notify();
+      return id;
+    },
+    clearTimeout(handle) {
+      if (typeof handle === 'number') scheduled.delete(handle);
+    },
+  };
+
+  const findByDelay = (delayMs: number): ScheduledTimer | undefined => {
+    for (const entry of scheduled.values()) {
+      if (entry.delayMs === delayMs) return entry;
+    }
+    return undefined;
+  };
+
+  const waitForScheduled = (delayMs: number, timeoutMs = HANDSHAKE_TIMEOUT_MS): Promise<void> => {
+    if (findByDelay(delayMs)) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      const guard = setTimeout(() => {
+        waiters.delete(onSchedule);
+        reject(new Error(`Timer with delay ${delayMs}ms was not scheduled within ${timeoutMs}ms`));
+      }, timeoutMs);
+      const onSchedule = (): void => {
+        if (!findByDelay(delayMs)) return;
+        clearTimeout(guard);
+        waiters.delete(onSchedule);
+        resolve();
+      };
+      waiters.add(onSchedule);
+    });
+  };
+
+  const fireByDelay = (delayMs: number): void => {
+    const entry = findByDelay(delayMs);
+    if (!entry) throw new Error(`No active timer scheduled for delay ${delayMs}ms`);
+    scheduled.delete(entry.id);
+    entry.callback();
+  };
+
+  return { timers, waitForScheduled, fireByDelay };
+}
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -58,9 +112,9 @@ function injectedLifecycleFailure(
     outputTruncated: directChild === 'exited',
     outputTruncatedAt: null,
     reason: options.reason ?? 'timeout',
-    timeoutMs: CHILD_TIMEOUT_MS,
-    killGraceMs: CHILD_KILL_GRACE_MS,
-    exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
+    timeoutMs: NOMINAL_TIMEOUT_MS,
+    killGraceMs: NOMINAL_KILL_GRACE_MS,
+    exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
     killSignals: [],
     killAttempts: [],
     killErrors: [],
@@ -105,7 +159,7 @@ describe('test child process lifecycle', () => {
     const result = await runChildProcess(
       process.execPath,
       ['-e', 'process.stdout.write("out"); process.stderr.write("err"); process.exitCode = 7;'],
-      { timeoutMs: CANCELLATION_EXECUTION_TIMEOUT_MS },
+      { timeoutMs: NOMINAL_TIMEOUT_MS },
     );
 
     expect(result).toMatchObject({
@@ -122,34 +176,49 @@ describe('test child process lifecycle', () => {
   });
 
   it('preserves timeout cause and TERM/exit/close evidence', async () => {
-    const failure = await captureFailure(runChildProcess(
-      process.execPath,
-      ['-e', `setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`],
-      {
-        timeoutMs: CHILD_TIMEOUT_MS,
-        killGraceMs: CHILD_KILL_GRACE_MS,
-        exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
-      },
-    ));
+    const fixtureDir = await createTrackedTempDir('child-timeout-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const controlled = createControlledTimers();
+    try {
+      const runPromise = captureFailure(runChildProcess(
+        process.execPath,
+        [
+          '-e',
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          readyPath,
+        ],
+        {
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+          timers: controlled.timers,
+        },
+      ));
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      const failure = await runPromise;
 
-    expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
-    if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
-    expect(failure.cause).toMatchObject({ code: 'ETIMEDOUT', syscall: 'spawn' });
-    expect(failure.details).toMatchObject({
-      reason: 'timeout',
-      timeoutMs: CHILD_TIMEOUT_MS,
-      status: null,
-      signal: 'SIGTERM',
-      directChild: { state: 'exited', status: null, signal: 'SIGTERM' },
-      stdio: 'closed',
-      cleanup: 'closed',
-      outputTruncated: false,
-      resourceEvidence: { state: 'not_required', reason: 'exit_confirmed' },
-    });
-    expect(failure.details.pid).toEqual(expect.any(Number));
-    expect(failure.details.killSignals).toContain('SIGTERM');
-    expect(failure.message).toContain(`pid=${failure.details.pid}`);
-    expect(failure.message).toContain(`timeoutMs=${CHILD_TIMEOUT_MS}`);
+      expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
+      if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
+      expect(failure.cause).toMatchObject({ code: 'ETIMEDOUT', syscall: 'spawn' });
+      expect(failure.details).toMatchObject({
+        reason: 'timeout',
+        timeoutMs: NOMINAL_TIMEOUT_MS,
+        status: null,
+        signal: 'SIGTERM',
+        directChild: { state: 'exited', status: null, signal: 'SIGTERM' },
+        stdio: 'closed',
+        cleanup: 'closed',
+        outputTruncated: false,
+        resourceEvidence: { state: 'not_required', reason: 'exit_confirmed' },
+      });
+      expect(failure.details.pid).toEqual(expect.any(Number));
+      expect(failure.details.killSignals).toContain('SIGTERM');
+      expect(failure.message).toContain(`pid=${failure.details.pid}`);
+      expect(failure.message).toContain(`timeoutMs=${NOMINAL_TIMEOUT_MS}`);
+    } finally {
+      await cleanupTempDir(fixtureDir);
+    }
   });
 
   it('does not spawn for a pre-cancelled signal', async () => {
@@ -159,7 +228,7 @@ describe('test child process lifecycle', () => {
     const missingCommand = path.join(getRunRoot()!, `not-spawned-${randomUUID()}`);
 
     const failure = await captureFailure(runChildProcess(missingCommand, [], {
-      timeoutMs: CHILD_TIMEOUT_MS,
+      timeoutMs: NOMINAL_TIMEOUT_MS,
       signal: controller.signal,
     }));
 
@@ -176,50 +245,80 @@ describe('test child process lifecycle', () => {
   it('locks cancellation as the first reason and joins a running child', async () => {
     const controller = new AbortController();
     const cause = new Error('cancel running child');
-    const abortTimer = setTimeout(() => controller.abort(cause), CANCEL_RUNNING_CHILD_AFTER_MS);
-    let failure: unknown;
+    const fixtureDir = await createTrackedTempDir('child-cancellation-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const controlled = createControlledTimers();
     try {
-      failure = await captureFailure(runChildProcess(
+      const runPromise = captureFailure(runChildProcess(
         process.execPath,
-        ['-e', `setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`],
+        [
+          '-e',
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          readyPath,
+        ],
         {
-          timeoutMs: CANCELLATION_EXECUTION_TIMEOUT_MS,
-          killGraceMs: CHILD_KILL_GRACE_MS,
-          exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           signal: controller.signal,
+          timers: controlled.timers,
         },
       ));
-    } finally {
-      clearTimeout(abortTimer);
-    }
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controller.abort(cause);
+      const failure = await runPromise;
 
-    expect(failure).toBeInstanceOf(ChildProcessLifecycleError);
-    if (!(failure instanceof ChildProcessLifecycleError)) throw new Error('expected lifecycle failure');
-    expect(failure.details).toMatchObject({
-      reason: 'cancelled',
-      signal: 'SIGTERM',
-      directChild: { state: 'exited', signal: 'SIGTERM' },
-      stdio: 'closed',
-    });
-    expect(failure.cause).toBe(cause);
+      expect(failure).toBeInstanceOf(ChildProcessLifecycleError);
+      if (!(failure instanceof ChildProcessLifecycleError)) throw new Error('expected lifecycle failure');
+      expect(failure.details).toMatchObject({
+        reason: 'cancelled',
+        signal: 'SIGTERM',
+        directChild: { state: 'exited', signal: 'SIGTERM' },
+        stdio: 'closed',
+      });
+      expect(failure.cause).toBe(cause);
+    } finally {
+      await cleanupTempDir(fixtureDir);
+    }
   });
 
   it('escalates to SIGKILL only when the direct child ignores SIGTERM', async () => {
-    const failure = await captureFailure(runChildProcess(
-      process.execPath,
-      ['-e', `process.on('SIGTERM', () => {}); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`],
-      {
-        timeoutMs: CHILD_TIMEOUT_MS,
-        killGraceMs: CHILD_KILL_GRACE_MS,
-        exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
-      },
-    ));
+    const fixtureDir = await createTrackedTempDir('child-escalation-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const sigtermPath = path.join(fixtureDir, 'sigterm');
+    const controlled = createControlledTimers();
+    const childSource = `
+      const fs = require('node:fs');
+      process.on('SIGTERM', () => { fs.writeFileSync(process.argv[2], 'ignored'); });
+      fs.writeFileSync(process.argv[1], 'ready');
+      setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS});
+    `;
+    try {
+      const runPromise = captureFailure(runChildProcess(
+        process.execPath,
+        ['-e', childSource, readyPath, sigtermPath],
+        {
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+          timers: controlled.timers,
+        },
+      ));
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      await waitForFile(sigtermPath, HANDSHAKE_TIMEOUT_MS);
+      await controlled.waitForScheduled(NOMINAL_KILL_GRACE_MS);
+      controlled.fireByDelay(NOMINAL_KILL_GRACE_MS);
+      const failure = await runPromise;
 
-    expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
-    if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
-    expect(failure.details.killAttempts.map(attempt => attempt.signal)).toEqual(['SIGTERM', 'SIGKILL']);
-    expect(failure.details.signal).toBe('SIGKILL');
-    expect(failure.details.directChild).toEqual({ state: 'exited', status: null, signal: 'SIGKILL' });
+      expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
+      if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
+      expect(failure.details.killAttempts.map(attempt => attempt.signal)).toEqual(['SIGTERM', 'SIGKILL']);
+      expect(failure.details.signal).toBe('SIGKILL');
+      expect(failure.details.directChild).toEqual({ state: 'exited', status: null, signal: 'SIGKILL' });
+    } finally {
+      await cleanupTempDir(fixtureDir);
+    }
   });
 
   it('retains a false kill result while observing the real child exit', async () => {
@@ -231,21 +330,36 @@ describe('test child process lifecycle', () => {
       },
     );
 
-    const failure = await captureFailure(runChildProcess(
-      process.execPath,
-      ['-e', `setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`],
-      {
-        timeoutMs: CHILD_TIMEOUT_MS,
-        killGraceMs: CHILD_KILL_GRACE_MS,
-        exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
-      },
-    ));
+    const fixtureDir = await createTrackedTempDir('child-false-kill-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const controlled = createControlledTimers();
+    try {
+      const runPromise = captureFailure(runChildProcess(
+        process.execPath,
+        [
+          '-e',
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          readyPath,
+        ],
+        {
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+          timers: controlled.timers,
+        },
+      ));
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      const failure = await runPromise;
 
-    expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
-    if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
-    expect(failure.details.killAttempts[0]).toEqual({ signal: 'SIGTERM', sent: false });
-    expect(failure.details.killSignals).not.toContain('SIGTERM');
-    expect(failure.details.directChild.state).toBe('exited');
+      expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
+      if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
+      expect(failure.details.killAttempts[0]).toEqual({ signal: 'SIGTERM', sent: false });
+      expect(failure.details.killSignals).not.toContain('SIGTERM');
+      expect(failure.details.directChild.state).toBe('exited');
+    } finally {
+      await cleanupTempDir(fixtureDir);
+    }
   });
 
   it('retains a thrown kill error without replacing the timeout cause', async () => {
@@ -259,63 +373,93 @@ describe('test child process lifecycle', () => {
       },
     );
 
-    const failure = await captureFailure(runChildProcess(
-      process.execPath,
-      ['-e', `setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`],
-      {
-        timeoutMs: CHILD_TIMEOUT_MS,
-        killGraceMs: CHILD_KILL_GRACE_MS,
-        exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
-      },
-    ));
+    const fixtureDir = await createTrackedTempDir('child-thrown-kill-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const controlled = createControlledTimers();
+    try {
+      const runPromise = captureFailure(runChildProcess(
+        process.execPath,
+        [
+          '-e',
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          readyPath,
+        ],
+        {
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+          timers: controlled.timers,
+        },
+      ));
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      const failure = await runPromise;
 
-    expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
-    if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
-    expect(failure.details.killAttempts[0]).toEqual({ signal: 'SIGTERM', sent: false, error: killFailure });
-    expect(failure.details.killError).toBe(killFailure);
-    expect(failure.details.killErrors).toEqual([killFailure]);
-    expect(failure.cause).toMatchObject({ code: 'ETIMEDOUT' });
+      expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
+      if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
+      expect(failure.details.killAttempts[0]).toEqual({ signal: 'SIGTERM', sent: false, error: killFailure });
+      expect(failure.details.killError).toBe(killFailure);
+      expect(failure.details.killErrors).toEqual([killFailure]);
+      expect(failure.cause).toMatchObject({ code: 'ETIMEDOUT' });
+    } finally {
+      await cleanupTempDir(fixtureDir);
+    }
   });
 
-  it('detaches descendant-held stdio at the confirmation budget and reaps the natural probe', async () => {
+  it('detaches descendant-held stdio at the confirmation budget and reaps the released probe', async () => {
     const fixtureDir = await createTrackedTempDir('child-descendant-');
     const readyPath = path.join(fixtureDir, 'ready');
     const pidPath = path.join(fixtureDir, 'pid');
+    const releasePath = path.join(fixtureDir, 'release');
     const exitedPath = path.join(fixtureDir, 'exited');
+    const controlled = createControlledTimers();
     const descendantSource = `
       const fs = require('node:fs');
+      const [releasePath, exitedPath] = process.argv.slice(1);
       process.send?.('ready');
-      setTimeout(() => fs.writeFileSync(process.argv[1], 'exited'), ${DESCENDANT_NATURAL_EXIT_MS});
+      const releasePoll = setInterval(() => {
+        if (!fs.existsSync(releasePath)) return;
+        clearInterval(releasePoll);
+        fs.writeFileSync(exitedPath, 'exited');
+        process.exit(0);
+      }, ${PROCESS_POLL_INTERVAL_MS});
     `;
     const parentSource = `
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
-      const [readyPath, pidPath, exitedPath] = process.argv.slice(1);
-      const descendant = spawn(process.execPath, ['-e', ${JSON.stringify(descendantSource)}, exitedPath], {
+      const [readyPath, pidPath, releasePath, exitedPath] = process.argv.slice(1);
+      const descendant = spawn(process.execPath, ['-e', ${JSON.stringify(descendantSource)}, releasePath, exitedPath], {
         stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
       });
       fs.writeFileSync(pidPath, String(descendant.pid));
       descendant.on('message', message => {
         if (message === 'ready') {
-          fs.writeFileSync(readyPath, String(descendant.pid));
-          console.log('descendant-ready:' + descendant.pid);
+          process.stdout.write('descendant-ready:' + descendant.pid + '\\n', () => {
+            fs.writeFileSync(readyPath, String(descendant.pid));
+          });
         }
       });
       setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS});
     `;
     let descendantPid: number | undefined;
     try {
-      const startedAt = Date.now();
-      const failure = await captureFailure(runChildProcess(
+      const runPromise = captureFailure(runChildProcess(
         process.execPath,
-        ['-e', parentSource, readyPath, pidPath, exitedPath],
+        ['-e', parentSource, readyPath, pidPath, releasePath, exitedPath],
         {
-          timeoutMs: DESCENDANT_EXECUTION_TIMEOUT_MS,
-          killGraceMs: DESCENDANT_KILL_GRACE_MS,
-          exitConfirmMs: DESCENDANT_EXIT_CONFIRM_MS,
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+          timers: controlled.timers,
         },
       ));
-      const elapsedMs = Date.now() - startedAt;
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      descendantPid = Number(fs.readFileSync(readyPath, 'utf8'));
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      await controlled.waitForScheduled(NOMINAL_EXIT_CONFIRM_MS);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      controlled.fireByDelay(NOMINAL_EXIT_CONFIRM_MS);
+      const failure = await runPromise;
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
       if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
@@ -324,14 +468,10 @@ describe('test child process lifecycle', () => {
       expect(failure.details.outputTruncated).toBe(true);
       expect(failure.details.outputTruncatedAt).toEqual(expect.any(String));
       expect(failure.details.stdout).toContain('descendant-ready:');
-      expect(elapsedMs).toBeLessThan(
-        DESCENDANT_EXECUTION_TIMEOUT_MS + DESCENDANT_KILL_GRACE_MS +
-        DESCENDANT_EXIT_CONFIRM_MS + DESCENDANT_SCHEDULING_MARGIN_MS,
-      );
+      expect(isOwnedProcessAlive(descendantPid)).toBe(true);
 
-      await waitForFile(readyPath, DESCENDANT_HANDSHAKE_TIMEOUT_MS);
-      descendantPid = Number(fs.readFileSync(readyPath, 'utf8'));
-      await waitForFile(exitedPath, DESCENDANT_HANDSHAKE_TIMEOUT_MS);
+      fs.writeFileSync(releasePath, 'go');
+      await waitForFile(exitedPath, HANDSHAKE_TIMEOUT_MS);
       await waitForOwnedProcessExit(descendantPid);
     } finally {
       if (!descendantPid && fs.existsSync(pidPath)) descendantPid = Number(fs.readFileSync(pidPath, 'utf8'));
@@ -346,8 +486,8 @@ describe('test child process lifecycle', () => {
   it('reports spawn failure as a structured first reason', async () => {
     const missingCommand = path.join(getRunRoot()!, `missing-executable-${randomUUID()}`);
     const failure = await captureFailure(runChildProcess(missingCommand, [], {
-      timeoutMs: CANCELLATION_EXECUTION_TIMEOUT_MS,
-      exitConfirmMs: CHILD_EXIT_CONFIRM_MS,
+      timeoutMs: NOMINAL_TIMEOUT_MS,
+      exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
     }));
 
     expect(failure).toBeInstanceOf(ChildProcessLifecycleError);
@@ -373,9 +513,9 @@ describe('test child process lifecycle', () => {
         process.execPath,
         ['-e', `require('node:fs').writeFileSync(${JSON.stringify(handshake)}, 'started')`],
         {
-          timeoutMs: CHILD_TIMEOUT_MS,
-          killGraceMs: CHILD_KILL_GRACE_MS,
-          exitConfirmMs: CHILD_TIMEOUT_MS,
+          timeoutMs: NOMINAL_TIMEOUT_MS,
+          killGraceMs: NOMINAL_KILL_GRACE_MS,
+          exitConfirmMs: NOMINAL_TIMEOUT_MS,
         },
       ));
 
@@ -439,23 +579,37 @@ describe('test child process lifecycle', () => {
   it('keeps a real fixture and marker until an unconfirmed owned child is reaped', async () => {
     const fixtureDir = await createTrackedTempDir('unconfirmed-caller-fixture-');
     const evidenceRoot = await createTrackedTempDir('unconfirmed-caller-evidence-');
+    const readyPath = path.join(fixtureDir, 'ready');
+    const controlled = createControlledTimers();
     const originalRunRoot = process.env.CHESTNUT_RUN_ROOT;
     process.env.CHESTNUT_RUN_ROOT = evidenceRoot;
     vi.spyOn(ChildProcess.prototype, 'kill').mockReturnValue(false);
     let childPid: number | undefined;
     try {
-      const failure = await captureFailure(withCleanupPreservingError(
+      const runPromise = captureFailure(withCleanupPreservingError(
         () => runChildProcess(
           process.execPath,
-          ['-e', `setTimeout(() => { process.exitCode = 0; }, ${OWNED_CHILD_NATURAL_EXIT_MS})`],
+          [
+            '-e',
+            `require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+            readyPath,
+          ],
           {
-            timeoutMs: CHILD_TIMEOUT_MS,
-            killGraceMs: CHILD_KILL_GRACE_MS,
-            exitConfirmMs: CHILD_TIMEOUT_MS,
+            timeoutMs: NOMINAL_TIMEOUT_MS,
+            killGraceMs: NOMINAL_KILL_GRACE_MS,
+            exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
+            timers: controlled.timers,
           },
         ),
         () => cleanupTempDir(fixtureDir),
       ));
+      await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
+      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      await controlled.waitForScheduled(NOMINAL_KILL_GRACE_MS);
+      controlled.fireByDelay(NOMINAL_KILL_GRACE_MS);
+      await controlled.waitForScheduled(NOMINAL_EXIT_CONFIRM_MS);
+      controlled.fireByDelay(NOMINAL_EXIT_CONFIRM_MS);
+      const failure = await runPromise;
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
       if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected timeout');
@@ -475,6 +629,7 @@ describe('test child process lifecycle', () => {
       vi.restoreAllMocks();
       if (originalRunRoot === undefined) delete process.env.CHESTNUT_RUN_ROOT;
       else process.env.CHESTNUT_RUN_ROOT = originalRunRoot;
+      if (!childPid && fs.existsSync(readyPath)) childPid = Number(fs.readFileSync(readyPath, 'utf8'));
       if (childPid && isOwnedProcessAlive(childPid)) process.kill(childPid, 'SIGKILL');
       if (childPid) await waitForOwnedProcessExit(childPid);
       await cleanupTempDir(fixtureDir);
