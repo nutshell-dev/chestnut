@@ -24,7 +24,27 @@ import { CONTRACT_AUDIT_EVENTS } from '../../../src/core/contract/audit-events.j
 import { archiveAndEmit } from '../../../src/core/contract/verification-lifecycle.js';
 import { createManagerVerificationContext } from '../../helpers/contract-subtask.js';
 
-
+async function archiveView(root: string, prepare = false) {
+  const rows: Array<{ name: string; time: number; data: Buffer | null }> = [];
+  const past = new Date('2001-01-01T00:00:00Z');
+  async function visit(p: string): Promise<void> {
+    const info = await fs.lstat(p);
+    if (!info.isDirectory() && !info.isFile()) throw new Error(p);
+    if (prepare) await fs.utimes(p, past, past);
+    const time = (await fs.stat(p)).mtimeMs;
+    if (prepare) expect(time).toBe(past.getTime());
+    rows.push({
+      name: path.relative(root, p),
+      time,
+      data: info.isFile() ? await fs.readFile(p) : null,
+    });
+    if (info.isDirectory()) {
+      for (const name of (await fs.readdir(p)).sort()) await visit(path.join(p, name));
+    }
+  }
+  await visit(root);
+  return rows;
+}
 
 /**
  * moveContractToArchive lock acquire (phase 860 / P0-B)
@@ -201,15 +221,16 @@ describe('archive getProgress pure-read invariants', () => {
     await archiveAndEmit(ctx, contractId, yaml, 'archive-invariants.read');
 
     const archiveRoot = path.join(clawDir, 'contract', 'archive', 'completed', contractId);
-    const before = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
+    const before = await archiveView(archiveRoot, true);
+    expect(before.some(row => row.data !== null)).toBe(true);
+    expect(before.some(row => row.name === 'progress.json' && row.data !== null)).toBe(true);
 
     const archivedProgress = await manager.getProgress(contractId);
     expect(archivedProgress).not.toBeNull();
     expect(archivedProgress.contract_id).toBe(contractId);
     expect(archivedProgress.subtasks.t1.status).toBe('completed');
 
-    const after = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
-    expect(after).toBe(before);
+    expect(await archiveView(archiveRoot)).toEqual(before);
   });
 
   it('reads cancelled legacy archive without mutation', async () => {
@@ -222,14 +243,15 @@ describe('archive getProgress pure-read invariants', () => {
     await manager.cancel(contractId, 'invariant test');
 
     const archiveRoot = path.join(clawDir, 'contract', 'archive', 'cancelled', contractId);
-    const before = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
+    const before = await archiveView(archiveRoot, true);
+    expect(before.some(row => row.data !== null)).toBe(true);
+    expect(before.some(row => row.name === 'progress.json' && row.data !== null)).toBe(true);
 
     const progress = await manager.getProgress(contractId);
     expect(progress).not.toBeNull();
     expect(progress.contract_id).toBe(contractId);
 
-    const after = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
-    expect(after).toBe(before);
+    expect(await archiveView(archiveRoot)).toEqual(before);
   });
 
   it('reads corrupted legacy archive without additional mutation', async () => {
@@ -252,9 +274,9 @@ describe('archive getProgress pure-read invariants', () => {
     // Second getProgress is a pure read via archive reader; it must not mutate the archive.
     // Because the corrupt progress.json was isolated away, the payload reader surfaces a
     // missing_payload issue for the corrupted archive.
-    const before = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
+    const before = await archiveView(archiveRoot, true);
+    expect(before.some(row => row.data !== null)).toBe(true);
     await expect(manager.getProgress(contractId)).rejects.toThrow('missing_payload');
-    const after = await fsArchiveRace.stat(archiveRoot).then(s => s.mtimeMs);
-    expect(after).toBe(before);
+    expect(await archiveView(archiveRoot)).toEqual(before);
   });
 });
