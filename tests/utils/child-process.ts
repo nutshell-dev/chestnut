@@ -11,6 +11,16 @@ import {
 /** Test-infrastructure budget for confirming exit/stdio after termination. */
 export const DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS = 1_000;
 
+export interface ChildProcessTimers {
+  setTimeout(callback: () => void, ms: number): unknown;
+  clearTimeout(handle: unknown): void;
+}
+
+const DEFAULT_TIMERS: ChildProcessTimers = {
+  setTimeout: (callback, ms) => setTimeout(callback, ms),
+  clearTimeout: handle => clearTimeout(handle as ReturnType<typeof setTimeout>),
+};
+
 export interface RunChildProcessOptions {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
@@ -19,6 +29,7 @@ export interface RunChildProcessOptions {
   killGraceMs?: number;
   exitConfirmMs?: number;
   signal?: AbortSignal;
+  timers?: ChildProcessTimers;
 }
 
 export type ChildProcessFailureReason = 'timeout' | 'cancelled' | 'spawn_error';
@@ -251,6 +262,7 @@ export async function runChildProcess(
 
   return new Promise<ChildProcessResult>((resolve, reject) => {
     const pid = child.pid;
+    const timers = options.timers ?? DEFAULT_TIMERS;
     const killGraceMs = options.killGraceMs ?? 1_000;
     const exitConfirmMs = options.exitConfirmMs ?? DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS;
     let stdout = '';
@@ -272,14 +284,23 @@ export async function runChildProcess(
     let firstCause: Error | undefined;
     let settled = false;
     let closed = false;
-    let executionTimer: NodeJS.Timeout | undefined;
-    let escalationTimer: NodeJS.Timeout | undefined;
-    let confirmationTimer: NodeJS.Timeout | undefined;
+    let executionTimer: unknown;
+    let escalationTimer: unknown;
+    let confirmationTimer: unknown;
 
     const clearTimers = (): void => {
-      if (executionTimer) clearTimeout(executionTimer);
-      if (escalationTimer) clearTimeout(escalationTimer);
-      if (confirmationTimer) clearTimeout(confirmationTimer);
+      if (executionTimer !== undefined) {
+        timers.clearTimeout(executionTimer);
+        executionTimer = undefined;
+      }
+      if (escalationTimer !== undefined) {
+        timers.clearTimeout(escalationTimer);
+        escalationTimer = undefined;
+      }
+      if (confirmationTimer !== undefined) {
+        timers.clearTimeout(confirmationTimer);
+        confirmationTimer = undefined;
+      }
     };
     const removeAbortListener = (): void => {
       options.signal?.removeEventListener('abort', onAbort);
@@ -442,7 +463,7 @@ export async function runChildProcess(
     };
     const startConfirmation = (): void => {
       if (settled || closed || confirmationTimer !== undefined) return;
-      confirmationTimer = setTimeout(() => {
+      confirmationTimer = timers.setTimeout(() => {
         stdio = 'detached';
         outputTruncated = true;
         outputTruncatedAt = new Date().toISOString();
@@ -454,13 +475,16 @@ export async function runChildProcess(
       if (settled || reason) return;
       reason = nextReason;
       firstCause = cause;
-      if (executionTimer) clearTimeout(executionTimer);
+      if (executionTimer !== undefined) {
+        timers.clearTimeout(executionTimer);
+        executionTimer = undefined;
+      }
       if (nextReason === 'spawn_error' || directChild.state === 'exited') {
         startConfirmation();
         return;
       }
       requestKill('SIGTERM');
-      escalationTimer = setTimeout(() => {
+      escalationTimer = timers.setTimeout(() => {
         if (directChild.state === 'unconfirmed') requestKill('SIGKILL');
         startConfirmation();
       }, killGraceMs);
@@ -470,7 +494,10 @@ export async function runChildProcess(
       exitSignal = signal;
       directChild = { state: 'exited', status: exitStatus, signal };
       if (reason) {
-        if (escalationTimer) clearTimeout(escalationTimer);
+        if (escalationTimer !== undefined) {
+          timers.clearTimeout(escalationTimer);
+          escalationTimer = undefined;
+        }
         startConfirmation();
       }
     };
@@ -512,7 +539,7 @@ export async function runChildProcess(
     child.on('close', onClose);
     options.signal?.addEventListener('abort', onAbort, { once: true });
 
-    executionTimer = setTimeout(() => {
+    executionTimer = timers.setTimeout(() => {
       beginTermination('timeout', timeoutCause(command, args));
     }, options.timeoutMs);
     if (options.signal?.aborted) onAbort();
