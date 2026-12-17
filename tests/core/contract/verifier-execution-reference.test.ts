@@ -30,6 +30,8 @@ import { completeSubtask } from '../../helpers/contract-subtask.js';
 import { waitFor } from '../../helpers/wait-for.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
+const VERIFIER_TIMEOUT_MS = 100;
+
 const identity: SubagentExecutionIdentity = {
   runId: 'verifier-contract-h3-t1',
   attemptId: 'attempt-h3',
@@ -131,12 +133,15 @@ describe('default verifier execution reference consumption', () => {
   });
 
   it('keeps interrupted causes and artifact degradation separate from a verdict', async () => {
-    // time-fixture: typed interruption payload, not an independent wait budget.
-    const cause = new ToolTimeoutError('idle timeout', { timeoutMs: 100 });
+    const cause = new ToolTimeoutError('idle timeout', VERIFIER_TIMEOUT_MS);
     const interrupted = makeExecution(Promise.resolve(makeOutcome('interrupted', { cause })));
     const interruption = await runContractVerifier(makeConfig(async () => interrupted)).catch(error => error as Error);
 
     expect(interruption).toMatchObject({ name: 'AbortError', cause });
+    expect(interruption).toMatchObject({
+      name: 'AbortError',
+      cause: { code: 'TOOL_TIMEOUT', context: { timeoutMs: VERIFIER_TIMEOUT_MS } },
+    });
 
     const degradedOutcome = makeOutcome('completed', {
       rawResult: { text: '', capturedResult: { passed: true, reason: 'not authoritative' } },
@@ -285,8 +290,7 @@ describe('ContractSystem verifier control lifetime', () => {
       emitter,
       CONTRACT_AUDIT_EVENTS.VERIFICATION_BACKGROUND_DONE,
     );
-    // time-fixture: typed interruption payload, not an independent wait budget.
-    const cause = new ToolTimeoutError('idle timeout', { timeoutMs: 100 });
+    const cause = new ToolTimeoutError('idle timeout', VERIFIER_TIMEOUT_MS);
     resolveCompletion(makeOutcome('interrupted', { cause }));
     await backgroundDone;
 
