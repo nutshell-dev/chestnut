@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { skillInstallClawCommand, skillInstallUserCommand } from '../../src/cli/commands/skill.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
-import { createSkillPool } from '../../src/foundation/skill-system/skill-pool.js';
+import { createSkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
@@ -41,6 +41,7 @@ describe('Phase 2340 Step D CLI: pinned source version', () => {
   const makePool = () => createSkillPool({
     poolDir: poolDir(),
     versionStoreRoot: path.join(root, '.chestnut', 'motion'),
+    rosterPath: path.join(root, '.chestnut', 'motion', 'clawspace', 'evolution', 'dispatch-skills.json'),
     fsFactory,
     audit: makeAudit().audit,
   });
@@ -66,5 +67,10 @@ describe('Phase 2340 Step D CLI: pinned source version', () => {
     const installEvents = events.filter(event => event[0] === 'cli_skill_install');
     expect(installEvents).toHaveLength(1);
     expect(installEvents[0]).toContain(`source_version=${v1}`);
+    const exportParent = path.join(root, 'skill-install', 'pool-export');
+    expect(fs.existsSync(exportParent) ? fs.readdirSync(exportParent) : []).toEqual([]);
+
+    await expect(skillInstallClawCommand(deps, 'bob', 'myskill', { audit })).rejects.toThrow();
+    expect(fs.existsSync(exportParent) ? fs.readdirSync(exportParent) : []).toEqual([]);
   }, WORKFLOW_TEST_TIMEOUT_MS);
 });

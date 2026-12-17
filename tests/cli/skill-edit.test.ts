@@ -1,7 +1,7 @@
 /**
  * Phase 2340 Step E：dispatch-skill 新编辑/删除命令的 handler 契约。
  * SkillVersions 由受控替身替换；真实技能池与 VersionStore 生命周期由
- * skill-pool*.test.ts 及 integration/skill-system-skill-pool*.test.ts 覆盖。
+ * skill-pool*.test.ts 及 integration/evolution-system-skill-pool*.test.ts 覆盖。
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -29,7 +29,7 @@ import {
 } from '../../src/foundation/command-tool/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
-import { SkillVersionError, type SkillVersions } from '../../src/foundation/skill-system/index.js';
+import { SkillVersionError, type SkillVersions } from '../../src/core/evolution-system/index.js';
 import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeMockSkillVersions } from '../helpers/skill-versions.js';
 import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';

@@ -54,5 +54,5 @@ export interface SummonToolDeps {
   scheduler?: SummonSchedulerCapability;
   correlation?: SummonCorrelation;
   allowFromShadow?: boolean;
-  skillVersions?: import('../../foundation/skill-system/index.js').SkillVersions;
+  skillVersions?: import('../evolution-system/index.js').SkillVersions;
 }

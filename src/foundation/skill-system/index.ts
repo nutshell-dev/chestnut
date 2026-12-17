@@ -22,20 +22,4 @@ export type {
   SkillInstallationTarget,
   SkillInstallations,
 } from './installation-types.js';
-// Phase 2340 Step E: dispatch 技能池读取、编辑与删除门面。
-export { createSkillVersions } from './skill-versions.js';
-export type { SkillVersionsOptions } from './skill-versions.js';
-export type {
-  SkillVersions,
-  PublishedSkill,
-  BeginEditInput,
-  SkillEditHandle,
-  SkillEditStatus,
-  SubmitEditResult,
-  SkillEditInfo,
-  ExportSkillVersionInput,
-  SkillHistoryEntry,
-  SkillVersionErrorKind,
-} from './version-types.js';
-export { SkillVersionError } from './version-types.js';
-export { SKILL_POOL_SNAPSHOT_IGNORE } from './skill-paths.js';
+export { validateSkillDirectory } from './skill-format.js';

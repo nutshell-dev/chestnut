@@ -14,8 +14,8 @@ import { dispatchSkillListCommand } from '../../src/cli/commands/dispatch-skill-
 import { CliError } from '../../src/cli/errors.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
-import { createSkillVersions, SkillVersionError } from '../../src/foundation/skill-system/index.js';
-import { createSkillPool } from '../../src/foundation/skill-system/skill-pool.js';
+import { createSkillVersions, SkillVersionError } from '../../src/core/evolution-system/index.js';
+import { createSkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
@@ -57,6 +57,7 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
     const pool = createSkillPool({
       poolDir: dispatchDir(),
       versionStoreRoot: path.join(tmpDir, '.chestnut', 'motion'),
+      rosterPath: path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'evolution', 'dispatch-skills.json'),
       fsFactory: deps.fsFactory,
       audit: makeAudit().audit,
     });

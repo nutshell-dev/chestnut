@@ -7,6 +7,7 @@ const SRC = path.join(ROOT, 'src');
 const SNAPSHOT = path.join(SRC, 'foundation', 'snapshot');
 const VERSION_STORE = path.join(SRC, 'foundation', 'version-store');
 const SKILL_SYSTEM = path.join(SRC, 'foundation', 'skill-system');
+const EVOLUTION_SYSTEM = path.join(SRC, 'core', 'evolution-system');
 
 function tsFiles(dir: string): string[] {
   return fs.readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
@@ -27,9 +28,9 @@ function relative(file: string): string {
 
 describe('Phase 2319 Step B: VersionStore ownership boundary', () => {
   it('production consumers use the independent barrel, never Snapshot compatibility exports', () => {
-    const service = fs.readFileSync(path.join(SKILL_SYSTEM, 'skill-pool.ts'), 'utf8');
+    const service = fs.readFileSync(path.join(EVOLUTION_SYSTEM, 'skill-pool.ts'), 'utf8');
     const assembly = fs.readFileSync(path.join(SRC, 'assembly', 'file-routing-aggregator.ts'), 'utf8');
-    expect(service).toContain("from '../version-store/index.js'");
+    expect(service).toContain("from '../../foundation/version-store/index.js'");
     expect(assembly).toContain("from '../foundation/version-store/index.js'");
 
     const offenders: string[] = [];

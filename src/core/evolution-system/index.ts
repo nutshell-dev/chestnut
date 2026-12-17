@@ -28,3 +28,11 @@ export { createEvolutionSystem } from './system.js';
 
 export { DISPATCH_SKILLS_PATH, DISPATCH_SKILLS_SUBDIR } from './dispatch-skills-paths.js';
 export { createDispatchSkillTool, type DispatchSkillToolDeps } from './tools/dispatch-skill-tool.js';
+export { createSkillVersions } from './skill-versions.js';
+export type { SkillVersionsOptions } from './skill-versions.js';
+export type {
+  SkillVersions, PublishedSkill, BeginEditInput, SkillEditHandle, SkillEditStatus,
+  SubmitEditResult, SkillEditInfo, ExportSkillVersionInput, SkillHistoryEntry, SkillVersionErrorKind,
+} from './version-types.js';
+export { SkillVersionError } from './version-types.js';
+export { SKILL_POOL_SNAPSHOT_IGNORE } from './dispatch-skills-paths.js';

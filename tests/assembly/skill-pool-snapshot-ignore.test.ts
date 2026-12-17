@@ -15,6 +15,15 @@ try {
 } catch { /* git not found */ }
 
 describe('Phase 2340 Step F: dispatch skill pool snapshot ignores', () => {
+  it('only owns pool temporary directory patterns', () => {
+    expect(SNAPSHOT_IGNORE_PATTERNS).toEqual(expect.arrayContaining([
+      'clawspace/dispatch-skills/*/tmp/',
+      'clawspace/dispatch-skills/.tmp-*/',
+    ]));
+    expect(SNAPSHOT_IGNORE_PATTERNS).not.toContain('clawspace/dispatch-skills/*/repository/');
+    expect(SNAPSHOT_IGNORE_PATTERNS).not.toContain('clawspace/dispatch-skills/*/workspaces/');
+  });
+
   describe.skipIf(!gitAvailable)('real Snapshot ignore behavior', () => {
     let root: string | undefined;
 
@@ -23,7 +32,7 @@ describe('Phase 2340 Step F: dispatch skill pool snapshot ignores', () => {
       root = undefined;
     });
 
-    it('excludes repository metadata, edit workspaces, and temporary directories from Git', async () => {
+    it('excludes VersionStore data and pool temporary directories from Git', async () => {
       root = await createTrackedTempDir('skill-pool-snapshot-ignore-');
       const snapshot = new Snapshot(
         root,
@@ -37,9 +46,6 @@ describe('Phase 2340 Step F: dispatch skill pool snapshot ignores', () => {
         'version-store/alpha/repository/.git/HEAD',
         'version-store/alpha/repository/payload.txt',
         'version-store/alpha/workspaces/x/content/SKILL.md',
-        'clawspace/dispatch-skills/alpha/repository/.git/HEAD',
-        'clawspace/dispatch-skills/alpha/repository/payload.txt',
-        'clawspace/dispatch-skills/alpha/workspaces/x/content/SKILL.md',
         'clawspace/dispatch-skills/alpha/tmp/edit/output.txt',
         'clawspace/dispatch-skills/.tmp-summary/manifest.json',
       ];

@@ -34,7 +34,4 @@ export const SKILL_SOURCE_SNAPSHOT_PREFIX = '.skill-srcsnap-' as const;
 /** 源码树 bundled skills 资源目录名（非运行期 agent subdir） */
 export const BUNDLED_SKILLS_DIR_NAME = 'skills' as const;
 
-/** 技能库、编辑工作区、按次临时目录与池级摘要临时目录不进入自动快照（相对池目录）。 */
-export const SKILL_POOL_SNAPSHOT_IGNORE: readonly string[] = ['*/repository/', '*/workspaces/', '*/tmp/', '.tmp-*/'];
-
 // dispatch-skills const 物理迁 evolution-system/dispatch-skills-paths.ts (phase411 / 资源归属 EvolutionSystem)

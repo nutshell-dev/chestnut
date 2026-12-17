@@ -1,4 +1,4 @@
-/** A contract-tested, in-memory VersionStore world for SkillSystem module tests. */
+/** A contract-tested, in-memory VersionStore world for EvolutionSystem module tests. */
 import { createHash } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import * as path from 'node:path';
@@ -7,7 +7,7 @@ import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
 import { newUuid, sha256Hex } from '../../../../src/foundation/node-utils/index.js';
 import type {
   VersionStoreAccess,
-} from '../../../../src/foundation/skill-system/version-store-access.js';
+} from '../../../../src/core/evolution-system/version-store-access.js';
 import {
   VersionStoreError,
   type EditWorkspace,

@@ -17,7 +17,7 @@
  */
 
 import { getChestnutRoot } from '../../foundation/claw-identity/index.js';
-import { SkillVersionError, type createSkillVersions } from '../../foundation/skill-system/index.js';
+import { SkillVersionError, type createSkillVersions } from '../../core/evolution-system/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';

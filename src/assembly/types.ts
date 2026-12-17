@@ -11,7 +11,7 @@ import type { Heartbeat } from '../core/heartbeat/index.js';
 import type { EventLoopExecutionRecoveryDeps, EventLoopTurnStateSink, EventLoop } from '../core/event-loop/index.js';
 import type { ClawGlobalConfig, ClawConfig } from './config/compose-config.js';
 import type { createSkillSystem as defaultCreateSkillSystem } from '../foundation/skill-system/index.js';
-import type { createSkillVersions as defaultCreateSkillVersions } from '../foundation/skill-system/index.js';
+import type { createSkillVersions as defaultCreateSkillVersions } from '../core/evolution-system/index.js';
 import type { InboxMessageTypeDeclaration } from '../foundation/messaging/index.js';
 import type { AuditFileRoutingContribution } from '../foundation/audit/index.js';
 

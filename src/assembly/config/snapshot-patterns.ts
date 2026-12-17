@@ -15,7 +15,7 @@
  * - foundation/audit → AUDIT_SNAPSHOT_IGNORE
  * - core/async-task-system → TASK_SNAPSHOT_IGNORE（仅 tasks/queues/）
  * - core/subagent → SUBAGENT_SNAPSHOT_IGNORE（phase 1490 Step B：tasks/subagents/ 归 SubAgent owner）
- * - foundation/skill-system → SKILL_POOL_SNAPSHOT_IGNORE（池目录相对的技能库与工作区）
+ * - core/evolution-system → SKILL_POOL_SNAPSHOT_IGNORE（池目录相对的临时目录）
  * - foundation/version-store → VERSION_STORE_SNAPSHOT_IGNORE（整个 version-store/ 目录，相对所属根）
  *
  * Assembly-own composition（跨 owner policy、非任一模块单一资源）：
@@ -31,7 +31,7 @@ import { SUBAGENT_SNAPSHOT_IGNORE } from '../../core/subagent/index.js';
 import { TASKS_SYNC_DIR } from '../../foundation/claw-identity/index.js';
 import { DISPATCH_SKILLS_PATH } from '../../core/evolution-system/index.js';
 import { VERSION_STORE_SNAPSHOT_IGNORE } from '../../foundation/version-store/index.js';
-import { SKILL_POOL_SNAPSHOT_IGNORE } from '../../foundation/skill-system/index.js';
+import { SKILL_POOL_SNAPSHOT_IGNORE } from '../../core/evolution-system/index.js';
 
 export const SNAPSHOT_IGNORE_PATTERNS: readonly string[] = [
   ...STREAM_SNAPSHOT_IGNORE,

@@ -6,9 +6,9 @@
  * manifest 判读器或恢复状态机。
  */
 
-/** 安装目标资源种类：普通目录副本 / 版本池已发布版本。 */
+/** 安装目标资源种类：普通目录副本。 */
 export interface SkillInstallationTarget {
-  kind: 'directory' | 'version_pool';
+  kind: 'directory';
   directory: string;
   state: 'pending' | 'published' | 'unknown';
 }
@@ -58,5 +58,4 @@ export class SkillInstallationError extends Error {
 
 export interface SkillInstallations {
   installFromDirectory(input: { sourceDirectory: string }): Promise<SkillInstallationResult>;
-  installPublished(input: { name: string; targetSkillsDirectory: string }): Promise<SkillInstallationResult>;
 }

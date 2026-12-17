@@ -5,27 +5,31 @@
  * Internal mode: install dispatch-skill to a specific claw
  *
  * Phase 2340 Step D：创建式安装的来源快照、目标独占创建与结果事实全部归
- * SkillSystem（L2 owner）。CLI 只解析命令身份/权限、绑定授权资源根、发一次
- * 安装请求并呈现结果；不直接写池或目标目录。
+ * SkillSystem（L2 owner）。CLI 解析命令身份/权限、绑定授权资源根，并编排
+ * SkillSystem 目录安装与 EvolutionSystem 池发布/导出；不直接写目标目录。
  */
 
 import * as path from 'path';
-import { DISPATCH_SKILLS_SUBDIR } from '../../core/evolution-system/index.js';
+import {
+  createSkillVersions,
+  DISPATCH_SKILLS_SUBDIR,
+  SkillVersionError,
+  type SkillVersions,
+} from '../../core/evolution-system/index.js';
 import { MOTION_CLAW_ID } from '../../core/claw-topology/index.js';
 import { getNamedSubrootDir, getChestnutRoot, type ChestnutRoot } from '../../foundation/claw-identity/index.js';
 import { CLAWSPACE_DIR, getClawDir } from '../../foundation/claw-identity/index.js';
 import {
   SKILLS_DIR_DEFAULT,
   createSkillInstallations,
-  createSkillVersions,
   SkillInstallationError,
-  SkillVersionError,
   type SkillInstallations,
   type SkillInstallationResult,
 } from '../../foundation/skill-system/index.js';
 import { noopAuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
+import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import { CLI_AUDIT_EVENTS } from '../audit-events.js';
 import { CliError } from '../errors.js';
 
@@ -63,11 +67,12 @@ export async function createDispatchVersions(
   root: ChestnutRoot,
   audit?: AuditLog,
   factory?: typeof createSkillVersions,
-): Promise<import('../../foundation/skill-system/index.js').SkillVersions> {
+): Promise<SkillVersions> {
   const createFn = factory ?? createSkillVersions;
   return createFn({
     poolDir: resolveDispatchPoolDir(root),
     versionStoreRoot: path.join(root, MOTION_CLAW_ID),
+    rosterPath: path.join(root, MOTION_CLAW_ID, CLAWSPACE_DIR, 'evolution', 'dispatch-skills.json'),
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
   });
@@ -85,17 +90,15 @@ export function toCliError(error: unknown): CliError | unknown {
 function bindInstallations(
   deps: { fsFactory: (baseDir: string) => FileSystem },
   audit: AuditLog | undefined,
+  localSkillsDirectory?: string,
 ): { motionDir: string; installations: SkillInstallations } {
   const root = getChestnutRoot();
   const motionDir = getNamedSubrootDir(MOTION_CLAW_ID);
-  const motionClawspace = path.join(motionDir, CLAWSPACE_DIR);
   const installations = createSkillInstallations({
     fsFactory: deps.fsFactory,
     audit: toFullAudit(audit),
-    localSkillsDirectory: path.join(motionDir, SKILLS_DIR_DEFAULT),
+    localSkillsDirectory: localSkillsDirectory ?? path.join(motionDir, SKILLS_DIR_DEFAULT),
     snapshotDirectory: path.join(root, SKILL_INSTALL_LOCAL_DIR),
-    poolDir: resolveDispatchPoolDir(root, motionClawspace),
-    versionStoreRoot: motionDir,
   });
   return { motionDir, installations };
 }
@@ -135,11 +138,53 @@ function reportDiagnostics(result: SkillInstallationResult): void {
   }
 }
 
+async function cleanupPoolExportRoot(
+  deps: { fsFactory: (baseDir: string) => FileSystem },
+  exportRoot: string,
+): Promise<void> {
+  await deps.fsFactory(path.dirname(exportRoot)).removeDir(path.basename(exportRoot)).catch((error: unknown) => {
+    console.warn(`Warning: failed to clean up dispatch pool export ${exportRoot}: ${String(error)}`);
+  });
+}
+
+async function publishPoolSkill(
+  deps: { fsFactory: (baseDir: string) => FileSystem },
+  audit: AuditLog | undefined,
+  input: { name: string; sourceDir: string },
+): Promise<void> {
+  const versions = await createDispatchVersions(deps, getChestnutRoot(), audit);
+  await versions.createSkill({ ...input, note: null });
+}
+
+async function exportPoolSkillForInstall(
+  deps: { fsFactory: (baseDir: string) => FileSystem },
+  audit: AuditLog | undefined,
+  skillName: string,
+  root: ChestnutRoot,
+): Promise<{ destination: string; exportRoot: string; sourceVersion: string }> {
+  const versions = await createDispatchVersions(deps, root, audit);
+  const published = await versions.readPublished(skillName);
+  const exportRoot = path.join(root, 'skill-install', 'pool-export', newUuid());
+  const destination = path.join(exportRoot, skillName);
+  try {
+    await deps.fsFactory(exportRoot).ensureDir(skillName);
+    await versions.exportSkillVersion({
+      name: skillName,
+      version: published.sourceVersion,
+      destination,
+    });
+    return { destination, exportRoot, sourceVersion: published.sourceVersion };
+  } catch (error) {
+    await cleanupPoolExportRoot(deps, exportRoot);
+    throw error;
+  }
+}
+
 /**
  * User mode: install skill from local path（Phase 1929 Step D：既定双目标语义）
  * - Motion 自有副本：.chestnut/motion/skills/{skillName}/（skill list 默认目标可见）
  * - dispatch 池：创建并发布该技能的独立版本库
- * 两目标消费同一份 source 快照；分别提交、审计与失败提示，不声称跨目标原子。
+ * 目录安装与池发布依次提交、分别审计；池发布失败时保留已安装副本并明确提示。
  */
 export async function skillInstallUserCommand(
   deps: { fsFactory: (baseDir: string) => FileSystem },
@@ -158,8 +203,18 @@ export async function skillInstallUserCommand(
   } catch (error) {
     asCliError(error);
   }
+  try {
+    await publishPoolSkill(deps, audit, { name: skillName, sourceDir: sourceAbs });
+  } catch (error) {
+    const wrapped = toCliError(error);
+    const detail = formatErr(wrapped);
+    throw new CliError(
+      `Motion self skill "${skillName}" was installed, but dispatch pool publication failed: ${detail}`,
+      { cause: wrapped },
+    );
+  }
 
-  // 成功 audit/输出只在 owner 确认全部目标 published 后发出。
+  // 成功 audit/输出只在目录安装与池发布均完成后发出。
   audit?.write(CLI_AUDIT_EVENTS.SKILL_INSTALL, `mode=user`, `skill=${skillName}`);
   console.log(`Installed Motion self skill at .chestnut/motion/skills/${skillName}`);
   console.log(`Published dispatch pool version of ${skillName}`);
@@ -202,12 +257,20 @@ export async function skillInstallClawCommand(
     throw new CliError(`claw "${clawId}" does not exist`);
   }
 
-  const { installations } = bindInstallations(deps, audit);
+  let exported: { destination: string; exportRoot: string; sourceVersion: string };
+  try {
+    exported = await exportPoolSkillForInstall(deps, audit, skillName, getChestnutRoot());
+  } catch (error) {
+    throw toCliError(error);
+  }
+  const { installations } = bindInstallations(deps, audit, targetSkillsDirectory);
   let result: SkillInstallationResult;
   try {
-    result = await installations.installPublished({ name: skillName, targetSkillsDirectory });
+    result = await installations.installFromDirectory({ sourceDirectory: exported.destination });
   } catch (error) {
     asCliError(error);
+  } finally {
+    await cleanupPoolExportRoot(deps, exported.exportRoot);
   }
 
   // 成功安装 audit 记录本次固定来源版本。
@@ -216,7 +279,7 @@ export async function skillInstallClawCommand(
     `mode=claw`,
     `claw=${clawId}`,
     `skill=${skillName}`,
-    `source_version=${result.sourceVersion ?? 'unpinned'}`,
+    `source_version=${exported.sourceVersion}`,
   );
   console.log(isMotion
     ? `Installed ${skillName} to Motion self skills (source: dispatch pool)`

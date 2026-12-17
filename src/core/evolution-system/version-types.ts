@@ -18,6 +18,7 @@ export interface SkillEditInfo {
 export interface SkillHistoryEntry { version: string; at: string; operationId: string | null; note: string | null; }
 
 export interface SkillVersions {
+  createSkill(input: { name: string; sourceDir: string; note: string | null }): Promise<{ version: string }>;
   readPublished(name: string): Promise<PublishedSkill>;
   loadPublished(name: string): Promise<string>;
   formatPublishedForContext(): Promise<string>;

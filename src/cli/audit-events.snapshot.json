@@ -754,6 +754,15 @@
       "verification_pipeline_race_rejected",
       "verification_timeout"
     ],
+    "core_evolution-system_dispatch-skill-audit-events": [
+      "skill_delete_completed",
+      "skill_delete_failed",
+      "skill_load_failed",
+      "skill_version_edit_began",
+      "skill_version_edit_conflict",
+      "skill_version_edit_published",
+      "skill_version_edit_validation_failed"
+    ],
     "core_evolution-system_retro-audit-events": [
       "contract_retro_cleanup_failed",
       "contract_retro_index_failed",
@@ -1382,8 +1391,6 @@
       "stop_process_survived_sigkill"
     ],
     "foundation_skill-system_audit-events": [
-      "skill_delete_completed",
-      "skill_delete_failed",
       "skill_dir_not_found",
       "skill_duplicate_rejected",
       "skill_install_cleanup",
@@ -1397,10 +1404,6 @@
       "skill_publish_in_progress_skipped",
       "skill_registry_loaded",
       "skill_rescan_aborted",
-      "skill_version_edit_began",
-      "skill_version_edit_conflict",
-      "skill_version_edit_published",
-      "skill_version_edit_validation_failed",
       "skill_version_invalid"
     ],
     "foundation_command-tool_audit-events": [

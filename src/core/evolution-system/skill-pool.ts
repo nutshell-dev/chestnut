@@ -1,15 +1,14 @@
 import * as path from 'path';
-import type { AuditLog } from '../audit/index.js';
-import { copyDirectoryConfirmed, type FileSystem } from '../fs/index.js';
-import { parseFrontmatterFrame } from '../messaging/index.js';
-import { formatErr, newUuid } from '../node-utils/index.js';
+import type { AuditLog } from '../../foundation/audit/index.js';
+import { copyDirectoryConfirmed, type FileSystem } from '../../foundation/fs/index.js';
+import { formatErr, newUuid } from '../../foundation/node-utils/index.js';
 import {
   VersionStoreError,
   type VersionId,
   type VersionStore,
-} from '../version-store/index.js';
-import { SKILL_AUDIT_EVENTS } from './audit-events.js';
-import { SkillSystem } from './registry.js';
+} from '../../foundation/version-store/index.js';
+import { SkillSystem, validateSkillDirectory } from '../../foundation/skill-system/index.js';
+import { DISPATCH_SKILL_AUDIT_EVENTS } from './dispatch-skill-audit-events.js';
 import {
   SkillVersionError,
   type ExportSkillVersionInput,
@@ -35,6 +34,8 @@ export interface SkillPoolOptions {
   poolDir: string;
   /** VersionStore 的所属根（Motion 目录）；库经 libraryId=技能名 寻址，不在技能目录内。 */
   versionStoreRoot: string;
+  /** dispatch 技能名册的绝对路径。 */
+  rosterPath: string;
   fsFactory(baseDir: string): FileSystem;
   audit: AuditLog;
   /** 测试注入；生产为空，用真实 VersionStore。 */
@@ -49,7 +50,7 @@ export interface SkillLibrary {
 }
 
 export interface SkillPool {
-  /** 成员名升序；池目录缺席返回 []。 */
+  /** 名册中就绪成员的名称升序；名册缺席返回 []。 */
   list(): Promise<readonly string[]>;
   createSkill(input: { name: string; sourceDir: string; note: string | null }): Promise<{ version: string }>;
   readPublished(name: string): Promise<PublishedSkill>;
@@ -81,7 +82,7 @@ export async function validateCandidate(
       throw new Error(`candidate root must contain only ${SKILL_CONTENT_PREFIX}, got ${JSON.stringify(prefixes)}`);
     }
     await lib.store.exportVersion(candidate as VersionId, SKILL_CONTENT_PREFIX, tmpAbs);
-    parseFrontmatterFrame(await deps.fsFactory(tmpAbs).read('SKILL.md'), { eofTolerant: true });
+    await validateSkillDirectory(tmpAbs, deps.fsFactory);
   } catch (error) {
     failure = `candidate SKILL.md for "${name}" is missing or invalid: ${formatErr(error)}`;
   } finally {
@@ -89,7 +90,7 @@ export async function validateCandidate(
     await deps.fsFactory(lib.skillDir).removeDir(tmpRel).catch(() => undefined);
   }
   if (failure !== null) {
-    deps.audit.write(SKILL_AUDIT_EVENTS.VERSION_EDIT_VALIDATION_FAILED,
+    deps.audit.write(DISPATCH_SKILL_AUDIT_EVENTS.VERSION_EDIT_VALIDATION_FAILED,
       `skill=${name}`, `candidate=${candidate}`, `reason=${failure}`);
     throw new SkillVersionError('invalid_argument', `${failure} (candidate ${candidate} retained)`);
   }
@@ -136,6 +137,40 @@ async function assertPoolRoot(options: SkillPoolOptions): Promise<void> {
   }
 }
 
+async function readRoster(options: SkillPoolOptions): Promise<string[]> {
+  const dir = path.dirname(options.rosterPath);
+  const file = path.basename(options.rosterPath);
+  const fs = options.fsFactory(dir);
+  if (!(await fs.exists(file))) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await fs.read(file));
+  } catch (error) {
+    throw new SkillVersionError(
+      'store_error',
+      `dispatch skill roster is unreadable: ${options.rosterPath}: ${formatErr(error)}`,
+      { cause: error, evidence: [options.rosterPath] },
+    );
+  }
+  if (!Array.isArray(parsed) || !parsed.every(n => typeof n === 'string' && SKILL_NAME_PATTERN.test(n))) {
+    throw new SkillVersionError(
+      'store_error',
+      `dispatch skill roster is malformed: ${options.rosterPath}`,
+      { evidence: [options.rosterPath] },
+    );
+  }
+  return parsed;
+}
+
+async function writeRoster(options: SkillPoolOptions, names: readonly string[]): Promise<void> {
+  const fs = options.fsFactory(path.dirname(options.rosterPath));
+  await fs.ensureDir('.');
+  await fs.writeAtomic(
+    path.basename(options.rosterPath),
+    JSON.stringify([...new Set(names)].sort((a, b) => a.localeCompare(b))),
+  );
+}
+
 async function openExistingStore(options: SkillPoolOptions, name: string): Promise<VersionStore> {
   return access(options).openStore({
     ...libraryRef(options, name),
@@ -173,14 +208,18 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
   return {
     async list() {
       await assertPoolRoot(options);
-      const poolFs = options.fsFactory(options.poolDir);
-      if (!(await poolFs.exists('.'))) return [];
-      const entries = poolFs.listSync('.', { includeDirs: true });
       const names: string[] = [];
-      for (const entry of entries) {
-        if (!entry.isDirectory || entry.name.startsWith('.') || !SKILL_NAME_PATTERN.test(entry.name)) continue;
-        if (entry.path.includes('/') || entry.path.includes('\\')) continue;
-        if (await isMember(options, entry.name)) names.push(entry.name);
+      for (const name of await readRoster(options)) {
+        if (await isMember(options, name)) {
+          names.push(name);
+        } else {
+          options.audit.write(
+            DISPATCH_SKILL_AUDIT_EVENTS.LOAD_FAILED,
+            `skill=${name}`,
+            'stage=roster_member',
+            'reason=roster entry is not a ready published library',
+          );
+        }
       }
       return names.sort((left, right) => left.localeCompare(right));
     },
@@ -192,7 +231,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
         throw new SkillVersionError('invalid_argument', `source has no SKILL.md: ${sourceDir}`);
       }
       try {
-        parseFrontmatterFrame(await sourceFs.read('SKILL.md'), { eofTolerant: true });
+        await validateSkillDirectory(sourceDir, options.fsFactory);
       } catch (error) {
         throw new SkillVersionError(
           'invalid_argument',
@@ -256,6 +295,8 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
             { evidence: [candidate] },
           );
         }
+        const next = [...(await readRoster(options)).filter(n => n !== name), name];
+        await writeRoster(options, next);
         return { version: result.version };
       } catch (primary) {
         try {
@@ -304,7 +345,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       } finally {
         await options.fsFactory(lib.skillDir).removeDir(tmpRel).catch(cleanupFailure => {
           options.audit.write(
-            SKILL_AUDIT_EVENTS.LOAD_FAILED,
+            DISPATCH_SKILL_AUDIT_EVENTS.LOAD_FAILED,
             `skill=${name}`,
             'stage=tmp_cleanup',
             `path=${tmp}`,
@@ -341,7 +382,7 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
             const version = await lib.store.readPublished();
             await lib.store.exportVersion(version, SKILL_CONTENT_PREFIX, path.join(root, name));
           } catch (error) {
-            options.audit.write(SKILL_AUDIT_EVENTS.LOAD_FAILED,
+            options.audit.write(DISPATCH_SKILL_AUDIT_EVENTS.LOAD_FAILED,
               `skill=${name}`, `reason=${formatErr(error)}`);
           }
         }
@@ -365,6 +406,8 @@ export function createSkillPool(options: SkillPoolOptions): SkillPool {
       try {
         await deleteLibraryIgnoringAbsent(options, name);
         if (dirExists) await poolFs.removeDir(name);
+        const roster = await readRoster(options);
+        if (roster.includes(name)) await writeRoster(options, roster.filter(n => n !== name));
       } catch (cause) {
         throw new SkillVersionError(
           'store_error',
