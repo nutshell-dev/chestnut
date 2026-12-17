@@ -89,6 +89,28 @@ function requestFor(ref: { identity: { runId: string; resultDir: string; attempt
   return { identity: ref.identity, requestId, reason: reason as never };
 }
 
+const past = new Date('2001-01-01T00:00:00Z');
+
+async function pin(fs: NodeFileSystem, p: string) {
+  await fs.utimes(p, past, past);
+  expect((await fs.stat(p)).mtime.getTime()).toBe(past.getTime());
+}
+
+async function snapshot(fs: NodeFileSystem, dir: string) {
+  const entries = await fs.list(dir, { recursive: true, includeDirs: true });
+  entries.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return {
+    root: (await fs.stat(dir)).mtime.getTime(),
+    items: await Promise.all(entries.map(async entry => ({
+      path: entry.path,
+      directory: entry.isDirectory,
+      size: entry.size,
+      time: entry.mtime.getTime(),
+      body: entry.isFile ? await fs.read(entry.path) : null,
+    }))),
+  };
+}
+
 describe('Phase 2302 Step B persistent stop request', () => {
   it('P01: the fixed capability allows the same access and blocks every mismatch with zero request files', async () => {
     const { fs, resultDir, runId } = await setup('p01');
@@ -153,6 +175,7 @@ describe('Phase 2302 Step B persistent stop request', () => {
     expect(first.kind).toBe('requested');
     const requestPath = path.join(resultDir, 'execution/attempts/1/stop-requests', `${requestId}.json`);
     const original = await fs.read(requestPath);
+    await pin(fs, requestPath);
     const before = await fs.stat(requestPath);
 
     const second = await runner.requestStop(requestFor(ref, { a: 1, b: 2 }, requestId));
@@ -163,6 +186,7 @@ describe('Phase 2302 Step B persistent stop request', () => {
     const conflict = await runner.requestStop(requestFor(ref, { a: 999 }, requestId));
     expect(conflict.kind).toBe('blocked');
     expect(await fs.read(requestPath)).toBe(original);
+    expect((await fs.stat(requestPath)).mtime.getTime()).toBe(before.mtime.getTime());
     const conflicts = await fs.list(path.join(resultDir, 'execution/attempts/1/stop-request-conflicts'));
     expect(conflicts.filter(entry => entry.isFile)).toHaveLength(1);
     const candidate = JSON.parse(await fs.read(conflicts.find(entry => entry.isFile)!.path));
@@ -203,13 +227,16 @@ describe('Phase 2302 Step B persistent stop request', () => {
     const { runner, ref } = await claim(fs, resultDir, runId, access);
     const requestId = randomUUID();
 
-    const missing = await runner.queryStop({ identity: ref.identity, requestId });
-    expect(missing).toMatchObject({ kind: 'not_found', requestId });
-    const before = await fs.list(resultDir, { recursive: true, includeDirs: true });
-    await runner.queryStop({ identity: ref.identity, requestId });
-    const after = await fs.list(resultDir, { recursive: true, includeDirs: true });
-    expect(after.map(entry => `${entry.path}:${entry.size}:${entry.mtime.getTime()}`))
-      .toEqual(before.map(entry => `${entry.path}:${entry.size}:${entry.mtime.getTime()}`));
+    await pin(fs, resultDir);
+    const entries = await fs.list(resultDir, { recursive: true, includeDirs: true });
+    expect(entries.some(entry => entry.isFile)).toBe(true);
+    for (const entry of entries) await pin(fs, entry.path);
+    const before = await snapshot(fs, resultDir);
+    for (const attempt of [1, 2]) {
+      const value = await runner.queryStop({ identity: ref.identity, requestId });
+      expect(value, String(attempt)).toMatchObject({ kind: 'not_found', requestId });
+      expect(await snapshot(fs, resultDir)).toEqual(before);
+    }
 
     const requestPath = path.join(resultDir, 'execution/attempts/1/stop-requests', `${requestId}.json`);
     await fs.ensureDir(path.dirname(requestPath));
@@ -241,6 +268,7 @@ describe('Phase 2302 Step B persistent stop request', () => {
     await ref.settle({ kind: 'completed', content: 'original-owner-result' });
     const outcomePath = path.join(resultDir, 'execution/attempts/1/outcome.json');
     const original = await fs.read(outcomePath);
+    await pin(fs, outcomePath);
     const before = await fs.stat(outcomePath);
 
     const requestId = randomUUID();
@@ -254,6 +282,8 @@ describe('Phase 2302 Step B persistent stop request', () => {
     const queried = await runner.queryStop({ identity: ref.identity, requestId });
     expect(queried.kind).toBe('settled');
     expect(queried.kind === 'settled' ? { durable: queried.durability.durable } : {}).toEqual({ durable: false });
+    expect(await fs.read(outcomePath)).toBe(original);
+    expect((await fs.stat(outcomePath)).mtime.getTime()).toBe(before.mtime.getTime());
 
     const failing = await setup('p06-fail', 'sync');
     const failingAccess = makeTestAgentAccess();
