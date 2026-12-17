@@ -49,6 +49,9 @@ subtasks:
     // 旧共享写指令零命中（反向）
     expect(result).not.toContain('用 write 工具写入 dispatch-skill');
     expect(result).not.toContain('dispatch-skills/<skill-name>/');
+    expect(result).toContain('已发布版本的导出视图');
+    expect(result).toContain('下次同名 dispatch 调用替换');
+    expect(result).toContain('scripts/');
   });
 
   it('Step 5 requires published version reference or explicit unpublished note', () => {

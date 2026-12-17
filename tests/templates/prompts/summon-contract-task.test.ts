@@ -42,6 +42,15 @@ describe('buildSummonContractTask (Phase 1396 Step K)', () => {
     expect(text).toContain('目标 = 指定 claw 的自有 skills');
   });
 
+  it('teaches dispatch reads through a replaceable versioned export path', () => {
+    const text = buildSummonContractTask('goal');
+
+    expect(text).toContain('访问路径');
+    expect(text).toContain('用 read 读取该路径下的 SKILL.md');
+    expect(text).toContain('以最近一次返回的路径为准');
+    expect(text).toContain('references/、scripts/');
+  });
+
   it('does not present no-verification as a caller choice', () => {
     const text = buildSummonContractTask('goal');
 
