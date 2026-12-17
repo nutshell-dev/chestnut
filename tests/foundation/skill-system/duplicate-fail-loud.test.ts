@@ -4,10 +4,13 @@
  * loadAll() must escalate SkillDuplicateError instead of swallowing it.
  */
 import { describe, it, expect, vi } from 'vitest';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { SkillSystem, SkillDuplicateError, SkillParseError } from '../../../src/foundation/skill-system/registry.js';
 import type { FileSystem, FileEntry } from '../../../src/foundation/fs/types.js';
-import type { AuditLog } from '../../../src/foundation/audit/index.js';
+import { createAuditWriter, type AuditLog } from '../../../src/foundation/audit/index.js';
 import { SKILL_AUDIT_EVENTS } from '../../../src/foundation/skill-system/audit-events.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
+import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
 function mockFs(files: Record<string, string>, dirs: string[]): FileSystem {
   return {
@@ -191,51 +194,45 @@ describe('phase 1267 D.2: SkillDuplicateError fail-loud in loadAll', () => {
 
   // phase 1128 P1-8: fire-and-forget _ensureLoaded() rejection must be observed
   it('sync accessor with failing loadAll (duplicate skill) → no unhandled rejection, error observable via audit + console', async () => {
-    const skillsDir = '/skills';
-    const dir1 = '/skills/first';
-    const dir2 = '/skills/second';
-    const fs = mockFs(
-      {
-        [`${dir1}/SKILL.md`]: '---\nname: collide\n---\n',
-        [`${dir2}/SKILL.md`]: '---\nname: collide\n---\n',
-      },
-      [skillsDir, dir1, dir2],
-    );
-    const audit = mockAudit();
-    const sys = new SkillSystem(fs, skillsDir, audit);
-
-    const unhandledSpy = vi.fn();
-    process.on('unhandledRejection', unhandledSpy);
-    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-
+    const root = await createTrackedTempDir('skill-background-');
     try {
-      // Intentionally not awaiting ensureLoaded: mimic cold-start sync accessor usage.
-      sys.listMeta();
-      // 等 fire-and-forget 后台加载 rejection 落地（异步边界、无事件可等）
-      const BACKGROUND_REJECTION_SETTLE_MS = 10;
-      await new Promise((r) => setTimeout(r, BACKGROUND_REJECTION_SETTLE_MS));
-
-      expect(unhandledSpy).not.toHaveBeenCalled();
-
-      // console.error should receive the background load failure message (and possibly
-      // the maybeWarnUnloaded warning). Filter to the background-load message.
-      const bgLoadErrorCall = consoleSpy.mock.calls.find(
-        (call) => typeof call[0] === 'string' && call[0].includes('background load failed'),
-      );
-      expect(bgLoadErrorCall).toBeDefined();
-      expect(String(bgLoadErrorCall![0])).toContain('Skill duplicate registration rejected');
-
-      const loadFailedCall = audit.calls.find(
-        c => c[0] === SKILL_AUDIT_EVENTS.LOAD_FAILED,
-      );
-      expect(loadFailedCall).toBeDefined();
-      expect(loadFailedCall!.slice(1).join(' ')).toContain('context=background_ensure_loaded');
-
-      // _loaded must remain false so the next accessor call can retry.
-      expect((sys as any)._loaded).toBe(false);
+      const io = createNoFsyncFileSystem(root);
+      for (const dir of ['first', 'second']) {
+        await io.writeAtomic('skills/' + dir + '/SKILL.md', '---\nname: collide\n---\n');
+      }
+      const audit = createAuditWriter(io, 'audit.tsv', null);
+      const sys = new SkillSystem(io, 'skills', audit);
+      const writes = vi.spyOn(audit, 'write');
+      const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+      const unhandled = vi.fn();
+      process.on('unhandledRejection', unhandled);
+      try {
+        expect(sys.listMeta()).toEqual([]);
+        await expect(sys.ensureLoaded()).rejects.toBeInstanceOf(SkillDuplicateError);
+        await nextTurn();
+        const duplicates = () => writes.mock.calls.filter(
+          ([type]) => type === SKILL_AUDIT_EVENTS.DUPLICATE_REJECTED);
+        expect(duplicates()).toHaveLength(1);
+        const background = writes.mock.calls.filter(([type, ...cols]) =>
+          type === SKILL_AUDIT_EVENTS.LOAD_FAILED &&
+          cols.includes('context=background_ensure_loaded'));
+        expect(background).toHaveLength(1);
+        expect(background[0].join(' ')).toContain('collide');
+        expect(errors.mock.calls.some(([message]) =>
+          String(message).includes('background load failed') &&
+          String(message).includes('Skill duplicate registration rejected'))).toBe(true);
+        expect(unhandled).not.toHaveBeenCalled();
+        await expect(sys.ensureLoaded()).rejects.toBeInstanceOf(SkillDuplicateError);
+        expect(duplicates()).toHaveLength(2);
+      } finally {
+        process.off('unhandledRejection', unhandled);
+        errors.mockRestore();
+        writes.mockRestore();
+        const disposal = audit.disposeWithOutcome();
+        expect(disposal.observations.every(o => o.kind === 'completed')).toBe(true);
+      }
     } finally {
-      process.off('unhandledRejection', unhandledSpy);
-      consoleSpy.mockRestore();
+      await cleanupTempDir(root);
     }
   });
 });
