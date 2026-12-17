@@ -27,3 +27,4 @@ export {
 export { createEvolutionSystem } from './system.js';
 
 export { DISPATCH_SKILLS_PATH, DISPATCH_SKILLS_SUBDIR } from './dispatch-skills-paths.js';
+export { createDispatchSkillTool, type DispatchSkillToolDeps } from './tools/dispatch-skill-tool.js';

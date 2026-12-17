@@ -31,7 +31,7 @@ import {
   SummonTool,
 } from '../core/summon-system/index.js';
 import type { SummonContractQuery } from '../core/summon-system/index.js';
-import { createEvolutionSystem } from '../core/evolution-system/index.js';
+import { createDispatchSkillTool, createEvolutionSystem } from '../core/evolution-system/index.js';
 import type { EvolutionSystem, MotionReviewContext } from '../core/evolution-system/index.js';
 import { hasActiveContract, makeContractId } from '../core/contract/index.js';
 
@@ -238,7 +238,7 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   let evolutionSystem: EvolutionSystem | undefined;
   let motionReviewContext: MotionReviewContext | undefined;
   // Phase 1919 Step B：dispatch 技能版本服务（Motion 专属）——正式发布/读取唯一入口，
-  // 供 EvolutionSystem retro 摘要、SummonTool 摘要与 skill tool dispatch scope 共享。
+  // 供 EvolutionSystem retro 摘要、SummonTool 摘要与 EvolutionSystem 包装的 skill 工具共享。
   // 构造不做 I/O；技能池目录本身是版本库根（遗留布局）时，首次读取 loud 失败，
   // 复盘/summon 摘要读取处沿用 best-effort 审计，不降级为 live 目录读取。
   let skillVersions: SkillVersions | undefined;
@@ -370,7 +370,13 @@ export async function createBusinessSystems(input: BusinessSysInput): Promise<Bu
   toolRegistry.register(
     createStatusTool(contractManager, isMotion ? composeStatusMotionGuidance() : undefined),
   );
-  toolRegistry.register(createSkillTool(skillRegistry, isMotion ? { skillVersions } : {}));
+  const skillTool = createSkillTool(skillRegistry);
+  toolRegistry.register(skillTool);
+  if (isMotion && skillVersions) {
+    const wrapped = createDispatchSkillTool(skillTool, { skillVersions, fs: systemFs });
+    if (typeof toolRegistry.replace === 'function') toolRegistry.replace(wrapped);
+    else toolRegistry.register(wrapped); // legacy assembly test doubles
+  }
   toolRegistry.register(memorySearchTool);
   toolRegistry.register(createSendTool(outboxWriter, MOTION_CLAW_ID));
 
