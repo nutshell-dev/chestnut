@@ -154,6 +154,12 @@ function writeSubmittedRow(
 
 describe('EvolutionSystem recovery crash matrix (Phase 1206 Step E)', () => {
   let fixtures: TestFixtures;
+  const dirs = [
+    TASKS_QUEUES_PENDING_DIR,
+    TASKS_QUEUES_RUNNING_DIR,
+    TASKS_QUEUES_DONE_DIR,
+    TASKS_QUEUES_FAILED_DIR,
+  ] as const;
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -197,49 +203,48 @@ describe('EvolutionSystem recovery crash matrix (Phase 1206 Step E)', () => {
     expect(await motionFs.exists(`${TASKS_QUEUES_PENDING_DIR}/${taskId}.json`)).toBe(true);
   });
 
-  it('C: dispatching row + task in each lifecycle dir → recover returns submitted via existing identity', async () => {
-    const dirs = [TASKS_QUEUES_PENDING_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR];
+  it.each(dirs)('C: dispatching row + task in %s → recover returns submitted via existing identity', async (dir) => {
+    fixtures = await setupFixtures();
+    const { contractId, ctx, evolutionSystem, motionFs, motionAudit } = fixtures;
 
-    for (const dir of dirs) {
-      fixtures = await setupFixtures();
-      const { contractId, ctx, evolutionSystem, motionFs, motionAudit } = fixtures;
+    const taskId = makeFullTaskId('00000000-0000-0000-0000-000000000002');
+    const createdAt = new Date().toISOString();
+    await writeDispatchingRow(motionFs, contractId, taskId, createdAt);
 
-      const taskId = makeFullTaskId('00000000-0000-0000-0000-000000000002');
-      const createdAt = new Date().toISOString();
-      await writeDispatchingRow(motionFs, contractId, taskId, createdAt);
+    // Build the exact payload that submitDispatching will produce.
+    const payload = await buildRetroSubagentPayload({
+      targetClaw: 'claw-a',
+      contractId,
+      contractYaml: `contract_id: ${contractId}\nintent: test`,
+      motionFs,
+      audit: motionAudit as any,
+      skillVersions: mockSkillVersions as any,
+      prepareSubagentInput: prepareRetroInputForTest,
+    });
 
-      // Build the exact payload that submitDispatching will produce.
-      const payload = await buildRetroSubagentPayload({
-        targetClaw: 'claw-a',
-        contractId,
-        contractYaml: `contract_id: ${contractId}\nintent: test`,
-        motionFs,
-        audit: motionAudit as any,
-        skillVersions: mockSkillVersions as any,
-        prepareSubagentInput: prepareRetroInputForTest,
-      });
+    const taskFile = {
+      ...payload,
+      id: taskId,
+      shortId: taskId.slice(0, 8),
+      createdAt,
+    };
+    await motionFs.ensureDir(dir);
+    await motionFs.writeAtomic(`${dir}/${taskId}.json`, JSON.stringify(taskFile, null, 2));
 
-      const taskFile = {
-        ...payload,
-        id: taskId,
-        shortId: taskId.slice(0, 8),
-        createdAt,
-      };
-      await motionFs.ensureDir(dir);
-      await motionFs.writeAtomic(`${dir}/${taskId}.json`, JSON.stringify(taskFile, null, 2));
-
-      const beforeStat = statSync(path.join(motionDirFor(fixtures), `${dir}/${taskId}.json`));
-
-      const result = await evolutionSystem.recoverRetrospectives(ctx);
-
-      expect(result.recovered).toBe(1);
-      expect(result.failed).toBe(0);
-      expect(await motionFs.exists(`${SUBMITTED_DIR}/${contractId}.json`)).toBe(true);
-      expect(await motionFs.exists(`${DISPATCHING_DIR}/${contractId}.json`)).toBe(false);
-
-      const afterStat = statSync(path.join(motionDirFor(fixtures), `${dir}/${taskId}.json`));
-      expect(afterStat.mtimeMs).toBe(beforeStat.mtimeMs);
-    }
+    const taskPath = path.join(motionDirFor(fixtures), dir, taskId + '.json');
+    const past = new Date('2001-01-01T00:00:00Z');
+    await fs.utimes(taskPath, past, past);
+    const beforeStat = statSync(taskPath);
+    expect(beforeStat.mtimeMs).toBe(past.getTime());
+    const bytes = await fs.readFile(taskPath);
+    expect(JSON.parse(bytes.toString('utf8')).id).toBe(taskId);
+    const result = await evolutionSystem.recoverRetrospectives(ctx);
+    expect(result.recovered).toBe(1);
+    expect(result.failed).toBe(0);
+    expect(await motionFs.exists(SUBMITTED_DIR + '/' + contractId + '.json')).toBe(true);
+    expect(await motionFs.exists(DISPATCHING_DIR + '/' + contractId + '.json')).toBe(false);
+    expect(await fs.readFile(taskPath)).toEqual(bytes);
+    expect(statSync(taskPath).mtimeMs).toBe(beforeStat.mtimeMs);
   });
 
   it('D: submitted row exists → recoverRetrospectives does not schedule again', async () => {
