@@ -10,21 +10,8 @@ import {
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import { waitFor } from '../../helpers/wait-for.js';
 
-/**
- * Follow-mode append delay (50ms): 等 follow() iter 进入 wait 后再 append.
- * Derivation: > microtask flush / < FOLLOW_CLOSE_DEADLINE_MS / 让 follow loop 实际跑过一轮.
- */
-const FOLLOW_APPEND_DELAY_MS = 50;
-
-/**
- * follow 测试的关闭死线（safety deadline，不是同步点）。
- *
- * derivation（phase 1965 Step E）：append 由 50ms timer 调度；全量并发下真实 timer
- * 可能被显著延迟。400ms 与 50ms 的余量在高负载下不足（N=1 观测：close 先于
- * append）。5000ms 是负载容忍 safety bound；循环命中 1 条记录即 close+break，
- * happy path 不变。
- */
-const FOLLOW_CLOSE_DEADLINE_MS = 5_000;
+/** Virtual fake-timer advance covering one 5×20ms follow poll cycle in reader.ts. */
+const FOLLOW_POLL_CYCLE_MS = 100;
 
 function makeFs(entries: Record<string, string | { size: number; isDirectory?: boolean }>): FileSystem {
   const store: Record<string, string> = {};
@@ -420,26 +407,28 @@ describe('AuditReader', () => {
 
   describe('follow', () => {
     it('yields new appends after EOF', async () => {
-      const { fs, append } = makeMutableFs({
-        '/test/audit.tsv': '2024-01-01T00:00:00Z\tseq=1\ta\n',
-      });
-      const reader = createAuditReader(fs, '/test/audit.tsv');
-
-      const iter = reader.follow();
-      // Append after a short delay
-      setTimeout(() => {
-        append('/test/audit.tsv', '2024-01-01T00:00:01Z\tseq=2\tb\n');
-      }, FOLLOW_APPEND_DELAY_MS);
-
-      const recs: unknown[] = [];
-      const timeout = setTimeout(() => { reader.close(); }, FOLLOW_CLOSE_DEADLINE_MS);
-      for await (const rec of iter) {
-        recs.push(rec);
-        if (recs.length >= 1) { reader.close(); break; }
+      vi.useFakeTimers();
+      try {
+        const { fs, append } = makeMutableFs({
+          '/test/audit.tsv': '2024-01-01T00:00:00Z\tseq=1\ta\n',
+        });
+        const reader = createAuditReader(fs, '/test/audit.tsv');
+        const iter = reader.follow();
+        try {
+          // Starting next() synchronously captures initial EOF size and suspends on the first sleep(20).
+          const nextRecord = iter.next();
+          append('/test/audit.tsv', '2024-01-01T00:00:01Z\tseq=2\tb\n');
+          await vi.advanceTimersByTimeAsync(FOLLOW_POLL_CYCLE_MS);
+          const result = await nextRecord;
+          expect(result.done).toBe(false);
+          expect((result.value as { type: string }).type).toBe('b');
+        } finally {
+          reader.close();
+          await iter.return?.();
+        }
+      } finally {
+        vi.useRealTimers();
       }
-      clearTimeout(timeout);
-      expect(recs).toHaveLength(1);
-      expect((recs[0] as any).type).toBe('b');
     });
 
     it('close() stops follow', async () => {
@@ -453,29 +442,29 @@ describe('AuditReader', () => {
     });
 
     it('phase 1831: follow 追加完整编码行经生产 reader 解码为原字段值', async () => {
-      const { fs, append } = makeMutableFs({
-        '/test/audit.tsv': '2024-01-01T00:00:00Z\tseq=1\ta\n',
-      });
-      const reader = createAuditReader(fs, '/test/audit.tsv');
-      const iter = reader.follow();
-      const recs: unknown[] = [];
-      const deadline = setTimeout(() => { reader.close(); }, FOLLOW_CLOSE_DEADLINE_MS);
+      vi.useFakeTimers();
       try {
-        // 追加完整编码行（磁盘字面：msg=k=a[\][\][t]b，期望解码 k=a[\][t]b 字面反斜杠+t）
-        setTimeout(() => {
+        const { fs, append } = makeMutableFs({
+          '/test/audit.tsv': '2024-01-01T00:00:00Z\tseq=1\ta\n',
+        });
+        const reader = createAuditReader(fs, '/test/audit.tsv');
+        const iter = reader.follow();
+        try {
+          const nextRecord = iter.next();
+          // 追加完整编码行（磁盘字面：msg=k=a[\][\][t]b，期望解码 k=a[\][t]b 字面反斜杠+t）
           append('/test/audit.tsv', '2024-01-01T00:00:01Z\tseq=2\tevt_follow\tmsg=k=a\\\\tb\n');
-        }, FOLLOW_APPEND_DELAY_MS);
-        for await (const rec of iter) {
-          recs.push(rec);
-          if (recs.length >= 1) { reader.close(); break; }
+          await vi.advanceTimersByTimeAsync(FOLLOW_POLL_CYCLE_MS);
+          const result = await nextRecord;
+          expect(result.done).toBe(false);
+          expect((result.value as { type: string }).type).toBe('evt_follow');
+          expect((result.value as { cols: readonly string[] }).cols).toEqual(['msg=k=a\\tb']);
+        } finally {
+          reader.close();
+          await iter.return?.();
         }
       } finally {
-        clearTimeout(deadline);
-        reader.close();
+        vi.useRealTimers();
       }
-      expect(recs).toHaveLength(1);
-      expect((recs[0] as any).type).toBe('evt_follow');
-      expect((recs[0] as any).cols).toEqual(['msg=k=a\\tb']);
     });
   });
 

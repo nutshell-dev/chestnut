@@ -86,12 +86,6 @@ describe('stop-flush-barrier', () => {
    * ATS and Contract stop requests are independent and immediate.
    */
 
-  /**
-   * Mock active operation settle delay (50ms): give runtime.stop a window where
-   * it must wait for the active operation before llm.close.
-   */
-  const MOCK_OPERATION_SETTLE_MS = 50;
-
   describe('runtime.stop active operation barrier (Phase 1218 Step A)', () => {
     let operationResolved: boolean;
     let llmCloseCalled: boolean;
@@ -164,16 +158,26 @@ describe('stop-flush-barrier', () => {
       const llmClose = vi.spyOn(runtime.testGetLLM(), 'close');
 
       // Simulate an active operation still in flight when stop() is called.
-      runtime.testSetActiveDialogOperation(new Promise<void>((resolve) => {
-        setTimeout(() => { operationResolved = true; resolve(); }, MOCK_OPERATION_SETTLE_MS);
-      }));
+      let resolveActiveOp!: () => void;
+      const activeOp = new Promise<void>(resolve => { resolveActiveOp = resolve; });
+      runtime.testSetActiveDialogOperation(activeOp);
 
-      await runtime.stop();
+      const stopPromise = runtime.stop();
+      try {
+        // Drain microtasks so immediate ATS/Contract shutdown requests complete while activeOp stays pending.
+        for (let i = 0; i < 5; i++) await Promise.resolve();
+        expect(taskSystemShutdown).toHaveBeenCalledTimes(1);
+        expect(contractClose).toHaveBeenCalledTimes(1);
+        expect(llmClose).not.toHaveBeenCalled();
+      } finally {
+        operationResolved = true;
+        resolveActiveOp();
+      }
+
+      await stopPromise;
 
       expect(operationResolved).toBe(true);
-      expect(taskSystemShutdown).toHaveBeenCalled();
-      expect(contractClose).toHaveBeenCalled();
-      expect(llmClose).toHaveBeenCalled();
+      expect(llmClose).toHaveBeenCalledTimes(1);
       // Stop requests are immediate and independent; only final LLM release waits for dialog settle.
       expect(taskSystemShutdown.mock.invocationCallOrder[0]).toBeLessThan(contractClose.mock.invocationCallOrder[0]);
       expect(contractClose.mock.invocationCallOrder[0]).toBeLessThan(llmClose.mock.invocationCallOrder[0]);

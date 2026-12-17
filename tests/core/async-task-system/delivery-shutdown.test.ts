@@ -29,10 +29,9 @@ import {
   type DeliveryDriver,
 } from '../../../src/core/async-task-system/delivery-driver.js';
 
-/** Bounded probe for a still-active in-flight send at shutdown. */
-const SHUTDOWN_ACTIVE_PROBE_MS = 20;
-/** Bounded probe for a persisted retry becoming due in a fresh driver. */
-const SHUTDOWN_RETRY_DUE_PROBE_MS = 600;
+const IMMEDIATE_SHUTDOWN_OBSERVATION_MS = 0;
+const RETRY_BACKOFF_WINDOW_MS = 500;
+const RETRY_DUE_ADVANCE_MS = 600;
 import {
   deliveryPacketSha256,
   readDeliverySubmission,
@@ -100,6 +99,8 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
     heldWork?: { begin(ref: string): () => void };
     retryPendingCompletions?: () => Promise<void>;
     audit?: AuditLog;
+    now?: () => number;
+    monotonicNow?: () => number;
   } = {}): DeliveryDriver {
     return createDeliveryDriver({
       fs: nodeFs,
@@ -107,6 +108,8 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
       writeInboxAsync: opts.send ?? vi.fn(async () => undefined),
       heldWork: opts.heldWork,
       retryPendingCompletions: opts.retryPendingCompletions,
+      now: opts.now,
+      monotonicNow: opts.monotonicNow,
     });
   }
 
@@ -154,23 +157,29 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
   it('does not report a never-settling send as stopped', async () => {
     const packet = makePacket(1);
     await publish(packet);
-    const send = vi.fn(() => new Promise<void>(() => { /* never settles */ }));
+    let resolveSend!: () => void;
+    const send = vi.fn(() => new Promise<void>(resolve => { resolveSend = resolve; }));
     const driver = makeDriver({ send });
     await driver.initialize();
-    await settle();
+    await waitFor(() => send.mock.calls.length === 1);
     driver.requestStop();
-    await settle();
 
-    const winner = await Promise.race([
-      driver.whenIdle().then(() => 'idle' as const),
-      new Promise<'timeout'>(resolve => setTimeout(() => resolve('timeout'), SHUTDOWN_ACTIVE_PROBE_MS)),
-    ]);
-    expect(winner).toBe('timeout');
-    expect(driver.observe().active).toBe(1);
-    expect(driver.observe().stopped).toBe(true);
+    let idle = false;
+    const idleP = driver.whenIdle().then(() => { idle = true; });
+    try {
+      await settle();
+      expect(idle).toBe(false);
+      expect(driver.observe().active).toBe(1);
+      expect(driver.observe().stopped).toBe(true);
+    } finally {
+      resolveSend();
+      await idleP;
+    }
   });
 
   it('treats a pure backoff packet as a durable recovery reference across stop/restart', async () => {
+    let nowMs = Date.parse('2026-12-02T00:00:02.000Z');
+    const clock = () => nowMs;
     const packet = makePacket(1);
     await publish(packet);
     await writeDeliveryBegin(nodeFs, {
@@ -186,13 +195,13 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
       packetId: packet.packetId,
       attemptId: uuidFor(5001),
       endedAt: '2026-12-02T00:00:01.000Z',
-      nextAt: new Date(Date.now() + 500).toISOString(),
+      nextAt: new Date(nowMs + RETRY_BACKOFF_WINDOW_MS).toISOString(),
       result: 'failed',
       error: { message: 'prior transport failure' },
     });
 
     const firstSend = vi.fn(async () => undefined);
-    const first = makeDriver({ send: firstSend });
+    const first = makeDriver({ send: firstSend, now: clock, monotonicNow: clock });
     await first.initialize();
     await settle();
     first.requestStop();
@@ -200,9 +209,9 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
 
     // The persisted nextAttemptAt is the recovery reference; once due, a fresh
     // driver must retry the same packet without any in-memory state.
-    await new Promise(resolve => setTimeout(resolve, SHUTDOWN_RETRY_DUE_PROBE_MS));
+    nowMs += RETRY_DUE_ADVANCE_MS;
     const secondSend = vi.fn(async () => undefined);
-    const second = makeDriver({ send: secondSend });
+    const second = makeDriver({ send: secondSend, now: clock, monotonicNow: clock });
     await second.initialize();
     await second.whenIdle();
     await settle();
@@ -311,7 +320,7 @@ describe('Phase 2296 Step E: system delivery-driver lifecycle', () => {
     await waitFor(() => send.mock.calls.length === 1);
     const handle = system.requestShutdown();
     try {
-      expect((await system.shutdown(SHUTDOWN_ACTIVE_PROBE_MS)).kind).toBe('timed_out');
+      expect((await system.shutdown(IMMEDIATE_SHUTDOWN_OBSERVATION_MS)).kind).toBe('timed_out');
       expect(handle.snapshot().pending).toContain(`delivery:${packet.packetId}`);
     } finally { release(); }
     expect((await handle.completion).work).toBe('quiesced');
