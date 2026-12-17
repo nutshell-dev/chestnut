@@ -75,7 +75,7 @@ ${skillsSummary}
   \`chestnut skill install <目录>\` 安装；这会同时装入 Motion 自有技能与 dispatch 池。
   同名技能已存在时安装会失败，须先让 Motion 侧删除旧技能或改名。
 
-不要直接写 dispatch-skills/ 目录——其中的 `<skill>/<version>/` 是已发布版本的导出视图，直接写入不会成为正式版本，且会被下次同名 dispatch 调用替换。
+不要直接写 dispatch-skills/ 目录——其中的 <skill>/<version>/ 是已发布版本的导出视图，直接写入不会成为正式版本，且会被下次同名 dispatch 调用替换。
 
 **更新已有技能的编辑工作流**（对每个要更新的 skill 分别进行；多个 skill 必须各自
 begin/submit，不得借单技能事务提交跨技能改动）：
