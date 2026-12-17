@@ -142,23 +142,28 @@ describe('Runtime Init', () => {
         llmConfig: createMockLLMConfig(),
         dependencies: deps,
       }));
-      const auditTs: number[] = [];
-      vi.spyOn(deps.taskSystem, 'initialize').mockRejectedValue(new Error('injected'));
-      vi.spyOn(deps.auditWriter, 'write').mockImplementation((type: string) => {
-        if (type === 'task_system_init_failed') auditTs.push(Date.now());
-        return { kind: 'durable' as const };
+      const injected = new Error('injected');
+      const order: string[] = [];
+      const write = deps.auditWriter.write.bind(deps.auditWriter);
+      const init = vi.spyOn(deps.taskSystem, 'initialize').mockRejectedValue(injected);
+      const observed = vi.spyOn(deps.auditWriter, 'write').mockImplementation((event, ...args) => {
+        const result = write(event, ...args);
+        if (event === 'task_system_init_failed') order.push('audit');
+        return result;
       });
-
-      let throwTs = 0;
       try {
-        await runtime.initialize();
-      } catch {
-        throwTs = Date.now();
+        const rejection = await runtime.initialize().then(
+          () => { throw new Error('unexpected initialization success'); },
+          (error: unknown) => { order.push('rejected'); return error; },
+        );
+        expect(init).toHaveBeenCalledTimes(1);
+        expect(rejection).toBeInstanceOf(Error);
+        expect((rejection as Error).cause).toBe(injected);
+        expect(order).toEqual(['audit', 'rejected']);
+      } finally {
+        observed.mockRestore();
+        init.mockRestore();
       }
-
-      expect(auditTs.length).toBe(1);
-      expect(throwTs).toBeGreaterThan(0);
-      expect(auditTs[0]).toBeLessThanOrEqual(throwTs);
     });
   });
 
