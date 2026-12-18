@@ -949,6 +949,15 @@ describe('config repair session process lifecycle', () => {
       });
       expect(result.execution.kind).toBe('gone');
       expect(result.ready?.pid).toBe(result.ready?.processGroupId);
+      expect(result.readyRaw).toMatchObject({ terminal: [true, true, true] });
+      expect(result.status).toBe(0);
+      expect(result.wrapper.close.kind).toBe('closed');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      if (!result.ready) throw new Error('missing worker identity');
+      expect(result.ready.pid).toBeGreaterThan(1);
+      const wrapper = result.wrapper.capture;
+      if (!wrapper || !('target' in wrapper)) throw new Error('missing wrapper target');
+      expect(wrapper.target.leaderPid).not.toBe(result.ready.pid);
       expect(fs.existsSync(result.exitedPath)).toBe(true);
     });
     expect(fs.existsSync(workspace.root)).toBe(false);
@@ -1344,6 +1353,7 @@ describe('config repair session process lifecycle', () => {
       }).catch(error => error);
       expect(failure).toBeInstanceOf(ConfigRepairSessionError);
       expect(failure.result.execution.kind).toBe('gone');
+      expect(failure.result.wrapper.observation?.kind).toBe('gone');
       expect(failure.result.status).toBe(0);
       expect(failure.result.stdout).toContain('noise while processing first answer');
       const input = JSON.parse(

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { pathToFileURL, fileURLToPath } from 'node:url';
+import { isatty } from 'node:tty';
 
 const selfPath = fileURLToPath(import.meta.url);
 const [first, ...rest] = process.argv.slice(2);
@@ -59,7 +60,12 @@ function finite(readyPath, exitedPath, mode, lifetimeArg) {
   if (mode === 'no-ready' || mode.startsWith('bad-ready-')) {
     publishInvalidReady(readyPath, exitedPath, mode);
   } else {
-    publish(readyPath, exitedPath, mode, mode === 'orphan' ? { groupChildPid: process.pid } : {});
+    const extra = mode === 'orphan'
+      ? { groupChildPid: process.pid }
+      : mode === 'finite'
+        ? { terminal: [0, 1, 2].map(fd => isatty(fd)) }
+        : {};
+    publish(readyPath, exitedPath, mode, extra);
   }
   const finish = signal => {
     if (mode === 'final-output') {

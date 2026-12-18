@@ -274,9 +274,14 @@ export function spawnConfigRepairPty(
   command: string[], env: NodeJS.ProcessEnv, cwd: string,
 ): ChildProcessWithoutNullStreams {
   const options = { cwd, env, stdio: 'pipe' as const, detached: true };
-  return process.platform === 'darwin'
-    ? spawn('script', ['-q', '/dev/null', ...command], options)
-    : spawn('script', ['-qec', command.map(shellQuote).join(' '), '/dev/null'], options);
+  if (process.platform === 'darwin') {
+    return spawn('/bin/bash', [
+      '--noprofile', '--norc', '-p', '-c',
+      'exec /usr/bin/script -q /dev/null "$@" < <(exec /bin/cat)',
+      'config-repair', ...command,
+    ], options);
+  }
+  return spawn('script', ['-qec', command.map(shellQuote).join(' '), '/dev/null'], options);
 }
 
 type CaptureAction = 'continue' | 'observe_only' | 'finish_unconfirmed';
