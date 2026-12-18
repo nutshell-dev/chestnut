@@ -554,6 +554,23 @@ async function checkControlledSession(
   discardControlledWorkspace(workspace);
 }
 
+async function checkFinishedSession(
+  workspace: ConfigRepairWorkspace,
+  run: (remember: RecordSession) => Promise<void>,
+  afterCase: readonly SessionAction[] = [],
+  scenario: 'session' | 'startup' = 'session',
+): Promise<void> {
+  let captured: ConfigRepairSessionResult | undefined;
+  await finishSessionChecks(
+    () => finishConfigRepairCase(workspace, () => run(value => { captured = value; })),
+    [...afterCase, async () => {
+      if (scenario === 'startup' && captured?.execution.kind === 'not_started') return;
+      await reapControlledSession(workspace, captured);
+    }],
+  );
+  discardControlledWorkspace(workspace);
+}
+
 async function waitForExitFile(filePath: string): Promise<void> {
   const deadline = Date.now() + EXIT_WAIT_TIMEOUT_MS;
   while (!fs.existsSync(filePath)) {
@@ -752,8 +769,6 @@ async function runPendingAnswerSession(options: {
   };
   let child: ReturnType<typeof spawn> | undefined;
   let writes = 0;
-  let result: ConfigRepairSessionResult | undefined;
-  let caseFinished = false;
   let summary: {
     result: ConfigRepairSessionResult;
     writes: number;
@@ -767,89 +782,82 @@ async function runPendingAnswerSession(options: {
     watchdog = undefined;
     recordWatchdog({ action: 'cancelled', reason });
   };
-  try {
-    await finishConfigRepairCase(workspace, async () => {
-      const watchdogCause = new Error('controlled prompt did not register an answer before the guard deadline');
-      watchdog = setTimeout(() => {
-        recordWatchdog({ action: 'delivered', reason: 'deadline' });
-        controller.abort(watchdogCause);
-      }, options.watchdogTimeoutMs ?? CONTROLLED_INPUT_GUARD_TIMEOUT_MS);
-      recordWatchdog({ action: 'registered', reason: 'create' });
-      const failure = await (async () => {
-        try {
-          return await runConfigRepairSession(workspace, [], [
-            { prompt: /PROMPT>/, value: 'must-not-be-written' },
-          ], controller.signal, false, {
-            mode: 'controlled-input', lifetimeMs: 30_000,
-            spawnPty: (command, env, cwd) => {
-              if (options.scenario === 'startup') throw startupFault;
-              child = spawn(command[0], command.slice(1), {
-                cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-              });
-              const originalWrite = child.stdin.write;
-              child.stdin.write = ((...args: any[]) => {
-                writes += 1;
-                return originalWrite.apply(child!.stdin, args);
-              }) as typeof child.stdin.write;
-              child.on('message', (message: { type?: string; message?: string }) => {
-                if (message?.type === 'controlled-input-error') {
-                  controller.abort(new Error(`controlled IPC forwarding failed: ${message.message}`));
-                }
-              });
-              return child;
-            },
-            onReady: () => {
-              if (!child?.send) throw new Error('controlled-input wrapper has no IPC channel');
-              child.send({ type: 'prompt', value: 'PROMPT>' }, error => {
-                if (error) controller.abort(error);
-              });
-            },
-            scheduleSessionTimer: (kind, callback, delayMs) => {
-              const cancel = timers.schedule(kind, callback, delayMs);
-              if (kind === 'answer') {
-                cancelWatchdog('answer');
-                controller.abort(primary);
-              }
-              return cancel;
-            },
-          }).catch(error => error);
-        } finally {
-          cancelWatchdog('finally');
+  await checkFinishedSession(workspace, async remember => {
+    const watchdogCause = new Error('controlled prompt did not register an answer before the guard deadline');
+    watchdog = setTimeout(() => {
+      recordWatchdog({ action: 'delivered', reason: 'deadline' });
+      controller.abort(watchdogCause);
+    }, options.watchdogTimeoutMs ?? CONTROLLED_INPUT_GUARD_TIMEOUT_MS);
+    const start = () => runConfigRepairSession(workspace, [], [
+      { prompt: /PROMPT>/, value: 'must-not-be-written' },
+    ], controller.signal, false, {
+      mode: 'controlled-input', lifetimeMs: 30_000,
+      spawnPty: (command, env, cwd) => {
+        if (options.scenario === 'startup') throw startupFault;
+        child = spawn(command[0], command.slice(1), {
+          cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+        });
+        const originalWrite = child.stdin.write;
+        child.stdin.write = ((...args: any[]) => {
+          writes += 1;
+          return originalWrite.apply(child!.stdin, args);
+        }) as typeof child.stdin.write;
+        child.on('message', (message: { type?: string; message?: string }) => {
+          if (message?.type === 'controlled-input-error') {
+            controller.abort(new Error(`controlled IPC forwarding failed: ${message.message}`));
+          }
+        });
+        return child;
+      },
+      onReady: () => {
+        if (!child?.send) throw new Error('controlled-input wrapper has no IPC channel');
+        child.send({ type: 'prompt', value: 'PROMPT>' }, error => {
+          if (error) controller.abort(error);
+        });
+      },
+      scheduleSessionTimer: (kind, callback, delayMs) => {
+        const cancel = timers.schedule(kind, callback, delayMs);
+        if (kind === 'answer') {
+          cancelWatchdog('answer');
+          controller.abort(primary);
         }
-      })();
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
-      if (options.scenario === 'startup') {
-        expect(failure.cause).toBe(startupFault);
-        expect(result.execution.kind).toBe('not_started');
-        expect(timers.registrations('answer')).toBe(0);
-      } else {
-        expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
-        expect(result.stdout).toContain('PROMPT>');
-        expect(timers.registrations('answer')).toBe(1);
-        expect(timers.entry('answer')).toMatchObject({ cancelled: true, fired: 0 });
-        expect(timers.fire('answer')).toBe(false);
-        expect(JSON.parse(fs.readFileSync(
-          path.join(workspace.root, 'input-observed.json'), 'utf8',
-        ))).toEqual([]);
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-      }
-      expect(writes).toBe(0);
-      if (options.observationDelayMs) {
-        await new Promise<void>(resolve => setTimeout(resolve, options.observationDelayMs));
-      }
-      expect(watchdogEvents.filter(event => event.action === 'registered')).toHaveLength(1);
-      expect(watchdogEvents.filter(event => event.action === 'cancelled')).toHaveLength(1);
-      expect(watchdogEvents.filter(event => event.action === 'delivered')).toHaveLength(0);
-      expect(watchdog).toBeUndefined();
-      summary = { result, writes, watchdogEvents: [...watchdogEvents], watchdogActive: watchdog !== undefined };
+        return cancel;
+      },
     });
-    caseFinished = true;
-  } finally {
-    if (options.scenario === 'answer') await reapControlledSession(workspace, result);
-    if (caseFinished) discardControlledWorkspace(workspace);
-  }
+    let observed: ConfigRepairSessionError | undefined;
+    await finishSessionChecks(async () => {
+      recordWatchdog({ action: 'registered', reason: 'create' });
+      observed = await expectRejectedSession(start, remember);
+    }, [() => cancelWatchdog('finally')]);
+    if (!observed) throw new Error('Missing controlled watchdog outcome');
+    const failure = observed;
+    const result = failure.result;
+    if (options.scenario === 'startup') {
+      expect(failure.cause).toBe(startupFault);
+      expect(result.execution.kind).toBe('not_started');
+      expect(timers.registrations('answer')).toBe(0);
+    } else {
+      expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
+      expect(result.stdout).toContain('PROMPT>');
+      expect(timers.registrations('answer')).toBe(1);
+      expect(timers.entry('answer')).toMatchObject({ cancelled: true, fired: 0 });
+      expect(timers.fire('answer')).toBe(false);
+      expect(JSON.parse(fs.readFileSync(
+        path.join(workspace.root, 'input-observed.json'), 'utf8',
+      ))).toEqual([]);
+      expect(result.execution.kind).toBe('gone');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+    }
+    expect(writes).toBe(0);
+    if (options.observationDelayMs) {
+      await new Promise<void>(resolve => setTimeout(resolve, options.observationDelayMs));
+    }
+    expect(watchdogEvents.filter(event => event.action === 'registered')).toHaveLength(1);
+    expect(watchdogEvents.filter(event => event.action === 'cancelled')).toHaveLength(1);
+    expect(watchdogEvents.filter(event => event.action === 'delivered')).toHaveLength(0);
+    expect(watchdog).toBeUndefined();
+    summary = { result, writes, watchdogEvents: [...watchdogEvents], watchdogActive: watchdog !== undefined };
+  }, [], options.scenario);
   return summary!;
 }
 
@@ -2214,76 +2222,67 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   it('2250 C13 real closed pipe preserves the system write and stream errors', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    let caseFinished = false;
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        let child: ReturnType<typeof spawn> | undefined;
-        let writes = 0;
-        let writeCallbackError: Error | null | undefined;
-        const failure = await runConfigRepairSession(workspace, [], [
-          { prompt: /PROMPT>/, value: 'must-not-arrive' },
-        ], new AbortController().signal, false, {
-          mode: 'closed-stdin', lifetimeMs: 30_000,
-          spawnPty: (command, env, cwd) => {
-            child = spawn(command[0], command.slice(1), {
-              cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
-            });
-            const originalWrite = child.stdin.write;
-            child.stdin.write = ((...args: any[]) => {
-              writes += 1;
-              const callbackIndex = args.findIndex(arg => typeof arg === 'function');
-              if (callbackIndex >= 0) {
-                const originalCallback = args[callbackIndex] as (error?: Error | null) => void;
-                args[callbackIndex] = (error?: Error | null) => {
-                  writeCallbackError = error;
-                  originalCallback(error);
-                };
-              }
-              return originalWrite.apply(child!.stdin, args);
-            }) as typeof child.stdin.write;
-            return child;
-          },
-          onReady: () => {
-            if (!child?.send) throw new Error('closed-stdin wrapper has no IPC channel');
-            child.send({ type: 'close-input' });
-          },
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        expect(writes).toBeGreaterThan(0);
-        expect(writeCallbackError).toBeInstanceOf(Error);
-        result = (failure as ConfigRepairSessionError).result;
-        const systemError = writeCallbackError as NodeJS.ErrnoException;
-        expect(['EPIPE', 'ECONNRESET', 'ERR_STREAM_DESTROYED']).toContain(systemError.code);
-        expect(result.firstStop).toEqual({
-          reason: 'PTY stdin write callback failed', cause: writeCallbackError,
-        });
-        expect(result.errors).toContainEqual({
-          operation: 'stdin.write_callback', error: writeCallbackError,
-        });
-        const streamErrors = result.errors.filter(entry => entry.operation === 'stdin.error');
-        expect(streamErrors.length).toBeGreaterThan(0);
-        expect(streamErrors.every(entry =>
-          (entry.error as NodeJS.ErrnoException).code === systemError.code)).toBe(true);
-        expect(failure.message).toContain('answer 0/1');
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-        for (const role of ['wrapper', 'worker']) {
-          expect(JSON.parse(fs.readFileSync(
-            path.join(workspace.root, `${role}-input-closed.json`), 'utf8',
-          ))).toEqual({ replacement: 0, characterDevice: true });
-        }
-        expect(fs.existsSync(path.join(workspace.root, 'input-observed.json'))).toBe(false);
-        const evidence = fs.readFileSync(result.evidencePath, 'utf8');
-        expect(evidence).toContain('stdin.write_callback');
-        expect(evidence).toContain('stdin.error');
-        expect(evidence).toContain(systemError.code!);
+    await checkFinishedSession(workspace, async remember => {
+      let child: ReturnType<typeof spawn> | undefined;
+      let writes = 0;
+      let writeCallbackError: Error | null | undefined;
+      const failure = await expectRejectedSession(() => runConfigRepairSession(workspace, [], [
+        { prompt: /PROMPT>/, value: 'must-not-arrive' },
+      ], new AbortController().signal, false, {
+        mode: 'closed-stdin', lifetimeMs: 30_000,
+        spawnPty: (command, env, cwd) => {
+          child = spawn(command[0], command.slice(1), {
+            cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+          });
+          const originalWrite = child.stdin.write;
+          child.stdin.write = ((...args: any[]) => {
+            writes += 1;
+            const callbackIndex = args.findIndex(arg => typeof arg === 'function');
+            if (callbackIndex >= 0) {
+              const originalCallback = args[callbackIndex] as (error?: Error | null) => void;
+              args[callbackIndex] = (error?: Error | null) => {
+                writeCallbackError = error;
+                originalCallback(error);
+              };
+            }
+            return originalWrite.apply(child!.stdin, args);
+          }) as typeof child.stdin.write;
+          return child;
+        },
+        onReady: () => {
+          if (!child?.send) throw new Error('closed-stdin wrapper has no IPC channel');
+          child.send({ type: 'close-input' });
+        },
+      }), remember);
+      const result = failure.result;
+      expect(writes).toBeGreaterThan(0);
+      expect(writeCallbackError).toBeInstanceOf(Error);
+      const systemError = writeCallbackError as NodeJS.ErrnoException;
+      expect(['EPIPE', 'ECONNRESET', 'ERR_STREAM_DESTROYED']).toContain(systemError.code);
+      expect(result.firstStop).toEqual({
+        reason: 'PTY stdin write callback failed', cause: writeCallbackError,
       });
-      caseFinished = true;
-    } finally {
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+      expect(result.errors).toContainEqual({
+        operation: 'stdin.write_callback', error: writeCallbackError,
+      });
+      const streamErrors = result.errors.filter(entry => entry.operation === 'stdin.error');
+      expect(streamErrors.length).toBeGreaterThan(0);
+      expect(streamErrors.every(entry =>
+        (entry.error as NodeJS.ErrnoException).code === systemError.code)).toBe(true);
+      expect(failure.message).toContain('answer 0/1');
+      expect(result.execution.kind).toBe('gone');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      for (const role of ['wrapper', 'worker']) {
+        expect(JSON.parse(fs.readFileSync(
+          path.join(workspace.root, `${role}-input-closed.json`), 'utf8',
+        ))).toEqual({ replacement: 0, characterDevice: true });
+      }
+      expect(fs.existsSync(path.join(workspace.root, 'input-observed.json'))).toBe(false);
+      const evidence = fs.readFileSync(result.evidencePath, 'utf8');
+      expect(evidence).toContain('stdin.write_callback');
+      expect(evidence).toContain('stdin.error');
+      expect(evidence).toContain(systemError.code!);
+    });
   });
 
   it('C13 matches a prompt split across stdout chunks and writes exactly one answer', async () => {
@@ -2314,16 +2313,14 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   async function verifyOrderedStop(order: 'abort-first' | 'timeout-first'): Promise<void> {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    let caseFinished = false;
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        const controller = new AbortController();
-        const primary = new Error(`controlled ${order} abort`);
-        const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
-        let workerTerminations = 0;
-        let wrapperTerminations = 0;
-        const failure = await runConfigRepairSession(workspace, [], [], controller.signal, false, {
+    await checkFinishedSession(workspace, async remember => {
+      const controller = new AbortController();
+      const primary = new Error(`controlled ${order} abort`);
+      const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
+      let workerTerminations = 0;
+      let wrapperTerminations = 0;
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], controller.signal, false, {
           mode: 'finite', lifetimeMs: 30_000,
           scheduleSessionTimer: timers.schedule,
           onReady: () => {
@@ -2343,26 +2340,21 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
             wrapperTerminations += 1;
             return terminateExecutionTarget(...args);
           },
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
-        const expectedFirst = order === 'abort-first' ? 'session cancelled by caller' : 'interactive session timed out';
-        const expectedLater = order === 'abort-first' ? 'interactive session timed out' : 'session cancelled by caller';
-        expect(result.firstStop?.reason).toBe(expectedFirst);
-        expect(result.laterStops.some(stop => stop.reason === expectedLater)).toBe(true);
-        if (order === 'abort-first') expect(failure.cause).toBe(primary);
-        else expect(result.firstStop?.cause).toMatchObject({ message: 'session timeout' });
-        expect(timers.entry('work')?.fired).toBe(1);
-        expect(workerTerminations).toBe(1);
-        expect(wrapperTerminations).toBe(1);
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-      });
-      caseFinished = true;
-    } finally {
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+        },
+      ), remember);
+      const result = failure.result;
+      const expectedFirst = order === 'abort-first' ? 'session cancelled by caller' : 'interactive session timed out';
+      const expectedLater = order === 'abort-first' ? 'interactive session timed out' : 'session cancelled by caller';
+      expect(result.firstStop?.reason).toBe(expectedFirst);
+      expect(result.laterStops.some(stop => stop.reason === expectedLater)).toBe(true);
+      if (order === 'abort-first') expect(failure.cause).toBe(primary);
+      else expect(result.firstStop?.cause).toMatchObject({ message: 'session timeout' });
+      expect(timers.entry('work')?.fired).toBe(1);
+      expect(workerTerminations).toBe(1);
+      expect(wrapperTerminations).toBe(1);
+      expect(result.execution.kind).toBe('gone');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+    });
   }
 
   it('2250 C14 V02 preserves abort before an effective work timeout', async () => {
@@ -2376,33 +2368,26 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   it('2250 C14 V04 cancels work during abort cleanup', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    let caseFinished = false;
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        const controller = new AbortController();
-        const primary = new Error('controlled cancellation-before-work cleanup');
-        const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
-        const failure = await runConfigRepairSession(workspace, [], [], controller.signal, false, {
+    await checkFinishedSession(workspace, async remember => {
+      const controller = new AbortController();
+      const primary = new Error('controlled cancellation-before-work cleanup');
+      const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], controller.signal, false, {
           mode: 'finite', lifetimeMs: 30_000,
           scheduleSessionTimer: timers.schedule,
           onReady: () => controller.abort(primary),
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
-        expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
-        expect(timers.entry('work')).toMatchObject({ cancelled: true, fired: 0 });
-        expect(timers.fire('work')).toBe(false);
-        expect(timers.entry('work')?.fired).toBe(0);
-        expect(result.laterStops.some(stop => stop.reason === 'interactive session timed out')).toBe(false);
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-      });
-      caseFinished = true;
-    } finally {
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+        },
+      ), remember);
+      const result = failure.result;
+      expect(result.firstStop).toEqual({ reason: 'session cancelled by caller', cause: primary });
+      expect(timers.entry('work')).toMatchObject({ cancelled: true, fired: 0 });
+      expect(timers.fire('work')).toBe(false);
+      expect(timers.entry('work')?.fired).toBe(0);
+      expect(result.laterStops.some(stop => stop.reason === 'interactive session timed out')).toBe(false);
+      expect(result.execution.kind).toBe('gone');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+    });
   });
 
   it('2250 C14 V05 cancels a pending answer before any real input write', async () => {
@@ -2415,49 +2400,35 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   it('2250 C14 V06 freezes late prompt input but preserves actual output', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    let caseFinished = false;
-    let gate: LatePromptGate | undefined;
-    let terminationFacts: LatePromptTerminationFact[] = [];
-    let removeGateListeners: () => void = () => {};
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        const controller = new AbortController();
-        const primary = new Error('controlled late-prompt stop');
-        const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
-        let child: ReturnType<typeof spawn> | undefined;
-        let writes = 0;
-        let workerTerminations = 0;
-        let wrapperTerminations = 0;
-        let observedStdout = '';
-        gate = createLatePromptGate();
-        const ownedGate = gate;
-        terminationFacts = [];
-        const onStdout = (chunk: Buffer | string): void => {
-          observedStdout += String(chunk);
-          if (observedStdout.includes('LATE_PROMPT>')) ownedGate.settle({ kind: 'observed' });
-        };
-        const onMessage = (message: { type?: string; message?: string }): void => {
-          if (message?.type === 'controlled-input-error') {
-            ownedGate.settle({
-              kind: 'failed', error: new Error(`controlled IPC forwarding failed: ${message.message}`),
-            });
-          }
-        };
-        const onClose = (): void => {
-          if (ownedGate.settled?.kind !== 'observed') {
-            ownedGate.settle({ kind: 'failed', error: new Error('wrapper closed before late prompt observation') });
-          }
-        };
-        removeGateListeners = () => {
-          child?.stdout.off('data', onStdout);
-          child?.off('message', onMessage);
-          child?.off('close', onClose);
-        };
-        let innerFailure: unknown;
-        let innerCleanupFailure: unknown;
-        try {
-        const failure = await runConfigRepairSession(workspace, [], [
+    await checkFinishedSession(workspace, async remember => {
+      const controller = new AbortController();
+      const primary = new Error('controlled late-prompt stop');
+      const timers = createSessionTimerController(path.join(workspace.root, 'session-timer-events.jsonl'));
+      const terminationFacts: LatePromptTerminationFact[] = [];
+      let child: ReturnType<typeof spawn> | undefined;
+      let writes = 0;
+      let workerTerminations = 0;
+      let wrapperTerminations = 0;
+      let observedStdout = '';
+      const ownedGate = createLatePromptGate();
+      const onStdout = (chunk: Buffer | string): void => {
+        observedStdout += String(chunk);
+        if (observedStdout.includes('LATE_PROMPT>')) ownedGate.settle({ kind: 'observed' });
+      };
+      const onMessage = (message: { type?: string; message?: string }): void => {
+        if (message?.type === 'controlled-input-error') {
+          ownedGate.settle({
+            kind: 'failed', error: new Error(`controlled IPC forwarding failed: ${message.message}`),
+          });
+        }
+      };
+      const onClose = (): void => {
+        if (ownedGate.settled?.kind !== 'observed') {
+          ownedGate.settle({ kind: 'failed', error: new Error('wrapper closed before late prompt observation') });
+        }
+      };
+      const checkLatePrompt = async (): Promise<void> => {
+        const failure = await expectRejectedSession(() => runConfigRepairSession(workspace, [], [
           { prompt: /LATE_PROMPT>/, value: 'late-answer-must-not-be-written' },
         ], controller.signal, false, {
           mode: 'controlled-input', lifetimeMs: 30_000,
@@ -2499,9 +2470,8 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
             wrapperTerminations += 1;
             return terminateAfterLatePromptGate(ownedGate, 'wrapper', target, terminationFacts);
           },
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
+        }), remember);
+        const result = failure.result;
         expect(ownedGate.settled).toEqual({ kind: 'observed' });
         expect(ownedGate.facts).toEqual([{ kind: 'observed' }]);
         expect(ownedGate.guardStarts).toBe(1);
@@ -2522,29 +2492,20 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         expect(result.wrapper.observation?.kind).toBe('gone');
         expect(terminationFacts).toHaveLength(2);
         expect(terminationFacts.every(fact => fact.outcome?.status === 'gone')).toBe(true);
-        } catch (error) {
-          innerFailure = error;
-        } finally {
-          ownedGate.finish();
-          removeGateListeners();
-          try {
-            writeLatePromptGateEvidence(
-              path.join(workspace.root, 'late-prompt-gate-evidence.json'), ownedGate, terminationFacts,
-            );
-          } catch (error) {
-            innerCleanupFailure = error;
-          }
-        }
-        const innerErrors = [innerFailure, innerCleanupFailure].filter(error => error !== undefined);
-        if (innerErrors.length > 0) {
-          throw new AggregateError(innerErrors, 'Late prompt case or gate cleanup failed', { cause: innerFailure });
-        }
-      });
-      caseFinished = true;
-    } finally {
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+      };
+      const closeGate: SessionAction[] = [
+        () => { ownedGate.finish(); },
+        () => { child?.stdout?.off('data', onStdout); },
+        () => { child?.off('message', onMessage); },
+        () => { child?.off('close', onClose); },
+      ];
+      await finishSessionChecks(checkLatePrompt, [
+        ...closeGate,
+        () => writeLatePromptGateEvidence(
+          path.join(workspace.root, 'late-prompt-gate-evidence.json'), ownedGate, terminationFacts,
+        ),
+      ]);
+    });
   });
 
   it('C14 preserves deterministic abort then child-error ordering', async () => {
@@ -3141,7 +3102,6 @@ describe('Phase 2250 E late prompt gate ownership regressions', () => {
     const gate = createLatePromptGate();
     const terminations: LatePromptTerminationFact[] = [];
     let child: ReturnType<typeof spawn> | undefined;
-    let result: ConfigRepairSessionResult | undefined;
     let stdout = '';
     const onStdout = (chunk: Buffer | string): void => {
       stdout += String(chunk);
@@ -3157,62 +3117,55 @@ describe('Phase 2250 E late prompt gate ownership regressions', () => {
         gate.settle({ kind: 'failed', error: new Error('E03 wrapper closed before prompt') });
       }
     };
-    let caseFinished = false;
-    try {
-      await finishConfigRepairCase(workspace, async () => {
-        const failure = await runConfigRepairSession(workspace, [], [
-          { prompt: /LATE_PROMPT>/, value: 'must-not-write' },
-        ], controller.signal, false, {
-          mode: 'controlled-input', lifetimeMs: 30_000,
-          spawnPty: (command, env, cwd) => {
-            child = spawn(command[0], command.slice(1), {
-              cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+    const closeGate: SessionAction[] = [
+      () => { gate.finish(); },
+      () => { child?.stdout?.off('data', onStdout); },
+      () => { child?.off('message', onMessage); },
+      () => { child?.off('close', onClose); },
+    ];
+    await checkFinishedSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(workspace, [], [
+        { prompt: /LATE_PROMPT>/, value: 'must-not-write' },
+      ], controller.signal, false, {
+        mode: 'controlled-input', lifetimeMs: 30_000,
+        spawnPty: (command, env, cwd) => {
+          child = spawn(command[0], command.slice(1), {
+            cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+          });
+          child.stdout.on('data', onStdout);
+          child.on('message', onMessage);
+          child.once('close', onClose);
+          return child;
+        },
+        onReady: () => controller.abort(primary),
+        terminateTarget: async target => {
+          if (wrapperFirst) await new Promise<void>(resolve => setImmediate(resolve));
+          gate.enter();
+          try {
+            child!.send!({ type: 'prompt', value: 'LATE_PROMPT>' }, error => {
+              if (error) gate.settle({ kind: 'failed', error });
             });
-            child.stdout.on('data', onStdout);
-            child.on('message', onMessage);
-            child.once('close', onClose);
-            return child;
-          },
-          onReady: () => controller.abort(primary),
-          terminateTarget: async target => {
-            if (wrapperFirst) await new Promise<void>(resolve => setImmediate(resolve));
-            gate.enter();
-            try {
-              child!.send!({ type: 'prompt', value: 'LATE_PROMPT>' }, error => {
-                if (error) gate.settle({ kind: 'failed', error });
-              });
-            } catch (error) {
-              gate.settle({ kind: 'failed', error });
-            }
-            return terminateAfterLatePromptGate(
-              gate, 'worker', target, terminations, terminateExecutionTarget, true,
-            );
-          },
-          terminateWrapper: async target => terminateAfterLatePromptGate(
-            gate, 'wrapper', target, terminations,
-          ),
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
-        expect(gate.settled).toEqual({ kind: 'observed' });
-        expect(gate.entries).toBe(2);
-        expect(gate.guardStarts).toBe(1);
-        expect(result.execution.kind).toBe('gone');
-        expect(result.wrapper.observation?.kind).toBe('gone');
-        expect(terminations).toHaveLength(2);
-        expect(terminations.every(fact => fact.outcome?.status === 'gone')).toBe(true);
-        expect(result.stdout).toContain('LATE_PROMPT>');
-      });
-      caseFinished = true;
-    } finally {
-      gate.finish();
-      child?.stdout.off('data', onStdout);
-      child?.off('message', onMessage);
-      child?.off('close', onClose);
-      expect(gate.guardActive).toBe(false);
-      await reapControlledSession(workspace, result);
-      if (caseFinished) discardControlledWorkspace(workspace);
-    }
+          } catch (error) {
+            gate.settle({ kind: 'failed', error });
+          }
+          return terminateAfterLatePromptGate(
+            gate, 'worker', target, terminations, terminateExecutionTarget, true,
+          );
+        },
+        terminateWrapper: async target => terminateAfterLatePromptGate(
+          gate, 'wrapper', target, terminations,
+        ),
+      }), remember);
+      const result = failure.result;
+      expect(gate.settled).toEqual({ kind: 'observed' });
+      expect(gate.entries).toBe(2);
+      expect(gate.guardStarts).toBe(1);
+      expect(result.execution.kind).toBe('gone');
+      expect(result.wrapper.observation?.kind).toBe('gone');
+      expect(terminations).toHaveLength(2);
+      expect(terminations.every(fact => fact.outcome?.status === 'gone')).toBe(true);
+      expect(result.stdout).toContain('LATE_PROMPT>');
+    }, [...closeGate, () => { expect(gate.guardActive).toBe(false); }]);
   }
 
   it('2250 E03 shares one guard across worker-first and wrapper-first real sessions', async () => {
