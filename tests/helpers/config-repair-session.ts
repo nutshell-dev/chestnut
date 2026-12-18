@@ -270,7 +270,9 @@ function shellQuote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 
-function spawnPty(command: string[], env: NodeJS.ProcessEnv, cwd: string): ChildProcessWithoutNullStreams {
+export function spawnConfigRepairPty(
+  command: string[], env: NodeJS.ProcessEnv, cwd: string,
+): ChildProcessWithoutNullStreams {
   const options = { cwd, env, stdio: 'pipe' as const, detached: true };
   return process.platform === 'darwin'
     ? spawn('script', ['-q', '/dev/null', ...command], options)
@@ -467,7 +469,7 @@ export async function runConfigRepairSession(
   const command = [process.execPath, fixturePath, readyPath, exitedPath, mode, ...modeArgs];
   let child: ChildProcessWithoutNullStreams;
   try {
-    child = (options.spawnPty ?? spawnPty)(
+    child = (options.spawnPty ?? spawnConfigRepairPty)(
       command,
       configRepairEnv(workspace.root, workspace.home, withKey),
       workspace.root,
