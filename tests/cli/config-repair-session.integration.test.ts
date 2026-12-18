@@ -10,6 +10,7 @@ import {
   createConfigRepairWorkspace,
   finishConfigRepairCase,
   runConfigRepairSession,
+  spawnConfigRepairPty,
   startConfigRepairServer,
   type ConfigRepairServer,
   type ConfigRepairSessionResult,
@@ -1246,11 +1247,7 @@ describe('config repair session process lifecycle', () => {
         wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
         readReady: () => { throw readyFault; },
         spawnPty: (command, env, cwd) => {
-          const options = { cwd, env, stdio: 'pipe' as const, detached: true };
-          const child = process.platform === 'darwin'
-            ? spawn('script', ['-q', '/dev/null', ...command], options)
-            : spawn('script', ['-qec', command.map(value =>
-              `'${value.replaceAll("'", "'\\''")}'`).join(' '), '/dev/null'], options);
+          const child = spawnConfigRepairPty(command, env, cwd);
           if (child.pid === undefined) throw new Error('real PTY wrapper has no PID');
           const wrapperPid = child.pid;
           killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
