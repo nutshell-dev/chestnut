@@ -102,7 +102,11 @@ describe('run-root teardown integration', () => {
         const result = runVitestInSandbox(sandbox, false);
         expect(result.status).toBe(0,
           `Follow-up Vitest ${run + 1} failed:\n${result.stdout}\n${result.stderr}`);
-        expect(result.stderr).toContain(`preserving resource-failure run root: ${marked.root}`);
+        const prefix = `[vitest-globalSetup] preserving resource-failure run root: ${marked.root}`;
+        const lines = String(result.stderr).split('\n').filter(line => line.startsWith(prefix));
+        expect(lines).toEqual([
+          `${prefix} record=${path.basename(marked.markerPath)} scopes=legacy reasonKinds=1`,
+        ]);
         expect(fs.existsSync(marked.root)).toBe(true);
         expect(fs.readFileSync(marked.markerPath)).toEqual(markerBytes);
         expect(fs.readFileSync(marked.fixturePath)).toEqual(fixtureBytes);
