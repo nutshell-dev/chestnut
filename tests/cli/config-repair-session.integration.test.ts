@@ -486,6 +486,74 @@ function discardControlledWorkspace(workspace: Pick<ConfigRepairWorkspace, 'root
   for (const dir of [workspace.root, workspace.home]) registerDisposal(owned, dir);
 }
 
+type RecordSession = (result: ConfigRepairSessionResult) => void;
+type SessionAction = () => void | Promise<void>;
+
+async function captureSessionFailure(
+  start: () => Promise<ConfigRepairSessionResult>,
+  remember: RecordSession,
+): Promise<ConfigRepairSessionError | AggregateError> {
+  let value: ConfigRepairSessionResult;
+  try {
+    value = await start();
+  } catch (error) {
+    if (error instanceof ConfigRepairSessionError) {
+      remember(error.result);
+      return error;
+    }
+    if (error instanceof AggregateError && error.cause instanceof ConfigRepairSessionError) {
+      remember(error.cause.result);
+      return error;
+    }
+    throw error;
+  }
+  remember(value);
+  throw new Error('Expected the controlled session to reject');
+}
+
+async function expectRejectedSession(
+  start: () => Promise<ConfigRepairSessionResult>,
+  remember: RecordSession,
+): Promise<ConfigRepairSessionError> {
+  const failure = await captureSessionFailure(start, remember);
+  if (!(failure instanceof ConfigRepairSessionError)) throw failure;
+  return failure;
+}
+
+async function finishSessionChecks(
+  body: SessionAction,
+  cleanup: readonly SessionAction[],
+): Promise<void> {
+  const errors: unknown[] = [];
+  try { await body(); } catch (error) { errors.push(error); }
+  for (const action of cleanup) {
+    try { await action(); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) {
+    throw new AggregateError(errors, 'Controlled session checks and cleanup failed', {
+      cause: errors[0],
+    });
+  }
+}
+
+async function checkControlledSession(
+  workspace: ConfigRepairWorkspace,
+  check: (remember: RecordSession) => Promise<void>,
+  beforeReap?: SessionAction,
+  independent: readonly SessionAction[] = [],
+): Promise<void> {
+  let result: ConfigRepairSessionResult | undefined;
+  await finishSessionChecks(
+    () => check(value => { result = value; }),
+    [...independent, async () => {
+      if (beforeReap) await beforeReap();
+      await reapControlledSession(workspace, result);
+    }],
+  );
+  discardControlledWorkspace(workspace);
+}
+
 async function waitForExitFile(filePath: string): Promise<void> {
   const deadline = Date.now() + EXIT_WAIT_TIMEOUT_MS;
   while (!fs.existsSync(filePath)) {
@@ -940,6 +1008,34 @@ describe('config repair HTTP fixture lifecycle', () => {
 });
 
 describe('config repair session process lifecycle', () => {
+  it('controlled session checks preserve primary and cleanup failures', async () => {
+    const primary = new Error('controlled primary check failure');
+    const cleanup = new Error('controlled independent cleanup failure');
+    let finalActions = 0;
+    let combined: unknown;
+    try {
+      await finishSessionChecks(() => { throw primary; }, [
+        () => { throw cleanup; },
+        () => { finalActions += 1; },
+      ]);
+    } catch (error) {
+      combined = error;
+    }
+    expect(combined).toBeInstanceOf(AggregateError);
+    const failure = combined as AggregateError;
+    expect(failure.errors).toEqual([primary, cleanup]);
+    expect(failure.cause).toBe(primary);
+    expect(finalActions).toBe(1);
+
+    let cleanupOnly: unknown;
+    try {
+      await finishSessionChecks(() => {}, [() => { throw cleanup; }]);
+    } catch (error) {
+      cleanupOnly = error;
+    }
+    expect(cleanupOnly).toBe(cleanup);
+  });
+
   it('successful finite session cleans its scoped cwd', async context => {
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     expect(workspace.home.startsWith(`${workspace.root}${path.sep}`)).toBe(true);
@@ -1037,16 +1133,15 @@ describe('config repair session process lifecycle', () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const fault = Object.assign(new Error('controlled ready read EIO'), { code: 'EIO' });
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        readReady: () => { throw fault; },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      const sessionFailure = failure as ConfigRepairSessionError;
-      result = sessionFailure.result;
-      expect(sessionFailure.cause).toBe(fault);
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          readReady: () => { throw fault; },
+        },
+      ), remember);
+      const result = failure.result;
+      expect(failure.cause).toBe(fault);
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.execution.capture).toBeUndefined();
       expect(result.wrapper.close.kind).toBe('closed');
@@ -1054,10 +1149,7 @@ describe('config repair session process lifecycle', () => {
       expect(inspectRetention(runRoot, workspace.root)).toMatchObject({
         kind: 'preserve', reasons: ['unconfirmed_process_group'],
       });
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('onReady failure terminates the real worker before returning the original error', async () => {
@@ -1085,13 +1177,13 @@ describe('config repair session process lifecycle', () => {
   it('wrapper exit records the violation, terminates the owned group, and only then releases its cwd', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'orphan', lifetimeMs: 30_000,
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'orphan', lifetimeMs: 30_000,
+        },
+      ), remember);
+      const result = failure.result;
       expect(result.execution.kind).toBe('gone');
       expect(result.execution.termination?.status).toBe('gone');
       expect([result.firstStop, ...result.laterStops].some(stop =>
@@ -1100,10 +1192,7 @@ describe('config repair session process lifecycle', () => {
       expect(result.ready?.groupChildPid).toBeGreaterThan(1);
       expect(fs.existsSync(workspace.root)).toBe(true);
       await waitForExitFile(result.exitedPath);
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('abort after listener installation keeps the first cause and settles through the same cleanup', async () => {
@@ -1131,18 +1220,18 @@ describe('config repair session process lifecycle', () => {
   it('unknown capture settles without waiting for the finite worker and never signals its group', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        captureTarget: identity => {
-          const captured = captureExecutionTarget(identity);
-          if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
-          return { ...captured, kind: 'unknown', reason: 'controlled_unknown_capture' };
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          captureTarget: identity => {
+            const captured = captureExecutionTarget(identity);
+            if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
+            return { ...captured, kind: 'unknown', reason: 'controlled_unknown_capture' };
+          },
         },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
+      ), remember);
+      const result = failure.result;
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.execution.capture?.kind).toBe('unknown');
       expect(result.execution.observation?.kind).toBe('alive');
@@ -1151,10 +1240,7 @@ describe('config repair session process lifecycle', () => {
       expect(inspectRetention(runRoot, workspace.root)).toMatchObject({
         kind: 'preserve', reasons: ['unconfirmed_process_group'],
       });
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('real signal0 EPERM produces unknown rather than gone and retains the live worker', async () => {
@@ -1162,57 +1248,50 @@ describe('config repair session process lifecycle', () => {
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const actualKill = process.kill.bind(process);
     let killSpy: ReturnType<typeof vi.spyOn> | undefined;
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        readReady: file => {
-          const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { pid: number };
-          const fault = Object.assign(new Error('controlled signal0 EPERM'), { code: 'EPERM' });
-          killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
-            if (pid === raw.pid && signal === 0) throw fault;
-            return actualKill(pid, signal);
-          });
-          return raw;
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          readReady: file => {
+            const raw = JSON.parse(fs.readFileSync(file, 'utf8')) as { pid: number };
+            const fault = Object.assign(new Error('controlled signal0 EPERM'), { code: 'EPERM' });
+            killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
+              if (pid === raw.pid && signal === 0) throw fault;
+              return actualKill(pid, signal);
+            });
+            return raw;
+          },
         },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
+      ), remember);
+      const result = failure.result;
       expect(result.execution.capture?.kind).toBe('unknown');
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.execution.termination).toBeUndefined();
       expect(fs.existsSync(result.exitedPath)).toBe(false);
-    } finally {
-      killSpy?.mockRestore();
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    }, () => { killSpy?.mockRestore(); });
   });
 
   it('gone leader capture still observes a live group and does not authorize termination', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'orphan', lifetimeMs: 30_000,
-        captureTarget: identity => {
-          const captured = captureExecutionTarget(identity);
-          if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
-          const { target, evidence } = captured;
-          return { kind: 'gone', target, evidence };
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'orphan', lifetimeMs: 30_000,
+          captureTarget: identity => {
+            const captured = captureExecutionTarget(identity);
+            if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
+            const { target, evidence } = captured;
+            return { kind: 'gone', target, evidence };
+          },
         },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
+      ), remember);
+      const result = failure.result;
       expect(result.execution.capture?.kind).toBe('gone');
       expect(result.execution.observation?.kind).toBe('alive');
       expect(result.execution.termination).toBeUndefined();
       expect(result.execution.kind).toBe('unconfirmed');
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('onReady and worker termination failures retain both causes and complete wrapper cleanup', async () => {
@@ -1220,26 +1299,23 @@ describe('config repair session process lifecycle', () => {
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const primary = new Error('controlled primary onReady failure');
     const cleanupFault = new Error('controlled worker termination failure');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        onReady: () => { throw primary; },
-        terminateTarget: async () => { throw cleanupFault; },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          onReady: () => { throw primary; },
+          terminateTarget: async () => { throw cleanupFault; },
+        },
+      ), remember);
+      const result = failure.result;
       expect(failure.cause).toBe(primary);
-      result = (failure as ConfigRepairSessionError).result;
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.errors).toContainEqual({ operation: 'worker_group.terminate', error: cleanupFault });
       expect(result.wrapper.close.kind).toBe('closed');
       const evidence = fs.readFileSync(result.evidencePath, 'utf8');
       expect(evidence).toContain(primary.message);
       expect(evidence).toContain(cleanupFault.message);
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('handshake EIO and wrapper SIGTERM EPERM are both returned and persisted', async () => {
@@ -1249,41 +1325,35 @@ describe('config repair session process lifecycle', () => {
     const signalFault = Object.assign(new Error('controlled wrapper SIGTERM EPERM'), { code: 'EPERM' });
     const actualKill = process.kill.bind(process);
     let killSpy: ReturnType<typeof vi.spyOn> | undefined;
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
-        readReady: () => { throw readyFault; },
-        spawnPty: (command, env, cwd) => {
-          const child = spawnConfigRepairPty(command, env, cwd);
-          if (child.pid === undefined) throw new Error('real PTY wrapper has no PID');
-          const wrapperPid = child.pid;
-          killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
-            if (pid === -wrapperPid && signal === 'SIGTERM') throw signalFault;
-            return actualKill(pid, signal);
-          });
-          return child;
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          wrapperCloseTimeoutMs: DELIBERATE_CLOSE_TIMEOUT_MS,
+          readReady: () => { throw readyFault; },
+          spawnPty: (command, env, cwd) => {
+            const child = spawnConfigRepairPty(command, env, cwd);
+            if (child.pid === undefined) throw new Error('real PTY wrapper has no PID');
+            const wrapperPid = child.pid;
+            killSpy = vi.spyOn(process, 'kill').mockImplementation((pid: number, signal?: NodeJS.Signals | 0) => {
+              if (pid === -wrapperPid && signal === 'SIGTERM') throw signalFault;
+              return actualKill(pid, signal);
+            });
+            return child;
+          },
         },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+      ), remember);
+      const result = failure.result;
       expect(failure.cause).toBe(readyFault);
-      result = (failure as ConfigRepairSessionError).result;
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.wrapper.termination?.status).toBe('indeterminate');
       expect(result.wrapper.close.kind).toBe('unconfirmed');
       const evidence = fs.readFileSync(result.evidencePath, 'utf8');
-      expect(evidence).toContain('EIO');
-      expect(evidence).toContain('EPERM');
-      expect(evidence).toContain('SIGTERM');
+      for (const text of ['EIO', 'EPERM', 'SIGTERM']) expect(evidence).toContain(text);
       expect(inspectRetention(runRoot, workspace.root)).toMatchObject({
         kind: 'preserve', reasons: ['unconfirmed_process_group'],
       });
-    } finally {
-      killSpy?.mockRestore();
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    }, () => { killSpy?.mockRestore(); });
   });
 
   it('retained publication failure aggregates the session snapshot without losing the first cause', async () => {
@@ -1291,32 +1361,36 @@ describe('config repair session process lifecycle', () => {
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const recordingFault = new Error('controlled retained publication failure');
     const originalRetain = workspace.retention.retain;
-    let result: ConfigRepairSessionResult | undefined;
-    try {
+    await checkControlledSession(workspace, async remember => {
       workspace.retention.retain = () => { throw recordingFault; };
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        captureTarget: identity => {
-          const captured = captureExecutionTarget(identity);
-          if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
-          return { ...captured, kind: 'unknown', reason: 'controlled_unknown_for_retention_failure' };
+      const failure = await captureSessionFailure(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          captureTarget: identity => {
+            const captured = captureExecutionTarget(identity);
+            if (captured.kind !== 'captured') throw new Error(`unexpected fixture capture: ${captured.kind}`);
+            return { ...captured, kind: 'unknown', reason: 'controlled_unknown_for_retention_failure' };
+          },
         },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(AggregateError);
-      expect(failure.errors[0]).toBeInstanceOf(ConfigRepairSessionError);
+      ), remember);
+      if (!(failure instanceof AggregateError)) throw failure;
+      const primary = failure.errors[0] as unknown;
+      expect(primary).toBeInstanceOf(ConfigRepairSessionError);
+      if (!(primary instanceof ConfigRepairSessionError)) throw primary;
+      expect(failure.cause).toBe(primary);
       expect(failure.errors.at(-1)).toBe(recordingFault);
-      expect(failure.cause).toBe(failure.errors[0]);
-      expect(failure.evidence.result.execution.capture.kind).toBe('unknown');
-      result = failure.result as ConfigRepairSessionResult;
+      const published = failure as AggregateError & {
+        result: ConfigRepairSessionResult;
+        evidence: { result: ConfigRepairSessionResult };
+      };
+      expect(published.result).toBe(primary.result);
+      expect(published.evidence.result.execution.capture?.kind).toBe('unknown');
+      const result = primary.result;
       expect(fs.existsSync(result.evidencePath)).toBe(true);
       expect(inspectRetention(runRoot, workspace.root)).toMatchObject({
         kind: 'preserve', reasons: ['scope_pending'],
       });
-    } finally {
-      workspace.retention.retain = originalRetain;
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    }, undefined, [() => { workspace.retention.retain = originalRetain; }]);
   });
 
   it('keeps stdout and stderr emitted during termination through final evidence', async () => {
@@ -1384,49 +1458,43 @@ describe('config repair session process lifecycle', () => {
   it('invalid capture finishes unconfirmed without observing or signalling an unverified target', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        captureTarget: () => ({
-          kind: 'invalid', reason: 'controlled_invalid_capture',
-          evidence: { version: 1, atMs: Date.now(), facts: [] },
-        }),
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-      result = (failure as ConfigRepairSessionError).result;
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          captureTarget: () => ({
+            kind: 'invalid', reason: 'controlled_invalid_capture',
+            evidence: { version: 1, atMs: Date.now(), facts: [] },
+          }),
+        },
+      ), remember);
+      const result = failure.result;
       expect(result.execution.capture?.kind).toBe('invalid');
       expect(result.execution.observation).toBeUndefined();
       expect(result.execution.termination).toBeUndefined();
       expect(result.execution.kind).toBe('unconfirmed');
       expect(fs.existsSync(result.exitedPath)).toBe(false);
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it('capture exceptions enter the same bounded cleanup and remain the first cause', async () => {
     const runRoot = useIsolatedRunRoot();
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const primary = new Error('controlled capture exception');
-    let result: ConfigRepairSessionResult | undefined;
-    try {
-      const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-        mode: 'finite', lifetimeMs: 30_000,
-        captureTarget: () => { throw primary; },
-      }).catch(error => error);
-      expect(failure).toBeInstanceOf(ConfigRepairSessionError);
+    await checkControlledSession(workspace, async remember => {
+      const failure = await expectRejectedSession(() => runConfigRepairSession(
+        workspace, [], [], new AbortController().signal, false, {
+          mode: 'finite', lifetimeMs: 30_000,
+          captureTarget: () => { throw primary; },
+        },
+      ), remember);
+      const result = failure.result;
       expect(failure.cause).toBe(primary);
-      result = (failure as ConfigRepairSessionError).result;
       expect(result.execution.kind).toBe('unconfirmed');
       expect(result.errors).toContainEqual({ operation: 'worker_group.capture', error: primary });
       expect(result.execution.termination).toBeUndefined();
       expect(fs.existsSync(result.exitedPath)).toBe(false);
-    } finally {
-      await reapControlledSession(workspace, result);
-      discardControlledWorkspace(workspace);
-    }
+    });
   });
 
   it.each(['still_alive', 'indeterminate'] as const)(
@@ -1434,32 +1502,29 @@ describe('config repair session process lifecycle', () => {
     async terminationStatus => {
       const runRoot = useIsolatedRunRoot();
       const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
-      let result: ConfigRepairSessionResult | undefined;
-      try {
-        const failure = await runConfigRepairSession(workspace, [], [], new AbortController().signal, false, {
-          mode: 'finite', lifetimeMs: 30_000,
-          onReady: () => { throw new Error(`force ${terminationStatus} cleanup`); },
-          terminateTarget: async target => ({
-            status: terminationStatus,
-            identity: { leaderPid: target.leaderPid, processGroupId: target.processGroupId },
-            trigger: 'caller_requested', termSent: true, killSent: true,
-            checkedAt: new Date().toISOString(),
-            ...(terminationStatus === 'indeterminate' ? { reason: 'controlled_indeterminate' } : {}),
-            evidence: { version: 1, atMs: Date.now(), facts: [] },
-          }),
-        }).catch(error => error);
-        expect(failure).toBeInstanceOf(ConfigRepairSessionError);
-        result = (failure as ConfigRepairSessionError).result;
+      await checkControlledSession(workspace, async remember => {
+        const failure = await expectRejectedSession(() => runConfigRepairSession(
+          workspace, [], [], new AbortController().signal, false, {
+            mode: 'finite', lifetimeMs: 30_000,
+            onReady: () => { throw new Error(`force ${terminationStatus} cleanup`); },
+            terminateTarget: async target => ({
+              status: terminationStatus,
+              identity: { leaderPid: target.leaderPid, processGroupId: target.processGroupId },
+              trigger: 'caller_requested', termSent: true, killSent: true,
+              checkedAt: new Date().toISOString(),
+              ...(terminationStatus === 'indeterminate' ? { reason: 'controlled_indeterminate' } : {}),
+              evidence: { version: 1, atMs: Date.now(), facts: [] },
+            }),
+          },
+        ), remember);
+        const result = failure.result;
         expect(result.execution.termination).toMatchObject({
           status: terminationStatus, termSent: true, killSent: true,
         });
         expect(result.execution.observation?.kind).toBe('alive');
         expect(result.execution.kind).toBe('unconfirmed');
         expect(fs.existsSync(result.exitedPath)).toBe(false);
-      } finally {
-        await reapControlledSession(workspace, result);
-        discardControlledWorkspace(workspace);
-        }
+      });
     },
   );
 
