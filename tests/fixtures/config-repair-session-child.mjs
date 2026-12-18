@@ -17,30 +17,35 @@ function workerIdentity(mode, extra = {}) {
   };
 }
 
+function publishText(target, text) {
+  const temporary = path.join(
+    path.dirname(target),
+    '.staging-' + path.basename(target) + '.' + process.pid + '.tmp',
+  );
+  fs.writeFileSync(temporary, text, { flag: 'wx' });
+  fs.renameSync(temporary, target);
+}
+
 function publish(readyPath, exitedPath, mode, extra = {}) {
-  const ready = workerIdentity(mode, extra);
-  const temporary = `${readyPath}.${process.pid}.tmp`;
-  fs.writeFileSync(temporary, JSON.stringify(ready));
-  fs.renameSync(temporary, readyPath);
+  publishText(readyPath, JSON.stringify(workerIdentity(mode, extra)));
   process.send?.({ type: 'ready', pid: process.pid, exitedPath });
 }
 
 function publishInvalidReady(readyPath, exitedPath, mode) {
-  // Keep a separate, machine-readable identity solely for independent test
-  // teardown. The session driver must never consume this sidecar as ready.
-  fs.writeFileSync(
+  // Only independent teardown consumes this identity.
+  publishText(
     path.join(process.cwd(), 'worker-identity.json'),
     JSON.stringify(workerIdentity(mode)),
   );
   if (mode === 'no-ready') return;
   if (mode === 'bad-ready-json') {
-    fs.writeFileSync(readyPath, '{"pid":');
+    publishText(readyPath, '{"pid":');
     return;
   }
   const invalid = mode === 'bad-ready-schema'
     ? { ...workerIdentity(mode), pid: 1, processGroupId: 1 }
     : { ...workerIdentity(mode), cwd: path.dirname(process.cwd()) };
-  fs.writeFileSync(readyPath, JSON.stringify(invalid));
+  publishText(readyPath, JSON.stringify(invalid));
   process.send?.({ type: 'ready', pid: process.pid, exitedPath });
 }
 
