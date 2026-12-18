@@ -157,8 +157,28 @@ describe('resource retention integration', () => {
     expect(fs.readFileSync(sample)).toEqual(bytes);
     cleanupTempDirSync(dir);
     expect(fs.readFileSync(sample)).toEqual(bytes);
+
+    untrackTempDir(path.dirname(runRoot));
+    const batch = ['tracked-batch-1-', 'tracked-batch-2-'].map(prefix =>
+      createScopedTempDirSync(prefix));
+    for (const item of batch) {
+      item.retention.complete();
+      expect(fs.existsSync(item.dir)).toBe(true);
+      expect(getTrackedDirs().has(item.dir)).toBe(true);
+    }
+    const before = new Set(getTrackedDirs());
+    expect(before.has(dir)).toBe(true);
+    const marker = path.join(runRoot, RETENTION_RECORD_FILENAME);
+    const recorded = fs.readFileSync(marker);
     await cleanupAllTrackedDirs();
+    for (const item of batch) {
+      expect(fs.existsSync(item.dir)).toBe(false);
+      expect(getTrackedDirs().has(item.dir)).toBe(false);
+      before.delete(item.dir);
+    }
+    expect(new Set(getTrackedDirs())).toEqual(before);
     expect(fs.readFileSync(sample)).toEqual(bytes);
+    expect(fs.readFileSync(marker)).toEqual(recorded);
     await cleanupTempDir(control);
     expect(fs.existsSync(controlSample)).toBe(false);
 
