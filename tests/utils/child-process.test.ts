@@ -431,17 +431,41 @@ describe('test child process lifecycle', () => {
       const descendant = spawn(process.execPath, ['-e', ${JSON.stringify(descendantSource)}, releasePath, exitedPath], {
         stdio: ['ignore', 'inherit', 'inherit', 'ipc'],
       });
-      fs.writeFileSync(pidPath, String(descendant.pid));
+      function publishPid(target) {
+        try {
+          const temporary = target + '.' + process.pid + '.tmp';
+          fs.writeFileSync(temporary, String(descendant.pid), { flag: 'wx' });
+          fs.renameSync(temporary, target);
+        } catch (primary) {
+          try {
+            if (!descendant.kill('SIGKILL')) {
+              throw new Error('Could not stop the descendant after PID publication failed');
+            }
+          } catch (cleanup) {
+            throw new AggregateError([primary, cleanup], 'PID publication and stop failed', { cause: primary });
+          }
+          throw primary;
+        }
+      }
+      if (descendant.pid !== undefined) publishPid(pidPath);
       descendant.on('message', message => {
         if (message === 'ready') {
           process.stdout.write('descendant-ready:' + descendant.pid + '\\n', () => {
-            fs.writeFileSync(readyPath, String(descendant.pid));
+            publishPid(readyPath);
           });
         }
       });
       setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS});
     `;
     let descendantPid: number | undefined;
+    const readOwnedPid = (): number => {
+      const raw = fs.readFileSync(pidPath, 'utf8');
+      const pid = Number(raw);
+      if (!Number.isSafeInteger(pid) || pid <= 1 || pid === process.pid || String(pid) !== raw) {
+        throw new Error('Invalid descendant PID at ' + pidPath + ': ' + JSON.stringify(raw));
+      }
+      return pid;
+    };
     try {
       const runPromise = captureFailure(runChildProcess(
         process.execPath,
@@ -454,12 +478,18 @@ describe('test child process lifecycle', () => {
         },
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      descendantPid = Number(fs.readFileSync(readyPath, 'utf8'));
+      const firstRead = (() => {
+        try { return { ok: true, raw: fs.readFileSync(readyPath, 'utf8') } as const; }
+        catch (error) { return { ok: false, error } as const; }
+      })();
       controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
       await controlled.waitForScheduled(NOMINAL_EXIT_CONFIRM_MS);
       await new Promise<void>(resolve => setImmediate(resolve));
       controlled.fireByDelay(NOMINAL_EXIT_CONFIRM_MS);
       const failure = await runPromise;
+      if (!firstRead.ok) throw firstRead.error;
+      descendantPid = readOwnedPid();
+      expect(firstRead.raw).toBe(String(descendantPid));
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
       if (!(failure instanceof ChildProcessTimeoutError)) throw new Error('expected ChildProcessTimeoutError');
@@ -467,14 +497,16 @@ describe('test child process lifecycle', () => {
       expect(failure.details.stdio).toBe('detached');
       expect(failure.details.outputTruncated).toBe(true);
       expect(failure.details.outputTruncatedAt).toEqual(expect.any(String));
-      expect(failure.details.stdout).toContain('descendant-ready:');
+      expect(failure.details.stdout).toContain('descendant-ready:' + descendantPid + '\n');
       expect(isOwnedProcessAlive(descendantPid)).toBe(true);
 
       fs.writeFileSync(releasePath, 'go');
       await waitForFile(exitedPath, HANDSHAKE_TIMEOUT_MS);
       await waitForOwnedProcessExit(descendantPid);
     } finally {
-      if (!descendantPid && fs.existsSync(pidPath)) descendantPid = Number(fs.readFileSync(pidPath, 'utf8'));
+      if (descendantPid === undefined && fs.existsSync(pidPath)) {
+        descendantPid = readOwnedPid();
+      }
       if (descendantPid && isOwnedProcessAlive(descendantPid)) {
         process.kill(descendantPid, 'SIGKILL');
       }
