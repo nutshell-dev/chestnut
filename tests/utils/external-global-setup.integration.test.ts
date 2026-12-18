@@ -143,10 +143,27 @@ describe('external global setup dependency snapshot', () => {
   it('keeps retained bytes through teardown and a later stale reclaim', () => {
     const current = fixture();
     const original = fs.readFileSync(path.join(current.runRoot, 'sentinel.bin'));
+    const options = { runRoot: current.runRoot, protectedPaths: [current.runRoot], label: 'history' };
+    const done = beginRetentionScope(options);
+    done.complete();
+    const pending = beginRetentionScope(options);
+    const retained = beginRetentionScope(options);
+    retained.retain({ code: 'test_failed' });
     const teardown = runExternal(current, 'retained');
     expect(teardown.status, `${teardown.stdout}\n${teardown.stderr}`).toBe(1);
     expect(teardown.stderr).toContain('test_failed');
     expect(fs.readFileSync(path.join(current.runRoot, 'sentinel.bin'))).toEqual(original);
+    const record = path.join(current.runRoot, RETENTION_RECORD_FILENAME);
+    const bytes = fs.readFileSync(record);
+    const decision = inspectRetention(current.runRoot);
+    if (decision.kind !== 'preserve') throw new Error('missing retained fixture');
+    expect(decision.scopeIds).toHaveLength(3);
+    expect(decision.scopeIds).toContain(pending.id);
+    expect(decision.scopeIds).toContain(retained.id);
+    expect(decision.scopeIds).not.toContain(done.id);
+    expect(decision.reasons).toHaveLength(2);
+    for (const id of decision.scopeIds) expect(teardown.stderr).toContain(id);
+    expect(teardown.stderr).toContain(record);
 
     fs.writeFileSync(path.join(current.runRoot, 'manifest.json'), JSON.stringify({
       ...current.manifest,
@@ -161,6 +178,15 @@ describe('external global setup dependency snapshot', () => {
     `, current.host], { encoding: 'utf8', timeout: EXTERNAL_TIMEOUT_MS });
     expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
     expect(fs.readFileSync(path.join(current.runRoot, 'sentinel.bin'))).toEqual(original);
+    const prefix = `[vitest-globalSetup] preserving resource-failure run root: ${current.runRoot}`;
+    expect(reclaim.stderr.split('\n').filter(line => line.startsWith(prefix))).toEqual([
+      `${prefix} record=${RETENTION_RECORD_FILENAME} scopes=3 reasonKinds=2`,
+    ]);
+    for (const id of [...decision.scopeIds, done.id]) expect(reclaim.stderr).not.toContain(id);
+    expect(reclaim.stderr).not.toContain('test_failed');
+    expect(reclaim.stderr).not.toContain('scope_pending');
+    expect(fs.readFileSync(record)).toEqual(bytes);
+    expect(inspectRetention(current.runRoot)).toEqual(decision);
   });
 
   it('fails independent loading when a real dependency is removed', () => {

@@ -153,9 +153,10 @@ export function reclaimStaleRunRoots(hostTmpdir: string, currentInvocationId: st
     // 未解决的资源失败证据不能被后续运行按年龄回收；检查异常同样保守保留。
     const retention = inspectRetention(runPath);
     if (retention.kind === 'preserve') {
+      const scopes = retention.scopeIds.length === 0 ? 'legacy' : String(retention.scopeIds.length);
       process.stderr.write(
         `[vitest-globalSetup] preserving resource-failure run root: ${runPath} ` +
-        `scopes=${retention.scopeIds.join(',') || 'legacy'} reasons=${retention.reasons.join(',')}\n`,
+        `record=${RETENTION_RECORD_FILENAME} scopes=${scopes} reasonKinds=${retention.reasons.length}\n`,
       );
       continue;
     }
