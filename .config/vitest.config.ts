@@ -421,6 +421,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/skill-install-scope.integration.test.ts',
   // Phase 2367 Step D: real built CLI audit query smoke with bounded execution.
   'tests/cli/parseint-nan-guard-smoke.test.ts',
+  // Phase 2367 Step E: real pnpm and nested Vitest differential-test lanes.
+  'tests/design/test-diff-full-lane.integration.test.ts',
 ];
 
 /**

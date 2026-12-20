@@ -491,6 +491,8 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     ['tests/cli/skill-install-scope.test.ts', 'isolated'],
     ['tests/cli/skill-install-scope.integration.test.ts', 'integration-process'],
     ['tests/cli/parseint-nan-guard-smoke.test.ts', 'integration-process'],
+    ['tests/design/test-diff-runner.test.ts', 'fast'],
+    ['tests/design/test-diff-full-lane.integration.test.ts', 'integration-process'],
   ] as const;
   const DEFAULT_PROJECT_NAMES = new Set([
     'fast', 'isolated', 'integration-process', 'integration-io',
