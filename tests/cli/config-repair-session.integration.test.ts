@@ -2643,7 +2643,9 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
   });
 
   it('C19 independently reaps an unknown session without changing its original bytes', async () => {
-    const runRoot = useIsolatedRunRoot();
+    const runRoot = useIsolatedRunRoot('chestnut-run-c19');
+    const setupUrl = externalGlobalSetupModuleUrl(runRoot);
+    const setupLiteral = JSON.stringify(setupUrl);
     const workspace = createConfigRepairWorkspace('http://127.0.0.1:1/v1');
     const homeSentinel = path.join(workspace.home, 'unknown-session-home-bytes');
     fs.writeFileSync(homeSentinel, Buffer.from([0, 1, 2, 255]));
@@ -2690,7 +2692,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       }));
       const teardownSource = `
         import fs from 'node:fs';
-        import { createRunRootTeardown } from ${JSON.stringify(externalGlobalSetupModuleUrl(runRoot))};
+        import { createRunRootTeardown } from ${setupLiteral};
         const manifest = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'));
         await createRunRootTeardown(manifest)();
       `;
@@ -2706,13 +2708,16 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
       const stale = new Date(Date.now() - RECLAIM_STALE_AGE_MS);
       fs.utimesSync(runRoot, stale, stale);
       const reclaimSource = `
-        import { reclaimStaleRunRoots } from ${JSON.stringify(externalGlobalSetupModuleUrl(runRoot))};
+        import { reclaimStaleRunRoots } from ${setupLiteral};
         reclaimStaleRunRoots(process.argv[1], 'next-invocation');
       `;
       const reclaim = spawnSync(process.execPath, [
         '--input-type=module', '-e', reclaimSource, path.dirname(runRoot),
       ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
       expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
+      const prefix = `[vitest-globalSetup] preserving resource-failure run root: ${runRoot} record=`;
+      const matched = reclaim.stderr.split(/\r?\n/).filter(line => line.startsWith(prefix));
+      expect(matched, reclaim.stderr).toHaveLength(1);
       originalFiles.forEach((file, index) => {
         expect(fs.readFileSync(file)).toEqual(originalBytes[index]);
       });
