@@ -417,6 +417,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/skill-install-version.test.ts',
   // Phase 2367 Step B: real built CLI task queries with bounded child ownership.
   'tests/cli/task-delivery-status.test.ts',
+  // Phase 2367 Step C: real skill-install Commander and filesystem composition.
+  'tests/cli/skill-install-scope.integration.test.ts',
 ];
 
 /**

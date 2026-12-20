@@ -1,19 +1,15 @@
 /** Phase 2340 Step D：创建式安装的 CLI 参数、目标选择与输出契约。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { skillInstallClawCommand, skillInstallUserCommand } from '../../src/cli/commands/skill.js';
 import { skillListCommand } from '../../src/cli/commands/skill-list.js';
 import { CliError } from '../../src/cli/errors.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
-import { captureOwnedProcessRef } from '../../src/foundation/process-exec/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { SkillInstallationError } from '../../src/foundation/skill-system/index.js';
 import { createSkillPool, type SkillPool } from '../../src/core/evolution-system/skill-pool.js';
-import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeAudit } from '../helpers/audit.js';
-import { userCliEnv } from '../helpers/user-cli-env.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
 const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
@@ -53,7 +49,6 @@ describe('skill install create-only CLI scope', () => {
     vi.restoreAllMocks();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
     else process.env.CHESTNUT_ROOT = savedRoot;
-    delete process.env.SKILL_INSTALL_TEST_KEY;
     await cleanupTempDir(tmpDir);
   });
 
@@ -115,59 +110,6 @@ describe('skill install create-only CLI scope', () => {
     fs.rmSync(motionSkillDir(), { recursive: true, force: true });
     await skillInstallClawCommand(deps, 'motion', 'myskill');
     expect(fs.existsSync(motionSkillDir())).toBe(true);
-    expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
-  }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
-
-  it('真实 CLI：非法参数组合非零拒绝且零安装副作用；合法 --skill 默认 Motion', async () => {
-    const cliEntry = path.resolve(process.cwd(), 'dist/cli.js');
-    expect(fs.existsSync(cliEntry)).toBe(true);
-    const activeDir = path.join(tmpDir, '.chestnut', 'watchdog', 'active');
-    fs.mkdirSync(activeDir, { recursive: true });
-    const identity = captureOwnedProcessRef(process.pid);
-    if (identity.kind !== 'captured') throw new Error('watchdog fixture identity unavailable');
-    fs.writeFileSync(path.join(activeDir, 'owner.json'), JSON.stringify({
-      schema_version: 2,
-      attempt_id: newUuid(),
-      owner_token: newUuid(),
-      pid: process.pid,
-      process_ref: identity.value,
-      workspace_root: tmpDir,
-      created_at: new Date().toISOString(),
-    }));
-    const src = makeSkillSource('a', 'origin', 'v1');
-    process.env.SKILL_INSTALL_TEST_KEY = 'test';
-    fs.writeFileSync(path.join(tmpDir, '.chestnut', 'config.yaml'),
-      'version: "1"\nllm:\n  primary:\n    preset: anthropic\n    label: test-primary\n    api_key: ${SKILL_INSTALL_TEST_KEY}\n    model: claude-test\n');
-    const runCli = (args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number | null }> =>
-      new Promise((resolve, reject) => {
-        const child = spawn('node', [cliEntry, ...args], { env: userCliEnv(tmpDir), cwd: tmpDir });
-        let stdout = '';
-        let stderr = '';
-        child.stdout?.on('data', data => { stdout += data.toString(); });
-        child.stderr?.on('data', data => { stderr += data.toString(); });
-        child.on('error', reject);
-        child.on('close', code => resolve({ stdout, stderr, exitCode: code }));
-      });
-    const mutuallyExclusive = await runCli(['skill', 'install', src, '--skill', 'myskill']);
-    expect(mutuallyExclusive.exitCode).not.toBe(0);
-    expect(mutuallyExclusive.stderr).toContain('mutually exclusive');
-    for (const args of [
-      ['skill', 'install', src, '--claw', 'bob'],
-      ['skill', 'install', '--claw', 'bob'],
-      ['skill', 'install'],
-    ]) {
-      expect((await runCli(args)).exitCode).not.toBe(0);
-    }
-    expect(fs.existsSync(motionSkillDir())).toBe(false);
-    expect(fs.existsSync(workspaceSkillDir())).toBe(false);
-    await expect(makePool().list()).resolves.toEqual([]);
-
-    await skillInstallUserCommand(deps, src);
-    fs.rmSync(motionSkillDir(), { recursive: true, force: true });
-    const ok = await runCli(['skill', 'install', '--skill', 'myskill']);
-    expect(ok.exitCode).toBe(0);
-    expect(ok.stdout).toContain('Motion self skills');
-    expect(fs.existsSync(path.join(motionSkillDir(), 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
   }, INSTALL_SCOPE_RUNNER_TIMEOUT_MS);
 });
