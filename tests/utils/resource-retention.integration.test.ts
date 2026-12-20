@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import * as path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunManifest } from '../../.config/vitest-global-setup.js';
@@ -12,6 +11,7 @@ import {
   type RetentionDecision,
 } from './resource-retention.js';
 import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
+import { DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS } from './child-process.js';
 import {
   cleanupAllTrackedDirs,
   cleanupTempDir,
@@ -28,7 +28,6 @@ const EXTERNAL_PROCESS_TIMEOUT_MS = 10_000;
 const hosts: string[] = [];
 const processGroups = new Set<number>();
 const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
-const retentionModuleUrl = pathToFileURL(path.resolve(__dirname, 'resource-retention.ts')).href;
 
 function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -78,16 +77,20 @@ function makeStale(runRoot: string): void {
   fs.utimesSync(runRoot, stale, stale);
 }
 
-function externalInspect(runRoot: string, targetPath?: string): RetentionDecision {
-  const source = `
-    import { inspectRetention } from ${JSON.stringify(retentionModuleUrl)};
-    const decision = inspectRetention(process.argv[1], process.argv[2]);
-    process.stdout.write(JSON.stringify(decision));
-  `;
-  const result = spawnSync(process.execPath, [
-    '--experimental-transform-types', '--input-type=module', '-e', source, runRoot, targetPath,
-  ], { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
-  expect(result.status, result.stderr).toBe(0);
+function retentionUrl(runRoot: string): string {
+  if (!fs.statSync(runRoot).isDirectory()) throw new Error(`Missing run root ${runRoot}`);
+  return new URL('../tests/utils/resource-retention.js', externalGlobalSetupModuleUrl(runRoot)).href;
+}
+
+function externalInspect(runRoot: string, targetPath?: string,
+  moduleUrl = retentionUrl(runRoot)): RetentionDecision {
+  const source = `import { inspectRetention } from ${JSON.stringify(moduleUrl)};
+    process.stdout.write(JSON.stringify(inspectRetention(process.argv[1], process.argv[2])));`;
+  const args = ['--input-type=module', '-e', source, runRoot];
+  if (targetPath !== undefined) args.push(targetPath);
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
+  if (result.error) throw result.error;
+  expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
   return JSON.parse(result.stdout) as RetentionDecision;
 }
 
@@ -276,7 +279,12 @@ describe('resource retention integration', () => {
     expect(combined.cause).toBe(primary);
     vi.restoreAllMocks();
 
-    expect(externalInspect(runRoot, dir)).toMatchObject({ kind: 'preserve', reasons: ['scope_pending'] });
+    const url = retentionUrl(runRoot);
+    expect(externalInspect(runRoot, dir, url)).toMatchObject({ kind: 'preserve', reasons: ['scope_pending'] });
+    expect(externalInspect(runRoot, undefined, url)).toMatchObject({
+      kind: 'preserve', scopeIds: [retention.id], reasons: ['scope_pending'],
+    });
+    expect(externalInspect(runRoot, path.join(runRoot, 'unrelated'), url)).toEqual({ kind: 'allow' });
     await cleanupTempDir(dir);
     expect(fs.readFileSync(path.join(dir, 'evidence'), 'utf8')).toBe('original bytes');
   });
@@ -354,35 +362,69 @@ describe('resource retention integration', () => {
 
   it('keeps concurrent completed streams valid and a later truncation conservative', async () => {
     const runRoot = makeRunRoot('multi-writer');
-    const writerSource = `
-      import { beginRetentionScope } from ${JSON.stringify(retentionModuleUrl)};
-      const scope = beginRetentionScope({
-        runRoot: process.argv[1], protectedPaths: [process.argv[2]], label: process.argv[2],
+    const moduleUrl = retentionUrl(runRoot);
+    const writerSource = `import { beginRetentionScope } from ${JSON.stringify(moduleUrl)};
+      const [runRoot, label] = process.argv.slice(1);
+      beginRetentionScope({ runRoot, label, protectedPaths: [label] }).complete();`;
+    const labels = Array.from({ length: 4 }, (_, index) => path.join(runRoot, `writer-${index}`));
+    const results = await Promise.allSettled(labels.map(async label => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', writerSource, runRoot, label], {
+        stdio: ['ignore', 'ignore', 'pipe'],
+        timeout: EXTERNAL_PROCESS_TIMEOUT_MS,
+        killSignal: 'SIGKILL',
       });
-      scope.complete();
-    `;
-    const writers = Array.from({ length: 4 }, (_, index) => {
-      const child = spawn(process.execPath, [
-        '--experimental-transform-types', '--input-type=module', '-e', writerSource,
-        runRoot, path.join(runRoot, `writer-${index}`),
-      ], { stdio: ['ignore', 'ignore', 'pipe'] });
       let stderr = '';
-      child.stderr.setEncoding('utf8');
-      child.stderr.on('data', chunk => { stderr += chunk; });
-      return new Promise<void>((resolve, reject) => {
-        child.once('error', reject);
-        child.once('close', status => {
-          if (status === 0) resolve();
-          else reject(new Error(`retention writer exited ${status}: ${stderr}`));
+      const errors: Error[] = [];
+      child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+      child.on('error', error => errors.push(error));
+      child.stderr.on('error', error => errors.push(error));
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          child.stderr.destroy();
+          child.unref();
+          reject(new AggregateError(errors, `${label} close unconfirmed pid=${child.pid} ${stderr}`));
+        }, EXTERNAL_PROCESS_TIMEOUT_MS + DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS);
+        child.once('close', (code, signal) => {
+          clearTimeout(timer);
+          if (code === 0 && signal === null && !errors.length) resolve();
+          else reject(new AggregateError(errors, `${label} exit=${code} signal=${signal} ${stderr}`));
         });
       });
-    });
-    await Promise.all(writers);
-    expect(externalInspect(runRoot)).toEqual({ kind: 'allow' });
+    }));
+    const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+    if (failures.length) {
+      const host = path.dirname(runRoot);
+      const index = hosts.indexOf(host);
+      if (index >= 0) hosts.splice(index, 1);
+      const cause = new AggregateError(failures, `retention writers failed ${host}`);
+      try {
+        if (!parentRunRoot) throw new Error('missing outer run root');
+        beginRetentionScope({ runRoot: parentRunRoot, protectedPaths: [host], label: host })
+          .retain({ code: 'test_failed', error: cause });
+      } catch (recording) {
+        throw new AggregateError([cause, recording], 'writer failure and retention error', { cause });
+      }
+      throw cause;
+    }
+    expect(externalInspect(runRoot, undefined, moduleUrl)).toEqual({ kind: 'allow' });
     const record = path.join(runRoot, RETENTION_RECORD_FILENAME);
     const before = fs.readFileSync(record);
+    const events = before.toString('utf8').trim().split('\n').map(line => JSON.parse(line) as {
+      type: string;
+      id: string;
+      label?: string;
+    });
+    const begins = events.flatMap((event, index) => event.type === 'scope_begin' ? [{ event, index }] : []);
+    expect(begins.map(({ event }) => event.label).sort()).toEqual([...labels].sort());
+    expect(new Set(begins.map(({ event }) => event.id)).size).toBe(4);
+    for (const { event, index } of begins) {
+      const completions = events.flatMap((candidate, candidateIndex) =>
+        candidate.type === 'scope_completed' && candidate.id === event.id ? [candidateIndex] : []);
+      expect(completions).toHaveLength(1);
+      expect(completions[0]).toBeGreaterThan(index);
+    }
     fs.appendFileSync(record, '{"version":1,"type":"scope_begin"');
-    expect(externalInspect(runRoot).kind).toBe('indeterminate');
+    expect(externalInspect(runRoot, undefined, moduleUrl).kind).toBe('indeterminate');
     expect(fs.readFileSync(record).subarray(0, before.length)).toEqual(before);
   });
 
