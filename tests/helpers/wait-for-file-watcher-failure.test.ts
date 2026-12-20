@@ -1,5 +1,6 @@
-import { writeFile, rm } from 'node:fs/promises';
+import { access, writeFile, rm } from 'node:fs/promises';
 import { writeFileSync, rmSync } from 'node:fs';
+import { getEventListeners } from 'node:events';
 import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -24,6 +25,7 @@ interface WatchHarness {
   releaseClose(error?: Error): void;
   closeCalls(): number;
   created: Promise<void>;
+  closeStarted: Promise<void>;
 }
 
 function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): WatchHarness {
@@ -33,6 +35,7 @@ function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): 
   let closeCount = 0;
   let finishClose: ((error?: Error) => void) | undefined;
   let resolveCreated: (() => void) | undefined;
+  let notifyCloseStarted: (() => void) | undefined;
 
   const closePromise = new Promise<void>((resolve, reject) => {
     finishClose = (error) => (error ? reject(error) : resolve());
@@ -41,6 +44,9 @@ function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): 
 
   const created = new Promise<void>((resolve) => {
     resolveCreated = resolve;
+  });
+  const closeStarted = new Promise<void>((resolve) => {
+    notifyCloseStarted = resolve;
   });
 
   return {
@@ -52,6 +58,7 @@ function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): 
       return {
         close: () => {
           closeCount++;
+          notifyCloseStarted?.();
           if ('syncCloseError' in harnessOptions) throw harnessOptions.syncCloseError;
           return closePromise;
         },
@@ -76,6 +83,7 @@ function createWatchHarness(harnessOptions: { syncCloseError?: unknown } = {}): 
     },
     closeCalls: () => closeCount,
     created,
+    closeStarted,
   };
 }
 
@@ -124,6 +132,196 @@ describe('waitForPathExists watcher fatal barrier', () => {
     expect(settled).toBe(true);
     expect(rejection).toBe(watchError);
     expect(harness.closeCalls()).toBe(1);
+  });
+
+  it('cancellation waits for watcher close and keeps both errors', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const cause = new Error('owner stopped');
+    const closing = new Error('close failed');
+    let settled = false;
+    const result = waitForPathExists(
+      path.join(tempDir, 'missing'),
+      WAIT_FOR_DEFAULT_BUDGET_MS,
+      { watcherFactory: harness.factory, signal: controller.signal },
+    ).then(
+      () => { throw new Error('unexpected success'); },
+      (error) => {
+        settled = true;
+        return error;
+      },
+    );
+    await harness.created;
+
+    controller.abort(cause);
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    harness.releaseClose(closing);
+
+    const error = await result;
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors[0]).toBe(cause);
+    expect((error as AggregateError).errors[1]).toBe(closing);
+    expect(harness.closeCalls()).toBe(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('pre-cancellation rejects existing targets without watching or creating parents', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const cause = Object.assign(new Error('already stopped'), { code: 'ENOENT' });
+    const factory = vi.fn(harness.factory);
+    const targetPath = path.join(tempDir, 'already.txt');
+    const missingParent = path.join(tempDir, 'not-created');
+    await writeFile(targetPath, 'x');
+    controller.abort(cause);
+
+    await expect(waitForPathExists(targetPath, 5000, {
+      watcherFactory: factory,
+      signal: controller.signal,
+    })).rejects.toBe(cause);
+    await expect(waitForPathExists(path.join(missingParent, 'missing.txt'), 5000, {
+      watcherFactory: factory,
+      signal: controller.signal,
+    })).rejects.toBe(cause);
+
+    expect(factory).not.toHaveBeenCalled();
+    await expect(access(missingParent)).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('construction-time cancellation closes a returned watcher and ignores a late add', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const cause = new Error('stopped during construction');
+    const targetPath = path.join(tempDir, 'appears.txt');
+    let settled = false;
+    const factory: WatcherFactory = (watchPath, callback, options) => {
+      controller.abort(cause);
+      return harness.factory(watchPath, callback, options);
+    };
+    const result = waitForPathExists(targetPath, 5000, {
+      watcherFactory: factory,
+      signal: controller.signal,
+    }).then(
+      () => { throw new Error('unexpected success'); },
+      (error) => {
+        settled = true;
+        return error;
+      },
+    );
+    await harness.created;
+
+    await writeFile(targetPath, 'ready');
+    harness.emit({ type: 'add', path: targetPath });
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(harness.closeCalls()).toBe(1);
+    harness.releaseClose();
+
+    expect(await result).toBe(cause);
+    expect(harness.closeCalls()).toBe(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('construction-time cancellation and factory throw keep both errors', async () => {
+    const controller = new AbortController();
+    const cause = new Error('stopped during construction');
+    const factoryError = new Error('factory failed');
+    let notifyFactoryEntered!: () => void;
+    const factoryEntered = new Promise<void>((resolve) => {
+      notifyFactoryEntered = resolve;
+    });
+    const factory: WatcherFactory = () => {
+      controller.abort(cause);
+      notifyFactoryEntered();
+      throw factoryError;
+    };
+    const observed = rejectionOf(waitForPathExists(path.join(tempDir, 'missing'), 5000, {
+      watcherFactory: factory,
+      signal: controller.signal,
+    }));
+    await factoryEntered;
+
+    const error = await observed;
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual([cause, factoryError]);
+    expect((error as AggregateError).errors[0]).toBe(cause);
+    expect((error as AggregateError).errors[1]).toBe(factoryError);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('success remains successful when aborted afterwards and removes its listener', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const targetPath = path.join(tempDir, 'appears.txt');
+    let settled = false;
+    const promise = waitForPathExists(targetPath, 5000, {
+      watcherFactory: harness.factory,
+      signal: controller.signal,
+    }).then(() => {
+      settled = true;
+    });
+    await harness.created;
+
+    await writeFile(targetPath, 'ready');
+    harness.emit({ type: 'add', path: targetPath });
+    await harness.closeStarted;
+    controller.abort(new Error('late stop'));
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    harness.releaseClose();
+    await promise;
+
+    expect(harness.closeCalls()).toBe(1);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('timeout removes its abort listener', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const observed = rejectionOf(waitForPathExists(path.join(tempDir, 'missing'), 0, {
+      watcherFactory: harness.factory,
+      signal: controller.signal,
+    }));
+    await harness.created;
+    harness.releaseClose();
+
+    const error = await observed;
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain('waitForPathExists timeout');
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('watch failure removes its abort listener', async () => {
+    const harness = createWatchHarness();
+    const controller = new AbortController();
+    const watchError = new Error('watch failed');
+    const observed = rejectionOf(waitForPathExists(path.join(tempDir, 'missing'), 5000, {
+      watcherFactory: harness.factory,
+      signal: controller.signal,
+    }));
+    await harness.created;
+
+    harness.emitError(watchError);
+    harness.releaseClose();
+
+    expect(await observed).toBe(watchError);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
+  });
+
+  it('factory failure removes its abort listener', async () => {
+    const controller = new AbortController();
+    const factoryError = new Error('factory failed');
+    const factory: WatcherFactory = () => { throw factoryError; };
+
+    const error = await rejectionOf(waitForPathExists(path.join(tempDir, 'missing'), 5000, {
+      watcherFactory: factory,
+      signal: controller.signal,
+    }));
+
+    expect(error).toBe(factoryError);
+    expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   });
 });
 

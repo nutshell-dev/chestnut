@@ -26,6 +26,8 @@ interface PathWatcherWaitOptions {
   watcherFactory?: WatcherFactory;
 }
 
+type ExistsOptions = PathWatcherWaitOptions & { signal?: AbortSignal };
+
 interface PathWatcherSettler {
   request(outcome: WaitOutcome<void>): void;
   setWatcher(watcher: Watcher): void;
@@ -232,6 +234,24 @@ export async function waitForCompleteFile(
   });
 }
 
+async function accessBeforeWatch(target: string, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
+  let present = true;
+  try {
+    await access(target);
+  } catch (error) {
+    if (!isMissing(error)) {
+      if (signal?.aborted) {
+        throw new AggregateError([signal.reason, error], 'abort and access failed');
+      }
+      throw error;
+    }
+    present = false;
+  }
+  signal?.throwIfAborted();
+  return present;
+}
+
 /**
  * Wait for a path (file or dir) to exist.
  * phase 367: event-driven file-watcher on parent dir 替 fs.access polling.
@@ -242,85 +262,103 @@ export async function waitForCompleteFile(
 export async function waitForPathExists(
   targetPath: string,
   timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
-  opts?: PathWatcherWaitOptions,
+  opts?: ExistsOptions,
 ): Promise<void> {
+  const signal = opts?.signal;
+
   // initial check
-  try {
-    await access(targetPath);
+  if (await accessBeforeWatch(targetPath, signal)) {
+    signal?.throwIfAborted();
     return;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
 
   const parentDir = path.dirname(targetPath);
   const targetName = path.basename(targetPath);
 
   // 父 dir 不存在则创（idempotent）— 让 chokidar 监已存 path
-  await mkdir(parentDir, { recursive: true });
+  signal?.throwIfAborted();
+  try {
+    await mkdir(parentDir, { recursive: true });
+  } catch (error) {
+    if (signal?.aborted) {
+      throw new AggregateError([signal.reason, error], 'abort and mkdir failed');
+    }
+    throw error;
+  }
+  signal?.throwIfAborted();
 
   // 再 check 一次（target 可能在 mkdir 期间被创建）
-  try {
-    await access(targetPath);
+  if (await accessBeforeWatch(targetPath, signal)) {
+    signal?.throwIfAborted();
     return;
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
   }
 
   const factory = opts?.watcherFactory ?? createWatcher;
+  let detach: (() => void) | undefined;
 
-  return new Promise<void>((resolve, reject) => {
-    const tryAccess = async (): Promise<void> => {
-      try {
-        await access(targetPath);
-        settler.request({ kind: 'success', value: undefined });
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
-          settler.request({ kind: 'failure', error: e });
-        }
-      }
-    };
-
-    let settler!: PathWatcherSettler;
-    const timer = setTimeout(
-      () =>
-        settler.request({
-          kind: 'failure',
-          error: new Error(`waitForPathExists timeout: ${targetPath} did not appear in ${timeoutMs}ms`),
-        }),
-      timeoutMs,
-    );
-
-    settler = createPathWatcherSettler(resolve, reject, timer);
-
-    try {
-      const watcher = factory(
-        parentDir,
-        (event) => {
-          if (event.type === 'add' || event.type === 'addDir' || event.type === 'change') {
-            if (path.basename(event.path) === targetName || event.path === targetPath) {
-              void tryAccess();
-            } else if (event.type === 'change' && event.path === parentDir) {
-              void tryAccess();
-            }
+  try {
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const tryAccess = async (): Promise<void> => {
+        try {
+          await access(targetPath);
+          settler.request({ kind: 'success', value: undefined });
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
+            settler.request({ kind: 'failure', error: e });
           }
-        },
-        {
-          persistent: false,
-          stability: 'immediate',
-          recursive: false,
-          onReady: () => {
-            void tryAccess();
-          },
-          onError: (err: Error, context: WatcherErrorContext) => {
-            if (context === 'watch') settler.request({ kind: 'failure', error: err });
-          },
-        },
+        }
+      };
+
+      let settler!: PathWatcherSettler;
+      const timer = setTimeout(
+        () =>
+          settler.request({
+            kind: 'failure',
+            error: new Error(`waitForPathExists timeout: ${targetPath} did not appear in ${timeoutMs}ms`),
+          }),
+        timeoutMs,
       );
-      settler.setWatcher(watcher);
-    } catch (error) {
-      settler.constructionFailed(error);
-    }
-  });
+
+      settler = createPathWatcherSettler(resolve, reject, timer);
+      if (signal) {
+        const cancel = (): void => settler.request({ kind: 'failure', error: signal.reason });
+        detach = () => signal.removeEventListener('abort', cancel);
+        signal.addEventListener('abort', cancel, { once: true });
+      }
+
+      try {
+        const watcher = factory(
+          parentDir,
+          (event) => {
+            if (event.type === 'add' || event.type === 'addDir' || event.type === 'change') {
+              if (path.basename(event.path) === targetName || event.path === targetPath) {
+                void tryAccess();
+              } else if (event.type === 'change' && event.path === parentDir) {
+                void tryAccess();
+              }
+            }
+          },
+          {
+            persistent: false,
+            stability: 'immediate',
+            recursive: false,
+            onReady: () => {
+              void tryAccess();
+            },
+            onError: (err: Error, context: WatcherErrorContext) => {
+              if (context === 'watch') settler.request({ kind: 'failure', error: err });
+            },
+          },
+        );
+        settler.setWatcher(watcher);
+      } catch (error) {
+        settler.constructionFailed(error);
+      }
+    });
+  } finally {
+    detach?.();
+  }
 }
 
 /**
