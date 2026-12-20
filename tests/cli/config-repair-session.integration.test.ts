@@ -280,7 +280,7 @@ function runOuterTeardown(fixture: ExternalRetentionFixture) {
     await createRunRootTeardown(manifest)();
   `;
   return spawnSync(process.execPath, [
-    '--experimental-transform-types', '--input-type=module', '-e', source, fixture.manifestPath,
+    '--input-type=module', '-e', source, fixture.manifestPath,
   ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
 }
 
@@ -297,7 +297,7 @@ function expectOuterPreserved(fixture: ExternalRetentionFixture, expectedReason?
     reclaimStaleRunRoots(process.argv[1], 'next-invocation');
   `;
   const reclaim = spawnSync(process.execPath, [
-    '--experimental-transform-types', '--input-type=module', '-e', source, path.dirname(fixture.outerRoot),
+    '--input-type=module', '-e', source, path.dirname(fixture.outerRoot),
   ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
   expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
   expect(fs.existsSync(fixture.outerRoot)).toBe(true);
@@ -2695,7 +2695,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         await createRunRootTeardown(manifest)();
       `;
       const teardown = spawnSync(process.execPath, [
-        '--experimental-transform-types', '--input-type=module', '-e', teardownSource, manifestPath,
+        '--input-type=module', '-e', teardownSource, manifestPath,
       ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
       expect(teardown.status, `${teardown.stdout}\n${teardown.stderr}`).toBe(1);
       expect(teardown.stderr).toContain('unconfirmed_process_group');
@@ -2710,7 +2710,7 @@ describe('Phase 2237 Z04 PTY lifecycle regressions', () => {
         reclaimStaleRunRoots(process.argv[1], 'next-invocation');
       `;
       const reclaim = spawnSync(process.execPath, [
-        '--experimental-transform-types', '--input-type=module', '-e', reclaimSource, path.dirname(runRoot),
+        '--input-type=module', '-e', reclaimSource, path.dirname(runRoot),
       ], { encoding: 'utf8', timeout: EXTERNAL_CONSUMER_TIMEOUT_MS });
       expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
       originalFiles.forEach((file, index) => {

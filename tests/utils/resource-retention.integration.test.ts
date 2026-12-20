@@ -99,7 +99,7 @@ function externalTeardown(runRoot: string, expectedStatus: number): string {
     await createRunRootTeardown(manifest)();
   `;
   const result = spawnSync(process.execPath, [
-    '--experimental-transform-types', '--input-type=module', '-e', source,
+    '--input-type=module', '-e', source,
     path.join(runRoot, 'manifest.json'),
   ], { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(expectedStatus);
@@ -112,7 +112,7 @@ function externalReclaim(runRoot: string): void {
     reclaimStaleRunRoots(process.argv[1], 'next-invocation');
   `;
   const result = spawnSync(process.execPath, [
-    '--experimental-transform-types', '--input-type=module', '-e', source, path.dirname(runRoot),
+    '--input-type=module', '-e', source, path.dirname(runRoot),
   ], { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 }
