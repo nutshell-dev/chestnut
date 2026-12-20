@@ -50,13 +50,8 @@ describe('Phase 2302 Step C real owner stop request', () => {
       access: JSON.parse(JSON.stringify(access)),
     }));
 
-    const child = spawn(process.execPath, [
-      '--experimental-transform-types',
-      '--disable-warning=ExperimentalWarning',
-      '--import', LOADER,
-      WORKER,
-      jobPath,
-    ], {
+    const stopArgs: string[] = ['--import', LOADER, WORKER, jobPath];
+    const child = spawn(process.execPath, stopArgs, {
       cwd: root,
       env: {
         ...process.env,
@@ -169,13 +164,8 @@ describe('Phase 2302 Step C real owner stop request', () => {
         confirmFaultTarget: target,
         confirmFaultHitMarker: hitMarker,
       }));
-      const child = spawn(process.execPath, [
-        '--experimental-transform-types',
-        '--disable-warning=ExperimentalWarning',
-        '--import', LOADER,
-        WORKER,
-        jobPath,
-      ], {
+      const stopArgs: string[] = ['--import', LOADER, WORKER, jobPath];
+      const child = spawn(process.execPath, stopArgs, {
         cwd: root,
         env: {
           ...process.env,

@@ -3,7 +3,7 @@
  *
  * Each case launches the production ATS completion committer / packet preparer /
  * delivery driver in a fresh Node process (the worker fixture imports src/ via
- * Node's type transform). The parent only observes disk and terminates its own
+ * the project TypeScript compiler). The parent only observes disk and terminates its own
  * worker. No tool, subagent callback or post-processor is run by any worker, so
  * the persistent execution/processor probe must stay at zero across restarts.
  */
@@ -93,16 +93,10 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
   ): Promise<{ result: ChildProcessResult; payload: Record<string, any> }> {
     const jobPath = path.join(jobDir, `${name}.json`);
     fs.writeFileSync(jobPath, JSON.stringify(job));
+    const atsArgs: string[] = ['--import', LOADER, WORKER, jobPath];
     const result = await runChildProcess(
       process.execPath,
-      [
-        '--experimental-transform-types',
-        '--disable-warning=ExperimentalWarning',
-        '--import',
-        LOADER,
-        WORKER,
-        jobPath,
-      ],
+      atsArgs,
       {
         env: {
           ...process.env,

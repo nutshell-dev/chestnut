@@ -49,13 +49,8 @@ afterEach(async () => {
 function spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle {
   const jobPath = path.join(root, `${name}-job.json`);
   fsSync.writeFileSync(jobPath, JSON.stringify(job));
-  const child = spawn(process.execPath, [
-    '--experimental-transform-types',
-    '--disable-warning=ExperimentalWarning',
-    '--import', LOADER,
-    script,
-    jobPath,
-  ], {
+  const restartArgs: string[] = ['--import', LOADER, script, jobPath];
+  const child = spawn(process.execPath, restartArgs, {
     cwd: root,
     env: {
       ...process.env,
