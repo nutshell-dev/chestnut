@@ -17,9 +17,9 @@ import { prepareSubagentInput } from '../../src/core/subagent/index.js';
 import { createCanonicalToolManifestFromDefinitions } from '../../src/foundation/tools/index.js';
 import { makeTestAgentAccess } from '../helpers/agent-access.js';
 import { waitFor } from '../helpers/wait-for.js';
-import { waitForPathExists } from '../helpers/wait-for-file.js';
-import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-import { runChildProcess } from '../utils/child-process.js';
+import { cleanupTempDir, createScopedTempDirSync, getTrackedDirs } from '../utils/temp.js';
+import { DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS, runChildProcess } from '../utils/child-process.js';
+import { withStopOwner } from './fixtures/stop-owner.js';
 
 const OWNER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const REQUESTER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-requester.ts');
@@ -38,13 +38,94 @@ interface ChildHandle {
   stderr(): string;
 }
 
-const cleanup: Array<() => Promise<void>> = [];
-const dirs: string[] = [];
+type ScopedDir = ReturnType<typeof createScopedTempDirSync>;
 
-afterEach(async () => {
-  for (const dispose of cleanup.splice(0)) await dispose();
-  while (dirs.length > 0) await cleanupTempDir(dirs.pop()!);
+const cleanup: Array<{ root: string; dispose: () => Promise<void> }> = [];
+const dirs: ScopedDir[] = [];
+
+function scopedDir(prefix: string): string {
+  const scope = createScopedTempDirSync(prefix);
+  dirs.push(scope);
+  return scope.dir;
+}
+
+async function bounded<T>(pending: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      pending,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(label)), ms); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+afterEach(async context => {
+  const processErrors: Array<{ root: string; error: unknown }> = [];
+  for (const item of cleanup.splice(0)) {
+    try {
+      await item.dispose();
+    } catch (error) {
+      processErrors.push({ root: item.root, error });
+    }
+  }
+
+  const bodyErrors = context.task.result?.errors ?? [];
+  const bodyFailed = context.task.result?.state !== 'pass';
+  const newErrors: unknown[] = processErrors.map(item => item.error);
+  for (const scope of dirs.splice(0)) {
+    const scopedErrors = processErrors.filter(item => item.root === scope.dir).map(item => item.error);
+    if (bodyFailed || scopedErrors.length > 0) {
+      try {
+        scope.retention.retain({
+          code: scopedErrors.length > 0 ? 'process_cleanup_failed' : 'test_failed',
+          error: scopedErrors[0] ?? bodyErrors[0],
+          evidence: { processErrors: scopedErrors, bodyErrors },
+        });
+      } catch (error) {
+        newErrors.push(error);
+      }
+      continue;
+    }
+    try {
+      scope.retention.complete();
+      await cleanupTempDir(scope.dir);
+      if (fsSync.existsSync(scope.dir) || getTrackedDirs().has(scope.dir)) {
+        throw new Error(`Scoped temp dir was not fully cleaned: ${scope.dir}`);
+      }
+    } catch (error) {
+      newErrors.push(error);
+      try {
+        scope.retention.retain({ code: 'test_cleanup_failed', error });
+      } catch (retentionError) {
+        newErrors.push(retentionError);
+      }
+    }
+  }
+  if (newErrors.length > 0) {
+    if (bodyErrors.length > 0) {
+      throw new AggregateError(
+        [...bodyErrors, ...newErrors],
+        'Test body and afterEach cleanup both failed',
+        { cause: bodyErrors[0] },
+      );
+    }
+    throw new AggregateError(newErrors, 'afterEach cleanup failed');
+  }
 });
+
+function workerEnv(root: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    CHESTNUT_ROOT: root,
+    CHESTNUT_CALLER_AGENT_ID: undefined,
+    CHESTNUT_AGENT_INVOCATION: undefined,
+    CHESTNUT_SUBAGENT_TASK_ID: undefined,
+    NODE_ENV: 'test',
+    NODE_OPTIONS: '',
+  };
+}
 
 function spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle {
   const jobPath = path.join(root, `${name}-job.json`);
@@ -52,15 +133,7 @@ function spawnWorker(script: string, root: string, job: Record<string, unknown>,
   const restartArgs: string[] = ['--import', LOADER, script, jobPath];
   const child = spawn(process.execPath, restartArgs, {
     cwd: root,
-    env: {
-      ...process.env,
-      CHESTNUT_ROOT: root,
-      CHESTNUT_CALLER_AGENT_ID: undefined,
-      CHESTNUT_AGENT_INVOCATION: undefined,
-      CHESTNUT_SUBAGENT_TASK_ID: undefined,
-      NODE_ENV: 'test',
-      NODE_OPTIONS: '',
-    },
+    env: workerEnv(root),
   });
   let stdout = '';
   let stderr = '';
@@ -69,20 +142,17 @@ function spawnWorker(script: string, root: string, job: Record<string, unknown>,
   const exit = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
     child.once('exit', (code, signal) => resolve({ code, signal }));
   });
-  cleanup.push(async () => {
+  cleanup.push({ root, dispose: async () => {
     if (child.exitCode === null && child.signalCode === null) {
-      child.kill('SIGKILL');
-      await exit;
+      if (!child.kill('SIGKILL')) throw new Error(`${name} cleanup kill returned false`);
     }
-  });
+    await bounded(exit, DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS, `${name} cleanup exit was not confirmed`);
+  } });
   return { child, exit, stdout: () => stdout, stderr: () => stderr };
 }
 
 async function expectExit(handle: ChildHandle, expected: number): Promise<void> {
-  const result = await Promise.race([
-    handle.exit,
-    new Promise<never>((_, reject) => setTimeout(() => reject(new Error('worker did not exit')), WORKER_TIMEOUT_MS)),
-  ]);
+  const result = await bounded(handle.exit, WORKER_TIMEOUT_MS, 'worker did not exit');
   expect(result, `${handle.stdout()}\n${handle.stderr()}`).toEqual({ code: expected, signal: null });
 }
 
@@ -96,9 +166,8 @@ function prepared(access: ReturnType<typeof makeTestAgentAccess>) {
   });
 }
 
-async function fixture(tag: string) {
-  const root = await createTrackedTempDir(`phase2302-f-${tag}-`);
-  dirs.push(root);
+function fixture(tag: string) {
+  const root = scopedDir(`phase2302-f-${tag}-`);
   const claw = path.join(root, '.chestnut', 'claws', 'alice');
   const markerDir = path.join(root, 'markers');
   fsSync.mkdirSync(markerDir, { recursive: true });
@@ -106,154 +175,175 @@ async function fixture(tag: string) {
   return { root, claw, markerDir, fs: new NodeFileSystem({ baseDir: claw }) };
 }
 
+async function verifyDeadOwnerDelivery(
+  f: ReturnType<typeof fixture>,
+  taskId: string,
+  resultDir: string,
+  access: ReturnType<typeof makeTestAgentAccess>,
+): Promise<void> {
+  const consumer = spawnWorker(CONSUMER, f.root, {
+    clawDir: f.claw, markerDir: f.markerDir, taskId,
+    access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
+  }, 'dead-consumer');
+  const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
+  await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(name => name.endsWith('.json')),
+    F_WAIT_BUDGET_MS);
+  const observations = fsSync.readdirSync(attemptsDir)
+    .filter(name => name.endsWith('.json'))
+    .map(name => JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')));
+  expect(observations.every((record: { state: string }) => record.state !== 'settled')).toBe(true);
+  expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
+  expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
+  expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/running', `${taskId}.json`))).toBe(true);
+  expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
+  const executionCountFile = path.join(f.markerDir, 'execution-count');
+  expect(Number(fsSync.readFileSync(executionCountFile, 'utf8'))).toBe(1);
+  expect(fsSync.existsSync(path.join(f.markerDir, 'b-done'))).toBe(false);
+
+  consumer.child.kill('SIGKILL');
+  await consumer.exit;
+}
+
 describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
   it('P20: O executes once, A persists cancel, B recovers through the real port and delivers the original body once', async () => {
-    const f = await fixture('main');
+    const f = fixture('main');
     const access = makeTestAgentAccess();
     const input = prepared(access);
     const taskId = randomUUID();
     const resultDir = `tasks/queues/results/${taskId}`;
 
-    const owner = spawnWorker(OWNER, f.root, {
+    const jobPath = path.join(f.root, 'owner-job.json');
+    fsSync.writeFileSync(jobPath, JSON.stringify({
       root: f.claw, markerDir: f.markerDir, runId: taskId, resultDir,
       access: JSON.parse(JSON.stringify(access)), input,
-    }, 'owner');
-    await waitForPathExists(path.join(f.markerDir, 'tool-entered'));
-    const identity = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'owner-ref'), 'utf8')) as {
-      runId: string; resultDir: string; attemptId: string;
-    };
-    expect(identity).toMatchObject({ runId: taskId, resultDir });
+    }));
+    await withStopOwner({
+      command: process.execPath,
+      args: ['--import', LOADER, OWNER, jobPath],
+      cwd: f.root,
+      env: workerEnv(f.root),
+      markerDir: f.markerDir,
+    }, async owner => {
+      const { identity } = owner;
+      expect(identity).toMatchObject({ runId: taskId, resultDir });
 
-    const requester = spawnWorker(REQUESTER, f.root, {
-      clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
-      access: JSON.parse(JSON.stringify(access)), input,
-      postProcessor: 'phase2302-f-processor',
-    }, 'requester');
-    await expectExit(requester, 0);
-    const cancelMarker = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'a-cancel'), 'utf8'));
-    expect(cancelMarker.kind).toBe('completion_pending');
-    expect(cancelMarker.reason).toBe('execution_stop_unconfirmed');
+      const requester = spawnWorker(REQUESTER, f.root, {
+        clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
+        access: JSON.parse(JSON.stringify(access)), input,
+        postProcessor: 'phase2302-f-processor',
+      }, 'requester');
+      await expectExit(requester, 0);
+      const cancelMarker = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'a-cancel'), 'utf8'));
+      expect(cancelMarker.kind).toBe('completion_pending');
+      expect(cancelMarker.reason).toBe('execution_stop_unconfirmed');
 
-    expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/running', `${taskId}.json`))).toBe(true);
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
+      expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/running', `${taskId}.json`))).toBe(true);
+      expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
+      expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
 
-    const consumer = spawnWorker(CONSUMER, f.root, {
-      clawDir: f.claw, markerDir: f.markerDir, taskId,
-      access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
-    }, 'consumer');
-    const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
-    await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(name => name.endsWith('.json')),
-      F_WAIT_BUDGET_MS);
-    const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
-    await waitFor(() => {
-      if (!fsSync.existsSync(attemptsDir)) return false;
-      return fsSync.readdirSync(attemptsDir).some(name => {
-        if (!name.endsWith('.json')) return false;
-        const record = JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')) as { state?: string };
-        return record.state === 'applied';
+      const consumer = spawnWorker(CONSUMER, f.root, {
+        clawDir: f.claw, markerDir: f.markerDir, taskId,
+        access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
+      }, 'consumer');
+      const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
+      await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(name => name.endsWith('.json')),
+        F_WAIT_BUDGET_MS);
+      const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
+      await waitFor(() => {
+        if (!fsSync.existsSync(attemptsDir)) return false;
+        return fsSync.readdirSync(attemptsDir).some(name => {
+          if (!name.endsWith('.json')) return false;
+          const record = JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')) as { state?: string };
+          return record.state === 'applied';
+        });
+      }, F_WAIT_BUDGET_MS);
+      // R4-01: the real owner/ATS/CLI chain shows applied while the owner is still blocked.
+      const cliEnvelope = {
+        ...process.env,
+        CHESTNUT_ROOT: f.root,
+        CHESTNUT_CALLER_AGENT_ID: undefined,
+        CHESTNUT_AGENT_INVOCATION: undefined,
+        CHESTNUT_SUBAGENT_TASK_ID: undefined,
+        NODE_ENV: 'test',
+        GIT_CONFIG_NOSYSTEM: '1',
+      };
+      const cliJson = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice', '--json'], {
+        env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
       });
-    }, F_WAIT_BUDGET_MS);
-    // R4-01: the real owner/ATS/CLI chain shows applied while the owner is still blocked.
-    const cliEnvelope = {
-      ...process.env,
-      CHESTNUT_ROOT: f.root,
-      CHESTNUT_CALLER_AGENT_ID: undefined,
-      CHESTNUT_AGENT_INVOCATION: undefined,
-      CHESTNUT_SUBAGENT_TASK_ID: undefined,
-      NODE_ENV: 'test',
-      GIT_CONFIG_NOSYSTEM: '1',
-    };
-    const cliJson = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice', '--json'], {
-      env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
-    });
-    expect(cliJson.status, cliJson.stderr).toBe(0);
-    expect(JSON.parse(cliJson.stdout)).toMatchObject({ cancellation: { state: 'applied' } });
-    const cliText = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice'], {
-      env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
-    });
-    expect(cliText.status, cliText.stderr).toBe(0);
-    expect(cliText.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
+      expect(cliJson.status, cliJson.stderr).toBe(0);
+      expect(JSON.parse(cliJson.stdout)).toMatchObject({ cancellation: { state: 'applied' } });
+      const cliText = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice'], {
+        env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
+      });
+      expect(cliText.status, cliText.stderr).toBe(0);
+      expect(cliText.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
 
-    // The owner process is still alive while its non-cooperative tool is unfinished.
-    expect(() => process.kill(owner.child.pid!, 0)).not.toThrow();
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
+      // The owner process is still alive while its non-cooperative tool is unfinished.
+      expect(() => process.kill(owner.child.pid!, 0)).not.toThrow();
+      expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
+      expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
+      expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
 
-    fsSync.writeFileSync(path.join(f.markerDir, 'release-tool'), 'release');
-    await expectExit(owner, 0);
-    await expectExit(consumer, 0);
+      fsSync.writeFileSync(path.join(f.markerDir, 'release-tool'), 'release');
+      await owner.finish({ code: 0, signal: null });
+      await expectExit(consumer, 0);
 
-    const b = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'b-done'), 'utf8'));
-    expect(b.record).toMatchObject({
-      terminal: 'failed', disposition: 'cancelled',
-      result: { content: 'original-owner-result|processed', is_error: true, metadata: { processorRuns: 1 } },
+      const b = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'b-done'), 'utf8'));
+      expect(b.record).toMatchObject({
+        terminal: 'failed', disposition: 'cancelled',
+        result: { content: 'original-owner-result|processed', is_error: true, metadata: { processorRuns: 1 } },
+      });
+      expect(b.view).toMatchObject({
+        queueState: 'failed', resultState: 'failed', disposition: 'cancelled', deliveryState: 'submitted',
+      });
+      expect(b.view.packetId).toBeTypeOf('string');
+      expect(b.target).toMatchObject({ kind: 'ok', target: { identity } });
+      expect(b.observation).toMatchObject({ kind: 'ok', record: { state: 'settled' } });
+      expect(b.executionCount).toBe(1);
+      expect(b.processorCount).toBe(1);
+      expect(b.inbox).toHaveLength(1);
+      expect(b.inbox[0].body).toContain('original-owner-result|processed');
+      expect(b.inbox[0].body).not.toContain('Task cancelled');
+
+      expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/done', `${taskId}.json`))).toBe(false);
+      expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/failed', `${taskId}.json`))).toBe(true);
+      expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
+      const requestId = b.target.target.requestId as string;
+      const requests = fsSync.readdirSync(path.join(f.claw, resultDir, 'execution/attempts/1/stop-requests'));
+      expect(requests.filter(name => name.endsWith('.json'))).toEqual([`${requestId}.json`]);
     });
-    expect(b.view).toMatchObject({
-      queueState: 'failed', resultState: 'failed', disposition: 'cancelled', deliveryState: 'submitted',
-    });
-    expect(b.view.packetId).toBeTypeOf('string');
-    expect(b.target).toMatchObject({ kind: 'ok', target: { identity } });
-    expect(b.observation).toMatchObject({ kind: 'ok', record: { state: 'settled' } });
-    expect(b.executionCount).toBe(1);
-    expect(b.processorCount).toBe(1);
-    expect(b.inbox).toHaveLength(1);
-    expect(b.inbox[0].body).toContain('original-owner-result|processed');
-    expect(b.inbox[0].body).not.toContain('Task cancelled');
-
-    expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/done', `${taskId}.json`))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/failed', `${taskId}.json`))).toBe(true);
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
-    const requestId = b.target.target.requestId as string;
-    const requests = fsSync.readdirSync(path.join(f.claw, resultDir, 'execution/attempts/1/stop-requests'));
-    expect(requests.filter(name => name.endsWith('.json'))).toEqual([`${requestId}.json`]);
   }, F_TEST_TIMEOUT_MS);
 
   it('P11: an owner that exits without an outcome leaves B unconfirmed with no re-execution or fake completion', async () => {
-    const f = await fixture('dead');
+    const f = fixture('dead');
     const access = makeTestAgentAccess();
     const input = prepared(access);
     const taskId = randomUUID();
     const resultDir = `tasks/queues/results/${taskId}`;
-    const owner = spawnWorker(OWNER, f.root, {
+    const jobPath = path.join(f.root, 'dead-owner-job.json');
+    fsSync.writeFileSync(jobPath, JSON.stringify({
       root: f.claw, markerDir: f.markerDir, runId: taskId, resultDir,
       access: JSON.parse(JSON.stringify(access)), input,
-    }, 'dead-owner');
-    await waitForPathExists(path.join(f.markerDir, 'tool-entered'));
-    const identity = JSON.parse(fsSync.readFileSync(path.join(f.markerDir, 'owner-ref'), 'utf8')) as {
-      runId: string; resultDir: string; attemptId: string;
-    };
-    const requester = spawnWorker(REQUESTER, f.root, {
-      clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
-      access: JSON.parse(JSON.stringify(access)), input,
-    }, 'dead-requester');
-    await expectExit(requester, 0);
+    }));
+    await withStopOwner({
+      command: process.execPath,
+      args: ['--import', LOADER, OWNER, jobPath],
+      cwd: f.root,
+      env: workerEnv(f.root),
+      markerDir: f.markerDir,
+    }, async owner => {
+      const { identity } = owner;
+      expect(identity).toMatchObject({ runId: taskId, resultDir });
+      const requester = spawnWorker(REQUESTER, f.root, {
+        clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
+        access: JSON.parse(JSON.stringify(access)), input,
+      }, 'dead-requester');
+      await expectExit(requester, 0);
 
-    owner.child.kill('SIGKILL');
-    await owner.exit;
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
-
-    const consumer = spawnWorker(CONSUMER, f.root, {
-      clawDir: f.claw, markerDir: f.markerDir, taskId,
-      access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
-    }, 'dead-consumer');
-    const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
-    await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(name => name.endsWith('.json')),
-      F_WAIT_BUDGET_MS);
-    const observations = fsSync.readdirSync(attemptsDir)
-      .filter(name => name.endsWith('.json'))
-      .map(name => JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')));
-    expect(observations.every((record: { state: string }) => record.state !== 'settled')).toBe(true);
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
-    expect(fsSync.existsSync(path.join(f.claw, 'tasks/queues/running', `${taskId}.json`))).toBe(true);
-    expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
-    const executionCountFile = path.join(f.markerDir, 'execution-count');
-    expect(Number(fsSync.readFileSync(executionCountFile, 'utf8'))).toBe(1);
-    expect(fsSync.existsSync(path.join(f.markerDir, 'b-done'))).toBe(false);
-
-    consumer.child.kill('SIGKILL');
-    await consumer.exit;
+      expect(owner.child.kill('SIGKILL')).toBe(true);
+      await owner.finish({ code: null, signal: 'SIGKILL' });
+      expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
+      await verifyDeadOwnerDelivery(f, taskId, resultDir, access);
+    });
   }, F_TEST_TIMEOUT_MS);
 });

@@ -4,37 +4,111 @@
  * separate requester that only writes the persisted request and observes the
  * acknowledgement/outcome. The tool stays unfinished until the test releases it.
  */
-import { afterEach, describe, expect, it } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import type { WatcherFactory } from '../../src/foundation/file-watcher/index.js';
 import { createSubagentRunner } from '../../src/core/subagent/execution-reference.js';
 import { makeTestAgentAccess } from '../helpers/agent-access.js';
 import { testProcessCapability } from '../helpers/test-process-capability.js';
 import { waitForPathExists } from '../helpers/wait-for-file.js';
-import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { cleanupTempDir, createScopedTempDirSync, getTrackedDirs } from '../utils/temp.js';
+import {
+  waitForStopOwnerReady,
+  withStopOwner,
+  type Start,
+} from './fixtures/stop-owner.js';
 
 const WORKER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
-const WORKER_TIMEOUT_MS = 30_000;
+const FAILURE_TEST_TIMEOUT_MS = WAIT_FOR_DEFAULT_BUDGET_MS + 5_000;
 
-function exited(child: ChildProcess): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
-  return new Promise(resolve => {
-    child.once('exit', (code, signal) => resolve({ code, signal }));
-  });
+type ScopedDir = ReturnType<typeof createScopedTempDirSync>;
+const dirs: ScopedDir[] = [];
+
+function scopedDir(prefix: string): string {
+  const scope = createScopedTempDirSync(prefix);
+  dirs.push(scope);
+  return scope.dir;
 }
 
-const dirs: string[] = [];
-afterEach(async () => {
-  while (dirs.length > 0) await cleanupTempDir(dirs.pop()!);
+afterEach(async context => {
+  const bodyErrors = context.task.result?.errors ?? [];
+  const bodyFailed = context.task.result?.state !== 'pass';
+  const newErrors: unknown[] = [];
+  for (const scope of dirs.splice(0)) {
+    if (bodyFailed) {
+      try {
+        scope.retention.retain({ code: 'test_failed', error: bodyErrors[0], evidence: { bodyErrors } });
+      } catch (error) {
+        newErrors.push(error);
+      }
+      continue;
+    }
+    try {
+      scope.retention.complete();
+      await cleanupTempDir(scope.dir);
+      if (fsSync.existsSync(scope.dir) || getTrackedDirs().has(scope.dir)) {
+        throw new Error(`Scoped temp dir was not fully cleaned: ${scope.dir}`);
+      }
+    } catch (error) {
+      newErrors.push(error);
+      try {
+        scope.retention.retain({ code: 'test_cleanup_failed', error });
+      } catch (retentionError) {
+        newErrors.push(retentionError);
+      }
+    }
+  }
+  if (newErrors.length > 0) {
+    if (bodyErrors.length > 0) {
+      throw new AggregateError(
+        [...bodyErrors, ...newErrors],
+        'Test body and afterEach cleanup both failed',
+        { cause: bodyErrors[0] },
+      );
+    }
+    throw new AggregateError(newErrors, 'afterEach cleanup failed');
+  }
 });
+
+function workerEnv(root: string): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    CHESTNUT_ROOT: root,
+    CHESTNUT_CALLER_AGENT_ID: undefined,
+    CHESTNUT_AGENT_INVOCATION: undefined,
+    CHESTNUT_SUBAGENT_TASK_ID: undefined,
+    NODE_ENV: 'test',
+    NODE_OPTIONS: '',
+  };
+}
+
+function failureFixture(prefix: string): { root: string; markerDir: string } {
+  const root = scopedDir(prefix);
+  const markerDir = path.join(root, 'markers');
+  fsSync.mkdirSync(markerDir, { recursive: true });
+  return { root, markerDir };
+}
+
+function failureStart(root: string, markerDir: string, args: string[], command = process.execPath): Start {
+  return { command, args, cwd: root, env: workerEnv(root), markerDir };
+}
+
+function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => { throw new Error('expected owner startup to reject'); },
+    (error: unknown) => error,
+  );
+}
 
 describe('Phase 2302 Step C real owner stop request', () => {
   it('P07/P08: a new process request reaches the live owner, aborts it, and only the real end settles', async () => {
-    const root = await createTrackedTempDir('phase2302-stop-owner-');
-    dirs.push(root);
+    const root = scopedDir('phase2302-stop-owner-');
     const markerDir = path.join(root, 'markers');
     fsSync.mkdirSync(markerDir, { recursive: true });
     const fs = new NodeFileSystem({ baseDir: root });
@@ -50,34 +124,16 @@ describe('Phase 2302 Step C real owner stop request', () => {
       access: JSON.parse(JSON.stringify(access)),
     }));
 
-    const stopArgs: string[] = ['--import', LOADER, WORKER, jobPath];
-    const child = spawn(process.execPath, stopArgs, {
+    await withStopOwner({
+      command: process.execPath,
+      args: ['--import', LOADER, WORKER, jobPath],
       cwd: root,
-      env: {
-        ...process.env,
-        CHESTNUT_ROOT: root,
-        CHESTNUT_CALLER_AGENT_ID: undefined,
-        CHESTNUT_AGENT_INVOCATION: undefined,
-        CHESTNUT_SUBAGENT_TASK_ID: undefined,
-        NODE_ENV: 'test',
-        NODE_OPTIONS: '',
-      },
-    });
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', chunk => { stdout += String(chunk); });
-    child.stderr?.on('data', chunk => { stderr += String(chunk); });
-    const childExit = exited(child);
-
-    try {
-      await waitForPathExists(path.join(markerDir, 'tool-entered'));
-      const identity = JSON.parse(fsSync.readFileSync(path.join(markerDir, 'owner-ref'), 'utf8')) as {
-        runId: string;
-        resultDir: string;
-        attemptId: string;
-      };
-      expect(identity).toMatchObject({ runId, resultDir });
+      env: workerEnv(root),
+      markerDir,
+    }, async owner => {
+      const { child, identity } = owner;
       expect(child.pid).toBeTypeOf('number');
+      expect(identity).toMatchObject({ runId, resultDir });
 
       const requester = createSubagentRunner({
         fs,
@@ -110,11 +166,7 @@ describe('Phase 2302 Step C real owner stop request', () => {
 
       // The non-cooperative tool only ends when the test releases it.
       fsSync.writeFileSync(path.join(markerDir, 'release-tool'), 'release');
-      const exit = await Promise.race([
-        childExit,
-        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('owner did not exit')), WORKER_TIMEOUT_MS)),
-      ]);
-      expect(exit, `${stdout}\n${stderr}`).toEqual({ code: 0, signal: null });
+      await owner.finish({ code: 0, signal: null });
 
       const settled = await requester.queryStop({ identity, requestId });
       expect(settled.kind).toBe('settled');
@@ -131,19 +183,13 @@ describe('Phase 2302 Step C real owner stop request', () => {
         rawResult: { source: 'step-c-worker', executed: 1 },
       });
       expect(fsSync.existsSync(path.join(root, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
-    } finally {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill('SIGKILL');
-        await childExit;
-      }
-    }
+    });
   });
 
   it.each(['file', 'parent'] as const)(
     'R3-01/02: real owner does not abort until its own request %s confirmation succeeds',
     async target => {
-      const root = await createTrackedTempDir(`phase2302-stop-confirm-${target}-`);
-      dirs.push(root);
+      const root = scopedDir(`phase2302-stop-confirm-${target}-`);
       const markerDir = path.join(root, 'markers');
       fsSync.mkdirSync(markerDir, { recursive: true });
       const fs = new NodeFileSystem({ baseDir: root });
@@ -164,29 +210,16 @@ describe('Phase 2302 Step C real owner stop request', () => {
         confirmFaultTarget: target,
         confirmFaultHitMarker: hitMarker,
       }));
-      const stopArgs: string[] = ['--import', LOADER, WORKER, jobPath];
-      const child = spawn(process.execPath, stopArgs, {
+      await withStopOwner({
+        command: process.execPath,
+        args: ['--import', LOADER, WORKER, jobPath],
         cwd: root,
-        env: {
-          ...process.env,
-          CHESTNUT_ROOT: root,
-          CHESTNUT_CALLER_AGENT_ID: undefined,
-          CHESTNUT_AGENT_INVOCATION: undefined,
-          CHESTNUT_SUBAGENT_TASK_ID: undefined,
-          NODE_ENV: 'test',
-          NODE_OPTIONS: '',
-        },
-      });
-      let stdout = '';
-      let stderr = '';
-      child.stdout?.on('data', chunk => { stdout += String(chunk); });
-      child.stderr?.on('data', chunk => { stderr += String(chunk); });
-      const childExit = exited(child);
-      try {
-        await waitForPathExists(path.join(markerDir, 'tool-entered'));
-        const identity = JSON.parse(fsSync.readFileSync(path.join(markerDir, 'owner-ref'), 'utf8')) as {
-          runId: string; resultDir: string; attemptId: string;
-        };
+        env: workerEnv(root),
+        markerDir,
+      }, async owner => {
+        const { child, identity } = owner;
+        expect(child.pid).toBeTypeOf('number');
+        expect(identity).toMatchObject({ runId, resultDir });
         const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
         const requestId = randomUUID();
         const requested = await requester.requestStop({
@@ -200,20 +233,112 @@ describe('Phase 2302 Step C real owner stop request', () => {
         await waitForPathExists(path.join(markerDir, 'tool-aborted'));
         await waitForPathExists(path.join(root, resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`));
         fsSync.writeFileSync(path.join(markerDir, 'release-tool'), 'release');
-        const exit = await Promise.race([
-          childExit,
-          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('owner did not exit')), WORKER_TIMEOUT_MS)),
-        ]);
-        expect(exit, `${stdout}\n${stderr}`).toEqual({ code: 0, signal: null });
+        await owner.finish({ code: 0, signal: null });
         const settled = await requester.queryStop({ identity, requestId });
         expect(settled.kind).toBe('settled');
         expect(fsSync.existsSync(path.join(root, resultDir, 'execution/attempts/1/outcome.json'))).toBe(true);
-      } finally {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill('SIGKILL');
-          await childExit;
-        }
-      }
+      });
     },
   );
+});
+
+describe('Phase 2368 Step F stop owner readiness failures', () => {
+  it('F: exit 9 before readiness reports both output streams and never enters the body', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-exit-9-');
+    const entered = vi.fn();
+    const failed = withStopOwner(failureStart(root, markerDir, [
+      '-e',
+      'process.stdout.write("before");process.stderr.write("tail");process.exitCode=9',
+    ]), entered);
+
+    const error = await rejectionOf(failed);
+    expect(entered).not.toHaveBeenCalled();
+    expect(String(error)).toMatch(/before/);
+    expect(String(error)).toMatch(/tail/);
+    expect(String(error)).toMatch(/exit[^\n]*9/);
+  }, FAILURE_TEST_TIMEOUT_MS);
+
+  it('F: exit 0 without readiness markers fails immediately instead of timing out', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-exit-0-');
+    const entered = vi.fn();
+    const failed = withStopOwner(failureStart(root, markerDir, ['-e', 'process.exit(0)']), entered);
+
+    const error = await rejectionOf(failed);
+    expect(entered).not.toHaveBeenCalled();
+    expect(String(error)).toMatch(/owner exit 0/);
+    expect(String(error)).toMatch(/exit[^\n]*"code":0/);
+    expect(String(error)).not.toMatch(/ready timeout|waitForPathExists timeout/);
+  }, FAILURE_TEST_TIMEOUT_MS);
+
+  it('F: signal exit before readiness reports the original signal', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-signal-');
+    const entered = vi.fn();
+    const failed = withStopOwner(failureStart(root, markerDir, [
+      '-e',
+      'process.kill(process.pid, "SIGTERM")',
+    ]), entered);
+
+    const error = await rejectionOf(failed);
+    expect(entered).not.toHaveBeenCalled();
+    expect(String(error)).toMatch(/owner exit null signal SIGTERM/);
+    expect(String(error)).toMatch(/exit[^\n]*SIGTERM/);
+    expect(String(error)).not.toMatch(/ready timeout|waitForPathExists timeout/);
+  }, FAILURE_TEST_TIMEOUT_MS);
+
+  it('F: asynchronous spawn ENOENT is diagnosed without entering the body', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-enoent-');
+    const missingCommand = path.join(root, 'missing-owner-executable');
+    const entered = vi.fn();
+    const failed = withStopOwner(
+      failureStart(root, markerDir, ['--not-a-real-owner-job'], missingCommand),
+      entered,
+    );
+
+    const error = await rejectionOf(failed);
+    expect(entered).not.toHaveBeenCalled();
+    expect(String(error)).toMatch(/ENOENT/);
+    expect(String(error)).toContain(missingCommand);
+    expect(String(error)).toMatch(/closeConfirmed=true/);
+  }, FAILURE_TEST_TIMEOUT_MS);
+
+  it('F: live process without markers keeps the readiness timeout as primary and confirms cleanup kill', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-live-');
+    const entered = vi.fn();
+    const failed = withStopOwner(failureStart(root, markerDir, [
+      '-e',
+      'process.stdin.resume()',
+    ]), entered);
+
+    const error = await rejectionOf(failed);
+    expect(entered).not.toHaveBeenCalled();
+    expect(String(error)).toMatch(/owner ready timeout|waitForPathExists timeout/);
+    expect(String(error)).toMatch(/kill SIGKILL returned true/);
+    expect(String(error)).toMatch(/exit[^\n]*SIGKILL/);
+    expect(String(error)).toMatch(/closeConfirmed=true/);
+  }, FAILURE_TEST_TIMEOUT_MS);
+
+  it('F: readiness abort and controlled watcher close failure preserve both causes', async () => {
+    const { root, markerDir } = failureFixture('phase2368-stop-owner-watcher-close-');
+    const controller = new AbortController();
+    const primary = new Error('owner exit 17 signal null');
+    const closeError = new Error('controlled watcher close failure');
+    const watcherFactory: WatcherFactory = watchPath => {
+      controller.abort(primary);
+      return {
+        close: () => Promise.reject(closeError),
+        isActive: () => true,
+        getPath: () => watchPath,
+      };
+    };
+    const ready = waitForStopOwnerReady(
+      failureStart(root, markerDir, []),
+      { signal: controller.signal },
+      performance.now() + WAIT_FOR_DEFAULT_BUDGET_MS,
+      watcherFactory,
+    );
+
+    const error = await rejectionOf(ready);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect((error as AggregateError).errors).toEqual([primary, closeError]);
+  }, FAILURE_TEST_TIMEOUT_MS);
 });
