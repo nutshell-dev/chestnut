@@ -419,6 +419,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/task-delivery-status.test.ts',
   // Phase 2367 Step C: real skill-install Commander and filesystem composition.
   'tests/cli/skill-install-scope.integration.test.ts',
+  // Phase 2367 Step D: real built CLI audit query smoke with bounded execution.
+  'tests/cli/parseint-nan-guard-smoke.test.ts',
 ];
 
 /**

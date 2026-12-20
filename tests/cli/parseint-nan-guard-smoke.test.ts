@@ -1,26 +1,24 @@
 /**
  * Layer B CLI integration smoke test — Layer B canary.
- * Layer A (parseIntOption validation) tested by parseint-nan-guard.test.ts.
+ * Layer A (parseIntOption validation) is tested by tests/cli/invariants.test.ts.
  *
- * Verifies:
- * - npx tsx src/cli/index.ts boots
- * - commander parses --limit + dispatches to auditQueryCommand
- * - successful exec exits with code 0
- * - parseIntOption integration via helper to commander wiring works
- *
- * Single subprocess smoke test (no sister contention, predictable wall ~10-30s, 120000ms safety).
+ * Verifies that the built dist/cli.js boots, Commander parses --limit and
+ * dispatches to auditQueryCommand, and a successful execution exits with code 0.
+ * The child process owns its I/O budget; Vitest retains independent protection.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import * as fs from 'fs';
-import * as path from 'path';
-import { spawn } from 'child_process';
-import { tmpdir } from 'os';
-import { randomUUID } from 'crypto';
+import { describe, expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import {
+  ChildProcessLifecycleError,
+  type ChildProcessResult,
+} from '../utils/child-process.js';
+import { withBuiltCliCase } from './fixtures/built-cli-case.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const PARSEINT_SMOKE_RUNNER_TIMEOUT_MS = 120_000;
-
+const AUDIT_QUERY_MS = 30_000;
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 
 // phase 1311 α-1: precondition fail-fast (mirror feedback_flaky_test_zero_tolerance / sister B.r1257 closed by phase 1257)
@@ -46,102 +44,80 @@ if (!fs.existsSync(CLI_ENTRY)) {
   );
 }
 
-function runCli(args: string[], env: Record<string, string> = {}): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
-  return new Promise((resolve, reject) => {
-    const child = spawn('node', [CLI_ENTRY, ...args], {
-      env: {
-        ...process.env,
-        ...env,
-        DEBUG: '*',                           // phase 1145 β: enable all debug namespaces
-        NODE_OPTIONS: '--trace-warnings',     // phase 1145 β: surface unhandled rejections / warnings
-      },
-      cwd: process.cwd(),
+function recordFailure(root: string, args: string[], result: ChildProcessResult): void {
+  const dumpPath = path.join(root, `phase1311-cli-smoke-fail-${process.pid}-${Date.now()}.json`);
+  const data = {
+    args,
+    envKeys: ['CHESTNUT_ROOT'],
+    CLI_ENTRY,
+    cliEntryExists: fs.existsSync(CLI_ENTRY),
+    exitCode: result.status,
+    stdout: result.stdout,
+    stderr: result.stderr,
+    cwd: process.cwd(),
+    timestamp: new Date().toISOString(),
+  };
+  console.error('[phase1145-β] CLI subprocess exitCode:', data.exitCode);
+  console.error('[phase1145-β] STDOUT (full):\n' + data.stdout);
+  console.error('[phase1145-β] STDERR (full):\n' + data.stderr);
+  try {
+    fs.writeFileSync(dumpPath, JSON.stringify(data, null, 2), { flag: 'wx' });
+    console.error('[phase1311-α-2] diagnostic dump written to ' + dumpPath);
+  } catch (writeError) {
+    const primary = Object.assign(new Error('audit query exited ' + result.status), { result });
+    throw new AggregateError([primary, writeError], 'CLI and diagnostic write failed at ' + dumpPath, {
+      cause: primary,
     });
-    let stdout = '';
-    let stderr = '';
-    child.stdout?.on('data', (data) => { stdout += data.toString(); });
-    child.stderr?.on('data', (data) => { stderr += data.toString(); });
-    child.on('error', reject);
-    child.on('close', (exitCode) => {
-      // phase 1145 β: unconditional dump on non-zero exit
-      if (exitCode !== 0) {
-        console.error('[phase1145-β] CLI subprocess exitCode:', exitCode);
-        console.error('[phase1145-β] STDOUT (full):\n' + stdout);
-        console.error('[phase1145-β] STDERR (full):\n' + stderr);
-        // phase 1311 α-2: persist diagnostic to OS tmpdir (mirror phase 1307 α-2 模板)
-        const dumpPath = path.join(
-          // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-          tmpdir(),
-          `phase1311-cli-smoke-fail-${process.pid}-${Date.now()}.json`,
-        );
-        try {
-          fs.writeFileSync(dumpPath, JSON.stringify({
-            args,
-            envKeys: Object.keys(env),
-            CLI_ENTRY,
-            cliEntryExists: fs.existsSync(CLI_ENTRY),
-            exitCode,
-            stdout,
-            stderr,
-            cwd: process.cwd(),
-            timestamp: new Date().toISOString(),
-          }, null, 2));
-          console.error(`[phase1311-α-2] diagnostic dump written to ${dumpPath}`);
-        } catch (writeErr) {
-          console.error(`[phase1311-α-2] failed to write diagnostic dump:`, writeErr);
-        }
-      }
-      resolve({ stdout, stderr, exitCode });
-    });
-  });
+  }
 }
 
-function makeTempRoot(): string {
-  // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-  const dir = path.join(tmpdir(), `phase915-smoke-${randomUUID()}`);
-  fs.mkdirSync(path.join(dir, '.chestnut', 'claws', 'test-claw', 'outbox', 'pending'), { recursive: true });
+function prepareRoot(root: string): void {
+  fs.mkdirSync(path.join(root, '.chestnut', 'claws', 'test-claw', 'outbox', 'pending'), { recursive: true });
   fs.writeFileSync(
-    path.join(dir, '.chestnut', 'config.yaml'),
-    'llm:\n  primary:\n    provider_id: anthropic\n    api_format: anthropic\n    auth_profile: api_key\n    label: main\n    model: claude-sonnet-4-5\n    api_key: ${PARSEINT_TEST_API_KEY}\n'
+    path.join(root, '.chestnut', 'config.yaml'),
+    'llm:\n  primary:\n    provider_id: anthropic\n    api_format: anthropic\n    auth_profile: api_key\n    label: main\n    model: claude-sonnet-4-5\n    api_key: ${PARSEINT_TEST_API_KEY}\n',
   );
-  // phase 1247 Step C: claw outbox is now supervised 'required' and spawns a
-  // detached watchdog. For this parseInt smoke test we switch to 'audit query',
-  // which is 'observe_only' and still exercises --limit wiring.
+  // Audit query is observe_only, so this canary does not spawn an outbox watchdog.
   fs.writeFileSync(
-    path.join(dir, '.chestnut', 'claws', 'test-claw', 'config.yaml'),
-    'name: test-claw\npreset: anthropic\n'
+    path.join(root, '.chestnut', 'claws', 'test-claw', 'config.yaml'),
+    'name: test-claw\npreset: anthropic\n',
   );
   fs.writeFileSync(
-    path.join(dir, '.chestnut', 'claws', 'test-claw', 'audit.tsv'),
+    path.join(root, '.chestnut', 'claws', 'test-claw', 'audit.tsv'),
     '2026-07-30T12:00:00.000Z\tseq=1\tsmoke_event\n',
   );
-  return dir;
 }
 
 describe('CLI smoke - parseInt NaN guard Layer B canary', () => {
-  let root: string;
-  let prevRoot: string | undefined;
-
-  beforeEach(() => {
-    root = makeTempRoot();
-    prevRoot = process.env.CHESTNUT_ROOT;
-    process.env.CHESTNUT_ROOT = root;
-    process.env.PARSEINT_TEST_API_KEY = 'test';
-  });
-
-  afterEach(() => {
-    if (prevRoot === undefined) delete process.env.CHESTNUT_ROOT;
-    else process.env.CHESTNUT_ROOT = prevRoot;
-    delete process.env.PARSEINT_TEST_API_KEY;
-    fs.rmSync(root, { recursive: true, force: true });
-  });
-
-  it('audit query --limit 10 → exit 0, no NaN error (Layer B integration canary)', async () => {
-    const { stderr, exitCode } = await runCli(
-      ['audit', 'query', '-c', 'test-claw', '--limit', '10'],
-      { CHESTNUT_ROOT: root }
-    );
-    expect(exitCode).toBe(0);
-    expect(stderr).not.toContain('--limit must be a non-negative integer');
-  }, PARSEINT_SMOKE_RUNNER_TIMEOUT_MS);
+  it('audit query --limit 10 → exit 0, no NaN error (Layer B integration canary)',
+    context => withBuiltCliCase(context, {
+      prefix: 'phase915-smoke-',
+      workMs: AUDIT_QUERY_MS,
+      commandMs: AUDIT_QUERY_MS,
+    }, async (root, run) => {
+      prepareRoot(root);
+      const args = ['audit', 'query', '-c', 'test-claw', '--limit', '10'];
+      const env = {
+        ...process.env,
+        CHESTNUT_ROOT: root,
+        PARSEINT_TEST_API_KEY: 'test',
+        DEBUG: '*',
+        NODE_OPTIONS: '--trace-warnings',
+      };
+      const result = await run({ args, env, cwd: process.cwd() }).catch((error: unknown) => {
+        const failed = error instanceof ChildProcessLifecycleError ? error.details
+          : error instanceof Error && 'result' in error ? error.result as ChildProcessResult : undefined;
+        if (failed) {
+          try {
+            recordFailure(root, args, failed);
+          } catch (secondary) {
+            throw new AggregateError([error, secondary], 'CLI diagnostics failed', { cause: error });
+          }
+        }
+        throw error;
+      });
+      if (result.status !== 0) recordFailure(root, args, result);
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).not.toContain('--limit must be a non-negative integer');
+    }), PARSEINT_SMOKE_RUNNER_TIMEOUT_MS);
 });
