@@ -415,6 +415,8 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/cli/program-top-level-help-claw-term.test.ts',
   'tests/cli/dispatch-skill-command.test.ts',
   'tests/cli/skill-install-version.test.ts',
+  // Phase 2367 Step B: real built CLI task queries with bounded child ownership.
+  'tests/cli/task-delivery-status.test.ts',
 ];
 
 /**

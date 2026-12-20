@@ -6,7 +6,7 @@
  * cover exit codes, JSON and text, and prove the commands leave every byte
  * unchanged. Queue state stays independent of command exitCode / is_error.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it, type TestContext } from 'vitest';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   existsSync,
@@ -17,9 +17,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import * as path from 'node:path';
-import { runChildProcess, type ChildProcessResult } from '../utils/child-process.js';
-import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
-import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import type { ChildProcessResult } from '../utils/child-process.js';
+import { NodeFileSystem } from '../../src/foundation/fs/index.js';
+import { withBuiltCliCase } from './fixtures/built-cli-case.js';
+import { userCliEnv } from '../helpers/user-cli-env.js';
 import { makeFullTaskId, makeShortTaskId } from '../../src/core/async-task-system/types.js';
 import {
   TASKS_QUEUES_DONE_DIR,
@@ -33,8 +34,9 @@ import { buildDeliveryInboxMessage } from '../../src/core/async-task-system/deli
 import { publishDeliveryPacket } from '../../src/core/async-task-system/delivery-packet-store.js';
 import { writeDeliverySubmission } from '../../src/core/async-task-system/delivery-attempt-store.js';
 
-const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
-const CLI_TIMEOUT_MS = 30_000;
+const TASK_CASE_MS = 15_000;
+// Preserve the original 15s outer bound while reserving termination, exit and assertion time.
+const TASK_WORK_MS = 12_000;
 
 function idFor(n: number): string {
   return `${n.toString(16).padStart(8, '0')}-e29b-41d4-a716-${n.toString(16).padStart(12, '0')}`;
@@ -102,7 +104,7 @@ function writeRecord(root: string, record: TaskCompletionRecord): void {
 
 async function writePacket(root: string, packetId: string, taskId: string): Promise<void> {
   const createdAt = '2026-12-02T01:00:01.000Z';
-  const fs = createNoFsyncFileSystem(root);
+  const fs = new NodeFileSystem({ baseDir: root });
   await publishDeliveryPacket(fs, {
     version: 1,
     packetId,
@@ -125,7 +127,7 @@ async function writePacket(root: string, packetId: string, taskId: string): Prom
 }
 
 async function writeSubmission(root: string, packetId: string): Promise<void> {
-  const fs = createNoFsyncFileSystem(root);
+  const fs = new NodeFileSystem({ baseDir: root });
   await writeDeliverySubmission(fs, {
     version: 1,
     packetId,
@@ -153,19 +155,22 @@ function hashTree(root: string): string {
   return hash.digest('hex');
 }
 
-async function runCli(root: string, args: string[]): Promise<ChildProcessResult> {
-  return runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
-    env: {
-      ...process.env,
-      CHESTNUT_ROOT: root,
-      CHESTNUT_CALLER_AGENT_ID: undefined,
-      CHESTNUT_AGENT_INVOCATION: undefined,
-      CHESTNUT_SUBAGENT_TASK_ID: undefined,
-      NODE_ENV: 'test',
-      GIT_CONFIG_NOSYSTEM: '1',
-    },
-    cwd: root,
-    timeoutMs: CLI_TIMEOUT_MS,
+function taskCase(context: TestContext, body: (fixture: {
+  root: string;
+  chestnut: string;
+  claw: string;
+  runCli: (args: string[]) => Promise<ChildProcessResult>;
+}) => Promise<void>) {
+  return withBuiltCliCase(context, {
+    prefix: 'phase2296-task-cli-',
+    workMs: TASK_WORK_MS,
+    commandMs: TASK_WORK_MS,
+  }, async (root, run) => {
+    const chestnut = path.join(root, '.chestnut');
+    const claw = path.join(chestnut, 'claws', 'alice');
+    mkdirSync(claw, { recursive: true });
+    const runCli = (args: string[]) => run({ args, cwd: root, env: userCliEnv(root) });
+    await body({ root, chestnut, claw, runCli });
   });
 }
 
@@ -209,45 +214,28 @@ function writeCancellation(
 }
 
 describe('Phase 2296 Step K: task status/deliveries CLI', () => {
-  const tempDirs: string[] = [];
-
-  async function fixture(): Promise<{ root: string; chestnut: string; claw: string }> {
-    const root = await createTrackedTempDir('phase2296-task-cli-');
-    tempDirs.push(root);
-    const chestnut = path.join(root, '.chestnut');
-    const claw = path.join(chestnut, 'claws', 'alice');
-    mkdirSync(claw, { recursive: true });
-    return { root, chestnut, claw };
-  }
-
-  afterEach(async () => {
-    await Promise.all(tempDirs.splice(0).map(dir => cleanupTempDir(dir)));
-  });
-
-  it('real help exposes the task family and both required --claw options', async () => {
-    const { root } = await fixture();
-    const top = await runCli(root, ['--help']);
+  it('real help exposes the task family and both required --claw options', context => taskCase(context, async ({ runCli }) => {
+    const top = await runCli(['--help']);
     expect(top.status).toBe(0);
     expect(top.stdout).toContain('task');
 
-    const status = await runCli(root, ['task', 'status', '--help']);
+    const status = await runCli(['task', 'status', '--help']);
     expect(status.status).toBe(0);
     expect(status.stdout).toContain('--claw');
 
-    const deliveries = await runCli(root, ['task', 'deliveries', '--help']);
+    const deliveries = await runCli(['task', 'deliveries', '--help']);
     expect(deliveries.status).toBe(0);
     expect(deliveries.stdout).toContain('--claw');
-  });
+  }), TASK_CASE_MS);
 
-  it('done + delivery pending: JSON/text keep task success independent of delivery', async () => {
-    const { root, claw } = await fixture();
+  it('done + delivery pending: JSON/text keep task success independent of delivery', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(1);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id));
     const packetId = idFor(101);
     await writePacket(claw, packetId, id);
 
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(0);
     expect(json(jsonResult)).toMatchObject({
       taskId: id,
@@ -260,15 +248,14 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       latestErrors: [],
     });
 
-    const textResult = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const textResult = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(textResult.status).toBe(0);
     expect(textResult.stdout).toContain(`任务：${id} · done`);
     expect(textResult.stdout).toContain('结果：已完成');
     expect(textResult.stdout).toContain('投递：待投递/待重试');
-  });
+  }), TASK_CASE_MS);
 
-  it('done + command exitCode 7 stays a completed task with delivery submitted', async () => {
-    const { root, claw } = await fixture();
+  it('done + command exitCode 7 stays a completed task with delivery submitted', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(2);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id, {
@@ -280,7 +267,7 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     await writePacket(claw, packetId, id);
     await writeSubmission(claw, packetId);
 
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(0);
     expect(json(jsonResult)).toMatchObject({
       queueState: 'done',
@@ -290,15 +277,14 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       exitCode: 7,
     });
 
-    const textResult = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const textResult = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(textResult.status).toBe(0);
     expect(textResult.stdout).toContain('结果：已完成');
     expect(textResult.stdout).toContain('退出码：7');
     expect(textResult.stdout).not.toContain('结果：任务失败');
-  });
+  }), TASK_CASE_MS);
 
-  it('failed + submitted shows the task-level failure and the delivery fact separately', async () => {
-    const { root, claw } = await fixture();
+  it('failed + submitted shows the task-level failure and the delivery fact separately', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(3);
     writeTask(claw, TASKS_QUEUES_FAILED_DIR, id);
     writeRecord(claw, makeRecord(id, {
@@ -311,7 +297,7 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     await writePacket(claw, packetId, id);
     await writeSubmission(claw, packetId);
 
-    const result = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({
       queueState: 'failed',
@@ -321,14 +307,13 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       deliveryState: 'submitted',
       error: 'Task cancelled',
     });
-  });
+  }), TASK_CASE_MS);
 
-  it('historical terminal without v2 is visibly unknown and never becomes a delivery', async () => {
-    const { root, claw } = await fixture();
+  it('historical terminal without v2 is visibly unknown and never becomes a delivery', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(4);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
 
-    const result = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({
       queueState: 'done',
@@ -336,18 +321,17 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       deliveryState: 'historical_unknown',
       attempts: [],
     });
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.stdout).toContain('历史投递状态未知');
-  });
+  }), TASK_CASE_MS);
 
-  it('not_found exits 1 for text and JSON', async () => {
-    const { root } = await fixture();
+  it('not_found exits 1 for text and JSON', context => taskCase(context, async ({ runCli }) => {
     const id = idFor(5);
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stderr).toContain(`Task not found: ${id}`);
 
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(1);
     expect(json(jsonResult)).toMatchObject({
       taskId: id,
@@ -356,10 +340,9 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       resultState: 'not_found',
       deliveryState: 'not_found',
     });
-  });
+  }), TASK_CASE_MS);
 
-  it('resolves an 8-char short id through the persisted owner map', async () => {
-    const { root, claw } = await fixture();
+  it('resolves an 8-char short id through the persisted owner map', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(6);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id));
@@ -368,20 +351,19 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       [makeShortTaskId(id.slice(0, 8))]: id,
     }));
 
-    const result = await runCli(root, ['task', 'status', id.slice(0, 8), '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'status', id.slice(0, 8), '--claw', 'alice', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({ taskId: id, found: true, queueState: 'done' });
-  });
+  }), TASK_CASE_MS);
 
-  it('corrupt completion evidence exits 1 and is locatable, not an empty success', async () => {
-    const { root, claw } = await fixture();
+  it('corrupt completion evidence exits 1 and is locatable, not an empty success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(7);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     const dir = path.join(claw, TASKS_QUEUES_RESULTS_DIR, id);
     mkdirSync(dir, { recursive: true });
     writeFileSync(path.join(dir, 'result-envelope.json'), '{ broken');
 
-    const result = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(result.status).toBe(1);
     const payload = json(result);
     expect(payload).toMatchObject({
@@ -391,13 +373,12 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     });
     expect(payload.evidence).toBeDefined();
 
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('结果状态无法确认');
-  });
+  }), TASK_CASE_MS);
 
-  it('deliveries lists known rows together with a corrupt row and exits 1', async () => {
-    const { root, claw } = await fixture();
+  it('deliveries lists known rows together with a corrupt row and exits 1', context => taskCase(context, async ({ claw, runCli }) => {
     const pendingId = idFor(11);
     const submittedId = idFor(12);
     const historicalId = idFor(13);
@@ -420,7 +401,7 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     writeFileSync(path.join(corruptDir, 'result-envelope.json'), '{ broken');
     writeTask(claw, TASKS_QUEUES_RUNNING_DIR, runningId);
 
-    const result = await runCli(root, ['task', 'deliveries', '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'deliveries', '--claw', 'alice', '--json']);
     expect(result.status).toBe(1);
     const payload = json(result);
     expect(payload.total).toBe(5);
@@ -431,49 +412,46 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(byId.get(corruptId)).toMatchObject({ resultState: 'unknown', deliveryState: 'unknown' });
     expect(byId.get(runningId)).toMatchObject({ queueState: 'running', resultState: 'active', deliveryState: 'not_applicable' });
 
-    const text = await runCli(root, ['task', 'deliveries', '--claw', 'alice']);
+    const text = await runCli(['task', 'deliveries', '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('Total: 5 task(s)');
     expect(text.stdout).toContain(pendingId);
-  });
+  }), TASK_CASE_MS);
 
-  it('pending delivery alone is a legal exit 0 in the list', async () => {
-    const { root, claw } = await fixture();
+  it('pending delivery alone is a legal exit 0 in the list', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(16);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id));
     await writePacket(claw, idFor(116), id);
 
-    const result = await runCli(root, ['task', 'deliveries', '--claw', 'alice', '--json']);
+    const result = await runCli(['task', 'deliveries', '--claw', 'alice', '--json']);
     expect(result.status).toBe(0);
     expect(json(result).entries).toHaveLength(1);
 
-    const text = await runCli(root, ['task', 'deliveries', '--claw', 'alice']);
+    const text = await runCli(['task', 'deliveries', '--claw', 'alice']);
     expect(text.status).toBe(0);
     expect(text.stdout).toContain('pending');
-  });
+  }), TASK_CASE_MS);
 
-  it('queries a Motion-owned task through the registered guard path', async () => {
-    const { root, chestnut } = await fixture();
+  it('queries a Motion-owned task through the registered guard path', context => taskCase(context, async ({ chestnut, runCli }) => {
     const motionDir = path.join(chestnut, 'motion');
     const id = idFor(17);
     writeTask(motionDir, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(motionDir, makeRecord(id));
 
-    const result = await runCli(root, ['task', 'status', id, '--claw', 'motion', '--json']);
+    const result = await runCli(['task', 'status', id, '--claw', 'motion', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({ taskId: id, queueState: 'done', resultState: 'completed' });
-  });
+  }), TASK_CASE_MS);
 
-  it('cancellation applied is visible in JSON/text but never presented as finished', async () => {
-    const { root, claw } = await fixture();
+  it('cancellation applied is visible in JSON/text but never presented as finished', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(31);
     writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
     const nextAtMs = Date.parse('2026-12-02T00:33:00.000Z');
     const { requestId } = writeCancellation(claw, id, { state: 'applied', nextAtMs });
     const before = hashTree(claw);
 
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(0);
     expect(json(jsonResult)).toMatchObject({
       queueState: 'running',
@@ -482,15 +460,14 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
         nextAttemptAt: '2026-12-02T00:33:00.000Z',
       },
     });
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(0);
     expect(text.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
     expect(text.stdout).not.toContain('取消：执行已结算');
     expect(hashTree(claw)).toBe(before);
-  });
+  }), TASK_CASE_MS);
 
-  it('an unconfirmed cancellation keeps the diagnostic and exits non-success', async () => {
-    const { root, claw } = await fixture();
+  it('an unconfirmed cancellation keeps the diagnostic and exits non-success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(32);
     writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
     writeCancellation(claw, id, {
@@ -498,7 +475,7 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
       evidence: { path: 'x', reason: 'policy_mismatch' }, nextAtMs: Date.parse('2026-12-02T00:34:00.000Z'),
     });
     const before = hashTree(claw);
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(1);
     expect(json(jsonResult).cancellation).toMatchObject({
       state: 'unconfirmed', reason: 'stop_request_access_policy_mismatch',
@@ -506,78 +483,74 @@ describe('Phase 2296 Step K: task status/deliveries CLI', () => {
     });
     expect(JSON.stringify(json(jsonResult).cancellation)).toContain('policy_mismatch');
 
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('取消：状态尚未确认；请求和诊断记录已保留。');
     expect(hashTree(claw)).toBe(before);
-  });
+  }), TASK_CASE_MS);
 
-  it('a settled cancellation shows the real result without calling it a cancel success', async () => {
-    const { root, claw } = await fixture();
+  it('a settled cancellation shows the real result without calling it a cancel success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(33);
     writeTask(claw, TASKS_QUEUES_FAILED_DIR, id);
     writeRecord(claw, makeRecord(id, {
       terminal: 'failed', disposition: 'cancelled', isError: true, content: 'original-owner-body',
     }));
     writeCancellation(claw, id, { state: 'settled' }, { target: false, intent: true });
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(0);
     expect(text.stdout).toContain('取消：执行已结算，结果见任务结果。');
     expect(text.stdout).not.toContain('取消：执行者已接收');
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(0);
     expect(json(jsonResult)).toMatchObject({
       queueState: 'failed', resultState: 'failed', disposition: 'cancelled',
       cancellation: { state: 'settled' },
     });
-  });
+  }), TASK_CASE_MS);
 
-  it('R4-03: owner ended but ATS completion is not committed shows completion_pending and exits non-success', async () => {
-    const { root, claw } = await fixture();
+  it('R4-03: owner ended but ATS completion is not committed shows completion_pending and exits non-success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(34);
     writeTask(claw, TASKS_QUEUES_RUNNING_DIR, id);
     writeCancellation(claw, id, { state: 'settled' });
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(1);
     expect(json(jsonResult).cancellation).toMatchObject({
       state: 'completion_pending',
       evidence: { owner: 'ended', completion: 'pending' },
     });
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('取消：执行已有结束记录，任务结果尚未完成提交。');
     expect(text.stdout).not.toContain('取消：执行已结算');
-  });
+  }), TASK_CASE_MS);
 
-  it('R4-04: settled execution and pending delivery remain two independent facts', async () => {
-    const { root, claw } = await fixture();
+  it('R4-04: settled execution and pending delivery remain two independent facts', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(35);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id));
     writeCancellation(claw, id, { state: 'settled' }, { target: false, intent: true });
-    const jsonResult = await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json']);
+    const jsonResult = await runCli(['task', 'status', id, '--claw', 'alice', '--json']);
     expect(jsonResult.status).toBe(0);
     expect(json(jsonResult)).toMatchObject({
       resultState: 'completed', deliveryState: 'pending', cancellation: { state: 'settled' },
     });
-    const text = await runCli(root, ['task', 'status', id, '--claw', 'alice']);
+    const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.stdout).toContain('取消：执行已结算，结果见任务结果。');
     expect(text.stdout).toContain('投递：待投递/待重试');
-  });
+  }), TASK_CASE_MS);
 
-  it('is read-only: status and deliveries leave every file byte unchanged', async () => {
-    const { root, claw } = await fixture();
+  it('is read-only: status and deliveries leave every file byte unchanged', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(21);
     writeTask(claw, TASKS_QUEUES_DONE_DIR, id);
     writeRecord(claw, makeRecord(id));
     await writePacket(claw, idFor(121), id);
     const before = hashTree(claw);
 
-    expect((await runCli(root, ['task', 'status', id, '--claw', 'alice', '--json'])).status).toBe(0);
-    expect((await runCli(root, ['task', 'deliveries', '--claw', 'alice', '--json'])).status).toBe(0);
-    expect((await runCli(root, ['task', 'status', id, '--claw', 'alice'])).status).toBe(0);
+    expect((await runCli(['task', 'status', id, '--claw', 'alice', '--json'])).status).toBe(0);
+    expect((await runCli(['task', 'deliveries', '--claw', 'alice', '--json'])).status).toBe(0);
+    expect((await runCli(['task', 'status', id, '--claw', 'alice'])).status).toBe(0);
 
     expect(hashTree(claw)).toBe(before);
     expect(existsSync(path.join(claw, TASKS_QUEUES_RESULTS_DIR, id, 'result-envelope.json'))).toBe(true);
-  });
+  }), TASK_CASE_MS);
 });
