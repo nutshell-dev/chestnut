@@ -432,18 +432,17 @@ const INTEGRATION_IO_FILES = [
   // Phase 2332 Step C: real configuration/SDK/L2/StepExecutor evidence IO.
   'tests/integration/llm-call-defaults-completion.test.ts',
   // Phase 2321 Step H: real SDK/durable recovery/fallback/Assembly evidence IO.
-  'tests/foundation/llm-provider/response-evidence-protocols.test.ts',
+  // Phase 2372 Step E: response-evidence-protocols moved to fast after switching
+  // its single-module audit IO to NoFsyncFileSystem.
   'tests/integration/llm-response-evidence-recovery.test.ts',
   'tests/integration/llm-response-evidence-fallback.test.ts',
   'tests/assembly/llm-response-evidence.integration.test.ts',
   // Phase 2321 Step D: real Orchestrator/factory/SDK/event sink/AuditWriter to disk.
   'tests/integration/llm-response-evidence.test.ts',
-  'tests/core/async-task-system/completion-owner-retry.test.ts',
-  'tests/core/async-task-system/production-completion-lifecycle.test.ts',
-  // Phase 2296 Step L: A01-A25 matrix over real FS, Messaging and ATS owners.
-  'tests/core/async-task-system/unified-delivery-matrix.test.ts',
-  // Phase 2284 Step F1: real execution records, checkpoint resume and crash boundaries.
-  'tests/core/async-task-system/execution-context-blocked.test.ts',
+  // Phase 2372 Step E: 4 single-module ATS completion/delivery suites moved to
+  // fast after switching to NoFsyncFileSystem; cross-process durability remains
+  // covered by tests/integration/ats-unified-delivery.test.ts and
+  // tests/integration/restart-cancel-delivery.test.ts.
   // Phase 2284 Step E: real two-claw broadcast search and borrowed-grant rejection.
   'tests/core/claw-topology/inherited-broadcast.test.ts',
   // Phase 2284 Step C: durable access-admission evidence and write-failure barriers.
