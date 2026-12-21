@@ -1,14 +1,13 @@
 /**
  * Test-only loader for running production TypeScript sources in a real Node
  * child process. It resolves the project's `.js` specifiers to sibling `.ts`
- * files and transforms them with the project's TypeScript compiler.
+ * files and transforms them with Node's built-in `stripTypeScriptTypes`.
  * This file is a fixture, never part of the product build.
  */
-import { registerHooks } from 'node:module';
+import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import ts from 'typescript';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 function local(url) {
@@ -32,15 +31,16 @@ registerHooks({
       return nextLoad(url, context);
     }
     const fileName = fileURLToPath(url);
-    const result = ts.transpileModule(readFileSync(fileName, 'utf8'), {
-      fileName, reportDiagnostics: true,
-      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022,
-        verbatimModuleSyntax: true, inlineSourceMap: true, inlineSources: true },
-    });
-    const errors = result.diagnostics?.filter(d => d.category === ts.DiagnosticCategory.Error) ?? [];
-    if (errors.length) throw new SyntaxError(fileName + '\n' + ts.formatDiagnostics(errors, {
-      getCurrentDirectory: () => root, getCanonicalFileName: name => name, getNewLine: () => '\n',
-    }));
-    return { format: 'module', source: result.outputText, shortCircuit: true };
+    try {
+      const source = stripTypeScriptTypes(readFileSync(fileName, 'utf8'), {
+        mode: 'transform',
+        sourceUrl: fileName,
+      });
+      return { format: 'module', source, shortCircuit: true };
+    } catch (error) {
+      throw new SyntaxError(`Failed to transform ${fileName}: ${error instanceof Error ? error.message : String(error)}`, {
+        cause: error,
+      });
+    }
   },
 });
