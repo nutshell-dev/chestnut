@@ -28,20 +28,45 @@ import { computeDynamicCallTimeoutMs, estimatePromptTokens } from '../../../src/
 import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
-/** Real-timer mock tracks: slow enough to keep the hedge open, fast enough to win after startup. */
-const HEDGE_SLOW_CALL_DELAY_MS = 500;
-const HEDGE_PRIMARY_STREAM_DELAY_MS = 100;
-const HEDGE_FAST_CALL_DELAY_MS = 50;
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function waitForGate(gate: Promise<void> | 'pending', signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (gate !== 'pending') {
+      gate.then(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, error => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    }
+  });
+}
 
 function createMockProvider(
   name: string,
   opts: {
     streamChunks?: ProviderStreamChunk[];
     streamError?: Error;
-    streamDelayMs?: number;
+    streamGate?: Promise<void> | 'pending';
+    onStreamEntered?: () => void;
     callResponse?: LLMResponse;
     callError?: Error;
-    callDelayMs?: number;
+    callGate?: Promise<void> | 'pending';
     measurementRequestId?: string;
     inputTokens?: number;
     onCallOptions?: (options: LLMCallOptions) => void;
@@ -73,22 +98,14 @@ function createMockProvider(
           },
         });
       }
-      if (opts.callDelayMs) {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, opts.callDelayMs);
-          callOpts?.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('AbortError'));
-          });
-        });
-      }
+      if (opts.callGate) await waitForGate(opts.callGate, callOpts?.signal);
       if (opts.callError) throw opts.callError;
       return opts.callResponse ?? {
         content: [{ type: 'text', text: `Response from ${name}` }],
         stop_reason: 'end_turn',
       };
     },
-    stream: opts.streamChunks || opts.streamError
+    stream: opts.streamChunks || opts.streamError || opts.streamGate
       ? async function* (streamOpts?: LLMCallOptions) {
           if (streamOpts) opts.onStreamOptions?.(streamOpts);
           if (opts.measurementRequestId) {
@@ -101,15 +118,8 @@ function createMockProvider(
           },
             });
           }
-          if (opts.streamDelayMs) {
-            await new Promise<void>((resolve, reject) => {
-              const timer = setTimeout(resolve, opts.streamDelayMs);
-              streamOpts?.signal?.addEventListener('abort', () => {
-                clearTimeout(timer);
-                reject(new Error('AbortError'));
-              });
-            });
-          }
+          opts.onStreamEntered?.();
+          if (opts.streamGate) await waitForGate(opts.streamGate, streamOpts?.signal);
           if (opts.streamError) throw opts.streamError;
           for (const chunk of (opts.streamChunks ?? [])) {
             yield chunk;
@@ -189,7 +199,7 @@ describe('LLMOrchestratorImpl hedge mode (Phase 737)', () => {
         content: [{ type: 'text', text: 'fb response' }],
         stop_reason: 'end_turn',
       },
-      callDelayMs: HEDGE_SLOW_CALL_DELAY_MS,
+      callGate: 'pending',
     });
     const service = createOrchestrator(primary, [fallback]);
     forceProviderWaiting(service, 0, 'transient');
@@ -237,9 +247,12 @@ describe('LLMOrchestratorImpl hedge mode (Phase 737)', () => {
   it('hedge_fallback_committed: primary slow/fail, fallback wins, wrap as stream', async () => {
     let primaryTimeoutMs: number | undefined;
     let fallbackTimeoutMs: number | undefined;
+    const primaryEntered = createDeferred();
+    const releaseFallback = createDeferred();
     const primary = createMockProvider('primary', {
       streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
-      streamDelayMs: HEDGE_PRIMARY_STREAM_DELAY_MS,
+      streamGate: 'pending',
+      onStreamEntered: primaryEntered.resolve,
       measurementRequestId: 'hedge-primary-request',
       inputTokens: 10,
       onStreamOptions: options => { primaryTimeoutMs = options.timeoutMs; },
@@ -250,7 +263,7 @@ describe('LLMOrchestratorImpl hedge mode (Phase 737)', () => {
         stop_reason: 'end_turn',
         usage: { inputTokens: 10, outputTokens: 5 },
       },
-      callDelayMs: HEDGE_FAST_CALL_DELAY_MS,
+      callGate: releaseFallback.promise,
       measurementRequestId: 'hedge-fallback-request',
       inputTokens: 50_000,
       onCallOptions: options => { fallbackTimeoutMs = options.timeoutMs; },
@@ -261,12 +274,20 @@ describe('LLMOrchestratorImpl hedge mode (Phase 737)', () => {
     const observations: InputMeasurementObservation[] = [];
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const c of service.stream({
-      messages: [{ role: 'user', content: 'hi' }],
-      onInputMeasurement: fact => observations.push(fact),
-    })) {
-      chunks.push(c);
+    const collecting = (async () => {
+      for await (const c of service.stream({
+        messages: [{ role: 'user', content: 'hi' }],
+        onInputMeasurement: fact => observations.push(fact),
+      })) {
+        chunks.push(c);
+      }
+    })();
+    try {
+      await primaryEntered.promise;
+    } finally {
+      releaseFallback.resolve();
     }
+    await collecting;
 
     expect(events.some((e) => e.type === 'hedge_started')).toBe(true);
     expect(events.some((e) => e.type === 'hedge_fallback_committed')).toBe(true);

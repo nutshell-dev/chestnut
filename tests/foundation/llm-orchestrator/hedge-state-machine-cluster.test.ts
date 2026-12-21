@@ -21,14 +21,38 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { LLMStreamChunk } from '../../../src/foundation/llm-orchestrator/index.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
-/** Named real-timer tracks make each state-machine race ordering explicit. */
-const HEDGE_FAST_CALL_DELAY_MS = 50;
-const HEDGE_SLOW_CALL_DELAY_MS = 500;
-const HEDGE_ERROR_STREAM_DELAY_MS = 20;
-const HEDGE_ABORT_STREAM_DELAY_MS = 30;
-const HEDGE_FAST_FAIL_CALL_DELAY_MS = 5;
-const HEDGE_ABORT_RACE_DELAY_MS = 100;
-const HEDGE_POST_FAILURE_STREAM_DELAY_MS = 50;
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function flushTurn(): Promise<void> {
+  return new Promise<void>(resolve => setImmediate(resolve));
+}
+
+function waitForGate(gate: Promise<void> | 'pending', signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (gate !== 'pending') {
+      gate.then(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, error => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    }
+  });
+}
 
 function createMockProvider(
   name: string,
@@ -36,47 +60,37 @@ function createMockProvider(
     streamChunks?: ProviderStreamChunk[];
     streamError?: Error;
     streamErrorAfter?: number;
-    streamDelayMs?: number;
+    streamGate?: Promise<void> | 'pending';
+    onStreamEntered?: () => void;
+    onStreamYielded?: () => void;
     callResponse?: any;
     callError?: Error;
-    callDelayMs?: number;
+    callGate?: Promise<void> | 'pending';
+    onCallEntered?: () => void;
   } = {},
 ): ProviderAdapter {
   return {
     name,
     model: 'mock-model',
     async call(callOpts?: { signal?: AbortSignal }) {
-      if (opts.callDelayMs) {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, opts.callDelayMs);
-          callOpts?.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('AbortError'));
-          });
-        });
-      }
+      opts.onCallEntered?.();
+      if (opts.callGate) await waitForGate(opts.callGate, callOpts?.signal);
       if (opts.callError) throw opts.callError;
       return opts.callResponse ?? {
         content: [{ type: 'text', text: `Response from ${name}` }],
         stop_reason: 'end_turn',
       };
     },
-    stream: opts.streamChunks || opts.streamError || opts.streamErrorAfter !== undefined || opts.streamDelayMs
+    stream: opts.streamChunks || opts.streamError || opts.streamErrorAfter !== undefined || opts.streamGate
       ? async function* (streamOpts?: { signal?: AbortSignal }) {
-          if (opts.streamDelayMs) {
-            await new Promise<void>((resolve, reject) => {
-              const timer = setTimeout(resolve, opts.streamDelayMs);
-              streamOpts?.signal?.addEventListener('abort', () => {
-                clearTimeout(timer);
-                reject(new Error('AbortError'));
-              });
-            });
-          }
+          opts.onStreamEntered?.();
+          if (opts.streamGate) await waitForGate(opts.streamGate, streamOpts?.signal);
           if (opts.streamError && !opts.streamChunks) throw opts.streamError;
           const chunks = opts.streamChunks ?? [];
           let count = 0;
           for (const chunk of chunks) {
             yield chunk;
+            opts.onStreamYielded?.();
             count++;
             if (opts.streamErrorAfter !== undefined && count >= opts.streamErrorAfter) {
               throw opts.streamError ?? new Error('stream error');
@@ -138,15 +152,29 @@ describe('hedge state machine cluster (phase 991)', () => {
   describe('typed context candidate failover', () => {
     it('A-error typed context does not abort a B track that can still succeed', async () => {
       const providerError = new LLMContextExceededError('primary', 413, 'too large');
-      const primary = createMockProvider('primary', { streamError: providerError });
-      const fallback = createMockProvider('fb1', { callDelayMs: HEDGE_FAST_CALL_DELAY_MS });
+      const primaryFailed = createDeferred();
+      const releaseFallback = createDeferred();
+      const primary = createMockProvider('primary', {
+        streamError: providerError,
+        onStreamEntered: primaryFailed.resolve,
+      });
+      const fallback = createMockProvider('fb1', { callGate: releaseFallback.promise });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const emitted = attachEventSpy(service);
       const primaryStateBefore = structuredClone(providerStatesOf(service)[0]);
 
       const chunks: LLMStreamChunk[] = [];
-      for await (const chunk of service.stream({ messages: [] })) chunks.push(chunk);
+      const collecting = (async () => {
+        for await (const chunk of service.stream({ messages: [] })) chunks.push(chunk);
+      })();
+      try {
+        await primaryFailed.promise;
+        await flushTurn();
+      } finally {
+        releaseFallback.resolve();
+      }
+      await collecting;
 
       expect(chunks).toEqual([
         { type: 'text_delta', delta: 'Response from fb1' },
@@ -163,19 +191,30 @@ describe('hedge state machine cluster (phase 991)', () => {
 
     it('A post-content typed context resets and commits the still-running B track', async () => {
       const providerError = new LLMContextExceededError('primary', 413, 'too large');
+      const primaryFailed = createDeferred();
+      const releaseFallback = createDeferred();
       const primary = createMockProvider('primary', {
         streamChunks: [{ type: 'text_delta', delta: 'partial' }],
         streamError: providerError,
         streamErrorAfter: 1,
+        onStreamYielded: primaryFailed.resolve,
       });
-      const fallback = createMockProvider('fb1', { callDelayMs: HEDGE_FAST_CALL_DELAY_MS });
+      const fallback = createMockProvider('fb1', { callGate: releaseFallback.promise });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const emitted = attachEventSpy(service);
       const primaryStateBefore = structuredClone(providerStatesOf(service)[0]);
       const chunks: LLMStreamChunk[] = [];
-
-      for await (const chunk of service.stream({ messages: [] })) chunks.push(chunk);
+      const collecting = (async () => {
+        for await (const chunk of service.stream({ messages: [] })) chunks.push(chunk);
+      })();
+      try {
+        await primaryFailed.promise;
+        await flushTurn();
+      } finally {
+        releaseFallback.resolve();
+      }
+      await collecting;
 
       expect(chunks).toEqual([
         { type: 'text_delta', delta: 'partial' },
@@ -194,19 +233,31 @@ describe('hedge state machine cluster (phase 991)', () => {
 
     it('B-error then A typed context preserves both failures in a mixed aggregate', async () => {
       const providerError = new LLMContextExceededError('primary', 413, 'too large');
+      const fallbackFailed = createDeferred();
+      const releasePrimary = createDeferred();
       const primary = createMockProvider('primary', {
-        streamDelayMs: HEDGE_ERROR_STREAM_DELAY_MS,
+        streamGate: releasePrimary.promise,
         streamError: providerError,
       });
       const fallback = createMockProvider('fb1', {
         callError: new LLMNetworkError('fb1', new Error('offline')),
+        onCallEntered: fallbackFailed.resolve,
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
 
       let caught: unknown;
-      try {
+      const consuming = (async () => {
         for await (const _chunk of service.stream({ messages: [] })) { /* drain */ }
+      })();
+      try {
+        try {
+          await fallbackFailed.promise;
+          await flushTurn();
+        } finally {
+          releasePrimary.resolve();
+        }
+        await consuming;
       } catch (error) {
         caught = error;
       }
@@ -229,14 +280,13 @@ describe('hedge state machine cluster (phase 991)', () => {
           { type: 'text_delta', delta: 'c4' },
           { type: 'done', stopReason: 'end_turn' },
         ],
-        streamDelayMs: HEDGE_ERROR_STREAM_DELAY_MS,
       });
       const fallback = createMockProvider('fb1', {
         callResponse: {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: HEDGE_SLOW_CALL_DELAY_MS,
+        callGate: 'pending',
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
@@ -267,33 +317,44 @@ describe('hedge state machine cluster (phase 991)', () => {
 
     it('B-error-then-A-win drain loop throws AbortError when user aborts mid-drain', async () => {
       const abortCtrl = new AbortController();
+      const fallbackFailed = createDeferred();
+      const releasePrimary = createDeferred();
       const primary = createMockProvider('primary', {
         streamChunks: [
           { type: 'text_delta', delta: 'c1' },
           { type: 'text_delta', delta: 'c2' },
           { type: 'text_delta', delta: 'c3' },
         ],
-        streamDelayMs: HEDGE_ABORT_STREAM_DELAY_MS,
+        streamGate: releasePrimary.promise,
       });
       const fallback = createMockProvider('fb1', {
         callError: new LLMNetworkError('fb1', new Error('ECONNREFUSED')),
-        callDelayMs: HEDGE_FAST_FAIL_CALL_DELAY_MS,
+        onCallEntered: fallbackFailed.resolve,
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
 
       const chunks: LLMStreamChunk[] = [];
       let caught: Error | undefined;
-      try {
-        for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl.signal })) {
-          chunks.push(c);
-          if (chunks.length === 1) {
-            abortCtrl.abort();
+      const consuming = (async () => {
+        try {
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl.signal })) {
+            chunks.push(c);
+            if (chunks.length === 1) {
+              abortCtrl.abort();
+            }
           }
+        } catch (e) {
+          caught = e as Error;
         }
-      } catch (e) {
-        caught = e as Error;
+      })();
+      try {
+        await fallbackFailed.promise;
+        await flushTurn();
+      } finally {
+        releasePrimary.resolve();
       }
+      await consuming;
 
       expect(caught).toBeDefined();
       expect(caught!.name).toBe('AbortError');
@@ -302,27 +363,28 @@ describe('hedge state machine cluster (phase 991)', () => {
 
     it('does not fallback when user aborts during hedge race', async () => {
       const abortCtrl = new AbortController();
+      const primaryEntered = createDeferred();
+      const fallbackEntered = createDeferred();
       const primary = createMockProvider('primary', {
-        streamDelayMs: HEDGE_ABORT_RACE_DELAY_MS,
+        streamGate: 'pending',
+        onStreamEntered: primaryEntered.resolve,
         streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
       });
       const fallback = createMockProvider('fb1', {
-        callDelayMs: HEDGE_ABORT_RACE_DELAY_MS,
+        callGate: 'pending',
+        onCallEntered: fallbackEntered.resolve,
         callError: new LLMNetworkError('fb1', new Error('ECONNREFUSED')),
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const primaryStateBefore = structuredClone(providerStatesOf(service)[0]);
 
-      // Abort mid-race, before either 100ms track settles
-      const ABORT_DELAY_MS = 10; // derive: enough for track promise to start but not resolve (>0, <100ms track delay)
-      const abortTimer = setTimeout(() => abortCtrl.abort(), ABORT_DELAY_MS);
-
-      await expect(async () => {
+      const consuming = (async () => {
         for await (const _ of service.stream({ messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl.signal })) {}
-      }).rejects.toThrowError(/Execution aborted/);
-
-      clearTimeout(abortTimer);
+      })();
+      await Promise.all([primaryEntered.promise, fallbackEntered.promise]);
+      abortCtrl.abort();
+      await expect(consuming).rejects.toThrowError(/Execution aborted/);
 
       // user abort must not be wrapped as all-providers-failed
       expect(providerStatesOf(service)[0]).toEqual(primaryStateBefore);
@@ -330,19 +392,16 @@ describe('hedge state machine cluster (phase 991)', () => {
 
     it('does not record provider failure when user aborts during A-win drain catch', async () => {
       const abortCtrl = new AbortController();
+      const releaseError = createDeferred();
       const primary: ProviderAdapter = {
         name: 'primary',
         model: 'mock-model',
         async call() {
           return { content: [{ type: 'text', text: 'primary response' }], stop_reason: 'end_turn' };
         },
-        async *stream(streamOpts?: { signal?: AbortSignal }) {
+        async *stream() {
           yield { type: 'text_delta', delta: 'c1' };
-          await new Promise<void>((resolve) => {
-            const NETWORK_ERROR_DELAY_MS = 50; // derive: >ABORT_DELAY_MS(10ms) so consumer aborts while stream is still "in-flight"
-            const timer = setTimeout(resolve, NETWORK_ERROR_DELAY_MS);
-            streamOpts?.signal?.addEventListener('abort', () => clearTimeout(timer));
-          });
+          await releaseError.promise;
           // Throw a real provider error even though user may have aborted
           throw new LLMNetworkError('primary', new Error('ECONNRESET'));
         },
@@ -352,7 +411,7 @@ describe('hedge state machine cluster (phase 991)', () => {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: HEDGE_SLOW_CALL_DELAY_MS,
+        callGate: 'pending',
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
@@ -365,7 +424,11 @@ describe('hedge state machine cluster (phase 991)', () => {
         for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }], signal: abortCtrl.signal })) {
           chunks.push(c);
           if (chunks.length === 1) {
-            abortCtrl.abort();
+            try {
+              abortCtrl.abort();
+            } finally {
+              releaseError.resolve();
+            }
           }
         }
       } catch (e) {
@@ -409,21 +472,31 @@ describe('hedge state machine cluster (phase 991)', () => {
     });
 
     it('B-error + A-error 双失败 → primary provider state records the error class', async () => {
+      const fallbackFailed = createDeferred();
+      const releasePrimary = createDeferred();
       const primary = createMockProvider('primary', {
         streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
-        streamDelayMs: HEDGE_POST_FAILURE_STREAM_DELAY_MS,
+        streamGate: releasePrimary.promise,
       });
       const fb1 = createMockProvider('fb1', {
         callError: new LLMNetworkError('fb1', new Error('ECONNREFUSED')),
+        onCallEntered: fallbackFailed.resolve,
       });
       const service = createOrchestrator(primary, [fb1]);
       forceProviderWaiting(service, 0, 'transient');
 
       const failuresBefore = providerStatesOf(service)[0].consecutiveFailures;
 
-      await expect(async () => {
+      const consuming = (async () => {
         for await (const _ of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {}
-      }).rejects.toThrow(LLMAllProvidersFailedError);
+      })();
+      try {
+        await fallbackFailed.promise;
+        await flushTurn();
+      } finally {
+        releasePrimary.resolve();
+      }
+      await expect(consuming).rejects.toThrow(LLMAllProvidersFailedError);
 
       const primaryState = providerStatesOf(service)[0];
       expect(primaryState.status).toBe('waiting');
@@ -483,7 +556,7 @@ describe('hedge state machine cluster (phase 991)', () => {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: HEDGE_SLOW_CALL_DELAY_MS,
+        callGate: 'pending',
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');

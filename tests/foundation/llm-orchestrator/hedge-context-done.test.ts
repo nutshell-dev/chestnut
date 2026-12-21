@@ -13,14 +13,45 @@ import { internalsOf, providerStatesOf, replaceProviderStates, lastSuccessProvid
 type LLMCallOptions = llmProviderCall.LLMCallOptions;
 type LLMResponse = llmProviderCall.LLMResponse;
 
-/** Delays the primary stream so the fallback failure is observed before its terminal context-done. */
-const PRIMARY_AFTER_FALLBACK_ERROR_DELAY_MS = 10;
+function createDeferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function flushTurn(): Promise<void> {
+  return new Promise<void>(resolve => setImmediate(resolve));
+}
+
+function waitForGate(gate: Promise<void> | 'pending', signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('AbortError'));
+      return;
+    }
+    const onAbort = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (gate !== 'pending') {
+      gate.then(() => {
+        signal?.removeEventListener('abort', onAbort);
+        resolve();
+      }, error => {
+        signal?.removeEventListener('abort', onAbort);
+        reject(error);
+      });
+    }
+  });
+}
 
 interface MockProviderOptions {
   streamChunks?: ProviderStreamChunk[];
-  streamDelayMs?: number;
+  streamGate?: Promise<void> | 'pending';
   callError?: Error;
-  callPending?: boolean;
+  callGate?: Promise<void> | 'pending';
+  onCallEntered?: () => void;
   callPromise?: Promise<LLMResponse>;
   measurementRequestId?: string;
 }
@@ -33,7 +64,8 @@ function createMockProvider(name: string, options: MockProviderOptions = {}) {
         provider: name, model: 'mock-model', inputSource: 'unlinked', reconciliation: 'no_usage',
       });
     }
-    if (options.callPending) return new Promise<never>(() => {});
+    options.onCallEntered?.();
+    if (options.callGate) await waitForGate(options.callGate, callOpts?.signal);
     if (options.callPromise) return options.callPromise;
     if (options.callError) throw options.callError;
     return {
@@ -53,9 +85,7 @@ function createMockProvider(name: string, options: MockProviderOptions = {}) {
               provider: name, model: 'mock-model', inputSource: 'unlinked', reconciliation: 'no_usage',
             });
           }
-          if (options.streamDelayMs) {
-            await new Promise(resolve => setTimeout(resolve, options.streamDelayMs));
-          }
+          if (options.streamGate) await waitForGate(options.streamGate, streamOpts?.signal);
           yield* options.streamChunks!;
         }
       : undefined,
@@ -202,8 +232,10 @@ describe('hedge primary context-done', () => {
   });
 
   it('B-error then A wins: uses the same terminal failure and cleans up A', async () => {
+    const fallbackFailed = createDeferred();
+    const releasePrimary = createDeferred();
     const primaryRaw = createMockProvider('primary', {
-      streamDelayMs: PRIMARY_AFTER_FALLBACK_ERROR_DELAY_MS,
+      streamGate: releasePrimary.promise,
       streamChunks: [
         { type: 'text_delta', delta: 'partial' },
         { type: 'done', stopReason: 'context_length_exceeded' },
@@ -213,12 +245,20 @@ describe('hedge primary context-done', () => {
     const returnSpy = spyOnPrimaryReturn(primaryRaw.provider);
     const fallback = createMockProvider('fallback', {
       callError: new LLMNetworkError('fallback', new Error('offline')),
+      onCallEntered: fallbackFailed.resolve,
       measurementRequestId: 'context-fallback-request',
     });
     const { service, events } = createOrchestrator(primaryRaw.provider, [fallback.provider]);
     const primaryStateBefore = structuredClone(providerStatesOf(service)[0]);
 
-    const result = await collectStream(service);
+    const collecting = collectStream(service);
+    try {
+      await fallbackFailed.promise;
+      await flushTurn();
+    } finally {
+      releasePrimary.resolve();
+    }
+    const result = await collecting;
 
     expectMixedContextFailure(result, events);
     expect(fallback.callSpy).toHaveBeenCalledTimes(1);
@@ -289,7 +329,7 @@ describe('hedge primary context-done', () => {
         { type: 'done', stopReason: 'end_turn' },
       ],
     });
-    const fallback = createMockProvider('fallback', { callPending: true });
+    const fallback = createMockProvider('fallback', { callGate: 'pending' });
     const { service, events } = createOrchestrator(primary.provider, [fallback.provider]);
 
     const result = await collectStream(service);
