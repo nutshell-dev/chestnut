@@ -365,16 +365,20 @@ describe('PiAiAdapter — openai-completions 协议', () => {
   });
 
   it('内部超时 → LLMTimeoutError', async () => {
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
-      await new Promise((resolve, reject) => {
-        init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')));
-      });
-    }));
-    /** Fifty milliseconds is enough for the adapter's real internal timer to fire. */
-    const INTERNAL_TIMEOUT_MS = 50;
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: INTERNAL_TIMEOUT_MS }));
-    await expect(adapter.call({ messages: [{ role: 'user', content: 'hi' }] }))
-      .rejects.toBeInstanceOf(LLMTimeoutError);
+    const NOMINAL_TIMEOUT_MS = 10_000;
+    vi.useFakeTimers();
+    try {
+      vi.stubGlobal('fetch', vi.fn().mockImplementation((_u: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
+        })));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_TIMEOUT_MS }));
+      const pending = adapter.call({ messages: [{ role: 'user', content: 'hi' }] }).catch((e) => e);
+      await vi.advanceTimersByTimeAsync(NOMINAL_TIMEOUT_MS);
+      expect(await pending).toBeInstanceOf(LLMTimeoutError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -672,44 +676,74 @@ describe('PiAiAdapter — Phase 2012 成功响应 context enforcement', () => {
  * - call 的 timeoutMs 仍是整次调用的 wall-clock 上限；
  * - 用户 abort 在首事件前后均归因为 ExternalAbortError，不误报 provider timeout。
  *
- * mock 方式同上：真实 pi-ai 协议解析 + 手搓可控滴流 SSE body（真实计时器，
- * 不用 fake timer 证明整条异步链）。
+ * mock 方式同上：真实 pi-ai 协议解析 + 可控步进 SSE body + 局部虚拟时钟，
+ * 由测试显式推进每一帧与超时时间，不依赖墙钟等待。
  */
 describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs call 总时长）', () => {
-  /** 可控滴流 SSE Response：按 delays 逐帧 enqueue；signal abort 时以 AbortError 终止 body（对齐真实 fetch 行为）。 */
-  function dripSseResponse(lines: string[], delays: number[], signal?: AbortSignal): Response {
-    const encoder = new TextEncoder();
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        let i = 0;
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const onAbort = () => {
-          if (timer) clearTimeout(timer);
-          controller.error(new DOMException('The operation was aborted', 'AbortError'));
-        };
-        signal?.addEventListener('abort', onAbort, { once: true });
-        const push = () => {
-          if (i >= lines.length) {
-            signal?.removeEventListener('abort', onAbort);
-            controller.close();
-            return;
-          }
-          const idx = i++;
-          timer = setTimeout(() => {
-            controller.enqueue(encoder.encode(`${lines[idx]}\n\n`));
-            push();
-          }, delays[idx] ?? 0);
-        };
-        push();
-      },
-    });
-    return new Response(stream, {
-      status: 200,
-      headers: { 'content-type': 'text/event-stream' },
-    });
+  const NOMINAL_STREAM_TIMEOUT_MS = 10_000;
+  const NOMINAL_CALL_TIMEOUT_MS = 10_000;
+
+  interface ControllableSse {
+    response: Response;
+    pushNext(): void;
+    pushAll(): void;
   }
 
-  /** 三段文本滴流帧（delta a / delta b / finish stop + usage）。 */
+  /** 可控步进 SSE Response：测试逐帧 enqueue；signal abort 时以 AbortError 终止 body（对齐真实 fetch 行为）。 */
+  function createControllableSseResponse(lines: string[], signal?: AbortSignal): ControllableSse {
+    const encoder = new TextEncoder();
+    let streamController!: ReadableStreamDefaultController<Uint8Array>;
+    let index = 0;
+    let closed = false;
+
+    const onAbort = () => {
+      if (closed) return;
+      closed = true;
+      streamController.error(new DOMException('The operation was aborted', 'AbortError'));
+    };
+
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        if (signal?.aborted) {
+          onAbort();
+          return;
+        }
+        signal?.addEventListener('abort', onAbort, { once: true });
+      },
+      cancel() {
+        closed = true;
+        signal?.removeEventListener('abort', onAbort);
+      },
+    });
+
+    const pushNext = () => {
+      if (closed) return;
+      if (index < lines.length) {
+        streamController.enqueue(encoder.encode(`${lines[index++]}\n\n`));
+      }
+      if (index >= lines.length && !closed) {
+        closed = true;
+        signal?.removeEventListener('abort', onAbort);
+        streamController.close();
+      }
+    };
+
+    const pushAll = () => {
+      while (!closed && index < lines.length) pushNext();
+    };
+
+    return {
+      response: new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+      pushNext,
+      pushAll,
+    };
+  }
+
+  /** 三段文本帧（delta a / delta b / finish stop + usage）。 */
   function dripFrames(): unknown[] {
     return [
       { id: 'c1', object: 'chat.completion.chunk', choices: [{ index: 0, delta: { role: 'assistant', content: 'a' }, finish_reason: null }] },
@@ -730,103 +764,160 @@ describe('PiAiAdapter — Phase 1941 时限分层（stream 首事件时限 vs ca
   }
 
   it('stream 首事件迟于 timeoutMs → LLMTimeoutError（provider/timeoutMs 可审计）', async () => {
-    /** The 400ms first frame arrives after the 100ms handshake deadline. */
-    const STREAM_FIRST_EVENT_TIMEOUT_MS = 100;
-    const LATE_FIRST_EVENT_DELAY_MS = 400;
-    const FOLLOW_UP_EVENT_DELAY_MS = 10;
-    const FINAL_EVENT_DELAY_MS = 5;
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [LATE_FIRST_EVENT_DELAY_MS, FOLLOW_UP_EVENT_DELAY_MS, FOLLOW_UP_EVENT_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: STREAM_FIRST_EVENT_TIMEOUT_MS }));
-    const err = await collectStream(adapter).catch((e) => e);
-    expect(err).toBeInstanceOf(LLMTimeoutError);
-    expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: STREAM_FIRST_EVENT_TIMEOUT_MS });
+    vi.useFakeTimers();
+    try {
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        const sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const pending = collectStream(adapter).catch((e) => e);
+      await fetchStarted;
+      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS);
+      const err = await pending;
+      expect(err).toBeInstanceOf(LLMTimeoutError);
+      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: NOMINAL_STREAM_TIMEOUT_MS });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stream 首事件及时到达、持续 chunk 总时长超过 timeoutMs → 成功完成（缺陷回归）', async () => {
-    /** First frame beats 150ms; two 250ms gaps make total stream time exceed it. */
-    const STREAM_HANDSHAKE_TIMEOUT_MS = 150;
-    const FIRST_EVENT_DELAY_MS = 20;
-    const CHUNK_DELAY_MS = 250;
-    const FINAL_EVENT_DELAY_MS = 5;
-    // 旧行为：内部总时长 timer 误杀；修复后首 event 即清除该 timer。
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [FIRST_EVENT_DELAY_MS, CHUNK_DELAY_MS, CHUNK_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: STREAM_HANDSHAKE_TIMEOUT_MS }));
-    const chunks = await collectStream(adapter);
-    const deltas = chunks.filter((c) => c.type === 'text_delta').map((c) => (c as { delta: string }).delta);
-    expect(deltas).toEqual(['a', 'b']);
-    expect(chunks.some((c) => c.type === 'done')).toBe(true);
+    vi.useFakeTimers();
+    try {
+      let sse!: ControllableSse;
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }] });
+      const firstP = iter.next();
+      await fetchStarted;
+      sse.pushNext();
+      const first = await firstP;
+      expect(first.done).toBe(false);
+      // 首 event 已交付且握手 timer 已清除；跨越多个标称时限也不得误杀后续流。
+      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 3);
+      sse.pushAll();
+      const chunks: ProviderStreamChunk[] = first.done ? [] : [first.value];
+      for await (const chunk of iter) chunks.push(chunk);
+      const deltas = chunks.filter((c) => c.type === 'text_delta').map((c) => (c as { delta: string }).delta);
+      expect(deltas).toEqual(['a', 'b']);
+      expect(chunks.some((c) => c.type === 'done')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stream 首事件后消费方提前关闭 → cleanup 执行，无残留 abort/泄漏', async () => {
-    /** First frame precedes the 100ms timeout; later frames keep the stream open. */
-    const STREAM_FIRST_EVENT_TIMEOUT_MS = 100;
-    const FIRST_EVENT_DELAY_MS = 20;
-    const LATER_CHUNK_DELAY_MS = 150;
-    const FINAL_EVENT_DELAY_MS = 5;
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [FIRST_EVENT_DELAY_MS, LATER_CHUNK_DELAY_MS, LATER_CHUNK_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: STREAM_FIRST_EVENT_TIMEOUT_MS }));
-    const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }] });
-    const first = await iter.next();
-    expect(first.done).toBe(false);
-    // 消费方提前 return（等价 break for-await）→ generator finally 必须跑 cleanup
-    await iter.return(undefined);
-    // Twice the configured timeout crosses the window where a stale timer would fire.
-    const POST_RETURN_OBSERVE_MS = STREAM_FIRST_EVENT_TIMEOUT_MS * 2;
-    await new Promise((resolve) => setTimeout(resolve, POST_RETURN_OBSERVE_MS));
+    vi.useFakeTimers();
+    try {
+      let sse!: ControllableSse;
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }] });
+      const firstP = iter.next();
+      await fetchStarted;
+      sse.pushNext();
+      const first = await firstP;
+      expect(first.done).toBe(false);
+      // 消费方提前 return（等价 break for-await）→ generator finally 必须跑 cleanup。
+      await iter.return(undefined);
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stream 首事件后用户 abort（晚于 timeoutMs）→ ExternalAbortError 而非 LLMTimeoutError', async () => {
-    /** First frame clears the 100ms timer; abort at 150ms distinguishes attribution. */
-    const STREAM_FIRST_EVENT_TIMEOUT_MS = 100;
-    const FIRST_EVENT_DELAY_MS = 20;
-    const PENDING_CHUNK_DELAY_MS = 5_000;
-    const FOLLOW_UP_EVENT_DELAY_MS = 10;
-    const FINAL_EVENT_DELAY_MS = 5;
-    const USER_ABORT_AFTER_FIRST_EVENT_MS = 150;
-    const controller = new AbortController();
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [FIRST_EVENT_DELAY_MS, PENDING_CHUNK_DELAY_MS, FOLLOW_UP_EVENT_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: STREAM_FIRST_EVENT_TIMEOUT_MS }));
-    const pending = collectStream(adapter, { signal: controller.signal });
-    setTimeout(() => controller.abort({ type: 'user' }), USER_ABORT_AFTER_FIRST_EVENT_MS);
-    const err = await pending.catch((e) => e);
-    expect(err).toBeInstanceOf(ExternalAbortError);
-    expect((err as ExternalAbortError).cause).toEqual({ type: 'user' });
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let sse!: ControllableSse;
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const iter = adapter.stream({ messages: [{ role: 'user', content: 'hi' }], signal: controller.signal });
+      const firstP = iter.next();
+      await fetchStarted;
+      sse.pushNext();
+      const first = await firstP;
+      expect(first.done).toBe(false);
+      await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_TIMEOUT_MS * 2);
+      const nextP = iter.next().catch((e) => e);
+      controller.abort({ type: 'user' });
+      const err = await nextP;
+      expect(err).toBeInstanceOf(ExternalAbortError);
+      expect((err as ExternalAbortError).cause).toEqual({ type: 'user' });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('stream 首事件前用户 abort → ExternalAbortError（非 timeout）', async () => {
-    /** Abort at 30ms precedes both the 500ms first frame and 5000ms timeout. */
-    const PROVIDER_TIMEOUT_MS = 5_000;
-    const FIRST_EVENT_DELAY_MS = 500;
-    const FOLLOW_UP_EVENT_DELAY_MS = 10;
-    const FINAL_EVENT_DELAY_MS = 5;
-    const USER_ABORT_BEFORE_FIRST_EVENT_MS = 30;
-    const controller = new AbortController();
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [FIRST_EVENT_DELAY_MS, FOLLOW_UP_EVENT_DELAY_MS, FOLLOW_UP_EVENT_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: PROVIDER_TIMEOUT_MS }));
-    const pending = collectStream(adapter, { signal: controller.signal });
-    setTimeout(() => controller.abort({ type: 'user' }), USER_ABORT_BEFORE_FIRST_EVENT_MS);
-    const err = await pending.catch((e) => e);
-    expect(err).toBeInstanceOf(ExternalAbortError);
-    expect(err).not.toBeInstanceOf(LLMTimeoutError);
+    vi.useFakeTimers();
+    try {
+      const controller = new AbortController();
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        const sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_STREAM_TIMEOUT_MS }));
+      const pending = collectStream(adapter, { signal: controller.signal }).catch((e) => e);
+      await fetchStarted;
+      controller.abort({ type: 'user' });
+      const err = await pending;
+      expect(err).toBeInstanceOf(ExternalAbortError);
+      expect(err).not.toBeInstanceOf(LLMTimeoutError);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('call() 完整事件流超过 timeoutMs → LLMTimeoutError（总时长语义不变）', async () => {
-    /** Two 250ms gaps exceed the 100ms whole-call deadline after a 20ms first frame. */
-    const CALL_TIMEOUT_MS = 100;
-    const FIRST_EVENT_DELAY_MS = 20;
-    const CHUNK_DELAY_MS = 250;
-    const FINAL_EVENT_DELAY_MS = 5;
-    vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) =>
-      dripSseResponse(openaiSse(dripFrames()), [FIRST_EVENT_DELAY_MS, CHUNK_DELAY_MS, CHUNK_DELAY_MS, FINAL_EVENT_DELAY_MS], init.signal ?? undefined)));
-    const adapter = createLLMProvider(baseConfig({ timeoutMs: CALL_TIMEOUT_MS }));
-    const err = await adapter.call({ messages: [{ role: 'user', content: 'hi' }] }).catch((e) => e);
-    expect(err).toBeInstanceOf(LLMTimeoutError);
-    expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: CALL_TIMEOUT_MS });
+    vi.useFakeTimers();
+    try {
+      let sse!: ControllableSse;
+      let notifyFetchStarted!: () => void;
+      const fetchStarted = new Promise<void>((resolve) => { notifyFetchStarted = resolve; });
+      vi.stubGlobal('fetch', vi.fn().mockImplementation(async (_u: string, init: RequestInit) => {
+        sse = createControllableSseResponse(openaiSse(dripFrames()), init.signal ?? undefined);
+        notifyFetchStarted();
+        return sse.response;
+      }));
+      const adapter = createLLMProvider(baseConfig({ timeoutMs: NOMINAL_CALL_TIMEOUT_MS }));
+      const pending = adapter.call({ messages: [{ role: 'user', content: 'hi' }] }).catch((e) => e);
+      await fetchStarted;
+      sse.pushNext();
+      await vi.advanceTimersByTimeAsync(NOMINAL_CALL_TIMEOUT_MS);
+      const err = await pending;
+      expect(err).toBeInstanceOf(LLMTimeoutError);
+      expect((err as LLMTimeoutError).context).toMatchObject({ provider: 'test-provider', timeoutMs: NOMINAL_CALL_TIMEOUT_MS });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
