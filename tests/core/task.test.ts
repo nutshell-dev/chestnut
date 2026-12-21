@@ -37,8 +37,6 @@ import { makeTestPreparedSubagentInput } from '../helpers/agent-access.js';
 
 // Immediate shutdown forces the timeout path without a real wait.
 const IMMEDIATE_SHUTDOWN_TIMEOUT_MS = 1;
-// Give failure fixtures a brief drain window before replacing the system.
-const FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS = 200;
 // Bounded inbox delivery wait shared by timeout and fallback scenarios.
 const INBOX_DELIVERY_BUDGET_MS = 15_000;
 
@@ -119,7 +117,7 @@ function createHangingMockLLM(): LLMOrchestrator {
  * Difference from createHangingMockLLM: call() deliberately ignores signal, so
  * the executor-driven timeout is the only path that can break the hang.
  */
-function createAbortableHangingMockLLM(): LLMOrchestrator {
+function createAbortableHangingMockLLM(onStreamEntered?: () => void): LLMOrchestrator {
   async function* hangingStream(signal?: AbortSignal): AsyncIterableIterator<LLMStreamChunk> {
     await new Promise<void>((_, reject) => {
       if (signal?.aborted) {
@@ -127,6 +125,7 @@ function createAbortableHangingMockLLM(): LLMOrchestrator {
         return;
       }
       signal?.addEventListener('abort', () => reject(new Error('Aborted')), { once: true });
+      onStreamEntered?.();
     });
     yield { type: 'done' };
   }
@@ -403,23 +402,40 @@ describe('Task System + SubAgent', () => {
     });
 
     test('should write task_completed err to audit when subagent times out', async ({ ctx }) => {
-      // Short task timeout makes the executor-driven timeout fire promptly.
-      const SUBAGENT_TIMEOUT_TRIGGER_MS = 300;
-      await ctx.taskSystem.shutdown(IMMEDIATE_SHUTDOWN_TIMEOUT_MS);
+      const NOMINAL_SUBAGENT_TIMEOUT_MS = 10_000;
+      await ctx.taskSystem.requestShutdown().completion;
       const { audit, events, emitter } = makeAudit();
-      ctx.replaceTaskSystem(createTestTaskSystem(ctx.tempDir, ctx.mockFs, audit, createAbortableHangingMockLLM(), { createWatcher: ctx.createWatcher }));
+      const streamEntered = barrier();
+      ctx.replaceTaskSystem(createTestTaskSystem(
+        ctx.tempDir,
+        ctx.mockFs,
+        audit,
+        createAbortableHangingMockLLM(() => streamEntered.resolve()),
+        { createWatcher: ctx.createWatcher },
+      ));
       await ctx.taskSystem.initialize();
       await ctx.taskSystem.startDispatch();
 
-      const taskId = await ctx.taskSystem.scheduleSubAgent({
-        kind: 'subagent',
-        mode: 'standard',
-        intent: 'This will time out',
-        timeoutMs: SUBAGENT_TIMEOUT_TRIGGER_MS,   // 300ms，触发 SubAgent timeout
-        executionInput: { schema_version: 1, input: makeTestPreparedSubagentInput('test task', SUBAGENT_TIMEOUT_TRIGGER_MS) },
-        maxSteps: 5,
-        parentClawId: 'test-claw',
-      });
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      try {
+        await ctx.taskSystem.scheduleSubAgent({
+          kind: 'subagent',
+          mode: 'standard',
+          intent: 'This will time out',
+          timeoutMs: NOMINAL_SUBAGENT_TIMEOUT_MS,
+          executionInput: {
+            schema_version: 1,
+            input: makeTestPreparedSubagentInput('test task', NOMINAL_SUBAGENT_TIMEOUT_MS),
+          },
+          maxSteps: 5,
+          parentClawId: 'test-claw',
+        });
+
+        await streamEntered.promise;
+        await vi.advanceTimersByTimeAsync(NOMINAL_SUBAGENT_TIMEOUT_MS);
+      } finally {
+        vi.useRealTimers();
+      }
 
       // 等待超时触发 + 任务完成 + inbox 写入
       await waitForAnyFile(path.join(ctx.tempDir, 'inbox', 'pending'), (f) => f.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
@@ -453,7 +469,7 @@ describe('Task System + SubAgent', () => {
     });
 
     test('retries the same reference packet without re-executing or changing the result', async ({ ctx }) => {
-      await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.requestShutdown().completion;
       const { audit } = makeAudit();
       const attempts: Array<Record<string, unknown>> = [];
       // Subagent final-text projection trims surrounding whitespace. Use a
@@ -517,7 +533,7 @@ describe('Task System + SubAgent', () => {
       };
 
       const { audit, events } = makeAudit();
-      await ctx.taskSystem.shutdown(FAILURE_FIXTURE_SHUTDOWN_TIMEOUT_MS);
+      await ctx.taskSystem.requestShutdown().completion;
       const { factory: patchedWatcher } = createMockWatcherFactory(patchedFs);
       const llm = createMockLLM([{
         content: [{ type: 'text', text: 'done' }],
