@@ -282,25 +282,40 @@ describe('spawn', () => {
     });
 
     it('slow ready (many polls) → spawn resolves with pid / no deadline timeout', async () => {
-      const { audit } = makeAudit();
-      const clawId = 'slow-boot-claw';
+      const SLOW_READY_VIRTUAL_ADVANCE_MS = 1_500;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const { audit } = makeAudit();
+        const clawId = 'slow-boot-claw';
 
-      let readyCallCount = 0;
-      const ctx = defaultCtx(nodeFs, audit, {
-        isReady: () => {
-          readyCallCount++;
-          return readyCallCount >= 100;
-        },
-      });
+        let readyCallCount = 0;
+        let notifyFirstReady!: () => void;
+        const firstReady = new Promise<void>((resolve) => { notifyFirstReady = resolve; });
+        const ctx = defaultCtx(nodeFs, audit, {
+          isReady: () => {
+            readyCallCount++;
+            if (readyCallCount === 1) notifyFirstReady();
+            return readyCallCount >= 100;
+          },
+        });
 
-      const result = await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
-      });
+        const resultPromise = spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
+          command: 'node',
+          args: ['/fake/daemon-entry.js', clawId],
+          logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
+        });
+        // Spawn setup contains several real async filesystem turns; wait for the
+        // readiness loop itself instead of guessing when its first poll is armed.
+        await firstReady;
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(SLOW_READY_VIRTUAL_ADVANCE_MS);
+        const result = await resultPromise;
 
-      expect(result).toBe(process.pid);
-      expect(readyCallCount).toBeGreaterThanOrEqual(100);
+        expect(result).toBe(process.pid);
+        expect(readyCallCount).toBeGreaterThanOrEqual(100);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('l1IsAlive false → fast-fail throw "died during boot"', async () => {
@@ -351,8 +366,6 @@ describe('spawn', () => {
    * spawn duration metric（phase 1148 / C.3）
    */
   describe('spawn-duration-metric', () => {
-    const SPAWN_READY_MIN_ACCUMULATED_MS = 150;
-
     let tempDir: string;
     let nodeFs: FileSystem;
 
@@ -390,62 +403,79 @@ describe('spawn', () => {
     });
 
     it('反向 2：PROCESS_SPAWN_FAILED emit 含 duration_ms 反映 fail timing', async () => {
-      const DURATION_CLOCK_TOLERANCE_MS = 50;
-      const { audit, events } = makeAudit();
-      const clawId = 'test-claw';
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const { audit, events } = makeAudit();
+        const clawId = 'test-claw';
 
-      const ctx = defaultCtx(nodeFs, audit, {
-        isReady: () => false,
-        l1IsAlive: vi.fn().mockReturnValue(false),
-      });
+        const ctx = defaultCtx(nodeFs, audit, {
+          isReady: () => false,
+          l1IsAlive: vi.fn().mockReturnValue(false),
+        });
 
-      const start = Date.now();
-      await expect(
-        spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
-          command: 'node',
-          args: ['/fake/daemon-entry.js', clawId],
-          logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
-        }),
-      ).rejects.toThrow(/died during boot/);
-      const elapsed = Date.now() - start;
+        const start = Date.now();
+        await expect(
+          spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
+            command: 'node',
+            args: ['/fake/daemon-entry.js', clawId],
+            logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
+          }),
+        ).rejects.toThrow(/died during boot/);
+        const elapsed = Date.now() - start;
 
-      const failedEvents = events.filter(
-        (e) => e[0] === PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_SPAWN_FAILED,
-      );
-      expect(failedEvents).toHaveLength(1);
-      const durationCol = failedEvents[0].find((c) => typeof c === 'string' && c.startsWith('duration_ms='));
-      expect(durationCol).toBeDefined();
-      const durationMs = parseInt(String(durationCol).split('=')[1], 10);
-      expect(durationMs).toBeGreaterThanOrEqual(0);
-      expect(durationMs).toBeLessThanOrEqual(elapsed + DURATION_CLOCK_TOLERANCE_MS);
+        const failedEvents = events.filter(
+          (e) => e[0] === PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_SPAWN_FAILED,
+        );
+        expect(failedEvents).toHaveLength(1);
+        const durationCol = failedEvents[0].find((c) => typeof c === 'string' && c.startsWith('duration_ms='));
+        expect(durationCol).toBeDefined();
+        const durationMs = parseInt(String(durationCol).split('=')[1], 10);
+        expect(durationMs).toBe(elapsed);
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('反向 3：duration_ms 单调性（mock isReady delay 200ms）', async () => {
-      const { audit, events } = makeAudit();
-      const clawId = 'test-claw';
+      const EXPECTED_ACCUMULATED_DURATION_MS = 210;
+      const MONOTONIC_READY_VIRTUAL_ADVANCE_MS = 300;
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+      try {
+        const { audit, events } = makeAudit();
+        const clawId = 'test-claw';
 
-      let readyCallCount = 0;
-      const ctx = defaultCtx(nodeFs, audit, {
-        isReady: () => {
-          readyCallCount++;
-          return readyCallCount >= 22;
-        },
-      });
+        let readyCallCount = 0;
+        let notifyFirstReady!: () => void;
+        const firstReady = new Promise<void>((resolve) => { notifyFirstReady = resolve; });
+        const ctx = defaultCtx(nodeFs, audit, {
+          isReady: () => {
+            readyCallCount++;
+            if (readyCallCount === 1) notifyFirstReady();
+            return readyCallCount >= 22;
+          },
+        });
 
-      await spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
-        command: 'node',
-        args: ['/fake/daemon-entry.js', clawId],
-        logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
-      });
+        const spawnPromise = spawnWithIntent(ctx, testClawDaemonDir(tempDir, clawId), {
+          command: 'node',
+          args: ['/fake/daemon-entry.js', clawId],
+          logFile: path.join(tempDir, 'claws', clawId, 'logs', 'daemon.log'),
+        });
+        await firstReady;
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(MONOTONIC_READY_VIRTUAL_ADVANCE_MS);
+        await spawnPromise;
 
-      const spawnedEvents = events.filter(
-        (e) => e[0] === PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_SPAWNED,
-      );
-      expect(spawnedEvents).toHaveLength(1);
-      const durationCol = spawnedEvents[0].find((c) => typeof c === 'string' && c.startsWith('duration_ms='));
-      expect(durationCol).toBeDefined();
-      const durationMs = parseInt(String(durationCol).split('=')[1], 10);
-      expect(durationMs).toBeGreaterThanOrEqual(SPAWN_READY_MIN_ACCUMULATED_MS);
+        const spawnedEvents = events.filter(
+          (e) => e[0] === PROCESS_MANAGER_AUDIT_EVENTS.PROCESS_SPAWNED,
+        );
+        expect(spawnedEvents).toHaveLength(1);
+        const durationCol = spawnedEvents[0].find((c) => typeof c === 'string' && c.startsWith('duration_ms='));
+        expect(durationCol).toBeDefined();
+        const durationMs = parseInt(String(durationCol).split('=')[1], 10);
+        expect(durationMs).toBe(EXPECTED_ACCUMULATED_DURATION_MS);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 
