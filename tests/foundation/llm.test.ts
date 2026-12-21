@@ -24,12 +24,6 @@ import { TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 import { providerStatesOf } from './llm-orchestrator/test-internals.js';
 import { testProviderConnection, testProviderFactory } from '../helpers/llm-provider.js';
 
-/** Nonzero retry bases keep the scenarios deterministic without production-length waits. */
-const TEST_RETRY_DELAY_MS = 100;
-const FAST_RETRY_DELAY_MS = 10;
-/** 50ms doubles to 100ms then 200ms in the exponential-backoff scenario. */
-const BACKOFF_BASE_DELAY_MS = 50;
-
 /**
  * Phase 1925 Step C: LLMOrchestratorImpl 测试的 fetch 级 anthropic-messages SSE
  * 响应（factory 已切 PiAiAdapter，SDK mock 不再被触达）。事件块空行分隔。
@@ -90,7 +84,7 @@ function createAnthropicSseResponse(text: string): Response {
       lifecycle: { mode: 'ephemeral' },
         primary: primaryConfig,
         maxAttempts: 3,
-        retryDelayMs: TEST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -114,7 +108,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: TEST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -135,7 +129,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: TEST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -157,7 +151,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -182,7 +176,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -203,31 +197,61 @@ function createAnthropicSseResponse(text: string): Response {
     });
 
     it('should cap backoff at 30 seconds', async () => {
-      // Use small delay to verify the capping logic without long waits
-      fetchMock()
-        .mockRejectedValueOnce(new Error('Error 1'))  // 1st attempt
-        .mockRejectedValueOnce(new Error('Error 2'))  // 2nd attempt
-        .mockRejectedValueOnce(new Error('Error 3'))  // 3rd attempt
-        .mockResolvedValueOnce(createAnthropicSseResponse('Success')); // 4th attempt (success)
+      const BACKOFF_CAP_BASE_DELAY_MS = 20_000;
+      const MAX_BACKOFF_CAP_MS = 30_000;
+      const SUB_CAP_STEP_MS = MAX_BACKOFF_CAP_MS - 1;
+      const REMAINING_MS = 1;
+      const events: Array<{ type: string; backoffMs?: number }> = [];
 
-      const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-        primary: primaryConfig,
-        maxAttempts: 5,  // Max 5 attempts total
-        // Base delay: 50ms
-        // 1st retry: 50ms * 2^0 = 50ms
-        // 2nd retry: 50ms * 2^1 = 100ms
-        // 3rd retry would be 200ms, etc.
-        // All well under 30s cap - test verifies code path exists
-        retryDelayMs: BACKOFF_BASE_DELAY_MS,
-      events: { emit: () => {} },
-        providerFactory: testProviderFactory,
-      });
+      vi.useFakeTimers();
+      const randomSpy = vi.spyOn(Math, 'random').mockReturnValue(0.5); // jitter factor = 0.75 + 0.5 * 0.5 = 1.0
+      try {
+        fetchMock()
+          .mockRejectedValueOnce(new Error('Error 1'))
+          .mockRejectedValueOnce(new Error('Error 2'))
+          .mockRejectedValueOnce(new Error('Error 3'))
+          .mockResolvedValueOnce(createAnthropicSseResponse('Success'));
 
-      await service.call({
-        messages: [{ role: 'user', content: 'Hi' }],
-      });
-      expect(fetchMock()).toHaveBeenCalledTimes(4); // 1 initial + 3 retries
+        const service = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+          primary: primaryConfig,
+          maxAttempts: 5,
+          retryDelayMs: BACKOFF_CAP_BASE_DELAY_MS,
+          events: { emit: (event) => { events.push(event as { type: string; backoffMs?: number }); } },
+          providerFactory: testProviderFactory,
+        });
+
+        const callPromise = service.call({
+          messages: [{ role: 'user', content: 'Hi' }],
+        });
+
+        // Retry 1: min(20_000 * 2^0 * 1.0, 30_000) = 20_000ms
+        await vi.advanceTimersByTimeAsync(BACKOFF_CAP_BASE_DELAY_MS);
+        expect(fetchMock()).toHaveBeenCalledTimes(2);
+
+        // Retry 2: min(20_000 * 2^1 * 1.0, 30_000) = 30_000ms (actually hits 30s cap!)
+        await vi.advanceTimersByTimeAsync(SUB_CAP_STEP_MS);
+        expect(fetchMock()).toHaveBeenCalledTimes(2);
+        await vi.advanceTimersByTimeAsync(REMAINING_MS);
+        expect(fetchMock()).toHaveBeenCalledTimes(3);
+
+        // Retry 3: min(20_000 * 2^2 * 1.0, 30_000) = 30_000ms (still capped at 30s)
+        await vi.advanceTimersByTimeAsync(MAX_BACKOFF_CAP_MS);
+        await callPromise;
+
+        expect(fetchMock()).toHaveBeenCalledTimes(4);
+        const scheduled = events
+          .filter((event) => event.type === 'retry_scheduled')
+          .map((event) => event.backoffMs);
+        expect(scheduled).toEqual([
+          BACKOFF_CAP_BASE_DELAY_MS,
+          MAX_BACKOFF_CAP_MS,
+          MAX_BACKOFF_CAP_MS,
+        ]);
+      } finally {
+        randomSpy.mockRestore();
+        vi.useRealTimers();
+      }
     });
 
     it('should report correct provider info', async () => {
@@ -238,7 +262,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: TEST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -257,7 +281,7 @@ function createAnthropicSseResponse(text: string): Response {
       lifecycle: { mode: 'ephemeral' },
         primary: primaryConfig,
         maxAttempts: 1,
-        retryDelayMs: TEST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
       events: { emit: () => {} },
         providerFactory: testProviderFactory,
       });
@@ -306,7 +330,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: { emit: () => {} },
         providerFactory: legacyTestProviderFactory((connection) =>
             connection.providerId === fallbackConfig.providerId ? fallbackAdapter : primaryAdapter,),
@@ -365,7 +389,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [fallbackConfig],
         maxAttempts: 1,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: { emit: () => {} },
         providerFactory: legacyTestProviderFactory((connection) =>
             connection.providerId === fallbackConfig.providerId ? fallbackAdapter : primaryAdapter,),
@@ -409,7 +433,7 @@ function createAnthropicSseResponse(text: string): Response {
         primary: primaryConfig,
         fallbacks: [],
         maxAttempts: 1,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: { emit: () => {} },
         providerFactory: legacyTestProviderFactory((_connection) => emptyAdapter),
       });
@@ -446,7 +470,7 @@ describe('createLLMOrchestrator factory', () => {
       lifecycle: { mode: 'ephemeral' },
       primary: mockConfig,
       maxAttempts: 1,
-      retryDelayMs: FAST_RETRY_DELAY_MS,
+      retryDelayMs: 0,
       events: { emit: () => {} },
       providerFactory: legacyTestProviderFactory((_connection) => mockAdapter),
     });
@@ -474,7 +498,7 @@ describe('createLLMOrchestrator factory', () => {
         apiFormat: 'anthropic',
       }),
       maxAttempts: 1,
-      retryDelayMs: FAST_RETRY_DELAY_MS,
+      retryDelayMs: 0,
       events: { emit: () => {} },
       providerFactory: legacyTestProviderFactory((_connection) => configAdapter),
     });

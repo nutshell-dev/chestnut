@@ -33,9 +33,6 @@ import { createGlobalConfigSchema } from '../../../src/assembly/config/compose-c
 import { toOrchestratorConfig } from '../../../src/assembly/llm-orchestrator-config.js';
 import { providerStatesOf, replaceProviderStates, lastSuccessProviderOf } from './test-internals.js';
 
-/** Keeps the fallback call pending while the primary stream wins the hedge. */
-const HEDGE_FALLBACK_CALL_DELAY_MS = 500;
-
 /** Short custom breaker window; distinct from the production default fixture above. */
 const TEST_RESET_TIMEOUT_MS = 1_000;
 
@@ -56,20 +53,18 @@ function createMockProvider(
     streamErrorAfter?: number;
     callResponse?: LLMResponse;
     callError?: Error;
-    callDelayMs?: number;
+    callPending?: boolean;
   } = {},
 ): ProviderAdapter {
   return {
     name,
     model: 'mock-model',
     async call(callOpts?: { signal?: AbortSignal }) {
-      if (opts.callDelayMs) {
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, opts.callDelayMs);
+      if (opts.callPending) {
+        await new Promise<void>((_, reject) => {
           callOpts?.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
             reject(new Error('AbortError'));
-          });
+          }, { once: true });
         });
       }
       if (opts.callError) throw opts.callError;
@@ -288,7 +283,7 @@ describe('LLMOrchestratorImpl Phase 896 fixes', () => {
         content: [{ type: 'text', text: 'fb response' }],
         stop_reason: 'end_turn',
       },
-      callDelayMs: HEDGE_FALLBACK_CALL_DELAY_MS,
+      callPending: true,
     });
     const service = createOrchestrator(primary, [fallback]);
     forceProviderWaiting(service, 0, 'transient');
@@ -383,77 +378,86 @@ function createMockStreamProvider(
 const MOCK_PRIMARY_CONFIG = { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const };
 const MOCK_FALLBACK_CONFIG = { providerId: 'fallback', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const };
 
-// Delay before the probe aborts the user signal.
-// Derivation: streamIdleTimeoutMs=50ms must fire first; 20ms is short enough
-// to keep the test fast while ensuring the probe runs after idle timeout.
-const PROBE_ABORT_DELAY_MS = 20;
-
 describe('Phase 895 — orchestrator stream fixes', () => {
   it('throws AbortError with user reason when user aborts during idle probe', async () => {
-    const STREAM_IDLE_TIMEOUT_MS = 50;
-    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
-    const { sink } = createMockSink();
-    const abortCtrl = new AbortController();
-
-    const primary = createMockStreamProvider(
-      'primary',
-      async function* (opts: { signal?: AbortSignal }) {
-        yield { type: 'text_delta', delta: 'first' };
-        // Hang until the idle timeout aborts the merged signal.
-        await new Promise<void>((_, reject) => {
-          opts.signal?.addEventListener('abort', () => {
-            reject(new Error('AbortError'));
-          });
-        });
-        yield { type: 'done' };
-      },
-      async (opts?: { signal?: AbortSignal }) => {
-        // Simulate a probe that notices the user abort after a short delay.
-        await new Promise((resolve) => setTimeout(resolve, PROBE_ABORT_DELAY_MS));
-        abortCtrl.abort({ type: 'user' as const });
-        const err = new Error('Execution aborted');
-        err.name = 'AbortError';
-        throw err;
-      },
-    );
-
-    const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-      primary: MOCK_PRIMARY_CONFIG,
-      maxAttempts: 2,
-      retryDelayMs: 0, // 禁用重试等待；各场景用 mock/fake timer 控制推进。
-      events: sink,
-      providerFactory: legacyProviderFactory((_connection) => primary as any),
-    });
-
-    const promise = (async () => {
-      const chunks: LLMStreamChunk[] = [];
-      for await (const chunk of service.stream({
-        messages: [],
-        streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-        streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS,
-        signal: abortCtrl.signal,
-      })) {
-        chunks.push(chunk);
-      }
-      return chunks;
-    })();
-
-    let caught: Error | undefined;
+    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
+    const NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS = 10_000;
+    vi.useFakeTimers();
     try {
-      await promise;
-    } catch (e) {
-      caught = e as Error;
-    }
+      const { sink } = createMockSink();
+      const abortCtrl = new AbortController();
+      let markFirstYielded!: () => void;
+      const firstYielded = new Promise<void>((resolve) => { markFirstYielded = resolve; });
+      let markProbeEntered!: () => void;
+      const probeEntered = new Promise<void>((resolve) => { markProbeEntered = resolve; });
+      let releaseProbe!: () => void;
+      const probeGate = new Promise<void>((resolve) => { releaseProbe = resolve; });
 
-    expect(caught).toBeDefined();
-    expect(caught!.name).toBe('AbortError');
-    expect(caught!.message).toMatch(/Execution aborted/);
-    expect((caught! as Error & { cause?: { type: string } }).cause?.type).toBe('user');
+      const primary = createMockStreamProvider(
+        'primary',
+        async function* (opts: { signal?: AbortSignal }) {
+          yield { type: 'text_delta', delta: 'first' };
+          markFirstYielded();
+          // Hang until the idle timeout aborts the merged signal.
+          await new Promise<void>((_, reject) => {
+            opts.signal?.addEventListener('abort', () => {
+              reject(new Error('AbortError'));
+            }, { once: true });
+          });
+          yield { type: 'done' };
+        },
+        async () => {
+          markProbeEntered();
+          await probeGate;
+          abortCtrl.abort({ type: 'user' as const });
+          const err = new Error('Execution aborted');
+          err.name = 'AbortError';
+          throw err;
+        },
+      );
+
+      const service = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+        primary: MOCK_PRIMARY_CONFIG,
+        maxAttempts: 2,
+        retryDelayMs: 0, // 禁用重试等待；各场景用 mock/fake timer 控制推进。
+        events: sink,
+        providerFactory: legacyProviderFactory((_connection) => primary as any),
+      });
+
+      const promise = (async () => {
+        const chunks: LLMStreamChunk[] = [];
+        for await (const chunk of service.stream({
+          messages: [],
+          streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS,
+          streamIdleProbeTimeoutMs: NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS,
+          signal: abortCtrl.signal,
+        })) {
+          chunks.push(chunk);
+        }
+        return chunks;
+      })().catch((error: unknown) => error);
+
+      try {
+        await firstYielded;
+        await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_IDLE_TIMEOUT_MS);
+        await probeEntered;
+      } finally {
+        releaseProbe();
+      }
+
+      const caught = await promise as Error & { cause?: { type: string } };
+      expect(caught).toBeInstanceOf(Error);
+      expect(caught.name).toBe('AbortError');
+      expect(caught.message).toMatch(/Execution aborted/);
+      expect(caught.cause?.type).toBe('user');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('records provider failure when stream ends without done chunk', async () => {
-    const STREAM_IDLE_TIMEOUT_MS = 50;
+    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockStreamProvider(
@@ -486,7 +490,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
     const failuresBefore = providerState(service, 0)?.consecutiveFailures ?? 0;
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 
