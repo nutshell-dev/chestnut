@@ -9,7 +9,8 @@ import type {
 } from '../../../src/foundation/llm-provider/types.js';
 import { createAuditWriter } from '../../../src/foundation/audit/factory.js';
 import { createAuditReader, type AuditRecord } from '../../../src/foundation/audit/reader.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 import {
   EVIDENCE_SENTINEL,
@@ -39,7 +40,7 @@ async function collect(provider: LLMProvider): Promise<ProviderStreamChunk[]> {
   return chunks;
 }
 
-async function readRows(fs: NodeFileSystem): Promise<AuditRecord[]> {
+async function readRows(fs: FileSystem): Promise<AuditRecord[]> {
   const reader = createAuditReader(fs, 'audit.tsv');
   const rows: AuditRecord[] = [];
   try {
@@ -58,7 +59,7 @@ async function exercise<T>(
   const fetchMock = vi.fn(fetchImpl);
   vi.stubGlobal('fetch', fetchMock);
   const dir = createTrackedTempDirSync('chestnut-phase2321-h-');
-  const fs = new NodeFileSystem({ baseDir: dir });
+  const fs = createNoFsyncFileSystem(dir);
   const writer = createAuditWriter(fs, 'audit.tsv');
   const provider = createProviderInputFactory({}, { auditLog: writer }).create({
     model: 'probe-model',
@@ -215,7 +216,7 @@ describe('Phase 2321 H — protocol evidence from real factory, SDK and disk', (
     const fetchMock = vi.fn<typeof globalThis.fetch>();
     vi.stubGlobal('fetch', fetchMock);
     const dir = createTrackedTempDirSync('chestnut-phase2321-h-prepare-');
-    const fs = new NodeFileSystem({ baseDir: dir });
+    const fs = createNoFsyncFileSystem(dir);
     const writer = createAuditWriter(fs, 'audit.tsv');
     const provider = createProviderInputFactory({}, { auditLog: writer }).create({
       model: 'probe-model',

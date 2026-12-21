@@ -27,6 +27,7 @@ import {
   type RunSubagentOptions,
 } from '../../src/core/subagent/index.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
+import { CANCEL_SETTLE_TIMEOUT_MS } from '../../src/core/async-task-system/constants.js';
 import { readTaskCompletionRecord } from '../../src/core/async-task-system/processed-result-store.js';
 import { scanDeliveryPackets } from '../../src/core/async-task-system/delivery-packet-store.js';
 import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-index.js';
@@ -177,29 +178,35 @@ describe('Phase 2248 K execution delivery composition', () => {
       clawDir: root, workspaceDir: path.join(root, 'clawspace'),
       syncDir: path.join(root, 'tasks/sync'), fs,
     });
-    const ref = await new ToolExecutorImpl(registry, SUBAGENT_DEFAULT_TIMEOUT_MS).begin({
-      toolName: 'noncooperative', args: {}, ctx, timeoutMs: 20, // time-fixture: bounded tool timeout for late-settlement timing
-    });
-    await gate.entered;
+    const nominalToolTimeoutMs = 1_000;
     let settled = false;
-    void ref.completion.then(() => { settled = true; });
     const views: string[] = [];
-    ref.observe(view => { views.push(`${view.seq}:${view.state}:${view.cleanup ?? '-'}`); });
+    let ref!: Awaited<ReturnType<ToolExecutorImpl['begin']>>;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      ref = await new ToolExecutorImpl(registry, SUBAGENT_DEFAULT_TIMEOUT_MS).begin({
+        toolName: 'noncooperative', args: {}, ctx, timeoutMs: nominalToolTimeoutMs,
+      });
+      await gate.entered;
+      void ref.completion.then(() => { settled = true; });
+      ref.observe(view => { views.push(`${view.seq}:${view.state}:${view.cleanup ?? '-'}`); });
 
-    await vi.waitFor(() => expect(views.at(-1)).toBe('2:stopping:pending'), {
-      timeout: 20 + TOOL_EXEC_CLEANUP_BUDGET_MS + 500,
-    });
-    expect(views).toContain('1:stopping:-');
-    expect(views.at(-1)).toBe('2:stopping:pending');
-    expect(settled).toBe(false);
+      await vi.advanceTimersByTimeAsync(nominalToolTimeoutMs);
+      expect(views).toContain('1:stopping:-');
+      await vi.advanceTimersByTimeAsync(TOOL_EXEC_CLEANUP_BUDGET_MS);
+      expect(views.at(-1)).toBe('2:stopping:pending');
+      expect(settled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
     expect((await fs.list('tasks/sync/tool-executions', { recursive: true })).length).toBeGreaterThan(0);
 
     const body = 'real late response body: 非合作工具最终正文';
     gate.release({ success: true, content: body });
     const final = await ref.completion;
     expect(final.actualResult).toEqual({ success: true, content: body });
-    expect(final.presentation).toEqual({ kind: 'timeout', reason: { type: 'tool_timeout', ms: 20 } });
-    expect(final.stopReason).toEqual({ type: 'tool_timeout', ms: 20 });
+    expect(final.presentation).toEqual({ kind: 'timeout', reason: { type: 'tool_timeout', ms: nominalToolTimeoutMs } });
+    expect(final.stopReason).toEqual({ type: 'tool_timeout', ms: nominalToolTimeoutMs });
     expect(final.presentedResult.success).toBe(false);
     expect(final.presentedResult.content).toContain('execution limit');
     const journal = JSON.parse(await fs.read(final.persistence.final.path));
@@ -336,6 +343,18 @@ describe('Phase 2248 K execution delivery composition', () => {
       permissionChecker: makeTestPermissionChecker(),
       clawDir: root, syncDir: path.join(root, 'tasks/sync'), fs, llm: controlled.llm, registry,
     });
+    const stopReceiptPersisted = deferred();
+    const originalStart = execution.start.bind(execution);
+    vi.spyOn(execution, 'start').mockImplementation(async request => {
+      const ref = await originalStart(request);
+      const originalRequestStop = ref.requestStop.bind(ref);
+      vi.spyOn(ref, 'requestStop').mockImplementation(async reason => {
+        const receipt = await originalRequestStop(reason);
+        stopReceiptPersisted.resolve();
+        return receipt;
+      });
+      return ref;
+    });
     const input = prepareSubagentInput({
       inheritedAccess: makeTestAgentAccess(),
       parentActorId: 'test-parent',
@@ -358,10 +377,20 @@ describe('Phase 2248 K execution delivery composition', () => {
       { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
     );
 
-    // The real SubAgent stop receipt persists asynchronously before ATS installs
-    // its bounded wait. Use that production budget rather than racing fake timers
-    // against the stop-intent disk write.
-    const cancelled = await system.cancelDetailed(item.id);
+    // Observe the real stop receipt before advancing only the bounded settle timer.
+    // Real filesystem IO and setImmediate stay unfaked throughout this window.
+    let cancelled!: Awaited<ReturnType<AsyncTaskSystem['cancelDetailed']>>;
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const cancelPromise = system.cancelDetailed(item.id);
+      await stopReceiptPersisted.promise;
+      await new Promise<void>(resolve => { setImmediate(resolve); });
+      await vi.advanceTimersByTimeAsync(CANCEL_SETTLE_TIMEOUT_MS);
+      cancelled = await cancelPromise;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(vi.isFakeTimers()).toBe(false);
     expect(cancelled).toMatchObject({ kind: 'running_cancelled', settle: { kind: 'timeout' }, terminal: 'not_observed' });
     expect(system.getInProcessRunningCount()).toBe(1);
     expect(deliver).not.toHaveBeenCalled();
