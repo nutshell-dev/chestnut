@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as path from 'node:path';
 import { rmSync } from 'node:fs';
-import { NodeFileSystem, type AtomicWriteResult } from '../../../src/foundation/fs/index.js';
+import type { AtomicWriteResult, FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createTempDir } from '../../utils/temp.js';
 import {
@@ -76,7 +77,7 @@ function makeTask(input: unknown, id = '550e8400-e29b-41d4-a716-446655440000'): 
 }
 
 interface Harness {
-  readonly fs: NodeFileSystem;
+  readonly fs: FileSystem;
   readonly task: SubAgentTask;
   readonly resultDir: string;
   readonly runningPath: string;
@@ -89,7 +90,7 @@ interface Harness {
 async function harness(input: unknown = makeTestPreparedSubagentInput('accepted task', 60_000)): Promise<Harness> {
   const root = await createTempDir('ats-execution-context-');
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = createNoFsyncFileSystem(root);
   const task = makeTask(input);
   const resultDir = `tasks/queues/results/${task.id}`;
   const runningPath = `tasks/queues/running/${task.id}.json`;
@@ -131,7 +132,7 @@ async function harness(input: unknown = makeTestPreparedSubagentInput('accepted 
   };
 }
 
-async function checkpoint(fs: NodeFileSystem, resultDir: string): Promise<void> {
+async function checkpoint(fs: FileSystem, resultDir: string): Promise<void> {
   const response: CompleteLLMResponse = {
     response: { content: [{ type: 'text', text: 'committed progress' }], stop_reason: 'end_turn' },
     llmInfo: { model: 'fixture', inputTokens: 1, outputTokens: 1, latencyMs: 1 },
@@ -509,7 +510,7 @@ describe('Phase 2284 F1 strict recovery observations', () => {
 });
 
 interface StubHarness {
-  readonly fs: NodeFileSystem;
+  readonly fs: FileSystem;
   readonly task: SubAgentTask;
   readonly resultDir: string;
   readonly runningPath: string;
@@ -519,7 +520,7 @@ interface StubHarness {
 async function stubHarness(): Promise<StubHarness> {
   const root = await createTempDir('ats-execution-durability-');
   roots.push(root);
-  const fs = new NodeFileSystem({ baseDir: root });
+  const fs = createNoFsyncFileSystem(root);
   const task = makeTask(makeTestPreparedSubagentInput('durability task', 60_000));
   const resultDir = `tasks/queues/results/${task.id}`;
   const runningPath = `tasks/queues/running/${task.id}.json`;

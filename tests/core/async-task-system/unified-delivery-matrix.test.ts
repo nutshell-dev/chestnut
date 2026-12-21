@@ -1,8 +1,10 @@
 /**
  * Phase 2296 Step L: A01–A25 unified delivery matrix.
  *
- * Real NodeFileSystem, the production completion committer, immutable packet
- * preparer, unified delivery driver, Messaging codec/reader and ATS queries.
+ * NoFsyncFileSystem through the FileSystem interface, the production completion
+ * committer, immutable packet preparer, unified delivery driver, Messaging
+ * codec/reader and ATS queries. Physical fsync is omitted in this single-module
+ * suite; cross-process durability remains covered by the integration suite.
  * Faults are injected only at named durability/sender boundaries (proxy methods)
  * after a real write, never by replacing the production chain with a mock.
  * Cross-process restart cases live in tests/integration/ats-unified-delivery.test.ts.
@@ -11,9 +13,9 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxReader } from '../../../src/foundation/messaging/index.js';
 import { measureInboxMessage } from '../../../src/foundation/messaging/message-size.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { sha256Hex } from '../../../src/foundation/node-utils/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
@@ -210,7 +212,7 @@ async function settle(): Promise<void> {
 describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let clock: ManualClock;
   let seq = 0;
@@ -218,7 +220,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-matrix-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = createNoFsyncFileSystem(clawDir);
     audit = makeAudit().audit;
     clock = new ManualClock();
     seq = 100;
@@ -553,7 +555,7 @@ describe('Phase 2296 Step L: unified delivery matrix A01–A25', () => {
     expect(new Set(members).size).toBe(43);
     expect(members.sort()).toEqual([...ids].sort());
 
-    const fresh = new NodeFileSystem({ baseDir: clawDir });
+    const fresh = createNoFsyncFileSystem(clawDir);
     const scan = await scanDeliveryPackets(fresh);
     expect(scan.unknown).toEqual([]);
     expect(scan.packets).toHaveLength(3);

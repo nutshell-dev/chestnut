@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTaskCompletionOwner, type InternalTaskCompletionOwner } from '../../../src/core/async-task-system/completion-owner.js';
 import { createDeliveryDriver, DELIVERY_ERROR_RECHECK_MS, type DeliveryDriver } from '../../../src/core/async-task-system/delivery-driver.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
@@ -14,7 +15,7 @@ const OPTIONS = { terminal: 'done', disposition: 'returned', delivery: 'inbox' }
 
 describe('completion owner retains and schedules all unfinished work', () => {
   let root: string;
-  let fs: NodeFileSystem;
+  let fs: FileSystem;
   let owner: InternalTaskCompletionOwner;
   let driver: DeliveryDriver;
   let task: ToolTask;
@@ -22,7 +23,7 @@ describe('completion owner retains and schedules all unfinished work', () => {
 
   beforeEach(async () => {
     root = await createTrackedTempDir('completion-owner-retry-');
-    fs = new NodeFileSystem({ baseDir: root });
+    fs = createNoFsyncFileSystem(root);
     task = { kind: 'tool', id: makeFullTaskId(ID), shortId: makeShortTaskId(ID.slice(0, 8)), toolName: 'fixture',
       args: {}, parentClawDir: root, parentClawId: 'motion', createdAt: new Date().toISOString(),
       isIdempotent: true, maxRetries: 2, retryCount: 0, completionProtocol: 2, deliveryMode: 'inbox' };
@@ -208,7 +209,7 @@ describe('completion owner retains and schedules all unfinished work', () => {
     const path = `tasks/queues/results/${ID}/completion-submission.json`;
     const original = await fs.read(path);
 
-    const secondFs = new NodeFileSystem({ baseDir: root });
+    const secondFs = createNoFsyncFileSystem(root);
     const read = secondFs.read.bind(secondFs);
     let failRead = true;
     vi.spyOn(secondFs, 'read').mockImplementation(async file => {
@@ -341,7 +342,7 @@ describe('completion owner retains and schedules all unfinished work', () => {
     driver.requestStop();
     await driver.whenIdle();
 
-    const secondFs = new NodeFileSystem({ baseDir: root });
+    const secondFs = createNoFsyncFileSystem(root);
     const list = secondFs.list.bind(secondFs);
     let failScan = true;
     vi.spyOn(secondFs, 'list').mockImplementation(async (directory, options) => {

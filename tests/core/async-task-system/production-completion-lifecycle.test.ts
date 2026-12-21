@@ -3,7 +3,7 @@ const FIXTURE_EXECUTION_BUDGET_MS = 1000;
 /**
  * Phase 2296 Step R1: real production lifecycle.
  *
- * A real AsyncTaskSystem + real NodeFileSystem schedules a subagent through the
+ * A real AsyncTaskSystem + NoFsyncFileSystem schedules a subagent through the
  * public API, dispatches it, runs a real post-processor through the execution
  * port, commits v2 + terminal, prepares a packet and writes the inbox message.
  * A fresh system on the same root must not run the processor again.
@@ -13,7 +13,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { waitFor } from '../../helpers/wait-for.js';
-import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { makeTaskExecutionStub, makeTaskSystemDeps } from '../../helpers/task-system.js';
@@ -37,14 +38,14 @@ function makeAudit(): AuditLog {
 describe('Phase 2296 Step R1: production completion lifecycle', () => {
   let tmpDir: string;
   let clawDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let processorRuns: number;
   const systems: AsyncTaskSystem[] = [];
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('phase2296-production-lifecycle-');
     clawDir = path.join(tmpDir, 'claw');
-    nodeFs = new NodeFileSystem({ baseDir: clawDir });
+    nodeFs = createNoFsyncFileSystem(clawDir);
     fs.mkdirSync(clawDir, { recursive: true });
     processorRuns = 0;
   });
