@@ -21,11 +21,29 @@ import { createTrackedTempDirSync } from '../../utils/temp.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
+function createContentionObservingFsFactory(onContended: () => void) {
+  return (dir: string) => {
+    const base = createNoFsyncFileSystem(dir);
+    const originalWriteExclusiveSync = base.writeExclusiveSync.bind(base);
+    base.writeExclusiveSync = (filePath: string, content: string): void => {
+      try {
+        originalWriteExclusiveSync(filePath, content);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code === 'EEXIST') {
+          onContended();
+        }
+        throw err;
+      }
+    };
+    return base;
+  };
+}
+
 let homeDir: string;
 let projectDir: string;
 
-function makeOwner(env?: NodeJS.ProcessEnv) {
-  return createLocalCredentials({ fsFactory, ...(env ? { env } : {}) });
+function makeOwner(env?: NodeJS.ProcessEnv, customFsFactory = fsFactory) {
+  return createLocalCredentials({ fsFactory: customFsFactory, ...(env ? { env } : {}) });
 }
 
 function credentialsFile(): string {
@@ -313,45 +331,78 @@ describe('modify（Phase 1927 Step E：跨进程 RMW 事务）', () => {
     // 真实文件锁（O_EXCL token）——锁机制进程无关，两实例等价两进程竞争。
     // 反向对照：若锁只包单次写而 fn 在锁外（Step E 前形态），B 的 fn 会在 A
     // 提交前以旧值并发执行，最终只剩一个提交（refresh 轮换 token 丢失场景）。
+    let markAEntered!: () => void;
+    const aEntered = new Promise<void>((resolve) => { markAEntered = resolve; });
+    let releaseA!: () => void;
+    const aGate = new Promise<void>((resolve) => { releaseA = resolve; });
+    let markBContended!: () => void;
+    const bContended = new Promise<void>((resolve) => { markBContended = resolve; });
+
     const a = makeOwner({});
-    const b = makeOwner({});
+    const b = makeOwner({}, createContentionObservingFsFactory(() => markBContended()));
     await a.set('COUNTER', '0');
     const order: string[] = [];
-    const increment = async (tag: string, current: string | undefined): Promise<string> => {
-      order.push(`${tag}:saw:${current}`);
-      // 持锁窗口：让并发的另一方必然先抵达锁等待（串行化证明不依赖时长）
-      const LOCK_HOLD_WINDOW_MS = 50;
-      await new Promise((res) => setTimeout(res, LOCK_HOLD_WINDOW_MS));
-      return String(Number(current) + 1);
-    };
-    const [ra, rb] = await Promise.all([
-      a.modify('COUNTER', (cur) => increment('a', cur)),
-      b.modify('COUNTER', (cur) => increment('b', cur)),
-    ]);
-    // 两个提交都落地（1 与 2，次序不限）；后到者的 fn 看到的是先到者已提交的值
-    expect([ra, rb].sort()).toEqual(['1', '2']);
-    expect(order[0]).toBe(`${order[0]!.split(':')[0]}:saw:0`);
-    expect(order[1]).toBe(`${order[1]!.split(':')[0]}:saw:1`);
+
+    const pa = a.modify('COUNTER', async (cur) => {
+      order.push(`a:saw:${cur}`);
+      markAEntered();
+      await aGate;
+      return String(Number(cur) + 1);
+    });
+
+    let pb!: Promise<string | undefined>;
+    try {
+      await aEntered;
+      pb = b.modify('COUNTER', async (cur) => {
+        order.push(`b:saw:${cur}`);
+        return String(Number(cur) + 1);
+      });
+      // B 真实撞上 A 持有的 O_EXCL 文件锁；其回调在 A 放行前不得进入。
+      await bContended;
+      expect(order).toEqual(['a:saw:0']);
+    } finally {
+      releaseA();
+    }
+
+    const [ra, rb] = await Promise.all([pa, pb]);
+    expect([ra, rb]).toEqual(['1', '2']);
+    expect(order).toEqual(['a:saw:0', 'b:saw:1']);
     expect(makeOwner({}).resolve('COUNTER')?.value).toBe('2');
   });
 
   it('logout/login 交错：迟到 writer 不覆盖——delete 的 fn 看到并发 login 已提交的值', async () => {
+    let markLoginEntered!: () => void;
+    const loginEntered = new Promise<void>((resolve) => { markLoginEntered = resolve; });
+    let releaseLogin!: () => void;
+    const loginGate = new Promise<void>((resolve) => { releaseLogin = resolve; });
+    let markLogoutContended!: () => void;
+    const logoutContended = new Promise<void>((resolve) => { markLogoutContended = resolve; });
+
     const login = makeOwner({});
-    const logout = makeOwner({});
+    const logout = makeOwner({}, createContentionObservingFsFactory(() => markLogoutContended()));
     const seenByLogout: (string | undefined)[] = [];
-    const [loginResult] = await Promise.all([
-      login.modify('PI_AI_CREDENTIAL_XAI', async (current) => {
-        expect(current).toBeUndefined();
-        // 持锁窗口：让 logout 抵达锁等待（证明其 fn 在 login 提交后执行）
-        const LOGIN_HOLD_WINDOW_MS = 50;
-        await new Promise((res) => setTimeout(res, LOGIN_HOLD_WINDOW_MS));
-        return '{"type":"oauth","refresh":"r1"}';
-      }),
-      logout.modify('PI_AI_CREDENTIAL_XAI', async (current) => {
+
+    const loginPromise = login.modify('PI_AI_CREDENTIAL_XAI', async (current) => {
+      expect(current).toBeUndefined();
+      markLoginEntered();
+      await loginGate;
+      return '{"type":"oauth","refresh":"r1"}';
+    });
+
+    let logoutPromise!: Promise<string | undefined>;
+    try {
+      await loginEntered;
+      logoutPromise = logout.modify('PI_AI_CREDENTIAL_XAI', async (current) => {
         seenByLogout.push(current);
         return undefined; // logout = 删除
-      }),
-    ]);
+      });
+      await logoutContended;
+      expect(seenByLogout).toEqual([]);
+    } finally {
+      releaseLogin();
+    }
+
+    const [loginResult] = await Promise.all([loginPromise, logoutPromise]);
     expect(loginResult).toBe('{"type":"oauth","refresh":"r1"}');
     // 锁内重读：logout 的 fn 必然看到 login 提交的凭证（不是 undefined 旧快照）
     expect(seenByLogout).toEqual(['{"type":"oauth","refresh":"r1"}']);

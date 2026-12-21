@@ -86,20 +86,33 @@ describe('createPiAiCredentialStore', () => {
     });
     const store = createPiAiCredentialStore(backend);
     const order: string[] = [];
-    const [r1, r2] = await Promise.all([
-      store.modify('xai', async (cur) => {
-        order.push(`first:${cur?.type}`);
-        // 足够让并发的第二写进入等待队列即可（串行化证明不依赖时长）
-        const MODIFY_RACE_WINDOW_MS = 10;
-        await new Promise((res) => setTimeout(res, MODIFY_RACE_WINDOW_MS));
-        return { type: 'oauth', refresh: 'r1', access: 'a1', expires: 2 };
-      }),
-      store.modify('xai', async (cur) => {
+    let markFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => { markFirstEntered = resolve; });
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    const p1 = store.modify('xai', async (cur) => {
+      order.push(`first:${cur?.type}`);
+      markFirstEntered();
+      await firstGate;
+      return { type: 'oauth', refresh: 'r1', access: 'a1', expires: 2 };
+    });
+
+    let p2!: ReturnType<typeof store.modify>;
+    try {
+      await firstEntered;
+      p2 = store.modify('xai', async (cur) => {
         // 第二写必须看到第一写的结果（串行读-改-写）
         order.push(`second:${(cur as { refresh?: string } | undefined)?.refresh}`);
         return { type: 'oauth', refresh: 'r2', access: 'a2', expires: 3 };
-      }),
-    ]);
+      });
+      for (let i = 0; i < 5; i++) await Promise.resolve();
+      expect(order).toEqual(['first:oauth']);
+    } finally {
+      releaseFirst();
+    }
+
+    const [r1, r2] = await Promise.all([p1, p2]);
     expect(order).toEqual(['first:oauth', 'second:r1']);
     expect(r2).toMatchObject({ refresh: 'r2' });
     expect(r1).toMatchObject({ refresh: 'r1' });
