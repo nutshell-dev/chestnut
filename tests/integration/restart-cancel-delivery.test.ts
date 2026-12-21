@@ -175,6 +175,11 @@ function fixture(tag: string) {
   return { root, claw, markerDir, fs: new NodeFileSystem({ baseDir: claw }) };
 }
 
+/** Match only published JSON records, ignoring hidden atomic `.staging.json` files (aligned with cancellation-recovery.ts:344). */
+function isPublishedJson(name: string): boolean {
+  return !name.startsWith('.') && name.endsWith('.json');
+}
+
 async function verifyDeadOwnerDelivery(
   f: ReturnType<typeof fixture>,
   taskId: string,
@@ -186,10 +191,10 @@ async function verifyDeadOwnerDelivery(
     access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
   }, 'dead-consumer');
   const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
-  await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(name => name.endsWith('.json')),
+  await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(isPublishedJson),
     F_WAIT_BUDGET_MS);
   const observations = fsSync.readdirSync(attemptsDir)
-    .filter(name => name.endsWith('.json'))
+    .filter(isPublishedJson)
     .map(name => JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')));
   expect(observations.every((record: { state: string }) => record.state !== 'settled')).toBe(true);
   expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
@@ -246,13 +251,13 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
         access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
       }, 'consumer');
       const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
-      await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(name => name.endsWith('.json')),
+      await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(isPublishedJson),
         F_WAIT_BUDGET_MS);
       const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
       await waitFor(() => {
         if (!fsSync.existsSync(attemptsDir)) return false;
         return fsSync.readdirSync(attemptsDir).some(name => {
-          if (!name.endsWith('.json')) return false;
+          if (!isPublishedJson(name)) return false;
           const record = JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')) as { state?: string };
           return record.state === 'applied';
         });
@@ -310,7 +315,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/2/claim.json'))).toBe(false);
       const requestId = b.target.target.requestId as string;
       const requests = fsSync.readdirSync(path.join(f.claw, resultDir, 'execution/attempts/1/stop-requests'));
-      expect(requests.filter(name => name.endsWith('.json'))).toEqual([`${requestId}.json`]);
+      expect(requests.filter(isPublishedJson)).toEqual([`${requestId}.json`]);
     });
   }, F_TEST_TIMEOUT_MS);
 
