@@ -42,10 +42,8 @@ import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
-/** Local timing knobs preserve each race/retry scenario without production waits. */
+/** Local timing knob preserves each forced-wait scenario without production waits. */
 const FORCED_PROVIDER_WAIT_MS = 60_000;
-const TEST_RETRY_DELAY_MS = 1;
-const FAST_RETRY_DELAY_MS = 10;
 /** Invocation jitter is 75–100% of this configured base. */
 const INVOCATION_BACKOFF_BASE_MS = 30_000;
 
@@ -68,6 +66,38 @@ function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause
     consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
   });
   replaceProviderStates(service, states);
+}
+
+function createDeferred() {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  return { gate, release };
+}
+
+function awaitGateOrAbort(gate: Promise<void> | 'pending', signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal?.removeEventListener('abort', onAbort);
+    const settle = (error?: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (error === undefined) resolve();
+      else reject(error);
+    };
+    const onAbort = () => {
+      const error = new Error('AbortError');
+      error.name = 'AbortError';
+      settle(error);
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+    if (gate !== 'pending') gate.then(() => settle(), settle);
+  });
 }
 
 
@@ -145,12 +175,6 @@ describe('breaker-open-transition-audit', () => {
  * Phase 538 Step B — D.4
  */
 describe('timeout-distinction', () => {
-  /**
-   * Mock chunk gap: set to 0 because the test does not depend on real wall-clock
-   * intervals between chunks; only the arrival order matters for idle-timer reset.
-   */
-  const MOCK_CHUNK_GAP_MS = 0;
-
   const noopSink: LLMEventSink = { emit: () => {} };
 
   function createMockSink() {
@@ -183,130 +207,142 @@ describe('timeout-distinction', () => {
 
 
   describe('LLMOrchestratorImpl timeout distinction (Phase 538)', () => {
-    /** Idle and probe share 50ms; the mock outlives them by 100× to force the path. */
-    const STREAM_IDLE_TIMEOUT_MS = 50;
-    const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
-    const MOCK_OUTLIVE_IDLE_MS = 5_000;
+    const NOMINAL_HARD_TIMEOUT_MS = 10_000;
+    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
+    const NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS = 10_000;
+    const CHUNK_RESET_STEP_MS = 7_000; // 70% of idle timeout; two steps = 140% > 100%
 
     beforeEach(() => {
       vi.clearAllMocks();
     });
 
     it('call() hardTimeoutMs 命中 → 抛 AbortError（不是无限等待）', async () => {
-      const primary = createMockProvider('primary');
-      /** The 500ms response loses to the 50ms hard timeout. */
-      const LATE_CALL_RESPONSE_MS = 500;
-      const HARD_TIMEOUT_MS = 50;
-      primary.call = vi.fn(async (opts: { signal?: AbortSignal }) => {
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            resolve({ content: [{ type: 'text', text: 'late' }], stop_reason: 'end_turn' });
-          }, LATE_CALL_RESPONSE_MS);
-          opts.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('AbortError'));
+      vi.useFakeTimers();
+      try {
+        const primary = createMockProvider('primary');
+        primary.call = vi.fn((opts: { signal?: AbortSignal }) => {
+          return new Promise((_resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => reject(new Error('AbortError')), { once: true });
           });
         });
-      });
 
-      const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-        primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
-        maxAttempts: 1,
-        retryDelayMs: 0, // 禁用重试等待；各用例另设所需的非零退避。
-        events: noopSink,
-        providerFactory: legacyProviderFactory((_connection) => primary as any),
-      });
+        const service = new LLMOrchestratorImpl({
+          lifecycle: { mode: 'ephemeral' },
+          primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
+          maxAttempts: 1,
+          retryDelayMs: 0,
+          events: noopSink,
+          providerFactory: legacyProviderFactory((_connection) => primary as any),
+        });
 
-      await expect(
-        service.call({ messages: [], hardTimeoutMs: HARD_TIMEOUT_MS }),
-      ).rejects.toThrow();
+        const pending = service.call({ messages: [], hardTimeoutMs: NOMINAL_HARD_TIMEOUT_MS });
+        const rejection = expect(pending).rejects.toThrow();
+        await vi.advanceTimersByTimeAsync(NOMINAL_HARD_TIMEOUT_MS);
+        await rejection;
 
-      // hard timeout 触发 → call 应该被 abort，不会等到 500ms 完成
-      expect(primary.call).toHaveBeenCalledTimes(1);
-      const passedOptions = (primary.call as ReturnType<typeof vi.fn>).mock.calls[0][0];
-      expect(passedOptions.signal).toBeDefined();
+        expect(primary.call).toHaveBeenCalledTimes(1);
+        const passedOptions = (primary.call as ReturnType<typeof vi.fn>).mock.calls[0][0];
+        expect(passedOptions.signal).toBeDefined();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it('stream() streamIdleTimeoutMs 命中 → probe 失败 → 触发 idle_failover_triggered', async () => {
-      const { sink, emitted } = createMockSink();
-      const primary = createMockProvider('primary', async function* (opts: { signal?: AbortSignal }) {
-        yield { type: 'text_delta', delta: 'first' };
-        // 之后长期不 yield chunk → idle timeout 触发
-        // 但 generator 需要响应 signal abort，否则不会停止
-        // The mock must outlive the idle timeout so the idle path triggers abort.
-        await new Promise<void>((resolve, reject) => {
-          const timer = setTimeout(resolve, MOCK_OUTLIVE_IDLE_MS);
-          opts.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('AbortError'));
-          });
-        });
-        yield { type: 'done' };
-      }, async () => {
-        // probe 失败（network/timeout）→ failover
-        const err = new Error('probe timeout');
-        err.name = 'AbortError';
-        throw err;
-      });
-
-      const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-        primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
-        maxAttempts: 1,
-        retryDelayMs: 0, // 禁用重试等待；各用例另设所需的非零退避。
-        events: sink,
-        providerFactory: legacyProviderFactory((_connection) => primary as any),
-      });
-
-      const chunks: LLMStreamChunk[] = [];
+      vi.useFakeTimers();
       try {
-        for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS, streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS })) {
-          chunks.push(chunk);
-        }
-      } catch {
-        // 预期抛错（所有 provider 失败）
+        const { sink, emitted } = createMockSink();
+        const firstYielded = createDeferred();
+        const primary = createMockProvider('primary', async function* (opts: { signal?: AbortSignal }) {
+          yield { type: 'text_delta', delta: 'first' };
+          firstYielded.release();
+          await new Promise<void>((_resolve, reject) => {
+            opts.signal?.addEventListener('abort', () => reject(new Error('AbortError')), { once: true });
+          });
+          yield { type: 'done' };
+        }, async () => {
+          const err = new Error('probe timeout');
+          err.name = 'AbortError';
+          throw err;
+        });
+
+        const service = new LLMOrchestratorImpl({
+          lifecycle: { mode: 'ephemeral' },
+          primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
+          maxAttempts: 1,
+          retryDelayMs: 0,
+          events: sink,
+          providerFactory: legacyProviderFactory((_connection) => primary as any),
+        });
+
+        const chunks: LLMStreamChunk[] = [];
+        const run = (async () => {
+          try {
+            for await (const chunk of service.stream({
+              messages: [],
+              streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS,
+              streamIdleProbeTimeoutMs: NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS,
+            })) {
+              chunks.push(chunk);
+            }
+          } catch {
+            // 预期抛错（所有 provider 失败）
+          }
+        })();
+        await firstYielded.gate;
+        await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_IDLE_TIMEOUT_MS);
+        await run;
+
+        expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'first')).toBe(true);
+        expect(emitted.some((e) => e.type === 'stream_idle_probe_attempted')).toBe(true);
+        const idleEvents = emitted.filter((e) => e.type === 'idle_failover_triggered');
+        expect(idleEvents.length).toBeGreaterThanOrEqual(1);
+      } finally {
+        vi.useRealTimers();
       }
-
-      // 至少收到第一个 chunk
-      expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'first')).toBe(true);
-
-      // probe attempted 事件应被 emit
-      expect(emitted.some((e) => e.type === 'stream_idle_probe_attempted')).toBe(true);
-
-      // idle_failover_triggered 事件应被 emit（probe 失败 → failover）
-      const idleEvents = emitted.filter((e) => e.type === 'idle_failover_triggered');
-      expect(idleEvents.length).toBeGreaterThanOrEqual(1);
     });
 
     it('stream() chunk 到达时 reset idle timer → 正常流不被错杀', async () => {
-      const primary = createMockProvider('primary', async function* () {
-        yield { type: 'text_delta', delta: 'a' };
-        await new Promise((resolve) => setTimeout(resolve, MOCK_CHUNK_GAP_MS));
-        yield { type: 'text_delta', delta: 'b' };
-        await new Promise((resolve) => setTimeout(resolve, MOCK_CHUNK_GAP_MS));
-        yield { type: 'text_delta', delta: 'c' };
-        yield { type: 'done' };
-      });
+      vi.useFakeTimers();
+      try {
+        const gateB = createDeferred();
+        const gateC = createDeferred();
+        const primary = createMockProvider('primary', async function* (opts: { signal?: AbortSignal }) {
+          yield { type: 'text_delta', delta: 'a' };
+          await awaitGateOrAbort(gateB.gate, opts.signal);
+          yield { type: 'text_delta', delta: 'b' };
+          await awaitGateOrAbort(gateC.gate, opts.signal);
+          yield { type: 'text_delta', delta: 'c' };
+          yield { type: 'done' };
+        });
 
-      const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-        primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
-        maxAttempts: 1,
-        retryDelayMs: 0, // 禁用重试等待；各用例另设所需的非零退避。
-        events: noopSink,
-        providerFactory: legacyProviderFactory((_connection) => primary as any),
-      });
+        const service = new LLMOrchestratorImpl({
+          lifecycle: { mode: 'ephemeral' },
+          primary: { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: 'test', apiFormat: 'anthropic' as const },
+          maxAttempts: 1,
+          retryDelayMs: 0,
+          events: noopSink,
+          providerFactory: legacyProviderFactory((_connection) => primary as any),
+        });
 
-      /** Zero-gap chunks must finish before this 100ms idle deadline. */
-      const STREAM_IDLE_TIMEOUT_WITH_CHUNKS_MS = 100;
-      const chunks: LLMStreamChunk[] = [];
-      for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_WITH_CHUNKS_MS })) {
-        chunks.push(chunk);
+        const iter = service.stream({ messages: [], streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS });
+        const c1 = await iter.next();
+        expect(c1.value).toMatchObject({ type: 'text_delta', delta: 'a' });
+        await vi.advanceTimersByTimeAsync(CHUNK_RESET_STEP_MS);
+        gateB.release();
+        const c2 = await iter.next();
+        expect(c2.value).toMatchObject({ type: 'text_delta', delta: 'b' });
+        await vi.advanceTimersByTimeAsync(CHUNK_RESET_STEP_MS);
+        gateC.release();
+        const rest: LLMStreamChunk[] = [];
+        for await (const chunk of iter) rest.push(chunk);
+
+        const chunks = [c1.value, c2.value, ...rest];
+        const textChunks = chunks.filter((c) => c.type === 'text_delta');
+        expect(textChunks.map((c) => (c as any).delta)).toEqual(['a', 'b', 'c']);
+      } finally {
+        vi.useRealTimers();
       }
-
-      const textChunks = chunks.filter((c) => c.type === 'text_delta');
-      expect(textChunks.map((c) => (c as any).delta)).toEqual(['a', 'b', 'c']);
     });
 
 
@@ -545,18 +581,10 @@ describe('merge-signals-cleanup', () => {
 
     it('abort 后 listener 不累积', async () => {
       const primary = createMockProvider('primary');
-      /** The late 10s response must be cancelled by the immediate external abort. */
-      const ABORTED_CALL_LATE_RESPONSE_MS = 10_000;
       const CALL_HARD_TIMEOUT_MS = 5_000;
-      primary.call = vi.fn(async (opts: { signal?: AbortSignal }) => {
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => {
-            resolve({ content: [{ type: 'text', text: 'late' }], stop_reason: 'end_turn' });
-          }, ABORTED_CALL_LATE_RESPONSE_MS);
-          opts.signal?.addEventListener('abort', () => {
-            clearTimeout(timer);
-            reject(new Error('AbortError'));
-          });
+      primary.call = vi.fn((opts: { signal?: AbortSignal }) => {
+        return new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener('abort', () => reject(new Error('AbortError')), { once: true });
         });
       });
 
@@ -617,24 +645,24 @@ describe('race-loser-cleanup', () => {
     opts: {
       streamChunks?: ProviderStreamChunk[];
       streamError?: Error;
-      streamDelayMs?: number;
+      streamGate?: Promise<void>;
+      streamPending?: boolean;
+      onStreamEntered?: () => void;
+      onStreamError?: (error: Error) => void;
       callResponse?: LLMResponse;
       callError?: Error;
-      callDelayMs?: number;
+      callGate?: Promise<void>;
+      callPending?: boolean;
+      onCallEntered?: () => void;
     } = {},
   ): ProviderAdapter {
     return {
       name,
       model: 'mock-model',
       async call(callOpts?: { signal?: AbortSignal }) {
-        if (opts.callDelayMs) {
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, opts.callDelayMs);
-            callOpts?.signal?.addEventListener('abort', () => {
-              clearTimeout(timer);
-              reject(new Error('AbortError'));
-            });
-          });
+        opts.onCallEntered?.();
+        if (opts.callPending || opts.callGate) {
+          await awaitGateOrAbort(opts.callPending ? 'pending' : opts.callGate!, callOpts?.signal);
         }
         if (opts.callError) throw opts.callError;
         return opts.callResponse ?? {
@@ -642,20 +670,20 @@ describe('race-loser-cleanup', () => {
           stop_reason: 'end_turn',
         };
       },
-      stream: opts.streamChunks || opts.streamError
+      stream: opts.streamChunks || opts.streamError || opts.streamGate || opts.streamPending || opts.onStreamEntered || opts.onStreamError
         ? async function* (streamOpts?: { signal?: AbortSignal }) {
-            if (opts.streamDelayMs) {
-              await new Promise<void>((resolve, reject) => {
-                const timer = setTimeout(resolve, opts.streamDelayMs);
-                streamOpts?.signal?.addEventListener('abort', () => {
-                  clearTimeout(timer);
-                  reject(new Error('AbortError'));
-                });
-              });
-            }
-            if (opts.streamError) throw opts.streamError;
-            for (const chunk of (opts.streamChunks ?? [])) {
-              yield chunk;
+            try {
+              opts.onStreamEntered?.();
+              if (opts.streamPending || opts.streamGate) {
+                await awaitGateOrAbort(opts.streamPending ? 'pending' : opts.streamGate!, streamOpts?.signal);
+              }
+              if (opts.streamError) throw opts.streamError;
+              for (const chunk of (opts.streamChunks ?? [])) {
+                yield chunk;
+              }
+            } catch (error) {
+              opts.onStreamError?.(error as Error);
+              throw error;
             }
           }
         : undefined,
@@ -716,15 +744,16 @@ describe('race-loser-cleanup', () => {
     });
 
     it('reverse 1: B wins → primaryIter.return() called + race_loser_cleaned emitted', async () => {
-      /** Fallback wins at 50ms while the primary stream remains pending until 500ms. */
-      const PRIMARY_STREAM_DELAY_MS = 500;
-      const FALLBACK_CALL_DELAY_MS = 50;
+      const primaryEntered = createDeferred();
+      const fallbackEntered = createDeferred();
+      const fallbackGate = createDeferred();
       const primaryRaw = createMockProvider('primary', {
         streamChunks: [
           { type: 'text_delta', delta: 'hello' },
           { type: 'done', stopReason: 'end_turn' },
         ],
-        streamDelayMs: PRIMARY_STREAM_DELAY_MS,
+        streamPending: true,
+        onStreamEntered: primaryEntered.release,
       });
       const { provider: primary, returnSpy } = wrapProviderStreamWithReturnSpy(primaryRaw);
 
@@ -733,35 +762,43 @@ describe('race-loser-cleanup', () => {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callGate: fallbackGate.gate,
+        onCallEntered: fallbackEntered.release,
       });
       const { sink, emitted } = createEventSink();
       const service = createOrchestrator(primary, [fb1]);
       (service as any).events = sink;
       forceProviderWaiting(service, 0, 'transient');
 
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
-      }
+      try {
+        const run = (async () => {
+          const chunks: LLMStreamChunk[] = [];
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+            chunks.push(c);
+          }
+          return chunks;
+        })();
+        await primaryEntered.gate;
+        await fallbackEntered.gate;
+        fallbackGate.release();
+        const chunks = await run;
 
-      expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'fb response')).toBe(true);
-      expect(returnSpy).toHaveBeenCalledTimes(1);
-      const cleaned = emitted.filter(e => e.type === 'race_loser_cleaned');
-      expect(cleaned.length).toBe(1);
-      expect(cleaned[0]).toMatchObject({ provider: 'primary', reason: 'hedge_trackB_won' });
+        expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'fb response')).toBe(true);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        const cleaned = emitted.filter(e => e.type === 'race_loser_cleaned');
+        expect(cleaned.length).toBe(1);
+        expect(cleaned[0]).toMatchObject({ provider: 'primary', reason: 'hedge_trackB_won' });
+      } finally {
+        fallbackGate.release();
+      }
     });
 
     it('reverse 2: A wins → primaryIter.return() called in finally (explicit cleanup)', async () => {
-      /** Primary wins at 10ms; fallback remains pending until 500ms for loser cleanup. */
-      const PRIMARY_STREAM_DELAY_MS = 10;
-      const FALLBACK_CALL_DELAY_MS = 500;
       const primaryRaw = createMockProvider('primary', {
         streamChunks: [
           { type: 'text_delta', delta: 'hello' },
           { type: 'done', stopReason: 'end_turn' },
         ],
-        streamDelayMs: PRIMARY_STREAM_DELAY_MS,
       });
       const { provider: primary, returnSpy } = wrapProviderStreamWithReturnSpy(primaryRaw);
 
@@ -770,7 +807,7 @@ describe('race-loser-cleanup', () => {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callPending: true,
       });
       const service = createOrchestrator(primary, [fb1]);
       forceProviderWaiting(service, 0, 'transient');
@@ -785,15 +822,16 @@ describe('race-loser-cleanup', () => {
     });
 
     it('reverse 3: B wins + primaryIter.return throws → silent + race_loser_cleaned still emitted', async () => {
-      /** Fallback wins at 50ms while the primary stream remains pending until 500ms. */
-      const PRIMARY_STREAM_DELAY_MS = 500;
-      const FALLBACK_CALL_DELAY_MS = 50;
+      const primaryEntered = createDeferred();
+      const fallbackEntered = createDeferred();
+      const fallbackGate = createDeferred();
       const primaryRaw = createMockProvider('primary', {
         streamChunks: [
           { type: 'text_delta', delta: 'hello' },
           { type: 'done', stopReason: 'end_turn' },
         ],
-        streamDelayMs: PRIMARY_STREAM_DELAY_MS,
+        streamPending: true,
+        onStreamEntered: primaryEntered.release,
       });
       const { provider: primary, returnSpy } = wrapProviderStreamWithReturnSpy(primaryRaw);
       returnSpy.mockImplementation(async () => {
@@ -805,22 +843,34 @@ describe('race-loser-cleanup', () => {
           content: [{ type: 'text', text: 'fb response' }],
           stop_reason: 'end_turn',
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callGate: fallbackGate.gate,
+        onCallEntered: fallbackEntered.release,
       });
       const { sink, emitted } = createEventSink();
       const service = createOrchestrator(primary, [fb1]);
       (service as any).events = sink;
       forceProviderWaiting(service, 0, 'transient');
 
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
-      }
+      try {
+        const run = (async () => {
+          const chunks: LLMStreamChunk[] = [];
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+            chunks.push(c);
+          }
+          return chunks;
+        })();
+        await primaryEntered.gate;
+        await fallbackEntered.gate;
+        fallbackGate.release();
+        const chunks = await run;
 
-      expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'fb response')).toBe(true);
-      expect(returnSpy).toHaveBeenCalledTimes(1);
-      const cleaned = emitted.filter(e => e.type === 'race_loser_cleaned');
-      expect(cleaned.length).toBe(1);
+        expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'fb response')).toBe(true);
+        expect(returnSpy).toHaveBeenCalledTimes(1);
+        const cleaned = emitted.filter(e => e.type === 'race_loser_cleaned');
+        expect(cleaned.length).toBe(1);
+      } finally {
+        fallbackGate.release();
+      }
     });
   });
 });
@@ -835,24 +885,24 @@ describe('hedge-cache-token-emit', () => {
     opts: {
       streamChunks?: ProviderStreamChunk[];
       streamError?: Error;
-      streamDelayMs?: number;
+      streamGate?: Promise<void>;
+      streamPending?: boolean;
+      onStreamEntered?: () => void;
+      onStreamError?: (error: Error) => void;
       callResponse?: LLMResponse;
       callError?: Error;
-      callDelayMs?: number;
+      callGate?: Promise<void>;
+      callPending?: boolean;
+      onCallEntered?: () => void;
     } = {},
   ): ProviderAdapter {
     return {
       name,
       model: 'mock-model',
       async call(callOpts?: { signal?: AbortSignal }) {
-        if (opts.callDelayMs) {
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, opts.callDelayMs);
-            callOpts?.signal?.addEventListener('abort', () => {
-              clearTimeout(timer);
-              reject(new Error('AbortError'));
-            });
-          });
+        opts.onCallEntered?.();
+        if (opts.callPending || opts.callGate) {
+          await awaitGateOrAbort(opts.callPending ? 'pending' : opts.callGate!, callOpts?.signal);
         }
         if (opts.callError) throw opts.callError;
         return opts.callResponse ?? {
@@ -860,20 +910,20 @@ describe('hedge-cache-token-emit', () => {
           stop_reason: 'end_turn',
         };
       },
-      stream: opts.streamChunks || opts.streamError
+      stream: opts.streamChunks || opts.streamError || opts.streamGate || opts.streamPending || opts.onStreamEntered || opts.onStreamError
         ? async function* (streamOpts?: { signal?: AbortSignal }) {
-            if (opts.streamDelayMs) {
-              await new Promise<void>((resolve, reject) => {
-                const timer = setTimeout(resolve, opts.streamDelayMs);
-                streamOpts?.signal?.addEventListener('abort', () => {
-                  clearTimeout(timer);
-                  reject(new Error('AbortError'));
-                });
-              });
-            }
-            if (opts.streamError) throw opts.streamError;
-            for (const chunk of (opts.streamChunks ?? [])) {
-              yield chunk;
+            try {
+              opts.onStreamEntered?.();
+              if (opts.streamPending || opts.streamGate) {
+                await awaitGateOrAbort(opts.streamPending ? 'pending' : opts.streamGate!, streamOpts?.signal);
+              }
+              if (opts.streamError) throw opts.streamError;
+              for (const chunk of (opts.streamChunks ?? [])) {
+                yield chunk;
+              }
+            } catch (error) {
+              opts.onStreamError?.(error as Error);
+              throw error;
             }
           }
         : undefined,
@@ -916,12 +966,12 @@ describe('hedge-cache-token-emit', () => {
     });
 
     it('preserves the complete winner usage in the event and wrapped stream', async () => {
-      /** Fallback responds at 50ms before the primary's 100ms delayed failure. */
-      const PRIMARY_STREAM_DELAY_MS = 100;
-      const FALLBACK_CALL_DELAY_MS = 50;
+      const primaryEntered = createDeferred();
+      const fallbackEntered = createDeferred();
+      const fallbackGate = createDeferred();
       const primary = createMockProvider('primary', {
-        streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
-        streamDelayMs: PRIMARY_STREAM_DELAY_MS,
+        streamPending: true,
+        onStreamEntered: primaryEntered.release,
       });
       const fallback = createMockProvider('fb1', {
         callResponse: {
@@ -936,38 +986,52 @@ describe('hedge-cache-token-emit', () => {
             details: { reasoningTokens: 5 },
           },
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callGate: fallbackGate.gate,
+        onCallEntered: fallbackEntered.release,
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const events = attachEventSpy(service);
 
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
+      try {
+        const run = (async () => {
+          const chunks: LLMStreamChunk[] = [];
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+            chunks.push(c);
+          }
+          return chunks;
+        })();
+        await primaryEntered.gate;
+        await fallbackEntered.gate;
+        fallbackGate.release();
+        const chunks = await run;
+
+        const committed = events.find((e) => e.type === 'hedge_fallback_committed');
+        expect(committed).toBeDefined();
+        const expectedUsage = {
+          inputTokens: 100,
+          outputTokens: 50,
+          cacheWriteInputTokens: 20,
+          cacheReadInputTokens: 80,
+          totalTokens: 150,
+          details: { reasoningTokens: 5 },
+        };
+        expect(committed).toMatchObject({ usage: expectedUsage });
+
+        const doneChunk = chunks.find((c) => c.type === 'done');
+        expect(doneChunk?.usage).toEqual(expectedUsage);
+      } finally {
+        fallbackGate.release();
       }
-
-      const committed = events.find((e) => e.type === 'hedge_fallback_committed');
-      expect(committed).toBeDefined();
-      const expectedUsage = {
-        inputTokens: 100,
-        outputTokens: 50,
-        cacheWriteInputTokens: 20,
-        cacheReadInputTokens: 80,
-        totalTokens: 150,
-        details: { reasoningTokens: 5 },
-      };
-      expect(committed).toMatchObject({ usage: expectedUsage });
-
-      const doneChunk = chunks.find((c) => c.type === 'done');
-      expect(doneChunk?.usage).toEqual(expectedUsage);
     });
 
     it('preserves complete winner usage on the A-error wait-B path', async () => {
-      /** A fails immediately; B's 50ms response exercises the wait-B path. */
-      const FALLBACK_CALL_DELAY_MS = 50;
+      const primaryErrored = createDeferred();
+      const fallbackEntered = createDeferred();
+      const fallbackGate = createDeferred();
       const primary = createMockProvider('primary', {
         streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
+        onStreamError: primaryErrored.release,
       });
       const fallback = createMockProvider('fb1', {
         callResponse: {
@@ -982,38 +1046,51 @@ describe('hedge-cache-token-emit', () => {
             details: { reasoningTokens: 20 },
           },
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callGate: fallbackGate.gate,
+        onCallEntered: fallbackEntered.release,
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const events = attachEventSpy(service);
 
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
-      }
+      try {
+        const run = (async () => {
+          const chunks: LLMStreamChunk[] = [];
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+            chunks.push(c);
+          }
+          return chunks;
+        })();
+        await primaryErrored.gate;
+        await fallbackEntered.gate;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        fallbackGate.release();
+        await run;
 
-      const committed = events.find((e) => e.type === 'hedge_fallback_committed');
-      expect(committed).toBeDefined();
-      expect(committed).toMatchObject({
-        usage: {
-          inputTokens: 200,
-          outputTokens: 100,
-          cacheWriteInputTokens: 50,
-          cacheReadInputTokens: 150,
-          totalTokens: 300,
-          details: { reasoningTokens: 20 },
-        },
-      });
+        const committed = events.find((e) => e.type === 'hedge_fallback_committed');
+        expect(committed).toBeDefined();
+        expect(committed).toMatchObject({
+          usage: {
+            inputTokens: 200,
+            outputTokens: 100,
+            cacheWriteInputTokens: 50,
+            cacheReadInputTokens: 150,
+            totalTokens: 300,
+            details: { reasoningTokens: 20 },
+          },
+        });
+      } finally {
+        fallbackGate.release();
+      }
     });
 
     it('keeps unreported cache fields absent instead of inventing zeroes', async () => {
-      /** Fallback responds at 50ms before the primary's 100ms delayed failure. */
-      const PRIMARY_STREAM_DELAY_MS = 100;
-      const FALLBACK_CALL_DELAY_MS = 50;
+      const primaryEntered = createDeferred();
+      const fallbackEntered = createDeferred();
+      const fallbackGate = createDeferred();
       const primary = createMockProvider('primary', {
-        streamError: new LLMNetworkError('primary', new Error('ECONNREFUSED')),
-        streamDelayMs: PRIMARY_STREAM_DELAY_MS,
+        streamPending: true,
+        onStreamEntered: primaryEntered.release,
       });
       const fallback = createMockProvider('fb1', {
         callResponse: {
@@ -1021,29 +1098,41 @@ describe('hedge-cache-token-emit', () => {
           stop_reason: 'end_turn',
           usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
         },
-        callDelayMs: FALLBACK_CALL_DELAY_MS,
+        callGate: fallbackGate.gate,
+        onCallEntered: fallbackEntered.release,
       });
       const service = createOrchestrator(primary, [fallback]);
       forceProviderWaiting(service, 0, 'transient');
       const events = attachEventSpy(service);
 
-      const chunks: LLMStreamChunk[] = [];
-      for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
-        chunks.push(c);
-      }
+      try {
+        const run = (async () => {
+          const chunks: LLMStreamChunk[] = [];
+          for await (const c of service.stream({ messages: [{ role: 'user', content: 'hi' }] })) {
+            chunks.push(c);
+          }
+          return chunks;
+        })();
+        await primaryEntered.gate;
+        await fallbackEntered.gate;
+        fallbackGate.release();
+        const chunks = await run;
 
-      const committed = events.find((e) => e.type === 'hedge_fallback_committed');
-      expect(committed).toBeDefined();
-      expect(committed).toMatchObject({
-        usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
-      });
-      if (committed?.type === 'hedge_fallback_committed') {
-        expect(committed.usage?.cacheWriteInputTokens).toBeUndefined();
-        expect(committed.usage?.cacheReadInputTokens).toBeUndefined();
-      }
+        const committed = events.find((e) => e.type === 'hedge_fallback_committed');
+        expect(committed).toBeDefined();
+        expect(committed).toMatchObject({
+          usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+        });
+        if (committed?.type === 'hedge_fallback_committed') {
+          expect(committed.usage?.cacheWriteInputTokens).toBeUndefined();
+          expect(committed.usage?.cacheReadInputTokens).toBeUndefined();
+        }
 
-      const doneChunk = chunks.find((c) => c.type === 'done');
-      expect(doneChunk?.usage).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+        const doneChunk = chunks.find((c) => c.type === 'done');
+        expect(doneChunk?.usage).toEqual({ inputTokens: 10, outputTokens: 5, totalTokens: 15 });
+      } finally {
+        fallbackGate.release();
+      }
     });
   });
 });
@@ -1090,7 +1179,7 @@ describe('call-retry-provider-attempt-failed-emit', () => {
       lifecycle: { mode: 'ephemeral' },
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((_connection) => primary as any),
       });
@@ -1130,7 +1219,7 @@ describe('call-retry-provider-attempt-failed-emit', () => {
       lifecycle: { mode: 'ephemeral' },
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((_connection) => primary as any),
       });
@@ -1157,7 +1246,7 @@ describe('call-retry-provider-attempt-failed-emit', () => {
       lifecycle: { mode: 'ephemeral' },
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         maxAttempts: 2,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((_connection) => primary as any),
       });
@@ -1217,7 +1306,7 @@ describe('call-retry-symmetry', () => {
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         fallbacks: [{ providerId: fallback.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: fallback.model, apiFormat: 'anthropic' as const }],
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((cfg) => (cfg.providerId === fallback.name ? fallback : primary) as any),
       });
@@ -1247,7 +1336,7 @@ describe('call-retry-symmetry', () => {
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         fallbacks: [{ providerId: fallback.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: fallback.model, apiFormat: 'anthropic' as const }],
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((cfg) => (cfg.providerId === fallback.name ? fallback : primary) as any),
       });
@@ -1284,7 +1373,7 @@ describe('call-retry-symmetry', () => {
         primary: { providerId: primary.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: primary.model, apiFormat: 'anthropic' as const },
         fallbacks: [{ providerId: fallback.name, authentication: { kind: 'api_key' as const, value: 'test', identity: 'test' }, model: fallback.model, apiFormat: 'anthropic' as const }],
         maxAttempts: 3,
-        retryDelayMs: FAST_RETRY_DELAY_MS,
+        retryDelayMs: 0,
         events: sink,
         providerFactory: legacyProviderFactory((cfg) => (cfg.providerId === fallback.name ? fallback : primary) as any),
       });
@@ -1551,7 +1640,7 @@ describe('phase1268-stepC-provider-retry-event-fidelity', () => {
     sink: LLMEventSink,
     maxAttempts = 3,
     fallback?: ProviderAdapter,
-    retryDelayMs = TEST_RETRY_DELAY_MS,
+    retryDelayMs = 0,
   ) {
     const orchestrator = new LLMOrchestratorImpl({
       lifecycle: { mode: 'ephemeral' },
