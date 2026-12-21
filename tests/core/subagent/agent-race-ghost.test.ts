@@ -16,7 +16,7 @@ import type { StreamEvent } from '../../../src/foundation/stream/types.js';
 import { createSubAgentLifecycleSink } from '../../../src/core/subagent/lifecycle-sink.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
-const RACE_TURN_TIMEOUT_MS = 50; // 真实 turn 超时预算，驱动 abort / ghost / settle 竞争路径。
+const NOMINAL_RACE_TURN_TIMEOUT_MS = 10_000; // 标称 turn 超时预算，由局部虚拟时钟确定性推进。
 
 /**
  * Promise barrier release for mock runReact ghost-callback delay.
@@ -114,41 +114,52 @@ describe('SubAgent race ghost callback (Phase 538)', () => {
   });
 
   it('timeout 只发 signal：真实收敛前不关闭流，晚到 callback 完整落盘后再结算', async () => {
-    const { agent, sw, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: RACE_TURN_TIMEOUT_MS });
-    let abortObservedResolve!: () => void;
-    const abortObserved = new Promise<void>(resolve => { abortObservedResolve = resolve; });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { agent, sw, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      let runReactEnteredResolve!: () => void;
+      const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
+      let abortObservedResolve!: () => void;
+      const abortObserved = new Promise<void>(resolve => { abortObservedResolve = resolve; });
 
-    runReact.mockImplementation(async (opts: {
-      ctx: { signal: AbortSignal };
-      stepCallbacks?: {
-        onTextDelta?: (delta: string) => void;
-        onToolCall?: (name: string, toolUseId: string) => Promise<void>;
-      };
-    }) => {
-      if (opts.ctx.signal.aborted) abortObservedResolve();
-      else opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
-      await new Promise<void>(resolve => { runReactRelease = resolve; });
-      opts.stepCallbacks?.onTextDelta?.('late text');
-      await opts.stepCallbacks?.onToolCall?.('late_tool', 'lt1');
-      return { finalText: 'late result', stopReason: 'end_turn' };
-    });
+      runReact.mockImplementation(async (opts: {
+        ctx: { signal: AbortSignal };
+        stepCallbacks?: {
+          onTextDelta?: (delta: string) => void;
+          onToolCall?: (name: string, toolUseId: string) => Promise<void>;
+        };
+      }) => {
+        if (opts.ctx.signal.aborted) abortObservedResolve();
+        else opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
+        runReactEnteredResolve();
+        await new Promise<void>(resolve => { runReactRelease = resolve; });
+        opts.stepCallbacks?.onTextDelta?.('late text');
+        await opts.stepCallbacks?.onToolCall?.('late_tool', 'lt1');
+        return { finalText: 'late result', stopReason: 'end_turn' };
+      });
 
-    let settled = false;
-    const running = agent.run();
-    void running.catch(() => { settled = true; });
-    await abortObserved;
-    expect(settled).toBe(false);
-    expect(sw.events.filter(event => event.type === 'turn_interrupted')).toHaveLength(0);
-
-    runReactRelease!();
-    const err = await running.catch(error => error);
-    expect(err).toMatchObject({ subagentLateResult: { text: 'late result', stopReason: 'end_turn' } });
-    expect(sw.events.filter(event => event.type === 'text_delta' && event.delta === 'late text')).toHaveLength(1);
-    expect(sw.events.filter(event => event.type === 'tool_call' && event.name === 'late_tool')).toHaveLength(1);
-    expect(sw.events.filter(event => event.type === 'turn_interrupted')).toHaveLength(1);
-    expect(mockAuditWriter.write.mock.calls.filter(
-      call => call[0] === SUBAGENT_AUDIT_EVENTS.GHOST_CALLBACK_AFTER_TURN_END,
-    )).toHaveLength(0);
+      let settled = false;
+      const running = agent.run().catch(error => { settled = true; return error; });
+      try {
+        await runReactEntered;
+        await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+        await abortObserved;
+        expect(settled).toBe(false);
+        expect(sw.events.filter(event => event.type === 'turn_interrupted')).toHaveLength(0);
+      } finally {
+        runReactRelease?.();
+      }
+      const err = await running;
+      expect(err).toMatchObject({ subagentLateResult: { text: 'late result', stopReason: 'end_turn' } });
+      expect(sw.events.filter(event => event.type === 'text_delta' && event.delta === 'late text')).toHaveLength(1);
+      expect(sw.events.filter(event => event.type === 'tool_call' && event.name === 'late_tool')).toHaveLength(1);
+      expect(sw.events.filter(event => event.type === 'turn_interrupted')).toHaveLength(1);
+      expect(mockAuditWriter.write.mock.calls.filter(
+        call => call[0] === SUBAGENT_AUDIT_EVENTS.GHOST_CALLBACK_AFTER_TURN_END,
+      )).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('正常完成时 sw 不受 safeSwWrite 影响', async () => {
@@ -186,52 +197,74 @@ describe('Phase 2248 Step D: timeout 与真实 convergence 分离', () => {
   });
 
   it('合作执行在 abort 后收敛，保留 timeout 原因且不产生 still-running 伪证据', async () => {
-    const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: RACE_TURN_TIMEOUT_MS });
-    runReact.mockImplementation(async (opts: { ctx: { signal: AbortSignal } }) => {
-      await new Promise<never>((_, reject) => {
-        if (opts.ctx.signal.aborted) {
-          reject(new Error('aborted cooperatively'));
-          return;
-        }
-        opts.ctx.signal.addEventListener('abort', () => reject(new Error('aborted cooperatively')), { once: true });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      let runReactEnteredResolve!: () => void;
+      const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
+      runReact.mockImplementation(async (opts: { ctx: { signal: AbortSignal } }) => {
+        await new Promise<never>((_, reject) => {
+          if (opts.ctx.signal.aborted) {
+            reject(new Error('aborted cooperatively'));
+            return;
+          }
+          opts.ctx.signal.addEventListener('abort', () => reject(new Error('aborted cooperatively')), { once: true });
+          runReactEnteredResolve();
+        });
       });
-    });
 
-    const err = await agent.run().catch(error => error);
-    expect(err).toBeInstanceOf(Error);
-    expect(err).not.toHaveProperty('subagentStillRunning');
-    expect(mockAuditWriter.write.mock.calls.filter(
-      call => call[0] === SUBAGENT_AUDIT_EVENTS.RUNREACT_ABORT_STILL_RUNNING,
-    )).toHaveLength(0);
+      const errP = agent.run().catch(error => error);
+      await runReactEntered;
+      await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+      const err = await errP;
+      expect(err).toBeInstanceOf(Error);
+      expect(err).not.toHaveProperty('subagentStillRunning');
+      expect(mockAuditWriter.write.mock.calls.filter(
+        call => call[0] === SUBAGENT_AUDIT_EVENTS.RUNREACT_ABORT_STILL_RUNNING,
+      )).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('非合作执行收到 abort 后仍不提前 reject；release 后才保存并交付原 timeout', async () => {
-    const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: RACE_TURN_TIMEOUT_MS });
-    let release!: () => void;
-    let abortObservedResolve!: () => void;
-    const abortObserved = new Promise<void>(resolve => { abortObservedResolve = resolve; });
-    runReact.mockImplementation(async (opts: { ctx: { signal: AbortSignal } }) => {
-      opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
-      await new Promise<void>(resolve => { release = resolve; });
-      return { finalText: 'late', stopReason: 'end_turn' };
-    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      let runReactEnteredResolve!: () => void;
+      const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
+      let abortObservedResolve!: () => void;
+      const abortObserved = new Promise<void>(resolve => { abortObservedResolve = resolve; });
+      runReact.mockImplementation(async (opts: { ctx: { signal: AbortSignal } }) => {
+        if (opts.ctx.signal.aborted) abortObservedResolve();
+        else opts.ctx.signal.addEventListener('abort', () => { abortObservedResolve(); }, { once: true });
+        runReactEnteredResolve();
+        await new Promise<void>(resolve => { runReactRelease = resolve; });
+        return { finalText: 'late', stopReason: 'end_turn' };
+      });
 
-    let settled = false;
-    const running = agent.run();
-    void running.catch(() => { settled = true; });
-    await abortObserved;
-    await new Promise<void>(resolve => { setImmediate(resolve); });
-    expect(settled).toBe(false);
-    expect(mockAuditWriter.write.mock.calls.filter(
-      call => call[0] === SUBAGENT_AUDIT_EVENTS.RUNREACT_ABORT_STILL_RUNNING,
-    )).toHaveLength(0);
-
-    release();
-    const err = await running.catch(error => error);
-    expect(err).toMatchObject({
-      name: 'ToolTimeoutError',
-      subagentLateResult: { text: 'late', stopReason: 'end_turn' },
-    });
-    expect(err).not.toHaveProperty('subagentStillRunning');
+      let settled = false;
+      const running = agent.run().catch(error => { settled = true; return error; });
+      try {
+        await runReactEntered;
+        await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+        await abortObserved;
+        await new Promise<void>(resolve => { setImmediate(resolve); });
+        expect(settled).toBe(false);
+        expect(mockAuditWriter.write.mock.calls.filter(
+          call => call[0] === SUBAGENT_AUDIT_EVENTS.RUNREACT_ABORT_STILL_RUNNING,
+        )).toHaveLength(0);
+      } finally {
+        runReactRelease?.();
+      }
+      const err = await running;
+      expect(err).toMatchObject({
+        name: 'ToolTimeoutError',
+        subagentLateResult: { text: 'late', stopReason: 'end_turn' },
+      });
+      expect(err).not.toHaveProperty('subagentStillRunning');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

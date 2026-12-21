@@ -241,38 +241,39 @@ describe('execWithHandle execution identity and terminate (phase 1269)', () => {
     // Leader traps SIGTERM so the full TERM→grace→KILL sequence runs; a
     // second terminate() mid-flight must not re-signal or shift the deadline.
     // SIGKILL_GRACE_MS: short grace so the escalation completes fast in-test.
-    // MID_GRACE_DELAY_MS = grace / 2: the second terminate() lands strictly
-    // inside the grace window — single semantic source, no 100/50 drift.
     const SIGKILL_GRACE_MS = 100;
-    const MID_GRACE_DELAY_MS = SIGKILL_GRACE_MS / 2;
     const killSpy = vi.spyOn(process, 'kill');
     const handle = execWithHandle(
       'node',
-      ['-e', `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${SUBPROCESS_HANG_MS})`],
+      ['-e', `process.on('SIGTERM', () => { console.log('TERM_CAUGHT'); }); console.log('READY'); setTimeout(() => {}, ${SUBPROCESS_HANG_MS})`],
       { cwd: workDir, __testSigkillGraceMs: SIGKILL_GRACE_MS },
     );
-    const pgid = handle.identity!.processGroupId;
-    // Wait until the SIGTERM trap is installed; terminating before node
-    // boots would hit the default TERM action instead of the escalation path.
-    await waitForMatch(handle, /READY/);
-    const p1 = handle.terminate();
-    await new Promise((resolve) => setTimeout(resolve, MID_GRACE_DELAY_MS));
-    const p2 = handle.terminate();
-    expect(p2).toBe(p1);
-    const outcome = await p1;
-    expect(outcome.status).toBe('gone');
-    expect(outcome.killSent).toBe(true);
-    await expect(handle.promise).rejects.toBeInstanceOf(ProcessExecError);
+    try {
+      const pgid = handle.identity!.processGroupId;
+      // Wait until the SIGTERM trap is installed; terminating before node
+      // boots would hit the default TERM action instead of the escalation path.
+      await waitForMatch(handle, /READY/);
+      const p1 = handle.terminate();
+      // Wait for real SIGTERM delivery instead of sleeping half the grace window.
+      await waitForMatch(handle, /TERM_CAUGHT/);
+      const p2 = handle.terminate();
+      expect(p2).toBe(p1);
+      const outcome = await p1;
+      expect(outcome.status).toBe('gone');
+      expect(outcome.killSent).toBe(true);
+      await expect(handle.promise).rejects.toBeInstanceOf(ProcessExecError);
 
-    const groupTerms = killSpy.mock.calls.filter(
-      ([pid, sig]) => pid === -pgid && sig === 'SIGTERM',
-    );
-    const groupKills = killSpy.mock.calls.filter(
-      ([pid, sig]) => pid === -pgid && sig === 'SIGKILL',
-    );
-    expect(groupTerms).toHaveLength(1);
-    expect(groupKills).toHaveLength(1);
-    killSpy.mockRestore();
+      const groupTerms = killSpy.mock.calls.filter(
+        ([pid, sig]) => pid === -pgid && sig === 'SIGTERM',
+      );
+      const groupKills = killSpy.mock.calls.filter(
+        ([pid, sig]) => pid === -pgid && sig === 'SIGKILL',
+      );
+      expect(groupTerms).toHaveLength(1);
+      expect(groupKills).toHaveLength(1);
+    } finally {
+      killSpy.mockRestore();
+    }
   }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
 });
 
@@ -321,17 +322,15 @@ describe('execWithHandle abort convergence (phase 1269 Step C)', () => {
   const workDir = os.tmpdir();
 
   it('mid-flight abort: promise rejection carries the same facts as the termination outcome', async () => {
-    // ABORT_AFTER_START_MS: lets the child finish spawn/startup, still far
-    // earlier than the natural sleep-30 exit — the abort always lands
-    // mid-flight, never before exec begins nor after completion.
-    const ABORT_AFTER_START_MS = 100;
     const controller = new AbortController();
-    const handle = execWithHandle('sh', ['-c', 'sleep 30'], {
+    const handle = execWithHandle('sh', ['-c', 'echo READY; sleep 30'], {
       cwd: workDir,
       signal: controller.signal,
     });
-    setTimeout(() => controller.abort(), ABORT_AFTER_START_MS);
-    const err = await handle.promise.catch((e: unknown) => e);
+    const result = handle.promise.catch((e: unknown) => e);
+    await waitForMatch(handle, /READY/);
+    controller.abort();
+    const err = await result;
     expect(err).toBeInstanceOf(ProcessExecError);
     const error = err as ProcessExecError;
     expect(error.termination).toBeDefined();
