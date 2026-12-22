@@ -805,15 +805,15 @@ class GitVersionStore implements VersionStore {
     commit: string,
     operationId: string,
     stage: 'save_commit' | 'publish_commit' = 'save_commit',
-  ): Promise<string> {
+  ): Promise<{ commit: string; created: boolean }> {
     const cas = await this.gitExec(['update-ref', ref, commit, ZERO_SHA], {
       failure: failureContext(stage, notApplied(), operationId),
     });
-    if (cas.ok) return commit;
+    if (cas.ok) return { commit, created: true };
     const current = await this.git(['rev-parse', '--verify', `${ref}^{commit}`], {
       failure: failureContext('observe', unknownCommit(), operationId),
     });
-    return current.stdout;
+    return { commit: current.stdout, created: false };
   }
 
   private async completeSave(
@@ -1201,7 +1201,7 @@ operation-id: ${record.operationId}
         const proposed = (await this.git(['commit-tree', tree, '-p', baseTip, '-m', commitMessage], {
           failure: failureContext('save_commit', notApplied(), record.operationId),
         })).stdout;
-        candidate = await this.retainCandidate(candidateRef, proposed, record.operationId);
+        candidate = (await this.retainCandidate(candidateRef, proposed, record.operationId)).commit;
       }
       if (!SHA1_RE.test(candidate)) {
         throw structuredFailure(
@@ -1480,6 +1480,23 @@ operation-id: ${record.operationId}
     })).stdout;
   }
 
+  private async readPublishedHeadAndTree(
+    operationId: string,
+    diagnostics: GitDiagnosticPolicy,
+  ): Promise<{ head: string; tree: string }> {
+    const context = failureContext('observe', unknownCommit(), operationId);
+    const out = (await this.git(
+      ['rev-parse', `${PUBLISHED_REF}^{commit}`, `${PUBLISHED_REF}^{tree}`],
+      { failure: context, diagnostics },
+    )).stdout;
+    const [head = '', tree = '', extra] = out.split('\n');
+    if (extra !== undefined || !SHA1_RE.test(head) || !SHA1_RE.test(tree)) {
+      throw structuredFailure('observation_failed', 'malformed published head/tree listing',
+        withEvidence(context, [`output=${out}`]));
+    }
+    return { head, tree };
+  }
+
   private async publishVersionAncestor(
     version: string,
     publishedHead: string,
@@ -1665,7 +1682,9 @@ operation-id: ${record.operationId}
 
     while (publishAttempts < PUBLISH_MAX_ATTEMPTS && recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
       // Every read/composition/terminal guard in this round uses this one SHA.
-      const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
+      const { head: publishedHead, tree: headTree } = await this.readPublishedHeadAndTree(
+        input.operationId, this.ownedDiagnostics(),
+      );
       const record = this.publishData(operationHead);
       if (record.status === 'completed') {
         await this.validateCompletedPublication(record, publishedHead, this.ownedDiagnostics());
@@ -1720,9 +1739,6 @@ operation-id: ${record.operationId}
       await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
       const newTree = await this.composeTree(publishedHead, record.candidate, prefix, indexFile,
         failureContext('publish_commit', notApplied(), input.operationId));
-      const headTree = (await this.git(['rev-parse', `${publishedHead}^{tree}`], {
-        failure: failureContext('publish_commit', notApplied(), input.operationId),
-      })).stdout;
       if (newTree === headTree) {
         // noChange is still a terminal fact selected by the journal revision CAS.
         const finished = await finish({ kind: 'published', version: publishedHead }, publishedHead);
@@ -1740,8 +1756,10 @@ metadata-sha256: ${record.metadataSha256}
 `,
       ], { failure: failureContext('publish_commit', notApplied(), input.operationId) })).stdout;
       const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/publish-${record.attempts.length}`;
-      const commit = await this.retainCandidate(candidateRef, newCommit, input.operationId, 'publish_commit');
-      const attempt = await this.validatePublishCandidate(commit, record, indexFile);
+      const retained = await this.retainCandidate(candidateRef, newCommit, input.operationId, 'publish_commit');
+      const attempt = retained.created
+        ? { commit: retained.commit, base: publishedHead }
+        : await this.validatePublishCandidate(retained.commit, record, indexFile);
       const selected: PublishRecord = {
         ...record, attempts: [...record.attempts, attempt],
       };
@@ -2040,7 +2058,9 @@ metadata-sha256: ${record.metadataSha256}
     };
 
     while (recordContention < OPERATION_RECORD_MAX_ATTEMPTS) {
-      const publishedHead = await this.readPublishedHead(input.operationId, this.ownedDiagnostics());
+      const { head: publishedHead, tree: publishedTree } = await this.readPublishedHeadAndTree(
+        input.operationId, this.ownedDiagnostics(),
+      );
       const record = this.rootPublishData(operationHead);
       if (record.status === 'completed') {
         await this.validateCompletedRootPublication(record, publishedHead, this.ownedDiagnostics());
@@ -2097,9 +2117,7 @@ metadata-sha256: ${record.metadataSha256}
       }
 
       const commitContext = failureContext('publish_commit', notApplied(), input.operationId);
-      const expectedTree = (await this.git(['rev-parse', `${record.expected}^{tree}`], {
-        failure: commitContext,
-      })).stdout;
+      const expectedTree = publishedTree;
       if (candidateTree === expectedTree) {
         const finished = await finish({ kind: 'published', version: record.expected }, publishedHead);
         if (finished === 'continue') continue;
@@ -2125,7 +2143,9 @@ metadata-sha256: ${record.metadataSha256}
 `,
         ], { failure: commitContext })).stdout;
         const publishRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(input.operationId)}/root-publish`;
-        publishCommit = await this.retainCandidate(publishRef, proposed, input.operationId, 'publish_commit');
+        publishCommit = (await this.retainCandidate(
+          publishRef, proposed, input.operationId, 'publish_commit',
+        )).commit;
       }
       const selected: RootPublishRecord = {
         ...record, attempts: [{ commit: publishCommit, base: record.expected }],
