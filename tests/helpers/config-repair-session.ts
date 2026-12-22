@@ -30,7 +30,8 @@ const CLI_CHILD_TIMEOUT_MS = 30_000;
 const READY_TIMEOUT_MS = 5_000;
 const WRAPPER_CLOSE_TIMEOUT_MS = 5_000;
 const READY_POLL_MS = 10;
-const PTY_RESPONSE_DELAY_MS = 100;
+// readline registers its stdin listener before writing the prompt; 25ms retains PTY buffering headroom.
+const PTY_RESPONSE_DELAY_MS = 25;
 const fixturePath = path.resolve(__dirname, '../fixtures/config-repair-session-child.mjs');
 
 export interface InteractiveAnswer {
