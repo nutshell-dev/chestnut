@@ -26,6 +26,8 @@ import {
 const WORKER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
 const FAILURE_TEST_TIMEOUT_MS = WAIT_FOR_DEFAULT_BUDGET_MS + 5_000;
+/** Deliberately short readiness budget for the live-process-without-markers timeout failure case. */
+const DELIBERATE_READY_TIMEOUT_MS = 300;
 
 type ScopedDir = ReturnType<typeof createScopedTempDirSync>;
 const dirs: ScopedDir[] = [];
@@ -304,10 +306,10 @@ describe('Phase 2368 Step F stop owner readiness failures', () => {
   it('F: live process without markers keeps the readiness timeout as primary and confirms cleanup kill', async () => {
     const { root, markerDir } = failureFixture('phase2368-stop-owner-live-');
     const entered = vi.fn();
-    const failed = withStopOwner(failureStart(root, markerDir, [
-      '-e',
-      'process.stdin.resume()',
-    ]), entered);
+    const failed = withStopOwner({
+      ...failureStart(root, markerDir, ['-e', 'process.stdin.resume()']),
+      readyTimeoutMs: DELIBERATE_READY_TIMEOUT_MS,
+    }, entered);
 
     const error = await rejectionOf(failed);
     expect(entered).not.toHaveBeenCalled();

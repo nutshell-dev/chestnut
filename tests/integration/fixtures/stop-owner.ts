@@ -14,6 +14,8 @@ export type Start = {
   cwd: string;
   env: NodeJS.ProcessEnv;
   markerDir: string;
+  /** Test-only override for deliberate readiness-timeout cases; defaults to WAIT_FOR_DEFAULT_BUDGET_MS. */
+  readyTimeoutMs?: number;
 };
 export type Identity = { runId: string; resultDir: string; attemptId: string };
 export type LiveOwner = {
@@ -117,7 +119,7 @@ export async function withStopOwner<T>(
   start: Start,
   body: (owner: LiveOwner) => Promise<T>,
 ): Promise<T> {
-  const deadline = performance.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
+  const deadline = performance.now() + (start.readyTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS);
   let child: ChildProcess;
   try {
     child = spawn(start.command, start.args, {
