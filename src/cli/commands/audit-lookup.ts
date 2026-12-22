@@ -21,6 +21,7 @@ import {
   type BlockIdLookupResult,
 } from '../../foundation/dialog-store/index.js';
 import type { AuditCommandDeps } from './audit-command-deps.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 
 interface AuditLookupOpts {
@@ -44,6 +45,7 @@ export async function auditLookupCommand(
   }
 
   deps.rootConfig.loadGlobal();
+  const output = deps.output ?? DEFAULT_CLI_OUTPUT;
 
   const isMotion = opts.claw === MOTION_CLAW_ID;
   if (!isMotion && deps.rootConfig.loadClaw(getClawConfigPath(opts.claw)) === undefined) {
@@ -58,7 +60,7 @@ export async function auditLookupCommand(
     const blockIdIndex = new BlockIdIndex(fs, dialogDir);
     blockIdIndex.load();
     const result = lookupContentByBlockId(fs, dialogDir, opts.blockId, blockIdIndex);
-    emitBlockId(result, opts.blockId, opts.json ?? false);
+    emitBlockId(result, opts.blockId, opts.json ?? false, output);
     if (result.source === 'unavailable') {
       process.exitCode = 3;
     }
@@ -75,7 +77,7 @@ export async function auditLookupCommand(
   };
 
   const result = lookupContentByToolUseId(fs, dialogDir, opts.toolUseId!, lookupOpts);
-  emit(result, opts.toolUseId!, opts.json ?? false);
+  emit(result, opts.toolUseId!, opts.json ?? false, output);
 
   // exit code strict semantics: 3 for unavailable
   if (result.source === 'unavailable') {
@@ -83,57 +85,57 @@ export async function auditLookupCommand(
   }
 }
 
-function emit(result: LookupResult, toolUseId: string, json: boolean): void {
+function emit(result: LookupResult, toolUseId: string, json: boolean, output: CliOutput): void {
   if (json) {
-    process.stdout.write(JSON.stringify(result) + '\n');
+    output.stdout.write(JSON.stringify(result) + '\n');
     return;
   }
 
   switch (result.source) {
     case 'current': {
-      process.stdout.write(`Source: current dialog session\n`);
-      process.stdout.write(`Tool use ID: ${toolUseId}\n`);
-      process.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
-      process.stdout.write(`---\n${result.content}\n`);
+      output.stdout.write(`Source: current dialog session\n`);
+      output.stdout.write(`Tool use ID: ${toolUseId}\n`);
+      output.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
+      output.stdout.write(`---\n${result.content}\n`);
       break;
     }
     case 'archive': {
-      process.stdout.write(`Source: archived dialog session\n`);
-      process.stdout.write(`Tool use ID: ${toolUseId}\n`);
-      process.stdout.write(`Archived at: ${result.archivedAt}\n`);
+      output.stdout.write(`Source: archived dialog session\n`);
+      output.stdout.write(`Tool use ID: ${toolUseId}\n`);
+      output.stdout.write(`Archived at: ${result.archivedAt}\n`);
       if ('hashVerified' in result && result.hashVerified) {
-        process.stdout.write(`Hash verified: yes\n`);
+        output.stdout.write(`Hash verified: yes\n`);
       }
       if (result.degradationNotes && result.degradationNotes.length > 0) {
         for (const note of result.degradationNotes) {
-          process.stdout.write(`\x1b[33mDegradation: ${note}\x1b[0m\n`);
+          output.stdout.write(`\x1b[33mDegradation: ${note}\x1b[0m\n`);
         }
       }
-      process.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
-      process.stdout.write(`---\n${result.content}\n`);
+      output.stdout.write(`Content size: ${Buffer.byteLength(result.content, 'utf-8')} bytes\n`);
+      output.stdout.write(`---\n${result.content}\n`);
       break;
     }
     case 'unavailable': {
-      process.stderr.write(`dialog content unavailable: tool_use_id=${toolUseId} reason=${result.reason}\n`);
-      process.stderr.write(`Possible reasons:\n`);
+      output.stderr.write(`dialog content unavailable: tool_use_id=${toolUseId} reason=${result.reason}\n`);
+      output.stderr.write(`Possible reasons:\n`);
       switch (result.reason) {
         case 'not_in_current':
-          process.stderr.write(`  - tool_use_id 不在当前 dialog session（可能已 archived 或不存在）\n`);
+          output.stderr.write(`  - tool_use_id 不在当前 dialog session（可能已 archived 或不存在）\n`);
           break;
         case 'not_in_archive':
-          process.stderr.write(`  - tool_use_id 不在任何 archived dialog session\n`);
+          output.stderr.write(`  - tool_use_id 不在任何 archived dialog session\n`);
           break;
         case 'hash_mismatch':
-          process.stderr.write(`  - 找到 tool_use_id 但 content hash 与提供的 --content-hash 不匹配（content tampered or wrong tool_use_id）\n`);
+          output.stderr.write(`  - 找到 tool_use_id 但 content hash 与提供的 --content-hash 不匹配（content tampered or wrong tool_use_id）\n`);
           break;
         case 'all_failed':
-          process.stderr.write(`  - dialog session 全部失败：dialog dir 不存在 / current/archive 都不含 tool_use_id\n`);
+          output.stderr.write(`  - dialog session 全部失败：dialog dir 不存在 / current/archive 都不含 tool_use_id\n`);
           break;
         case 'io_error':
-          process.stderr.write(`  - dialog I/O error while reading current/archive (detail=${result.detail.join('; ')})\n`);
+          output.stderr.write(`  - dialog I/O error while reading current/archive (detail=${result.detail.join('; ')})\n`);
           break;
         case 'corrupted':
-          process.stderr.write(`  - dialog session 文件腐化（JSON parse 失败）(detail=${result.detail.join('; ')})\n`);
+          output.stderr.write(`  - dialog session 文件腐化（JSON parse 失败）(detail=${result.detail.join('; ')})\n`);
           break;
         default:
           { const _exhaustiveReason: never = result; void _exhaustiveReason; }
@@ -145,29 +147,34 @@ function emit(result: LookupResult, toolUseId: string, json: boolean): void {
   }
 }
 
-function emitBlockId(result: BlockIdLookupResult, shortBlockId: string, json: boolean): void {
+function emitBlockId(
+  result: BlockIdLookupResult,
+  shortBlockId: string,
+  json: boolean,
+  output: CliOutput,
+): void {
   if (json) {
-    process.stdout.write(JSON.stringify(result) + '\n');
+    output.stdout.write(JSON.stringify(result) + '\n');
     return;
   }
 
   switch (result.source) {
     case 'archive': {
-      process.stdout.write(`Source: archive\n`);
-      process.stdout.write(`Block ID: ${result.blockId}\n`);
-      process.stdout.write(`Block type: ${result.blockType}\n`);
+      output.stdout.write(`Source: archive\n`);
+      output.stdout.write(`Block ID: ${result.blockId}\n`);
+      output.stdout.write(`Block type: ${result.blockType}\n`);
       if (result.toolUseId) {
-        process.stdout.write(`Tool use ID: ${result.toolUseId}\n`);
+        output.stdout.write(`Tool use ID: ${result.toolUseId}\n`);
       }
-      process.stdout.write(`Archived at: ${result.archivedAt}\n`);
-      process.stdout.write(`---\n${result.content}\n`);
+      output.stdout.write(`Archived at: ${result.archivedAt}\n`);
+      output.stdout.write(`---\n${result.content}\n`);
       break;
     }
     case 'unavailable': {
       const detail = result.detail === undefined
         ? ''
         : Array.isArray(result.detail) ? result.detail.join('; ') : result.detail;
-      process.stderr.write(`Block ID not found: ${shortBlockId} reason=${result.reason}${detail ? ` detail=${detail}` : ''}\n`);
+      output.stderr.write(`Block ID not found: ${shortBlockId} reason=${result.reason}${detail ? ` detail=${detail}` : ''}\n`);
       break;
     }
     default:

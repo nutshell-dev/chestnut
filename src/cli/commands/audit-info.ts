@@ -25,6 +25,7 @@ import {
   type AuditFileInfo,
 } from '../../foundation/audit/index.js';
 import type { AuditCommandDeps } from './audit-command-deps.js';
+import { DEFAULT_CLI_OUTPUT } from '../output.js';
 import { WORKSPACE_AUDIT_SCOPE } from './audit-query.js';
 
 
@@ -41,6 +42,7 @@ export async function auditInfoCommand(
   opts: AuditInfoOpts,
 ): Promise<void> {
   deps.rootConfig.loadGlobal();
+  const { stdout } = deps.output ?? DEFAULT_CLI_OUTPUT;
 
   const isWorkspace = opts.claw === WORKSPACE_AUDIT_SCOPE;
   const isMotion = opts.claw === MOTION_CLAW_ID;
@@ -66,7 +68,7 @@ export async function auditInfoCommand(
     : { available: false };
 
   if (opts.json) {
-    process.stdout.write(JSON.stringify({
+    stdout.write(JSON.stringify({
       claw: opts.claw,
       base_dir: path.resolve(clawDir),
       files: enrichedFiles,
@@ -76,27 +78,27 @@ export async function auditInfoCommand(
     return;
   }
 
-  process.stdout.write(`Claw: ${opts.claw}\n`);
-  process.stdout.write(`Base dir: ${path.resolve(clawDir)}\n\n`);
-  process.stdout.write(`Audit files (${enrichedFiles.length}):\n`);
+  stdout.write(`Claw: ${opts.claw}\n`);
+  stdout.write(`Base dir: ${path.resolve(clawDir)}\n\n`);
+  stdout.write(`Audit files (${enrichedFiles.length}):\n`);
   for (const f of enrichedFiles) {
     const star = f.is_business_main ? ' *' : '  ';
-    process.stdout.write(`${star} ${f.name.padEnd(12)} ${f.path}\n`);
-    process.stdout.write(`    owner_modules (${f.owner_modules.length}): ${f.owner_modules.slice(0, 5).join(', ')}${f.owner_modules.length > 5 ? '...' : ''}\n`);
-    process.stdout.write(`    registered_types: ${f.registered_types_count}\n`);
+    stdout.write(`${star} ${f.name.padEnd(12)} ${f.path}\n`);
+    stdout.write(`    owner_modules (${f.owner_modules.length}): ${f.owner_modules.slice(0, 5).join(', ')}${f.owner_modules.length > 5 ? '...' : ''}\n`);
+    stdout.write(`    registered_types: ${f.registered_types_count}\n`);
   }
-  process.stdout.write(`  (* = business main, cross-process literal contract)\n\n`);
+  stdout.write(`  (* = business main, cross-process literal contract)\n\n`);
 
-  process.stdout.write(`Schema routing: ${routing.available ? 'enabled' : 'disabled (phase 122 ratify, impl pending)'}\n\n`);
+  stdout.write(`Schema routing: ${routing.available ? 'enabled' : 'disabled (phase 122 ratify, impl pending)'}\n\n`);
 
   if (pendingDumps.length > 0) {
-    process.stdout.write(`Pending fallback dumps (${pendingDumps.length}):\n`);
+    stdout.write(`Pending fallback dumps (${pendingDumps.length}):\n`);
     for (const d of pendingDumps) {
-      process.stdout.write(`  ${d.path} (pid=${d.pid}, size=${d.size})\n`);
+      stdout.write(`  ${d.path} (pid=${d.pid}, size=${d.size})\n`);
     }
-    process.stdout.write(`  → will be reconciled on next daemon boot (writer.ts:154)\n`);
+    stdout.write(`  → will be reconciled on next daemon boot (writer.ts:154)\n`);
   } else {
-    process.stdout.write(`Pending fallback dumps: 0\n`);
+    stdout.write(`Pending fallback dumps: 0\n`);
   }
 }
 
@@ -106,10 +108,11 @@ export async function auditInfoCommand(
  * 输出骨架与 claw scope 一致，文件项增加 origin/status 字段。
  */
 function auditInfoWorkspaceScope(
-  deps: Pick<AuditCommandDeps, 'fsFactory'>,
+  deps: Pick<AuditCommandDeps, 'fsFactory' | 'output'>,
   opts: AuditInfoOpts,
   snapshot: SnapshotJson,
 ): void {
+  const { stdout } = deps.output ?? DEFAULT_CLI_OUTPUT;
   const chestnutRoot = getChestnutRoot();
   const segments = listWorkspaceAuditSegments(deps.fsFactory, chestnutRoot);
   const pendingDumps = listPendingFallbackDumps();
@@ -128,7 +131,7 @@ function auditInfoWorkspaceScope(
     : { available: false };
 
   if (opts.json) {
-    process.stdout.write(JSON.stringify({
+    stdout.write(JSON.stringify({
       claw: opts.claw,
       base_dir: path.resolve(chestnutRoot),
       files,
@@ -138,30 +141,30 @@ function auditInfoWorkspaceScope(
     return;
   }
 
-  process.stdout.write(`Claw: ${opts.claw}\n`);
-  process.stdout.write(`Base dir: ${path.resolve(chestnutRoot)}\n\n`);
-  process.stdout.write(`Audit files (${files.length}):\n`);
+  stdout.write(`Claw: ${opts.claw}\n`);
+  stdout.write(`Base dir: ${path.resolve(chestnutRoot)}\n\n`);
+  stdout.write(`Audit files (${files.length}):\n`);
   for (const f of files) {
-    process.stdout.write(` * ${f.name.padEnd(12)} ${f.path}\n`);
-    process.stdout.write(`    origin: ${f.origin}  status: ${f.status}\n`);
+    stdout.write(` * ${f.name.padEnd(12)} ${f.path}\n`);
+    stdout.write(`    origin: ${f.origin}  status: ${f.status}\n`);
     if ('error' in f && f.error) {
-      process.stdout.write(`    error: code=${f.error.code} ${f.error.message}\n`);
+      stdout.write(`    error: code=${f.error.code} ${f.error.message}\n`);
     }
-    process.stdout.write(`    owner_modules (${f.owner_modules.length}): ${f.owner_modules.slice(0, 5).join(', ')}${f.owner_modules.length > 5 ? '...' : ''}\n`);
-    process.stdout.write(`    registered_types: ${f.registered_types_count}\n`);
+    stdout.write(`    owner_modules (${f.owner_modules.length}): ${f.owner_modules.slice(0, 5).join(', ')}${f.owner_modules.length > 5 ? '...' : ''}\n`);
+    stdout.write(`    registered_types: ${f.registered_types_count}\n`);
   }
-  process.stdout.write(`  (* = business main, cross-process literal contract)\n\n`);
+  stdout.write(`  (* = business main, cross-process literal contract)\n\n`);
 
-  process.stdout.write(`Schema routing: ${routing.available ? 'enabled' : 'disabled (phase 122 ratify, impl pending)'}\n\n`);
+  stdout.write(`Schema routing: ${routing.available ? 'enabled' : 'disabled (phase 122 ratify, impl pending)'}\n\n`);
 
   if (pendingDumps.length > 0) {
-    process.stdout.write(`Pending fallback dumps (${pendingDumps.length}):\n`);
+    stdout.write(`Pending fallback dumps (${pendingDumps.length}):\n`);
     for (const d of pendingDumps) {
-      process.stdout.write(`  ${d.path} (pid=${d.pid}, size=${d.size})\n`);
+      stdout.write(`  ${d.path} (pid=${d.pid}, size=${d.size})\n`);
     }
-    process.stdout.write(`  → will be reconciled on next daemon boot (writer.ts:154)\n`);
+    stdout.write(`  → will be reconciled on next daemon boot (writer.ts:154)\n`);
   } else {
-    process.stdout.write(`Pending fallback dumps: 0\n`);
+    stdout.write(`Pending fallback dumps: 0\n`);
   }
 }
 

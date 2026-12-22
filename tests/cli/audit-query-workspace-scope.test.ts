@@ -14,30 +14,22 @@ import * as fsNative from 'fs';
 import * as path from 'path';
 import { auditQueryCommand as auditQueryCommandImpl, WORKSPACE_AUDIT_SCOPE } from '../../src/cli/commands/audit-query.js';
 import { auditInfoCommand as auditInfoCommandImpl } from '../../src/cli/commands/audit-info.js';
-import { getChestnutRoot } from '../../src/foundation/claw-identity/index.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
+import { createBufferedCliOutput, type BufferedCliOutput } from '../helpers/cli-output.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+let buffered: BufferedCliOutput;
 const auditQueryCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditQueryCommandImpl>[1]) =>
-  auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), opts);
+  auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 const auditInfoCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditInfoCommandImpl>[1]) =>
-  auditInfoCommandImpl(makeAuditCommandDeps(fsFactory), opts);
-
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
-  return {
-    ...actual,
-    getChestnutRoot: vi.fn(),
-  };
-});
+  auditInfoCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 
 const row = (ts: string, seq: number, type: string) => `${ts}\tseq=${seq}\t${type}\n`;
 
 describe('phase 1288 Step D: audit query/info workspace scope (segments)', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
+  let originalChestnutRoot: string | undefined;
   let tempDir: string;
   let chestnutRoot: string;
 
@@ -45,17 +37,19 @@ describe('phase 1288 Step D: audit query/info workspace scope (segments)', () =>
   const newPath = () => path.join(chestnutRoot, 'audit', 'audit.tsv');
 
   beforeEach(async () => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tempDir = await createTrackedTempDir('chestnut-ws-scope-');
+    process.env.CHESTNUT_ROOT = tempDir;
     chestnutRoot = path.join(tempDir, '.chestnut');
     fsNative.mkdirSync(chestnutRoot, { recursive: true });
-    vi.mocked(getChestnutRoot).mockReturnValue(chestnutRoot);
     process.exitCode = undefined;
   });
 
   afterEach(async () => {
     process.exitCode = undefined;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     vi.restoreAllMocks();
     await cleanupTempDir(tempDir);
   });
@@ -67,8 +61,8 @@ describe('phase 1288 Step D: audit query/info workspace scope (segments)', () =>
     fsNative.mkdirSync(path.dirname(newPath()), { recursive: true });
     fsNative.writeFileSync(newPath(), lines);
   }
-  const stdoutText = () => stdoutSpy.mock.calls.map(c => c[0] as string).join('');
-  const stderrText = () => stderrSpy.mock.calls.map(c => c[0] as string).join('');
+  const stdoutText = () => buffered.stdoutText();
+  const stderrText = () => buffered.stderrText();
 
   it('双段并存：交错时间戳 merged 时间序输出（非拼接全序），同 ts legacy 段在前', async () => {
     writeLegacy(row('2024-01-01T00:00:00Z', 1, 'legacy_a') + row('2024-01-01T00:00:02Z', 2, 'legacy_b'));

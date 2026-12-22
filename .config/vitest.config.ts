@@ -67,9 +67,10 @@ const VI_MOCK_FILES = [
   // — daemon command bodies extracted with DI seam; tests no longer need vi.mock.
   'tests/core/agent-executor/maxsteps-default.test.ts',  // phase 221: vi.mock DEFAULT_MAX_STEPS → 5 (was 23s/run)
   'tests/cli/action-scope.test.ts',  // phase 1874 Step I: action scope, 部分 mock foundation/audit
-  'tests/cli/audit-command-invariants.test.ts',
-  'tests/cli/audit-query.test.ts',
-  'tests/cli/audit-query-workspace-scope.test.ts',  // phase 1288: vi.mock claw-instance-paths + config-load
+  // phase 2377 Step D: CliOutput + CHESTNUT_ROOT — moved to fast.
+  // 'tests/cli/audit-command-invariants.test.ts',
+  // 'tests/cli/audit-query.test.ts',
+  // 'tests/cli/audit-query-workspace-scope.test.ts',
   'tests/cli/daemon-handlers.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — tests no longer need vi.mock for process-exec isAlive.
   // 'tests/cli/chat-viewport-claw-manager-narrow.test.ts',
@@ -272,7 +273,8 @@ const VI_MOCK_FILES = [
   // phase 288 Step C sync: 48 entries added per find -name '*.test.ts' -exec grep 'vi.mock(' {} \;
   'tests/assembly/invariants.test.ts',
   'tests/assembly/assemble.test.ts',
-  'tests/cli/audit-query-zero-result-hint.test.ts',
+  // phase 2377 Step D: buffered stderr/TTY — moved to fast.
+  // 'tests/cli/audit-query-zero-result-hint.test.ts',
   'tests/cli/claw-send-status-hint.test.ts',
   'tests/cli/commands/claw-status.test.ts',
   'tests/cli/commands/claw-trace-numbering.test.ts',

@@ -4,47 +4,42 @@ import { auditQueryCommand as auditQueryCommandImpl, collectColFilter } from '..
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
 // phase 267: hoist 17 dynamic imports of 2 unique modules.
-import { getClawDir } from '../../src/foundation/claw-identity/index.js';
 import { parseIntOption } from '../../src/cli/parse-int-option.js';
 import * as fsNative from 'fs';  // phase 283: hoist 5 require('fs') calls
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
 import { createAuditWriter } from '../../src/foundation/audit/index.js';
+import { createBufferedCliOutput, type BufferedCliOutput } from '../helpers/cli-output.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
+let buffered: BufferedCliOutput;
 const auditQueryCommand = (
   _deps: { fsFactory: typeof fsFactory },
   opts: Parameters<typeof auditQueryCommandImpl>[1],
-) => auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), opts);
-
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
-  return {
-    ...actual,
-    getClawDir: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}`),
-    getClawConfigPath: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}/config.yaml`),
-  };
-});
+) => auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 
 describe('audit query', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
+  let originalChestnutRoot: string | undefined;
   let tempDir: string;
 
   beforeEach(async () => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tempDir = await createTrackedTempDir('chestnut-test-');
-    fsNative.mkdirSync(path.join(tempDir, 'claws', 'test-claw'), { recursive: true });
+    process.env.CHESTNUT_ROOT = tempDir;
+    fsNative.mkdirSync(path.join(tempDir, '.chestnut', 'claws', 'test-claw'), { recursive: true });
   });
 
   afterEach(async () => {
+    process.exitCode = undefined;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     vi.restoreAllMocks();
     await cleanupTempDir(tempDir);
   });
 
   function writeAudit(claw: string, content: string, fileName = 'audit.tsv') {
-    const dir = path.join(tempDir, 'claws', claw);
+    const dir = path.join(tempDir, '.chestnut', 'claws', claw);
     fsNative.mkdirSync(dir, { recursive: true });
     fsNative.writeFileSync(path.join(dir, fileName), content);
   }
@@ -58,18 +53,16 @@ describe('audit query', () => {
 
   it('basic read yields all rows as TSV', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\tcol1\n2024-01-01T00:00:01Z\tseq=2\tb\tcol2\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const lines = buffered.stdoutText();
     expect(lines).toContain('seq=1');
     expect(lines).toContain('seq=2');
   });
 
   it('phase 1831: 真实 writer 落盘 → --json 输出还原原字段与嵌套 payload（不经 mock reader）', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     // 真实 AuditWriter 落 audit.tsv（生产编码），真实 reader 经 auditQueryCommand 解码
     const writer = createAuditWriter(createNoFsyncFileSystem(clawDir), 'audit.tsv');
     const payload = {
@@ -82,7 +75,7 @@ describe('audit query', () => {
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]!);
     expect(parsed.type).toBe('contract_audit_result_recorded');
@@ -95,11 +88,10 @@ describe('audit query', () => {
 
   it('--json yields JSON lines', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\tcol1\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n');
+    const lines = buffered.stdoutText().trim().split('\n');
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.seq).toBe(1);
@@ -108,55 +100,50 @@ describe('audit query', () => {
 
   it('--type filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\tcron_tick\n2024-01-01T00:00:01Z\tseq=2\tother\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', type: 'cron_*' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('cron_tick');
   });
 
   it('--from-seq filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\n2024-01-01T00:00:01Z\tseq=3\tb\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', fromSeq: 3 });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('seq=3');
   });
 
   it('--trace filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\tcol1\ttrace_id=abc\n2024-01-01T00:00:01Z\tseq=2\tb\tcol1\ttrace_id=def\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', trace: 'abc' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('trace_id=abc');
   });
 
   it('--limit filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\n2024-01-01T00:00:01Z\tseq=2\tb\n2024-01-01T00:00:02Z\tseq=3\tc\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', limit: 2 });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(2);
   });
 
   it('--all-files yields from multiple files', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ta\n', 'audit.tsv');
     writeAudit('test-claw', '2024-01-01T00:00:01Z\tseq=1\ttick_event\n', 'tick.tsv');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', allFiles: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -191,11 +178,10 @@ describe('audit query', () => {
 
   it('--tool-use-id filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_call_input\tsubmit_subtask\tcall_00_xxx\ttool_use_id=call_00_xxx\tstep=1\n2024-01-01T00:00:01Z\tseq=2\ttool_result\texec\tcall_01_yyy\ttool_use_id=call_01_yyy\tstep=2\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', toolUseId: 'call_00_xxx' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines[0]).toContain('call_00_xxx');
     expect(lines[0]).not.toContain('call_01_yyy');
@@ -203,11 +189,10 @@ describe('audit query', () => {
 
   it('--step filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_call_input\tsubmit_subtask\tcall_00_xxx\ttool_use_id=call_00_xxx\tstep=1\n2024-01-01T00:00:01Z\tseq=2\ttool_result\texec\tcall_01_yyy\ttool_use_id=call_01_yyy\tstep=2\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', step: 1 });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines[0]).toContain('step=1');
     expect(lines[0]).not.toContain('step=2');
@@ -215,11 +200,10 @@ describe('audit query', () => {
 
   it('--contract-id filter', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_call_input\tsubmit_subtask\tcall_00_xxx\ttool_use_id=call_00_xxx\tstep=1\tcontract_id=c1\n2024-01-01T00:00:01Z\tseq=2\ttool_result\texec\tcall_01_yyy\ttool_use_id=call_01_yyy\tstep=2\tcontract_id=c2\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', contractId: 'c1' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines.length).toBeGreaterThanOrEqual(1);
     expect(lines[0]).toContain('contract_id=c1');
     expect(lines[0]).not.toContain('contract_id=c2');
@@ -227,11 +211,10 @@ describe('audit query', () => {
 
   it('typed flag combination (--step + --contract-id) AND semantics', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_call_input\tsubmit_subtask\tcall_00_xxx\ttool_use_id=call_00_xxx\tstep=1\tcontract_id=c1\n2024-01-01T00:00:01Z\tseq=2\ttool_result\texec\tcall_01_yyy\ttool_use_id=call_01_yyy\tstep=2\tcontract_id=c1\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', step: 1, contractId: 'c1' });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     const dataLines = lines.filter(l => !l.startsWith('  →'));
     expect(dataLines.length).toBe(1);
     expect(dataLines[0]).toContain('step=1');
@@ -239,11 +222,10 @@ describe('audit query', () => {
 
   it('typed flag + --col coexist AND semantics', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_call_input\tsubmit_subtask\tcall_00_xxx\ttool_use_id=call_00_xxx\tstep=1\tcontract_id=c1\n2024-01-01T00:00:01Z\tseq=2\ttool_result\texec\tcall_01_yyy\ttool_use_id=call_01_yyy\tstep=1\tcontract_id=c2\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', step: 1, col: { contract_id: 'c1' } });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     const dataLines = lines.filter(l => !l.startsWith('  →'));
     expect(dataLines.length).toBe(1);
     expect(dataLines[0]).toContain('contract_id=c1');
@@ -261,11 +243,10 @@ describe('audit query', () => {
 
   it('JSON output includes typed fields for tool rows', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_result\tsubmit_subtask\tcall_00_xxx\tok\tsummary=accepted…\ttool_use_id=call_00_xxx\tstep=1\tcontract_id=c1\tcontent_size=200\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.toolUseId).toBe('call_00_xxx');
@@ -276,31 +257,28 @@ describe('audit query', () => {
 
   it('human-readable tool row ends with jump hint', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_result\tsubmit_subtask\tcall_00_xxx\tok\tsummary=accepted…\ttool_use_id=call_00_xxx\tstep=1\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('详情：chestnut audit lookup --tool-use-id call_00_xxx -c <claw>');
   });
 
   it('human-readable non-tool row has no jump hint', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\tcron_tick\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).not.toContain('详情：chestnut audit lookup');
   });
 
   it('JSON output does not contain jump hint', async () => {
     writeAudit('test-claw', '2024-01-01T00:00:00Z\tseq=1\ttool_result\tsubmit_subtask\tcall_00_xxx\tok\tsummary=accepted…\ttool_use_id=call_00_xxx\tstep=1\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditQueryCommand({ fsFactory }, { claw: 'test-claw', file: 'audit', json: true });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).not.toContain('详情：chestnut audit lookup');
   });
 });

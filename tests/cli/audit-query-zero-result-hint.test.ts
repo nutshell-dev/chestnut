@@ -7,17 +7,10 @@ import * as path from 'path';
 import * as fsSync from 'fs';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
+import { createBufferedCliOutput, type BufferedCliOutput } from '../helpers/cli-output.js';
 
-const shared = vi.hoisted(() => ({ baseDir: '' }));
-
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
-  return {
-    ...actual,
-    getClawDir: vi.fn((claw: string) => path.join(shared.baseDir, 'claws', claw)),
-    getClawConfigPath: vi.fn((claw: string) => path.join(shared.baseDir, 'claws', claw, 'config.yaml')),
-  };
-});
+let buffered: BufferedCliOutput;
+let originalChestnutRoot: string | undefined;
 
 function makeMockFs(baseDir: string): FileSystem {
   return new NodeFileSystem({ baseDir }) as FileSystem;
@@ -26,120 +19,118 @@ function makeMockFs(baseDir: string): FileSystem {
 describe('audit-query 0 result hint std-2 (phase 216 Step D)', () => {
   let tmpDir: string;
   let fsFactory: (baseDir: string) => FileSystem;
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
-  const originalStderrIsTTY = process.stderr.isTTY;
   let originalExitCode: number | undefined;
 
   beforeEach(async () => {
     originalExitCode = process.exitCode;
     process.exitCode = undefined;
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tmpDir = await createTrackedTempDir('audit-query-hint-');
-    shared.baseDir = tmpDir;
-    fsSync.mkdirSync(path.join(tmpDir, 'claws', 'test-claw', '.chestnut'), { recursive: true });
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'test-claw', 'claw.json'), JSON.stringify({ id: 'test-claw', createdAt: new Date().toISOString() }));
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'test-claw', 'audit.tsv'), [
+    process.env.CHESTNUT_ROOT = tmpDir;
+    fsSync.mkdirSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw'), { recursive: true });
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw', 'claw.json'), JSON.stringify({ id: 'test-claw', createdAt: new Date().toISOString() }));
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw', 'audit.tsv'), [
       '2026-06-09T00:00:00.000Z\tseq=1\tturn_start',
       '2026-06-09T00:00:01.000Z\tseq=2\ttool_call_input\ttool_use_id=call_001\tstep=0\targs_size=12',
       '2026-06-09T00:00:02.000Z\tseq=3\ttool_result\ttool_use_id=call_001\tstep=0\tstatus=ok',
     ].join('\n') + '\n');
 
     fsFactory = (baseDir: string) => makeMockFs(baseDir);
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
   });
 
   const auditQueryCommand = (
     _deps: { fsFactory: (baseDir: string) => FileSystem },
     opts: Parameters<typeof auditQueryCommandImpl>[1],
-  ) => auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), opts);
+  ) => auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    Object.defineProperty(process.stderr, 'isTTY', { value: originalStderrIsTTY, configurable: true });
     process.exitCode = originalExitCode;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     await cleanupTempDir(tmpDir);
   });
 
   it('0 result on tty: hint 2 line format + exit code 3', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: true });
     await auditQueryCommand({ fsFactory }, {
       claw: 'test-claw',
       file: 'audit',
       step: 99,
     });
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(stderrSpy).toHaveBeenCalledWith(
+    expect(buffered.stdoutText()).toBe('');
+    expect(buffered.stderrText()).toBe(
       "No audit rows match filter (--step 99) in claw 'test-claw'.\n(3 rows scanned)\n"
     );
     expect(process.exitCode).toBe(3);
   });
 
   it('0 result on pipe (non-tty): hint 1 line format + exit code 3', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: false });
     await auditQueryCommand({ fsFactory }, {
       claw: 'test-claw',
       file: 'audit',
       step: 99,
     });
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(stderrSpy).toHaveBeenCalledWith(
+    expect(buffered.stdoutText()).toBe('');
+    expect(buffered.stderrText()).toBe(
       "No audit rows match filter (--step 99) in claw 'test-claw'. (3 rows scanned)\n"
     );
     expect(process.exitCode).toBe(3);
   });
 
   it('--no-hint suppresses stderr but still exits 3', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: true });
     await auditQueryCommand({ fsFactory }, {
       claw: 'test-claw',
       file: 'audit',
       step: 99,
       noHint: true,
     });
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(stderrSpy).not.toHaveBeenCalled();
+    expect(buffered.stdoutText()).toBe('');
+    expect(buffered.stderrText()).toBe('');
     expect(process.exitCode).toBe(3);
   });
 
   it('N>0 match: 0 hint emit + exit code 0', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: true });
     await auditQueryCommand({ fsFactory }, {
       claw: 'test-claw',
       file: 'audit',
       step: 0,
     });
-    expect(stdoutSpy).toHaveBeenCalled();
-    expect(stderrSpy).not.toHaveBeenCalled();
+    expect(buffered.stdoutText()).not.toBe('');
+    expect(buffered.stderrText()).toBe('');
     expect(process.exitCode).toBeUndefined();
   });
 
   it('multi-filter formatter 0 match exits 3', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: false });
     await auditQueryCommand({ fsFactory }, {
       claw: 'test-claw',
       file: 'audit',
       step: 1,
       toolUseId: 'call_001',
     });
-    expect(stderrSpy).toHaveBeenCalledWith(
+    expect(buffered.stderrText()).toEqual(
       expect.stringContaining('(--step 1 --tool-use-id call_001)')
     );
     expect(process.exitCode).toBe(3);
   });
 
   it('no filter (audit query --claw test-claw alone) 0 match still emits hint with (no filter) and exits 3', async () => {
-    Object.defineProperty(process.stderr, 'isTTY', { value: false, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: false });
     // Use a different claw with empty audit file
-    fsSync.mkdirSync(path.join(tmpDir, 'claws', 'empty-claw', '.chestnut'), { recursive: true });
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'empty-claw', 'claw.json'), JSON.stringify({ id: 'empty-claw', createdAt: new Date().toISOString() }));
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'empty-claw', 'audit.tsv'), '');
+    fsSync.mkdirSync(path.join(tmpDir, '.chestnut', 'claws', 'empty-claw'), { recursive: true });
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'empty-claw', 'claw.json'), JSON.stringify({ id: 'empty-claw', createdAt: new Date().toISOString() }));
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'empty-claw', 'audit.tsv'), '');
 
     await auditQueryCommand({ fsFactory }, {
       claw: 'empty-claw',
       file: 'audit',
     });
-    expect(stderrSpy).toHaveBeenCalledWith(
+    expect(buffered.stderrText()).toEqual(
       expect.stringContaining('(no filter)')
     );
     expect(process.exitCode).toBe(3);
@@ -149,32 +140,29 @@ describe('audit-query 0 result hint std-2 (phase 216 Step D)', () => {
 describe('audit-query `--no-hint` commander wire (phase 219 Step A)', () => {
   let tmpDir: string;
   let fsFactory: (baseDir: string) => FileSystem;
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
-  const originalStderrIsTTY = process.stderr.isTTY;
   let originalExitCode: number | undefined;
 
   beforeEach(async () => {
     originalExitCode = process.exitCode;
     process.exitCode = undefined;
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tmpDir = await createTrackedTempDir('audit-query-hint-wire-');
-    shared.baseDir = tmpDir;
-    fsSync.mkdirSync(path.join(tmpDir, 'claws', 'test-claw', '.chestnut'), { recursive: true });
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'test-claw', 'claw.json'), JSON.stringify({ id: 'test-claw', createdAt: new Date().toISOString() }));
-    fsSync.writeFileSync(path.join(tmpDir, 'claws', 'test-claw', 'audit.tsv'), [
+    process.env.CHESTNUT_ROOT = tmpDir;
+    fsSync.mkdirSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw'), { recursive: true });
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw', 'claw.json'), JSON.stringify({ id: 'test-claw', createdAt: new Date().toISOString() }));
+    fsSync.writeFileSync(path.join(tmpDir, '.chestnut', 'claws', 'test-claw', 'audit.tsv'), [
       '2026-06-09T00:00:00.000Z\tseq=1\tturn_start',
     ].join('\n') + '\n');
 
     fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-    Object.defineProperty(process.stderr, 'isTTY', { value: true, configurable: true });
+    buffered = createBufferedCliOutput({ stderrIsTTY: true });
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    Object.defineProperty(process.stderr, 'isTTY', { value: originalStderrIsTTY, configurable: true });
     process.exitCode = originalExitCode;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     await cleanupTempDir(tmpDir);
   });
 
@@ -204,7 +192,7 @@ describe('audit-query `--no-hint` commander wire (phase 219 Step A)', () => {
     let actionCalled = false;
     prog.action(async (opts: { hint?: boolean }) => {
       actionCalled = true;
-      await auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), {
+      await auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), {
         claw: 'test-claw',
         file: 'audit',
         step: 99,
@@ -213,8 +201,8 @@ describe('audit-query `--no-hint` commander wire (phase 219 Step A)', () => {
     });
     await prog.parseAsync(['node', 'test', '--no-hint']);
     expect(actionCalled).toBe(true);
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(stderrSpy).not.toHaveBeenCalled();
+    expect(buffered.stdoutText()).toBe('');
+    expect(buffered.stderrText()).toBe('');
     expect(process.exitCode).toBe(3);
   });
 
@@ -224,7 +212,7 @@ describe('audit-query `--no-hint` commander wire (phase 219 Step A)', () => {
     let actionCalled = false;
     prog.action(async (opts: { hint?: boolean }) => {
       actionCalled = true;
-      await auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), {
+      await auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), {
         claw: 'test-claw',
         file: 'audit',
         step: 99,
@@ -233,8 +221,8 @@ describe('audit-query `--no-hint` commander wire (phase 219 Step A)', () => {
     });
     await prog.parseAsync(['node', 'test']);
     expect(actionCalled).toBe(true);
-    expect(stdoutSpy).not.toHaveBeenCalled();
-    expect(stderrSpy).toHaveBeenCalledWith(
+    expect(buffered.stdoutText()).toBe('');
+    expect(buffered.stderrText()).toEqual(
       expect.stringContaining('No audit rows match filter')
     );
     expect(process.exitCode).toBe(3);

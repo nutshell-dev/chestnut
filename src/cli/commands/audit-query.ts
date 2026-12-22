@@ -22,6 +22,7 @@ import {
   type WorkspaceAuditSegmentIssue,
 } from '../../foundation/audit/index.js';
 import type { AuditCommandDeps } from './audit-command-deps.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 /**
  * Phase 1288 Step D: workspace 根 scope 保留 id（audit query/info 专用）。
@@ -58,6 +59,7 @@ export async function auditQueryCommand(
   opts: AuditQueryOpts,
 ): Promise<void> {
   deps.rootConfig.loadGlobal();
+  const output = deps.output ?? DEFAULT_CLI_OUTPUT;
 
   // 1. validate claw (motion-aware: motion does not require clawExists;
   // workspace scope 是根审计 segments 查询、非 claw 目录)
@@ -134,7 +136,7 @@ export async function auditQueryCommand(
       for await (const rec of reader.follow(readOpts)) {
         scannedRows++;
         matchedRows++;
-        emit(rec, files[0].name, opts.json ?? false);
+        emit(rec, files[0].name, opts.json ?? false, output.stdout);
       }
     } finally {
       process.off('SIGINT', sigintHandler);
@@ -149,7 +151,7 @@ export async function auditQueryCommand(
       }
       for await (const rec of reader.read(readOpts)) {
         matchedRows++;
-        emit(rec, f.name, opts.json ?? false);
+        emit(rec, f.name, opts.json ?? false, output.stdout);
       }
     }
   }
@@ -162,13 +164,13 @@ export async function auditQueryCommand(
       // phase 216 Step D: 0 result hint std-2
       const filterDesc = formatFilters(opts);
       const claw = opts.claw ?? 'default';
-      if (process.stderr.isTTY) {
-        process.stderr.write(
+      if (output.stderr.isTTY) {
+        output.stderr.write(
           `No audit rows match filter (${filterDesc}) in claw '${claw}'.\n` +
           `(${scannedRows} rows scanned)\n`
         );
       } else {
-        process.stderr.write(
+        output.stderr.write(
           `No audit rows match filter (${filterDesc}) in claw '${claw}'. (${scannedRows} rows scanned)\n`
         );
       }
@@ -187,10 +189,11 @@ const TOOL_EVENT_TYPES = new Set([
  * （source name 统一 'audit' = 根审计 business main）。
  */
 async function auditQueryWorkspaceScope(
-  deps: Pick<AuditCommandDeps, 'fsFactory'>,
+  deps: Pick<AuditCommandDeps, 'fsFactory' | 'output'>,
   opts: AuditQueryOpts,
   readOpts: ReadOptions,
 ): Promise<{ scannedRows: number; matchedRows: number }> {
+  const output = deps.output ?? DEFAULT_CLI_OUTPUT;
   const chestnutRoot = getChestnutRoot();
   const segments = listWorkspaceAuditSegments(deps.fsFactory, chestnutRoot);
 
@@ -202,7 +205,7 @@ async function auditQueryWorkspaceScope(
   };
   const reportIssues = () => {
     for (const issue of issues) {
-      process.stderr.write(
+      output.stderr.write(
         `[audit-query] workspace segment unreadable: origin=${issue.origin} stage=${issue.stage} ` +
         `path=${issue.path} code=${issue.code} error=${issue.message}\n`,
       );
@@ -228,7 +231,7 @@ async function auditQueryWorkspaceScope(
       for await (const rec of reader.follow(readOpts)) {
         scannedRows++;
         matchedRows++;
-        emit(rec, 'audit', opts.json ?? false);
+        emit(rec, 'audit', opts.json ?? false, output.stdout);
       }
     } finally {
       process.off('SIGINT', sigintHandler);
@@ -241,15 +244,20 @@ async function auditQueryWorkspaceScope(
   const matched = await readWorkspaceAuditMerged(segments, { ...readOpts, onIssue });
   matchedRows = matched.length;
   for (const item of matched) {
-    emit(item.record, 'audit', opts.json ?? false);
+    emit(item.record, 'audit', opts.json ?? false, output.stdout);
   }
   reportIssues();
   return { scannedRows, matchedRows };
 }
 
-function emit(rec: AuditRecord, sourceName: string, json: boolean): void {
+function emit(
+  rec: AuditRecord,
+  sourceName: string,
+  json: boolean,
+  stdout: CliOutput['stdout'],
+): void {
   if (json) {
-    process.stdout.write(JSON.stringify({
+    stdout.write(JSON.stringify({
       ts: rec.ts,
       seq: rec.seq,
       type: rec.type,
@@ -266,11 +274,11 @@ function emit(rec: AuditRecord, sourceName: string, json: boolean): void {
   } else {
     const parts = [rec.ts, `seq=${rec.seq}`, rec.type, ...rec.cols];
     if (rec.trace_id) parts.push(`trace_id=${rec.trace_id}`);
-    process.stdout.write(parts.join('\t') + '\n');
+    stdout.write(parts.join('\t') + '\n');
 
     // phase 152 jump hint（仅人读 + 仅 tool 类）
     if (TOOL_EVENT_TYPES.has(rec.type) && rec.toolUseId) {
-      process.stdout.write(`  → 详情：chestnut audit lookup --tool-use-id ${rec.toolUseId} -c <claw>\n`);
+      stdout.write(`  → 详情：chestnut audit lookup --tool-use-id ${rec.toolUseId} -c <claw>\n`);
     }
   }
 }

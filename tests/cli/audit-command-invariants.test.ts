@@ -5,42 +5,37 @@ import { auditLookupCommand as auditLookupCommandImpl } from '../../src/cli/comm
 import { auditQueryCommand as auditQueryCommandImpl } from '../../src/cli/commands/audit-query.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
-import { getClawDir } from '../../src/foundation/claw-identity/index.js';  // phase 271: hoist 7 dyn imports
 import * as fsNative from 'fs';  // phase 283: hoist 22 require('fs') calls
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { createHash } from 'crypto';  // phase 284
 import { makeAuditCommandDeps } from '../helpers/audit-command-deps.js';
+import { createBufferedCliOutput, type BufferedCliOutput } from '../helpers/cli-output.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
+let buffered: BufferedCliOutput;
+let originalChestnutRoot: string | undefined;
 const auditInfoCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditInfoCommandImpl>[1]) =>
-  auditInfoCommandImpl(makeAuditCommandDeps(fsFactory), opts);
+  auditInfoCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 const auditLookupCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditLookupCommandImpl>[1]) =>
-  auditLookupCommandImpl(makeAuditCommandDeps(fsFactory), opts);
+  auditLookupCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 const auditQueryCommand = (_deps: { fsFactory: typeof fsFactory }, opts: Parameters<typeof auditQueryCommandImpl>[1]) =>
-  auditQueryCommandImpl(makeAuditCommandDeps(fsFactory), opts);
-
-vi.mock('../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/foundation/claw-identity/instance-paths.js')>();
-  return {
-    ...actual,
-    getClawDir: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}`),
-    getClawConfigPath: vi.fn((claw: string) => `/tmp/chestnut-test/claws/${claw}/config.yaml`),
-  };
-});
+  auditQueryCommandImpl(makeAuditCommandDeps(fsFactory, { output: buffered.output }), opts);
 
 describe('audit lookup', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
   let tempDir: string;
 
   beforeEach(async () => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tempDir = await createTrackedTempDir('chestnut-test-');
-    fsNative.mkdirSync(path.join(tempDir, 'claws', 'test-claw'), { recursive: true });
+    process.env.CHESTNUT_ROOT = tempDir;
+    fsNative.mkdirSync(path.join(tempDir, '.chestnut', 'claws', 'test-claw'), { recursive: true });
   });
 
   afterEach(async () => {
+    process.exitCode = undefined;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     vi.restoreAllMocks();
     await cleanupTempDir(tempDir);
   });
@@ -53,7 +48,7 @@ describe('audit lookup', () => {
   });
 
   it('current hit → exit 0 + stdout with Source/content', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -71,18 +66,17 @@ describe('audit lookup', () => {
     };
     fsNative.writeFileSync(path.join(clawDir, 'dialog', 'current.json'), JSON.stringify(session));
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { claw: 'test-claw', toolUseId: 'call_00_xxx' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Source: current dialog session');
     expect(output).toContain('current content here');
     expect(process.exitCode).toBeUndefined();
   });
 
   it('archive hit → exit 0 + stdout with Archived at + content', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -102,18 +96,17 @@ describe('audit lookup', () => {
       JSON.stringify(session),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'test-claw' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Source: archived dialog session');
     expect(output).toContain('archived content here');
     expect(process.exitCode).toBeUndefined();
   });
 
   it('Phase 1001: archive with corrupted current.json displays degradation note', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     fsNative.writeFileSync(path.join(clawDir, 'dialog', 'current.json'), 'not-valid-json');
@@ -134,18 +127,17 @@ describe('audit lookup', () => {
       JSON.stringify(session),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'test-claw' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Source: archived dialog session');
     expect(output).toContain('Degradation: current.json: parse_failed');
     expect(process.exitCode).toBeUndefined();
   });
 
   it('archive + content-hash match → exit 0 + Hash verified: yes', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const content = 'archived content for hash';
@@ -167,17 +159,16 @@ describe('audit lookup', () => {
       JSON.stringify(session),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'test-claw', contentHash: hash });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Hash verified: yes');
     expect(process.exitCode).toBeUndefined();
   });
 
   it('archive + content-hash mismatch → exit 3 + stderr reason=hash_mismatch', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const content = 'archived content for hash mismatch';
@@ -198,34 +189,32 @@ describe('audit lookup', () => {
       JSON.stringify(session),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'test-claw', contentHash: '00000000' });
 
-    const errOutput = stderrSpy.mock.calls.map(c => c[0] as string).join('');
+    const errOutput = buffered.stderrText();
     expect(errOutput).toContain('reason=hash_mismatch');
     expect(process.exitCode).toBe(3);
     process.exitCode = undefined;
   });
 
   it('all failed → exit 3 + stderr reason=all_failed', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(clawDir, { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     // no dialog dir
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_99_nonexistent', claw: 'test-claw' });
 
-    const errOutput = stderrSpy.mock.calls.map(c => c[0] as string).join('');
+    const errOutput = buffered.stderrText();
     expect(errOutput).toContain('reason=all_failed');
     expect(process.exitCode).toBe(3);
     process.exitCode = undefined;
   });
 
   it('--json outputs LookupResult discriminated union', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -242,11 +231,10 @@ describe('audit lookup', () => {
     };
     fsNative.writeFileSync(path.join(clawDir, 'dialog', 'current.json'), JSON.stringify(session));
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'test-claw', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.source).toBe('current');
@@ -254,15 +242,14 @@ describe('audit lookup', () => {
   });
 
   it('--json + unavailable → JSON with source unavailable + exit 3', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(clawDir, { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_99_nonexistent', claw: 'test-claw', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.source).toBe('unavailable');
@@ -281,7 +268,7 @@ describe('audit lookup', () => {
   // ─── phase 1185: --block-id lookup ───
 
   it('--block-id archive hit → exit 0 + stdout with Block ID/content', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -305,11 +292,10 @@ describe('audit lookup', () => {
       JSON.stringify({ abc123de: 'abc123de-0000-0000-0000-000000000000' }),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { claw: 'test-claw', blockId: 'abc123de' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Source: archive');
     expect(output).toContain('Block ID: abc123de-0000-0000-0000-000000000000');
     expect(output).toContain('Block type: tool_result');
@@ -319,7 +305,7 @@ describe('audit lookup', () => {
   });
 
   it('--block-id not found → exit 3 + stderr reason=not_found', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -339,11 +325,10 @@ describe('audit lookup', () => {
       JSON.stringify(session),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { claw: 'test-claw', blockId: 'notfound1' });
 
-    const errOutput = stderrSpy.mock.calls.map(c => c[0] as string).join('');
+    const errOutput = buffered.stderrText();
     expect(errOutput).toContain('Block ID not found: notfound1');
     expect(errOutput).toContain('reason=not_found');
     expect(process.exitCode).toBe(3);
@@ -351,7 +336,7 @@ describe('audit lookup', () => {
   });
 
   it('--block-id --json outputs BlockIdLookupResult discriminated union', async () => {
-    const clawDir = path.join(tempDir, 'claws', 'test-claw');
+    const clawDir = path.join(tempDir, '.chestnut', 'claws', 'test-claw');
     fsNative.mkdirSync(path.join(clawDir, 'dialog', 'archive'), { recursive: true });
     fsNative.writeFileSync(path.join(clawDir, 'audit.tsv'), '');
     const session = {
@@ -375,11 +360,10 @@ describe('audit lookup', () => {
       JSON.stringify({ abc123de: 'abc123de-0000-0000-0000-000000000000' }),
     );
 
-    vi.mocked(getClawDir).mockReturnValue(clawDir);
 
     await auditLookupCommand({ fsFactory }, { claw: 'test-claw', blockId: 'abc123de', json: true });
 
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.source).toBe('archive');
@@ -406,20 +390,18 @@ describe('audit lookup', () => {
 });
 
 describe('audit CLI motion-aware adaptation (phase 167)', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
   let tempDir: string;
   let originalChestnutRoot: string | undefined;
 
   beforeEach(async () => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
     tempDir = await createTrackedTempDir('chestnut-test-');
     originalChestnutRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tempDir;
   });
 
   afterEach(async () => {
+    process.exitCode = undefined;
     vi.restoreAllMocks();
     if (originalChestnutRoot === undefined) {
       delete process.env.CHESTNUT_ROOT;
@@ -440,7 +422,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
   it('audit query -c motion does not throw and reads motion audit.tsv', async () => {
     writeMotionAudit('2024-01-01T00:00:00Z\tseq=1\tturn_start\ttrace_id=t1\n');
     await auditQueryCommand({ fsFactory }, { claw: 'motion', file: 'audit' });
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('seq=1');
     expect(output).toContain('turn_start');
   });
@@ -448,7 +430,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
   it('audit query -c motion with --json', async () => {
     writeMotionAudit('2024-01-01T00:00:00Z\tseq=1\tturn_start\ttrace_id=t1\n');
     await auditQueryCommand({ fsFactory }, { claw: 'motion', file: 'audit', json: true });
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines).toHaveLength(1);
     const parsed = JSON.parse(lines[0]);
     expect(parsed.seq).toBe(1);
@@ -459,7 +441,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
     writeMotionAudit('2024-01-01T00:00:00Z\tseq=1\ta\n', 'audit.tsv');
     writeMotionAudit('2024-01-01T00:01:00Z\tseq=1\ttick_event\n', 'tick.tsv');
     await auditQueryCommand({ fsFactory }, { claw: 'motion', file: 'audit', allFiles: true });
-    const lines = stdoutSpy.mock.calls.map(c => c[0] as string).join('').trim().split('\n').filter(Boolean);
+    const lines = buffered.stdoutText().trim().split('\n').filter(Boolean);
     expect(lines.length).toBeGreaterThanOrEqual(1);
   });
 
@@ -468,7 +450,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
   it('audit info -c motion lists motion audit files', async () => {
     writeMotionAudit('content\n');
     await auditInfoCommand({ fsFactory }, { claw: 'motion', json: true });
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     const parsed = JSON.parse(output);
     expect(parsed.claw).toBe('motion');
     expect(parsed.files).toBeInstanceOf(Array);
@@ -479,7 +461,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
   it('audit info -c motion default output includes motion base dir', async () => {
     writeMotionAudit('content\n');
     await auditInfoCommand({ fsFactory }, { claw: 'motion' });
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Claw: motion');
     expect(output).toContain('Audit files');
   });
@@ -506,7 +488,7 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
     fsNative.writeFileSync(path.join(motionDir, 'dialog', 'current.json'), JSON.stringify(session));
 
     await auditLookupCommand({ fsFactory }, { toolUseId: 'call_00_xxx', claw: 'motion' });
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Source: current dialog session');
     expect(output).toContain('motion dialog content');
   });
@@ -535,22 +517,26 @@ describe('audit CLI motion-aware adaptation (phase 167)', () => {
 });
 
 describe('audit info', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
   let tempDir: string;
 
   beforeEach(async () => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    buffered = createBufferedCliOutput();
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tempDir = await createTrackedTempDir('chestnut-test-');
-    fsNative.mkdirSync(path.join(tempDir, 'claws', 'test-claw'), { recursive: true });
+    process.env.CHESTNUT_ROOT = tempDir;
+    fsNative.mkdirSync(path.join(tempDir, '.chestnut', 'claws', 'test-claw'), { recursive: true });
   });
 
   afterEach(async () => {
+    process.exitCode = undefined;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     vi.restoreAllMocks();
     await cleanupTempDir(tempDir);
   });
 
   function writeAudit(claw: string, content: string, fileName = 'audit.tsv') {
-    const dir = path.join(tempDir, 'claws', claw);
+    const dir = path.join(tempDir, '.chestnut', 'claws', claw);
     fsNative.mkdirSync(dir, { recursive: true });
     fsNative.writeFileSync(path.join(dir, fileName), content);
   }
@@ -564,11 +550,10 @@ describe('audit info', () => {
 
   it('default output includes claw name and files section', async () => {
     writeAudit('test-claw', 'content\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('Claw: test-claw');
     expect(output).toContain('Audit files');
     expect(output).toContain('audit');
@@ -577,11 +562,10 @@ describe('audit info', () => {
 
   it('--json output has correct schema', async () => {
     writeAudit('test-claw', 'content\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw', json: true });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     const parsed = JSON.parse(output);
     expect(parsed.claw).toBe('test-claw');
     expect(parsed.files).toBeInstanceOf(Array);
@@ -592,11 +576,10 @@ describe('audit info', () => {
 
   it('owner_modules includes all modules for audit file', async () => {
     writeAudit('test-claw', 'content\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw', json: true });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     const parsed = JSON.parse(output);
     expect(parsed.files[0].owner_modules.length).toBeGreaterThan(0);
     expect(parsed.files[0].registered_types_count).toBeGreaterThan(0);
@@ -605,11 +588,10 @@ describe('audit info', () => {
   it('multi-file aware: lists tick.tsv alongside audit.tsv', async () => {
     writeAudit('test-claw', 'content\n', 'audit.tsv');
     writeAudit('test-claw', 'content\n', 'tick.tsv');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw', json: true });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     const parsed = JSON.parse(output);
     expect(parsed.files.length).toBe(2);
     const names = parsed.files.map((f: any) => f.name);
@@ -620,21 +602,19 @@ describe('audit info', () => {
   it('business main star mark on audit file', async () => {
     writeAudit('test-claw', 'content\n', 'audit.tsv');
     writeAudit('test-claw', 'content\n', 'tick.tsv');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw' });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     expect(output).toContain('* audit');
   });
 
   it('schema_routing available true when fileRouting present (phase 159)', async () => {
     writeAudit('test-claw', 'content\n');
-    vi.mocked(getClawDir).mockReturnValue(path.join(tempDir, 'claws', 'test-claw'));
 
     await auditInfoCommand({ fsFactory }, { claw: 'test-claw', json: true });
 
-    const output = stdoutSpy.mock.calls.map(c => c[0] as string).join('');
+    const output = buffered.stdoutText();
     const parsed = JSON.parse(output);
     expect(parsed.schema_routing.available).toBe(true);
   });
