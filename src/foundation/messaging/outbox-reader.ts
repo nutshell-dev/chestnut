@@ -48,7 +48,7 @@ import {
   OUTBOX_FAILED_DIR,
 } from './dirs.js';
 import { newShortUuid } from '../node-utils/index.js';
-import { observeLegacyClaim } from './claim-process-observation.js';
+import { observeLegacyClaim, type ClaimProcessObserver } from './claim-process-observation.js';
 import {
   ClaimObservationPersistenceError,
   ClaimObservationStore,
@@ -95,6 +95,7 @@ export interface OutboxReaderOptions {
   clawRoot: string;
   fs: FileSystem;
   audit: MessagingAuditSink;
+  readonly processObserver?: ClaimProcessObserver;
 }
 
 /**
@@ -116,6 +117,7 @@ export class OutboxReader {
   readonly clawRoot: string;
   private readonly fs: FileSystem;
   private readonly audit: MessagingAuditSink;
+  private readonly processObserver?: ClaimProcessObserver;
   private readonly mintedClaims = new WeakSet<OutboxClaimHandle>();
   private readonly claimSettlements = new WeakMap<OutboxClaimHandle, 'settling' | 'settled'>();
   private readonly failedTargets = new WeakMap<OutboxClaimHandle, { message: string; reason: string }>();
@@ -124,6 +126,7 @@ export class OutboxReader {
     this.clawRoot = options.clawRoot;
     this.fs = options.fs;
     this.audit = options.audit;
+    this.processObserver = options.processObserver;
   }
 
   /**
@@ -321,10 +324,12 @@ export class OutboxReader {
         const capture = loaded.descriptor.capture;
         const store = getObservationStore();
         if (capture.kind === 'captured') {
-          const decoded = decodeProcessRef(capture.value);
+          const decode = this.processObserver?.decodeProcessRef ?? decodeProcessRef;
+          const inspect = this.processObserver?.inspectProcessRef ?? inspectProcessRef;
+          const decoded = decode(capture.value);
           const facts = {
             decoded,
-            ...(decoded.kind === 'decoded' && { observed: inspectProcessRef(decoded.value) }),
+            ...(decoded.kind === 'decoded' && { observed: inspect(decoded.value) }),
           };
           await store.recordObservation({
             rawName: entry.name,
@@ -394,6 +399,7 @@ export class OutboxReader {
           startTimeHex === undefined || startTimeHex === '0'
             ? undefined
             : Buffer.from(startTimeHex, 'hex').toString('utf8'),
+          this.processObserver,
         );
         const store = getObservationStore();
         await store.recordObservation({ rawName: entry.name, originalName, process: facts });

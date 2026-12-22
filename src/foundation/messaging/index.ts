@@ -15,6 +15,7 @@ export { MESSAGING_INBOX_MESSAGE_TYPES } from './inbox-formatters.js';
 export { OutboxReader, createOutboxReader } from './outbox-reader.js';
 // phase 1784: outbox peek typed outcome — empty 与 list/read/decode failure 可区分
 export type { OutboxPeekResult, OutboxReaderOptions } from './outbox-reader.js';
+export type { ClaimProcessObserver } from './claim-process-observation.js';
 
 export { InboxWriter, createInboxWriter } from './inbox-writer.js';
 export type { InboxMessageOptionsBase } from './inbox-writer.js';
@@ -25,6 +26,7 @@ export type {
   ScannedInboxLocation,
   InboxDeliveryBatch,
   InboxDeliverySession,
+  InboxReaderOptions,
 } from './inbox-reader.js';
 // delivery batch typed outcome — claim/quarantine/move partial failure 不再压平为成功
 export type { InboxDeliveryResult } from './inbox-reader.js';

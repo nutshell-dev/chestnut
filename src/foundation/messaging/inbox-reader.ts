@@ -45,7 +45,7 @@ import { InboxWriter, type InboxMessageMeta } from './inbox-writer.js';
 import { makeClawId } from '../claw-identity/index.js';
 import { InboxListFailed, InboxMoveFailed } from './errors.js';
 import { makeInboxTarget } from './dirs.js';
-import { observeLegacyClaim } from './claim-process-observation.js';
+import { observeLegacyClaim, type ClaimProcessObserver } from './claim-process-observation.js';
 import {
   ClaimObservationPersistenceError,
   ClaimObservationStore,
@@ -221,8 +221,17 @@ export interface InboxMaintenance {
   cleanupPendingByType(type: string): Promise<CleanupPendingResult>;
 }
 
+export interface InboxReaderOptions {
+  readonly processObserver?: ClaimProcessObserver;
+}
+
 export class InboxReader implements InboxDeliverySession, InboxMaintenance {
-  static create(fs: FileSystem, audit: MessagingAuditSink, clawRoot: string): InboxReader {
+  static create(
+    fs: FileSystem,
+    audit: MessagingAuditSink,
+    clawRoot: string,
+    options?: InboxReaderOptions,
+  ): InboxReader {
     const target = makeInboxTarget(clawRoot);
     return new InboxReader(
       target.pendingDir,
@@ -232,6 +241,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
       audit,
       target.inflightDir,
       target.misroutedDir,
+      options?.processObserver,
     );
   }
 
@@ -247,6 +257,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     private readonly audit: MessagingAuditSink,
     inflightDir: string,
     misroutedDir: string,
+    private readonly processObserver?: ClaimProcessObserver,
   ) {
     this.inflightDir = inflightDir;
     this.misroutedDir = misroutedDir;
@@ -404,10 +415,12 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         claim = { recordPath: loaded.recordPath, raw: loaded.raw };
         const capture = loaded.descriptor.capture;
         if (capture.kind === 'captured') {
-          const decoded = decodeProcessRef(capture.value);
+          const decode = this.processObserver?.decodeProcessRef ?? decodeProcessRef;
+          const inspect = this.processObserver?.inspectProcessRef ?? inspectProcessRef;
+          const decoded = decode(capture.value);
           facts = {
             decoded,
-            ...(decoded.kind === 'decoded' && { observed: inspectProcessRef(decoded.value) }),
+            ...(decoded.kind === 'decoded' && { observed: inspect(decoded.value) }),
           };
           await getObservationStore().recordObservation({
             rawName: entry.name,
@@ -458,6 +471,7 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
         facts = observeLegacyClaim(
           pid,
           startTimeHex === '0' ? undefined : Buffer.from(startTimeHex, 'hex').toString('utf8'),
+          this.processObserver,
         );
         await getObservationStore().recordObservation({
           rawName: entry.name,
@@ -1846,6 +1860,7 @@ export function createInboxReader(
   fs: FileSystem,
   audit: MessagingAuditSink,
   clawRoot: string,
+  options?: InboxReaderOptions,
 ): InboxReader {
-  return InboxReader.create(fs, audit, clawRoot);
+  return InboxReader.create(fs, audit, clawRoot, options);
 }

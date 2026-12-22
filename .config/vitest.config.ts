@@ -215,11 +215,12 @@ const VI_MOCK_FILES = [
   'tests/foundation/llm-provider/deepseek-input-meter-asset.test.ts',
   'tests/foundation/llm-provider/tokenizer-resource.test.ts',
   'tests/foundation/messaging/inbox-reader-race.test.ts',
-  'tests/foundation/messaging/claim-process-observation.test.ts',
+  // phase 2377 Step B: ClaimProcessObserver DI — moved to fast.
+  // 'tests/foundation/messaging/claim-process-observation.test.ts',
   'tests/foundation/messaging/claim-record-store.test.ts',
-  'tests/foundation/messaging/inbox-claim-observation.test.ts',
-  'tests/foundation/messaging/outbox-claim-observation.test.ts',
-  'tests/foundation/messaging/outbox-reader-reconcile.test.ts',  // vi.mock process-exec inspectProcessRef
+  // 'tests/foundation/messaging/inbox-claim-observation.test.ts',
+  // 'tests/foundation/messaging/outbox-claim-observation.test.ts',
+  // 'tests/foundation/messaging/outbox-reader-reconcile.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.
   // 'tests/foundation/process-manager/isready-stale-self-cleanup.test.ts',
   // phase 99 (SHA df8f4558): l1IsAlive DI injected via ProcessManagerContext — no longer needs module registry isolation.

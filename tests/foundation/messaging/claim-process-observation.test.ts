@@ -1,17 +1,13 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { observeLegacyClaim } from '../../../src/foundation/messaging/claim-process-observation.js';
-import * as processExec from '../../../src/foundation/process-exec/index.js';
-import type {
-  ProcessEvidence,
-  ProcessRef,
-  ProcessRefDecode,
-  ProcessRefObservation,
+import {
+  decodeProcessRef,
+  type inspectProcessRef as InspectProcessRefFn,
+  type ProcessEvidence,
+  type ProcessRef,
+  type ProcessRefDecode,
+  type ProcessRefObservation,
 } from '../../../src/foundation/process-exec/index.js';
-
-vi.mock(import('../../../src/foundation/process-exec/index.js'), async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>();
-  return { ...actual, decodeProcessRef: vi.fn(), inspectProcessRef: vi.fn() };
-});
 
 const EVIDENCE: ProcessEvidence = {
   version: 1,
@@ -30,11 +26,6 @@ const OBSERVED: ProcessRefObservation = {
   evidence: EVIDENCE,
 };
 
-beforeEach(() => {
-  vi.mocked(processExec.decodeProcessRef).mockReset();
-  vi.mocked(processExec.inspectProcessRef).mockReset();
-});
-
 describe('legacy claim process observation', () => {
   it.each([
     ['with a start time', 'legacy opaque start', { version: 0, pid: 42, startTime: 'legacy opaque start' }],
@@ -44,10 +35,13 @@ describe('legacy claim process observation', () => {
     startTime,
     expectedReference,
   ) => {
-    const decode = vi.mocked(processExec.decodeProcessRef).mockReturnValue(DECODED);
-    const inspect = vi.mocked(processExec.inspectProcessRef).mockReturnValue(OBSERVED);
+    const decode = vi.fn<typeof decodeProcessRef>().mockReturnValue(DECODED);
+    const inspect = vi.fn<typeof InspectProcessRefFn>().mockReturnValue(OBSERVED);
 
-    const facts = observeLegacyClaim(42, startTime);
+    const facts = observeLegacyClaim(42, startTime, {
+      decodeProcessRef: decode,
+      inspectProcessRef: inspect,
+    });
 
     expect(decode).toHaveBeenCalledTimes(1);
     expect(decode).toHaveBeenCalledWith(expectedReference);
@@ -64,10 +58,21 @@ describe('legacy claim process observation', () => {
       reason: 'invalid_v0_shape_or_pid',
       evidence: EVIDENCE,
     };
-    vi.mocked(processExec.decodeProcessRef).mockReturnValue(decoded);
-    const inspect = vi.mocked(processExec.inspectProcessRef);
+    const decode = vi.fn<typeof decodeProcessRef>().mockReturnValue(decoded);
+    const inspect = vi.fn<typeof InspectProcessRefFn>();
 
-    expect(observeLegacyClaim(0)).toEqual({ decoded });
+    expect(observeLegacyClaim(0, undefined, {
+      decodeProcessRef: decode,
+      inspectProcessRef: inspect,
+    })).toEqual({ decoded });
     expect(inspect).not.toHaveBeenCalled();
+  });
+
+  it('uses the L1 decoder and observer by default', () => {
+    const facts = observeLegacyClaim(process.pid);
+    const expectedDecode = decodeProcessRef({ version: 0, pid: process.pid });
+
+    expect(facts.decoded).toEqual(expectedDecode);
+    if (expectedDecode.kind === 'decoded') expect(facts.observed).toBeDefined();
   });
 });

@@ -2,19 +2,19 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOutboxReader } from '../../../src/foundation/messaging/index.js';
 import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import { decodeProcessRef, inspectProcessRef, type ProcessRefObservation } from '../../../src/foundation/process-exec/index.js';
+import {
+  decodeProcessRef,
+  type inspectProcessRef as InspectProcessRefFn,
+  type ProcessRefObservation,
+} from '../../../src/foundation/process-exec/index.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
-
-vi.mock(import('../../../src/foundation/process-exec/index.js'), async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>();
-  return { ...actual, inspectProcessRef: vi.fn() };
-});
 
 const NOW = 1_700_000_000_000;
 const THRESHOLD_MS = 300_000;
 const PROCESSING_DIR = '/claw/outbox/processing';
 const PENDING_TARGET = '/claw/outbox/pending/msg.md';
 const DEFAULT_RAW_NAME = 'cli_42_0_abc123_msg.md';
+const inspectProcessRef = vi.fn<typeof InspectProcessRefFn>();
 
 type WriteResult = Awaited<ReturnType<FileSystem['writeAtomic']>>;
 type CapturedWrite = { targetPath: string; content: string };
@@ -168,7 +168,7 @@ async function persistenceError(promise: Promise<unknown>): Promise<ClaimObserva
 
 describe('OutboxReader claim observation and recovery decisions', () => {
   beforeEach(() => {
-    vi.mocked(inspectProcessRef).mockReset();
+    inspectProcessRef.mockReset();
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
   });
 
@@ -178,11 +178,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
 
   it('retains a fresh claim after EIO and persists the complete unknown facts before its decision', async () => {
     const observed = queryFailureObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs();
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.move).not.toHaveBeenCalled();
     expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
@@ -215,11 +215,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     const startTime = 'Mon Jan 01 00:00:00 2020';
     const rawName = `cli_42_${Buffer.from(startTime).toString('hex')}_abc123_msg.md`;
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ rawName });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.move).toHaveBeenCalledWith(
       `${PROCESSING_DIR}/${rawName}`,
@@ -236,11 +236,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     const startTime = 'Mon Jan 01 00:00:00 2020';
     const rawName = `cli_42_${Buffer.from(startTime).toString('hex')}_abc123_msg.md`;
     const observed = queryFailureObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.move).not.toHaveBeenCalled();
     expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
@@ -258,11 +258,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     { label: 'EPERM', observed: unknownObservation(42, 'permission_denied') },
     { label: 'alive but identity-unverifiable', observed: unknownObservation(42, 'identity_unverifiable') },
   ])('retains an over-age v0 startTime=0 claim after $label with complete evidence', async ({ observed }) => {
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.move).not.toHaveBeenCalled();
     expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
@@ -284,11 +284,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     { label: 'PID-only token', rawName: 'cli_42_abc123_msg.md' },
   ])('still reclaims an over-age $label claim by lease when its owner is alive', async ({ rawName }) => {
     const observed = { kind: 'alive', evidence: { version: 1, atMs: NOW - 2, facts: [] } } as const;
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.writeExclusiveSync).toHaveBeenCalledWith(PENDING_TARGET, 'message content');
     const records = capturedRecords(writes);
@@ -304,7 +304,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(inspectProcessRef).not.toHaveBeenCalled();
     expect(fs.writeExclusiveSync).toHaveBeenCalledWith(PENDING_TARGET, 'message content');
@@ -322,11 +322,11 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     { label: 'non-finite', mtimeMs: Number.NaN, leaseValue: { valueMsText: 'NaN' } },
     { label: 'future', mtimeMs: NOW + THRESHOLD_MS, leaseValue: { valueMs: NOW + THRESHOLD_MS } },
   ])('does not expire a $label mtime', async ({ mtimeMs, leaseValue }) => {
-    vi.mocked(inspectProcessRef).mockReturnValue(queryFailureObservation(42));
+    inspectProcessRef.mockReturnValue(queryFailureObservation(42));
     const { fs, writes } = makeMockFs({ mtimeMs });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(fs.move).not.toHaveBeenCalled();
     const records = capturedRecords(writes);
@@ -340,7 +340,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
 
   it('blocks source and target changes when the reclaim decision is not durable', async () => {
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const durabilityError = Object.assign(new Error('directory fsync failed'), { code: 'EIO' });
     const writeResult: WriteResult = {
       kind: 'committed_durability_unknown',
@@ -353,7 +353,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     });
     const { audit } = makeAudit();
 
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit }).init());
+    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
 
     expect(error.cause).toBe(durabilityError);
     expect(error.writeResult).toBe(writeResult);
@@ -366,7 +366,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
 
   it('blocks source and target changes when the observation record throws', async () => {
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const writeError = new Error('record write failed');
     const { fs } = makeMockFs({
       writeAtomic: async (_targetPath, content) => {
@@ -376,7 +376,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     });
     const { audit } = makeAudit();
 
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit }).init());
+    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
 
     expect(error.cause).toBe(writeError);
     expect(error.pendingRecord.event).toBe('process_observed');
@@ -400,7 +400,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     });
     const { audit, events } = makeAudit();
 
-    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit }).init());
+    const error = await persistenceError(createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init());
 
     expect(error.originalStatError).toBe(originalStatError);
     expect(error.cause).toBe(storageError);
@@ -424,7 +424,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     const { fs, writes } = makeMockFs({ statError: enoent('processing source') });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(inspectProcessRef).not.toHaveBeenCalled();
     expect(fs.move).not.toHaveBeenCalled();
@@ -442,7 +442,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
-    await createOutboxReader({ clawRoot: '/claw', fs, audit }).init();
+    await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
 
     expect(inspectProcessRef).not.toHaveBeenCalled();
     expect(fs.move).not.toHaveBeenCalled();

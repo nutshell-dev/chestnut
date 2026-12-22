@@ -3,14 +3,9 @@ import { createOutboxReader } from '../../../src/foundation/messaging/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
+import type { inspectProcessRef as InspectProcessRefFn } from '../../../src/foundation/process-exec/index.js';
 
-vi.mock(import('../../../src/foundation/process-exec/index.js'), async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>();
-  return {
-    ...actual,
-    inspectProcessRef: vi.fn(),
-  };
-});
+const inspectProcessRef = vi.fn<typeof InspectProcessRefFn>();
 
 function aliveObservation() {
   return {
@@ -119,8 +114,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('skips processing files owned by an alive process', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(aliveObservation());
+    inspectProcessRef.mockReturnValue(aliveObservation());
 
     const pid = process.pid;
     const recentMtime = new Date();
@@ -132,7 +126,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       stat: vi.fn().mockResolvedValue({ mtime: recentMtime, ctime: recentMtime, size: 0, isDirectory: false, isFile: true }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -140,8 +134,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('reclaims processing files owned by a dead process via stage + O_EXCL publish', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
@@ -154,7 +147,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       }),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await expect(reader.init()).resolves.toEqual({ kind: 'ready', recovered: 1 });
 
@@ -170,8 +163,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('reclaims via mtime lease when startTime is unavailable (startTimeHex=0)', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(aliveObservation());
+    inspectProcessRef.mockReturnValue(aliveObservation());
 
     const staleMtime = new Date(Date.now() - 6 * 60 * 1000);
     const fs = makeMockFs({
@@ -186,7 +178,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -198,8 +190,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('keeps processing file when startTime is unavailable but mtime lease has not expired', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(aliveObservation());
+    inspectProcessRef.mockReturnValue(aliveObservation());
 
     const recentMtime = new Date(Date.now() - 1 * 60 * 1000);
     const fs = makeMockFs({
@@ -210,7 +201,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       stat: vi.fn().mockResolvedValue({ mtime: recentMtime, ctime: recentMtime, size: 0, isDirectory: false, isFile: true }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -219,8 +210,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('reclaims old-token processing file via mtime lease even when PID is alive', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(aliveObservation());
+    inspectProcessRef.mockReturnValue(aliveObservation());
 
     const staleMtime = new Date(Date.now() - 6 * 60 * 1000);
     const fs = makeMockFs({
@@ -235,7 +225,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -247,8 +237,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('retains a stale claim when the legacy startTime cannot verify identity', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(unknownObservation());
+    inspectProcessRef.mockReturnValue(unknownObservation());
 
     const oldStartTime = 'Mon Jan 01 00:00:00 2020';
     const oldHex = Buffer.from(oldStartTime).toString('hex');
@@ -261,7 +250,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       stat: vi.fn().mockResolvedValue({ mtime: staleMtime, ctime: staleMtime, size: 0, isDirectory: false, isFile: true }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -283,7 +272,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       }),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await expect(reader.init()).resolves.toEqual({
       kind: 'degraded',
@@ -304,8 +293,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('archives staging copy when pending target already has identical content (dedupe)', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
@@ -316,7 +304,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       read: vi.fn().mockResolvedValue('same content'),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -329,8 +317,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   });
 
   it('moves staging copy to DLQ when pending target has different content (conflict)', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
@@ -344,7 +331,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -368,8 +355,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
   });
 
   it('target appears after the snapshot (EEXIST) with different content → staging to DLQ, target untouched', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     let targetAppeared = false;
     const fs = makeMockFs({
@@ -389,7 +375,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -409,8 +395,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
   });
 
   it('target appears after the snapshot (EEXIST) with identical content → staging archived to done (dedupe)', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     let targetAppeared = false;
     const fs = makeMockFs({
@@ -430,7 +415,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -442,15 +427,14 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
   });
 
   it('source vanished before staging (race-lost) → skip without touching pending', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const fs = makeMockFs({
       list: deadOwnerList(),
       move: vi.fn().mockRejectedValue(enoent('processing gone')),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -462,7 +446,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
     const error = new Error('EACCES ensure');
     const fs = makeMockFs({ ensureDir: vi.fn().mockRejectedValue(error) });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await expect(reader.init()).resolves.toEqual({
       kind: 'degraded',
@@ -483,7 +467,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
       read: vi.fn().mockRejectedValue(error),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await expect(reader.init()).resolves.toEqual({
       kind: 'degraded',
@@ -495,8 +479,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
   });
 
   it('non-ENOENT staging failure is audited and does not touch pending target', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const error = new Error('EIO');
     const fs = makeMockFs({
@@ -504,7 +487,7 @@ describe('OutboxReader._reconcileProcessing no-overwrite protocol (Phase 1908 St
       move: vi.fn().mockRejectedValue(error),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await expect(reader.init()).resolves.toEqual({
       kind: 'degraded',
@@ -537,7 +520,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
       }),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -576,7 +559,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
       }),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -600,7 +583,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
       read: vi.fn().mockResolvedValue('same content'),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -625,7 +608,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
       )),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -647,7 +630,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
       )),
     });
     const { audit, events } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 
@@ -665,8 +648,7 @@ describe('OutboxReader startup staging recovery (Phase 2049 Step C)', () => {
 
 describe('OutboxReader startTime-less claim lease (Phase 2049 Step D)', () => {
   it('reclaims a dead PID immediately even when the mtime lease is fresh', async () => {
-    const { inspectProcessRef } = await import('../../../src/foundation/process-exec/index.js');
-    vi.mocked(inspectProcessRef).mockReturnValue(goneObservation());
+    inspectProcessRef.mockReturnValue(goneObservation());
 
     const pid = 424242;
     const recentMtime = new Date();
@@ -681,7 +663,7 @@ describe('OutboxReader startTime-less claim lease (Phase 2049 Step D)', () => {
       }),
     });
     const { audit } = makeAudit();
-    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit });
+    const reader = createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } });
 
     await reader.init();
 

@@ -2,13 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/index.js';
 import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
-import { decodeProcessRef, inspectProcessRef, type ProcessRefObservation } from '../../../src/foundation/process-exec/index.js';
+import {
+  decodeProcessRef,
+  type inspectProcessRef as InspectProcessRefFn,
+  type ProcessRefObservation,
+} from '../../../src/foundation/process-exec/index.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
-
-vi.mock(import('../../../src/foundation/process-exec/index.js'), async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>();
-  return { ...actual, inspectProcessRef: vi.fn() };
-});
 
 const NOW = 1_700_000_000_000;
 const THRESHOLD_MS = 300_000;
@@ -16,6 +15,7 @@ const PENDING_DIR = '/claw/inbox/pending';
 const INFLIGHT_DIR = '/claw/inbox/inflight';
 const PENDING_TARGET = `${PENDING_DIR}/msg.md`;
 const DEFAULT_RAW_NAME = '42_0_msg.md';
+const inspectProcessRef = vi.fn<typeof InspectProcessRefFn>();
 
 type WriteResult = Awaited<ReturnType<FileSystem['writeAtomic']>>;
 type CapturedWrite = { targetPath: string; content: string };
@@ -142,7 +142,9 @@ function makeMockFs(options: {
 }
 
 function makeReader(fs: FileSystem, audit: ReturnType<typeof makeAudit>['audit']): InboxReader {
-  return createInboxReader(fs, audit, '/claw');
+  return createInboxReader(fs, audit, '/claw', {
+    processObserver: { inspectProcessRef },
+  });
 }
 
 function capturedRecords(writes: CapturedWrite[]): ClaimRecord[] {
@@ -173,7 +175,7 @@ async function persistenceError(promise: Promise<unknown>): Promise<ClaimObserva
 
 describe('InboxReader claim observation and recovery decisions', () => {
   beforeEach(() => {
-    vi.mocked(inspectProcessRef).mockReset();
+    inspectProcessRef.mockReset();
     vi.spyOn(Date, 'now').mockReturnValue(NOW);
   });
 
@@ -183,7 +185,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('retains a fresh claim after EIO and persists the complete unknown facts before its decision', async () => {
     const observed = queryFailureObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs();
     const { audit } = makeAudit();
 
@@ -221,7 +223,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     const startTime = 'Mon Jan 01 00:00:00 2020';
     const rawName = `42_${Buffer.from(startTime).toString('hex')}_msg.md`;
     const observed = queryFailureObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ rawNames: [rawName], mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
@@ -242,7 +244,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     const startTime = 'Mon Jan 01 00:00:00 2020';
     const rawName = `42_${Buffer.from(startTime).toString('hex')}_msg.md`;
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ rawNames: [rawName] });
     const { audit } = makeAudit();
 
@@ -269,7 +271,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     { label: 'EPERM', observed: unknownObservation(42, 'permission_denied') },
     { label: 'alive but identity-unverifiable', observed: unknownObservation(42, 'identity_unverifiable') },
   ])('retains an over-age v0 startTime=0 claim after $label with complete evidence', async ({ observed }) => {
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
@@ -293,7 +295,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('still reclaims an over-age startTime=0 claim by lease when its owner is alive', async () => {
     const observed = { kind: 'alive', evidence: { version: 1, atMs: NOW - 2, facts: [] } } as const;
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
     const { audit } = makeAudit();
 
@@ -332,7 +334,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('records source_absent without restoring when stat reports ENOENT', async () => {
     const observed = queryFailureObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const { fs, writes } = makeMockFs({ statError: enoent('inflight source') });
     const { audit } = makeAudit();
 
@@ -354,7 +356,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     'does not expire a non-finite mtime (%s)',
     async mtimeMs => {
       const observed = queryFailureObservation(42);
-      vi.mocked(inspectProcessRef).mockReturnValue(observed);
+      inspectProcessRef.mockReturnValue(observed);
       const { fs, writes } = makeMockFs({ mtimeMs });
       const { audit } = makeAudit();
 
@@ -395,7 +397,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('blocks source and target changes when the observation record throws', async () => {
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const writeError = new Error('record write failed');
     const { fs } = makeMockFs({
       writeAtomic: async (_targetPath, content) => {
@@ -419,7 +421,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     'committed_durability_unknown',
   ] as const)('blocks source and target changes after a %s reclaim decision', async kind => {
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const durabilityError = Object.assign(new Error(`directory fsync: ${kind}`), { code: 'EIO' });
     const writeResult: WriteResult = { kind, error: durabilityError };
     const { fs } = makeMockFs({
@@ -477,7 +479,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('returns typed claim partial_failure from active drain without changing source or target', async () => {
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const writeError = new Error('active decision record failed');
     const { fs } = makeMockFs({
       writeAtomic: async (_targetPath, content) => {
@@ -510,7 +512,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     const firstRawName = `42_${startTimeHex}_first.md`;
     const secondRawName = `42_${startTimeHex}_second.md`;
     const observed = goneObservation(42);
-    vi.mocked(inspectProcessRef).mockReturnValue(observed);
+    inspectProcessRef.mockReturnValue(observed);
     const writeError = new Error('second decision record failed');
     const { fs } = makeMockFs({
       rawNames: [firstRawName, secondRawName],
