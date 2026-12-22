@@ -102,9 +102,9 @@ describe('Phase2333 A2 WORKSPACE-IDENTITY', () => {
 
     const operationId = 'unfinished-begin';
     const branch = `refs/version/workspaces/${workspaceIdFor(operationId)}`;
-    const cause = new Error('injected interruption before branch observation');
+    const cause = new Error('injected interruption before branch creation');
     const fault = injectGitFault(
-      args => args.includes('rev-parse') && args.includes(`${branch}^{commit}`),
+      args => args.includes('update-ref') && args.includes(branch),
       { cause },
     );
     const interrupted = await fixture.reopen({ exec: fault.execute });

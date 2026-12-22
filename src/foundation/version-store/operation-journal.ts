@@ -480,18 +480,21 @@ export class GitOperationJournal implements OperationJournal {
     const ref = this.workspaceRef(record.data.workspaceId);
     const canonical = operationRef(record.operationId);
     const policy = this.ownedPolicy();
-    if (opts.canonicalConfirmed !== true &&
-        await this.directCommitRef(canonical, policy, record.operationId) !== head.revision) {
-      throw error('record_corrupt', 'workspace creation operation changed', record.operationId,
-        undefined, [canonical, head.revision]);
-    }
-    const existing = await this.directCommitRef(ref, policy, record.operationId);
-    if (existing !== null && existing !== head.revision) {
-      throw error('record_corrupt', 'workspace locator conflicts with creation operation', record.operationId,
-        undefined, [ref, existing, head.revision]);
+    let needsWrite = true;
+    if (opts.canonicalConfirmed !== true) {
+      if (await this.directCommitRef(canonical, policy, record.operationId) !== head.revision) {
+        throw error('record_corrupt', 'workspace creation operation changed', record.operationId,
+          undefined, [canonical, head.revision]);
+      }
+      const existing = await this.directCommitRef(ref, policy, record.operationId);
+      if (existing !== null && existing !== head.revision) {
+        throw error('record_corrupt', 'workspace locator conflicts with creation operation', record.operationId,
+          undefined, [ref, existing, head.revision]);
+      }
+      needsWrite = existing === null;
     }
     let original: GitFailure | VersionStoreError | undefined;
-    if (existing === null) {
+    if (needsWrite) {
       const stdin = guardedRefTransaction({ ref, next: head.revision, expected: ZERO_SHA },
         { ref: canonical, expected: head.revision });
       try {

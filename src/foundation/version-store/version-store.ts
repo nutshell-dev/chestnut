@@ -678,33 +678,26 @@ class GitVersionStore implements VersionStore {
     const wsPath = head.record.path;
 
     const branch = WORKSPACE_REF_PREFIX + workspaceId;
-    const tipProbe = await this.gitExec(['rev-parse', '--verify', '--quiet', `${branch}^{commit}`], {
+    const cas = await this.gitExec(['update-ref', branch, base, ZERO_SHA], {
       failure: failureContext('begin', notApplied(), input.operationId),
     });
-    if (tipProbe.ok && tipProbe.stdout !== base) {
-      throw structuredFailure('record_corrupt', 'planned workspace branch does not match its begin base',
-        failureContext('observe', notApplied(), input.operationId,
-          [`branch=${branch}`, `base=${base}`, `tip=${tipProbe.stdout}`]));
-    }
-    if (!tipProbe.ok) {
-      const cas = await this.gitExec(['update-ref', branch, base, ZERO_SHA], {
-        failure: failureContext('begin', notApplied(), input.operationId),
+    if (!cas.ok) {
+      const adopted = await this.git(['rev-parse', '--verify', `${branch}^{commit}`], {
+        failure: failureContext('observe', unknownCommit(), input.operationId),
       });
-      if (!cas.ok) {
-        const adopted = await this.git(['rev-parse', '--verify', `${branch}^{commit}`], {
-          failure: failureContext('observe', unknownCommit(), input.operationId),
-        });
-        if (adopted.stdout !== base) {
-          throw structuredFailure('record_corrupt', 'concurrent workspace branch has a different base',
-            failureContext('observe', notApplied(), input.operationId,
-              [`branch=${branch}`, `base=${base}`, `tip=${adopted.stdout}`]));
-        }
+      if (adopted.stdout !== base) {
+        throw structuredFailure('record_corrupt', 'concurrent workspace branch has a different base',
+          failureContext('observe', notApplied(), input.operationId,
+            [`branch=${branch}`, `base=${base}`, `tip=${adopted.stdout}`]));
       }
     }
 
     const beginFailure = failureContext('begin', notApplied(), input.operationId);
     const observeFailure = failureContext('observe', notApplied(), input.operationId);
-    let worktree = await this.probeWorktreeGitDirAndHead(wsPath, beginFailure);
+    const worktreeAdminRel = path.join('.git', 'worktrees', workspaceId);
+    let worktree = (await this.fs.exists(worktreeAdminRel))
+      ? await this.probeWorktreeGitDirAndHead(wsPath, beginFailure)
+      : null;
     if (worktree === null) {
       const add = await this.gitExec(['worktree', 'add', '--detach', wsPath, base], {
         failure: beginFailure,
@@ -749,7 +742,7 @@ class GitVersionStore implements VersionStore {
       }, failureContext('begin', notApplied(), input.operationId), () => emitVersionStoreWorkspaceBegan(this.audit, {
         dir: this.repositoryDir, workspace: workspaceId, base, branch, operationId: input.operationId,
       }));
-      return this.readyBeginResult(ready);
+      return { id: ready.workspaceId, base: asVersionId(ready.base), path: ready.path };
     }
     throw structuredFailure('backend_failure', 'begin operation record advanced too many times',
       failureContext('begin', notApplied(), input.operationId, [`workspaceId=${workspaceId}`]));
