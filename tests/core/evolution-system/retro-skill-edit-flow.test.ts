@@ -10,7 +10,7 @@
  * handler 驱动（D 已验收真实 spawn 链，本测试聚焦工作流语义）。
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fsSync from 'fs';
 import * as path from 'path';
 import { buildRetroSubagentPayload } from '../../../src/core/evolution-system/retro-scheduler.js';
@@ -46,6 +46,9 @@ import {
   encodeAgentInvocation,
 } from '../../../src/foundation/command-tool/index.js';
 import { describeAgentExecutionAccess } from '../../../src/assembly/index.js';
+import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
+import { interceptVersionStoreExecUnderRoot } from '../../helpers/version-store-exec.js';
+import { wrapNoFsyncGitExec } from '../../utils/no-fsync-git-exec.js';
 
 const SKILL_MD = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} desc\n---\n${body}`;
 const CONTRACT_ID = 'c-retro-1';
@@ -70,6 +73,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('retro edit \'flow-');
+    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
     savedRoot = process.env.CHESTNUT_ROOT;
     savedTaskEnv = process.env.CHESTNUT_SUBAGENT_TASK_ID;
     savedCallerEnv = process.env.CHESTNUT_CALLER_AGENT_ID;
@@ -84,6 +88,7 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   });
 
   afterEach(async () => {
+    vi.restoreAllMocks();
     delete process.env.CHESTNUT_SUBAGENT_TASK_ID;
     delete process.env.CHESTNUT_CALLER_AGENT_ID;
     delete process.env.CHESTNUT_AGENT_INVOCATION;

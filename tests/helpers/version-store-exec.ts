@@ -31,3 +31,31 @@ export function interceptVersionStoreExec(
     }, execute);
   });
 }
+
+/**
+ * 按临时根目录限定注入（供包含多技能版本库的单模块测试使用），仅覆盖
+ * `ownerRoot` 位于 `rootDir` 之内的 `createVersionStore` 调用；其他目录仍走
+ * 真实公共工厂。严禁用于集成测试；调用方必须在 afterEach 执行 vi.restoreAllMocks()。
+ */
+export function interceptVersionStoreExecUnderRoot(
+  rootDir: string,
+  execute: typeof ProcessExec,
+): ReturnType<typeof vi.spyOn> {
+  const normalizedRoot = path.resolve(rootDir);
+  return vi.spyOn(versionModule, 'createVersionStore').mockImplementation(opts => {
+    const resolvedOwner = path.resolve(opts.ownerRoot);
+    const rel = path.relative(normalizedRoot, resolvedOwner);
+    const withinRoot = rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+    if (!withinRoot) return originalCreateVersionStore(opts);
+    const resolvedRepositoryDir = path.join(
+      opts.ownerRoot, 'version-store', opts.libraryId, 'repository',
+    );
+    return createGitVersionStore({
+      repositoryDir: resolvedRepositoryDir,
+      workspaceParent: path.join(opts.ownerRoot, 'version-store', opts.libraryId, 'workspaces'),
+      fs: opts.fsFactory(resolvedRepositoryDir),
+      audit: opts.audit,
+      openMode: opts.openMode,
+    }, execute);
+  });
+}

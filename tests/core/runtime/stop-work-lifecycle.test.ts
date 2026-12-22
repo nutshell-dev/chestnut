@@ -9,6 +9,7 @@ import type {
   TaskShutdownObservation,
 } from '../../../src/core/async-task-system/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import {
   createCompletedTaskShutdownHandle,
@@ -63,6 +64,7 @@ async function makeControlledRuntime() {
     clawDir: root,
     clawId: 'test-claw',
     llmConfig: createMockLLMConfig(),
+    fsFactory: createNoFsyncFileSystem,
   });
   const runtime = new StopLifecycleTestRuntime({
     clawId: 'test-claw',
@@ -253,6 +255,7 @@ describe('Phase 2257 Step F: Runtime work stop and final release', () => {
       clawDir: root,
       clawId: 'test-claw',
       llmConfig: createMockLLMConfig(),
+      fsFactory: createNoFsyncFileSystem,
     });
     const reload = deferred<ReturnType<typeof createMockLLMConfig>>();
     let reloadStarted = false;
@@ -291,6 +294,7 @@ describe('Phase 2257 Step F: Runtime work stop and final release', () => {
       clawDir: root,
       clawId: 'test-claw',
       llmConfig: createMockLLMConfig(),
+      fsFactory: createNoFsyncFileSystem,
     });
     const runtime = new StopLifecycleTestRuntime({
       clawId: 'test-claw',

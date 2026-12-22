@@ -1,7 +1,7 @@
 /**
  * phase 1847 Step B §6：prepare/format 消息准备边界的真实链组合证明。
  *
- * 全链路真实件：NodeFileSystem + InboxReader + Runtime + EventLoop（真实
+ * 全链路真实件：NoFsyncFileSystem + InboxReader + Runtime + EventLoop（真实
  * formatter registry、真实 dialog store）。无模块级 vi.mock；唯一替身是
  * mock LLM（注入 runtime.llm）与可插拔 audit 记录器。
  *
@@ -107,6 +107,7 @@ async function makeRealChain(opts?: {
     clawId: CLAW_ID,
     llmConfig: createMockLLMConfig(),
     auditOverride: audit,
+    fsFactory: createNoFsyncFileSystem,
   });
   opts?.customizeRegistry?.(deps.formatterRegistry as InboxMessageTypeRegistry);
   const runtime = new Runtime({

@@ -14,6 +14,7 @@ import { promises as fs } from 'fs';
 import * as fsSync from 'fs';
 import { Runtime } from '../../../src/core/runtime/index.js';
 import { makeRuntimeDeps } from '../../helpers/runtime-deps.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import { executeStep } from '../../../src/core/step-executor/step-executor.js';
@@ -100,6 +101,7 @@ describe('permission-checker-injection', () => {
         clawDir,
         clawId: 'test-claw',
         llmConfig: createMockLLMConfig(),
+        fsFactory: createNoFsyncFileSystem,
       });
       const runtime = new Runtime({
         clawId: 'test-claw',
@@ -123,6 +125,7 @@ describe('permission-checker-injection', () => {
         clawDir,
         clawId: 'test-claw',
         llmConfig: createMockLLMConfig(),
+        fsFactory: createNoFsyncFileSystem,
       });
       const runtime = new Runtime({
         clawId: 'test-claw',

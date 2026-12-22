@@ -11,6 +11,9 @@ import { SkillInstallationError } from '../../src/foundation/skill-system/index.
 import { createSkillPool, type SkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../helpers/audit.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { exec as realExec } from '../../src/foundation/process-exec/index.js';
+import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
+import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
 
 const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
 const skillMd = (name: string, desc: string, body: string): string =>
@@ -37,6 +40,7 @@ describe('skill install create-only CLI scope', () => {
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('skill-install-scope-');
+    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
     savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});

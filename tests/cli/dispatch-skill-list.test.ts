@@ -18,6 +18,9 @@ import { createSkillVersions, SkillVersionError } from '../../src/core/evolution
 import { createSkillPool } from '../../src/core/evolution-system/skill-pool.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { exec as realExec } from '../../src/foundation/process-exec/index.js';
+import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
+import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
 
 const SKILL_MD = (name: string, desc: string, body: string) =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
@@ -32,6 +35,7 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
 
   beforeEach(async () => {
     tmpDir = await createTrackedTempDir('dispatch-skill-list-');
+    interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
     savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
     stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
