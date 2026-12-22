@@ -52,20 +52,26 @@ import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 const D_RUNNER_TIMEOUT_MS = 60_000;
 const D_INBOX_TIMEOUT_MS = 20_000;
-const fixtures: InheritedAccessFixture[] = [];
+const D_POLL_INTERVAL_MS = 20;
+const D_SHUTDOWN_TIMEOUT_MS = 5_000;
 const recoveredSystems: AsyncTaskSystem[] = [];
 
-afterEach(async () => {
-  await Promise.all(recoveredSystems.splice(0).map(system => system.shutdown(5_000)));
-  await Promise.all(fixtures.splice(0).map(fixture => fixture.dispose()));
-  vi.restoreAllMocks();
+let suiteFixture: InheritedAccessFixture;
+let sharedMotion: RootHandle;
+
+beforeAll(async () => {
+  suiteFixture = await InheritedAccessFixture.create({ ordinary: false, lifecycle: 'suite' });
+  sharedMotion = await suiteFixture.root('motion');
 }, D_RUNNER_TIMEOUT_MS);
 
-async function createFixture(): Promise<InheritedAccessFixture> {
-  const fixture = await InheritedAccessFixture.create({ ordinary: false });
-  fixtures.push(fixture);
-  return fixture;
-}
+afterAll(async () => {
+  await suiteFixture?.disposeAndFinalize();
+}, D_RUNNER_TIMEOUT_MS);
+
+afterEach(async () => {
+  await Promise.all(recoveredSystems.splice(0).map(system => system.shutdown(D_SHUTDOWN_TIMEOUT_MS)));
+  vi.restoreAllMocks();
+}, D_RUNNER_TIMEOUT_MS);
 
 function readJson(filename: string): Record<string, any> {
   return JSON.parse(readFileSync(filename, 'utf8')) as Record<string, any>;
@@ -96,7 +102,7 @@ async function waitForTaskResultAt(
       }
     }
     throw new Error(`waiting for task_result ${fullTaskId}`);
-  }, { timeout: D_INBOX_TIMEOUT_MS, interval: 50 });
+  }, { timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS });
   return found as { message: Record<string, any>; parsed: Record<string, any> };
 }
 
@@ -113,8 +119,9 @@ function expectedFailure(report: string, header: string): string {
 
 describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', () => {
   it('D01: a real summoned done refusal reaches postinput/envelope/result.txt/inbox verbatim', async () => {
-    const fixture = await createFixture();
-    const motion = await fixture.root('motion');
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
+    const motion = sharedMotion;
     const childTag = 'd01-refusal-child';
     const report = 'Permission denied.\nNo files changed.';
     fixture.network.script(childTag, [fixedTool('done', { result: report })]);
@@ -137,7 +144,7 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
 
     const delivered = await waitForTaskResult(motion, fullTaskId);
     await vi.waitFor(() => expect(existsSync(failedPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: 50,
+      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
     });
 
     const postInput = readJson(postInputPath);
@@ -167,8 +174,9 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D02: a long report survives the summary window in envelope/result.txt/inbox.result', async () => {
-    const fixture = await createFixture();
-    const motion = await fixture.root('motion');
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
+    const motion = sharedMotion;
     const childTag = 'd02-long-child';
     const report = '多行报告\n'.repeat(200) + 'END-2289';
     fixture.network.script(childTag, [fixedTool('done', { result: report })]);
@@ -194,8 +202,9 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D03: async spawn text and async shadow done are delivered without a Summon wrapper', async () => {
-    const fixture = await createFixture();
-    const motion = await fixture.root('motion');
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
+    const motion = sharedMotion;
 
     const spawnTag = 'd03-spawn-child';
     const spawnText = 'spawn text result\nwith second line';
@@ -243,7 +252,7 @@ async function runRefusalChain(
   await waitForTaskResult(motion, summoned.actorId);
   const failedPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${summoned.actorId}.json`);
   await vi.waitFor(() => expect(existsSync(failedPath)).toBe(true), {
-    timeout: D_INBOX_TIMEOUT_MS, interval: 50,
+    timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
   });
   if (summoned.outcomePath === undefined) throw new Error('refusal chain has no outcome');
   return { actorId: summoned.actorId, resultPath: summoned.resultPath, outcomePath: summoned.outcomePath };
@@ -286,8 +295,9 @@ function recoveryProcessor(fs: NodeFileSystem) {
 
 describe('Phase 2289 Step D: empty result and disk-state recovery slices', () => {
   it('D04: empty public text without a capture reaches real ATS/inbox; Summon emits only the fixed header', async () => {
-    const fixture = await createFixture();
-    const motion = await fixture.root('motion');
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
+    const motion = sharedMotion;
 
     // fixedText('') does not invoke done. This chain proves the public empty
     // content boundary; the legal empty-capture protocol is proven by B04, not
@@ -308,7 +318,7 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const spawnResultTextPath = path.join(spawnResultDir, 'result.txt');
     const emptyDelivery = await waitForTaskResult(motion, emptySpawn.actorId);
     await vi.waitFor(() => expect(existsSync(spawnResultTextPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: 50,
+      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
     });
 
     expect(readJson(spawnPostInputPath)).toEqual({
@@ -334,7 +344,7 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const summonedDelivery = await waitForTaskResult(motion, summoned.actorId);
     const summonResultTextPath = path.join(summoned.resultPath, 'result.txt');
     await vi.waitFor(() => expect(existsSync(summonResultTextPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: 50,
+      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
     });
     expect(readJson(path.join(summoned.resultPath, 'post-process-input.json'))).toEqual({
       schema_version: 1, content: '', source_is_error: false,
@@ -360,28 +370,21 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
 
 describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
   const SHARED_RECOVERY_REPORT = 'shared recovery refusal report\nsecond line';
-  let recoveryFixture: InheritedAccessFixture;
   let sharedSource: { actorId: string; resultPath: string; outcomePath: string };
   let sharedFailedTaskPath: string;
 
   beforeAll(async () => {
-    recoveryFixture = await InheritedAccessFixture.create({ ordinary: false, lifecycle: 'suite' });
-    const motion = await recoveryFixture.root('motion');
     sharedSource = await runRefusalChain(
-      recoveryFixture, motion, 'shared-recovery-source', SHARED_RECOVERY_REPORT,
+      suiteFixture, sharedMotion, 'shared-recovery-source', SHARED_RECOVERY_REPORT,
     );
     sharedFailedTaskPath = path.join(
-      motion.clawDir, 'tasks', 'queues', 'failed', `${sharedSource.actorId}.json`,
+      sharedMotion.clawDir, 'tasks', 'queues', 'failed', `${sharedSource.actorId}.json`,
     );
-  }, D_RUNNER_TIMEOUT_MS);
-
-  afterAll(async () => {
-    await recoveryFixture?.disposeAndFinalize();
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D05: input-only recovery replays the real processor once, then a sent terminal state never re-runs it', async () => {
-    onTestFailed(() => recoveryFixture.markFailed());
-    const fixture = recoveryFixture;
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
     const report = SHARED_RECOVERY_REPORT;
     const source = sharedSource;
     const failedTaskPath = sharedFailedTaskPath;
@@ -421,8 +424,8 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D06: a committed envelope without a marker resends byte-identically and never invokes the processor', async () => {
-    onTestFailed(() => recoveryFixture.markFailed());
-    const fixture = recoveryFixture;
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
     const source = sharedSource;
     const failedTaskPath = sharedFailedTaskPath;
     const root = makeRecoveryRoot(fixture, 'd06');
@@ -452,7 +455,7 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
 
     // A fresh ATS consumes packet submission evidence without repeating execution.
-    await system.shutdown(5_000);
+    await system.shutdown(D_SHUTDOWN_TIMEOUT_MS);
     const secondFs = new NodeFileSystem({ baseDir: root });
     const secondAudit = makeAudit();
     const second = recoveryProcessor(secondFs);
@@ -461,15 +464,15 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     for (const [name, handler] of second.postProcessors) restarted.addPostProcessor(name, handler);
     recoveredSystems.push(restarted);
     await restarted.initialize();
-    await restarted.shutdown(5_000);
+    await restarted.shutdown(D_SHUTDOWN_TIMEOUT_MS);
     expect(second.processor).not.toHaveBeenCalled();
     expect(sha256(envelopePath)).toBe(before);
     expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);
   }, D_RUNNER_TIMEOUT_MS);
 
   it('D07: an old envelope is replayed byte-identically; input-only uses the current C rule and never reads raw capture', async () => {
-    onTestFailed(() => recoveryFixture.markFailed());
-    const fixture = recoveryFixture;
+    onTestFailed(() => suiteFixture.markFailed());
+    const fixture = suiteFixture;
     const report = SHARED_RECOVERY_REPORT;
     const source = sharedSource;
     const failedTaskPath = sharedFailedTaskPath;
@@ -612,8 +615,8 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
 
   for (const kind of STEP_E_RECEIPT_KINDS) {
     it(`P2292-I ${kind}: real input write is non-durable, next-FS file sync fails, third FS processes once`, async () => {
-      onTestFailed(() => recoveryFixture.markFailed());
-      const fixture = recoveryFixture;
+      onTestFailed(() => suiteFixture.markFailed());
+      const fixture = suiteFixture;
       const report = SHARED_RECOVERY_REPORT;
       const source = sharedSource;
       const failedTaskPath = sharedFailedTaskPath;
@@ -670,8 +673,8 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     }, D_RUNNER_TIMEOUT_MS);
 
     it(`P2292-E ${kind}: real envelope write is non-durable, next-FS parent sync fails, third FS reuses bytes`, async () => {
-      onTestFailed(() => recoveryFixture.markFailed());
-      const fixture = recoveryFixture;
+      onTestFailed(() => suiteFixture.markFailed());
+      const fixture = suiteFixture;
       const source = sharedSource;
       const failedTaskPath = sharedFailedTaskPath;
       const root = makeRecoveryRoot(fixture, `p2292-e-${kind}`);
@@ -731,8 +734,8 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     }, D_RUNNER_TIMEOUT_MS);
 
     it(`P2292-M ${kind}: real inbox succeeds, real marker write is non-durable, next-FS marker sync fails, third FS only settles`, async () => {
-      onTestFailed(() => recoveryFixture.markFailed());
-      const fixture = recoveryFixture;
+      onTestFailed(() => suiteFixture.markFailed());
+      const fixture = suiteFixture;
       const source = sharedSource;
       const failedTaskPath = sharedFailedTaskPath;
       const root = makeRecoveryRoot(fixture, `p2292-m-${kind}`);
