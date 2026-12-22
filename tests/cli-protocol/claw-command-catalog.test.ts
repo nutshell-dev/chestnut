@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 import { dispatchClawSubcommand } from '../../src/cli/commands/claw-router.js';
 import { CliError } from '../../src/cli/errors.js';
 import {
@@ -9,6 +9,7 @@ import {
   renderClawCommandHelp,
 } from '../../src/cli-protocol/index.js';
 import { PRIORITY_ORDER } from '../../src/foundation/messaging/index.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 /**
  * claw command catalog 单源 invariants — phase 1477 Step B4 立 / phase 1253 Step C
@@ -202,8 +203,11 @@ describe('getClawCommandSpec', () => {
  */
 
 
+const buffered = createBufferedCliOutput();
+
 const fakeDeps = {
   fsFactory: (() => ({})) as never,
+  output: buffered.output,
   // phase 1301 Step B：RouterDeps 新增 required 窄 RootConfig；help 路径不触发 guard，
   // stub 仅满足类型，不应被调用。
   rootConfig: {
@@ -217,21 +221,11 @@ const fakeDeps = {
 };
 
 describe('claw help routing', () => {
-  let writeSpy: ReturnType<typeof vi.spyOn>;
   let writes: string[];
 
   beforeEach(() => {
-    writes = [];
-    writeSpy = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation((chunk: unknown) => {
-        writes.push(String(chunk));
-        return true;
-      });
-  });
-
-  afterEach(() => {
-    writeSpy.mockRestore();
+    buffered.clear();
+    writes = buffered.stdoutChunks;
   });
 
   it('bare `claw` (no subject) writes top-level help', async () => {

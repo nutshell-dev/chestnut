@@ -277,7 +277,8 @@ const VI_MOCK_FILES = [
   // 'tests/cli/audit-query-zero-result-hint.test.ts',
   'tests/cli/claw-send-status-hint.test.ts',
   'tests/cli/commands/claw-status.test.ts',
-  'tests/cli/commands/claw-trace-numbering.test.ts',
+  // phase 2377 Step E: real CHESTNUT_ROOT paths — moved to fast.
+  // 'tests/cli/commands/claw-trace-numbering.test.ts',
   'tests/cli/cross-cli-id-consistency.test.ts',
   'tests/cli/init-probe.test.ts',
   'tests/cli/steps-hint-invariant.test.ts',
@@ -505,10 +506,11 @@ const PROCESS_OUTPUT_FILES = [
   'tests/foundation/llm-provider/response-evidence-sdk.test.ts',
   // Phase 2321 Step D: direct auditQueryCommand assertions replace stdout/stderr.
   'tests/cli/audit-query-response-evidence.direct.test.ts',
-  'tests/cli-protocol/claw-command-catalog.test.ts',
-  'tests/cli/clawspace-command-root-config.test.ts',
-  'tests/cli/commands/claw-ls.test.ts',
-  'tests/cli/commands/claw-read.test.ts',
+  // phase 2377 Step E: CliOutput injection — moved to fast.
+  // 'tests/cli-protocol/claw-command-catalog.test.ts',
+  // 'tests/cli/clawspace-command-root-config.test.ts',
+  // 'tests/cli/commands/claw-ls.test.ts',  // phase 2377 Step E
+  // 'tests/cli/commands/claw-read.test.ts',  // phase 2377 Step E
   'tests/cli/contract-cancel.test.ts',
   'tests/cli/dispatch-skill-list.test.ts',
   'tests/cli/skill-edit.test.ts',

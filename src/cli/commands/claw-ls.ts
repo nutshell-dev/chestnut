@@ -27,6 +27,7 @@ import { CliError } from '../errors.js';
 import { IMPORT_CLAIM_FILE, importVisibility, probeImportClaim } from './claw-import.js';
 import type { FileEntry } from '../../foundation/fs/index.js';
 import type { ClawCommandDeps } from './claw-command-deps.js';
+import { DEFAULT_CLI_OUTPUT } from '../output.js';
 
 interface LsOptions {
   recursive?: boolean;
@@ -155,10 +156,11 @@ export async function lsCommand(
 
   const views = entries.map((e) => toView(e, unpublishedDirs));
 
+  const { stdout } = deps.output ?? DEFAULT_CLI_OUTPUT;
   if (options.json === true) {
-    process.stdout.write(JSON.stringify(views, null, 2) + '\n');
+    stdout.write(JSON.stringify(views, null, 2) + '\n');
     return;
   }
 
-  process.stdout.write(formatHuman(views));
+  stdout.write(formatHuman(views));
 }

@@ -12,7 +12,7 @@
  * 不 mock Assembly config internal。
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { readCommand } from '../../src/cli/commands/claw-read.js';
 import { lsCommand } from '../../src/cli/commands/claw-ls.js';
 import { getClawConfigPath } from '../../src/foundation/claw-identity/index.js';
@@ -22,6 +22,9 @@ import {
   makeClawCommandDeps,
   type FakeClawCommandDeps,
 } from '../helpers/claw-command-deps.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
+
+const buffered = createBufferedCliOutput();
 
 type Run = (deps: FakeClawCommandDeps) => Promise<void>;
 
@@ -36,18 +39,12 @@ const CASES: ReadonlyArray<readonly [verb: string, run: Run, fsStub: unknown]> =
 ];
 
 describe('clawspace read/ls RootConfig 边界 (phase 1324)', () => {
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
-
   beforeEach(() => {
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((() => true) as never);
-  });
-
-  afterEach(() => {
-    stdoutSpy.mockRestore();
+    buffered.clear();
   });
 
   it.each(CASES)('%s 普通 claw：loadGlobal 一次、loadClaw(configPath) 一次', async (_verb, run, fsStub) => {
-    const deps = makeClawCommandDeps(() => fsStub as FileSystem);
+    const deps = makeClawCommandDeps(() => fsStub as FileSystem, { output: buffered.output });
     await run(deps);
     expect(deps.rootConfig.loadGlobal).toHaveBeenCalledTimes(1);
     expect(deps.rootConfig.loadClaw).toHaveBeenCalledTimes(1);
@@ -56,7 +53,7 @@ describe('clawspace read/ls RootConfig 边界 (phase 1324)', () => {
 
   it.each(CASES)('%s missing：loadClaw → undefined 映射原 CliError 且 fsFactory 未被访问', async (_verb, run) => {
     const fsFactory = vi.fn();
-    const deps = makeClawCommandDeps(fsFactory, { loadClaw: () => undefined });
+    const deps = makeClawCommandDeps(fsFactory, { loadClaw: () => undefined, output: buffered.output });
     await expect(run(deps)).rejects.toThrow(new CliError('Claw "test-claw" does not exist'));
     expect(fsFactory).not.toHaveBeenCalled();
   });
@@ -65,6 +62,7 @@ describe('clawspace read/ls RootConfig 边界 (phase 1324)', () => {
     const sentinel = new Error('corrupt claw config sentinel');
     const fsFactory = vi.fn();
     const deps = makeClawCommandDeps(fsFactory, {
+      output: buffered.output,
       loadClaw: () => {
         throw sentinel;
       },

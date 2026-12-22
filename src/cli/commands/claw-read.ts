@@ -11,6 +11,7 @@ import { resolveWorkspacePath } from '../../foundation/file-tool/index.js';
 import { CliError } from '../errors.js';
 import { importVisibility } from './claw-import.js';
 import type { ClawCommandDeps } from './claw-command-deps.js';
+import { DEFAULT_CLI_OUTPUT } from '../output.js';
 
 export async function readCommand(
   deps: ClawCommandDeps,
@@ -76,6 +77,7 @@ export async function readCommand(
     content = lines.slice(start, end).join('\n');
   }
 
-  process.stdout.write(content);
-  if (!content.endsWith('\n')) process.stdout.write('\n');
+  const { stdout } = deps.output ?? DEFAULT_CLI_OUTPUT;
+  stdout.write(content);
+  if (!content.endsWith('\n')) stdout.write('\n');
 }

@@ -20,19 +20,10 @@ import { clawTraceCommand } from '../../../src/cli/commands/claw-trace.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { CliError } from '../../../src/cli/errors.js';
 import { makeContractId } from '../../../src/core/contract/types.js';
-import { getClawDir, getClawConfigPath } from '../../../src/foundation/claw-identity/index.js';
 import { makeClawCommandDeps, type FakeClawCommandDeps } from '../../helpers/claw-command-deps.js';
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
-vi.mock('../../../src/foundation/claw-identity/instance-paths.js', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/claw-identity/instance-paths.js')>();
-  return {
-    ...actual,
-    getClawDir: vi.fn(),
-    getClawConfigPath: vi.fn(),
-  };
-});
 interface StreamEv {
   ts: number;
   type: string;
@@ -64,6 +55,7 @@ describe('claw-trace numbering coherence (phase 1484)', () => {
   let tmpRoot: string;
   let clawDir: string;
   let commandDeps: FakeClawCommandDeps;
+  let originalChestnutRoot: string | undefined;
   const startedAt = '2026-05-31T00:00:00.000Z';
   const startedTs = Date.parse(startedAt);
 
@@ -72,16 +64,18 @@ describe('claw-trace numbering coherence (phase 1484)', () => {
     logSpy = vi.spyOn(console, 'log').mockImplementation((msg: unknown) => {
       logs.push(String(msg));
     });
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     tmpRoot = await createTrackedTempDir('claw-trace-test-');
+    process.env.CHESTNUT_ROOT = tmpRoot;
     clawDir = path.join(tmpRoot, '.chestnut', 'claws', 'alice');
     fs.mkdirSync(clawDir, { recursive: true });
 
     commandDeps = makeClawCommandDeps(fsFactory);
-    vi.mocked(getClawDir).mockReturnValue(clawDir as never);
-    vi.mocked(getClawConfigPath).mockImplementation((name: string) => path.join(clawDir, name, 'config.yaml'));
   });
 
   afterEach(async () => {
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     logSpy.mockRestore();
     await cleanupTempDir(tmpRoot);
   });

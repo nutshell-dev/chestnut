@@ -16,7 +16,7 @@
  * - dirs sort before files / alphabetical within group
  */
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as path from 'path';
 import * as os from 'os';
 import * as fs from 'fs';
@@ -24,15 +24,22 @@ import { randomUUID } from 'crypto';
 import { lsCommand } from '../../../src/cli/commands/claw-ls.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { CliError } from '../../../src/cli/errors.js';
-import { makeClawCommandDeps } from '../../helpers/claw-command-deps.js';
+import { makeClawCommandDeps as makeDeps } from '../../helpers/claw-command-deps.js';
+import type { ClawCommandDeps } from '../../../src/cli/commands/claw-command-deps.js';
+import { createBufferedCliOutput, type BufferedCliOutput } from '../../helpers/cli-output.js';
 
 const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
+let buffered: BufferedCliOutput;
+let originalChestnutRoot: string | undefined;
+const makeClawCommandDeps = (
+  factory: ClawCommandDeps['fsFactory'],
+  options: Parameters<typeof makeDeps>[1] = {},
+) => makeDeps(factory, { ...options, output: buffered.output });
 
 describe('claw-ls (phase 1480)', () => {
   let tmpRoot: string;
   let clawspace: string;
   let writes: string[];
-  let writeSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -49,20 +56,16 @@ describe('claw-ls (phase 1480)', () => {
     fs.writeFileSync(path.join(clawspace, 'b.md'), 'bbb');
     fs.mkdirSync(path.join(clawspace, 'notes'));
     fs.writeFileSync(path.join(clawspace, 'notes', 'inner.md'), 'inner');
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpRoot;
 
-    writes = [];
-    writeSpy = vi
-      .spyOn(process.stdout, 'write')
-      .mockImplementation((chunk: unknown) => {
-        writes.push(String(chunk));
-        return true;
-      });
+    buffered = createBufferedCliOutput();
+    writes = buffered.stdoutChunks;
   });
 
   afterEach(() => {
-    writeSpy.mockRestore();
-    delete process.env.CHESTNUT_ROOT;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     if (fs.existsSync(tmpRoot)) fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
@@ -127,7 +130,6 @@ describe('claw-ls 读侧发布门控（Phase 1913 Step B：RACE-PUBLISH-PRECOMMI
   let tmpRoot: string;
   let clawspace: string;
   let writes: string[];
-  let writeSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -137,18 +139,16 @@ describe('claw-ls 读侧发布门控（Phase 1913 Step B：RACE-PUBLISH-PRECOMMI
     fs.mkdirSync(clawspace, { recursive: true });
     fs.writeFileSync(path.join(clawDir, 'config.yaml'), 'name: test-claw\n');
     fs.writeFileSync(path.join(clawspace, 'a.md'), 'aaa');
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpRoot;
 
-    writes = [];
-    writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
-      writes.push(String(chunk));
-      return true;
-    });
+    buffered = createBufferedCliOutput();
+    writes = buffered.stdoutChunks;
   });
 
   afterEach(() => {
-    writeSpy.mockRestore();
-    delete process.env.CHESTNUT_ROOT;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     if (fs.existsSync(tmpRoot)) fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 
@@ -255,7 +255,6 @@ describe('claw-ls 读侧残余治理（Phase 1915 Step D：RACE-VISIBILITY-CHECK
   let clawDir: string;
   let clawspace: string;
   let writes: string[];
-  let writeSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -265,18 +264,16 @@ describe('claw-ls 读侧残余治理（Phase 1915 Step D：RACE-VISIBILITY-CHECK
     fs.mkdirSync(clawspace, { recursive: true });
     fs.writeFileSync(path.join(clawDir, 'config.yaml'), 'name: test-claw\n');
     fs.writeFileSync(path.join(clawspace, 'a.md'), 'aaa');
+    originalChestnutRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpRoot;
 
-    writes = [];
-    writeSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: unknown) => {
-      writes.push(String(chunk));
-      return true;
-    });
+    buffered = createBufferedCliOutput();
+    writes = buffered.stdoutChunks;
   });
 
   afterEach(() => {
-    writeSpy.mockRestore();
-    delete process.env.CHESTNUT_ROOT;
+    if (originalChestnutRoot === undefined) delete process.env.CHESTNUT_ROOT;
+    else process.env.CHESTNUT_ROOT = originalChestnutRoot;
     if (fs.existsSync(tmpRoot)) fs.rmSync(tmpRoot, { recursive: true, force: true });
   });
 

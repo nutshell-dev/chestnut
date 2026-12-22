@@ -9,6 +9,7 @@
 import { vi } from 'vitest';
 import type { RootConfigReader } from '../../src/assembly/index.js';
 import type { ClawCommandDeps } from '../../src/cli/commands/claw-command-deps.js';
+import type { CliOutput } from '../../src/cli/output.js';
 
 type LoadGlobal = RootConfigReader['loadGlobal'];
 type LoadClaw = RootConfigReader['loadClaw'];
@@ -25,6 +26,7 @@ export interface FakeClawCommandDeps extends ClawCommandDeps {
 export interface FakeClawRootConfigOptions {
   loadGlobal?: LoadGlobal;
   loadClaw?: LoadClaw;
+  output?: CliOutput;
 }
 
 /** Direct Claw command tests inject the owner-facing reader instead of mocking Assembly internals. */
@@ -34,6 +36,7 @@ export function makeClawCommandDeps(
 ): FakeClawCommandDeps {
   return {
     fsFactory,
+    ...(options.output ? { output: options.output } : {}),
     rootConfig: {
       loadGlobal: vi.fn<LoadGlobal>(options.loadGlobal ?? (() => ({}) as ReturnType<LoadGlobal>)),
       loadClaw: vi.fn<LoadClaw>(options.loadClaw ?? (() => ({}) as NonNullable<ReturnType<LoadClaw>>)),

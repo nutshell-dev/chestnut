@@ -43,6 +43,7 @@ import { assertPublishedClaw, resolveClawTarget } from './claw-target.js';
 import type { ClawCreateCommandDeps } from './claw-command-deps.js';
 import { listMigratedExecTasks } from '../../core/async-task-system/index.js';
 import { parseIntOption } from '../parse-int-option.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 import { PRIORITY_ORDER, type Priority } from '../../foundation/messaging/index.js';
 import { makeContractId } from '../../core/contract/index.js';
 import { clawStepsCommand, clawStepCommand } from './claw-steps.js';
@@ -81,8 +82,8 @@ const VERB_SET: ReadonlySet<string> = new Set(INSTANCE_VERB_NAMES);
 const RESERVED_SUBJECTS: ReadonlySet<string> = new Set(['list', 'help']);
 
 /** Output one line to stdout (test-friendly indirection in case we capture later). */
-function writeHelp(text: string): void {
-  process.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
+function writeHelp(text: string, output: CliOutput = DEFAULT_CLI_OUTPUT): void {
+  output.stdout.write(text.endsWith('\n') ? text : `${text}\n`);
 }
 
 /**
@@ -119,7 +120,7 @@ export async function dispatchClawSubcommand(
   // than commander's `error: missing required argument 'subject'`. Same
   // intent as `claw help` / `claw --help`.
   if (subject === undefined) {
-    writeHelp(renderClawHelp());
+    writeHelp(renderClawHelp(), deps.output);
     return;
   }
 
@@ -127,7 +128,7 @@ export async function dispatchClawSubcommand(
   // these tokens flow through as `subject` (passThroughOptions). Treat them
   // as alias of `claw help`.
   if (subject === '--help' || subject === '-h') {
-    writeHelp(renderClawHelp());
+    writeHelp(renderClawHelp(), deps.output);
     return;
   }
 
@@ -136,7 +137,7 @@ export async function dispatchClawSubcommand(
   if (subject === 'help') {
     const verbToken = args[0];
     if (!verbToken) {
-      writeHelp(renderClawHelp());
+      writeHelp(renderClawHelp(), deps.output);
       return;
     }
     const verbHelp = renderClawCommandHelp(verbToken);
@@ -145,7 +146,7 @@ export async function dispatchClawSubcommand(
         `unknown verb '${verbToken}'. available: ${INSTANCE_VERB_NAMES.join(', ')}`,
       );
     }
-    writeHelp(verbHelp);
+    writeHelp(verbHelp, deps.output);
     return;
   }
 
@@ -193,7 +194,7 @@ export async function dispatchClawSubcommand(
     const verbHelp = renderClawCommandHelp(verb);
     // Guarded by VERB_SET above; renderClawCommandHelp must succeed.
     if (verbHelp) {
-      writeHelp(verbHelp);
+      writeHelp(verbHelp, deps.output);
       return;
     }
   }
