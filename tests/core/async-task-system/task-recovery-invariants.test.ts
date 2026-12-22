@@ -17,6 +17,10 @@ import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { EXECUTION_RESUME_INTENT_FILE } from '../../../src/core/async-task-system/execution-resume-intent.js';
+import type {
+  observeExecutionTarget as ObserveExecutionTargetFn,
+  terminateExecutionTarget as TerminateExecutionTargetFn,
+} from '../../../src/foundation/process-exec/index.js';
 
 function makeRecoverDeps(fs: FileSystem, auditWriter: AuditLog): RecoverTasksDeps {
   return {
@@ -27,17 +31,6 @@ function makeRecoverDeps(fs: FileSystem, auditWriter: AuditLog): RecoverTasksDep
     sendToolResult: vi.fn().mockResolvedValue(undefined),
   };
 }
-
-vi.mock(import('../../../src/foundation/process-exec/index.js'), async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../../src/foundation/process-exec/index.js')>();
-  return {
-    ...actual,
-    isAlive: vi.fn(),
-    getProcessStartTime: vi.fn(),
-    observeExecutionTarget: vi.fn(),
-    terminateExecutionTarget: vi.fn(),
-  };
-});
 
 describe('phase 872: recovery keeps running file + intended-failed marker', () => {
   function makeMockAudit(): { audit: AuditLog; events: Array<[string, ...(string | number)[]]> } {
@@ -924,12 +917,17 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     } as unknown as FileSystem;
   }
 
-  async function importProcessExecMocks() {
-    const mod = await import('../../../src/foundation/process-exec/index.js');
-    return {
-      observeExecutionTarget: vi.mocked(mod.observeExecutionTarget),
-      terminateExecutionTarget: vi.mocked(mod.terminateExecutionTarget),
-    };
+  const processExecMocks = {
+    observeExecutionTarget: vi.fn<typeof ObserveExecutionTargetFn>(),
+    terminateExecutionTarget: vi.fn<typeof TerminateExecutionTargetFn>(),
+  };
+
+  function importProcessExecMocks() {
+    return processExecMocks;
+  }
+
+  function runRecover(deps: RecoverTasksDeps) {
+    return recoverTasks({ ...deps, ...processExecMocks });
   }
 
   function goneGroupOutcome() {
@@ -946,6 +944,8 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    processExecMocks.observeExecutionTarget.mockReset();
+    processExecMocks.terminateExecutionTarget.mockReset();
   });
 
   it('commits a gone checkpoint intent to failed without normal result delivery', async () => {
@@ -965,7 +965,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const sendToolResult = vi.fn();
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, sendToolResult });
+    await runRecover({ fs: mockFs, auditWriter: audit, sendToolResult });
 
     expect(mocks.observeExecutionTarget).not.toHaveBeenCalled();
     expect(mocks.terminateExecutionTarget).not.toHaveBeenCalled();
@@ -1003,13 +1003,13 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const { audit } = makeMockAudit();
     const deps = { fs: mockFs, auditWriter: audit, sendToolResult: vi.fn(), sendFallbackResult: vi.fn() };
 
-    await recoverTasks(deps);
+    await runRecover(deps);
     expect(await mockFs.exists(taskFile)).toBe(true);
     expect(await mockFs.exists(`tasks/queues/failed/${VALID_TASK_ID}.json`)).toBe(false);
     expect(mockFs.move).not.toHaveBeenCalled();
 
     failExitWrite = false;
-    await recoverTasks(deps);
+    await runRecover(deps);
     expect(await mockFs.exists(`tasks/queues/failed/${VALID_TASK_ID}.json`)).toBe(true);
     expect(deps.sendToolResult).not.toHaveBeenCalled();
     expect(deps.sendFallbackResult).not.toHaveBeenCalled();
@@ -1033,7 +1033,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const sendToolResult = vi.fn();
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, sendToolResult });
+    await runRecover({ fs: mockFs, auditWriter: audit, sendToolResult });
 
     expect(mocks.terminateExecutionTarget).not.toHaveBeenCalled();
     expect(sendToolResult).not.toHaveBeenCalled();
@@ -1069,7 +1069,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const sendFallbackResult = vi.fn();
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, sendToolResult, sendFallbackResult });
+    await runRecover({ fs: mockFs, auditWriter: audit, sendToolResult, sendFallbackResult });
 
     expect(mocks.terminateExecutionTarget).not.toHaveBeenCalled();
     expect(sendToolResult).not.toHaveBeenCalled();
@@ -1112,7 +1112,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, sendToolResult: vi.fn(), sendFallbackResult: vi.fn() });
+    await runRecover({ fs: mockFs, auditWriter: audit, sendToolResult: vi.fn(), sendFallbackResult: vi.fn() });
 
     expect(mocks.terminateExecutionTarget).toHaveBeenCalledWith(TARGET, 'caller_requested');
     expect(await mockFs.exists(taskFile)).toBe(true);
@@ -1133,7 +1133,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     await mockFs.writeAtomic(resultPath, 'partial output');
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1176,7 +1176,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     await mockFs.writeAtomic(resultPath, 'partial output');
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1207,7 +1207,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1225,7 +1225,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     expect(recovered.some((e) => e.some((c) => c === 'reason=migrated_manual_intervention'))).toBe(true);
 
     // A second recovery pass must not re-notify (file moved out of running/).
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1244,7 +1244,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const writeInboxAsync = vi.fn().mockResolvedValue(undefined);
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, writeInboxAsync });
+    await runRecover({ fs: mockFs, auditWriter: audit, writeInboxAsync });
 
     expect(writeInboxAsync).toHaveBeenCalledTimes(1);
     const notice = JSON.parse(writeInboxAsync.mock.calls[0][2].content);
@@ -1273,7 +1273,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     await mockFs.writeAtomic(exitMarkerPath, JSON.stringify({ completedAt: new Date().toISOString() }));
 
     const { audit } = makeMockAudit();
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1296,7 +1296,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks(makeRecoverDeps(mockFs, audit));
+    await runRecover(makeRecoverDeps(mockFs, audit));
 
     expect(mocks.terminateExecutionTarget).not.toHaveBeenCalled();
     expect(mockFs.move).not.toHaveBeenCalled();
@@ -1326,7 +1326,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     await mockFs.writeAtomic(resultPath, 'partial output');
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks({
+    await runRecover({
       fs: mockFs,
       auditWriter: audit,
       sendResult: vi.fn(),
@@ -1353,7 +1353,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const writeInboxAsync = vi.fn().mockResolvedValue(undefined);
 
     const { audit } = makeMockAudit();
-    await recoverTasks({ fs: mockFs, auditWriter: audit, writeInboxAsync });
+    await runRecover({ fs: mockFs, auditWriter: audit, writeInboxAsync });
 
     const notice = JSON.parse(writeInboxAsync.mock.calls[0][2].content);
     expect(notice.items[0]).toMatchObject({
@@ -1378,8 +1378,8 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
 
     const { audit } = makeMockAudit();
     const deps = { fs: mockFs, auditWriter: audit, sendResult: vi.fn(), sendFallbackResult, sendToolResult: vi.fn() };
-    await recoverTasks(deps);
-    await recoverTasks(deps);
+    await runRecover(deps);
+    await runRecover(deps);
 
     // Two recovery passes, both move attempts fail — the notification is
     // delivered exactly once thanks to the fallback marker.
@@ -1398,7 +1398,7 @@ describe('phase 1269 Step E: migrated execution-group recovery', () => {
     const mockFs = makeMockFs([{ name: 'task-1.json', path: taskFile, content: JSON.stringify(task) }]);
 
     const { audit, events } = makeMockAudit();
-    await recoverTasks(makeRecoverDeps(mockFs, audit));
+    await runRecover(makeRecoverDeps(mockFs, audit));
 
     expect(mocks.observeExecutionTarget).not.toHaveBeenCalled();
     expect(mocks.terminateExecutionTarget).not.toHaveBeenCalled();

@@ -129,7 +129,8 @@ const VI_MOCK_FILES = [
   // phase 1029: cancel-invariants/silent-catch/task-recovery-corrupt/dispatch-resilience/
   // migration-recovery/race-deadletter/phase-messaging/sent-marker-idempotency 移出 ISOLATED
   // — result-delivery / messaging / file-watcher 改 DI 注入。
-  'tests/core/async-task-system/task-recovery-invariants.test.ts',  // vi.mock process-exec (result-delivery 已 DI)
+  // phase 2377 Step C: execution target observer/terminator DI — moved to fast.
+  // 'tests/core/async-task-system/task-recovery-invariants.test.ts',
   'tests/core/async-task-system/phase906.test.ts',  // phase 906: vi.mock result-delivery + process-exec
   // phase 1352 reverted (post-merge fix): spawn tool extraction conflicted with phase 1332
   // builtins.test.ts now has vi.hoisted only (mockSchedule) → stays in fast project

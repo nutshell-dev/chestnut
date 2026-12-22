@@ -33,8 +33,8 @@ import { validateTaskShape, backupCorruptTask } from './task-corrupt-helpers.js'
 import { isFileNotFound } from '../../foundation/fs/index.js';
 import {
   decodeExecutionTarget,
-  observeExecutionTarget,
-  terminateExecutionTarget,
+  observeExecutionTarget as defaultObserveExecutionTarget,
+  terminateExecutionTarget as defaultTerminateExecutionTarget,
 } from '../../foundation/process-exec/index.js';
 import type { ProcessEvidence } from '../../foundation/process-exec/index.js';
 import {
@@ -121,6 +121,8 @@ interface RecoverTasksDepsBase {
   /** Construction-fixed self inbox; F2 uses only its asynchronous write method. */
   selfInbox?: ExecutionContextNoticeInbox;
   readonly deliverySink?: DeliverySink;
+  readonly observeExecutionTarget?: typeof defaultObserveExecutionTarget;
+  readonly terminateExecutionTarget?: typeof defaultTerminateExecutionTarget;
 }
 
 export type RecoverTasksDeps = RecoverTasksDepsBase & UnifiedCompletionAdmission;
@@ -443,6 +445,8 @@ async function recoverMigratedExecFailureIntent(
   task: ToolTask,
 ): Promise<number> {
   const { fs, auditWriter } = deps;
+  const observeExecutionTarget = deps.observeExecutionTarget ?? defaultObserveExecutionTarget;
+  const terminateExecutionTarget = deps.terminateExecutionTarget ?? defaultTerminateExecutionTarget;
   let intent: ReturnType<typeof decodeMigratedExecTerminalIntent>;
   try {
     intent = decodeMigratedExecTerminalIntent(task.migratedExecTerminalIntent);
@@ -623,6 +627,8 @@ export async function recoverMigratedToolTask(
   const { fs, auditWriter } = deps;
   const sendToolResult = deps.sendToolResult ?? defaultSendToolResult;
   const sendFallbackResult = deps.sendFallbackResult ?? defaultSendFallbackResult;
+  const observeExecutionTarget = deps.observeExecutionTarget ?? defaultObserveExecutionTarget;
+  const terminateExecutionTarget = deps.terminateExecutionTarget ?? defaultTerminateExecutionTarget;
   const resultDeliveryDeps: ResultDeliveryDeps = { writeInboxAsync: deps.writeInboxAsync };
   const resultDir = `${TASKS_QUEUES_RESULTS_DIR}/${task.id}`;
   let killedByRecovery = false;
