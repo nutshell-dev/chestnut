@@ -114,9 +114,24 @@ export interface EventLoopRuntime extends EventLoopTraceSource {
 // 本层不再声明 provider 退避/分类词汇——恢复安排唯一归 LLMOrchestrator
 // （LLM owner 的 ready/at/on_change typed facts），EventLoop 只消费。
 
+export interface EventLoopRecoveryDelays {
+  /** Default: {@link INTERRUPT_RECOVERY_DELAY_MS} */
+  interruptRecoveryDelayMs?: number;
+  /** Default: {@link UNKNOWN_ERROR_RECOVERY_DELAY_MS} */
+  unknownErrorRecoveryDelayMs?: number;
+  /** Default: {@link CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS} */
+  contextTrimRetryInitialDelayMs?: number;
+  /** Default: {@link CONTEXT_TRIM_RETRY_MAX_DELAY_MS} */
+  contextTrimRetryMaxDelayMs?: number;
+}
+
 export interface LoopErrorContext {
   audit: AuditLog;
   signal?: AbortSignal;
+  /** Default: {@link INTERRUPT_RECOVERY_DELAY_MS} */
+  interruptRecoveryDelayMs?: number;
+  /** Default: {@link UNKNOWN_ERROR_RECOVERY_DELAY_MS} */
+  unknownErrorRecoveryDelayMs?: number;
 }
 
 export type LlmGateReleaseFact =
@@ -209,4 +224,5 @@ export interface EventLoopOptions {
   turnState?: EventLoopTurnStateSink;
   onBatchComplete?: () => Promise<void>;
   executionRecovery?: EventLoopExecutionRecoveryDeps;
+  recoveryDelays?: EventLoopRecoveryDelays;
 }

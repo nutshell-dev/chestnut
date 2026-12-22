@@ -39,16 +39,6 @@ import type { EventLoop } from '../../../src/core/event-loop/index.js';
 const INBOX_RECOVERY_RUNNER_TIMEOUT_MS = 60_000;
 
 // 失败/中断调度退避小值化（对齐 processbatch-orchestrator 测试惯例）
-vi.mock('../../../src/core/event-loop/constants.js', async () => {
-  const actual = await vi.importActual<typeof import('../../../src/core/event-loop/constants.js')>('../../../src/core/event-loop/constants.js');
-  return {
-    ...actual,
-    UNKNOWN_ERROR_RECOVERY_DELAY_MS: 10,
-    INTERRUPT_RECOVERY_DELAY_MS: 10,
-    CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS: 10,
-    CONTEXT_TRIM_RETRY_MAX_DELAY_MS: 50,
-  };
-});
 
 const CLAW_ID = 'budget-claw';
 

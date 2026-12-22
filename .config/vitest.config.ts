@@ -144,9 +144,10 @@ const VI_MOCK_FILES = [
   // phase 87: verifier-job DI 替 vi.mock pattern、2 测试不需 module registry isolation、移 fast project。
   // 'tests/core/contract/cancel-signal-propagation.test.ts',
   // 'tests/core/contract/contract-system-close.test.ts',
-  'tests/core/event-loop/event-loop.test.ts',  // phase 783: vi.mock constants (LLM retry delay)
-  'tests/core/event-loop/inbox-budget-recovery.test.ts',  // phase 1967 Step C: vi.mock event-loop constants
-  'tests/core/event-loop/turn-state.test.ts',  // phase 2135: vi.mock event-loop constants（UNKNOWN_ERROR recovery delay）
+  // phase 2375 Step B: EventLoopOptions.recoveryDelays DI 替 vi.mock('event-loop/constants.js')，14 文件迁入 fast。
+  // 'tests/core/event-loop/event-loop.test.ts',
+  // 'tests/core/event-loop/inbox-budget-recovery.test.ts',
+  // 'tests/core/event-loop/turn-state.test.ts',
   // phase 102 (SHA fb9764d0): LockContext + VerificationContext DI 替 vi.mock pattern。
   // 'tests/core/contract/verification.test.ts',
   // phase 91: verifier-job VerifierRuntimeConfig 加 runSubagent? DI 替 vi.mock pattern、
@@ -306,19 +307,18 @@ const VI_MOCK_FILES = [
   'tests/watchdog/owned-disposition.test.ts',  // phase 2280 B08: vi.mock claw-identity/watchdog-pid for owner-record disposition
   'tests/cli/process-run-intent.test.ts',  // phase 2280 C02: vi.mock claw-identity/topology/process-manager intent wiring
   'tests/cli/claw-router-root-config.test.ts',  // phase 1301 Step C: vi.mock claw/stop/ps/ensure/pid/audit factories
-  // phase 1895 Step H: EventLoop 驱动迁移补登记——11 文件 vi.mock event-loop/constants
-  // （缩 UNKNOWN_ERROR/INTERRUPT/CONTEXT_TRIM 退避常量；补登记，phase 316 invariant 抓漂移）
-  'tests/core/runtime-audit-events.test.ts',
-  'tests/core/runtime-draininbox.test.ts',
-  'tests/core/runtime-retry-outbox-interrupt.test.ts',
-  'tests/core/runtime-signal-audit.test.ts',
-  'tests/core/runtime/processbatch-orchestrator.test.ts',
-  'tests/core/runtime/reactive-trim-retry.test.ts',
-  'tests/core/runtime/read-state-step-boundary.test.ts',
-  'tests/core/runtime/repair-invariants.test.ts',
-  'tests/core/runtime/runtime-mark-crashed.test.ts',
-  'tests/core/runtime/trace-id-cascade.test.ts',
-  'tests/core/runtime/turn-interrupt-commit.test.ts',
+  // phase 1895 Step H 登记的 11 份 event-loop/constants mock 已由 phase 2375 Step B DI 替代。
+  // 'tests/core/runtime-audit-events.test.ts',
+  // 'tests/core/runtime-draininbox.test.ts',
+  // 'tests/core/runtime-retry-outbox-interrupt.test.ts',
+  // 'tests/core/runtime-signal-audit.test.ts',
+  // 'tests/core/runtime/processbatch-orchestrator.test.ts',
+  // 'tests/core/runtime/reactive-trim-retry.test.ts',
+  // 'tests/core/runtime/read-state-step-boundary.test.ts',
+  // 'tests/core/runtime/repair-invariants.test.ts',
+  // 'tests/core/runtime/runtime-mark-crashed.test.ts',
+  // 'tests/core/runtime/trace-id-cascade.test.ts',
+  // 'tests/core/runtime/turn-interrupt-commit.test.ts',
   'tests/helpers/wait-for-file-polling.test.ts',
 ];
 

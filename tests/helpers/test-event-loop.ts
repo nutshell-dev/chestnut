@@ -7,13 +7,21 @@
  */
 
 import * as path from 'path';
-import { EventLoop } from '../../src/core/event-loop/index.js';
+import { EventLoop, type EventLoopRecoveryDelays } from '../../src/core/event-loop/index.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 import type { Runtime } from '../../src/core/runtime/index.js';
 import type { AuditLog } from '../../src/foundation/audit/index.js';
 import type { StreamEvent, StreamWriter } from '../../src/foundation/stream/index.js';
 import type { RuntimeTestInternals } from './runtime-test-internals.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+
+/** 测试用小退避预算；生产默认值仍严格归 event-loop/constants.ts 单源常量。 */
+export const TEST_EVENT_LOOP_RECOVERY_DELAYS = {
+  interruptRecoveryDelayMs: 10,
+  unknownErrorRecoveryDelayMs: 10,
+  contextTrimRetryInitialDelayMs: 10,
+  contextTrimRetryMaxDelayMs: 50,
+} as const satisfies Required<EventLoopRecoveryDelays>;
 
 export interface TestEventLoopOptions {
   runtime: Runtime;
@@ -26,6 +34,7 @@ export interface TestEventLoopOptions {
   /** Phase 1978: 结构化 stream 事件捕获（trim retry/blocked 断言用）。 */
   streamWriter?: { write(event: StreamEvent): void };
   fsFactory?: (baseDir: string) => FileSystem;
+  recoveryDelays?: EventLoopRecoveryDelays;
 }
 
 /** 装配真实 EventLoop，驱动一次 run() = 一轮 begin → drain/chain → finish。 */
@@ -36,6 +45,7 @@ export function createTestEventLoop(options: TestEventLoopOptions): EventLoop {
     agentDir: options.clawDir,
     clawId: options.clawId,
     audit: options.audit ?? (options.runtime as unknown as RuntimeTestInternals).auditWriter,
+    recoveryDelays: options.recoveryDelays ?? TEST_EVENT_LOOP_RECOVERY_DELAYS,
     inbox: {
       clawRoot: options.clawDir,
       fallbackTimeoutMs: options.fallbackTimeoutMs ?? 20,

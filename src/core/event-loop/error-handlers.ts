@@ -58,13 +58,14 @@ const idleTimeoutHandler: ErrorHandler = {
   // phase 1857 Step B (SE-D1): instanceof 判据改 reason.kind 数据判据
   match: stepAbortKindIs('idle_timeout'),
   handle: async (err, ctx) => {
+    const delayMs = ctx.interruptRecoveryDelayMs ?? INTERRUPT_RECOVERY_DELAY_MS;
     ctx.audit.write(
       EVENTLOOP_AUDIT_EVENTS.ITERATION,
       `cause=${LOOP_INTERRUPT_CAUSES.idle_timeout}`,
-      `recovery_delay_ms=${INTERRUPT_RECOVERY_DELAY_MS}`,
+      `recovery_delay_ms=${delayMs}`,
       ...abortEvidenceAuditCols(err),
     );
-    await abortableDelay(INTERRUPT_RECOVERY_DELAY_MS, ctx.signal);
+    await abortableDelay(delayMs, ctx.signal);
   },
 };
 
@@ -129,16 +130,17 @@ const fallbackHandler: ErrorHandler = {
   handle: async (err, ctx) => {
     // Phase 1944 Step B: provider 聚合失败不再到达本 handler（上游 typed
     // disposition 已 defer）；能到这里的一律是非 provider-recovery 错误，只审计。
+    const delayMs = ctx.unknownErrorRecoveryDelayMs ?? UNKNOWN_ERROR_RECOVERY_DELAY_MS;
     ctx.audit.write(
       EVENTLOOP_AUDIT_EVENTS.FATAL,
       `reason=non_llm_error`,
-      `recovery_delay_ms=${UNKNOWN_ERROR_RECOVERY_DELAY_MS}`,
+      `recovery_delay_ms=${delayMs}`,
       `error=${formatErr(err)}`,
     );
     // Unknown deterministic errors may recur before drain reaches its empty
     // wait path. Bound that residual hot-loop surface without consuming an LLM
     // retry budget; shutdown can interrupt the delay.
-    await abortableDelay(UNKNOWN_ERROR_RECOVERY_DELAY_MS, ctx.signal);
+    await abortableDelay(delayMs, ctx.signal);
   },
 };
 

@@ -25,33 +25,12 @@ import * as maybeTrimModule from '../../../src/core/context_manager/maybe-trim-p
 import * as loopModule from '../../../src/core/agent-executor/loop.js';
 import type { ReactResult } from '../../../src/core/agent-executor/loop.js';
 import type { StreamEvent } from '../../../src/foundation/stream/index.js';
-import { createTestEventLoop } from '../../helpers/test-event-loop.js';
+import { createTestEventLoop, TEST_EVENT_LOOP_RECOVERY_DELAYS } from '../../helpers/test-event-loop.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 
-const {
-  TEST_UNKNOWN_ERROR_RECOVERY_DELAY_MS,
-  TEST_INTERRUPT_RECOVERY_DELAY_MS,
-  TEST_CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
-  TEST_CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
-} = vi.hoisted(() => ({
-  TEST_UNKNOWN_ERROR_RECOVERY_DELAY_MS: 10, // 10ms 小预算，快速锁失败恢复状态机。
-  TEST_INTERRUPT_RECOVERY_DELAY_MS: 10, // 与失败恢复同量级，避免打断测试真实等待。
-  TEST_CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS: 10, // 首次 trim 重试用小步长。
-  TEST_CONTEXT_TRIM_RETRY_MAX_DELAY_MS: 50, // 5 × 初值，覆盖退避封顶。
-}));
 
 // Step H: EventLoop 的 trim 重试退避（30s 起）与 dispatchError fallback 退避
 // 是生产值；测试用小值锁状态机（对齐 tests/core/event-loop/event-loop.test.ts）。
-vi.mock('../../../src/core/event-loop/constants.js', async () => {
-  const actual = await vi.importActual<typeof import('../../../src/core/event-loop/constants.js')>('../../../src/core/event-loop/constants.js');
-  return {
-    ...actual,
-    UNKNOWN_ERROR_RECOVERY_DELAY_MS: TEST_UNKNOWN_ERROR_RECOVERY_DELAY_MS,
-    INTERRUPT_RECOVERY_DELAY_MS: TEST_INTERRUPT_RECOVERY_DELAY_MS,
-    CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS: TEST_CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
-    CONTEXT_TRIM_RETRY_MAX_DELAY_MS: TEST_CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
-  };
-});
 
 function createMockLLMConfig() {
   return {
@@ -217,7 +196,7 @@ describe('runtime reactive trim+retry path', () => {
       type: 'context_trim_retry_scheduled',
       attempt: 1,
       maxAttempts: 3,
-      delayMs: TEST_CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
+      delayMs: TEST_EVENT_LOOP_RECOVERY_DELAYS.contextTrimRetryInitialDelayMs,
       before: 1000,
       after: 100,
     });
@@ -482,7 +461,7 @@ describe('runtime reactive trim+retry path', () => {
     expect(archive).not.toHaveBeenCalled();
     expect(capture.events.filter(e => String(e.type).startsWith('context_trim_'))).toEqual([]);
     expect((loop as any).contextTrimRetryCount).toBe(0);
-    expect((loop as any).contextTrimRetryDelayMs).toBe(TEST_CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS);
+    expect((loop as any).contextTrimRetryDelayMs).toBe(TEST_EVENT_LOOP_RECOVERY_DELAYS.contextTrimRetryInitialDelayMs);
     await expect(fs.readFile(
       path.join(testClawDir, 'status', 'llm-request-blocked-state.json'), 'utf-8',
     )).rejects.toMatchObject({ code: 'ENOENT' });
@@ -498,7 +477,7 @@ describe('runtime reactive trim+retry path', () => {
     expect(audit).toHaveBeenCalledWith(
       'eventloop_fatal',
       'reason=non_llm_error',
-      `recovery_delay_ms=${TEST_UNKNOWN_ERROR_RECOVERY_DELAY_MS}`,
+      `recovery_delay_ms=${TEST_EVENT_LOOP_RECOVERY_DELAYS.unknownErrorRecoveryDelayMs}`,
       expect.stringContaining(aggregate.message),
     );
   });

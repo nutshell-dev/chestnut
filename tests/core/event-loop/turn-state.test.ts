@@ -14,12 +14,6 @@ import type { InboxHandle, InboxMessage } from '../../../src/foundation/messagin
 import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 
-vi.mock('../../../src/core/event-loop/constants.js', async () => {
-  const actual = await vi.importActual<typeof import('../../../src/core/event-loop/constants.js')>(
-    '../../../src/core/event-loop/constants.js',
-  );
-  return { ...actual, UNKNOWN_ERROR_RECOVERY_DELAY_MS: 0 };
-});
 
 type Terminal = 'end' | 'interrupted' | 'error';
 
@@ -127,6 +121,7 @@ describe('EventLoop turn-state (phase 2135 Step B)', () => {
   }): EventLoop {
     return new EventLoop({
       runtime: options.runtime,
+      recoveryDelays: { unknownErrorRecoveryDelayMs: 0 },
       fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }),
       agentDir,
       clawId: 'motion',

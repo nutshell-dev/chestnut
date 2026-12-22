@@ -12,7 +12,14 @@ import * as os from 'os';
 import { randomUUID } from 'crypto';
 import { EventLoop } from '../../../src/core/event-loop/index.js';
 import { EVENTLOOP_AUDIT_EVENTS, LOOP_ITERATION_TYPES } from '../../../src/core/event-loop/audit-events.js';
-import { CONTEXT_TRIM_RETRY_MAX, CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/event-loop/constants.js';
+import {
+  CONTEXT_TRIM_RETRY_MAX,
+  CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
+  CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
+  EXECUTION_RECOVERY_DELIVERY_META_KEY,
+  INTERRUPT_RECOVERY_DELAY_MS,
+  UNKNOWN_ERROR_RECOVERY_DELAY_MS,
+} from '../../../src/core/event-loop/constants.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { Runtime, TurnResult, FormattedInboxBatch } from '../../../src/core/runtime/index.js';
@@ -27,17 +34,8 @@ import type { Message } from '../../../src/foundation/dialog-store/index.js';
 import type { InboxHandle, InboxMessage } from '../../../src/foundation/messaging/types.js';
 import { decodeInbox, encodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 import { writeInboxAsync } from '../../../src/foundation/messaging/index.js';
+import { TEST_EVENT_LOOP_RECOVERY_DELAYS } from '../../helpers/test-event-loop.js';
 
-vi.mock('../../../src/core/event-loop/constants.js', async () => {
-  const actual = await vi.importActual<typeof import('../../../src/core/event-loop/constants.js')>('../../../src/core/event-loop/constants.js');
-  return {
-    ...actual,
-    UNKNOWN_ERROR_RECOVERY_DELAY_MS: 10,
-    // Phase 1826: trim 后有界重试用小值锁状态机（10→20→40，cap 50）。
-    CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS: 10,
-    CONTEXT_TRIM_RETRY_MAX_DELAY_MS: 50,
-  };
-});
 
 function createMockAudit(): AuditLog & { entries: [string, ...(string | number)[]][] } {
   const entries: [string, ...(string | number)[]][] = [];
@@ -142,6 +140,30 @@ describe('EventLoop.run', () => {
     vi.restoreAllMocks();
   });
 
+  it('omitted recoveryDelays uses the production constants as single-source defaults', () => {
+    const eventLoop = new EventLoop({
+      runtime: { abort: vi.fn() } as unknown as Runtime,
+      fsFactory,
+      agentDir,
+      clawId: 'test-claw',
+      audit: createMockAudit(),
+      inbox: { clawRoot: agentDir, fallbackTimeoutMs: 50 },
+    });
+    const internals = eventLoop as any;
+    expect({
+      interrupt: internals.interruptRecoveryDelayMs,
+      unknown: internals.unknownErrorRecoveryDelayMs,
+      initial: internals.contextTrimRetryInitialDelayMs,
+      max: internals.contextTrimRetryMaxDelayMs,
+      current: internals.contextTrimRetryDelayMs,
+    }).toEqual({
+      interrupt: INTERRUPT_RECOVERY_DELAY_MS,
+      unknown: UNKNOWN_ERROR_RECOVERY_DELAY_MS,
+      initial: CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
+      max: CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
+      current: CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
+    });
+  });
 
   function makeMockRecovery() {
     const begin = vi.fn().mockResolvedValue({ kind: 'admitted', attemptId: 'att-test', factsAccepted: true });
@@ -156,6 +178,7 @@ describe('EventLoop.run', () => {
     recovery?: Pick<import('../../../src/foundation/llm-orchestrator/index.js').LLMRecoverySession, 'inspect'>,
   ): EventLoop {
     return new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: runtime as Runtime,
       fsFactory,
       agentDir,
@@ -186,6 +209,7 @@ describe('EventLoop.run', () => {
       path.resolve(dir) === path.resolve(agentDir) ? agentFs : fsFactory(dir);
 
     return new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: runtime as Runtime,
       fsFactory: wrappedFsFactory,
       agentDir,
@@ -328,6 +352,7 @@ describe('EventLoop.run', () => {
     } as unknown as Runtime;
 
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
       fsFactory: wrappedFsFactory,
       agentDir,
@@ -528,7 +553,7 @@ describe('EventLoop.run', () => {
     expect(processTurn).toHaveBeenCalledTimes(1);
     expect(reactiveTrim).toHaveBeenCalledWith(aggregate);
     expect((eventLoop as any).contextTrimRetryCount).toBe(0);
-    expect((eventLoop as any).contextTrimRetryDelayMs).toBe(CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS);
+    expect((eventLoop as any).contextTrimRetryDelayMs).toBe(TEST_EVENT_LOOP_RECOVERY_DELAYS.contextTrimRetryInitialDelayMs);
     expect(readBlockedState()).toBeUndefined();
     expect(audit.entries.filter(e => e[0] === EVENTLOOP_AUDIT_EVENTS.CONTEXT_BLOCKED)).toEqual([]);
     expect(audit.entries).toContainEqual(expect.arrayContaining([
@@ -637,6 +662,7 @@ describe('EventLoop.run', () => {
     require('fs').writeFileSync(path.join(clawAgentDir, 'clean-stop'), String(Date.now()));
 
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: { abort: vi.fn() } as unknown as Runtime,
       fsFactory,
       agentDir: clawAgentDir,
@@ -665,6 +691,7 @@ describe('EventLoop.run', () => {
     require('fs').writeFileSync(path.join(rootDir, 'clean-stop'), String(Date.now()));
 
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: { abort: vi.fn() } as unknown as Runtime,
       fsFactory,
       agentDir: clawAgentDir,
@@ -693,6 +720,7 @@ describe('EventLoop.run', () => {
     require('fs').writeFileSync(path.join(agentDir, 'clean-stop'), String(Date.now()));
 
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: { abort: vi.fn() } as unknown as Runtime,
       fsFactory,
       agentDir: motionAgentDir,
@@ -742,6 +770,7 @@ describe('EventLoop.run', () => {
     } as unknown as Runtime;
 
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: runtime as Runtime,
       fsFactory,
       agentDir,
@@ -1140,6 +1169,7 @@ describe('EventLoop.run', () => {
     // streamWriter 存在时 wrappedCallbacks.onTurnStart 会调用 runtime.getCurrentTraceId；
     // 未提供则抛出，模拟 turn_start_callback 阶段异常。
     const eventLoop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: runtime as Runtime,
       fsFactory,
       agentDir,
@@ -1523,6 +1553,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     },
   ): EventLoop {
     return new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
       fsFactory,
       agentDir,
@@ -1598,6 +1629,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
   it('无 executionRecovery 注入：run() 行为不变（local 与 root 均不触碰 record 目录）', async () => {
     const audit = createMockAudit();
     const loop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: makeIdleRuntime(),
       fsFactory,
       agentDir,
@@ -1632,6 +1664,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       audit: AuditLog,
       probeActivity: () => Promise<{ activeContractId?: string; lastActivityAt: number | null; lastToolCallAt: number | null }>,
     ): EventLoop => new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime: makeIdleRuntime(),
       fsFactory,
       agentDir: dir,
@@ -1700,6 +1733,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const runtime = makeIdleRuntime();
     const fixedActivity = Date.now() - 10 * RECOVERY_TIMEOUT_MS;
     const makeLoop = () => new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
       fsFactory: factory,
       agentDir,
@@ -1786,6 +1820,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       metadata: { contract_id: CONTRACT_ID },
     }, audit);
     const loop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
       fsFactory: factory,
       agentDir,
@@ -1832,6 +1867,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       return realList(p, opts);
     });
     const loop = new EventLoop({
+      recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
       fsFactory: factory,
       agentDir,

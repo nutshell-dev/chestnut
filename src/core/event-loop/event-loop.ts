@@ -23,6 +23,8 @@ import {
   EXECUTION_RECOVERY_MESSAGE_TYPE,
   EXECUTION_RECOVERY_DELIVERY_META_KEY,
   CONTEXT_TRIM_RETRY_MAX,
+  INTERRUPT_RECOVERY_DELAY_MS,
+  UNKNOWN_ERROR_RECOVERY_DELAY_MS,
   CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS,
   CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
   LLM_REQUEST_BLOCKED_STATE_FILE,
@@ -93,7 +95,11 @@ export class EventLoop {
   private configurationRevision?: string;
   // Phase 1826: context trim 后的有界重试（EventLoop 自有的上下文语义，纯内存预算）
   private contextTrimRetryCount = 0;
-  private contextTrimRetryDelayMs = CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS;
+  private readonly interruptRecoveryDelayMs: number;
+  private readonly unknownErrorRecoveryDelayMs: number;
+  private readonly contextTrimRetryInitialDelayMs: number;
+  private readonly contextTrimRetryMaxDelayMs: number;
+  private contextTrimRetryDelayMs: number;
 
   // Phase 1154 Step E: LLM-request blocked state (generalized from context-only gate)
   private llmRequestBlocked?: LLMRequestBlockedState;
@@ -123,6 +129,15 @@ export class EventLoop {
     this.streamWriter = options.streamWriter;
     this.turnState = options.turnState;
     this.onBatchComplete = options.onBatchComplete;
+    this.interruptRecoveryDelayMs =
+      options.recoveryDelays?.interruptRecoveryDelayMs ?? INTERRUPT_RECOVERY_DELAY_MS;
+    this.unknownErrorRecoveryDelayMs =
+      options.recoveryDelays?.unknownErrorRecoveryDelayMs ?? UNKNOWN_ERROR_RECOVERY_DELAY_MS;
+    this.contextTrimRetryInitialDelayMs =
+      options.recoveryDelays?.contextTrimRetryInitialDelayMs ?? CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS;
+    this.contextTrimRetryMaxDelayMs =
+      options.recoveryDelays?.contextTrimRetryMaxDelayMs ?? CONTEXT_TRIM_RETRY_MAX_DELAY_MS;
+    this.contextTrimRetryDelayMs = this.contextTrimRetryInitialDelayMs;
     if (options.executionRecovery) {
       this.executionRecoveryDeps = options.executionRecovery;
       // Phase 1841: 实例本地记录（agentFs）；phase 1890 Step D 起旧 root 共享基线
@@ -581,7 +596,7 @@ export class EventLoop {
     await this._sleep(this.contextTrimRetryDelayMs, this.waitAbortController?.signal);
     this.contextTrimRetryDelayMs = Math.min(
       this.contextTrimRetryDelayMs * 2,
-      CONTEXT_TRIM_RETRY_MAX_DELAY_MS,
+      this.contextTrimRetryMaxDelayMs,
     );
   }
 
@@ -1071,6 +1086,8 @@ export class EventLoop {
     await dispatchError(err, {
       audit: this.audit,
       signal: this.waitAbortController?.signal,
+      interruptRecoveryDelayMs: this.interruptRecoveryDelayMs,
+      unknownErrorRecoveryDelayMs: this.unknownErrorRecoveryDelayMs,
     });
   }
 
@@ -1286,7 +1303,7 @@ export class EventLoop {
   /** Phase 1826: trim 重试预算（纯内存，EventLoop 自有语义）。 */
   private _resetContextTrimRetryState(): void {
     this.contextTrimRetryCount = 0;
-    this.contextTrimRetryDelayMs = CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS;
+    this.contextTrimRetryDelayMs = this.contextTrimRetryInitialDelayMs;
   }
 
   /**

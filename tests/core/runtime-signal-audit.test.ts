@@ -22,16 +22,6 @@ import { processRuntimeMessage } from '../helpers/process-runtime-message.js';
 
 // Step H (phase1895): EventLoop 驱动失败 turn 时 dispatchError fallback 有
 // UNKNOWN_ERROR_RECOVERY_DELAY_MS 退避；测试用小值锁状态机。
-vi.mock('../../src/core/event-loop/constants.js', async () => {
-  const actual = await vi.importActual<typeof import('../../src/core/event-loop/constants.js')>('../../src/core/event-loop/constants.js');
-  return {
-    ...actual,
-    UNKNOWN_ERROR_RECOVERY_DELAY_MS: 10,
-    INTERRUPT_RECOVERY_DELAY_MS: 10,
-    CONTEXT_TRIM_RETRY_INITIAL_DELAY_MS: 10,
-    CONTEXT_TRIM_RETRY_MAX_DELAY_MS: 50,
-  };
-});
 
 
 describe('Runtime SignalAudit', () => {
