@@ -488,7 +488,7 @@ describe('vitest project collection conservation invariant (phase 2217)', () => 
     ['tests/cli/dispatch-skill-command.test.ts', 'integration-process'],
     ['tests/cli/skill-install-version.test.ts', 'integration-process'],
     ['tests/cli/task-delivery-status.test.ts', 'integration-process'],
-    ['tests/cli/skill-install-scope.test.ts', 'isolated'],
+    ['tests/cli/skill-install-scope.test.ts', 'fast'],  // phase 2377 Step F: CliOutput injection
     ['tests/cli/skill-install-scope.integration.test.ts', 'integration-process'],
     ['tests/cli/parseint-nan-guard-smoke.test.ts', 'integration-process'],
     ['tests/design/test-diff-runner.test.ts', 'fast'],
