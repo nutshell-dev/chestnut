@@ -900,9 +900,15 @@ class GitVersionStore implements VersionStore {
     await this.fs.ensureDir(path.join(STATE_DIR, 'index'));
 
     // baseTip is read before read-tree/add/write-tree and is never refreshed.
-    const baseTip = (await this.git(['rev-parse', '--verify', `${rec.branch}^{commit}`], {
-      failure: context,
-    })).stdout;
+    const tipAndTree = (await this.git(
+      ['rev-parse', `${rec.branch}^{commit}`, `${rec.branch}^{tree}`],
+      { failure: context },
+    )).stdout;
+    const [baseTip = '', baseTree = '', extra] = tipAndTree.split('\n');
+    if (extra !== undefined || !SHA1_RE.test(baseTip) || !SHA1_RE.test(baseTree)) {
+      throw structuredFailure('observation_failed', 'malformed workspace tip/tree listing',
+        withEvidence(context, [`branch=${rec.branch}`, `output=${tipAndTree}`]));
+    }
     await this.git(['--work-tree', rec.path, 'read-tree', baseTip], {
       cwd: rec.path, gitDir: rec.gitDir, indexFile, failure: context,
     });
@@ -924,7 +930,8 @@ class GitVersionStore implements VersionStore {
     const tree = (await this.git(['--work-tree', rec.path, 'write-tree'], {
       cwd: rec.path, gitDir: rec.gitDir, indexFile, failure: context,
     })).stdout;
-    return this.replaceSave(head, { ...record, status: 'captured', tree, baseTip }, message);
+    const captured = await this.replaceSave(head, { ...record, status: 'captured', tree, baseTip }, message);
+    return { captured, baseTip, baseTree };
   }
 
   private async readCommitTreeAndParents(
@@ -1068,14 +1075,6 @@ class GitVersionStore implements VersionStore {
       );
     }
 
-    const tip = (await this.git(['rev-parse', '--verify', `${rec.branch}^{commit}`], {
-      failure: failureContext('observe', unknownCommit(), record.operationId),
-    })).stdout;
-    if (await this.saveCandidateApplied(candidate, tip, record.operationId, this.ownedDiagnostics())) {
-      return this.completeSave(head, candidate, false, message);
-    }
-    if (tip !== baseTip) return this.saveConflict(record, baseTip, tip, candidate);
-
     let cas: GitResult;
     try {
       cas = await this.gitExec(['update-ref', rec.branch, candidate, baseTip], {
@@ -1134,6 +1133,7 @@ class GitVersionStore implements VersionStore {
   ): Promise<VersionId> {
     let head = initialHead;
     let contention = 0;
+    const knownBaseTrees = new Map<string, string>();
     const candidateRef = `${CANDIDATE_REF_PREFIX}${sha256Hex(initialHead.record.operationId)}/save`;
     const legacyAttemptRef = `${SAVE_ATTEMPT_REF_PREFIX}${rec.workspaceId}-${opHash.slice(0, 16)}`;
     const advanced = (next: OperationHead, operationId: string): void => {
@@ -1148,8 +1148,9 @@ class GitVersionStore implements VersionStore {
       const stage = saveRecordStage(record);
 
       if (stage === 'claimed') {
-        const captured = await this.captureSave(head, rec, opHash, message);
+        const { captured, baseTip, baseTree } = await this.captureSave(head, rec, opHash, message);
         head = captured.head;
+        if (captured.kind === 'written') knownBaseTrees.set(baseTip, baseTree);
         if (captured.kind === 'advanced') advanced(captured.head, record.operationId);
         continue;
       }
@@ -1165,9 +1166,10 @@ class GitVersionStore implements VersionStore {
       // decides both noChange and the candidate's parent.
       const tree = record.tree as string;
       const baseTip = record.baseTip as string;
-      const baseTree = (await this.git(['rev-parse', '--verify', `${baseTip}^{tree}`], {
-        failure: failureContext('save_commit', notApplied(), record.operationId),
-      })).stdout;
+      const baseTree = knownBaseTrees.get(baseTip) ?? (await this.git(
+        ['rev-parse', '--verify', `${baseTip}^{tree}`],
+        { failure: failureContext('save_commit', notApplied(), record.operationId) },
+      )).stdout;
       if (tree === baseTree) {
         const completed = await this.completeSave(head, baseTip, true, message);
         if (completed.kind === 'done') return completed.version;
@@ -1176,20 +1178,19 @@ class GitVersionStore implements VersionStore {
       }
 
       let candidate: string | undefined;
+      let createdNow = false;
       const context = failureContext('observe', unknownCommit(), record.operationId);
-      const retained = await this.gitExec(['rev-parse', '--verify', '--quiet', `${candidateRef}^{commit}`], {
-        failure: context,
-      });
-      if (retained.ok) {
-        candidate = retained.stdout;
-      } else if (retained.exitCode !== 1) {
-        throw gitBackendFailure('failed to resolve retained save candidate', retained, context);
-      } else {
-        const legacy = await this.gitExec(['rev-parse', '--verify', '--quiet', `${legacyAttemptRef}^{commit}`], {
-          failure: context,
-        });
-        if (legacy.ok) candidate = legacy.stdout;
-        else if (legacy.exitCode !== 1) throw gitBackendFailure('failed to resolve legacy save candidate', legacy, context);
+      const existingRefs = await this.git(
+        ['for-each-ref', '--format=%(refname)%00%(objectname)%00%(objecttype)', candidateRef, legacyAttemptRef],
+        { failure: context, raw: true },
+      );
+      if (existingRefs.stdout !== '') {
+        const byRef = new Map<string, string>();
+        for (const line of existingRefs.stdout.split('\n').filter(Boolean)) {
+          const [refName = '', oid = '', objType = ''] = line.split('\0');
+          if (objType === 'commit' && SHA1_RE.test(oid)) byRef.set(refName, oid);
+        }
+        candidate = byRef.get(candidateRef) ?? byRef.get(legacyAttemptRef);
       }
 
       if (candidate === undefined) {
@@ -1201,7 +1202,9 @@ operation-id: ${record.operationId}
         const proposed = (await this.git(['commit-tree', tree, '-p', baseTip, '-m', commitMessage], {
           failure: failureContext('save_commit', notApplied(), record.operationId),
         })).stdout;
-        candidate = (await this.retainCandidate(candidateRef, proposed, record.operationId)).commit;
+        const retained = await this.retainCandidate(candidateRef, proposed, record.operationId);
+        candidate = retained.commit;
+        createdNow = retained.created;
       }
       if (!SHA1_RE.test(candidate)) {
         throw structuredFailure(
@@ -1210,7 +1213,7 @@ operation-id: ${record.operationId}
           failureContext('observe', unknownCommit(), record.operationId, [`candidate=${candidate}`]),
         );
       }
-      await this.validateSaveCandidate(candidate, record);
+      if (!createdNow) await this.validateSaveCandidate(candidate, record);
       const prepared = await this.replaceSave(head, { ...record, status: 'candidate', candidate }, message);
       head = prepared.head;
       if (prepared.kind === 'advanced') advanced(prepared.head, record.operationId);
