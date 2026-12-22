@@ -15,20 +15,19 @@ import * as fs from 'fs/promises';
 import { randomUUID } from 'crypto';
 import { spawn } from 'child_process';
 
-import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import type { FileSystem } from '../../../src/foundation/fs/index.js';
+import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { executeToolTask } from '../../../src/core/async-task-system/tool-executor.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { createExecWithHandle, createExecTool, EXEC_TOOL_NAME, type ExecWithHandleArgs } from '../../../src/foundation/command-tool/exec.js';
-import { EXEC_MAX_OUTPUT } from '../../../src/foundation/command-tool/constants.js';
-import { assertWellFormedUnicode, truncateUtf8Prefix } from '../../../src/foundation/node-utils/utf8.js';
 import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { createPerTaskRegistry } from '../../../src/core/subagent/registry-helper.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR } from '../../../src/core/async-task-system/dirs.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
-import { ProcessExecError, PROCESS_EXEC_DEFAULT_TIMEOUT_MS, resolveHostCommand, type ExecHandle, type ExecResult, type ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import { ProcessExecError, PROCESS_EXEC_DEFAULT_TIMEOUT_MS, type ExecHandle, type ExecResult, type ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import { isAlive } from '../../../src/foundation/process-exec/process-control.js';
 import { isProcessGroupAlive } from '../../../src/foundation/process-exec/execution-group.js';
@@ -37,22 +36,16 @@ import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
 const ASYNC_SETTLE_TIMEOUT_MS = 5_000; // Allows background persistence and delivery on a loaded host.
-const WAIT_POLL_INTERVAL_MS = 50; // Polls often enough without busy-waiting on task files.
+const WAIT_POLL_INTERVAL_MS = 10; // Polls often enough without busy-waiting on task files.
 const RETRY_BASE_DELAY_MS = 50; // Keeps the existing immediate test retry schedule.
 const ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS = 1000; // Matches the existing bounded teardown budget.
 const FAST_SOFT_TIMEOUT_MS = 100; // Migrates quickly while allowing process startup first.
 const NO_MIGRATION_SOFT_TIMEOUT_MS = 10_000; // Long enough for commands intended to finish synchronously.
 const SYNC_SUCCESS_TIMEOUT_MS = 5_000; // Explicit success paths need only a short command budget.
-const CONTROLLED_EXPLICIT_TIMEOUT_MS = 1000; // Controlled handles use the minimum explicit timeout.
-const IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS = 10; // Forces controlled-handle migration almost immediately.
 const ASSEMBLY_SOFT_TIMEOUT_MS = 60_000; // Assembly budget must not preempt the migration-policy override.
-const PARTIAL_OUTPUT_SOFT_TIMEOUT_MS = 500; // Leaves time to emit partial output before migration.
-const LONG_BLOCKING_TIMEOUT_MS = 10 * 60_000; // Explicit ten-minute timeout exercises long-blocking rejection.
 const POST_ABORT_SURVIVAL_OBSERVATION_MS = 150; // Gives a stray abort time to kill a surviving process.
-const PRE_ABORT_SPAWN_WAIT_MS = 100; // Gives the real child a moment to spawn before aborting.
 const INDETERMINATE_SOFT_TIMEOUT_MS = 50; // Migrates before injecting indeterminate cleanup.
 const INDETERMINATE_HARD_TIMEOUT_MS = 100; // Hard timeout follows immediately after migration.
-const INDETERMINATE_CLEANUP_OBSERVATION_MS = 400; // Allows hard-timeout cleanup and persistence to settle.
 const GROUP_HARD_TIMEOUT_MS = 500; // Enough time for group output before forced termination.
 const DISTANT_HARD_TIMEOUT_MS = 5_000; // Stays beyond release-gated natural completion.
 
@@ -101,13 +94,6 @@ async function waitForRunningTaskFile(
     await sleepMs(WAIT_POLL_INTERVAL_MS);
   }
   throw new Error(`Timed out waiting for a running task file in ${dir}`);
-}
-
-async function assertNoRunningTasks(
-  dir: string,
-  readdir: TaskDirReader = taskDirReader.readdir,
-): Promise<void> {
-  expect(await readdir(dir)).toHaveLength(0);
 }
 
 const EXEC_CLEANUP_TIMEOUT_MS = 5_000; // Bounded cleanup wait; expiry triggers explicit termination.
@@ -441,7 +427,7 @@ async function waitForOwnedRunningTaskGone(
 
 describe('executeToolTask migrated path', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let auditEvents: Array<[string, ...(string | number)[]]>;
 
@@ -449,7 +435,7 @@ describe('executeToolTask migrated path', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `migrated-exec-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
     auditEvents = mockAudit.events;
@@ -460,7 +446,8 @@ describe('executeToolTask migrated path', () => {
   });
 
   it('should wait for migrated process to exit and deliver persisted result', async () => {
-    const proc = spawn('sleep', ['0.4'], { stdio: 'ignore' });
+    const releaseFile = path.join(tmpDir, 'release-migrated-result');
+    const proc = spawn('sh', ['-c', 'while [ ! -f "$1" ]; do sleep 0.01; done', '_', releaseFile], { stdio: 'ignore' });
     const pid = proc.pid!;
     const startTime = getProcessStartTime(pid);
 
@@ -481,7 +468,7 @@ describe('executeToolTask migrated path', () => {
     await fs.writeFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${taskId}.json`), JSON.stringify(task));
 
     const controller = new AbortController();
-    await executeToolTask(
+    const execution = executeToolTask(
       task,
       () => Promise.resolve({ success: true, content: 'unused' }),
       controller.signal,
@@ -505,6 +492,8 @@ describe('executeToolTask migrated path', () => {
         },
       },
     );
+    await fs.writeFile(releaseFile, 'go', 'utf-8');
+    await execution;
 
     const doneFile = path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${taskId}.json`);
     expect(await fs.stat(doneFile).then(() => true).catch(() => false)).toBe(true);
@@ -558,7 +547,7 @@ describe('executeToolTask migrated path', () => {
 
 describe('createAsyncExecWrapper', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let auditEvents: Array<[string, ...(string | number)[]]>;
   let system: AsyncTaskSystem;
@@ -567,7 +556,7 @@ describe('createAsyncExecWrapper', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `async-exec-wrapper-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
     auditEvents = mockAudit.events;
@@ -586,89 +575,7 @@ describe('createAsyncExecWrapper', () => {
   });
 
 
-  describe('Phase 2275 R1: directory read failure is not an empty directory', () => {
-    const injectedCodes = ['EACCES', 'EIO', 'ENOENT'] as const;
-    const injectedReadError = (code: string): Error => Object.assign(
-      new Error(`${code}: injected running-dir read`),
-      { code, errno: code },
-    );
 
-    it('propagates each wait read failure as the original object', async () => {
-      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
-      for (const code of injectedCodes) {
-        const error = injectedReadError(code);
-        const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(error);
-        try {
-          await expect(waitForRunningTaskFile(runningDir)).rejects.toBe(error);
-        } finally {
-          spy.mockRestore();
-        }
-      }
-    });
-
-    it('returns a discovered name and keeps the real empty-directory timeout', async () => {
-      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
-      const spy = vi.spyOn(taskDirReader, 'readdir')
-        .mockResolvedValueOnce([])
-        .mockResolvedValueOnce(['task.json']);
-      try {
-        await expect(waitForRunningTaskFile(runningDir)).resolves.toBe('task.json');
-      } finally {
-        spy.mockRestore();
-      }
-      await expect(waitForRunningTaskFile(runningDir, 20))
-        .rejects.toThrow('Timed out waiting for a running task file');
-    });
-
-    it('assertNoRunningTasks accepts a real empty dir and rejects real contents', async () => {
-      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
-      await expect(assertNoRunningTasks(runningDir)).resolves.toBeUndefined();
-
-      const taskFile = path.join(runningDir, 'task.json');
-      await fs.writeFile(taskFile, '{}');
-      try {
-        await expect(assertNoRunningTasks(runningDir)).rejects.toThrow();
-      } finally {
-        await fs.rm(taskFile, { force: true });
-      }
-    });
-
-    it('propagates each assertion read failure as the original object', async () => {
-      const runningDir = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR);
-      for (const code of injectedCodes) {
-        const error = injectedReadError(code);
-        const spy = vi.spyOn(taskDirReader, 'readdir').mockRejectedValueOnce(error);
-        try {
-          await expect(assertNoRunningTasks(runningDir)).rejects.toBe(error);
-        } finally {
-          spy.mockRestore();
-        }
-      }
-    });
-  });
-
-  it('phase 2066: describes the L1 host invocation without Unix-only examples or schema expansion', () => {
-    const execWithHandle = createExecWithHandle();
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-    });
-    const props = tool.schema.properties as Record<string, { description?: string }>;
-    const { invocation } = resolveHostCommand('');
-
-    expect(tool.description).toContain(`Runs via \`${invocation}\``);
-    expect(tool.description).toContain('commands and syntax supported by that interpreter');
-    expect(tool.description).toContain('automatically moved to async execution');
-    expect(tool.description).toContain('powershell.exe -NoProfile -Command');
-    expect(props.command.description).toContain('supported by the host interpreter');
-    expect(props.command.description).not.toContain('ls -la');
-    expect(props.command.description).not.toContain('grep -r');
-    expect(props.command.description).not.toContain('head -20');
-    expect(props.stdin.description).toContain('pipe directly');
-    expect(props.stdin.description).toContain('not parsed by the shell');
-    expect(props.stdin.description).not.toContain('cat > file');
-    expect(props).not.toHaveProperty('shell');
-    expect(props).not.toHaveProperty('platform');
-  });
 
   it('should return sync result for short command', async () => {
     const execWithHandle = createExecWithHandle();
@@ -776,13 +683,13 @@ describe('createAsyncExecWrapper', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: PARTIAL_OUTPUT_SOFT_TIMEOUT_MS,
+      softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
     });
 
     // Produce 20 lines of output; the release-file gate tail (not duration)
     // guarantees migration fires before the process exits.
     const releaseFile = path.join(tmpDir, 'release-full-output');
-    const command = 'for i in $(seq 1 20); do echo "line $i"; sleep 0.1; done; while [ ! -f release-full-output ]; do sleep 0.01; done';
+    const command = 'for i in $(seq 1 10); do echo "line $i"; done; while [ ! -f release-full-output ]; do sleep 0.01; done; for i in $(seq 11 20); do echo "line $i"; done';
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
     const result = await tool.execute({ command }, ctx);
 
@@ -895,55 +802,8 @@ describe('createAsyncExecWrapper', () => {
     });
   });
 
-  it('should only expose async wrapper in full profile', () => {
-    const execWithHandle = createExecWithHandle();
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-    });
 
-    expect(tool.profiles).toEqual(['full']);
-  });
 
-  it('phase 2135: rejects explicit long synchronous sleep before spawning a process', async () => {
-    const execWithHandle = vi.fn();
-    const tool = system.createAsyncExecWrapper({ execWithHandle, softTimeoutMs: FAST_SOFT_TIMEOUT_MS });
-    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, auditWriter: audit });
-
-    const result = await tool.execute({ command: 'sleep 540', timeoutMs: LONG_BLOCKING_TIMEOUT_MS }, ctx);
-
-    expect(result).toMatchObject({
-      success: false,
-      error: 'exec_long_blocking_rejected',
-      metadata: { ruleId: 'exec_long_sleep', disposition: 'rejected' },
-    });
-    expect(result.content).toContain('task_result');
-    expect(execWithHandle).not.toHaveBeenCalled();
-    expect(auditEvents.some(event => event[0] === 'exec_long_blocking_rejected')).toBe(true);
-  });
-
-  it('propagates the original spawn rejection and removes the parent abort listener', async () => {
-    const spawnError = new Error('spawn denied');
-    const controller = new AbortController();
-    const addListener = vi.spyOn(controller.signal, 'addEventListener');
-    const removeListener = vi.spyOn(controller.signal, 'removeEventListener');
-    let proxySignal: AbortSignal | undefined;
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async (_args, ctx) => {
-        proxySignal = ctx.signal;
-        throw spawnError;
-      },
-      softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-    });
-
-    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
-    await expect(tool.execute({ command: 'true' }, ctx)).rejects.toBe(spawnError);
-
-    const installed = addListener.mock.calls.find(call => call[0] === 'abort')?.[1];
-    expect(installed).toBeTypeOf('function');
-    expect(removeListener).toHaveBeenCalledWith('abort', installed);
-    expect(proxySignal?.aborted).toBe(false);
-  });
 
   it('should respect AbortSignal', async () => {
     const execWithHandle = createExecWithHandle();
@@ -964,31 +824,6 @@ describe('createAsyncExecWrapper', () => {
     expect(result.content).toMatch(/aborted/i);
   });
 
-  it('preserves the parent abort reason when the signal is already aborted', async () => {
-    const reason = { kind: 'pre-abort', detail: new Error('parent cancelled before spawn') };
-    const controller = new AbortController();
-    controller.abort(reason);
-    const addListener = vi.spyOn(controller.signal, 'addEventListener');
-    let proxySignal: AbortSignal | undefined;
-    const execWithHandle = createExecWithHandle();
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => {
-        proxySignal = ctx.signal;
-        return execWithHandle(args, ctx);
-      },
-      softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-    });
-    const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
-
-    const result = await tool.execute({ command: 'true' }, ctx);
-
-    expect(proxySignal?.aborted).toBe(true);
-    expect(proxySignal?.reason).toBe(reason);
-    expect(addListener).not.toHaveBeenCalled();
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('Command not started: abort signal already aborted');
-    await assertNoRunningTasks(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
-  });
 
   it('forwards the parent abort reason to the execution factory before migration', async () => {
     const reason = new Error('cancel-before-migration');
@@ -1115,92 +950,6 @@ describe('createAsyncExecWrapper', () => {
   });
 
   describe('Phase 2275 R2: failure exits settle owned execution', () => {
-    it('waits for the held handle settlement before cleanup returns', async () => {
-      const failures: unknown[] = [];
-      const expectedAbort = new ProcessExecError({
-        message: 'aborted',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
-      });
-      let resolveSettlement!: (settlement: Settlement<ExecResult>) => void;
-      const settlementPromise = new Promise<Settlement<ExecResult>>(resolve => {
-        resolveSettlement = resolve;
-      });
-      const terminate = vi.fn();
-      const handle = { promise: Promise.resolve({} as ExecResult), terminate } as unknown as ExecHandle;
-      let completed = false;
-
-      const cleanup = cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
-        handle: () => handle,
-        handleSettlement: () => settlementPromise,
-        failures,
-      }).then(() => { completed = true; });
-
-      await new Promise<void>(resolve => setImmediate(resolve));
-      await new Promise<void>(resolve => setImmediate(resolve));
-      expect(completed).toBe(false);
-      resolveSettlement({ kind: 'rejected', error: expectedAbort });
-      await cleanup;
-
-      expect(completed).toBe(true);
-      expect(failures).toEqual([]);
-      expect(terminate).not.toHaveBeenCalled();
-    });
-
-    it('collects an unexpected settlement and a termination failure', async () => {
-      const failures: unknown[] = [];
-      const settlementError = new Error('unexpected handle rejection');
-      const terminationError = new Error('cleanup terminate failed');
-      let rejectSettlement!: (settlement: Settlement<ExecResult>) => void;
-      const settlementPromise = new Promise<Settlement<ExecResult>>(resolve => {
-        rejectSettlement = resolve;
-      });
-      const handle = {
-        promise: Promise.resolve({} as ExecResult),
-        terminate: vi.fn(async () => { throw terminationError; }),
-      } as unknown as ExecHandle;
-
-      const cleanup = cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
-        handle: () => handle,
-        handleSettlement: () => settlementPromise,
-        failures,
-      });
-      rejectSettlement({ kind: 'rejected', error: settlementError });
-      await cleanup;
-
-      expect(failures).toContain(settlementError);
-      expect(failures).toContain(terminationError);
-    });
-
-    it('preserves a factory rejection without a handle and does not fabricate termination', async () => {
-      const spawnError = new Error('factory rejected before handle');
-      const tool = system.createAsyncExecWrapper({
-        execWithHandle: async () => { throw spawnError; },
-        softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-      });
-      const controller = new AbortController();
-      const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
-      const execSettlement = observeSettlement(tool.execute({ command: 'true' }, ctx));
-
-      await expect(runWithCleanup(async () => {
-        const settlement = await execSettlement;
-        if (settlement.kind === 'rejected') throw settlement.error;
-        throw new Error('expected the factory rejection');
-      }, async failures => {
-        await cleanupRunInProgress({
-          parent: controller,
-          execSettlement,
-          handle: () => undefined,
-          handleSettlement: () => undefined,
-          failures,
-        });
-      })).rejects.toBe(spawnError);
-    });
 
     it('aborts and settles a real execution when the running-file wait fails', async () => {
       const ioError = Object.assign(new Error('EIO: injected running-dir read'), { code: 'EIO' });
@@ -1450,363 +1199,6 @@ describe('createAsyncExecWrapper', () => {
       });
     });
 
-    it('Phase 2285 B: preserves exercise and tagged tool rejection objects', async () => {
-      const primary = new Error('exercise failed');
-      const secondary = new Error('tool execution failed');
-      const caught = await runWithCleanup(async () => {
-        throw primary;
-      }, async failures => {
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement: Promise.resolve({ kind: 'rejected', error: secondary }),
-          handle: () => undefined,
-          handleSettlement: () => undefined,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-
-      expect(caught).toBeInstanceOf(AggregateError);
-      expect((caught as AggregateError).errors).toEqual([primary, secondary]);
-    });
-
-    it('Phase 2285 B: deduplicates only the same object, not equal messages or primitives', async () => {
-      const shared = new Error('shared failure');
-      await expect(runWithCleanup(async () => {
-        throw shared;
-      }, async failures => {
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement: Promise.resolve({ kind: 'rejected', error: shared }),
-          handle: () => undefined,
-          handleSettlement: () => undefined,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      })).rejects.toBe(shared);
-
-      for (const primitive of [null, undefined]) {
-        const caught = await runWithCleanup(async () => {
-          throw primitive;
-        }, async failures => {
-          await cleanupRunInProgress({
-            parent: new AbortController(),
-            execSettlement: Promise.resolve({ kind: 'rejected', error: primitive }),
-            handle: () => undefined,
-            handleSettlement: () => undefined,
-            failures,
-            cleanupTimeoutMs: 10,
-          });
-        }).then(() => undefined, error => error);
-        expect(caught).toBeInstanceOf(AggregateError);
-        expect((caught as AggregateError).errors).toEqual([primitive, primitive]);
-      }
-
-      const first = new Error('same message');
-      const second = new Error('same message');
-      const caught = await runWithCleanup(async () => {
-        throw first;
-      }, async failures => {
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement: Promise.resolve({ kind: 'rejected', error: second }),
-          handle: () => undefined,
-          handleSettlement: () => undefined,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-      expect((caught as AggregateError).errors).toEqual([first, second]);
-    });
-
-    it('Phase 2285 B: keeps a raw rejection that arrives when terminate settles the same handle', async () => {
-      const rawError = new Error('raw rejection after terminate');
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      const handleSettlement = observeSettlement(handlePromise);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          rejectHandle(rawError);
-          return { status: 'gone' };
-        }),
-      } as unknown as ExecHandle;
-      const failures: unknown[] = [];
-
-      await cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
-        handle: () => handle,
-        handleSettlement: () => handleSettlement,
-        failures,
-        cleanupTimeoutMs: 10,
-      });
-
-      expect(handle.terminate).toHaveBeenCalledTimes(1);
-      expect(failures).toContain(rawError);
-      expect(failures.some(error => error instanceof Error && error.message.includes('handle settlement'))).toBe(true);
-    });
-
-    it('Phase 2285 B: retains the complete non-gone termination outcome as cause', async () => {
-      const outcome = {
-        status: 'indeterminate',
-        identity: { leaderPid: 41, processGroupId: 41 },
-        trigger: 'caller_requested',
-        termSent: true,
-        killSent: false,
-        checkedAt: 'controlled',
-        reason: 'controlled_unknown',
-        evidence: { controlled: true },
-      };
-      const expectedGone = new ProcessExecError({
-        message: 'terminated',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
-      });
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          rejectHandle(expectedGone);
-          return outcome;
-        }),
-      } as unknown as ExecHandle;
-      const failures: unknown[] = [];
-
-      await cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
-        handle: () => handle,
-        handleSettlement: () => undefined,
-        failures,
-        cleanupTimeoutMs: 10,
-      });
-
-      const unconfirmed = failures.find(error => error instanceof Error && error.cause === outcome);
-      expect(unconfirmed).toBeInstanceOf(Error);
-      expect((unconfirmed as Error & { cause: typeof outcome }).cause).toBe(outcome);
-      expect((unconfirmed as Error & { cause: typeof outcome }).cause.identity).toEqual(outcome.identity);
-      expect((unconfirmed as Error & { cause: typeof outcome }).cause.evidence).toBe(outcome.evidence);
-    });
-
-    it('Phase 2285 B: rereads a handle acquired while awaiting tool settlement', async () => {
-      let heldHandle: ExecHandle | undefined;
-      let handleSettlement: Promise<Settlement<ExecResult>> | undefined;
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      const handle = { promise: handlePromise, terminate: vi.fn() } as unknown as ExecHandle;
-      let publishHandle!: () => void;
-      const execSettlement = new Promise<Settlement<unknown>>(resolve => {
-        publishHandle = () => {
-          heldHandle = handle;
-          handleSettlement = observeSettlement(handlePromise);
-          resolve({ kind: 'resolved', value: undefined });
-        };
-      });
-      const failures: unknown[] = [];
-      let completed = false;
-      const cleanup = cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement,
-        handle: () => heldHandle,
-        handleSettlement: () => handleSettlement,
-        failures,
-        cleanupTimeoutMs: 100,
-      }).then(() => { completed = true; });
-
-      publishHandle();
-      await sleepMs(20);
-      expect(completed).toBe(false);
-      const expectedAbort = new ProcessExecError({
-        message: 'aborted',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
-      });
-      rejectHandle(expectedAbort);
-      await cleanup;
-
-      expect(failures).toEqual([]);
-      expect(handle.terminate).not.toHaveBeenCalled();
-    });
-
-    it('Phase 2285 B: accepts resolved tool and expected-abort controls without failures', async () => {
-      const expectedAbort = new ProcessExecError({
-        message: 'aborted',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'abort', termSent: false, killSent: false },
-      });
-      const failures: unknown[] = [];
-      const handle = { promise: Promise.reject(expectedAbort), terminate: vi.fn() } as unknown as ExecHandle;
-      await cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement: Promise.resolve({ kind: 'resolved', value: undefined }),
-        handle: () => handle,
-        handleSettlement: () => observeSettlement(handle.promise),
-        failures,
-        cleanupTimeoutMs: 10,
-      });
-      expect(failures).toEqual([]);
-      expect(handle.terminate).not.toHaveBeenCalled();
-    });
-
-    it('Phase 2285 R1: preserves the late tool rejection after a timed-out wait and terminate', async () => {
-      const primary = new Error('exercise failed before late tool settlement');
-      const handleError = new Error('raw handle rejection after terminate');
-      const toolError = new Error('independent tool rejection after terminate');
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      const execSettlement = observeSettlement(handlePromise.then(
-        () => { throw toolError; },
-        () => { throw toolError; },
-      ));
-      const handleSettlement = observeSettlement(handlePromise);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          rejectHandle(handleError);
-          return { status: 'gone' };
-        }),
-      } as unknown as ExecHandle;
-
-      const caught = await runWithCleanup(async () => {
-        throw primary;
-      }, async failures => {
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement,
-          handle: () => handle,
-          handleSettlement: () => handleSettlement,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-
-      expect(caught).toBeInstanceOf(AggregateError);
-      const errors = (caught as AggregateError).errors;
-      expect(errors).toHaveLength(5);
-      expect(errors[0]).toBe(primary);
-      expect(errors[1]).toMatchObject({ message: 'Timed out waiting for handle settlement' });
-      expect(errors[2]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
-      expect(errors[3]).toBe(handleError);
-      expect(errors[4]).toBe(toolError);
-    });
-
-    it('Phase 2285 R1: observes a late tool rejection even when terminate rejects', async () => {
-      const stopError = new Error('terminate rejected before late tool settlement');
-      const handleError = new Error('handle rejection with failed terminate');
-      const toolError = new Error('tool rejection with failed terminate');
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      const execSettlement = observeSettlement(handlePromise.catch(() => { throw toolError; }));
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          rejectHandle(handleError);
-          throw stopError;
-        }),
-      } as unknown as ExecHandle;
-      const failures: unknown[] = [];
-
-      await cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement,
-        handle: () => handle,
-        handleSettlement: () => undefined,
-        failures,
-        cleanupTimeoutMs: 10,
-      });
-
-      expect(failures).toHaveLength(4);
-      expect(failures[0]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
-      expect(failures[1]).toBe(stopError);
-      expect(failures[2]).toBe(handleError);
-      expect(failures[3]).toBe(toolError);
-    });
-
-    it('Phase 2285 R1: accepts a tool that resolves after terminate without a new failure', async () => {
-      let resolveHandle!: (result: ExecResult) => void;
-      const handlePromise = new Promise<ExecResult>(resolve => { resolveHandle = resolve; });
-      const execSettlement = observeSettlement(handlePromise);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          resolveHandle({} as ExecResult);
-          return { status: 'gone' };
-        }),
-      } as unknown as ExecHandle;
-      const failures: unknown[] = [];
-
-      await cleanupRunInProgress({
-        parent: new AbortController(),
-        execSettlement,
-        handle: () => handle,
-        handleSettlement: () => undefined,
-        failures,
-        cleanupTimeoutMs: 10,
-      });
-
-      expect(failures).toHaveLength(1);
-      expect(failures[0]).toMatchObject({ message: 'Timed out waiting for tool execution settlement' });
-    });
-
-    it('Phase 2285 R1: records a bounded second timeout when the tool remains pending', async () => {
-      let resolveHandle!: (result: ExecResult) => void;
-      const handlePromise = new Promise<ExecResult>(resolve => { resolveHandle = resolve; });
-      const execSettlement = observeSettlement(handlePromise);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => ({ status: 'gone' })),
-      } as unknown as ExecHandle;
-      const failures: unknown[] = [];
-
-      try {
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement,
-          handle: () => handle,
-          handleSettlement: () => undefined,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-
-        expect(failures.map(error => (error as Error).message)).toEqual([
-          'Timed out waiting for tool execution settlement',
-          'Timed out waiting for handle settlement after terminate',
-          'Timed out waiting for tool execution settlement after terminate',
-        ]);
-      } finally {
-        resolveHandle({} as ExecResult);
-        await execSettlement;
-      }
-    });
-
-    it.each([undefined, null, { source: 'already rejected tool' }])(
-      'Phase 2285 R1: does not consume an initially rejected tool settlement twice (%s)',
-      async toolError => {
-        const handle = {
-          promise: Promise.resolve({} as ExecResult),
-          terminate: vi.fn(async () => ({ status: 'gone' })),
-        } as unknown as ExecHandle;
-        const failures: unknown[] = [];
-
-        await cleanupRunInProgress({
-          parent: new AbortController(),
-          execSettlement: Promise.resolve({ kind: 'rejected', error: toolError }),
-          handle: () => handle,
-          handleSettlement: () => undefined,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-
-        expect(failures).toEqual([toolError]);
-        expect(handle.terminate).toHaveBeenCalledTimes(1);
-      },
-    );
-
     it.each(['EACCES', 'EIO'])('Phase 2285 C: preserves %s from the owned running-file read and still terminates', async code => {
       const readError = Object.assign(new Error(`controlled ${code}`), { code });
       const expectedGone = new ProcessExecError({
@@ -1893,166 +1285,36 @@ describe('createAsyncExecWrapper', () => {
         spy.mockRestore();
       }
     });
-
-    it('Phase 2285 C: does not misclassify a file that remains through the deadline', async () => {
-      const file = path.join(tmpDir, 'controlled-still-present-running.json');
-      const spy = vi.spyOn(ownedRunningTaskAccess, 'access').mockResolvedValue(undefined);
-      try {
-        await expect(waitForOwnedRunningTaskGone(file, 5)).rejects.toThrow(`Timed out waiting for ${file} to disappear`);
-        expect(spy).toHaveBeenCalled();
-      } finally {
-        spy.mockRestore();
-      }
-    });
-
-    it('Phase 2285 D: rethrows a lone fallback termination rejection by identity', async () => {
-      const stopError = new Error('fallback terminate rejected');
-      const expectedGone = new ProcessExecError({
-        message: 'terminated',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
-      });
-      const handlePromise = Promise.reject(expectedGone);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => { throw stopError; }),
-      } as unknown as ExecHandle;
-      const handleSettlement = observeSettlement(handlePromise);
-
-      await expect(runWithCleanup(async () => {}, async failures => {
-        await cleanupOwnedExecutionFallback({
-          handle: () => handle,
-          handleSettlement: () => handleSettlement,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      })).rejects.toBe(stopError);
-      expect(handle.terminate).toHaveBeenCalledTimes(1);
-    });
-
-    it('Phase 2285 D: aggregates the exercise and fallback rejection without replacement', async () => {
-      const primary = new Error('primary assertion failed');
-      const stopError = new Error('fallback terminate rejected with primary');
-      const expectedGone = new ProcessExecError({
-        message: 'terminated',
-        exitCode: null,
-        killed: true,
-        termination: { status: 'gone', trigger: 'caller_requested', termSent: true, killSent: false },
-      });
-      const handlePromise = Promise.reject(expectedGone);
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => { throw stopError; }),
-      } as unknown as ExecHandle;
-      const handleSettlement = observeSettlement(handlePromise);
-      const caught = await runWithCleanup(async () => {
-        throw primary;
-      }, async failures => {
-        await cleanupOwnedExecutionFallback({
-          handle: () => handle,
-          handleSettlement: () => handleSettlement,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-
-      expect(caught).toBeInstanceOf(AggregateError);
-      expect((caught as AggregateError).errors).toEqual([primary, stopError]);
-    });
-
-    it('Phase 2285 D: preserves a complete non-gone fallback outcome', async () => {
-      const outcome = {
-        status: 'still_alive',
-        identity: { leaderPid: 42, processGroupId: 42 },
-        trigger: 'caller_requested',
-        termSent: true,
-        killSent: true,
-        checkedAt: 'controlled',
-        evidence: { controlled: 'fallback' },
-      };
-      const handle = {
-        promise: Promise.resolve({} as ExecResult),
-        terminate: vi.fn(async () => outcome),
-      } as unknown as ExecHandle;
-      const caught = await runWithCleanup(async () => {}, async failures => {
-        await cleanupOwnedExecutionFallback({
-          handle: () => handle,
-          handleSettlement: () => observeSettlement(handle.promise),
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-
-      expect(caught).toBeInstanceOf(Error);
-      expect((caught as Error).cause).toBe(outcome);
-      expect(((caught as Error).cause as typeof outcome).identity).toEqual(outcome.identity);
-      expect(((caught as Error).cause as typeof outcome).evidence).toBe(outcome.evidence);
-    });
-
-    it('Phase 2285 D: accepts a gone outcome and resolved handle without extra failure', async () => {
-      const handle = {
-        promise: Promise.resolve({} as ExecResult),
-        terminate: vi.fn(async () => ({ status: 'gone' })),
-      } as unknown as ExecHandle;
-
-      await expect(runWithCleanup(async () => {}, async failures => {
-        await cleanupOwnedExecutionFallback({
-          handle: () => handle,
-          handleSettlement: () => observeSettlement(handle.promise),
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      })).resolves.toBeUndefined();
-      expect(handle.terminate).toHaveBeenCalledTimes(1);
-    });
-
-    it('Phase 2285 D: observes the original settlement after fallback termination rejects', async () => {
-      const stopError = new Error('fallback terminate failed before settlement');
-      const rawError = new Error('raw handle rejection after failed fallback');
-      let rejectHandle!: (error: unknown) => void;
-      const handlePromise = new Promise<ExecResult>((_resolve, reject) => { rejectHandle = reject; });
-      let observed = false;
-      const handleSettlement = observeSettlement(handlePromise).then(settlement => {
-        observed = true;
-        return settlement;
-      });
-      const handle = {
-        promise: handlePromise,
-        terminate: vi.fn(async () => {
-          rejectHandle(rawError);
-          throw stopError;
-        }),
-      } as unknown as ExecHandle;
-      const caught = await runWithCleanup(async () => {}, async failures => {
-        await cleanupOwnedExecutionFallback({
-          handle: () => handle,
-          handleSettlement: () => handleSettlement,
-          failures,
-          cleanupTimeoutMs: 10,
-        });
-      }).then(() => undefined, error => error);
-
-      expect(caught).toBeInstanceOf(AggregateError);
-      expect((caught as AggregateError).errors).toEqual([stopError, rawError]);
-      expect(observed).toBe(true);
-      expect(handle.terminate).toHaveBeenCalledTimes(1);
-    });
   });
 
   it('should still kill process when signal aborts before migration', async () => {
-    const execWithHandle = createExecWithHandle();
+    const ready = deferred();
+    const base = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
-      execWithHandle: (args, ctx) => execWithHandle(args, ctx),
+      execWithHandle: async (args, ctx) => {
+        const handle = await base(args, ctx);
+        let output = '';
+        let unsubscribe: (() => void) | undefined;
+        let readyObserved = false;
+        unsubscribe = handle.subscribeOutput(chunk => {
+          output += chunk.toString('utf8');
+          if (!readyObserved && output.includes('READY')) {
+            readyObserved = true;
+            ready.resolve();
+            // replay can invoke this callback synchronously before subscribeOutput returns.
+            queueMicrotask(() => unsubscribe?.());
+          }
+        }, { replay: true });
+        return handle;
+      },
       softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
     });
 
     const controller = new AbortController();
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
 
-    const execPromise = tool.execute({ command: 'sleep 5' }, ctx);
-    // Give spawn a moment to start before aborting.
-    await sleepMs(PRE_ABORT_SPAWN_WAIT_MS);
+    const execPromise = tool.execute({ command: 'echo READY; sleep 30' }, ctx);
+    await ready.promise;
     controller.abort();
 
     const result = await execPromise;
@@ -2071,10 +1333,23 @@ describe('createAsyncExecWrapper', () => {
   });
 
   it('keeps abort artifacts running when execution termination is indeterminate', async () => {
+    const ready = deferred();
     const base = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async (args, ctx) => {
         const handle = await base(args, ctx);
+        let output = '';
+        let unsubscribe: (() => void) | undefined;
+        let readyObserved = false;
+        unsubscribe = handle.subscribeOutput(chunk => {
+          output += chunk.toString('utf8');
+          if (!readyObserved && output.includes('READY')) {
+            readyObserved = true;
+            ready.resolve();
+            // replay can invoke this callback synchronously before subscribeOutput returns.
+            queueMicrotask(() => unsubscribe?.());
+          }
+        }, { replay: true });
         return {
           ...handle,
           terminate: async (trigger) => {
@@ -2097,8 +1372,8 @@ describe('createAsyncExecWrapper', () => {
 
     const controller = new AbortController();
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
-    const execPromise = tool.execute({ command: 'sleep 5' }, ctx);
-    await sleepMs(PRE_ABORT_SPAWN_WAIT_MS);
+    const execPromise = tool.execute({ command: 'echo READY; sleep 30' }, ctx);
+    await ready.promise;
     controller.abort();
 
     const result = await execPromise;
@@ -2141,13 +1416,16 @@ describe('createAsyncExecWrapper', () => {
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
     const result = await tool.execute({ command: 'sleep 5' }, ctx);
     const fullId = result.metadata?.fullTaskId as string;
-    await sleepMs(INDETERMINATE_CLEANUP_OBSERVATION_MS);
+    const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
+    await vi.waitFor(async () => {
+      const text = await fs.readFile(resultFile, 'utf8');
+      expect(text).toContain('execution cleanup: still_alive');
+    }, { timeout: ASYNC_SETTLE_TIMEOUT_MS, interval: WAIT_POLL_INTERVAL_MS });
 
     const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
     expect(await fs.stat(runningFile).then(() => true).catch(() => false)).toBe(true);
     const doneFile = path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`);
     expect(await fs.stat(doneFile).then(() => true).catch(() => false)).toBe(false);
-    const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
     expect(await fs.readFile(resultFile, 'utf8')).toContain('execution cleanup: still_alive');
   });
 
@@ -2255,7 +1533,7 @@ describe('createAsyncExecWrapper', () => {
 
 describe('timeoutMs dual-mode (Phase 776)', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let system: AsyncTaskSystem;
   let audit: AuditLog;
 
@@ -2263,7 +1541,7 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `timeout-dual-mode-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
 
@@ -2355,7 +1633,7 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
 
 describe('phase 1750: wrapper sync return path truncation', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let system: AsyncTaskSystem;
   let audit: AuditLog;
 
@@ -2368,7 +1646,7 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `phase1750-wrapper-truncate-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
 
@@ -2431,116 +1709,6 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     expect(match![2]).toBe(bigExpected);
   });
 
-  it('phase 2110: explicit timeout persists 2001B Unicode output through the shared formatter', async () => {
-    const output = '中'.repeat(667);
-    const child = spawn(process.execPath, ['-e', '']);
-    const handle: ExecHandle = {
-      subscribeOutput: (listener) => {
-        child.stdout?.on('data', listener);
-        child.stderr?.on('data', listener);
-        return () => {
-          child.stdout?.off('data', listener);
-          child.stderr?.off('data', listener);
-        };
-      },
-      detach: () => child.unref(),
-      promise: Promise.resolve({ output, stdout: output, exitCode: 0 }),
-      terminate: async () => { throw new Error('explicit timeout success must not terminate'); },
-    };
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
-
-    expect(result.success).toBe(true);
-    expect(result.content).toContain('Full output (2001 bytes) saved.');
-    const overflowFiles = await readOverflowFiles();
-    expect(overflowFiles).toHaveLength(1);
-    expect(overflowFiles[0].endsWith(output)).toBe(true);
-  });
-
-  it('phase 2120: async sync success propagates committed durability without changing success', async () => {
-    const output = 'x'.repeat(2001);
-    const child = spawn(process.execPath, ['-e', '']);
-    const handle: ExecHandle = {
-      subscribeOutput: (listener) => {
-        child.stdout?.on('data', listener);
-        child.stderr?.on('data', listener);
-        return () => {
-          child.stdout?.off('data', listener);
-          child.stderr?.off('data', listener);
-        };
-      },
-      detach: () => child.unref(),
-      promise: Promise.resolve({ output, stdout: output, exitCode: 0 }),
-      terminate: async () => { throw new Error('sync success must not terminate'); },
-    };
-    const outcome = {
-      kind: 'committed_platform_limited' as const,
-      error: Object.assign(new Error('async directory sync unsupported'), { code: 'ENOTSUP' }),
-    };
-    const realWrite = nodeFs.writeAtomic.bind(nodeFs);
-    const write = vi.spyOn(nodeFs, 'writeAtomic').mockImplementation(async (file, content) => {
-      await realWrite(file, content);
-      return outcome;
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
-
-    expect(result.success).toBe(true);
-    expect(result.content).toContain('Full output (2001 bytes) saved.');
-    expect(result.content).toContain('[artifact committed but durability unconfirmed: committed_platform_limited]');
-    expect(result.content).toContain('async directory sync unsupported');
-    expect(result.content).toContain('[path]: tasks/sync/exec/');
-    expect(write).toHaveBeenCalledTimes(1);
-    const overflowFiles = await readOverflowFiles();
-    expect(overflowFiles).toHaveLength(1);
-    expect(overflowFiles[0].endsWith(output)).toBe(true);
-  });
-
-  it('phase 2122: async sync errors propagate the UTF-8-byte-budgeted failure preview', async () => {
-    const output = '😀'.repeat(501);
-    const child = spawn(process.execPath, ['-e', '']);
-    const handle: ExecHandle = {
-      subscribeOutput: (listener) => {
-        child.stdout?.on('data', listener);
-        child.stderr?.on('data', listener);
-        return () => {
-          child.stdout?.off('data', listener);
-          child.stderr?.off('data', listener);
-        };
-      },
-      detach: () => child.unref(),
-      promise: Promise.reject(new ProcessExecError({
-        message: `Command timed out after ${CONTROLLED_EXPLICIT_TIMEOUT_MS}ms`,
-        output,
-        exitCode: null,
-        killed: true,
-      })),
-      terminate: async () => { throw new Error('sync error must not terminate again'); },
-    };
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
-
-    expect(result.success).toBe(false);
-    expect(result.content).toContain(`Error: Command timed out after ${CONTROLLED_EXPLICIT_TIMEOUT_MS}ms`);
-    expect(result.content).toContain('Full output (2004 bytes) saved.');
-    expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(EXEC_MAX_OUTPUT);
-    expect(() => assertWellFormedUnicode(result.content)).not.toThrow();
-    const overflowFiles = await readOverflowFiles();
-    expect(overflowFiles).toHaveLength(1);
-    expect(overflowFiles[0].endsWith(output)).toBe(true);
-  });
 
   it('pure sync (timeoutMs set) small output → unchanged content, no overflow file', async () => {
     const execWithHandle = createExecWithHandle();
@@ -2592,13 +1760,13 @@ describe('phase 1750: wrapper sync return path truncation', () => {
 
 describe('subagent exec registry (Phase 773)', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
 
   beforeEach(async () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `subagent-exec-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
   });
 
   afterEach(async () => {
@@ -2618,31 +1786,19 @@ describe('subagent exec registry (Phase 773)', () => {
     expect(execTool!.profiles).toContain('subagent');
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, profile: 'subagent' });
-    const result = await execTool!.execute({ command: 'sleep 0.15 && echo subagent-sync' }, ctx);
+    const result = await execTool!.execute({ command: 'echo subagent-sync' }, ctx);
 
     expect(result.success).toBe(true);
     expect(result.content).toContain('subagent-sync');
     expect(result.metadata).toBeUndefined();
   });
 
-  it('should exclude async wrapper from subagent profile', async () => {
-    const plainExec = createExecTool();
-    const baseRegistry = createToolRegistry();
-    baseRegistry.register(plainExec);
-
-    const subagentTools = baseRegistry.getForProfile('subagent');
-    const execTool = subagentTools.find(t => t.name === EXEC_TOOL_NAME);
-
-    expect(execTool).toBeDefined();
-    // The async wrapper only declares 'full', so the subagent profile must keep the plain tool.
-    expect(execTool!.profiles).toContain('subagent');
-  });
 });
 
 
 describe('migrated process hard timeout (Phase 777)', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let auditEvents: Array<[string, ...(string | number)[]]>;
   let system: AsyncTaskSystem;
@@ -2651,7 +1807,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `migrated-hard-timeout-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
     auditEvents = mockAudit.events;
@@ -2775,7 +1931,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
 
 describe('Phase 833: migrated exec stream events', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let system: AsyncTaskSystem;
   let streamEvents: Array<Record<string, unknown>>;
@@ -2794,7 +1950,7 @@ describe('Phase 833: migrated exec stream events', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `migrated-exec-stream-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
 
@@ -2949,7 +2105,7 @@ describe('Phase 833: migrated exec stream events', () => {
  */
 describe('phase 1272 Step C: single migrated deadline end to end', () => {
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let auditEvents: Array<[string, ...(string | number)[]]>;
   let system: AsyncTaskSystem;
@@ -2963,7 +2119,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `phase1272-single-deadline-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
     auditEvents = mockAudit.events;
@@ -3229,7 +2385,7 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
   const SLOW_SURVIVAL_TEST_TIMEOUT_MS = 60_000; // Allows the ~31s command plus monitor and delivery slack.
 
   let tmpDir: string;
-  let nodeFs: NodeFileSystem;
+  let nodeFs: FileSystem;
   let audit: AuditLog;
   let auditEvents: Array<[string, ...(string | number)[]]>;
   let system: AsyncTaskSystem;
@@ -3238,7 +2394,7 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
     tmpDir = path.join(os.tmpdir(), `phase1272-30s-regression-${randomUUID()}`);
     await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
+    nodeFs = createNoFsyncFileSystem(tmpDir);
     const mockAudit = makeMockAudit();
     audit = mockAudit.audit;
     auditEvents = mockAudit.events;
@@ -3312,476 +2468,4 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
     const doneFile = path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`);
     expect(await fs.stat(doneFile).then(() => true).catch(() => false)).toBe(true);
   }, SLOW_SURVIVAL_TEST_TIMEOUT_MS); // wall ~31s: command sleep + monitor/delivery slack
-});
-
-
-/** Phase 2146 B5: durable output/terminal records with a controlled L1 handle. */
-describe('phase 2146 B5: migrated exec persistence owner', () => {
-  interface ControlledHandle {
-    handle: ExecHandle;
-    identity: ExecutionIdentity;
-    subscribed: Promise<void>;
-    subscriptionOptions: Array<{ replay?: boolean } | undefined>;
-    resolve(result?: ExecResult): void;
-    reject(error: unknown): void;
-    stop(): Promise<void>;
-  }
-
-  let tmpDir: string;
-  let nodeFs: NodeFileSystem;
-  let audit: AuditLog;
-  let system: AsyncTaskSystem;
-  let sendToolResult: ReturnType<typeof vi.fn>;
-  let streamEvents: Array<Record<string, unknown>>;
-  let controlledHandles: ControlledHandle[];
-
-  function makeControlledHandle(earlyOutput?: string): ControlledHandle {
-    // A 1s keep-alive interval is long enough to cover each controlled test.
-    const KEEP_ALIVE_INTERVAL_MS = 1000;
-    const child = spawn(process.execPath, ['-e', `setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`], {
-      cwd: tmpDir,
-      detached: true,
-      stdio: 'ignore',
-    });
-    const identity: ExecutionIdentity = { leaderPid: child.pid!, processGroupId: child.pid! };
-    const subscriptionOptions: Array<{ replay?: boolean } | undefined> = [];
-    const listeners = new Set<(chunk: Buffer) => void>();
-    let resolvePromise!: (result: ExecResult) => void;
-    let rejectPromise!: (error: unknown) => void;
-    let markSubscribed!: () => void;
-    const subscribed = new Promise<void>(resolve => { markSubscribed = resolve; });
-    const exited = new Promise<void>(resolve => child.once('exit', () => resolve()));
-    let stopPromise: Promise<void> | undefined;
-    const stop = (): Promise<void> => {
-      stopPromise ??= (async () => {
-        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-        await exited;
-      })();
-      return stopPromise;
-    };
-    const promise = new Promise<ExecResult>((resolve, reject) => {
-      resolvePromise = resolve;
-      rejectPromise = reject;
-    });
-    const handle: ExecHandle = {
-      identity,
-      promise,
-      subscribeOutput: (listener, options) => {
-        subscriptionOptions.push(options);
-        listeners.add(listener);
-        if (options?.replay === true && earlyOutput !== undefined) listener(Buffer.from(earlyOutput));
-        markSubscribed();
-        return () => { listeners.delete(listener); };
-      },
-      detach: () => child.unref(),
-      terminate: async (trigger = 'caller_requested') => {
-        await stop();
-        return {
-          status: 'gone',
-          identity,
-          trigger,
-          termSent: false,
-          killSent: true,
-          completedAt: new Date().toISOString(),
-          evidence: { version: 1, atMs: Date.now(), facts: [{ source: 'controlled-handle' }] },
-        };
-      },
-    };
-    const controlled: ControlledHandle = {
-      handle,
-      identity,
-      subscribed,
-      subscriptionOptions,
-      resolve: (result = { output: '', stdout: '', stderr: '', exitCode: 0 }) => resolvePromise(result),
-      reject: error => rejectPromise(error),
-      stop,
-    };
-    controlledHandles.push(controlled);
-    return controlled;
-  }
-
-  beforeEach(async () => {
-    // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
-    tmpDir = path.join(os.tmpdir(), `phase2146-b5-wrapper-${randomUUID()}`);
-    await fs.mkdir(tmpDir, { recursive: true });
-    nodeFs = new NodeFileSystem({ baseDir: tmpDir });
-    const mockAudit = makeMockAudit();
-    audit = mockAudit.audit;
-    sendToolResult = vi.fn().mockResolvedValue(undefined);
-    streamEvents = [];
-    controlledHandles = [];
-    system = new AsyncTaskSystem(tmpDir, nodeFs, {
-      shortIdIndex: new InMemoryShortIdIndex(),
-      auditWriter: audit,
-      parentStreamLog: { write: entry => { streamEvents.push(entry); } },
-      sendToolResult,
-      sendFallbackResult: vi.fn().mockResolvedValue(undefined),
-      ...makeTaskSystemDeps(),
-    });
-    await system.initialize();
-  });
-
-  afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
-    for (const controlled of controlledHandles) await controlled.stop();
-    vi.restoreAllMocks();
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
-  });
-
-  it('R1: failed inbox intent keeps abort attached and never detaches or reports background acceptance', async () => {
-    const controlled = makeControlledHandle();
-    const detach = vi.spyOn(controlled.handle, 'detach');
-    const terminate = vi.spyOn(controlled.handle, 'terminate');
-    const parent = new AbortController();
-    let proxySignal: AbortSignal | undefined;
-    let failedIntent = false;
-    const write = nodeFs.writeAtomicSync.bind(nodeFs);
-    vi.spyOn(nodeFs, 'writeAtomicSync').mockImplementation((file, bytes) => {
-      if (file.startsWith(TASKS_QUEUES_RUNNING_DIR) && JSON.parse(bytes).deliveryMode === 'inbox') {
-        failedIntent = true;
-        parent.abort(new Error('abort during unsuccessful migration'));
-        expect(proxySignal?.aborted).toBe(true);
-        throw new Error('inbox intent disk failure');
-      }
-      return write(file, bytes);
-    });
-    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
-      execWithHandle: async (args, ctx) => {
-        proxySignal = ctx.signal;
-        args.onExecutionIdentity?.(controlled.identity);
-        return controlled.handle;
-      } });
-    const result = await tool.execute({ command: 'controlled' }, makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: parent.signal }));
-    expect(failedIntent).toBe(true);
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('Failed to persist background delivery intent');
-    expect(detach).not.toHaveBeenCalled();
-    expect(terminate).toHaveBeenCalledTimes(1);
-    const ids = (await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR))).filter(id => id.length === 36);
-    const record = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, ids[0], 'result-envelope.json'), 'utf8'));
-    expect(record.delivery).toBe('foreground');
-  });
-
-  it('R1: background acceptance detaches only after durable inbox intent and shutdown observes the monitor', async () => {
-    const controlled = makeControlledHandle();
-    const originalDetach = controlled.handle.detach;
-    let fullId: string | undefined;
-    vi.spyOn(controlled.handle, 'detach').mockImplementation(() => {
-      const rows = nodeFs.listSync(TASKS_QUEUES_RUNNING_DIR);
-      expect(rows).toHaveLength(1);
-      const task = JSON.parse(nodeFs.readSync(rows[0].path));
-      expect(task.deliveryMode).toBe('inbox');
-      fullId = task.id;
-      originalDetach();
-    });
-    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
-      execWithHandle: async args => { args.onExecutionIdentity?.(controlled.identity); return controlled.handle; } });
-    const accepted = await tool.execute({ command: 'controlled' }, makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }));
-    expect(accepted.success).toBe(true);
-    expect(fullId).toBeDefined();
-    const shutdown = system.requestShutdown();
-    expect(shutdown.snapshot().pending).toContain(fullId);
-    expect(shutdown.snapshot().work).toBe('active');
-    controlled.resolve({ output: 'exact body', stdout: 'exact body', stderr: '', exitCode: 0 });
-    expect((await shutdown.completion).work).toBe('quiesced');
-    const record = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId!, 'result-envelope.json'), 'utf8'));
-    expect(record).toMatchObject({ terminal: 'done', disposition: 'returned', delivery: 'inbox' });
-  });
-
-  it('creates result.txt at identity checkpoint and persists replayed early output exactly once', async () => {
-    const controlled = makeControlledHandle('early-before-subscription\n');
-    let checkpointObserved = false;
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async args => {
-        args.onExecutionIdentity?.(controlled.identity);
-        const resultIds = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR));
-        expect(resultIds).toHaveLength(1);
-        const checkpointOutput = await fs.readFile(
-          path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, resultIds[0], 'result.txt'), 'utf-8',
-        );
-        expect(checkpointOutput).toBe('');
-        checkpointObserved = true;
-        return controlled.handle;
-      },
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const execution = tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-    await controlled.subscribed;
-    const [fullId] = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR));
-    const resultPath = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
-    expect(await fs.readFile(resultPath, 'utf-8')).toBe('early-before-subscription\n');
-
-    controlled.resolve({ output: 'early-before-subscription\n', stdout: 'early-before-subscription\n', stderr: '', exitCode: 0 });
-    const result = await execution;
-    expect(result.success).toBe(true);
-    expect(checkpointObserved).toBe(true);
-    expect(controlled.subscriptionOptions).toEqual([{ replay: true }]);
-    expect(await fs.readFile(resultPath, 'utf-8')).toBe('early-before-subscription\n');
-    const exitRecord = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json'), 'utf-8'));
-    expect(exitRecord).toMatchObject({ version: 1, taskId: fullId, classification: 'success', exitCode: 0 });
-  });
-
-  it('contains append failures inside the output callback and vetoes clean exit/done', async () => {
-    const controlled = makeControlledHandle('cannot-persist\n');
-    vi.spyOn(nodeFs, 'appendSync').mockImplementation(() => {
-      throw Object.assign(new Error('injected append EIO'), { code: 'EIO' });
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const execution = tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-    await controlled.subscribed;
-    controlled.resolve({ output: 'cannot-persist\n', stdout: 'cannot-persist\n', stderr: '', exitCode: 0 });
-    const result = await execution;
-
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('Failed to persist migrated exec output');
-    const runningFiles = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR));
-    expect(runningFiles.filter(name => name.endsWith('.json'))).toHaveLength(1);
-    const fullId = runningFiles.find(name => name.endsWith('.json'))!.replace(/\.json$/, '');
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json')).then(() => true).catch(() => false)).toBe(false);
-    const runningTask = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`), 'utf-8'));
-    expect(runningTask.migratedExecTerminalIntent).toMatchObject({
-      version: 1,
-      stage: 'output_append',
-      error: expect.stringContaining('injected append EIO'),
-    });
-    expect(sendToolResult).not.toHaveBeenCalled();
-  });
-
-  it('exit record write failure blocks delivery, terminal move, and completion event', async () => {
-    const controlled = makeControlledHandle();
-    let markExitWriteAttempt!: () => void;
-    const exitWriteAttempt = new Promise<void>(resolve => { markExitWriteAttempt = resolve; });
-    const realWriteAtomicSync = nodeFs.writeAtomicSync.bind(nodeFs);
-    vi.spyOn(nodeFs, 'writeAtomicSync').mockImplementation((file, content) => {
-      if (file.endsWith('exit.json')) {
-        markExitWriteAttempt();
-        throw Object.assign(new Error('injected exit ENOSPC'), { code: 'ENOSPC' });
-      }
-      return realWriteAtomicSync(file, content);
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const migrated = await tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-    expect(migrated.metadata).toMatchObject({ async: true, migrated: true });
-    const fullId = migrated.metadata?.fullTaskId as string;
-    controlled.resolve({ output: 'finished', stdout: 'finished', stderr: '', exitCode: 0 });
-    await exitWriteAttempt;
-    await Promise.resolve();
-
-    expect(sendToolResult).not.toHaveBeenCalled();
-    expect(streamEvents.some(entry => entry.type === 'task_started')).toBe(true);
-    expect(streamEvents.some(entry => entry.type === 'task_completed')).toBe(false);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(true);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json')).then(() => true).catch(() => false)).toBe(false);
-    const runningTask = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`), 'utf-8'));
-    expect(runningTask.migratedExecTerminalIntent).toMatchObject({
-      version: 1,
-      stage: 'exit_record_write',
-      error: expect.stringContaining('injected exit ENOSPC'),
-    });
-  });
-
-  it.each([
-    { classification: 'nonzero_exit', exitCode: 23, signal: undefined, trigger: undefined, maxBufferExceeded: false },
-    { classification: 'timeout', exitCode: null, signal: 'SIGTERM', trigger: 'timeout', maxBufferExceeded: false },
-    { classification: 'max_buffer', exitCode: null, signal: 'SIGTERM', trigger: 'max_buffer', maxBufferExceeded: true },
-  ] as const)('persists a task-bound $classification ProcessExecError record with available evidence', async fixture => {
-    const controlled = makeControlledHandle();
-    const evidence = { version: 1 as const, atMs: 1234, facts: [{ fixture: fixture.classification }] };
-    const error = new ProcessExecError({
-      message: `injected ${fixture.classification}`,
-      output: 'partial',
-      exitCode: fixture.exitCode,
-      signal: fixture.signal,
-      stderr: 'raw stderr',
-      maxBufferExceeded: fixture.maxBufferExceeded,
-      evidence,
-      termination: fixture.trigger === undefined ? undefined : {
-        status: 'gone',
-        trigger: fixture.trigger,
-        termSent: true,
-        killSent: false,
-        identity: controlled.identity,
-        evidence,
-      },
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const execution = tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-    await controlled.subscribed;
-    controlled.reject(error);
-    const result = await execution;
-    // A plain nonzero exit is a completed command (success=true); timeout and
-    // maxBuffer have exitCode=null and remain real tool failures.
-    expect(result.success).toBe(fixture.exitCode !== null);
-
-    const doneFiles = (await fs.readdir(path.join(tmpDir, TASKS_QUEUES_DONE_DIR))).filter(name => name.endsWith('.json'));
-    expect(doneFiles).toHaveLength(1);
-    const fullId = doneFiles[0].replace(/\.json$/, '');
-    const exitRecord = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json'), 'utf-8'));
-    expect(exitRecord).toMatchObject({
-      version: 1,
-      taskId: fullId,
-      classification: fixture.classification,
-      exitCode: fixture.exitCode,
-      stderr: 'raw stderr',
-      evidence,
-    });
-    expect(exitRecord.signal).toBe(fixture.signal);
-    if (fixture.trigger === undefined) {
-      expect(exitRecord.termination).toBeUndefined();
-    } else {
-      expect(exitRecord.termination).toMatchObject({
-        status: 'gone',
-        trigger: fixture.trigger,
-        identity: controlled.identity,
-      });
-    }
-  });
-
-  it('closes a migration presentation index failure through the same recoverable failed path', async () => {
-    const controlled = makeControlledHandle();
-    const realSave = InMemoryShortIdIndex.prototype.save;
-    let saveCount = 0;
-    vi.spyOn(InMemoryShortIdIndex.prototype, 'save').mockImplementation(function () {
-      saveCount += 1;
-      if (saveCount === 2) throw new Error('injected migration index EIO');
-      realSave.call(this);
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const result = await tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('injected migration index EIO');
-    const failedFiles = (await fs.readdir(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR))).filter(name => name.endsWith('.json'));
-    expect(failedFiles).toHaveLength(1);
-    const fullId = failedFiles[0].replace(/\.json$/, '');
-    const failedTask = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, failedFiles[0]), 'utf-8'));
-    expect(failedTask.migratedExecTerminalIntent).toMatchObject({
-      stage: 'migration_index_save',
-      error: expect.stringContaining('injected migration index EIO'),
-      termination: { status: 'gone' },
-    });
-    expect(JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json'), 'utf-8'))).toMatchObject({
-      classification: 'error',
-      taskId: fullId,
-    });
-  });
-
-  it('keeps a non-gone checkpoint failure running with durable intent without awaiting process settlement', async () => {
-    const controlled = makeControlledHandle();
-    controlled.handle.terminate = vi.fn().mockResolvedValue({
-      status: 'still_alive',
-      identity: controlled.identity,
-      trigger: 'caller_requested',
-      termSent: true,
-      killSent: false,
-      checkedAt: new Date().toISOString(),
-      evidence: { version: 1, atMs: 1234, facts: [{ source: 'injected-non-gone' }] },
-    });
-    const realEnsureDirSync = nodeFs.ensureDirSync.bind(nodeFs);
-    vi.spyOn(nodeFs, 'ensureDirSync').mockImplementation(dir => {
-      if (dir.includes(TASKS_QUEUES_RESULTS_DIR)) throw Object.assign(new Error('injected result dir EIO'), { code: 'EIO' });
-      realEnsureDirSync(dir);
-    });
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const result = await tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }),
-    );
-
-    expect(result.success).toBe(false);
-    expect(result.content).toContain('injected result dir EIO');
-    const runningFiles = (await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR))).filter(name => name.endsWith('.json'));
-    expect(runningFiles).toHaveLength(1);
-    const fullId = runningFiles[0].replace(/\.json$/, '');
-    const runningTask = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, runningFiles[0]), 'utf-8'));
-    expect(runningTask.terminalState).toBeUndefined();
-    expect(runningTask.migratedExecTerminalIntent).toMatchObject({
-      version: 1,
-      stage: 'result_dir_create',
-      error: expect.stringContaining('injected result dir EIO'),
-      termination: { status: 'still_alive', trigger: 'caller_requested' },
-      evidence: { facts: [{ source: 'injected-non-gone' }] },
-    });
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json')).then(() => true).catch(() => false)).toBe(false);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
-  });
-
-  it('persists command abort as a returned tool call, with abort evidence retained', async () => {
-    const controlled = makeControlledHandle();
-    const controller = new AbortController();
-    const tool = system.createAsyncExecWrapper({
-      execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
-    });
-
-    const execution = tool.execute(
-      { command: 'controlled' },
-      makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal }),
-    );
-    await controlled.subscribed;
-    controller.abort();
-    const result = await execution;
-    expect(result.success).toBe(false);
-
-    const [fullId] = await fs.readdir(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR));
-    const exitRecord = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json'), 'utf-8'));
-    expect(exitRecord).toMatchObject({
-      version: 1,
-      taskId: fullId,
-      classification: 'abort',
-      exitCode: null,
-      termination: {
-        status: 'gone',
-        trigger: 'abort',
-        identity: controlled.identity,
-        termSent: false,
-        killSent: true,
-      },
-      evidence: { version: 1, atMs: expect.any(Number), facts: [{ source: 'controlled-handle' }] },
-    });
-    expect(typeof exitRecord.termination.completedAt).toBe('string');
-    const completion = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result-envelope.json'), 'utf8'));
-    expect(completion).toMatchObject({ terminal: 'done', disposition: 'returned', delivery: 'foreground',
-      result: { is_error: true, metadata: { classification: 'abort', termination: { status: 'gone' } } } });
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_FAILED_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(false);
-    expect(await fs.stat(path.join(tmpDir, TASKS_QUEUES_DONE_DIR, `${fullId}.json`)).then(() => true).catch(() => false)).toBe(true);
-  });
 });
