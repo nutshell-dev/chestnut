@@ -2,7 +2,7 @@
 
 `version-store-world.ts` 是 SkillSystem 对其依赖 VersionStore 的**受控假设**，只覆盖技能池实际调用的入口与只读/整根发布方法。它不是 VersionStore 自己的规则验证实现，也不支持旧协议的前缀 `publish`。
 
-信任来源是 `tests/integration/skill-system-version-store-contract.test.ts`：同一组场景对真实 VersionStore 与本替身各运行一次，并共用一份手写期望。该契约测试属于 `integration-io`，**日常 `test:fast` 不会运行它**；模块测试全绿并不能单独证明替身没有漂移，收尾必须运行契约测试。
+信任来源是 `tests/integration/skill-system-version-store-contract.test.ts`：同一组场景对真实 VersionStore 与本替身各运行一次，并共用一份手写期望。该契约测试属于 `fast`，**日常 `test:fast` 会自动运行它**，持续校验替身是否漂移。
 
 维护纪律：
 

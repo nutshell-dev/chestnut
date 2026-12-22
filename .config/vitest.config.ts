@@ -354,11 +354,12 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
   // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
   'tests/utils/external-global-setup.integration.test.ts',
-  // Phase 2284 Step G / Phase 2373 Step B+E: real Assembly/SubAgent/CommandTool plus isolated
-  // dist/cli.js subprocesses split into two balanced 2-worker suites; zero-subprocess V21-V24
-  // (subagent-inherited-access-sync-context.test.ts) intentionally runs in fast.
+  // Phase 2284 Step G / Phase 2373 Step B+E / Phase 2374 Step C+E: real Assembly/SubAgent/CommandTool
+  // plus isolated dist/cli.js subprocesses split into three balanced 2-worker suites; zero-subprocess
+  // V21-V24 (subagent-inherited-access-sync-context.test.ts) intentionally runs in fast.
   'tests/integration/subagent-inherited-access.test.ts',
   'tests/integration/subagent-inherited-access-alpha-matrix.test.ts',
+  'tests/integration/subagent-inherited-access-dual-root.test.ts',
   // Phase 2289 Step D: real async result delivery and disk recovery slices.
   'tests/integration/subagent-result-delivery.test.ts',
   // Phase 2296 Step L: production ATS completion/delivery in fresh Node processes.
@@ -398,8 +399,10 @@ const INTEGRATION_PROCESS_FILES = [
   // Phase 2116 Step C: real directory-import capture, live rejection and exit recovery
   'tests/cli/claw-import-process-reference.integration.test.ts',
   'tests/cli/config-repair-missing-credentials.integration.test.ts',
-  // Phase 2226 Step C: real repair CLI/session identity and terminal-state evidence.
+  // Phase 2226 Step C / Phase 2374 Step D+E: real repair CLI/session identity and terminal-state
+  // evidence split into two balanced 2-worker suites.
   'tests/cli/config-repair-session.integration.test.ts',
+  'tests/cli/config-repair-session-regressions.integration.test.ts',
   // Phase 2226 Step E: real precommit refusal/timeout chains through Commander.
   'tests/cli/config-repair-precommit.integration.test.ts',
   // Phase 2226 Step F: real save/notify/apply/publish reconciliation with Motion.
@@ -471,14 +474,10 @@ const INTEGRATION_IO_FILES = [
   'tests/foundation/file-watcher/**/*.test.ts',
   'tests/foundation/fs/exdev-fallback.test.ts',
   'tests/foundation/fs/node-fs-symlink*.test.ts',
-  // Phase 2337 Step D: contract tests binding the VersionStore double to the real VersionStore.
-  'tests/integration/skill-system-version-store-contract.test.ts',
-  // Phase 2340 Step B: real VersionStore skill pool wiring.
-  'tests/integration/skill-system-skill-pool.test.ts',
-  // Phase 2340 Step C: real VersionStore edit lifecycle.
-  'tests/integration/skill-system-skill-pool-edit.test.ts',
-  // Phase 2340 Step D: real create-only local and pinned installation.
-  'tests/integration/skill-system-installation-create.test.ts',
+  // Phase 2374 Step E: skill-system-version-store-contract and skill-system-installation-create
+  // have no watcher/socket/vi.mock/stdout capture and now run in fast (aligned with
+  // tests/foundation/version-store/suite/* and tests/integration/evolution-system-skill-pool*.test.ts);
+  // two dead legacy skill-system-skill-pool*.test.ts paths removed.
 ];
 
 /**
