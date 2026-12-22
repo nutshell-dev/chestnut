@@ -1,6 +1,6 @@
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { exec as realExec } from '../../../../src/foundation/process-exec/index.js';
 import type {
   PublishInput,
@@ -75,7 +75,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === 'refs/version/published');
 }
 
-describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe.concurrent('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('publishes the real tree with the old published parent and operation id', async () => {
     await withRepository('publication-success-', async f => {
       const base = f.published;
@@ -148,7 +148,6 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
         ? injection.execute(file, args, options)
         : REAL_EXEC(file, args, options);
       const storeB = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       const pendingB = storeB.publish(requestB);
       try {
@@ -243,7 +242,6 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
           : REAL_EXEC(file, args, options);
       };
       const storeB = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       const pendingB = storeB.publish(requestB);
       try {
@@ -286,7 +284,6 @@ describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
         return REAL_EXEC(file, args, options);
       };
       const busyStore = await f.reopen({ exec });
-      vi.restoreAllMocks();
       const lockPath = path.join(
         f.repositoryDir, '.git', 'refs', 'version', 'published.lock',
       );

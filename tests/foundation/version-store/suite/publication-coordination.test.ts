@@ -1,6 +1,6 @@
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   exec as realExec,
   ProcessExecError,
@@ -62,7 +62,7 @@ function operationUpdate(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref.startsWith(OPERATIONS));
 }
 
-describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe.concurrent('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('uses real old-value publication and terminal guards without a self-lock', async () => {
     await withRepository('coordination-old-value-', async f => {
       const base = f.published;
@@ -81,7 +81,6 @@ describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_
         return REAL_EXEC(file, args, options);
       };
       const publishing = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       const result = await publishing.publish(request);
       expect(result.kind).toBe('published');
@@ -153,7 +152,6 @@ describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_
           : REAL_EXEC(file, args, options);
       };
       const first = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       const pendingFirst = first.publish(request);
       try {
@@ -216,7 +214,6 @@ describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_
         return REAL_EXEC(file, args, options);
       };
       const locking = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       try {
         const busy = await locking.publish(request);
@@ -280,7 +277,6 @@ describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_
         return REAL_EXEC(file, args, options);
       };
       const failing = await f.reopen({ exec });
-      vi.restoreAllMocks();
       armed = true;
       const outcome = await failing.publish(request).catch((caught: unknown) => caught);
 

@@ -1,6 +1,6 @@
 import * as fsSync from 'node:fs';
 import * as path from 'node:path';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import * as processExec from '../../../../src/foundation/process-exec/index.js';
 import {
   VersionStoreError,
@@ -58,7 +58,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === PUBLISHED);
 }
 
-describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe.concurrent('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('publishes a root commit whose parent is expected and whose tree equals the candidate tree', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;
@@ -98,7 +98,6 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         (args, stdin) => isPublishedCas(args, stdin), { warning: '' }, barrier,
       );
       const losingStore = await f.reopen({ exec: injected.execute });
-      vi.restoreAllMocks();
       const pending = losingStore.publishRoot(input('root-loser-publish', loserCandidate, base));
       try {
         await barrier.waitUntilReached();
@@ -295,7 +294,6 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
         if (file === 'git' && isPublishedCas(args, stdin)) publishedCas++;
         return REAL_EXEC(file, args, options);
       } });
-      vi.restoreAllMocks();
 
       await expect(countingStore.publishRoot(request)).resolves.toEqual({ kind: 'published', version: base });
       expect(publishedCas).toBe(0);
@@ -334,7 +332,6 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const failure = makeSignalFailure('root-publish-cas');
       const injected = injectGitFault((args, stdin) => isPublishedCas(args, stdin), { cause: failure.cause });
       const failing = await f.reopen({ exec: injected.execute });
-      vi.restoreAllMocks();
 
       const error = await failing.publishRoot(request).catch((caught: unknown) => caught);
 
@@ -395,7 +392,6 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       const failure = makeSignalFailure('root-replay-cas');
       const injected = injectGitFault((args, stdin) => isPublishedCas(args, stdin), { cause: failure.cause });
       const failing = await f.reopen({ exec: injected.execute });
-      vi.restoreAllMocks();
       await expect(failing.publishRoot(request)).rejects.toBeInstanceOf(VersionStoreError);
       expect(injected.faultHit()).toBe(true);
       expect(await f.store.readPublished()).toBe(base);
@@ -408,7 +404,6 @@ describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, ()
       expect(attempt.commit).not.toBe(candidate);
 
       const recovering = await f.reopen();
-      vi.restoreAllMocks();
       await expect(recovering.publishRoot(request)).resolves.toEqual({ kind: 'published', version: attempt.commit });
       expect(await f.store.readPublished()).toBe(attempt.commit);
       const completed = await readOperationFact(f.repositoryDir, request.operationId);
