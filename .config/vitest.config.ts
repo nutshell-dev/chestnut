@@ -354,8 +354,11 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/core/memory/cancel-admission.integration.test.ts', // real SubAgent process-identity claim
   // Phase 2287 Step B: independent Node consumption of the complete cleanup snapshot.
   'tests/utils/external-global-setup.integration.test.ts',
-  // Phase 2284 Step G: real Assembly/SubAgent/CommandTool plus isolated dist/cli.js subprocesses.
+  // Phase 2284 Step G / Phase 2373 Step B+E: real Assembly/SubAgent/CommandTool plus isolated
+  // dist/cli.js subprocesses split into two balanced 2-worker suites; zero-subprocess V21-V24
+  // (subagent-inherited-access-sync-context.test.ts) intentionally runs in fast.
   'tests/integration/subagent-inherited-access.test.ts',
+  'tests/integration/subagent-inherited-access-alpha-matrix.test.ts',
   // Phase 2289 Step D: real async result delivery and disk recovery slices.
   'tests/integration/subagent-result-delivery.test.ts',
   // Phase 2296 Step L: production ATS completion/delivery in fresh Node processes.
@@ -377,6 +380,7 @@ const INTEGRATION_PROCESS_FILES = [
   'tests/foundation/process/**/*.test.ts',
   // Phase 2350 Step C: pure fake spawn suites moved to VI_MOCK_FILES; dead ready-spawn pattern removed.
   'tests/cli/already-running-sentinel.test.ts',
+  // Phase 2373 Step D: zero-subprocess migrated-exec-unit.test.ts intentionally runs in fast.
   'tests/core/async-task-system/migrated-exec.test.ts',
   // Phase 2136 Step B: real ContractSystem host-script success/failure/unsupported
   'tests/core/contract/verification-execution-host-script.integration.test.ts',
