@@ -395,14 +395,13 @@ async function operationalEvidence(
   if (!head.ok || head.stdout !== PUBLISHED_REF) evidence.push('HEAD-not-bound-to-published');
   const published = await observationGit(
     execute, options.repositoryDir, ...gitArgs, policy,
-    ['rev-parse', '--verify', '--quiet', PUBLISHED_REF],
+    ['rev-parse', '--verify', '--quiet', `${PUBLISHED_REF}^{commit}`],
   );
   if (!published.ok && (published.exitCode !== 1 ||
     (published.stdout ?? '') !== '' || (published.stderr ?? '') !== '')) {
     throw observationFailed('failed to resolve the published ref', published.cause, gitFailureEvidence(published));
   }
-  if (!published.ok || !SHA1_RE.test(published.stdout) ||
-    !(await objectType(options, execute, policy, probe, published.stdout, 'commit'))) {
+  if (!published.ok || !SHA1_RE.test(published.stdout)) {
     evidence.push('published-ref-not-a-valid-commit');
   }
   if (storageFormat === 1) {
@@ -1127,13 +1126,17 @@ class GitRepositoryLifecycle {
         backendVerified = false;
       }
     }
-    return this.finishWorkspaceLocatorUpgrade(descriptor, realGitDir, { backendVerified });
+    const emptyNewCreate = intent === 'create' && createPublished && backendVerified;
+    return this.finishWorkspaceLocatorUpgrade(descriptor, realGitDir, {
+      backendVerified,
+      skipEmptyLocatorScan: emptyNewCreate,
+    });
   }
 
   private async finishWorkspaceLocatorUpgrade(
     descriptor: RepositoryDescriptor,
     realGitDir: string,
-    opts: { backendVerified?: boolean } = {},
+    opts: { backendVerified?: boolean; skipEmptyLocatorScan?: boolean } = {},
   ): Promise<string> {
     if (opts.backendVerified !== true) {
       const backend = await probeGit(this.options, this.execute, this.ownedPolicy());
@@ -1143,9 +1146,11 @@ class GitRepositoryLifecycle {
     }
     await this.writeDescriptor({ ...descriptor, state: 'initializing', storageFormat: 2 });
     await this.confirmDescriptor();
-    const journal = new GitOperationJournal({ repositoryDir: this.options.repositoryDir, realGitDir,
-      fs: this.options.fs, audit: this.options.audit, execute: this.execute });
-    await journal.establishWorkspaceLocators();
+    if (opts.skipEmptyLocatorScan !== true) {
+      const journal = new GitOperationJournal({ repositoryDir: this.options.repositoryDir, realGitDir,
+        fs: this.options.fs, audit: this.options.audit, execute: this.execute });
+      await journal.establishWorkspaceLocators();
+    }
     await this.writeDescriptor({ ...descriptor, state: 'ready', storageFormat: 3 });
     await this.confirmDescriptor();
     return realGitDir;
