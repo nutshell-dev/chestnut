@@ -21,6 +21,7 @@ import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { exec as realExec } from '../../src/foundation/process-exec/index.js';
 import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
 import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 const SKILL_MD = (name: string, desc: string, body: string) =>
   `---\nname: ${name}\ndescription: ${desc}\n---\n${body}`;
@@ -28,9 +29,12 @@ const SKILL_MD = (name: string, desc: string, body: string) =>
 describe('dispatch-skill list（phase 1929 Step C）', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
+  const buffered = createBufferedCliOutput();
+  const deps = {
+    fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir),
+    output: buffered.output,
+  };
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
 
   beforeEach(async () => {
@@ -38,11 +42,10 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
     interceptVersionStoreExecUnderRoot(tmpDir, wrapNoFsyncGitExec(realExec));
     savedRoot = process.env.CHESTNUT_ROOT;
     process.env.CHESTNUT_ROOT = tmpDir;
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    buffered.clear();
   });
 
   afterEach(async () => {
-    stdoutSpy.mockRestore();
     vi.restoreAllMocks();
     if (savedRoot === undefined) delete process.env.CHESTNUT_ROOT;
     else process.env.CHESTNUT_ROOT = savedRoot;
@@ -50,7 +53,7 @@ describe('dispatch-skill list（phase 1929 Step C）', () => {
   });
 
   function stdout(): string {
-    return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
+    return buffered.stdoutText();
   }
 
   /** 经技能池创建入口真发布一个技能（source 为真实目录，非 fake 字符串）。 */

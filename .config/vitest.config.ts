@@ -512,15 +512,16 @@ const PROCESS_OUTPUT_FILES = [
   // 'tests/cli/commands/claw-ls.test.ts',  // phase 2377 Step E
   // 'tests/cli/commands/claw-read.test.ts',  // phase 2377 Step E
   'tests/cli/contract-cancel.test.ts',
-  'tests/cli/dispatch-skill-list.test.ts',
-  'tests/cli/skill-edit.test.ts',
-  'tests/cli/skill-install-scope.test.ts',
-  'tests/cli/skill-list.test.ts',
+  // phase 2377 Step F: CliOutput injection — moved to fast.
+  // 'tests/cli/dispatch-skill-list.test.ts',
+  // 'tests/cli/skill-edit.test.ts',
+  // 'tests/cli/skill-install-scope.test.ts',
+  // 'tests/cli/skill-list.test.ts',
   'tests/core/agent-executor/step-event-sink.test.ts',
   'tests/core/contract/cancellation-delivery.test.ts',
   'tests/core/contract/verification-invariants.test.ts',
   'tests/core/evolution-system/legacy-read-failure.test.ts',
-  'tests/core/evolution-system/retro-skill-edit-flow.test.ts',
+  // 'tests/core/evolution-system/retro-skill-edit-flow.test.ts',  // phase 2377 Step F
   'tests/core/step-executor/llm-stream-collector-invariants.test.ts',
   'tests/core/subagent/agent-degraded-evidence.test.ts',
   'tests/core/subagent/lifecycle-sink-equivalence.test.ts',

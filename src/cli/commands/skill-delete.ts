@@ -6,10 +6,11 @@ import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
 import { createDispatchVersions, toCliError } from './skill.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 /** Delete one dispatch skill and all of its repository-local edit state. */
 export async function dispatchSkillDeleteCommand(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: { fsFactory(baseDir: string): FileSystem; readonly output?: CliOutput },
   name: string,
   extraDeps?: { audit?: AuditLog; createSkillVersions?: typeof createSkillVersions },
 ): Promise<void> {
@@ -28,5 +29,5 @@ export async function dispatchSkillDeleteCommand(
     }
     throw toCliError(error);
   }
-  process.stdout.write(`Deleted dispatch skill "${name}" (its repository, edit workspaces and history are removed)\n`);
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`Deleted dispatch skill "${name}" (its repository, edit workspaces and history are removed)\n`);
 }

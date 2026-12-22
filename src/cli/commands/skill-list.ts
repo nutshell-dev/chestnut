@@ -22,10 +22,12 @@ import { noopAuditLog } from '../../foundation/audit/index.js';
 import type { RootConfigReader } from '../../assembly/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 export interface SkillListDeps {
   fsFactory(baseDir: string): FileSystem;
   rootConfig: Pick<RootConfigReader, 'loadGlobal' | 'loadClaw'>;
+  readonly output?: CliOutput;
 }
 
 export async function skillListCommand(
@@ -43,5 +45,5 @@ export async function skillListCommand(
   }
   const baseDir = isMotion ? getNamedSubrootDir(MOTION_CLAW_ID) : getClawDir(target);
   const registry = await createSkillSystem(deps.fsFactory(baseDir), SKILLS_DIR_DEFAULT, noopAuditLog);
-  process.stdout.write(registry.formatForContext());
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(registry.formatForContext());
 }

@@ -36,6 +36,7 @@ import type { AuditLog } from '../../foundation/audit/index.js';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { CliError } from '../errors.js';
 import { createDispatchVersions, toCliError } from './skill.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 /** submit 冲突退出码（明确非零、与通用失败 1 区分；输出含结构化 kind=conflict） */
 export const EXIT_EDIT_CONFLICT = 3;
@@ -46,6 +47,7 @@ export const EXIT_EDIT_BASIS_REQUIRED = 5;
 
 export interface SkillEditCommandDeps {
   fsFactory(baseDir: string): FileSystem;
+  readonly output?: CliOutput;
 }
 
 export interface SkillEditExtraDeps {
@@ -134,7 +136,7 @@ export async function skillEditBeginCommand(
   } catch (e) {
     throw toCliError(e);
   }
-  process.stdout.write([
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write([
     `Edit began: ${handle.editId}`,
     `Skill: ${handle.skillName}`,
     `Workspace: ${handle.path}`,
@@ -173,7 +175,7 @@ export async function skillEditSubmitCommand(
     throw toCliError(e);
   }
   if (result.kind === 'published') {
-    process.stdout.write(`Edit ${editId} published: ${result.version}\n`);
+    (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`Edit ${editId} published: ${result.version}\n`);
     return;
   }
   if (result.kind === 'conflict') {
@@ -224,7 +226,7 @@ export async function skillEditStatusCommand(
     }
     throw toCliError(e);
   }
-  process.stdout.write(`${formatEditInfo(info).join('\n')}\n`);
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`${formatEditInfo(info).join('\n')}\n`);
 }
 
 function parseEditBasis(note: string): EditBasis | null {
@@ -288,10 +290,10 @@ export async function skillHistoryCommand(
     throw toCliError(e);
   }
   if (entries.length === 0) {
-    process.stdout.write(`No history for dispatch skill "${name}".\n`);
+    (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`No history for dispatch skill "${name}".\n`);
     return;
   }
   const blocks = entries.map((entry) => formatHistoryEntry(entry).join('\n'));
   // Phase 1929 Step B：标题标明 dispatch 池作用域（与自有 skill 命名空间分界）
-  process.stdout.write(`History for dispatch skill "${name}" (newest first):\n\n${blocks.join('\n\n')}\n`);
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`History for dispatch skill "${name}" (newest first):\n\n${blocks.join('\n\n')}\n`);
 }

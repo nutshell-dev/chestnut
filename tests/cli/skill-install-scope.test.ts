@@ -14,6 +14,7 @@ import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 import { exec as realExec } from '../../src/foundation/process-exec/index.js';
 import { interceptVersionStoreExecUnderRoot } from '../helpers/version-store-exec.js';
 import { wrapNoFsyncGitExec } from '../utils/no-fsync-git-exec.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 const INSTALL_SCOPE_RUNNER_TIMEOUT_MS = 120_000;
 const skillMd = (name: string, desc: string, body: string): string =>
@@ -23,8 +24,8 @@ describe('skill install create-only CLI scope', () => {
   let tmpDir: string;
   let savedRoot: string | undefined;
   let logSpy: ReturnType<typeof vi.spyOn>;
-  let stdoutSpy: ReturnType<typeof vi.spyOn>;
 
+  const buffered = createBufferedCliOutput();
   const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
   const motionSkills = () => path.join(tmpDir, '.chestnut', 'motion', 'skills');
   const motionSkillDir = () => path.join(motionSkills(), 'myskill');
@@ -45,7 +46,7 @@ describe('skill install create-only CLI scope', () => {
     process.env.CHESTNUT_ROOT = tmpDir;
     logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});
-    stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+    buffered.clear();
   });
 
   afterEach(async () => {
@@ -69,10 +70,10 @@ describe('skill install create-only CLI scope', () => {
     expect(fs.existsSync(path.join(tmpDir, '.chestnut', 'claws', 'motion'))).toBe(false);
     expect(fs.existsSync(workspaceSkillDir())).toBe(false);
     await skillListCommand(
-      { fsFactory: deps.fsFactory, rootConfig: { loadGlobal: () => ({} as never), loadClaw: () => undefined } },
+      { fsFactory: deps.fsFactory, output: buffered.output, rootConfig: { loadGlobal: () => ({} as never), loadClaw: () => undefined } },
       {},
     );
-    expect(stdoutSpy.mock.calls.map(call => String(call[0])).join('')).toContain('myskill: local origin');
+    expect(buffered.stdoutText()).toContain('myskill: local origin');
     const logs = logSpy.mock.calls.flat().join('\n');
     expect(logs).toContain('.chestnut/motion/skills/myskill');
     expect(logs).toContain('dispatch pool');

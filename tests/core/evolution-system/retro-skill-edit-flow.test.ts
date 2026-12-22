@@ -49,6 +49,8 @@ import { describeAgentExecutionAccess } from '../../../src/assembly/index.js';
 import { exec as realExec } from '../../../src/foundation/process-exec/index.js';
 import { interceptVersionStoreExecUnderRoot } from '../../helpers/version-store-exec.js';
 import { wrapNoFsyncGitExec } from '../../utils/no-fsync-git-exec.js';
+import { createBufferedCliOutput } from '../../helpers/cli-output.js';
+import type { CliOutput } from '../../../src/cli/output.js';
 
 const SKILL_MD = (name: string, body: string) => `---\nname: ${name}\ndescription: ${name} desc\n---\n${body}`;
 const CONTRACT_ID = 'c-retro-1';
@@ -67,7 +69,10 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   let savedCallerEnv: string | undefined;
   let savedInvocationEnv: string | undefined;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir) };
+  const deps = {
+    fsFactory: (baseDir: string): FileSystem => createNoFsyncFileSystem(baseDir),
+    output: undefined as CliOutput | undefined,
+  };
   const motionDir = () => path.join(tmpDir, '.chestnut', 'motion');
   const dispatchDir = () => path.join(tmpDir, '.chestnut', 'motion', 'clawspace', 'dispatch-skills');
 
@@ -138,10 +143,13 @@ describe('复盘分支编辑工作流（phase 1919 Step E）', () => {
   }
 
   function captureStdout(): { lines: string[]; restore: () => void; text: () => string } {
-    const lines: string[] = [];
-    const orig = process.stdout.write.bind(process.stdout);
-    process.stdout.write = ((s: string) => { lines.push(String(s)); return true; }) as typeof process.stdout.write;
-    return { lines, restore: () => { process.stdout.write = orig; }, text: () => lines.join('') };
+    const buffered = createBufferedCliOutput();
+    deps.output = buffered.output;
+    return {
+      lines: buffered.stdoutChunks,
+      restore: () => undefined,
+      text: buffered.stdoutText,
+    };
   }
 
   /** 持久化一个 retro 任务（identity + correlation 来自真实 payload builder） */

@@ -16,20 +16,20 @@ import * as path from 'path';
 import { skillListCommand } from '../../src/cli/commands/skill-list.js';
 import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
 
 let testDir: string;
 let originalRoot: string | undefined;
-let stdoutSpy: ReturnType<typeof vi.spyOn>;
+const buffered = createBufferedCliOutput();
 
 beforeEach(async () => {
   testDir = await createTrackedTempDir('skill-list-');
   originalRoot = process.env.CHESTNUT_ROOT;
   process.env.CHESTNUT_ROOT = testDir;
-  stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  buffered.clear();
 });
 
 afterEach(async () => {
-  stdoutSpy.mockRestore();
   vi.restoreAllMocks();
   if (originalRoot === undefined) delete process.env.CHESTNUT_ROOT;
   else process.env.CHESTNUT_ROOT = originalRoot;
@@ -41,6 +41,7 @@ const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 function makeDeps(loadClaw?: (configPath: string) => object | undefined) {
   return {
     fsFactory,
+    output: buffered.output,
     rootConfig: {
       loadGlobal: () => ({} as never),
       loadClaw: loadClaw ?? ((configPath: string) => (
@@ -69,7 +70,7 @@ function clawSkills(id: string): string {
 }
 
 function stdout(): string {
-  return stdoutSpy.mock.calls.map((c) => String(c[0])).join('');
+  return buffered.stdoutText();
 }
 
 describe('skill list 只读查看（Phase 1917 Step B）', () => {
@@ -132,7 +133,7 @@ describe('skill list 只读查看（Phase 1917 Step B）', () => {
     await skillListCommand(makeDeps(), {});
     expect(stdout()).toBe('## Available Skills\n- alpha: first skill\n');
 
-    stdoutSpy.mockClear();
+    buffered.clear();
     writeSkill(motionSkills(), 'newly-committed', 'added later');
 
     await skillListCommand(makeDeps(), {});

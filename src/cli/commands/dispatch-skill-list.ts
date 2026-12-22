@@ -24,9 +24,11 @@ import { CliError } from '../errors.js';
 import { createDispatchVersions } from './skill.js';
 import { requireMotionAccess } from '../../core/claw-topology/index.js';
 import { getCapturedCliMotionAccess } from '../motion-cli-guard.js';
+import { DEFAULT_CLI_OUTPUT, type CliOutput } from '../output.js';
 
 export interface DispatchSkillListDeps {
   fsFactory(baseDir: string): FileSystem;
+  readonly output?: CliOutput;
 }
 
 export interface DispatchSkillListExtraDeps {
@@ -49,5 +51,5 @@ export async function dispatchSkillListCommand(
     }
     throw e;
   }
-  process.stdout.write(`Dispatch skill pool (published):\n${summary}`);
+  (deps.output ?? DEFAULT_CLI_OUTPUT).stdout.write(`Dispatch skill pool (published):\n${summary}`);
 }

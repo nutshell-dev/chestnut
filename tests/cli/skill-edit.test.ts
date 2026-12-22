@@ -34,6 +34,8 @@ import { newUuid } from '../../src/foundation/node-utils/index.js';
 import { makeMockSkillVersions } from '../helpers/skill-versions.js';
 import { readSkillEditWorkspace } from '../helpers/skill-edit-output.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
+import { createBufferedCliOutput } from '../helpers/cli-output.js';
+import type { CliOutput } from '../../src/cli/output.js';
 
 describe('技能编辑 Workspace 输出解析契约（phase 2254 Step C）', () => {
   it('LF：完整保留绝对路径中的空格、单引号、非 ASCII 与尾部空白', () => {
@@ -70,7 +72,10 @@ describe('dispatch-skill edit/delete CLI（phase 2340 Step E）', () => {
   let savedCallerEnv: string | undefined;
   let savedInvocationEnv: string | undefined;
 
-  const deps = { fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }) };
+  const deps = {
+    fsFactory: (baseDir: string): FileSystem => new NodeFileSystem({ baseDir }),
+    output: undefined as CliOutput | undefined,
+  };
   const motionDir = () => path.join(tmpDir, '.chestnut', 'motion');
 
   beforeEach(async () => {
@@ -124,13 +129,12 @@ describe('dispatch-skill edit/delete CLI（phase 2340 Step E）', () => {
   }
 
   function captureOutput(): { stdout: string[]; restore: () => void; text: () => string } {
-    const stdout: string[] = [];
-    const original = process.stdout.write.bind(process.stdout);
-    process.stdout.write = ((value: string) => { stdout.push(String(value)); return true; }) as typeof process.stdout.write;
+    const buffered = createBufferedCliOutput();
+    deps.output = buffered.output;
     return {
-      stdout,
-      restore: () => { process.stdout.write = original; },
-      text: () => stdout.join(''),
+      stdout: buffered.stdoutChunks,
+      restore: () => undefined,
+      text: buffered.stdoutText,
     };
   }
 
