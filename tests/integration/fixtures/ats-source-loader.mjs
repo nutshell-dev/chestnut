@@ -1,13 +1,14 @@
 /**
  * Test-only loader for running production TypeScript sources in a real Node
  * child process. It resolves the project's `.js` specifiers to sibling `.ts`
- * files and transforms them with Node's built-in `stripTypeScriptTypes`.
+ * files and transpiles them compatibly across Node 22/24/26+.
  * This file is a fixture, never part of the product build.
  */
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { registerHooks } from 'node:module';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { transpileLocalTypeScript } from './ats-source-transpiler.mjs';
 
 const root = fileURLToPath(new URL('../../../', import.meta.url));
 function local(url) {
@@ -32,10 +33,7 @@ registerHooks({
     }
     const fileName = fileURLToPath(url);
     try {
-      const source = stripTypeScriptTypes(readFileSync(fileName, 'utf8'), {
-        mode: 'transform',
-        sourceUrl: fileName,
-      });
+      const source = transpileLocalTypeScript(readFileSync(fileName, 'utf8'), fileName);
       return { format: 'module', source, shortCircuit: true };
     } catch (error) {
       throw new SyntaxError(`Failed to transform ${fileName}: ${error instanceof Error ? error.message : String(error)}`, {
