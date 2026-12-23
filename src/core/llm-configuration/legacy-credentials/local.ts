@@ -29,13 +29,15 @@ import type {
 } from './types.js';
 import { isCredentialRefName } from './types.js';
 import { CredentialsError } from './errors.js';
-import { getCredentialsFilePath, getProjectDotEnvPath } from './paths.js';
+import { getCredentialsFilePath, getProjectDotEnvPath, workspaceCredentialsPaths } from './paths.js';
 import { parseDotEnv } from './dotenv.js';
 
 export interface LocalCredentialsDeps {
   fsFactory: (baseDir: string) => FileSystem;
   /** 进程环境层（缺省 process.env；测试可注入隔离环境）。 */
   env?: NodeJS.ProcessEnv;
+  /** 显式 `.chestnut` 根目录（缺省按调时 `getChestnutRoot()` 动态解析）。 */
+  readonly chestnutRoot?: string;
 }
 
 /** 凭据文件顶层结构契约：{version: 1, refs: {NAME: value}}。 */
@@ -69,6 +71,16 @@ function present(value: string | undefined): value is string {
 
 export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsOwner {
   const env = deps.env ?? process.env;
+  const credentialsFilePath = (): string => (
+    deps.chestnutRoot !== undefined
+      ? workspaceCredentialsPaths(path.dirname(path.resolve(deps.chestnutRoot))).credentialsFile
+      : getCredentialsFilePath()
+  );
+  const projectDotEnvPath = (): string => (
+    deps.chestnutRoot !== undefined
+      ? workspaceCredentialsPaths(path.dirname(path.resolve(deps.chestnutRoot))).workspaceDotEnv
+      : getProjectDotEnvPath()
+  );
 
   /** 绝对路径 → 该目录 scoped FileSystem + basename（path guard 兼容）。 */
   function fsFor(absPath: string): { fs: FileSystem; basename: string } {
@@ -97,7 +109,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
    * 按「空值缺席」语义跳过。
    */
   function readRefs(): Record<string, string> {
-    const credentialsPath = getCredentialsFilePath();
+    const credentialsPath = credentialsFilePath();
     const { fs, basename } = fsFor(credentialsPath);
     if (!fs.existsSync(basename)) return {};
 
@@ -191,7 +203,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
     const fileValue = readRefs()[ref];
     if (present(fileValue)) return { value: fileValue, source: 'file' };
 
-    const projectValue = readDotEnvLayer(getProjectDotEnvPath())[ref];
+    const projectValue = readDotEnvLayer(projectDotEnvPath())[ref];
     if (present(projectValue)) return { value: projectValue, source: 'project-env' };
 
     return undefined;
@@ -199,7 +211,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
 
   /** 锁内重读 + 变换 + 原子发布 + 0600（目录确保 0700）。 */
   async function mutateRefsLocked(mutator: (refs: Record<string, string>) => void): Promise<void> {
-    const credentialsPath = getCredentialsFilePath();
+    const credentialsPath = credentialsFilePath();
     const { fs } = fsFor(credentialsPath);
     fs.ensureDirSync('.');
     if (process.platform !== 'win32') {
@@ -269,7 +281,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
         );
       }
       // 缺席 no-op：文件不存在或 ref 不在文件中
-      const credentialsPath = getCredentialsFilePath();
+      const credentialsPath = credentialsFilePath();
       const { fs, basename } = fsFor(credentialsPath);
       if (!fs.existsSync(basename)) return;
       if (!(ref in readRefs())) return;
@@ -290,7 +302,7 @@ export function createLocalCredentials(deps: LocalCredentialsDeps): CredentialsO
           `modifying the file value would have no effect (env wins). Unset the env var first.`,
         );
       }
-      const credentialsPath = getCredentialsFilePath();
+      const credentialsPath = credentialsFilePath();
       const { fs } = fsFor(credentialsPath);
       fs.ensureDirSync('.');
       if (process.platform !== 'win32') {

@@ -453,31 +453,35 @@ function parseRawDocument(value: unknown, configPath: string): LLMConfigDocument
   return document;
 }
 
-export function getLLMConfigurationPath(): string {
-  return path.join(getChestnutRoot(), 'llm', 'config.yaml');
+type LLMConfigurationStoreDeps = {
+  fsFactory(baseDir: string): FileSystem;
+  readonly chestnutRoot?: string;
+};
+
+export function getLLMConfigurationPath(chestnutRoot?: string): string {
+  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'config.yaml');
 }
 
-function getMigrationRecordPath(migrationId: string): string {
+function getMigrationRecordPath(migrationId: string, chestnutRoot?: string): string {
   // migrationId 只作为文件名；digest 派生的 id 与 newShortUuid 均不含路径分隔符。
   if (!/^[A-Za-z0-9_-]+$/.test(migrationId)) throw new Error('Invalid LLM migration id');
-  return path.join(getChestnutRoot(), 'llm', 'migration', `${migrationId}.yaml`);
+  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'migration', `${migrationId}.yaml`);
 }
 
 export function readLLMMigrationRecord(
-  deps: { fsFactory(baseDir: string): FileSystem },
+  deps: LLMConfigurationStoreDeps,
   migrationId: string,
 ): MigrationRecord | undefined {
-  const recordPath = getMigrationRecordPath(migrationId);
+  const recordPath = getMigrationRecordPath(migrationId, deps.chestnutRoot);
   if (!configExists(deps, recordPath)) return undefined;
   const raw = readYamlDocument(deps, recordPath);
   if (!isRecord(raw)) throw new Error(`Invalid LLM migration record: ${recordPath}`);
   return raw as unknown as MigrationRecord;
 }
 
-export function createLLMConfigurationDocumentStore(deps: {
-  fsFactory(baseDir: string): FileSystem;
-}): LLMConfigurationDocumentStore {
-  const configPath = getLLMConfigurationPath();
+export function createLLMConfigurationDocumentStore(deps: LLMConfigurationStoreDeps): LLMConfigurationDocumentStore {
+  const resolveRoot = (): string => deps.chestnutRoot ?? getChestnutRoot();
+  const configPath = getLLMConfigurationPath(deps.chestnutRoot);
 
   const read = (): LLMConfigDocument => {
     try {
@@ -500,7 +504,10 @@ export function createLLMConfigurationDocumentStore(deps: {
     const credentialSources: Record<string, CredentialSource> = {};
     const credentialFacts: Record<string, CredentialFact> = {};
     const credentialHits = new Map<string, ResolvedCredential | undefined>();
-    const credentials = createLocalCredentials({ fsFactory: deps.fsFactory });
+    const credentials = createLocalCredentials({
+      fsFactory: deps.fsFactory,
+      ...(deps.chestnutRoot !== undefined ? { chestnutRoot: deps.chestnutRoot } : {}),
+    });
     try {
       const resolved = loadYamlConfig<ResolvedLLMConfigDocument>(
         {
@@ -549,19 +556,19 @@ export function createLLMConfigurationDocumentStore(deps: {
   const readResolved = (): ResolvedLLMConfigDocument => readSnapshot().resolved;
 
   const writeMigrationRecord = (record: MigrationRecord): AtomicWriteResult =>
-    writeYamlConfig(deps, getMigrationRecordPath(record.migration_id), record);
+    writeYamlConfig(deps, getMigrationRecordPath(record.migration_id, deps.chestnutRoot), record);
 
   /** Confirm both the target filename and a newly created llm directory entry. */
   const confirmTargetDurability = (barrierId: string, targetDigest: string): AtomicWriteResult => {
     const targetBarrier = writeYamlConfig(
       deps,
-      path.join(getChestnutRoot(), 'llm', `.${barrierId}.target`),
+      path.join(resolveRoot(), 'llm', `.${barrierId}.target`),
       { migration_id: barrierId, target_digest: targetDigest },
     );
     const parentBarrier = targetBarrier.kind === 'durable'
       ? writeYamlConfig(
         deps,
-        path.join(getChestnutRoot(), `.${barrierId}.llm-dir`),
+        path.join(resolveRoot(), `.${barrierId}.llm-dir`),
         { migration_id: barrierId },
       )
       : targetBarrier;
@@ -572,7 +579,7 @@ export function createLLMConfigurationDocumentStore(deps: {
     metadata: z.infer<typeof documentMetadataSchema>,
     targetDigest: string,
   ): LLMConfigurationDocumentMigrationResult | undefined => {
-    const migrationDir = path.join(getChestnutRoot(), 'llm', 'migration');
+    const migrationDir = path.join(resolveRoot(), 'llm', 'migration');
     const migrationFs = deps.fsFactory(migrationDir);
     if (!migrationFs.existsSync('.')) return undefined;
     const matches: MigrationRecord[] = [];
@@ -1149,10 +1156,9 @@ export function createLLMConfigurationDocumentStore(deps: {
   };
 }
 
-export function createLLMConfiguration(deps: {
-  fsFactory(baseDir: string): FileSystem;
-}): LLMConfigurationAdmin {
-  // CHESTNUT_ROOT 与磁盘内容均在调时解析；factory 不捕获工作区或配置快照。
+export function createLLMConfiguration(deps: LLMConfigurationStoreDeps): LLMConfigurationAdmin {
+  // 未传 chestnutRoot 时 CHESTNUT_ROOT 与磁盘内容均在调时解析；factory 不捕获工作区或配置快照。
+  const resolveRoot = (): string => deps.chestnutRoot ?? getChestnutRoot();
   const store = () => createLLMConfigurationDocumentStore(deps);
   return {
     get store() { return store(); },
@@ -1166,7 +1172,7 @@ export function createLLMConfiguration(deps: {
           value: { id: String(document.resolved.revision), revision: document.resolved.revision },
           enumerable: false,
         },
-        workspaceRoot: { value: getChestnutRoot(), enumerable: false },
+        workspaceRoot: { value: resolveRoot(), enumerable: false },
         credentialSources: { value: document.credentialSources, enumerable: false },
         credentialFacts: { value: document.credentialFacts, enumerable: false },
       });
@@ -1177,7 +1183,7 @@ export function createLLMConfiguration(deps: {
       return {
         llm: documentConfig(document),
         revision: { id: String(document.revision), revision: document.revision },
-        workspaceRoot: getChestnutRoot(),
+        workspaceRoot: resolveRoot(),
       };
     },
     ensureEntryIds: () => store().ensureEntryIds(),
@@ -1187,7 +1193,7 @@ export function createLLMConfiguration(deps: {
         llm: document.resolved,
         raw: documentConfig(document.raw),
         revision: { id: String(document.resolved.revision), revision: document.resolved.revision },
-        workspaceRoot: getChestnutRoot(),
+        workspaceRoot: resolveRoot(),
         credentialSources: document.credentialSources,
         credentialFacts: document.credentialFacts,
       };

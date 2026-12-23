@@ -46,21 +46,22 @@ export interface LLMApplicationStore {
   record(input: RecordLLMApplicationInput): Promise<AtomicWriteResult>;
 }
 
-function applicationPath(clawId: string): string {
-  return path.join(getChestnutRoot(), 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
+function applicationPath(clawId: string, chestnutRoot?: string): string {
+  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'applications', `${sha256Hex(clawId)}.yaml`);
 }
 
 export function createLLMApplicationStore(deps: {
   fsFactory(baseDir: string): FileSystem;
+  readonly chestnutRoot?: string;
 }): LLMApplicationStore {
   return {
     read: (clawId) => {
-      const filePath = applicationPath(clawId);
+      const filePath = applicationPath(clawId, deps.chestnutRoot);
       if (!configExists(deps, filePath)) return undefined;
       return applicationSchema.parse(readYamlDocument(deps, filePath));
     },
     record: async (input) => {
-      const filePath = applicationPath(input.clawId);
+      const filePath = applicationPath(input.clawId, deps.chestnutRoot);
       return withYamlConfigLockAsync(deps, filePath, async () => {
         const previous = configExists(deps, filePath)
           ? applicationSchema.parse(readYamlDocument(deps, filePath))
@@ -119,21 +120,22 @@ export interface LLMNotificationStore {
   }): AtomicWriteResult;
 }
 
-function notificationPath(revision: string, target: string): string {
+function notificationPath(revision: string, target: string, chestnutRoot?: string): string {
   const id = sha256Hex(`${revision}\0${target}`);
-  return path.join(getChestnutRoot(), 'llm', 'notifications', `${id}.yaml`);
+  return path.join(chestnutRoot ?? getChestnutRoot(), 'llm', 'notifications', `${id}.yaml`);
 }
 
 export function createLLMNotificationStore(deps: {
   fsFactory(baseDir: string): FileSystem;
+  readonly chestnutRoot?: string;
 }): LLMNotificationStore {
   return {
     read: (revision, target) => {
-      const filePath = notificationPath(revision, target);
+      const filePath = notificationPath(revision, target, deps.chestnutRoot);
       if (!configExists(deps, filePath)) return undefined;
       return notificationSchema.parse(readYamlDocument(deps, filePath));
     },
-    record: (input) => writeYamlConfig(deps, notificationPath(input.revision, input.target), {
+    record: (input) => writeYamlConfig(deps, notificationPath(input.revision, input.target, deps.chestnutRoot), {
       schema_version: 1,
       revision: input.revision,
       target: input.target,
