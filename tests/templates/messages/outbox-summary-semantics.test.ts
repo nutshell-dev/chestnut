@@ -45,6 +45,7 @@ import { createMotionGuidanceRegistry } from '../../../src/assembly/guidance/reg
 import { clawOutboxSummaryGuidanceBinding } from '../../../src/assembly/guidance/bindings/claw-outbox-summary.js';
 import { registerCliGuidance } from '../../../src/cli-protocol/index.js';
 import { outboxSummaryHead, outboxSummaryClawLine, outboxSummaryScopeHint, outboxSummaryRepeatHint, outboxSummaryIncompleteWarning, outboxSummaryBody } from '../../../src/templates/messages/index.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 const SCOPE_LINE_1 = '预览仅展示各 claw 最后一条消息的首行片段，不代表全部未读内容。';
 const SCOPE_LINE_2 = '需要了解消息内容时，可使用下方读取命令。命令会读取并消费消息，消费后归档；--limit 是最多读取条数，不绑定本次扫描的消息集合。消息可能已被消费或有新消息到达，以实际读取结果为准。';
@@ -89,7 +90,6 @@ class TestRuntime extends Runtime {
 }
 
 /** Mock-only Runtime config: positive provider fixture; no real LLM call or retry wait. */
-const MOCK_PROVIDER_TIMEOUT_MS = 1;
 
 function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime {
   const formatterRegistry = createInboxMessageTypeRegistry();
@@ -106,7 +106,7 @@ function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime
     clawsDir: '/tmp/claws',
     idleTimeoutMs: 0,
     llmConfig: {
-      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: MOCK_PROVIDER_TIMEOUT_MS, apiFormat: 'anthropic' as const },
+      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS, apiFormat: 'anthropic' as const },
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待；本测试不发起 LLM 调用。
     },

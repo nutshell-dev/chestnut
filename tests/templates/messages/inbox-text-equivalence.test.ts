@@ -44,6 +44,7 @@ import type { CliGuidanceDocument } from '../../../src/cli-protocol/guidance.js'
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { prepareRandomDreamInputFixture } from '../../core/memory/random-dream-prepare-fixture.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE_PATH = path.join(HERE, '__fixtures__', 'inbox-text-golden.json');
@@ -51,9 +52,6 @@ const fixture = JSON.parse(fsNative.readFileSync(FIXTURE_PATH, 'utf8')) as {
   cases: Record<string, Case[]>;
 };
 const asserted = new Set<string>();
-/** Persisted-task round-trip fixture; the overflow test never waits on this budget. */
-const TASK_TIMEOUT_FIXTURE_MS = 60_000;
-
 /**
  * phase 1829: M03 从逐字节迁移等价移交新的语义验收（通知正文携带身份与已提交处置、
  * 上游系统反馈归位模板）。phase 1830: M06 同样移交新语义验收（审阅反馈正文自含身份/
@@ -687,7 +685,7 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
       const id = m11StableId(rawId);
       fsNative.writeFileSync(path.join(baseDir, 'tasks', 'queues', 'pending', `${id}.json`), JSON.stringify({
         id, kind: 'subagent', mode: 'standard', shortId: id.slice(0, 8), parentClawId: 'parent-claw',
-        parentClawDir: baseDir, createdAt: new Date().toISOString(), timeoutMs: TASK_TIMEOUT_FIXTURE_MS, intent: 'test',
+        parentClawDir: baseDir, createdAt: new Date().toISOString(), timeoutMs: SUBAGENT_TIMEOUT_MS, intent: 'test',
       }));
     };
     writePending('overflow-task');

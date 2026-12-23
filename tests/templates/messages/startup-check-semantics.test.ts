@@ -31,6 +31,7 @@ import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createMotionGuidanceRegistry, registerAllMotionGuidance } from '../../../src/assembly/guidance/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { makeAudit } from '../../helpers/audit.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 /** phase 1839 新语义完整正文（与模板契约同一字面；expected 为 literal，不经模板生成）。 */
 const NEW_BODY = [
@@ -61,7 +62,6 @@ class TestRuntime extends Runtime {
  * worker = 不装 guidance（guidanceCompose undefined → Runtime 跳过追加）。
  */
 /** Mock-only Runtime config: positive provider fixture; no real LLM call or retry wait. */
-const MOCK_PROVIDER_TIMEOUT_MS = 1;
 
 function buildRuntime(
   audit: ReturnType<typeof makeAudit>['audit'],
@@ -77,7 +77,7 @@ function buildRuntime(
     clawsDir: '/tmp/claws',
     idleTimeoutMs: 0,
     llmConfig: {
-      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: MOCK_PROVIDER_TIMEOUT_MS, apiFormat: 'anthropic' as const },
+      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS, apiFormat: 'anthropic' as const },
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待；本测试不发起 LLM 调用。
     },

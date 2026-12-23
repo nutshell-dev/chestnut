@@ -40,6 +40,7 @@ import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createMotionGuidanceRegistry, registerAllMotionGuidance } from '../../../src/assembly/guidance/index.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { prepareRandomDreamInputFixture } from '../../core/memory/random-dream-prepare-fixture.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-provider/defaults.js';
 
 // ─── 工具 ────────────────────────────────────────────────────
 
@@ -88,7 +89,6 @@ class TestRuntime extends Runtime {
 }
 
 /** Mock-only Runtime config: positive provider fixture; no real LLM call or retry wait. */
-const MOCK_PROVIDER_TIMEOUT_MS = 1;
 
 function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime {
   const formatterRegistry = createInboxMessageTypeRegistry();
@@ -101,7 +101,7 @@ function buildRuntime(audit: ReturnType<typeof makeAudit>['audit']): TestRuntime
     clawsDir: '/tmp/claws',
     idleTimeoutMs: 0,
     llmConfig: {
-      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: MOCK_PROVIDER_TIMEOUT_MS, apiFormat: 'anthropic' as const },
+      primary: { name: 'mock', apiKey: 'k', model: 'm', maxTokens: 1, temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS, apiFormat: 'anthropic' as const },
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待；本测试不发起 LLM 调用。
     },
