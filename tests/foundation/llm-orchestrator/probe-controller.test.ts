@@ -8,7 +8,7 @@ import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/
 import { LLMProbeController } from '../../../src/foundation/llm-orchestrator/probe-controller.js';
 import { LLMProviderRuntime } from '../../../src/foundation/llm-orchestrator/provider-runtime.js';
 import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/provider-admission.js';
-import { DEFAULT_RETRY_DELAY_MS, LLM_PROVIDER_SELECTION_TTL_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_RETRY_DELAY_MS, LLM_PROVIDER_SELECTION_TTL_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS, DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { LLMRecoveryControllerImpl } from '../../../src/foundation/llm-orchestrator/recovery-ledger.js';
 import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMCallOptions, LLMEvent, LLMInstanceLifecycle, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
@@ -19,8 +19,6 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
-const PROBE_TIMEOUT_MS = 1_000;
-const EXPIRED_FAILURE_AGE_MS = 1_000_000;
 const controllers: LLMProbeController[] = [];
 const dirs: string[] = [];
 
@@ -95,7 +93,7 @@ function seedExpiredFailure(f: ReturnType<typeof fixture>): void {
     providerId: f.runtime.providerIds()[0]!,
     errorClass: 'transient',
     message: 'expired primary failure',
-    occurredAtMs: Date.now() - EXPIRED_FAILURE_AGE_MS,
+    occurredAtMs: Date.now() - LLM_RECOVERY_COOLDOWN_MS * 4,
   }]);
 }
 
@@ -154,14 +152,14 @@ describe('ProbeController request and success semantics', () => {
       call: vi.fn(async options => { observed = options; return OK; }),
     };
     const fallback: LLMProvider = { name: 'fallback', model: 'model-fallback', call: vi.fn(async () => OK) };
-    const f = fixture(primary, [fallback], { defaults: { maxTokens: 32, timeoutMs: PROBE_TIMEOUT_MS } });
+    const f = fixture(primary, [fallback], { defaults: { maxTokens: 32, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } });
 
     await expect(f.controller.probe()).resolves.toMatchObject({ ok: true, provider: 'primary' });
 
     expect(primary.call).toHaveBeenCalledTimes(1);
     expect(fallback.call).not.toHaveBeenCalled();
     expect(observed).toMatchObject({
-      messages: [{ role: 'user', content: 'ping' }], maxTokens: 32, timeoutMs: PROBE_TIMEOUT_MS,
+      messages: [{ role: 'user', content: 'ping' }], maxTokens: 32, timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
     expect(observed?.hardTimeoutMs).toBeUndefined();
     expect(f.ledger.snapshot().providers[0]).toMatchObject({ providerId: f.runtime.providerIds()[0], status: 'available' });

@@ -18,10 +18,9 @@ import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/p
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 // Static view fixture metadata; no timer or retry behavior is scheduled by this test.
-const STEP_I_CONFIGURATION_VIEW_BASE_TIMEOUT_MS = 1_000;
 // Disable retry waiting in the synchronous Ledger-only fixture.
-const STEP_I_CONFIGURATION_VIEW_RETRY_DELAY_MS = 0;
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
@@ -214,8 +213,8 @@ describe('Phase 2265 Step I configuration evidence', () => {
       providerId: 'entry:a', operationalIdentity, ordinal: 0, role: 'primary',
       name: 'a', model: operationalIdentity === 'op-a' ? 'model-a' : 'model-b',
       adapter: { name: 'a', model: 'model-a', call: async () => { throw new Error('not used'); } },
-      input: {} as never, callDefaults: {}, baseTimeoutMs: STEP_I_CONFIGURATION_VIEW_BASE_TIMEOUT_MS,
-    }], { maxAttempts: 1, retryDelayMs: STEP_I_CONFIGURATION_VIEW_RETRY_DELAY_MS });
+      input: {} as never, callDefaults: {}, baseTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
+    }], { maxAttempts: 1, retryDelayMs: 0 });
     const makeLedger = (store: LLMInstanceStateStore, view: ReturnType<typeof makeView>, operationalIdentity: string) =>
       new LLMRecoveryControllerImpl({
         store, providerIds: ['entry:a'], operationalIdentities: [operationalIdentity], initialView: view,

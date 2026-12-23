@@ -17,7 +17,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLMAllProvidersFailedError, LLMRecoveryWaitRequiredError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { LLMAuthError, LLMNetworkError, LLMQuotaError } from '../../../src/foundation/llm-provider/errors.js';
-import { DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS, DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import type {
   LLMEventSink,
   LLMEvent,
@@ -35,7 +35,6 @@ import { toOrchestratorConfig } from '../../../src/assembly/llm-orchestrator-con
 import { providerStatesOf, replaceProviderStates, lastSuccessProviderOf } from './test-internals.js';
 
 /** Short custom breaker window; distinct from the production default fixture above. */
-const TEST_RESET_TIMEOUT_MS = 1_000;
 
 function createMockSink() {
   const emitted: LLMEvent[] = [];
@@ -481,7 +480,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待；各场景用 mock/fake timer 控制推进。
       events: sink,
-      circuitBreaker: { failureThreshold: 3, resetTimeoutMs: TEST_RESET_TIMEOUT_MS },
+      circuitBreaker: { failureThreshold: 3, resetTimeoutMs: DEFAULT_RESET_TIMEOUT_MS },
       providerFactory: legacyProviderFactory((cfg) => (cfg.providerId === fallback.name ? fallback : primary) as any),
     });
 
@@ -516,7 +515,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待；各场景用 mock/fake timer 控制推进。
       events: { emit: () => {} },
-      circuitBreaker: { failureThreshold: 1, resetTimeoutMs: TEST_RESET_TIMEOUT_MS },
+      circuitBreaker: { failureThreshold: 1, resetTimeoutMs: DEFAULT_RESET_TIMEOUT_MS },
       providerFactory: legacyProviderFactory((_connection) => primary as any),
     });
     const chunks: LLMStreamChunk[] = [];

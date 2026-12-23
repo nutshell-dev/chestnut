@@ -16,6 +16,7 @@ import {
 } from './provider-test-fixtures.js';
 import { internalsOf } from './test-internals.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 
@@ -24,8 +25,6 @@ const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 
 const ADMISSION_RETRY_DELAY_MS = 17;
 const ADMISSION_HARD_TIMEOUT_MS = 9_000;
 const CALL = { messages: [{ role: 'user' as const, content: 'bound' }], hardTimeoutMs: ADMISSION_HARD_TIMEOUT_MS };
-const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
-const STEP_L_RELOAD_OWNER_HARD_TIMEOUT_MS = 1;
 
 function adapter(name: string): LLMProvider {
   return { name, model: `model-${name}`, call: async () => OK };
@@ -290,7 +289,7 @@ describe('Phase 2265 Step L recovery publication reentry', () => {
       });
       const options: LLMCallOptions = {
         messages: [{ role: 'user', content: `step-l-${eventType}` }],
-        hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+        hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
       };
       owner = f.makeOwner();
       const initial = await internalsOf(owner).recoveryController.beginBound({
@@ -312,7 +311,7 @@ describe('Phase 2265 Step L recovery publication reentry', () => {
       const returned = await internalsOf(owner).recoveryController.beginBound({
         requestKey: requestKeyForCall(options),
         facts: { interventionIds: ['step-l-reentry'] },
-        options: { ...options, hardTimeoutMs: STEP_L_RELOAD_OWNER_HARD_TIMEOUT_MS },
+        options: { ...options, hardTimeoutMs: 1 },
       });
       if (returned.kind !== 'admitted') throw new Error('expected resumed admission');
 

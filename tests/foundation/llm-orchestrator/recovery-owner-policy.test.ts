@@ -35,7 +35,7 @@ import type {
   LLMResponse,
   RecoveryFailureInput,
 } from '../../../src/foundation/llm-orchestrator/index.js';
-import { DEFAULT_RETRY_DELAY_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_RETRY_DELAY_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS, DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import {
   LLMAuthError,
   LLMContextExceededError,
@@ -59,7 +59,6 @@ const RESET_MS = 5_000;
 const TRANSIENT_RETRY_MS = LLM_RECOVERY_RETRY_INITIAL_DELAY_MS;
 const TRANSIENT_SECOND_RETRY_MS = TRANSIENT_RETRY_MS * 2;
 /** Positive inert provider fixture and shortened fake-timer probe window. */
-const PROBE_TIMEOUT_MS = 50;
 /** rate_limit 用例的 typed Retry-After（秒）。 */
 const RETRY_AFTER_SEC = 60;
 
@@ -541,12 +540,12 @@ describe('Phase 1934 Step C：共享恢复判据归 LLM owner', () => {
 
   it('probe 带有界 timeout：挂起候选在配置 timeoutMs 内了结，不永久悬挂', async () => {
     const p = createControllableAdapter('primary', 'hang');
-    const { owner } = createOwner(p.adapter, [], { defaults: { timeoutMs: PROBE_TIMEOUT_MS } });
+    const { owner } = createOwner(p.adapter, [], { defaults: { timeoutMs: DEFAULT_LLM_TIMEOUT_MS } });
 
     const probePromise = owner.probe();
     await flush();
     expect(p.calls()).toBe(1);
-    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS);  // 有界 timeout 触发 abort
+    await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS);  // 有界 timeout 触发 abort
     const result = await probePromise;
     expect(result.ok).toBe(false);
     expect(result.provider).toBe('primary');

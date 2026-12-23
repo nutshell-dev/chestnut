@@ -19,6 +19,7 @@ import {
   createEffectivePolicy,
 } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
 import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
@@ -518,7 +519,6 @@ describe('InvocationExecutor merged abort reason (Phase 2275 Step B)', () => {
   });
 
   it('delivers the parent reason to minimalProbe', async () => {
-    const PROBE_TIMEOUT_MS = 60_000;
     const entered = deferredSignal();
     const parentReason = { kind: 'probe-parent-cancel' };
     let receivedSignal: AbortSignal | undefined;
@@ -530,7 +530,7 @@ describe('InvocationExecutor merged abort reason (Phase 2275 Step B)', () => {
     });
     const f = fixture(primary);
     const parent = new AbortController();
-    const probe = f.executor.minimalProbe(f.bound.view.candidates[0]!, PROBE_TIMEOUT_MS, parent.signal);
+    const probe = f.executor.minimalProbe(f.bound.view.candidates[0]!, DEFAULT_LLM_TIMEOUT_MS, parent.signal);
 
     await entered.promise;
     parent.abort(parentReason);

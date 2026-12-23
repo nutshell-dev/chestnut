@@ -19,6 +19,7 @@ import {
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { internalsOf } from './test-internals.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 const OK: LLMResponse = { content: [], stop_reason: 'end_turn' };
@@ -26,7 +27,6 @@ const CALL = { messages: [{ role: 'user' as const, content: 'step-i' }] };
 const STEP_I_ENTRY_ID = '11111111-1111-4111-8111-111111111111';
 // Fixed test policy value only; these restart cases never wait on this delay.
 const BINDING_RESTART_RETRY_DELAY_MS = 5;
-const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 const dirs: string[] = [];
 const owners: LLMOrchestratorImpl[] = [];
 
@@ -548,11 +548,11 @@ describe('Phase 2265 Step L committed recovery qualification', () => {
     const f = await fixture();
     const originalOptions: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-original' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const healthOptions: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-health' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const actualCandidateCalls: string[] = [];
     let originalCandidateId = '';

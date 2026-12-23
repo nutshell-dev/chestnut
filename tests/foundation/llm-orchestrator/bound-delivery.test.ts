@@ -28,6 +28,7 @@ import {
 import { internalsOf } from './test-internals.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_LLM_TIMEOUT_MS, DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
 
@@ -40,10 +41,7 @@ const OK: LLMResponse = { content: [{ type: 'text', text: 'delivered' }], stop_r
 /** Distinct request/config budgets prove that delivery keeps the originally bound values. */
 const OLD_DELIVERY_TIMEOUT_MS = 2_000;
 const NEW_DELIVERY_TIMEOUT_MS = 9_000;
-const DELIVERY_HARD_TIMEOUT_MS = 30_000;
 const DEGRADED_DELIVERY_TIMEOUT_MS = 1_500;
-const STEP_L_OWNER_STREAM_IDLE_TIMEOUT_MS = 30_000;
-const STEP_L_OWNER_STREAM_IDLE_PROBE_TIMEOUT_MS = 5_000;
 
 const dirs: string[] = [];
 const closers: Array<() => void> = [];
@@ -230,7 +228,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
         temperature: 0,
         maxTokens: 321,
         model: 'delivery-request-model',
-        hardTimeoutMs: DELIVERY_HARD_TIMEOUT_MS,
+        hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
       });
       await meterStarted.promise;
 
@@ -293,7 +291,7 @@ describe('Phase 2265 Step H: bound delivery through real persistence consumers',
           descriptorRevision: 'descriptor-delivery-old-v1',
           inputHash: INPUT_HASH,
           baseTimeoutMs: oldDefaults.timeoutMs,
-          hardTimeoutMs: DELIVERY_HARD_TIMEOUT_MS,
+          hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
         },
       });
       expect(actualOptions?.timeoutMs).toBe(preparedFact?.payload?.timeoutMs);
@@ -499,8 +497,8 @@ describe('Phase 2265 Step L real recovered Stream delivery', () => {
     };
     const options: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-stream' }],
-      streamIdleTimeoutMs: STEP_L_OWNER_STREAM_IDLE_TIMEOUT_MS,
-      streamIdleProbeTimeoutMs: STEP_L_OWNER_STREAM_IDLE_PROBE_TIMEOUT_MS,
+      streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+      streamIdleProbeTimeoutMs: DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
     };
 
     owner = new LLMOrchestratorImpl(config('delivery-old', adapters, events, logs.fs, oldDefaults));

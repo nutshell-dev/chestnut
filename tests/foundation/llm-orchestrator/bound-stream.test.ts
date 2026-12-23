@@ -18,6 +18,7 @@ import {
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS, DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
@@ -37,8 +38,6 @@ const MUTATED_CALL_DEFAULT_TIMEOUT_MS = 7_000;
 const BOUND_RETRY_DELAY_MS = 250;
 
 /** Step J streams use deferred gates; this owner timeout is never used as a test deadline. */
-const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
-const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -447,8 +446,8 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
       };
       const oldConfig = {
         lifecycle: { mode: 'ephemeral' as const },
-        primary: candidate('j-stream-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
-        fallbacks: [candidate('j-stream-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        primary: candidate('j-stream-primary', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
+        fallbacks: [candidate('j-stream-fallback', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS })],
         maxAttempts: 1,
         retryDelayMs: 0,
         providerFactory: legacyProviderFactory(connection =>
@@ -465,7 +464,7 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
         const reload = () => {
           owner.reloadConfig({
             ...oldConfig,
-            primary: candidate('j-stream-new', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+            primary: candidate('j-stream-new', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
             fallbacks: [],
           });
         };
@@ -551,8 +550,8 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
     };
     const owner = new LLMOrchestratorImpl({
       lifecycle: { mode: 'ephemeral' },
-      primary: candidate('j-clear-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
-      fallbacks: [candidate('j-clear-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+      primary: candidate('j-clear-primary', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
+      fallbacks: [candidate('j-clear-fallback', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS })],
       maxAttempts: 1,
       retryDelayMs: 0,
       providerFactory: legacyProviderFactory(connection =>
@@ -564,7 +563,7 @@ describe('Phase 2265 Step F: bound sequential stream execution', () => {
       replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 1 ? {
         ...provider,
         status: 'waiting' as const,
-        retryAt: now + STEP_J_OWNER_WAITING_HEALTH_MS,
+        retryAt: now + DEFAULT_RESET_TIMEOUT_MS,
         lastError: { class: 'transient' as const, at: now, message: 'fallback initially waiting' },
         consecutiveFailures: 1,
       } : provider));

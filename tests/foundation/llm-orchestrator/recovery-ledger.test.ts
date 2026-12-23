@@ -8,7 +8,7 @@ import {
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import type { InstanceStateStore } from '../../../src/foundation/llm-orchestrator/instance-state-store.js';
 
-const STEP_L_OWNER_HARD_TIMEOUT_MS = 45_000;
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import {
   createConfigurationView,
   createEffectivePolicy,
@@ -434,7 +434,7 @@ describe('Phase 2265 Step L private resumed binding contract', () => {
       facts: {
         interventionIds: ['intervention-l'], configurationRevision: 'config-l', startupId: 'startup-l',
       },
-      options: { messages: [], hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS },
+      options: { messages: [], hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS },
     });
     if (admission.kind !== 'admitted') throw new Error('expected resumed admission');
 

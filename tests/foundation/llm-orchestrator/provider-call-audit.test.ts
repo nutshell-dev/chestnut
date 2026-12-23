@@ -38,6 +38,7 @@ import type { StreamEvent, StreamLog } from '../../../src/foundation/stream/inde
 import { providerStatesOf, replaceProviderStates } from './test-internals.js';
 import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
   stop_reason: 'end_turn',
@@ -46,7 +47,6 @@ const OK_RESPONSE: LLMResponse = {
 const CALL = { messages: [{ role: 'user' as const, content: 'hi' }] };
 
 /** Explicit request fixture asserted identically at the provider and audit boundaries. */
-const BOUND_AUDIT_REQUEST_TIMEOUT_MS = 2_000;
 
 function okProvider(name: string): ProviderAdapter {
   return {
@@ -541,7 +541,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
 
     await h.service.call({
       ...CALL, temperature: 0, maxTokens: 456, model: 'bound-request-model',
-      timeoutMs: BOUND_AUDIT_REQUEST_TIMEOUT_MS,
+      timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     });
 
     expect(received['kimi-year']).toHaveLength(1);
@@ -549,7 +549,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     for (const options of [received['kimi-year']![0]!, received['kimi-year2']![0]!]) {
       expect(options).toMatchObject({
         temperature: 0, maxTokens: 456, model: 'bound-request-model',
-        timeoutMs: BOUND_AUDIT_REQUEST_TIMEOUT_MS,
+        timeoutMs: DEFAULT_LLM_TIMEOUT_MS,
       });
     }
     const rows = await h.readRows();

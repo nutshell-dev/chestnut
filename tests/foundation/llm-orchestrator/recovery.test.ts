@@ -26,13 +26,7 @@ import { legacyProviderIdentity } from '../../../src/foundation/llm-orchestrator
 import { LLMAllProvidersFailedError, LLMOrchestratorClosedError, LLMRecoveryWaitRequiredError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import type { LLMCallOptions, LLMEvent, LLMEventSink, LLMOrchestratorConfig, LLMRecoveryFacts } from '../../../src/foundation/llm-orchestrator/index.js';
 import { LLM_RECOVERY_RATE_LIMIT_BACKOFF_MS } from '../../../src/foundation/llm-orchestrator/index.js';
-import {
-  LLM_RECOVERY_COOLDOWN_MS,
-  LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS,
-  LLM_RECOVERY_QUOTA_MAX_DELAY_MS,
-  LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
-  LLM_RECOVERY_RETRY_MAX_DELAY_MS,
-} from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS, LLM_RECOVERY_QUOTA_MAX_DELAY_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS, LLM_RECOVERY_RETRY_MAX_DELAY_MS, DEFAULT_LLM_TIMEOUT_MS, DEFAULT_RETRY_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type LLMResponse = llmProviderCall.LLMResponse;
@@ -47,11 +41,6 @@ const CALL = { messages: [{ role: 'user' as const, content: 'hi' }] };
 const OK_RESPONSE: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 
 /** Local fixture timing stays short; jumps move fake time beyond every recovery curve. */
-const RECOVERY_TIME_JUMP_MS = 1_000_000;
-const QUOTA_CURVE_BOUNDARY_MS = 121_000;
-const TRANSIENT_CURVE_BOUNDARY_MS = 31_000;
-const FAILURE_EVIDENCE_TIME_STEP_MS = 1_000;
-const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 /** Rate-limit expectations share the production base and its 1/2/4/10/20× curve. */
 const RATE_LIMIT_BACKOFF_BASE_MS = LLM_RECOVERY_RATE_LIMIT_BACKOFF_MS[0]!;
 
@@ -297,7 +286,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
 
     const delays = [LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS];
     for (let round = 0; round < 3; round++) {
-      f.advance(RECOVERY_TIME_JUMP_MS);
+      f.advance(LLM_RECOVERY_COOLDOWN_MS * 4);
       const next = await failOnce(f, 'quota');
       if (next.kind !== 'at') throw new Error('expected at');
       delays.push(Date.parse(next.resumeAt) - Date.now());
@@ -332,7 +321,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
     const f = await makeFixture();
     await failOnce(f, 'quota');
     expect((await f.controller.begin({ requestKey: 'fp', facts: facts() })).kind).toBe('waiting');
-    f.advance(QUOTA_CURVE_BOUNDARY_MS);
+    f.advance(LLM_RECOVERY_QUOTA_INITIAL_DELAY_MS + DEFAULT_RETRY_DELAY_MS);
     expect((await f.controller.begin({ requestKey: 'fp', facts: facts() })).kind).toBe('admitted');
   });
 
@@ -343,7 +332,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
       const schedule = await failOnce(f, 'transient');
       if (schedule.kind !== 'at') throw new Error('expected at');
       delays.push(Date.parse(schedule.resumeAt) - Date.now());
-      f.advance(RECOVERY_TIME_JUMP_MS);
+      f.advance(LLM_RECOVERY_COOLDOWN_MS * 4);
     }
     expect(delays).toEqual([
       LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
@@ -372,7 +361,7 @@ describe('recovery failure policy on unified V4 provider states', () => {
       const schedule = await failOnce(f, 'rate_limit');
       if (schedule.kind !== 'at') throw new Error('expected at');
       delays.push(Date.parse(schedule.resumeAt) - Date.now());
-      if (round < 9) f.advance(RECOVERY_TIME_JUMP_MS);
+      if (round < 9) f.advance(LLM_RECOVERY_COOLDOWN_MS * 4);
     }
     expect(delays).toEqual([
       RATE_LIMIT_BACKOFF_BASE_MS,
@@ -594,7 +583,7 @@ describe('recovery fact combination and dedupe', () => {
   it('bounds failure evidence and records exactly what was dropped', async () => {
     const f = await makeFixture();
     for (let i = 0; i < 12; i++) {
-      if (i > 0) f.advance(FAILURE_EVIDENCE_TIME_STEP_MS);
+      if (i > 0) f.advance(DEFAULT_RETRY_DELAY_MS);
       f.controller.noteFailure({ kind: 'management', view: f.controller.currentView() }, [{
         providerId: f.owner.getProviderIdentities()[0]!, errorClass: 'transient', message: `failure-${i}`,
       }]);
@@ -604,7 +593,7 @@ describe('recovery fact combination and dedupe', () => {
       Array.from({ length: 10 }, (_, i) => `failure-${i + 2}`),
     );
     expect(saved.failureEvidenceLoss).toEqual({
-      droppedCount: 2, firstDroppedAt: new Date(T0).toISOString(), lastDroppedAt: new Date(T0 + FAILURE_EVIDENCE_TIME_STEP_MS).toISOString(),
+      droppedCount: 2, firstDroppedAt: new Date(T0).toISOString(), lastDroppedAt: new Date(T0 + DEFAULT_RETRY_DELAY_MS).toISOString(),
       reason: 'bounded_retention', policyVersion: 1, recoverability: 'not_preserved_in_recovery_state',
     });
   });
@@ -968,7 +957,7 @@ describe('unified instance durable commit barrier', () => {
     const write = { failing: false };
     const f = await makeFixture({ wrapFs: fs => wrapWriteFailure(fs, write) });
     await failOnce(f, 'transient');
-    f.advance(TRANSIENT_CURVE_BOUNDARY_MS);
+    f.advance(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS + DEFAULT_RETRY_DELAY_MS);
     const admission = await f.controller.begin({ requestKey: 'fp', facts: facts() });
     if (admission.kind !== 'admitted') throw new Error('expected admitted');
     const before = f.readState();
@@ -1356,7 +1345,7 @@ describe('Phase 2265 Step L recovery qualification controls and durability', () 
     const f = await makeFixture();
     const options: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-controls' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     if (seedDuplicate) {
       const seed = await f.controller.begin({
@@ -1393,7 +1382,7 @@ describe('Phase 2265 Step L recovery qualification controls and durability', () 
   it('2265-L-2-startup keeps an at hold closed and an existing true qualification never downgrades', async () => {
     const options: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-startup' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const atHold = await makeFixture();
     await prepareMatchingRestart(atHold, options);
@@ -1424,7 +1413,7 @@ describe('Phase 2265 Step L recovery qualification controls and durability', () 
     const f = await makeFixture({ call: providerCall, wrapFs: fs => wrapWriteFailure(fs, write) });
     const options: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-write-failure' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const first = await prepareMatchingRestart(f, options);
     const recovered = { ...options, recoveryFacts: facts({ interventionIds: ['step-l-retry'] }) };
@@ -1459,7 +1448,7 @@ describe('Phase 2265 Step L recovery qualification controls and durability', () 
       const f = await makeFixture({ call: providerCall, wrapFs: fs => wrapWriteDurability(fs, write) });
       const options: LLMCallOptions = {
         messages: [{ role: 'user', content: `step-l-${durability}` }],
-        hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+        hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
       };
       const first = await prepareMatchingRestart(f, options);
       write.result = { kind: durability, error: new Error('step-l committed notification') };
@@ -1494,7 +1483,7 @@ describe('Phase 2265 Step L recovery qualification controls and durability', () 
     });
     const options: LLMCallOptions = {
       messages: [{ role: 'user', content: 'step-l-notification' }],
-      hardTimeoutMs: STEP_L_OWNER_HARD_TIMEOUT_MS,
+      hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS,
     };
     const first = await prepareMatchingRestart(f, options);
     const recovered = { ...options, recoveryFacts: facts({ interventionIds: ['step-l-notified'] }) };

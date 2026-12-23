@@ -19,6 +19,7 @@ import {
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS, DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
@@ -37,8 +38,6 @@ const OLD_FIRST_FALLBACK_TIMEOUT_MS = 1_250;
 const OLD_SECOND_FALLBACK_TIMEOUT_MS = 2_500;
 
 /** Step J races are deferred-gated; owner values below never become real test deadlines. */
-const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
-const STEP_J_OWNER_WAITING_HEALTH_MS = 60_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -748,10 +747,10 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
       };
       const oldConfig = {
         lifecycle: { mode: 'ephemeral' as const },
-        primary: candidate('j-hedge-primary', 'j-hedge-primary-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+        primary: candidate('j-hedge-primary', 'j-hedge-primary-op', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
         fallbacks: [
-          candidate('j-hedge-first', 'j-hedge-first-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
-          candidate('j-hedge-second', 'j-hedge-second-op', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+          candidate('j-hedge-first', 'j-hedge-first-op', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
+          candidate('j-hedge-second', 'j-hedge-second-op', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
         ],
         maxAttempts: 1,
         retryDelayMs: 0,
@@ -776,7 +775,7 @@ describe('Phase 2265 Step G: bound hedge execution', () => {
           replaceProviderStates(owner, providerStatesOf(owner).map((provider, index) => index === 2 ? {
             ...provider,
             status: 'waiting' as const,
-            retryAt: now + STEP_J_OWNER_WAITING_HEALTH_MS,
+            retryAt: now + DEFAULT_RESET_TIMEOUT_MS,
             lastError: { class: 'transient' as const, at: now, message: 'second fallback initially waiting' },
             consecutiveFailures: 1,
           } : provider));

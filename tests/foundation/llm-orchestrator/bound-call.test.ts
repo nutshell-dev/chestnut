@@ -14,6 +14,7 @@ import { durableProviderCandidate, legacyProviderFactory, providerEntryId } from
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { internalsOf, providerStatesOf } from './test-internals.js';
 
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 type ProviderCallDefaults = llmProviderCall.ProviderCallDefaults;
@@ -34,7 +35,6 @@ const MUTATED_REQUEST_TIMEOUT_MS = 7_500;
 const MUTATED_CALL_DEFAULT_TIMEOUT_MS = 7_000;
 const BOUND_RETRY_DELAY_MS = 250;
 /** Step J adapters are gate-controlled; this owner timeout is configuration, never a real test wait. */
-const STEP_J_OWNER_PROVIDER_TIMEOUT_MS = 1_000;
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -479,8 +479,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
       };
       const oldConfig = {
         lifecycle: { mode: 'ephemeral' as const },
-        primary: candidate('j-call-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
-        fallbacks: [candidate('j-call-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        primary: candidate('j-call-primary', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
+        fallbacks: [candidate('j-call-fallback', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS })],
         maxAttempts: 1,
         retryDelayMs: 0,
         providerFactory: legacyProviderFactory(connection =>
@@ -497,7 +497,7 @@ describe('Phase 2265 Step E: bound call execution', () => {
         const reload = () => {
           owner.reloadConfig({
             ...oldConfig,
-            primary: candidate('j-call-new', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
+            primary: candidate('j-call-new', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
             fallbacks: [],
           });
         };
@@ -563,8 +563,8 @@ describe('Phase 2265 Step E: bound call execution', () => {
       const fallback = adapter('j-invalid-fallback');
       const owner = new LLMOrchestratorImpl({
         lifecycle: { mode: 'ephemeral' },
-        primary: candidate('j-invalid-primary', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS }),
-        fallbacks: [candidate('j-invalid-fallback', { timeoutMs: STEP_J_OWNER_PROVIDER_TIMEOUT_MS })],
+        primary: candidate('j-invalid-primary', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS }),
+        fallbacks: [candidate('j-invalid-fallback', { timeoutMs: DEFAULT_LLM_TIMEOUT_MS })],
         maxAttempts: 1,
         retryDelayMs: 0,
         providerFactory: legacyProviderFactory(connection =>
