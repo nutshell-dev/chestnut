@@ -32,7 +32,7 @@ import { createToolRegistry } from '../../src/foundation/tools/index.js';
 import { GATEWAY_INBOX_MESSAGE_TYPES } from '../../src/core/gateway/index.js';
 import { WATCHDOG_INBOX_MESSAGE_TYPES } from '../../src/watchdog/inbox-formatter.js';
 import { createHeartbeatInboxFormatter } from '../../src/core/heartbeat/index.js';
-import { TEST_LLM_TIMEOUT_MS } from './test-timeouts.js';
+import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS } from './test-timeouts.js';
 import { testProviderConnection, testProviderFactory, testProviderHandle } from './llm-provider.js';
 import { toInternalProviderConfig } from '../../src/foundation/llm-provider/provider-connection.js';
 import { makeTestAgentAccess, makeTestConfirmedAudit } from './agent-access.js';
@@ -40,7 +40,6 @@ import { makeTestAgentAccess, makeTestConfirmedAudit } from './agent-access.js';
 const TEST_CLAW_ID = 'test-claw';
 /** Shared default for runtime mock LLM configs; callers may still supply llmConfig. */
 export const TEST_LLM_RETRY_DELAY_MS = 100;
-const TEST_TOOL_TIMEOUT_MS = 60_000; // 测试工具执行使用固定 60s 超时预算。
 
 interface MakeRuntimeDepsInput {
   clawId?: string;
@@ -129,7 +128,7 @@ export async function makeRuntimeDeps(input: MakeRuntimeDepsInput): Promise<Runt
     registry: toolRegistry,
     shortIdIndex: new InMemoryShortIdIndex(),
   });
-  const toolExecutor = new ToolExecutorImpl(toolRegistry, TEST_TOOL_TIMEOUT_MS);
+  const toolExecutor = new ToolExecutorImpl(toolRegistry, SUBAGENT_DEFAULT_TIMEOUT_MS);
 
   // phase 1243: formatter registry + 业主 rendering declarations（test 装配 = motion 全开）
   const formatterRegistry = createInboxMessageTypeRegistry();

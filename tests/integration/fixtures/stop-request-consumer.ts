@@ -13,6 +13,7 @@ import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { createSubagentRunner } from '../../../src/core/subagent/execution-reference.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { waitFor } from '../../helpers/wait-for.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { readLatestCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
@@ -39,7 +40,6 @@ const increment = (name: string): void => {
 };
 
 const CONSUMER_DELIVERY_BUDGET_MS = 20_000; // Covers owner release + completion + packet + inbox.
-const CONSUMER_SHUTDOWN_BUDGET_MS = 5_000; // Bounded teardown after delivery is observed.
 const execution = createSubagentRunner({
   fs,
   boundAccess: access,
@@ -89,5 +89,5 @@ marker('b-done', {
   executionCount: Number(fsSync.readFileSync(path.join(job.markerDir, 'execution-count'), 'utf8')),
   processorCount: Number(fsSync.readFileSync(path.join(job.markerDir, 'processor-count'), 'utf8')),
 });
-await system.shutdown(CONSUMER_SHUTDOWN_BUDGET_MS);
+await system.shutdown(WAIT_FOR_DEFAULT_BUDGET_MS);
 process.exit(0);

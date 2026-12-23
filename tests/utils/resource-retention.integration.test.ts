@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { STALE_AGE_MS, type RunManifest } from '../../.config/vitest-global-setup.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
+import { WAIT_FOR_DEFAULT_POLL_MS, TEST_CLI_PROBE_TIMEOUT_MS, TEST_CLI_PROCESS_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 import {
   beginRetentionScope,
   inspectRetention,
@@ -23,8 +23,6 @@ import {
   untrackTempDir,
 } from './temp.js';
 
-const PROCESS_EXIT_TIMEOUT_MS = 5_000;
-const EXTERNAL_PROCESS_TIMEOUT_MS = 10_000;
 const hosts: string[] = [];
 const processGroups = new Set<number>();
 const parentRunRoot = process.env.CHESTNUT_RUN_ROOT;
@@ -33,7 +31,7 @@ function delay(ms: number): Promise<void> {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function waitFor(check: () => boolean, message: string, timeoutMs = PROCESS_EXIT_TIMEOUT_MS): Promise<void> {
+async function waitFor(check: () => boolean, message: string, timeoutMs = TEST_CLI_PROBE_TIMEOUT_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() >= deadline) throw new Error(message);
@@ -88,7 +86,7 @@ function externalInspect(runRoot: string, targetPath?: string,
     process.stdout.write(JSON.stringify(inspectRetention(process.argv[1], process.argv[2])));`;
   const args = ['--input-type=module', '-e', source, runRoot];
   if (targetPath !== undefined) args.push(targetPath);
-  const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
+  const result = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: TEST_CLI_PROCESS_TIMEOUT_MS });
   if (result.error) throw result.error;
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
   return JSON.parse(result.stdout) as RetentionDecision;
@@ -104,7 +102,7 @@ function externalTeardown(runRoot: string, expectedStatus: number): string {
   const result = spawnSync(process.execPath, [
     '--input-type=module', '-e', source,
     path.join(runRoot, 'manifest.json'),
-  ], { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
+  ], { encoding: 'utf8', timeout: TEST_CLI_PROCESS_TIMEOUT_MS });
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(expectedStatus);
   return `${result.stdout}\n${result.stderr}`;
 }
@@ -116,7 +114,7 @@ function externalReclaim(runRoot: string): void {
   `;
   const result = spawnSync(process.execPath, [
     '--input-type=module', '-e', source, path.dirname(runRoot),
-  ], { encoding: 'utf8', timeout: EXTERNAL_PROCESS_TIMEOUT_MS });
+  ], { encoding: 'utf8', timeout: TEST_CLI_PROCESS_TIMEOUT_MS });
   expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
 }
 
@@ -370,7 +368,7 @@ describe('resource retention integration', () => {
     const results = await Promise.allSettled(labels.map(async label => {
       const child = spawn(process.execPath, ['--input-type=module', '-e', writerSource, runRoot, label], {
         stdio: ['ignore', 'ignore', 'pipe'],
-        timeout: EXTERNAL_PROCESS_TIMEOUT_MS,
+        timeout: TEST_CLI_PROCESS_TIMEOUT_MS,
         killSignal: 'SIGKILL',
       });
       let stderr = '';
@@ -383,7 +381,7 @@ describe('resource retention integration', () => {
           child.stderr.destroy();
           child.unref();
           reject(new AggregateError(errors, `${label} close unconfirmed pid=${child.pid} ${stderr}`));
-        }, EXTERNAL_PROCESS_TIMEOUT_MS + DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS);
+        }, TEST_CLI_PROCESS_TIMEOUT_MS + DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS);
         child.once('close', (code, signal) => {
           clearTimeout(timer);
           if (code === 0 && signal === null && !errors.length) resolve();

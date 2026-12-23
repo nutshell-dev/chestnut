@@ -14,6 +14,8 @@ import {
   type ExecutionTerminationOutcome,
 } from '../../src/foundation/process-exec/index.js';
 import { runChildProcess, withCleanupPreservingError } from '../utils/child-process.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../src/foundation/process-exec/constants.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS } from './test-timeouts.js';
 import {
   cleanupTempDir,
   createScopedTempDirSync,
@@ -26,10 +28,6 @@ import {
 
 export const cliPath = path.resolve(__dirname, '../../dist/cli.js');
 export const CONFIG_REPAIR_REF = 'PHASE2221_INTEGRATION_KEY';
-const CLI_CHILD_TIMEOUT_MS = 30_000;
-const READY_TIMEOUT_MS = 5_000;
-const WRAPPER_CLOSE_TIMEOUT_MS = 5_000;
-const READY_POLL_MS = 10;
 // readline registers its stdin listener before writing the prompt; 25ms retains PTY buffering headroom.
 const PTY_RESPONSE_DELAY_MS = 25;
 const fixturePath = path.resolve(__dirname, '../fixtures/config-repair-session-child.mjs');
@@ -156,7 +154,7 @@ export async function runConfigRepairCli(
     cwd: path.dirname(cliPath),
     env: configRepairEnv(workspace.root, workspace.home, withKey),
     input,
-    timeoutMs: CLI_CHILD_TIMEOUT_MS,
+    timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
     signal,
   });
 }
@@ -261,9 +259,9 @@ export interface SessionOptions {
   readonly terminateWrapper?: typeof terminateExecutionTarget;
   /** Test-only ordering boundary for the two session-owned timers, never L1 or cleanup timers. */
   readonly scheduleSessionTimer?: ScheduleSessionTimer;
-  /** Test-only override for deliberate ready-timeout expiry cases; defaults to READY_TIMEOUT_MS (5000ms). */
+  /** Test-only override for deliberate ready-timeout expiry cases; defaults to WAIT_FOR_DEFAULT_BUDGET_MS (5000ms). */
   readonly readyTimeoutMs?: number;
-  /** Test-only override for deliberate wrapper-close deadline cases; defaults to WRAPPER_CLOSE_TIMEOUT_MS (5000ms). */
+  /** Test-only override for deliberate wrapper-close deadline cases; defaults to WAIT_FOR_DEFAULT_BUDGET_MS (5000ms). */
   readonly wrapperCloseTimeoutMs?: number;
 }
 
@@ -394,7 +392,7 @@ async function waitForReady(
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        new Promise<void>(resolve => { timer = setTimeout(resolve, READY_POLL_MS); }),
+        new Promise<void>(resolve => { timer = setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS); }),
         stopped,
       ]);
     } finally {
@@ -483,7 +481,7 @@ export async function runConfigRepairSession(
   } catch (error) {
     return throwBeforeStart(baseResult, 'PTY spawn failed', error);
   }
-  const deadline = Date.now() + (options.timeoutMs ?? CLI_CHILD_TIMEOUT_MS);
+  const deadline = Date.now() + (options.timeoutMs ?? PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
   const captureTarget = options.captureTarget ?? captureExecutionTarget;
   const observeTarget = options.observeTarget ?? observeExecutionTarget;
   const observeWrapperTarget = options.observeWrapper ?? observeExecutionTarget;
@@ -759,7 +757,7 @@ export async function runConfigRepairSession(
   if (signal.aborted) onAbort();
 
   try {
-    const readyTimeoutMs = options.readyTimeoutMs ?? READY_TIMEOUT_MS;
+    const readyTimeoutMs = options.readyTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
     readyRaw = await waitForReady(
       readyPath,
       Math.min(deadline, Date.now() + readyTimeoutMs),
@@ -855,7 +853,7 @@ export async function runConfigRepairSession(
       recordError(`wrapper.${operation}`, error);
     }
   };
-  const wrapperCloseTimeoutMs = options.wrapperCloseTimeoutMs ?? WRAPPER_CLOSE_TIMEOUT_MS;
+  const wrapperCloseTimeoutMs = options.wrapperCloseTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   const cleanupDeadline = Date.now() + wrapperCloseTimeoutMs;
   const waitTransientWrapperProbe = async (): Promise<void> => {
     while (
@@ -865,7 +863,7 @@ export async function runConfigRepairSession(
     ) {
       const remaining = cleanupDeadline - Date.now();
       if (remaining <= 0) break;
-      await new Promise<void>(resolve => setTimeout(resolve, Math.min(READY_POLL_MS, remaining)));
+      await new Promise<void>(resolve => setTimeout(resolve, Math.min(WAIT_FOR_DEFAULT_POLL_MS, remaining)));
       observeWrapper();
     }
   };
@@ -1117,12 +1115,11 @@ interface ConfigRepairServerOptions {
   readonly readAddress?: (server: http.Server) => ReturnType<http.Server['address']>;
   /** Test-only request persistence boundary. */
   readonly appendRequest?: (recordPath: string, request: ConfigRepairRequest) => void;
-  /** Test-only override for deliberate server-close deadline cases; defaults to SERVER_CLOSE_TIMEOUT_MS (5000ms). */
+  /** Test-only override for deliberate server-close deadline cases; defaults to WAIT_FOR_DEFAULT_BUDGET_MS (5000ms). */
   readonly closeTimeoutMs?: number;
 }
 
 type ConfigRepairServerState = 'created' | 'listening' | 'closing' | 'closed' | 'unconfirmed';
-const SERVER_CLOSE_TIMEOUT_MS = 5_000;
 
 export async function startConfigRepairServer(
   options: ConfigRepairServerOptions = {},
@@ -1320,7 +1317,7 @@ export async function startConfigRepairServer(
       recordError('server.closeAllConnections', error);
     }
 
-    const closeTimeoutMs = options.closeTimeoutMs ?? SERVER_CLOSE_TIMEOUT_MS;
+    const closeTimeoutMs = options.closeTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
     let timer: NodeJS.Timeout | undefined;
     const confirmation = await Promise.race([
       Promise.all([callback, ...socketClosures.values()]).then(() => 'confirmed' as const),

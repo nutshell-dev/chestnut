@@ -1,5 +1,4 @@
 // Fixture execution guard only; explicit barriers and terminal observations control ordering.
-const FIXTURE_EXECUTION_BUDGET_MS = 30_000;
 import { vi } from 'vitest';
 import { NodeFileSystem, type FileSystem } from '../../src/foundation/fs/index.js';
 import { AsyncTaskSystem } from '../../src/core/async-task-system/system.js';
@@ -7,6 +6,7 @@ import { InMemoryShortIdIndex } from '../../src/core/async-task-system/short-id-
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import { makeTaskSystemDeps, makeTaskExecutionStub, createMockWatcherFactory } from './task-system.js';
 import { makeMockAudit } from './audit.js';
+import { TEST_LLM_TIMEOUT_MS } from './test-timeouts.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 
 export function barrier<T = void>() {
@@ -40,7 +40,7 @@ export async function atsLifecycleFixture(options: {
   const schedule = async () => {
     const short = await system.schedule('subagent', {
       kind: 'subagent', intent: 'cancel concurrency fixture', parentClawId: 'motion',
-      timeoutMs: FIXTURE_EXECUTION_BUDGET_MS, // execution budget; barriers, not this timeout, control test ordering
+      timeoutMs: TEST_LLM_TIMEOUT_MS, // execution budget; barriers, not this timeout, control test ordering
       executionInput: { schema_version: 1, input: { kind: 'fixture' } },
     });
     const id = system.resolveFullTaskId(short);

@@ -13,6 +13,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { runChildProcess, type ChildProcessResult } from '../utils/child-process.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../src/foundation/process-exec/constants.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { createInboxReader, writeInboxAsync } from '../../src/foundation/messaging/index.js';
 import { buildDeliveryInboxMessage } from '../../src/core/async-task-system/delivery-message.js';
@@ -27,7 +28,6 @@ import {
 
 const WORKER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-worker.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
-const WORKER_TIMEOUT_MS = 30_000;
 
 function idFor(n: number): string {
   return `${n.toString(16).padStart(8, '0')}-e29b-41d4-a716-${n.toString(16).padStart(12, '0')}`;
@@ -103,7 +103,7 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
           GIT_CONFIG_NOSYSTEM: '1',
         },
         cwd: root,
-        timeoutMs: WORKER_TIMEOUT_MS,
+        timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
       },
     );
     expect(result.status, result.stderr).toBe(0);
@@ -197,7 +197,7 @@ describe('Phase 2296 Step L: real new-process ATS delivery recovery', () => {
           expect(restarted.payload.view).toMatchObject({ queueState: 'done', deliveryState: 'submitted' });
           expect(sha256File(envelope)).toBe(originalHash);
         });
-      }, WORKER_TIMEOUT_MS * 2);
+      }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
     }
   });
 

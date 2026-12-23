@@ -12,6 +12,7 @@ import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { activateQueueProtocol } from '../../../src/core/async-task-system/queue-protocol.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import type { SubAgentTask, TaskExecutionIdentity, TaskExecutionPort, TaskStopObservation } from '../../../src/core/async-task-system/types.js';
 
 interface Job {
@@ -30,14 +31,13 @@ const access = decodeAgentAccessBinding(job.access);
 const marker = (name: string, value?: unknown): void => {
   fsSync.writeFileSync(path.join(job.markerDir, name), value === undefined ? '' : JSON.stringify(value));
 };
-const REQUESTER_TASK_TIMEOUT_MS = 60_000; // Task budget must outlive the owner's controlled tool.
 const resultDir = `tasks/queues/results/${job.taskId}`;
 const task: SubAgentTask = {
   kind: 'subagent',
   id: job.taskId as never,
   shortId: job.taskId.slice(0, 8) as never,
   intent: 'phase2302-f-real-composition',
-  timeoutMs: REQUESTER_TASK_TIMEOUT_MS,
+  timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,
   parentClawId: 'motion',
   createdAt: new Date().toISOString(),
   completionProtocol: 2,

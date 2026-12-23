@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
 import { STALE_AGE_MS } from '../../.config/vitest-global-setup.js';
 import { cleanupTempDirSync, createScopedTempDirSync } from './temp.js';
+import { TEST_CLI_PROCESS_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 import {
   beginRetentionScope,
   inspectRetention,
@@ -14,7 +15,6 @@ import {
 } from './resource-retention.js';
 
 const REPO_ROOT = path.resolve(__dirname, '../..');
-const EXTERNAL_TIMEOUT_MS = 10_000;
 const scopes: Array<{ dir: string; retention: RetentionScope }> = [];
 
 type Fixture = {
@@ -69,7 +69,7 @@ function runExternal(
     cwd: REPO_ROOT,
     env,
     encoding: 'utf8',
-    timeout: EXTERNAL_TIMEOUT_MS,
+    timeout: TEST_CLI_PROCESS_TIMEOUT_MS,
   });
 }
 
@@ -176,7 +176,7 @@ describe('external global setup dependency snapshot', () => {
     const reclaim = spawnSync(process.execPath, ['--input-type=module', '-e', `
       import { reclaimStaleRunRoots } from ${JSON.stringify(current.moduleUrl)};
       reclaimStaleRunRoots(process.argv[1], 'next-invocation');
-    `, current.host], { encoding: 'utf8', timeout: EXTERNAL_TIMEOUT_MS });
+    `, current.host], { encoding: 'utf8', timeout: TEST_CLI_PROCESS_TIMEOUT_MS });
     expect(reclaim.status, `${reclaim.stdout}\n${reclaim.stderr}`).toBe(0);
     expect(fs.readFileSync(path.join(current.runRoot, 'sentinel.bin'))).toEqual(original);
     const prefix = `[vitest-globalSetup] preserving resource-failure run root: ${current.runRoot}`;
@@ -200,7 +200,7 @@ describe('external global setup dependency snapshot', () => {
     const result = spawnSync(process.execPath, ['--input-type=module', '-e', `
       import { createRunRootTeardown } from ${JSON.stringify(current.moduleUrl)};
       await createRunRootTeardown(JSON.parse(process.argv[1]))();
-    `, JSON.stringify(current.manifest)], { encoding: 'utf8', timeout: EXTERNAL_TIMEOUT_MS });
+    `, JSON.stringify(current.manifest)], { encoding: 'utf8', timeout: TEST_CLI_PROCESS_TIMEOUT_MS });
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain('resource-retention');
     expect(fs.existsSync(current.runRoot)).toBe(true);

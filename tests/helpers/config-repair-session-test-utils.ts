@@ -22,20 +22,16 @@ import {
 } from '../../src/foundation/process-exec/index.js';
 import type { RetentionScope } from '../utils/resource-retention.js';
 import { createScopedTempDirSync, untrackTempDir } from '../utils/temp.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS, SUBAGENT_SHORT_TIMEOUT_MS } from './test-timeouts.js';
 import { externalGlobalSetupModuleUrl } from '../utils/external-global-setup.js';
 
 export const EXIT_WAIT_TIMEOUT_MS = 5_000;
 export const SESSION_TIMEOUT_TEST_MS = 1_000;
 export const EXIT_POLL_MS = 10;
-const HTTP_REQUEST_WAIT_TIMEOUT_MS = 5_000;
-const HTTP_REQUEST_POLL_MS = 10;
-const HTTP_PORT_REFUSED_TIMEOUT_MS = 1_000;
 export const EXTERNAL_CONSUMER_TIMEOUT_MS = 10_000;
 export const RECLAIM_STALE_AGE_MS = STALE_AGE_MS * 2;
 // Finite lifetime for detached startup-error fixtures; independent cleanup must finish first.
 export const DETACHED_CHILD_LIFETIME_MS = 30_000;
-const LATE_PROMPT_GUARD_TIMEOUT_MS = 5_000;
-const CONTROLLED_INPUT_GUARD_TIMEOUT_MS = 5_000;
 export const CONTROLLED_GATE_TEST_TIMEOUT_MS = 20;
 export const CONTROLLED_WATCHDOG_TEST_TIMEOUT_MS = 20;
 // Armed from onReady after child startup, so 150ms covers IPC prompt echo without startup jitter.
@@ -352,10 +348,10 @@ export function startHangingRequest(baseUrl: string): Promise<void> {
 }
 
 export async function waitForRequest(server: ConfigRepairServer): Promise<void> {
-  const deadline = Date.now() + HTTP_REQUEST_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
   while (server.requests.length === 0) {
     if (Date.now() >= deadline) throw new Error('HTTP fixture did not record the request');
-    await new Promise<void>(resolve => setTimeout(resolve, HTTP_REQUEST_POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 
@@ -370,7 +366,7 @@ export async function expectPortRefused(port: number): Promise<void> {
       if (error) reject(error);
       else resolve();
     };
-    socket.setTimeout(HTTP_PORT_REFUSED_TIMEOUT_MS);
+    socket.setTimeout(SUBAGENT_SHORT_TIMEOUT_MS);
     socket.once('connect', () => { finish(new Error(`fixture port ${port} still accepts connections`)); });
     socket.once('timeout', () => { finish(new Error(`fixture port ${port} did not refuse promptly`)); });
     socket.once('error', error => {
@@ -641,7 +637,7 @@ export type LatePromptTerminationFact = Readonly<{
   error?: unknown;
 }>;
 
-export function createLatePromptGate(timeoutMs = LATE_PROMPT_GUARD_TIMEOUT_MS) {
+export function createLatePromptGate(timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS) {
   let finish!: (value: LatePromptGateResult) => void;
   const promise = new Promise<LatePromptGateResult>(resolve => { finish = resolve; });
   const facts: LatePromptGateResult[] = [];
@@ -779,7 +775,7 @@ export async function runPendingAnswerSession(options: {
       watchdog = setTimeout(() => {
         recordWatchdog({ action: 'delivered', reason: 'deadline' });
         controller.abort(watchdogCause);
-      }, options.watchdogTimeoutMs ?? CONTROLLED_INPUT_GUARD_TIMEOUT_MS);
+      }, options.watchdogTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS);
     };
     const start = () => runConfigRepairSession(workspace, [], [
       { prompt: /PROMPT>/, value: 'must-not-be-written' },

@@ -5,6 +5,7 @@ import { performance } from 'node:perf_hooks';
 import type { WatcherFactory } from '../../../src/foundation/file-watcher/index.js';
 import { waitForPathExists } from '../../helpers/wait-for-file.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 import { DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS } from '../../utils/child-process.js';
 
 export type Terminal = { code: number | null; signal: NodeJS.Signals | null };
@@ -27,7 +28,6 @@ export type LiveOwner = {
 type Observed = ReturnType<typeof observe>;
 
 // This is the original owner exit budget used by both integration suites.
-const WORKER_TIMEOUT_MS = 30_000;
 
 function observe(child: ChildProcess) {
   const cancel = new AbortController();
@@ -155,7 +155,7 @@ export async function withStopOwner<T>(
       identity,
       finish: async expected => {
         if (finished) throw new Error('owner already confirmed');
-        const actual = await bounded(observed.closed, WORKER_TIMEOUT_MS, 'owner did not close');
+        const actual = await bounded(observed.closed, PROCESS_EXEC_DEFAULT_TIMEOUT_MS, 'owner did not close');
         const facts = observed.facts();
         if (!facts.exit || facts.errors.length > 0 || actual.code !== expected.code
           || actual.signal !== expected.signal || facts.exit.code !== actual.code

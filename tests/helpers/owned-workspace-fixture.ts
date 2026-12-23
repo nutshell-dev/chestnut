@@ -12,6 +12,7 @@ import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { encodeProcessEvidence } from '../../src/foundation/process-exec/process-evidence.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from './test-timeouts.js';
 import {
   captureOwnedProcessRef,
   inspectProcessRef,
@@ -281,7 +282,6 @@ export interface FixtureProviderServer {
   close(): Promise<void>;
 }
 
-const PROVIDER_CLOSE_TIMEOUT_MS = 5_000;
 
 /**
  * Local OpenAI-compatible provider. It records request bodies so recovery can
@@ -376,7 +376,7 @@ export async function createFixtureProviderServer(): Promise<FixtureProviderServ
           new Promise<never>((_resolve, reject) => {
             timer = setTimeout(
               () => reject(new Error('fixture provider close timed out')),
-              PROVIDER_CLOSE_TIMEOUT_MS,
+              WAIT_FOR_DEFAULT_BUDGET_MS,
             );
           }),
         ]);
@@ -391,7 +391,6 @@ export async function createFixtureProviderServer(): Promise<FixtureProviderServ
 
 const SENTINEL_HEARTBEAT_MS = 25;
 const SENTINEL_KEEPALIVE_MS = 1_000;
-const SENTINEL_READY_TIMEOUT_MS = 5_000;
 
 export const FIXTURE_SENTINEL_SCRIPT = `
 const fs = require('fs');
@@ -444,7 +443,7 @@ export async function startFixtureSentinel(input: FixtureSentinelInput): Promise
   );
   child.unref();
   if (child.pid === undefined) throw new Error(`sentinel ${input.label} failed to start`);
-  const deadline = Date.now() + SENTINEL_READY_TIMEOUT_MS;
+  const deadline = Date.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
   while (!fs.existsSync(heartbeatPath)) {
     if (Date.now() >= deadline) throw new Error(`sentinel ${input.label} heartbeat did not appear`);
     await new Promise(resolve => setTimeout(resolve, FIXTURE_POLL_MS));
