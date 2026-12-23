@@ -28,6 +28,7 @@ import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { createMockWatcherFactory } from '../../helpers/task-system.js';
 import { makeAudit } from '../../helpers/audit.js';
 import { waitFor } from '../../helpers/wait-for.js';
+import { DAEMON_SHUTDOWN_DEADLINE_MS } from '../../../src/daemon/constants.js';
 import { createTempDir } from '../../utils/temp.js';
 
 function deferred<T = void>() {
@@ -37,8 +38,6 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-/** Fixture business timeout; shutdown tests never wait for this budget. */
-const TASK_WORK_BUDGET_MS = 30_000;
 
 function makeTask(): SubAgentTask {
   const rawId = randomUUID();
@@ -47,7 +46,7 @@ function makeTask(): SubAgentTask {
     id: makeFullTaskId(rawId),
     shortId: makeShortTaskId(rawId.slice(0, 8)),
     intent: 'shutdown lifecycle interleaving',
-    timeoutMs: TASK_WORK_BUDGET_MS,
+    timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS,
     maxSteps: 2,
     parentClawId: 'parent',
     createdAt: new Date().toISOString(),

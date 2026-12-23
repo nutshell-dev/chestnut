@@ -24,7 +24,6 @@ import {
 } from './platform-commands.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
-const COMMAND_EXEC_RUNNER_TIMEOUT_MS = 15_000;
 
 const execTool = createExecTool();
 
@@ -540,7 +539,7 @@ describe('phase 2120 exec overflow durability results', () => {
     } finally {
       await cleanupTempDir(tempDir);
     }
-  }, COMMAND_EXEC_RUNNER_TIMEOUT_MS);
+  });
 });
 
 describe('phase 2154 B2 non-output result guards', () => {

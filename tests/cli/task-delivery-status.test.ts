@@ -34,7 +34,6 @@ import { buildDeliveryInboxMessage } from '../../src/core/async-task-system/deli
 import { publishDeliveryPacket } from '../../src/core/async-task-system/delivery-packet-store.js';
 import { writeDeliverySubmission } from '../../src/core/async-task-system/delivery-attempt-store.js';
 
-const TASK_CASE_MS = 15_000;
 // Preserve the original 15s outer bound while reserving termination, exit and assertion time.
 const TASK_WORK_MS = 12_000;
 
@@ -226,7 +225,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const deliveries = await runCli(['task', 'deliveries', '--help']);
     expect(deliveries.status).toBe(0);
     expect(deliveries.stdout).toContain('--claw');
-  }), TASK_CASE_MS);
+  }));
 
   it('done + delivery pending: JSON/text keep task success independent of delivery', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(1);
@@ -253,7 +252,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(textResult.stdout).toContain(`任务：${id} · done`);
     expect(textResult.stdout).toContain('结果：已完成');
     expect(textResult.stdout).toContain('投递：待投递/待重试');
-  }), TASK_CASE_MS);
+  }));
 
   it('done + command exitCode 7 stays a completed task with delivery submitted', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(2);
@@ -282,7 +281,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(textResult.stdout).toContain('结果：已完成');
     expect(textResult.stdout).toContain('退出码：7');
     expect(textResult.stdout).not.toContain('结果：任务失败');
-  }), TASK_CASE_MS);
+  }));
 
   it('failed + submitted shows the task-level failure and the delivery fact separately', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(3);
@@ -307,7 +306,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
       deliveryState: 'submitted',
       error: 'Task cancelled',
     });
-  }), TASK_CASE_MS);
+  }));
 
   it('historical terminal without v2 is visibly unknown and never becomes a delivery', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(4);
@@ -323,7 +322,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     });
     const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.stdout).toContain('历史投递状态未知');
-  }), TASK_CASE_MS);
+  }));
 
   it('not_found exits 1 for text and JSON', context => taskCase(context, async ({ runCli }) => {
     const id = idFor(5);
@@ -340,7 +339,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
       resultState: 'not_found',
       deliveryState: 'not_found',
     });
-  }), TASK_CASE_MS);
+  }));
 
   it('resolves an 8-char short id through the persisted owner map', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(6);
@@ -354,7 +353,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const result = await runCli(['task', 'status', id.slice(0, 8), '--claw', 'alice', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({ taskId: id, found: true, queueState: 'done' });
-  }), TASK_CASE_MS);
+  }));
 
   it('corrupt completion evidence exits 1 and is locatable, not an empty success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(7);
@@ -376,7 +375,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('结果状态无法确认');
-  }), TASK_CASE_MS);
+  }));
 
   it('deliveries lists known rows together with a corrupt row and exits 1', context => taskCase(context, async ({ claw, runCli }) => {
     const pendingId = idFor(11);
@@ -416,7 +415,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('Total: 5 task(s)');
     expect(text.stdout).toContain(pendingId);
-  }), TASK_CASE_MS);
+  }));
 
   it('pending delivery alone is a legal exit 0 in the list', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(16);
@@ -431,7 +430,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const text = await runCli(['task', 'deliveries', '--claw', 'alice']);
     expect(text.status).toBe(0);
     expect(text.stdout).toContain('pending');
-  }), TASK_CASE_MS);
+  }));
 
   it('queries a Motion-owned task through the registered guard path', context => taskCase(context, async ({ chestnut, runCli }) => {
     const motionDir = path.join(chestnut, 'motion');
@@ -442,7 +441,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const result = await runCli(['task', 'status', id, '--claw', 'motion', '--json']);
     expect(result.status).toBe(0);
     expect(json(result)).toMatchObject({ taskId: id, queueState: 'done', resultState: 'completed' });
-  }), TASK_CASE_MS);
+  }));
 
   it('cancellation applied is visible in JSON/text but never presented as finished', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(31);
@@ -465,7 +464,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(text.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
     expect(text.stdout).not.toContain('取消：执行已结算');
     expect(hashTree(claw)).toBe(before);
-  }), TASK_CASE_MS);
+  }));
 
   it('an unconfirmed cancellation keeps the diagnostic and exits non-success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(32);
@@ -487,7 +486,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('取消：状态尚未确认；请求和诊断记录已保留。');
     expect(hashTree(claw)).toBe(before);
-  }), TASK_CASE_MS);
+  }));
 
   it('a settled cancellation shows the real result without calling it a cancel success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(33);
@@ -506,7 +505,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
       queueState: 'failed', resultState: 'failed', disposition: 'cancelled',
       cancellation: { state: 'settled' },
     });
-  }), TASK_CASE_MS);
+  }));
 
   it('R4-03: owner ended but ATS completion is not committed shows completion_pending and exits non-success', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(34);
@@ -522,7 +521,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     expect(text.status).toBe(1);
     expect(text.stdout).toContain('取消：执行已有结束记录，任务结果尚未完成提交。');
     expect(text.stdout).not.toContain('取消：执行已结算');
-  }), TASK_CASE_MS);
+  }));
 
   it('R4-04: settled execution and pending delivery remain two independent facts', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(35);
@@ -537,7 +536,7 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
     const text = await runCli(['task', 'status', id, '--claw', 'alice']);
     expect(text.stdout).toContain('取消：执行已结算，结果见任务结果。');
     expect(text.stdout).toContain('投递：待投递/待重试');
-  }), TASK_CASE_MS);
+  }));
 
   it('is read-only: status and deliveries leave every file byte unchanged', context => taskCase(context, async ({ claw, runCli }) => {
     const id = idFor(21);
@@ -552,5 +551,5 @@ describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
 
     expect(hashTree(claw)).toBe(before);
     expect(existsSync(path.join(claw, TASKS_QUEUES_RESULTS_DIR, id, 'result-envelope.json'))).toBe(true);
-  }), TASK_CASE_MS);
+  }));
 });

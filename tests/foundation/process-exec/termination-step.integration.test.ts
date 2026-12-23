@@ -10,6 +10,7 @@ import {
   spawnDetached,
   type TerminationCheckpoint,
   type TerminationStep,
+  PROCESS_EXEC_TIMEOUT_MIN_MS,
 } from '../../../src/foundation/process-exec/index.js';
 import { createScopedTempDirSync } from '../../utils/temp.js';
 import {
@@ -19,15 +20,13 @@ import {
 
 const TIMING = { graceMs: 2000, confirmMs: 1000, pollIntervalMs: 50 };
 const SUPPORTED = process.platform === 'darwin' || process.platform === 'linux';
-const FIXTURE_KEEPALIVE_MS = 1000;
 const FIXTURE_CONFIRM_WINDOW_MS = 2000;
 const FIXTURE_CONFIRM_POLL_MS = 50;
 const FIXTURE_MAX_STEPS = 100;
-const FIXTURE_TEST_TIMEOUT_MS = 15000;
 const FIXTURE_DIR_PREFIX = 'phase2279-owned-fixture-';
 const FIXTURE_SCRIPT = [
   'process.on("SIGTERM", () => process.exit(0));',
-  `const KEEPALIVE_MS = ${FIXTURE_KEEPALIVE_MS};`,
+  `const KEEPALIVE_MS = ${PROCESS_EXEC_TIMEOUT_MIN_MS};`,
   'setInterval(() => {}, KEEPALIVE_MS);',
 ].join(' ');
 
@@ -153,5 +152,5 @@ describe('stepwise termination with an owned fixture', () => {
       expect(cleanup.completionError).toBeUndefined();
       expect(cleanup.evidenceErrors).toEqual([]);
     }
-  }, FIXTURE_TEST_TIMEOUT_MS);
+  });
 });

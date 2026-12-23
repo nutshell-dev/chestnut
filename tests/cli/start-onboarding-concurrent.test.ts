@@ -39,9 +39,7 @@ import {
 } from '../../src/cli/start-bootstrap.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
-const ONBOARDING_CONCURRENCY_RUNNER_TIMEOUT_MS = 15_000;
 /** Short reread cadence for deterministic recovery tests without changing production retry count. */
-const TEST_ONBOARDING_REREAD_DELAY_MS = 1;
 
 const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
@@ -158,7 +156,7 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
       { system: makeSystem() },
       motionDir,
       onboardingYaml(),
-      { rereadDelayMs: TEST_ONBOARDING_REREAD_DELAY_MS },
+      { rereadDelayMs: 1 },
     );
     expect(result.created).toBe(false);
     expect(result.contractId).toBe(ONBOARDING_CONTRACT_ID);
@@ -170,7 +168,7 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     expect(
       auditWrites.some(c => c[0] === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERED),
     ).toBe(true);
-  }, ONBOARDING_CONCURRENCY_RUNNER_TIMEOUT_MS);
+  });
 
   it('损坏 claim：fail-closed indeterminate，证据保留不覆盖', async () => {
     const contractRoot = path.join(motionDir, 'contract', 'active', ONBOARDING_CONTRACT_ID);
@@ -183,7 +181,7 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
         { system: makeSystem() },
         motionDir,
         onboardingYaml(),
-        { rereadDelayMs: TEST_ONBOARDING_REREAD_DELAY_MS },
+        { rereadDelayMs: 1 },
       ),
     ).rejects.toThrow(/indeterminate/);
 
@@ -192,7 +190,7 @@ describe('Phase 1910 Step C: onboarding singleton creation authority', () => {
     expect(
       auditWrites.some(c => c[0] === CONTRACT_AUDIT_EVENTS.CONTRACT_CREATION_RECOVERY_FAILED),
     ).toBe(true);
-  }, ONBOARDING_CONCURRENCY_RUNNER_TIMEOUT_MS);
+  });
 
   it('recoverCreation 单 id 语义：absent / published / failed', async () => {
     const system = makeSystem();

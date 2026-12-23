@@ -43,12 +43,9 @@ import { makeAudit } from '../helpers/audit.js';
 import { makeContractYaml } from '../helpers/contract-yaml.js';
 import { makeExecContext } from '../helpers/exec-context.js';
 import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { DAEMON_SHUTDOWN_DEADLINE_MS } from '../../src/daemon/constants.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
-/** Immediate bounded observation only; tests separately await the unbounded owner completion. */
-const BOUNDED_OBSERVATION_MS = 1;
-/** Fixture execution budget only; no shutdown path waits for this business timeout. */
-const TASK_WORK_BUDGET_MS = 30_000;
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -70,7 +67,7 @@ function taskFixture(): SubAgentTask {
     id: makeFullTaskId(id),
     shortId: makeShortTaskId(id.slice(0, 8)),
     intent: 'Phase 2257 S01-S10 admitted execution',
-    timeoutMs: TASK_WORK_BUDGET_MS,
+    timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS,
     maxSteps: 1,
     parentClawId: 'parent',
     createdAt: new Date().toISOString(),
@@ -613,7 +610,7 @@ describe('Phase 2257 Step L assembly shutdown acceptance (S01-S10)', () => {
     const task = await admitTask(fixture);
     const close = vi.spyOn(fixture.deps.llm, 'close');
 
-    const bounded = await fixture.taskSystem.shutdown(BOUNDED_OBSERVATION_MS);
+    const bounded = await fixture.taskSystem.shutdown(1);
     expect(bounded).toMatchObject({ kind: 'timed_out', pending: [task.id] });
     const final = fixture.session.dispose('S06');
     const snapshot = fixture.session.requestDispose('S06').snapshot();
@@ -637,7 +634,7 @@ describe('Phase 2257 Step L assembly shutdown acceptance (S01-S10)', () => {
     await fixture.cronHandlerStarted;
     const close = vi.spyOn(fixture.deps.llm, 'close');
 
-    const bounded = await fixture.cronRunner!.stop(BOUNDED_OBSERVATION_MS);
+    const bounded = await fixture.cronRunner!.stop(1);
     expect(bounded.work).toBe('active');
     expect(bounded.pending[0]).toContain('job=phase2257;run_key=');
     const final = fixture.session.dispose('S07');

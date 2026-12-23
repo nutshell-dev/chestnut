@@ -1,7 +1,4 @@
-const WATCHDOG_ACCESS_TEST_TIMEOUT_MS = 15_000;
-const WATCHDOG_ACCESS_HOOK_TIMEOUT_MS = 10_000;
-
-import { afterAll, describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import {
   ChildProcessLifecycleError,
   runChildProcess,
@@ -13,12 +10,6 @@ import * as path from 'node:path';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
 import { TEST_CLI_PROCESS_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
-// This file is isolate:true; restore the pre-2215 fast-project budgets only here.
-vi.setConfig({
-  testTimeout: WATCHDOG_ACCESS_TEST_TIMEOUT_MS,
-  hookTimeout: WATCHDOG_ACCESS_HOOK_TIMEOUT_MS,
-});
-afterAll(() => { vi.resetConfig(); });
 
 async function startWatchdogAccess(
   verb: string,
