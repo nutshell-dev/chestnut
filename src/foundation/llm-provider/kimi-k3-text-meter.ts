@@ -11,7 +11,7 @@ import type {
 } from './input-meter-types.js';
 import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
 import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
-import { acquireInputMeterAsset } from './input-meter-asset.js';
+import { acquireInputMeterAsset, type InputTextCacheOptions } from './input-meter-asset.js';
 
 export const KIMI_K3_TEXT_METHOD = 'kimi-k3-text' as const;
 export const KIMI_K3_TEXT_ASSET_REVISION = [
@@ -54,12 +54,14 @@ function defaultEncoderFactory(): KimiK3Encoder {
 export function createKimiK3TextMeter(
   descriptor: Readonly<InputMeterDescriptor>,
   encoderFactory: KimiK3EncoderFactory = defaultEncoderFactory,
+  options?: { readonly cache?: InputTextCacheOptions },
 ): ModelInputMeter {
   const asset = acquireInputMeterAsset<KimiK3Encoder>(
     descriptor.profile,
     KIMI_K3_TEXT_ASSET_REVISION,
     `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     encoderFactory,
+    options?.cache,
   );
   let assetError: unknown;
 

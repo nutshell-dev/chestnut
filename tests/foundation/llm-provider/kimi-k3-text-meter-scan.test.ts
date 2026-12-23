@@ -4,6 +4,7 @@ import {
   createKimiK3TextMeter,
   KIMI_K3_TEXT_PROFILE_ID,
 } from '../../../src/foundation/llm-provider/kimi-k3-text-meter.js';
+import { MAX_CACHE_BYTES, type InputTextCacheOptions } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -15,6 +16,7 @@ const CONTROLS = ['<|open|>', '<|close|>', '<|sep|>', '<|end_of_msg|>'] as const
 const controls = new Set<string>(CONTROLS);
 const controlList: string[] = [...CONTROLS];
 const MAX_CHUNK_CODE_POINTS = 25_000;
+const TEST_CACHE_BYTES = 128 * 1024;
 
 type Encode = (
   text: string,
@@ -37,7 +39,10 @@ function makeDescriptor(revision = 'phase2224-scan'): InputMeterDescriptor {
   };
 }
 
-function createFixture(bodyImplementation: Encode = defaultBodyEncode) {
+function createFixture(
+  bodyImplementation: Encode = defaultBodyEncode,
+  cache?: InputTextCacheOptions,
+) {
   const bodyEncode = vi.fn(bodyImplementation);
   const encode = vi.fn((
     text: string,
@@ -49,12 +54,15 @@ function createFixture(bodyImplementation: Encode = defaultBodyEncode) {
     return bodyEncode(text, allowed, disallowed);
   });
   const factory = vi.fn(() => ({ encode }));
-  const meter = createKimiK3TextMeter(makeDescriptor(), factory);
+  const meter = createKimiK3TextMeter(makeDescriptor(), factory, cache ? { cache } : undefined);
   return { bodyEncode, encode, factory, meter };
 }
 
-function makeFixture(bodyImplementation: Encode = defaultBodyEncode) {
-  const fixture = createFixture(bodyImplementation);
+function makeFixture(
+  bodyImplementation: Encode = defaultBodyEncode,
+  cache?: InputTextCacheOptions,
+) {
+  const fixture = createFixture(bodyImplementation, cache);
   expect(fixture.meter.measure({ messages: [] })).toMatchObject({ kind: 'estimated', tokens: 0 });
   expect(fixture.encode.mock.calls).toEqual(CONTROLS.map(token => [token, [token], []]));
   fixture.encode.mockClear();
@@ -121,6 +129,10 @@ function measurementTokens(measurement: InputMeasurement | undefined): number | 
 }
 
 describe('Kimi K3 successful text cache scan lifecycle', () => {
+  it('retains the production cache byte default', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
   it('uses the four pinned non-empty K3 control tokens', () => {
     expect(controlList).toHaveLength(4);
     expect(controlList.every(token => token.length > 0)).toBe(true);
@@ -328,10 +340,10 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(bodyEncode).toHaveBeenCalledTimes(1);
   });
 
-  it('rescans and re-encodes an entry evicted by two roughly 9MB texts', () => {
-    const { bodyEncode, meter } = makeFixture();
-    const first = textWithUniqueChunks(9_000_000, 'first');
-    const second = textWithUniqueChunks(9_000_000, 'second');
+  it('rescans and re-encodes an entry evicted by two bounded-cache texts', () => {
+    const { bodyEncode, meter } = makeFixture(defaultBodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const first = textWithUniqueChunks(75_000, 'first');
+    const second = textWithUniqueChunks(75_000, 'second');
     const cold = measureTextWithScanCount(meter, first);
     const eviction = measureTextWithScanCount(meter, second);
     const afterEviction = measureTextWithScanCount(meter, first);
@@ -345,12 +357,13 @@ describe('Kimi K3 successful text cache scan lifecycle', () => {
     expect(bodyEncode).toHaveBeenCalledTimes(chunkCount(first) * 3);
   });
 
-  it('rescans and re-encodes every call above the 16MiB cache capacity', () => {
-    const { bodyEncode, meter } = makeFixture();
-    const text = textWithUniqueChunks(16 * 1024 * 1024 + 1, 'above-capacity');
+  it('rescans and re-encodes every call above the bounded cache capacity', () => {
+    const { bodyEncode, meter } = makeFixture(defaultBodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const text = textWithUniqueChunks(TEST_CACHE_BYTES + 1, 'above-capacity');
     const first = measureTextWithScanCount(meter, text);
     const second = measureTextWithScanCount(meter, text);
 
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(TEST_CACHE_BYTES);
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
     expect(first.scans).toBeGreaterThan(0);

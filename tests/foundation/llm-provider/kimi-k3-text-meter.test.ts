@@ -10,6 +10,7 @@ import {
   KIMI_K3_TEXT_PROFILE_ID,
   KIMI_K3_TEXT_PROJECTION_REVISION,
 } from '../../../src/foundation/llm-provider/kimi-k3-text-meter.js';
+import { MAX_CACHE_BYTES } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import { createInputMeter } from '../../../src/foundation/llm-provider/input-meter.js';
 import { createLLMProvider } from '../../../src/foundation/llm-provider/provider-factory.js';
 import type { CatalogResolution } from '../../../src/foundation/llm-provider/catalog-strategy.js';
@@ -22,6 +23,7 @@ import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.
 const CONTROLS = ['<|open|>', '<|close|>', '<|sep|>', '<|end_of_msg|>'] as const;
 /** Offline asset fixture only needs a short, positive provider timeout. */
 const TEST_PROVIDER_TIMEOUT_MS = 1_000;
+const TEST_CACHE_BYTES = 128 * 1024;
 const referenceEncoder = new Tiktoken(kimiK3Bpe);
 const config: ProviderConfig = {
   name: 'moonshot', model: 'kimi-k3', apiFormat: 'openai',
@@ -177,50 +179,53 @@ describe('Kimi K3 local text meter', () => {
   });
 
   it('pins provenance and descriptor revisions and reuses only exact cached text', async () => {
-    const encoder = new Tiktoken(kimiK3Bpe);
-    const encodeSpy = vi.spyOn(encoder, 'encode');
-    const cached = createKimiK3TextMeter(meter.descriptor, () => encoder);
-    const input = { messages: [{ role: 'user' as const, content: 'cache me' }] };
-    const first = cached.measure(input);
-    const calls = encodeSpy.mock.calls.length;
-    expect(cached.measure(input)).toEqual(first);
-    expect(encodeSpy).toHaveBeenCalledTimes(calls);
+    const encodeSpy = vi.spyOn(referenceEncoder, 'encode');
+    try {
+      const cached = createKimiK3TextMeter(meter.descriptor, () => referenceEncoder);
+      const input = { messages: [{ role: 'user' as const, content: 'cache me' }] };
+      const first = cached.measure(input);
+      const calls = encodeSpy.mock.calls.length;
+      expect(cached.measure(input)).toEqual(first);
+      expect(encodeSpy).toHaveBeenCalledTimes(calls);
 
-    const otherDescriptor: InputMeterDescriptor = { ...meter.descriptor, revision: 'other-revision' };
-    const isolated = createKimiK3TextMeter(otherDescriptor, () => new Tiktoken(kimiK3Bpe));
-    expect(isolated.measure(input)).toEqual(first);
-    expect(otherDescriptor.revision).not.toBe(meter.descriptor.revision);
-    expect(meter.descriptor).toMatchObject({
-      profile: KIMI_K3_TEXT_PROFILE_ID,
-      method: 'kimi-k3-text',
-      projection: KIMI_K3_TEXT_PROJECTION_REVISION,
-      assetRevision: KIMI_K3_TEXT_ASSET_REVISION,
-      limits: { supportedTools: 'declared' },
-    });
-    const prepared = await createLLMProvider(config).prepareInputMeter();
-    expect(prepared.descriptor.assetRevision).toBe(KIMI_K3_TEXT_ASSET_REVISION);
+      const otherDescriptor: InputMeterDescriptor = { ...meter.descriptor, revision: 'other-revision' };
+      const isolated = createKimiK3TextMeter(otherDescriptor, () => referenceEncoder);
+      expect(isolated.measure(input)).toEqual(first);
+      expect(otherDescriptor.revision).not.toBe(meter.descriptor.revision);
+      expect(meter.descriptor).toMatchObject({
+        profile: KIMI_K3_TEXT_PROFILE_ID,
+        method: 'kimi-k3-text',
+        projection: KIMI_K3_TEXT_PROJECTION_REVISION,
+        assetRevision: KIMI_K3_TEXT_ASSET_REVISION,
+        limits: { supportedTools: 'declared' },
+      });
+      const prepared = await createLLMProvider(config).prepareInputMeter();
+      expect(prepared.descriptor.assetRevision).toBe(KIMI_K3_TEXT_ASSET_REVISION);
 
-    const assetBytes = fs.readFileSync(new URL(
-      '../../../src/foundation/llm-provider/tokenizers/kimi-k3.tiktoken.json', import.meta.url,
-    ));
-    const assetSha256 = createHash('sha256').update(assetBytes).digest('hex');
-    expect(provenance.conversion).toMatchObject({ assetSha256, assetBytes: assetBytes.length });
-    expect(assetSha256).not.toBe(provenance.source.modelSha256);
-    expect(KIMI_K3_TEXT_ASSET_REVISION).toBe([
-      `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
-      `asset-sha256:${assetSha256}`,
-      `conversion:${provenance.conversion.version}`,
-    ].join(':'));
+      const assetBytes = fs.readFileSync(new URL(
+        '../../../src/foundation/llm-provider/tokenizers/kimi-k3.tiktoken.json', import.meta.url,
+      ));
+      const assetSha256 = createHash('sha256').update(assetBytes).digest('hex');
+      expect(provenance.conversion).toMatchObject({ assetSha256, assetBytes: assetBytes.length });
+      expect(assetSha256).not.toBe(provenance.source.modelSha256);
+      expect(KIMI_K3_TEXT_ASSET_REVISION).toBe([
+        `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
+        `asset-sha256:${assetSha256}`,
+        `conversion:${provenance.conversion.version}`,
+      ].join(':'));
 
-    const historicalDescriptor: InputMeterDescriptor = {
-      ...meter.descriptor,
-      assetRevision: `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
-    };
-    const historical = createKimiK3TextMeter(historicalDescriptor, () => new Tiktoken(kimiK3Bpe));
-    expect(historical.measure(input)).toEqual(first);
-    expect(historicalDescriptor.assetRevision).toBe(
-      `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
-    );
+      const historicalDescriptor: InputMeterDescriptor = {
+        ...meter.descriptor,
+        assetRevision: `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
+      };
+      const historical = createKimiK3TextMeter(historicalDescriptor, () => referenceEncoder);
+      expect(historical.measure(input)).toEqual(first);
+      expect(historicalDescriptor.assetRevision).toBe(
+        `${provenance.source.repository}:tiktoken.model:${provenance.source.modelSha256}`,
+      );
+    } finally {
+      encodeSpy.mockRestore();
+    }
   });
 
   it('declares the bounded chunk approximation in runtime provenance', () => {
@@ -280,6 +285,7 @@ describe('Kimi K3 local text meter', () => {
   });
 
   it('evicts oversized bounded-cache entries and never splits Unicode code points', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
     const chunks: string[] = [];
     const fakeEncoder = {
       encode(text: string): number[] {
@@ -288,14 +294,16 @@ describe('Kimi K3 local text meter', () => {
         return { length: text.length } as number[];
       },
     };
-    const cached = createKimiK3TextMeter(meter.descriptor, () => fakeEncoder);
+    const cached = createKimiK3TextMeter(meter.descriptor, () => fakeEncoder, {
+      cache: { maxCacheBytes: TEST_CACHE_BYTES },
+    });
     const cacheText = (marker: string): string => {
       let text = '';
-      for (let block = 0; text.length < 9_000_000; block += 1) {
+      for (let block = 0; text.length < 75_000; block += 1) {
         const header = `${marker}${block.toString().padStart(8, '0')}`;
         text += header + marker.repeat(25_000 - header.length);
       }
-      return text.slice(0, 9_000_000);
+      return text.slice(0, 75_000);
     };
     const first = cacheText('a');
     const second = cacheText('b');

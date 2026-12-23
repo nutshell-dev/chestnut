@@ -10,6 +10,7 @@ import {
   GLM53_TEXT_PROFILE_ID,
   GLM53_TEXT_PROJECTION_REVISION,
 } from '../../../src/foundation/llm-provider/glm53-text-meter.js';
+import { MAX_CACHE_BYTES } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import { createInputMeter } from '../../../src/foundation/llm-provider/input-meter.js';
 import type { CatalogResolution } from '../../../src/foundation/llm-provider/catalog-strategy.js';
 import type { CompleteInput, InputMeterDescriptor, ModelInputMeter } from '../../../src/foundation/llm-provider/input-meter-types.js';
@@ -20,6 +21,7 @@ import type { ProviderConfig } from '../../../src/foundation/llm-provider/types.
 
 /** Offline asset fixture only needs a short, positive provider timeout. */
 const TEST_PROVIDER_TIMEOUT_MS = 1_000;
+const TEST_CACHE_BYTES = 128 * 1024;
 const referenceEncoder = new Tokenizer({ ...glmTokenizerSpec, added_tokens: [] }, {});
 const config: ProviderConfig = {
   name: 'zai', model: 'glm-5.3', apiFormat: 'anthropic',
@@ -160,19 +162,22 @@ describe('Glm53 local text meter', () => {
   });
 
   it('pins provenance and descriptor revisions and reuses only exact cached text', () => {
-    const encoder = new Tokenizer({ ...glmTokenizerSpec, added_tokens: [] }, {});
-    const encodeSpy = vi.spyOn(encoder, 'encode');
-    const cached = createGlm53TextMeter(meter.descriptor, () => encoder);
-    const input = { messages: [{ role: 'user' as const, content: 'cache me' }] };
-    const first = cached.measure(input);
-    const calls = encodeSpy.mock.calls.length;
-    expect(cached.measure(input)).toEqual(first);
-    expect(encodeSpy).toHaveBeenCalledTimes(calls);
+    const encodeSpy = vi.spyOn(referenceEncoder, 'encode');
+    try {
+      const cached = createGlm53TextMeter(meter.descriptor, () => referenceEncoder);
+      const input = { messages: [{ role: 'user' as const, content: 'cache me' }] };
+      const first = cached.measure(input);
+      const calls = encodeSpy.mock.calls.length;
+      expect(cached.measure(input)).toEqual(first);
+      expect(encodeSpy).toHaveBeenCalledTimes(calls);
 
-    const otherDescriptor: InputMeterDescriptor = { ...meter.descriptor, revision: 'other-revision' };
-    const isolated = createGlm53TextMeter(otherDescriptor, () => new Tokenizer({ ...glmTokenizerSpec, added_tokens: [] }, {}));
-    expect(isolated.measure(input)).toEqual(first);
-    expect(otherDescriptor.revision).not.toBe(meter.descriptor.revision);
+      const otherDescriptor: InputMeterDescriptor = { ...meter.descriptor, revision: 'other-revision' };
+      const isolated = createGlm53TextMeter(otherDescriptor, () => referenceEncoder);
+      expect(isolated.measure(input)).toEqual(first);
+      expect(otherDescriptor.revision).not.toBe(meter.descriptor.revision);
+    } finally {
+      encodeSpy.mockRestore();
+    }
     expect(meter.descriptor).toMatchObject({
       profile: GLM53_TEXT_PROFILE_ID,
       method: 'glm5.3-text',
@@ -262,6 +267,7 @@ describe('Glm53 local text meter', () => {
   });
 
   it('evicts oversized bounded-cache entries and never splits Unicode code points', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
     const chunks: string[] = [];
     const fakeEncoder = {
       encode(text: string): { ids: number[] } {
@@ -269,14 +275,16 @@ describe('Glm53 local text meter', () => {
         return { ids: { length: text.length } as number[] };
       },
     };
-    const cached = createGlm53TextMeter(meter.descriptor, () => fakeEncoder);
+    const cached = createGlm53TextMeter(meter.descriptor, () => fakeEncoder, {
+      cache: { maxCacheBytes: TEST_CACHE_BYTES },
+    });
     const cacheText = (marker: string): string => {
       let text = '';
-      for (let block = 0; text.length < 9_000_000; block += 1) {
+      for (let block = 0; text.length < 75_000; block += 1) {
         const header = `${marker}${block.toString().padStart(8, '0')}`;
         text += header + marker.repeat(25_000 - header.length);
       }
-      return text.slice(0, 9_000_000);
+      return text.slice(0, 75_000);
     };
     const first = cacheText('a');
     const second = cacheText('b');

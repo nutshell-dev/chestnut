@@ -10,7 +10,7 @@ import type {
 } from './input-meter-types.js';
 import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
 import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
-import { acquireInputMeterAsset } from './input-meter-asset.js';
+import { acquireInputMeterAsset, type InputTextCacheOptions } from './input-meter-asset.js';
 
 export const QWEN3_8_TEXT_METHOD = 'qwen3.8-text' as const;
 export const QWEN3_8_TEXT_ASSET_REVISION =
@@ -55,12 +55,14 @@ function defaultEncoderFactory(): QwenTextEncoder {
 export function createQwenTextMeter(
   descriptor: Readonly<InputMeterDescriptor>,
   encoderFactory: QwenTextEncoderFactory = defaultEncoderFactory,
+  options?: { readonly cache?: InputTextCacheOptions },
 ): ModelInputMeter {
   const asset = acquireInputMeterAsset<QwenTextEncoder>(
     descriptor.profile,
     QWEN3_8_TEXT_ASSET_REVISION,
     `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     encoderFactory,
+    options?.cache,
   );
   let assetError: unknown;
   let plainTextConflicts: readonly string[] | undefined;

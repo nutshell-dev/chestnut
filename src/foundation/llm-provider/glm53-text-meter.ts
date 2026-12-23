@@ -10,7 +10,7 @@ import type {
 } from './input-meter-types.js';
 import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
 import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
-import { acquireInputMeterAsset } from './input-meter-asset.js';
+import { acquireInputMeterAsset, type InputTextCacheOptions } from './input-meter-asset.js';
 
 export const GLM53_TEXT_METHOD = 'glm5.3-text' as const;
 export const GLM53_TEXT_ASSET_REVISION =
@@ -58,12 +58,14 @@ function defaultEncoderFactory(): Glm53TextEncoder {
 export function createGlm53TextMeter(
   descriptor: Readonly<InputMeterDescriptor>,
   encoderFactory: Glm53TextEncoderFactory = defaultEncoderFactory,
+  options?: { readonly cache?: InputTextCacheOptions },
 ): ModelInputMeter {
   const asset = acquireInputMeterAsset<Glm53TextEncoder>(
     descriptor.profile,
     GLM53_TEXT_ASSET_REVISION,
     `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     encoderFactory,
+    options?.cache,
   );
   let assetError: unknown;
   let plainTextConflicts: readonly string[] | undefined;

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import qwenTokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/qwen3.8.tokenizer.json' with { type: 'json' };
 import { createQwenTextMeter } from '../../../src/foundation/llm-provider/qwen-text-meter.js';
+import { MAX_CACHE_BYTES, type InputTextCacheOptions } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -12,6 +13,7 @@ import type {
 const controls = new Set(qwenTokenizerSpec.added_tokens.map(token => token.content));
 const controlList = [...controls];
 const MAX_CHUNK_CODE_POINTS = 25_000;
+const TEST_CACHE_BYTES = 128 * 1024;
 type TokenizerInstance = InstanceType<typeof Tokenizer>;
 type EncodeOptions = { add_special_tokens: boolean };
 type EncodeResult = { ids: number[] };
@@ -41,10 +43,13 @@ function preinitialize(meter: ModelInputMeter): void {
   });
 }
 
-function makeFixture(encodeImplementation: EncodeImplementation = bodyEncode) {
+function makeFixture(
+  encodeImplementation: EncodeImplementation = bodyEncode,
+  cache?: InputTextCacheOptions,
+) {
   const encode = vi.fn(encodeImplementation);
   const factory = vi.fn(() => ({ encode }) as unknown as TokenizerInstance);
-  const meter = createQwenTextMeter(makeDescriptor(), factory);
+  const meter = createQwenTextMeter(makeDescriptor(), factory, cache ? { cache } : undefined);
   preinitialize(meter);
   encode.mockClear();
   return { encode, factory, meter };
@@ -98,6 +103,10 @@ function sameMeasurement(left: InputMeasurement | undefined, right: InputMeasure
 }
 
 describe('Qwen successful text cache scan lifecycle', () => {
+  it('retains the production cache byte default', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
   it('uses every non-empty real added token as a control conflict', () => {
     expect(controlList).toHaveLength(qwenTokenizerSpec.added_tokens.length);
     expect(controlList.length).toBeGreaterThan(0);
@@ -300,9 +309,9 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(encode).toHaveBeenCalledTimes(1);
   });
 
-  it('rescans and re-encodes chunks evicted by two roughly 9MB texts', () => {
-    const { encode, meter } = makeFixture();
-    const chunksPerText = 9_000_000 / MAX_CHUNK_CODE_POINTS;
+  it('rescans and re-encodes chunks evicted by two bounded-cache texts', () => {
+    const { encode, meter } = makeFixture(bodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const chunksPerText = 3;
     const first = uniqueChunkText(chunksPerText, 'first');
     const second = uniqueChunkText(chunksPerText, 'second');
     const cold = measureTextWithScanCount(meter, first.text);
@@ -324,9 +333,9 @@ describe('Qwen successful text cache scan lifecycle', () => {
     expect(encode.mock.calls.length - callsAfterEviction).toBe(chunksPerText);
   });
 
-  it('rescans and re-encodes unique chunks above the 16MiB cache capacity', () => {
-    const { encode, meter } = makeFixture();
-    const chunksPerText = Math.floor((16 * 1024 * 1024) / MAX_CHUNK_CODE_POINTS) + 1;
+  it('rescans and re-encodes unique chunks above the bounded cache capacity', () => {
+    const { encode, meter } = makeFixture(bodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const chunksPerText = Math.floor(TEST_CACHE_BYTES / MAX_CHUNK_CODE_POINTS) + 1;
     const { text, chunks } = uniqueChunkText(chunksPerText, 'capacity');
     const first = measureTextWithScanCount(meter, text);
     const callsAfterFirst = encode.mock.calls.length;
@@ -334,7 +343,7 @@ describe('Qwen successful text cache scan lifecycle', () => {
 
     expect(chunks.every(chunk => chunk.length === MAX_CHUNK_CODE_POINTS)).toBe(true);
     expect(new Set(chunks).size).toBe(chunksPerText);
-    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(16 * 1024 * 1024);
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(TEST_CACHE_BYTES);
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
     expect(first.scans).toBe(chunksPerText * controls.size);

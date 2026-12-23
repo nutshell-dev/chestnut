@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import glmTokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/glm53.tokenizer.json' with { type: 'json' };
 import { createGlm53TextMeter } from '../../../src/foundation/llm-provider/glm53-text-meter.js';
+import { MAX_CACHE_BYTES, type InputTextCacheOptions } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -11,6 +12,7 @@ import type {
 
 const controls = new Set(glmTokenizerSpec.added_tokens.map(token => token.content));
 const controlList = [...controls];
+const TEST_CACHE_BYTES = 128 * 1024;
 type TokenizerInstance = InstanceType<typeof Tokenizer>;
 
 function makeDescriptor(revision = 'phase2224-scan'): InputMeterDescriptor {
@@ -28,15 +30,21 @@ function bodyEncode(text: string): { ids: number[] } {
   return { ids: { length: text.length } as number[] };
 }
 
-function makeFixture(encodeImplementation: (text: string) => { ids: number[] } = bodyEncode) {
+function makeFixture(
+  encodeImplementation: (text: string) => { ids: number[] } = bodyEncode,
+  cache?: InputTextCacheOptions,
+) {
   const encode = vi.fn(encodeImplementation);
   const factory = vi.fn(() => ({ encode }) as unknown as TokenizerInstance);
-  const meter = createGlm53TextMeter(makeDescriptor(), factory);
+  const meter = createGlm53TextMeter(makeDescriptor(), factory, cache ? { cache } : undefined);
   return { encode, factory, meter };
 }
 
-function makeInitializedFixture(encodeImplementation: (text: string) => { ids: number[] } = bodyEncode) {
-  const fixture = makeFixture(encodeImplementation);
+function makeInitializedFixture(
+  encodeImplementation: (text: string) => { ids: number[] } = bodyEncode,
+  cache?: InputTextCacheOptions,
+) {
+  const fixture = makeFixture(encodeImplementation, cache);
   expect(fixture.meter.measure({ messages: [] })).toMatchObject({ kind: 'estimated', tokens: 0 });
   fixture.encode.mockClear();
   return fixture;
@@ -83,6 +91,10 @@ function uniqueChunkedAscii(utf16Units: number, namespace: string): string {
 }
 
 describe('GLM successful text cache scan lifecycle', () => {
+  it('retains the production cache byte default', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
   it('uses only non-empty real added tokens as control conflicts', () => {
     expect(controlList).toHaveLength(glmTokenizerSpec.added_tokens.length);
     expect(controlList.length).toBeGreaterThan(0);
@@ -275,9 +287,9 @@ describe('GLM successful text cache scan lifecycle', () => {
   });
 
   it('rescans and re-encodes unique chunks evicted by the byte bound', () => {
-    const { encode, meter } = makeInitializedFixture();
-    const first = uniqueChunkedAscii(9_000_000, 'first');
-    const second = uniqueChunkedAscii(9_000_000, 'second');
+    const { encode, meter } = makeInitializedFixture(bodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const first = uniqueChunkedAscii(75_000, 'first');
+    const second = uniqueChunkedAscii(75_000, 'second');
     const cold = measureTextWithScanCount(meter, first);
     const coldEncodeCalls = encode.mock.calls.length;
     const eviction = measureTextWithScanCount(meter, second);
@@ -298,13 +310,14 @@ describe('GLM successful text cache scan lifecycle', () => {
   });
 
   it('rescans and re-encodes unique chunks above the whole-text cache byte capacity', () => {
-    const { encode, meter } = makeInitializedFixture();
-    const text = uniqueChunkedAscii(16 * 1024 * 1024 + 1, 'large');
+    const { encode, meter } = makeInitializedFixture(bodyEncode, { maxCacheBytes: TEST_CACHE_BYTES });
+    const text = uniqueChunkedAscii(TEST_CACHE_BYTES + 1, 'large');
     const first = measureTextWithScanCount(meter, text);
     const firstEncodeCalls = encode.mock.calls.length;
     const second = measureTextWithScanCount(meter, text);
     const secondEncodeCalls = encode.mock.calls.length - firstEncodeCalls;
 
+    expect(Buffer.byteLength(text, 'utf8')).toBeGreaterThan(TEST_CACHE_BYTES);
     expect(first.measurement.kind).toBe('estimated');
     expect(second.measurement).toEqual(first.measurement);
     expect(first.scans).toBe(firstEncodeCalls * controls.size);
