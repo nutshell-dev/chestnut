@@ -390,12 +390,9 @@ export async function readLatestCancellationObservation(
   };
 }
 
-export function nextBackoffMs(
-  previousAttempts: number,
-  baseMs: number = CANCELLATION_BACKOFF_BASE_MS,
-): number {
+export function nextBackoffMs(previousAttempts: number): number {
   const exponent = Math.min(Math.max(previousAttempts, 0), 6);
-  return Math.min(baseMs * 2 ** exponent, CANCELLATION_RECHECK_CAP_MS);
+  return Math.min(CANCELLATION_BACKOFF_BASE_MS * 2 ** exponent, CANCELLATION_RECHECK_CAP_MS);
 }
 
 export function targetIdentity(target: CancelTarget): TaskExecutionIdentity {

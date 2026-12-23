@@ -192,8 +192,6 @@ export interface AsyncTaskSystemOptions {
   maxConcurrent?: number;
   auditWriter: AuditLog;
   retryBaseDelayMs?: number;
-  /** Optional cancellation retry backoff base in ms (defaults to CANCELLATION_BACKOFF_BASE_MS). */
-  readonly cancellationBackoffBaseMs?: number;
   parentStreamLog?: StreamLog;
 
   /**

@@ -540,9 +540,6 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
       completion: { commit: (t, r, o) => completionOwner.complete(t, r, o) },
       processing: completionOwner,
       inspectCompletion: taskId => completionOwner.inspect(taskId),
-      ...(options.cancellationBackoffBaseMs !== undefined
-        ? { backoffBaseMs: options.cancellationBackoffBaseMs }
-        : {}),
       postProcessors: this.postProcessors,
       deliverySink: this.deliverySink,
       ...(options.selfInbox !== undefined ? { selfInbox: options.selfInbox } : {}),
