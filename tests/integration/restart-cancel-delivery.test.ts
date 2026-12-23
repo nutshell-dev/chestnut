@@ -52,6 +52,31 @@ async function bounded<T>(pending: Promise<T>, ms: number, label: string): Promi
   }
 }
 
+async function runConfirmedCliStatus(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv,
+  cwd: string,
+): Promise<Awaited<ReturnType<typeof runChildProcess>>> {
+  let latest: Awaited<ReturnType<typeof runChildProcess>> | undefined;
+  await waitFor(async () => {
+    const res = await runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
+      env,
+      cwd,
+      timeoutMs: WORKER_TIMEOUT_MS,
+    });
+    latest = res;
+    // Consumer B persists a brief `unknown` (`stop_request_inflight`) observation
+    // while each 2s backoff recheck is in flight; CLI honestly exits 1 during that
+    // transient window and returns 0 once the recheck confirms `applied` again.
+    if (res.status === 1 && res.stderr.includes('Task state could not be confirmed')) {
+      return false;
+    }
+    return true;
+  }, F_WAIT_BUDGET_MS);
+  if (latest === undefined) throw new Error(`CLI status did not run: ${args.join(' ')}`);
+  return latest;
+}
+
 interface CaseScope {
   fixture(tag: string): {
     root: string;
@@ -308,14 +333,12 @@ describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition'
         NODE_ENV: 'test',
         GIT_CONFIG_NOSYSTEM: '1',
       };
-      const cliJson = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice', '--json'], {
-        env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
-      });
+      const [cliJson, cliText] = await Promise.all([
+        runConfirmedCliStatus(['task', 'status', taskId, '--claw', 'alice', '--json'], cliEnvelope, f.root),
+        runConfirmedCliStatus(['task', 'status', taskId, '--claw', 'alice'], cliEnvelope, f.root),
+      ]);
       expect(cliJson.status, cliJson.stderr).toBe(0);
       expect(JSON.parse(cliJson.stdout)).toMatchObject({ cancellation: { state: 'applied' } });
-      const cliText = await runChildProcess(process.execPath, [CLI_ENTRY, 'task', 'status', taskId, '--claw', 'alice'], {
-        env: cliEnvelope, cwd: f.root, timeoutMs: WORKER_TIMEOUT_MS,
-      });
       expect(cliText.status, cliText.stderr).toBe(0);
       expect(cliText.stdout).toContain('取消：执行者已接收，尚未确认执行结束。');
 
