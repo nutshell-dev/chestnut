@@ -10,6 +10,8 @@ import {
 } from '../../../src/foundation/config-store/index.js';
 import type { ConfigStoreErrorCode } from '../../../src/foundation/config-store/errors.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import * as processExec from '../../../src/foundation/process-exec/index.js';
 import type {
   ProcessEvidence,
@@ -22,12 +24,11 @@ import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 // Epoch fixture + staleMs: 0 makes the holder immediately eligible for inspection.
 
 // Virtual time only: two rounds exercise repeated observations and raw-fact deduplication.
-const LOCK_POLL_MS = 1;
 const LOCK_OBSERVATION_ROUNDS = 2;
 const LOCK_OPTIONS = {
   staleMs: 0,
-  pollMs: LOCK_POLL_MS,
-  acquireTimeoutMs: LOCK_POLL_MS * LOCK_OBSERVATION_ROUNDS,
+  pollMs: 1,
+  acquireTimeoutMs: LOCK_OBSERVATION_ROUNDS,
 } as const;
 
 const OLD = new Date(0).toISOString();
@@ -35,8 +36,6 @@ const EVIDENCE: ProcessEvidence = { version: 1, atMs: 0, facts: [] };
 const SELF_CAPTURE = {
   kind: 'captured', value: 'self-ref' as ProcessRef, evidence: EVIDENCE,
 } as const;
-/** Full-file contention can delay this fake-timer/disk-observation test. */
-const LOCK_OBSERVATION_TEST_TIMEOUT_MS = 30_000;
 
 let tempDir: string;
 let configPath: string;
@@ -217,7 +216,7 @@ describe('ConfigStore persisted holder observations', () => {
     const records = readRecords();
     expect(inspect).toHaveBeenCalledTimes(LOCK_OBSERVATION_ROUNDS);
     expect(records).toHaveLength(LOCK_OBSERVATION_ROUNDS);
-    expect(records.map(record => record.atMs)).toEqual([0, LOCK_POLL_MS]);
+    expect(records.map(record => record.atMs)).toEqual([0, 1]);
     expect(records.every(record => record.lockRaw === raw && record.decision === 'wait')).toBe(true);
     for (const record of records) expect(record.outcome).toEqual(outcome);
     expect(records[0].outcome).toEqual(outcome);
@@ -520,14 +519,14 @@ describe('ConfigStore persisted holder observations', () => {
     await catchStoreError(
       runLock(() => { calls += 1; }),
       'lock_timeout',
-      LOCK_OBSERVATION_TEST_TIMEOUT_MS - 5_000,
+      PROCESS_EXEC_DEFAULT_TIMEOUT_MS - WAIT_FOR_DEFAULT_BUDGET_MS,
     );
 
     expect(calls).toBe(0);
     expect(fs.readFileSync(`${configPath}.lock`, 'utf8')).toBe(replacement);
     expect(readRecords()[0]).toMatchObject({ lockRaw: raw, decision: 'consider_reclaim' });
     expect(fs.readdirSync(tempDir).filter(name => name.includes('.reclaim-'))).toEqual([]);
-  }, LOCK_OBSERVATION_TEST_TIMEOUT_MS);
+  }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
 
   it('keeps the original business exception object for both public lock entries', async () => {
     const syncError = new Error('sync business failure');

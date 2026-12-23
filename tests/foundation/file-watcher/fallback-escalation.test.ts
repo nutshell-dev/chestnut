@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { createWatcher } from '../../../src/foundation/file-watcher/index.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 import path from 'node:path';
 // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
 import { mkdtempSync, promises as fsPromises, rmSync, writeFileSync, type Stats } from 'node:fs';
@@ -11,13 +12,6 @@ import os from 'node:os';
  * contract ratchet pins its value at 5.
  */
 const EXPECTED_ESCALATION_FAILURE_COUNT = 5;
-
-/**
- * Fallback poller 加速 poll interval（test 内）— 注入 createWatcher 让 fallback 路径 10ms tick.
- * Derivation: 10ms << EXPECTED_ESCALATION_FAILURE_COUNT (5) × prod default poll (500ms) = 2500ms /
- * 比 prod default (500ms) 快 50× 加速 test / phase 372 后 wait budget 已由 Promise event 替代.
- */
-const FAST_POLL_MS = 10;
 
 /**
  * Reset observation poll count — 测 fallback reset 后再观察 N 次 poll 内不再 escalate.
@@ -72,7 +66,7 @@ describe('fallback poller escalation', () => {
       const fallbackLimitResetP = new Promise<void>((r) => { fallbackLimitResetResolve = r; });
       const watcher = createWatcher(testFile, callback, {
         stability: 'immediate',
-        fallbackPollMs: FAST_POLL_MS,
+        fallbackPollMs: WAIT_FOR_DEFAULT_POLL_MS,
         onError: (err, context) => {
           errors.push({ err, context });
           if (context === 'fallback_limit_reset') fallbackLimitResetResolve();
@@ -123,7 +117,7 @@ describe('fallback poller escalation', () => {
 
       const watcher = createWatcher(testFile, callback, {
         stability: 'immediate',
-        fallbackPollMs: FAST_POLL_MS,
+        fallbackPollMs: WAIT_FOR_DEFAULT_POLL_MS,
         onError: (err, context) => {
           errors.push({ err, context });
           if (context === 'fallback_limit_reset') fallbackLimitResetResolve();
@@ -158,7 +152,7 @@ describe('fallback poller escalation', () => {
 
       const watcher = createWatcher(testFile, callback, {
         stability: 'immediate',
-        fallbackPollMs: FAST_POLL_MS,
+        fallbackPollMs: WAIT_FOR_DEFAULT_POLL_MS,
         onError: (err, context) => {
           errors.push({ err, context });
           if (context === 'fallback_limit_reset') fallbackLimitResetResolve();
@@ -192,7 +186,7 @@ describe('fallback poller escalation', () => {
     const callback = vi.fn(() => { throw new Error('fallback primary'); });
     const watcher = createWatcher(testFile, callback, {
       stability: 'immediate',
-      fallbackPollMs: FAST_POLL_MS,
+      fallbackPollMs: WAIT_FOR_DEFAULT_POLL_MS,
       onError: (_err, context) => {
         contexts.push(context);
         throw new Error('fallback sink');
@@ -233,7 +227,7 @@ describe('fallback poller escalation', () => {
 
       const watcher = createWatcher(testFile, callback, {
         stability: 'immediate',
-        fallbackPollMs: FAST_POLL_MS,
+        fallbackPollMs: WAIT_FOR_DEFAULT_POLL_MS,
         onError: (err, context) => {
           errors.push({ err, context });
         },

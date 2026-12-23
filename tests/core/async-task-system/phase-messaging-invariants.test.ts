@@ -24,8 +24,6 @@ import type { ToolTask } from '../../../src/core/async-task-system/types.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
-const TEST_RETRY_BASE_DELAY_MS = 1; // 1ms 基址使重试分支无需真实等待。
-
 const mockWriteInboxAsync = vi.fn().mockResolvedValue(undefined) as unknown as typeof writeInboxAsync;
 
 const mockWatcherFactory = vi.fn((_path: string, _callback: unknown) => ({
@@ -139,7 +137,7 @@ describe('phase879.test.ts', () => {
         {
           fs: makeMockFs(),
           auditWriter: makeMockAudit().audit,
-          retryBaseDelayMs: TEST_RETRY_BASE_DELAY_MS,
+          retryBaseDelayMs: 1,
           moveTaskToDone,
           moveTaskToFailed,
         },

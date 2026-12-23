@@ -21,12 +21,6 @@ import { completeSubtask } from '../helpers/contract-subtask.js';
 // phase 1465: 旧全局 reset hook 早已移除；Phase 1201 Step D 起并发闸门整体删除，
 // duplicate submit 由 queued fresh-read status/attempt 规则决定。
 
-/**
- * Retry exponential backoff base delay: set to 0 in tests because the retry
- * count assertions do not depend on real wall-clock backoff delays.
- */
-const RETRY_BASE_DELAY_MS = 0;
-
 let testDir: string;
 let clawDir: string;
 
@@ -48,7 +42,7 @@ async function completeSubtaskWithRetry(
       return await completeSubtask(manager, params);
     } catch (e: any) {
       if (e?.message?.includes('Cannot start verification') && attempt < maxRetries - 1) {
-        await new Promise(r => setTimeout(r, RETRY_BASE_DELAY_MS * Math.pow(2, attempt)));
+        await new Promise(r => setTimeout(r));
         continue;
       }
       throw e;

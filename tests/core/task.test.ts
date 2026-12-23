@@ -27,7 +27,7 @@ import type { LLMOrchestrator, LLMStreamChunk } from '../../src/foundation/llm-o
 import { TASK_AUDIT_EVENTS } from '../../src/core/async-task-system/audit-events.js';
 
 import { SUBAGENT_AUDIT_EVENTS } from '../../src/core/subagent/audit-events.js';
-import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS, SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { TEST_LLM_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS, SUBAGENT_SHORT_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 import { SUBAGENT_TIMEOUT_MS } from '../../src/core/subagent/index.js';
 import { makeAudit, makeMockAudit, waitForAuditEvent, waitForNextAuditEvent } from '../helpers/audit.js';
 import { createTestTaskSystem, createMockWatcherFactory } from '../helpers/task-system.js';
@@ -37,7 +37,6 @@ import { makeTestPreparedSubagentInput } from '../helpers/agent-access.js';
 
 // Immediate shutdown forces the timeout path without a real wait.
 // Bounded inbox delivery wait shared by timeout and fallback scenarios.
-const INBOX_DELIVERY_BUDGET_MS = 15_000;
 
 /**
  * Convert LLMResponse to stream chunks for mock
@@ -434,7 +433,7 @@ describe('Task System + SubAgent', () => {
       }
 
       // 等待超时触发 + 任务完成 + inbox 写入
-      await waitForAnyFile(path.join(ctx.tempDir, 'inbox', 'pending'), (f) => f.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
+      await waitForAnyFile(path.join(ctx.tempDir, 'inbox', 'pending'), (f) => f.endsWith('.md'), WAIT_FOR_DEFAULT_BUDGET_MS * 3);
 
       // inbox 中有 is_error: true 的消息（验证 executeTask catch 被执行）
       const inboxDir = path.join(ctx.tempDir, 'inbox', 'pending');
@@ -569,7 +568,7 @@ describe('Task System + SubAgent', () => {
       ctx.replaceTaskSystem(recovered);
       await recovered.initialize();
       await recovered.startDispatch();
-      const inboxName = await waitForAnyFile(inboxDir, file => file.endsWith('.md'), INBOX_DELIVERY_BUDGET_MS);
+      const inboxName = await waitForAnyFile(inboxDir, file => file.endsWith('.md'), WAIT_FOR_DEFAULT_BUDGET_MS * 3);
       const message = decodeInbox(await fs.readFile(path.join(inboxDir, inboxName), 'utf8'));
       const body = JSON.parse(message.content) as Record<string, unknown>;
       expect(message.type).toBe('task_result');

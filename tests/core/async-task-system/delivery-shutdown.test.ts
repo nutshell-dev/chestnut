@@ -14,6 +14,7 @@ import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
+import { DEFAULT_RETRY_BASE_DELAY_MS } from '../../../src/core/async-task-system/constants.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
@@ -29,8 +30,6 @@ import {
   type DeliveryDriver,
 } from '../../../src/core/async-task-system/delivery-driver.js';
 
-const RETRY_BACKOFF_WINDOW_MS = 500;
-const RETRY_DUE_ADVANCE_MS = 600;
 import {
   deliveryPacketSha256,
   readDeliverySubmission,
@@ -194,7 +193,7 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
       packetId: packet.packetId,
       attemptId: uuidFor(5001),
       endedAt: '2026-12-02T00:00:01.000Z',
-      nextAt: new Date(nowMs + RETRY_BACKOFF_WINDOW_MS).toISOString(),
+      nextAt: new Date(nowMs + DEFAULT_RETRY_BASE_DELAY_MS).toISOString(),
       result: 'failed',
       error: { message: 'prior transport failure' },
     });
@@ -208,7 +207,7 @@ describe('Phase 2296 Step E: delivery shutdown and lifecycle', () => {
 
     // The persisted nextAttemptAt is the recovery reference; once due, a fresh
     // driver must retry the same packet without any in-memory state.
-    nowMs += RETRY_DUE_ADVANCE_MS;
+    nowMs += DEFAULT_RETRY_BASE_DELAY_MS + 100;
     const secondSend = vi.fn(async () => undefined);
     const second = makeDriver({ send: secondSend, now: clock, monotonicNow: clock });
     await second.initialize();

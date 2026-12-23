@@ -19,7 +19,7 @@ import { createDialogStore } from '../../src/foundation/dialog-store/index.js';
 import type { LLMResponse } from '../../src/foundation/llm-provider/types.js';
 import type { LLMOrchestrator, LLMStreamChunk } from '../../src/foundation/llm-orchestrator/index.js';
 import { SUBAGENT_AUDIT_EVENTS } from '../../src/core/subagent/audit-events.js';
-import { SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS, SUBAGENT_SHORT_TIMEOUT_MS, WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 import { makeAudit, makeMockAudit } from '../helpers/audit.js';
 import { ToolExecutor } from '../../src/foundation/tools/index.js';
 import type { FileSystem } from '../../src/foundation/fs/types.js';
@@ -317,8 +317,7 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
         stream: vi.fn(),
       } as unknown as LLMOrchestrator;
 
-      const SHORT_IDLE_TIMEOUT_MS = 100;
-      const IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS = SHORT_IDLE_TIMEOUT_MS + 50;
+      const IDLE_TIMEOUT_EXCEEDED_ADVANCE_MS = SUBAGENT_SHORT_TIMEOUT_MS + WAIT_FOR_DEFAULT_POLL_MS;
       const agent = new SubAgent({
       inheritedAccess: makeTestAgentAccess(),
       permissionChecker: makeTestPermissionChecker(),
@@ -344,7 +343,7 @@ function createMockLLM(responses: LLMResponse[]): LLMOrchestrator {
         fs: ctx.mockFs,
         maxSteps: 20,
         timeoutMs: SUBAGENT_LONG_TIMEOUT_MS, // main timeout is long
-        idleTimeoutMs: SHORT_IDLE_TIMEOUT_MS,
+        idleTimeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
         onIdleTimeout,
         taskStreamWriter: new NoopStreamWriter(),
         sink: new NoopLifecycleSink(),

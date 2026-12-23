@@ -17,7 +17,7 @@ import type { Tool } from '../../../src/foundation/tool-protocol/index.js';
 import type { ExecContext } from '../../../src/foundation/tool-protocol/index.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { makeAudit } from '../../helpers/audit.js';
-import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 
 describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
   let registry: ToolRegistryImpl;
@@ -92,7 +92,6 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
 
   it('abort-ignoring tool stays stopping after cleanup budget until its real late settlement (反向 3)', async () => {
     vi.useFakeTimers();
-    const EXECUTION_TIMEOUT_MS = 200;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => { release = resolve; });
     const tool: Tool = {
@@ -112,11 +111,11 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
 
     const start = Date.now();
     const ref = await executor.begin({
-      toolName: 'stubborn', args: {}, ctx: makeCtx(audit), timeoutMs: EXECUTION_TIMEOUT_MS,
+      toolName: 'stubborn', args: {}, ctx: makeCtx(audit), timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
     });
     let settled = false;
     void ref.completion.then(() => { settled = true; });
-    await vi.advanceTimersByTimeAsync(EXECUTION_TIMEOUT_MS + TOOL_EXEC_CLEANUP_BUDGET_MS);
+    await vi.advanceTimersByTimeAsync(SUBAGENT_SHORT_TIMEOUT_MS + TOOL_EXEC_CLEANUP_BUDGET_MS);
 
     expect(settled).toBe(false);
     expect(auditEvents.some(([type]) => type === 'tool_execution_cleanup_pending')).toBe(true);
@@ -124,7 +123,7 @@ describe('ToolExecutor timeout cleanup barrier (phase 1269 Step D)', () => {
 
     release();
     const final = await ref.completion;
-    expect(Date.now() - start).toBe(EXECUTION_TIMEOUT_MS + TOOL_EXEC_CLEANUP_BUDGET_MS);
+    expect(Date.now() - start).toBe(SUBAGENT_SHORT_TIMEOUT_MS + TOOL_EXEC_CLEANUP_BUDGET_MS);
     expect(final.actualResult?.content).toBe('eventual real output');
     expect(final.presentedResult.success).toBe(false);
     expect(final.presentedResult.content).toContain('execution limit');

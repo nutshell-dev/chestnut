@@ -3,7 +3,7 @@ import * as path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { WatcherFactory, WatchEvent } from '../../src/foundation/file-watcher/index.js';
 import { createTrackedTempDir, cleanupTempDir } from '../utils/temp.js';
-import { WAIT_FOR_DEFAULT_BUDGET_MS } from './test-timeouts.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS } from './test-timeouts.js';
 import { waitForAnyFile, waitForCompleteFile } from './wait-for-file.js';
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -21,9 +21,6 @@ type TrackedOutcome<T> =
   | { kind: 'failure'; error: unknown };
 
 const POLLING_KINDS: readonly PollingKind[] = ['CompleteFile', 'AnyFile'];
-const FAKE_TIMEOUT_MS = 20; // fake timer 立即推进；20ms 足以设置独立 timeout 与 interval 顺序。
-const TIMEOUT_POLL_MARGIN_MS = 100; // poll 晚于 timeout 100ms，推进 timeout 时不会发起真实 IO。
-const NO_WATCHER_POLL_MS = 10; // event-loop tick 1–5ms ×2，避免真实轮询测试 busy-spin。
 const REPEATED_POLL_WINDOWS = 3; // 推进三个旧轮询窗口即可证明 interval 已撤销。
 
 interface PollingWatchHarness {
@@ -84,7 +81,7 @@ function startPollingWait(
   root: string,
   watcherFactory?: WatcherFactory,
   timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
-  pollIntervalMs = NO_WATCHER_POLL_MS,
+  pollIntervalMs = WAIT_FOR_DEFAULT_POLL_MS,
 ): Promise<string> {
   if (kind === 'CompleteFile') {
     return waitForCompleteFile(path.join(root, 'complete.txt'), /complete/, timeoutMs, {
@@ -206,7 +203,7 @@ describe('polling watcher close barrier and error fidelity', () => {
         const deadlines: Array<ReturnType<typeof setTimeout>> = [];
         const intervalSpy = vi.spyOn(globalThis, 'setInterval').mockImplementation((callback, delay, ...args) => {
           const handle = nativeInterval(callback, delay, ...args);
-          if (delay === NO_WATCHER_POLL_MS) {
+          if (delay === WAIT_FOR_DEFAULT_POLL_MS) {
             intervals.push(handle);
             registered = true;
             pollingStarted.release();
@@ -327,13 +324,13 @@ describe('polling watcher close barrier and error fidelity', () => {
           kind,
           tempDir,
           harness.factory,
-          FAKE_TIMEOUT_MS,
-          FAKE_TIMEOUT_MS + TIMEOUT_POLL_MARGIN_MS,
+          WAIT_FOR_DEFAULT_POLL_MS * 2,
+          WAIT_FOR_DEFAULT_POLL_MS * 2 + WAIT_FOR_DEFAULT_POLL_MS * 10,
         ));
 
         try {
           await harness.created;
-          await vi.advanceTimersByTimeAsync(FAKE_TIMEOUT_MS);
+          await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS * 2);
           await harness.closeStarted;
           expect(tracked.isSettled()).toBe(false);
           expect(harness.closeCalls()).toBe(1);
@@ -345,7 +342,7 @@ describe('polling watcher close barrier and error fidelity', () => {
           if (closeMode === 'resolve') {
             expect(rejection).toBeInstanceOf(Error);
             expect((rejection as Error).message).toContain(`waitFor${kind} timeout`);
-            expect((rejection as Error).message).toContain(`${FAKE_TIMEOUT_MS}ms`);
+            expect((rejection as Error).message).toContain(`${WAIT_FOR_DEFAULT_POLL_MS * 2}ms`);
           } else {
             expect(rejection).toBeInstanceOf(AggregateError);
             const errors = (rejection as AggregateError).errors;
@@ -473,7 +470,7 @@ describe('polling watcher close barrier and error fidelity', () => {
         tempDir,
         harness.factory,
         WAIT_FOR_DEFAULT_BUDGET_MS,
-        NO_WATCHER_POLL_MS,
+        WAIT_FOR_DEFAULT_POLL_MS,
       ));
 
       try {
@@ -486,7 +483,7 @@ describe('polling watcher close barrier and error fidelity', () => {
 
         harness.emit(matchingEvent(kind, tempDir));
         harness.emit(matchingEvent(kind, tempDir));
-        await vi.advanceTimersByTimeAsync(NO_WATCHER_POLL_MS * REPEATED_POLL_WINDOWS);
+        await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS * REPEATED_POLL_WINDOWS);
 
         expect(ioMock.mock.calls.length).toBe(callCountAfterWinner);
         expect(harness.closeCalls()).toBe(1);
@@ -496,7 +493,7 @@ describe('polling watcher close barrier and error fidelity', () => {
         expect(await tracked.result).toEqual({ kind: 'success', value: expected });
 
         harness.emit(matchingEvent(kind, tempDir));
-        await vi.advanceTimersByTimeAsync(NO_WATCHER_POLL_MS * REPEATED_POLL_WINDOWS);
+        await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS * REPEATED_POLL_WINDOWS);
         expect(ioMock.mock.calls.length).toBe(callCountAfterWinner);
         expect(harness.closeCalls()).toBe(1);
       } finally {
@@ -545,7 +542,7 @@ describe('polling watcher close barrier and error fidelity', () => {
         const callCountAfterFirstRead = ioMock.mock.calls.length;
         harness.emit(matchingEvent(kind, tempDir));
         harness.emit(matchingEvent(kind, tempDir));
-        await vi.advanceTimersByTimeAsync(NO_WATCHER_POLL_MS * REPEATED_POLL_WINDOWS);
+        await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS * REPEATED_POLL_WINDOWS);
 
         expect(maxActiveReads).toBe(1);
         expect(ioMock.mock.calls.length).toBe(callCountAfterFirstRead);
@@ -578,8 +575,8 @@ describe('polling watcher close barrier and error fidelity', () => {
         kind,
         tempDir,
         harness.factory,
-        FAKE_TIMEOUT_MS,
-        FAKE_TIMEOUT_MS + TIMEOUT_POLL_MARGIN_MS,
+        WAIT_FOR_DEFAULT_POLL_MS * 2,
+        WAIT_FOR_DEFAULT_POLL_MS * 2 + WAIT_FOR_DEFAULT_POLL_MS * 10,
       ));
       const readStarted = createGate();
       const readReleased = createGate();
@@ -605,7 +602,7 @@ describe('polling watcher close barrier and error fidelity', () => {
 
         harness.emit(matchingEvent(kind, tempDir));
         await readStarted.promise;
-        await vi.advanceTimersByTimeAsync(FAKE_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS * 2);
         expect(tracked.isSettled()).toBe(false);
         expect(harness.closeCalls()).toBe(0);
 

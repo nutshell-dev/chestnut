@@ -20,7 +20,8 @@ import type { LLMStreamChunk } from '../../src/foundation/llm-orchestrator/index
 import {
   LLMAllProvidersFailedError,
 } from '../../src/foundation/llm-orchestrator/errors.js';
-import { TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { SUBAGENT_LONG_TIMEOUT_MS, TEST_LLM_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../src/foundation/llm-orchestrator/defaults.js';
 import { providerStatesOf } from './llm-orchestrator/test-internals.js';
 import { testProviderConnection, testProviderFactory } from '../helpers/llm-provider.js';
 
@@ -197,9 +198,7 @@ function createAnthropicSseResponse(text: string): Response {
     });
 
     it('should cap backoff at 30 seconds', async () => {
-      const BACKOFF_CAP_BASE_DELAY_MS = 20_000;
-      const MAX_BACKOFF_CAP_MS = 30_000;
-      const SUB_CAP_STEP_MS = MAX_BACKOFF_CAP_MS - 1;
+      const SUB_CAP_STEP_MS = LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - 1;
       const events: Array<{ type: string; backoffMs?: number }> = [];
 
       vi.useFakeTimers();
@@ -215,7 +214,7 @@ function createAnthropicSseResponse(text: string): Response {
         lifecycle: { mode: 'ephemeral' },
           primary: primaryConfig,
           maxAttempts: 5,
-          retryDelayMs: BACKOFF_CAP_BASE_DELAY_MS,
+          retryDelayMs: LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - SUBAGENT_LONG_TIMEOUT_MS,
           events: { emit: (event) => { events.push(event as { type: string; backoffMs?: number }); } },
           providerFactory: testProviderFactory,
         });
@@ -225,7 +224,7 @@ function createAnthropicSseResponse(text: string): Response {
         });
 
         // Retry 1: min(20_000 * 2^0 * 1.0, 30_000) = 20_000ms
-        await vi.advanceTimersByTimeAsync(BACKOFF_CAP_BASE_DELAY_MS);
+        await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - SUBAGENT_LONG_TIMEOUT_MS);
         expect(fetchMock()).toHaveBeenCalledTimes(2);
 
         // Retry 2: min(20_000 * 2^1 * 1.0, 30_000) = 30_000ms (actually hits 30s cap!)
@@ -235,7 +234,7 @@ function createAnthropicSseResponse(text: string): Response {
         expect(fetchMock()).toHaveBeenCalledTimes(3);
 
         // Retry 3: min(20_000 * 2^2 * 1.0, 30_000) = 30_000ms (still capped at 30s)
-        await vi.advanceTimersByTimeAsync(MAX_BACKOFF_CAP_MS);
+        await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
         await callPromise;
 
         expect(fetchMock()).toHaveBeenCalledTimes(4);
@@ -243,9 +242,9 @@ function createAnthropicSseResponse(text: string): Response {
           .filter((event) => event.type === 'retry_scheduled')
           .map((event) => event.backoffMs);
         expect(scheduled).toEqual([
-          BACKOFF_CAP_BASE_DELAY_MS,
-          MAX_BACKOFF_CAP_MS,
-          MAX_BACKOFF_CAP_MS,
+          LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - SUBAGENT_LONG_TIMEOUT_MS,
+          LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+          LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
         ]);
       } finally {
         randomSpy.mockRestore();

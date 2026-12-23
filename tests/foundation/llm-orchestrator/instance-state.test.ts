@@ -19,9 +19,7 @@ import {
   type LLMInstanceStateV5,
 } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-
-/** Persisted policy fixture; this state round-trip never waits for the delay. */
-const RETIRED_VIEW_RETRY_DELAY_MS = 10;
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -68,7 +66,7 @@ function validConfigurationEvidence(): ConfigurationEvidence {
       {
         viewId: 'view-old', generation: 0, createdAtMs: 50,
         candidates: [recordedCandidate('provider-old', 'op-old', 0)], maxAttempts: 1,
-        retryDelayMs: RETIRED_VIEW_RETRY_DELAY_MS,
+        retryDelayMs: WAIT_FOR_DEFAULT_POLL_MS, // persisted policy fixture; never waited on
       },
     ],
     retiredHealth: [{
