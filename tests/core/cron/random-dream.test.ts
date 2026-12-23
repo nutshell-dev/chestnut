@@ -31,7 +31,6 @@ import { prepareRandomDreamInputFixture } from '../memory/random-dream-prepare-f
 
 const mockWritePendingSubAgentTask = vi.fn();
 
-const MISSING_CLAWS_RUNNER_TIMEOUT_MS = 30_000; // Vitest runner 上限；与 dream handler 的轮询/超时无关。
 const POLL_CYCLE_ADVANCE_MS = 30_001; // fake clock 越过一个既有 30s poll 周期。
 const DREAM_TIMEOUT_ADVANCE_MS = 3_600_001; // fake clock 越过既有 1h subagent deadline。
 
@@ -144,7 +143,7 @@ describe('runRandomDream', () => {
   it('claws 目录不存在时直接返回', async () => {
     await expect(runRandomDream(makeOpts(chestnutRoot, motionDir))).resolves.toBeUndefined();
     expect(mockWritePendingSubAgentTask).not.toHaveBeenCalled();
-  }, MISSING_CLAWS_RUNNER_TIMEOUT_MS);
+  });
 
   it('claws 目录存在但无 archive 契约时直接返回', async () => {
     await fs.mkdir(path.join(chestnutRoot, 'claws', 'claw-1', 'contract', 'archive'), { recursive: true });

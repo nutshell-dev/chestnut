@@ -54,7 +54,6 @@ import { seedOwnerIntent } from '../../helpers/process-owner.js';
 // Business deadlines, observation waits, polling, and Vitest runner ceilings are independent.
 const JOIN_SUCCESS_BOOT_DEADLINE_MS = 5_000;
 const ENSURE_AUDIT_WAIT_BUDGET_MS = 5_000;
-const JOIN_TIMEOUT_RUNNER_TIMEOUT_MS = 30_000;
 const WINNER_PID_WAIT_BUDGET_MS = 5_000;
 const WINNER_PID_POLL_INTERVAL_MS = 5;
 
@@ -634,7 +633,7 @@ describe('ensureRunning', () => {
     } finally {
       vi.useRealTimers();
     }
-  }, JOIN_TIMEOUT_RUNNER_TIMEOUT_MS);
+  });
 
   it('two concurrent ensureRunning: exactly one spawned, one joined with the winner generation', async () => {
     const { audit: auditA } = makeAudit();
