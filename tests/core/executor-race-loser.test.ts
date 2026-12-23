@@ -16,9 +16,8 @@ import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
 import { waitFor } from '../helpers/wait-for.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 
-const RACE_TIMEOUT_MS = 50;
-const NON_TIMEOUT_EXECUTION_BUDGET_MS = 5_000;
 
 describe('executor race-loser audit (phase 816 B2)', () => {
   let tempDir: string;
@@ -71,9 +70,9 @@ describe('executor race-loser audit (phase 816 B2)', () => {
       toolName: 'slow-throw',
       args: {},
       ctx,
-      timeoutMs: RACE_TIMEOUT_MS,
+      timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
     });
-    await vi.advanceTimersByTimeAsync(RACE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(SUBAGENT_SHORT_TIMEOUT_MS);
     const result = (await ref.completion).presentedResult;
     vi.useRealTimers();
 
@@ -121,7 +120,7 @@ describe('executor race-loser audit (phase 816 B2)', () => {
       toolName: 'fast-ok',
       args: {},
       ctx,
-      timeoutMs: NON_TIMEOUT_EXECUTION_BUDGET_MS,
+      timeoutMs: WAIT_FOR_DEFAULT_BUDGET_MS,
     });
 
     expect(result.success).toBe(true);

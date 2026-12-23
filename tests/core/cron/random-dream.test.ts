@@ -16,7 +16,7 @@ import * as fsSync from 'fs';
 import { promises as fs } from 'fs';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
-import { runRandomDream, type RandomDreamOptions } from '../../../src/core/memory/random-dream.js';
+import { runRandomDream, DEFAULT_PULSE_INTERVAL_MS, DEFAULT_RANDOM_DREAM_TIMEOUT_MS, type RandomDreamOptions } from '../../../src/core/memory/random-dream.js';
 import { RANDOM_DREAM_SYSTEM_PROMPT } from '../../../src/core/memory/prompts/random-dream.js';
 import { MEMORY_AUDIT_EVENTS } from '../../../src/core/memory/audit-events.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
@@ -30,9 +30,6 @@ import { prepareRandomDreamInputFixture } from '../memory/random-dream-prepare-f
 // ─── AsyncTaskSystem mock ──────────────────────────────────────────
 
 const mockWritePendingSubAgentTask = vi.fn();
-
-const POLL_CYCLE_ADVANCE_MS = 30_001; // fake clock 越过一个既有 30s poll 周期。
-const DREAM_TIMEOUT_ADVANCE_MS = 3_600_001; // fake clock 越过既有 1h subagent deadline。
 
 function makeMockTaskSystem(): AsyncTaskSystem {
   return {
@@ -252,7 +249,7 @@ Prompt: ...
         const runPromise = runRandomDream(makeOpts(chestnutRoot, motionDir));
 
         // 推进一个轮询周期（30 秒）
-        await vi.advanceTimersByTimeAsync(POLL_CYCLE_ADVANCE_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_PULSE_INTERVAL_MS + 1);
 
         // 此时 outbox 应仍为空（未完成）
         const outboxContentsBefore = readOutboxPending(motionDir);
@@ -266,7 +263,7 @@ Prompt: ...
         );
 
         // 推进下一个轮询周期
-        await vi.advanceTimersByTimeAsync(POLL_CYCLE_ADVANCE_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_PULSE_INTERVAL_MS + 1);
         await runPromise;
 
         // 现在 self-inbox 应有消息
@@ -451,7 +448,7 @@ Prompt: ...
       // discover 现为真实 async I/O（structured archive query）：fake timer 只控制 timer，
       // 直接等 schedule 后 state 真实落盘（atomic write 返回），再一次推进 fake clock 验证 1h deadline
       await statePersisted;
-      await vi.advanceTimersByTimeAsync(DREAM_TIMEOUT_ADVANCE_MS);
+      await vi.advanceTimersByTimeAsync(DEFAULT_RANDOM_DREAM_TIMEOUT_MS + 1);
       await runPromise;
 
       // 不应写 outbox；pending entry 已持久化
@@ -566,7 +563,7 @@ insight B
         expect(state.pendingLateSettle[0].taskId).toBe(taskId);
         expect(state.pendingLateSettle[0].contractIds).toEqual(['contract-001', 'contract-002', 'contract-003']);
 
-        await vi.advanceTimersByTimeAsync(DREAM_TIMEOUT_ADVANCE_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_RANDOM_DREAM_TIMEOUT_MS + 1);
         await runPromise;
       } finally {
         vi.useRealTimers();
@@ -603,8 +600,8 @@ insight
           completedContractIds: [],
           pendingLateSettle: [{
             taskId: 'pending-task-1',
-            scheduledAt: now - 3600_000,
-            expectedTimeoutAt: now + 3600_000,
+            scheduledAt: now - DEFAULT_RANDOM_DREAM_TIMEOUT_MS,
+            expectedTimeoutAt: now + DEFAULT_RANDOM_DREAM_TIMEOUT_MS,
             contractIds: ['contract-001', 'contract-002'],
           }],
         }),

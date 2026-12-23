@@ -8,6 +8,9 @@ export const DEFAULT_MAX_CONCURRENT_TASKS = 3;
  */
 export const DEFAULT_RETRY_BASE_DELAY_MS = 500;
 
+/** Dispatch loop error backoff delay before retrying (1s; matches task retry base granularity). */
+export const DISPATCH_ERROR_RETRY_DELAY_MS = 1_000;
+
 /**
  * Shutdown remaining task promises drain grace cap.
  * phase 779 Step B: AsyncTaskSystem.shutdown() drains pendingCleanups after task-timeout race

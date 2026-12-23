@@ -595,7 +595,6 @@ type WaitKind = PathWaitKind | 'CompleteFile' | 'AnyFile';
 const WAIT_KINDS: readonly WaitKind[] = ['CompleteFile', 'AnyFile', 'Exists', 'Gone'];
 const PATH_WAIT_KINDS: readonly PathWaitKind[] = ['Exists', 'Gone'];
 const CONTROLLED_MICROTASK_DRAIN_LIMIT = 8; // 足够执行一次终结；有界 drain 防止缺陷变体占死 worker。
-const INDEPENDENT_TIMER_DELAY_MS = 0; // time-fixture: fake timer 立即推进，验证失败收束后事件循环仍可用。
 
 function startWait(kind: WaitKind, root: string, watcherFactory: WatcherFactory): Promise<unknown> {
   switch (kind) {
@@ -689,7 +688,7 @@ describe('watcher construction failure lifecycle', () => {
         expect(vi.getTimerCount()).toBe(initialTimerCount);
 
         let independentTimerRan = false;
-        setTimeout(() => { independentTimerRan = true; }, INDEPENDENT_TIMER_DELAY_MS);
+        setTimeout(() => { independentTimerRan = true; });
         await vi.advanceTimersByTimeAsync(0);
         expect(independentTimerRan).toBe(true);
       } finally {

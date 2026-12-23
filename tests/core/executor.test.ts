@@ -18,13 +18,8 @@ import type { FileSystem } from '../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
 import { AuditWriter } from '../../src/foundation/audit/writer.js';
 import { createTempDir, cleanupTempDir } from '../utils/temp.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
-/**
- * Abort 触发延迟 (50ms): timeoutMs=10_000 >> 此值、保 abort 先 win.
- * Derivation: > microtask flush / << timeoutMs / 让 abortable 工具进入 await 后再 abort.
- */
-const ABORT_TRIGGER_DELAY_MS = 50;
-const ABORT_OWNED_EXECUTION_BUDGET_MS = 10_000; // 外部 abort 必须先于执行预算胜出。
 
 describe('ToolExecutor', () => {
   let tempDir: string;
@@ -387,13 +382,13 @@ describe('ToolExecutor', () => {
         toolName: 'abortable',
         args: {},
         ctx: signalCtx,
-        timeoutMs: ABORT_OWNED_EXECUTION_BUDGET_MS,
+        timeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
       });
 
       // Abort only after journal admission has invoked the tool and installed its listener.
-      setTimeout(() => abortController.abort(), ABORT_TRIGGER_DELAY_MS);
+      setTimeout(() => abortController.abort(), SUBAGENT_SHORT_TIMEOUT_MS);
       await started;
-      await vi.advanceTimersByTimeAsync(ABORT_TRIGGER_DELAY_MS);
+      await vi.advanceTimersByTimeAsync(SUBAGENT_SHORT_TIMEOUT_MS);
 
       const result = await execPromise;
       vi.useRealTimers();

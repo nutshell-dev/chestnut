@@ -13,6 +13,7 @@ import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { CANCEL_SETTLE_TIMEOUT_MS } from '../../../src/core/async-task-system/constants.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import {
   TASKS_QUEUES_DONE_DIR,
   TASKS_QUEUES_RUNNING_DIR,
@@ -88,7 +89,6 @@ function makeMockWatcherFactory(): WatcherFactory {
   });
 }
 
-const RUNNING_TASK_TIMEOUT_MS = 60_000; // time-fixture: task payload round-trip, not an independent wait budget
 
 describe('cancel running typed outcome (phase 1806)', () => {
   let system: AsyncTaskSystem;
@@ -121,7 +121,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
     await mockFs.writeAtomic(`${TASKS_QUEUES_RUNNING_DIR}/${taskId}.json`, JSON.stringify({
       kind: 'subagent', mode: 'standard', id: makeFullTaskId(taskId),
       shortId: makeShortTaskId(taskId.slice(0, 8)), intent: 'cancel running outcome',
-      timeoutMs: RUNNING_TASK_TIMEOUT_MS, maxSteps: 1, parentClawId: 'parent',
+      timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS, maxSteps: 1, parentClawId: 'parent',
       createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox',
     }));
   }
@@ -206,7 +206,7 @@ describe('cancel running typed outcome (phase 1806)', () => {
     await mockFs.writeAtomic(`${TASKS_QUEUES_DONE_DIR}/${taskId}.json`, JSON.stringify({
       kind: 'subagent', mode: 'standard', id: makeFullTaskId(taskId),
       shortId: makeShortTaskId(taskId.slice(0, 8)), intent: 'cancel running outcome',
-      timeoutMs: RUNNING_TASK_TIMEOUT_MS, maxSteps: 1, parentClawId: 'parent',
+      timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS, maxSteps: 1, parentClawId: 'parent',
       createdAt: new Date().toISOString(), completionProtocol: 2, deliveryMode: 'inbox',
     }));
 

@@ -17,8 +17,7 @@ import type { FileSystem } from '../../src/foundation/fs/types.js';
 import {
   ToolTimeoutError,
 } from '../../src/foundation/tools/errors.js';
-
-const ELAPSED_MS_PROBE_DELAY_MS = 10;
+import { WAIT_FOR_DEFAULT_POLL_MS, SUBAGENT_SHORT_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 describe('Tools', () => {
   afterEach(() => {
@@ -200,7 +199,7 @@ describe('Tools', () => {
       });
 
       const elapsed1 = ctx.getElapsedMs();
-      await vi.advanceTimersByTimeAsync(ELAPSED_MS_PROBE_DELAY_MS);
+      await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_POLL_MS);
       const elapsed2 = ctx.getElapsedMs();
       vi.useRealTimers();
 
@@ -299,14 +298,13 @@ describe('Tools', () => {
         fs: mockFs,
       });
 
-      const TOOL_TIMEOUT_MS = 50;
       const pendingResult = executor.execute({
         toolName: 'slow',
         args: {},
         ctx,
-        timeoutMs: TOOL_TIMEOUT_MS,
+        timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
       });
-      await vi.advanceTimersByTimeAsync(TOOL_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(SUBAGENT_SHORT_TIMEOUT_MS);
       const result = await pendingResult;
       vi.useRealTimers();
       expect(result.success).toBe(false);

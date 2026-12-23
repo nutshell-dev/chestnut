@@ -12,7 +12,7 @@ import * as path from 'path';
 import type { FileSystem } from '../../foundation/fs/index.js';
 import { isFileNotFound } from '../../foundation/fs/index.js';
 
-import { CANCEL_SETTLE_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT_TASKS, SHUTDOWN_DEFAULT_TIMEOUT_MS, DEFAULT_RETRY_BASE_DELAY_MS, PENDING_QUEUE_MAX, PREPARED_IDENTITY_SCAN_ATTEMPTS, PREPARED_CLAIM_STAGING_PREFIX } from './constants.js';
+import { CANCEL_SETTLE_TIMEOUT_MS, DEFAULT_MAX_CONCURRENT_TASKS, SHUTDOWN_DEFAULT_TIMEOUT_MS, DEFAULT_RETRY_BASE_DELAY_MS, DISPATCH_ERROR_RETRY_DELAY_MS, PENDING_QUEUE_MAX, PREPARED_IDENTITY_SCAN_ATTEMPTS, PREPARED_CLAIM_STAGING_PREFIX } from './constants.js';
 import type { ToolRegistry } from '../../foundation/tools/index.js';
 import type { InboxWriter } from '../../foundation/messaging/index.js';
 import type { AuditLog } from '../../foundation/audit/index.js';
@@ -2382,7 +2382,7 @@ export class AsyncTaskSystem implements SubAgentTaskScheduler, PreparedSubAgentT
             this._dispatchRetryTimer = undefined;
             this._dispatchRetryResolve = null;
             resolve();
-          }, 1000);
+          }, DISPATCH_ERROR_RETRY_DELAY_MS);
         });
       }
     }

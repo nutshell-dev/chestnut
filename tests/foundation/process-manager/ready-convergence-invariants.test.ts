@@ -11,7 +11,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { fileURLToPath } from 'url';
 
-import { BOOT_DEADLINE_MS } from '../../../src/foundation/process-manager/constants.js';
+import { BOOT_DEADLINE_MS, SPAWN_POLL_INTERVAL_MS } from '../../../src/foundation/process-manager/constants.js';
 import {
   awaitReadyConvergence,
   type ConvergenceObservation,
@@ -85,8 +85,7 @@ describe('ready convergence wait primitive (phase 1282 Step C)', () => {
       },
       () => new Error('should not timeout'),
     );
-    const ADVANCE_A_FEW_POLLS_MS = 500; // 覆盖数轮 poll（50ms 间隔）即可收敛
-    await vi.advanceTimersByTimeAsync(ADVANCE_A_FEW_POLLS_MS);
+    await vi.advanceTimersByTimeAsync(SPAWN_POLL_INTERVAL_MS * 10);
     await expect(promise).resolves.toBe('done');
     expect(observations).toBe(3);
   });

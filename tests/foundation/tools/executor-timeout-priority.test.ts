@@ -1,7 +1,9 @@
 import { makeTestAgentAccess } from '../../helpers/agent-access.js';
+import { SUBAGENT_SHORT_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { ToolRegistryImpl } from '../../../src/foundation/tools/registry.js';
 import { ToolExecutorImpl } from '../../../src/foundation/tools/executor.js';
+import { DEFAULT_TOOL_TIMEOUT_MS, TOOL_EXEC_CLEANUP_BUDGET_MS } from '../../../src/foundation/tools/constants.js';
 import { ExecContextImpl } from '../../../src/foundation/tools/context.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { Tool } from '../../../src/foundation/tool-protocol/index.js';
@@ -63,47 +65,44 @@ describe('ToolExecutor — timeoutMs priority (options > tool.defaultTimeoutMs >
   }
 
   it('uses tool.defaultTimeoutMs when options.timeoutMs is absent', async () => {
-    const TIMEOUT_MS = 500;
-    registry.register(makeSlowTool(TIMEOUT_MS));
-    const executor = new ToolExecutorImpl(registry, 60_000);
+    registry.register(makeSlowTool(TOOL_EXEC_CLEANUP_BUDGET_MS));
+    const executor = new ToolExecutorImpl(registry, DEFAULT_TOOL_TIMEOUT_MS);
 
-    const { result, elapsed } = await executeAtVirtualTimeout(executor, TIMEOUT_MS, {
+    const { result, elapsed } = await executeAtVirtualTimeout(executor, TOOL_EXEC_CLEANUP_BUDGET_MS, {
       toolName: 'slow', args: {}, ctx: makeCtx(),
     });
 
     expect(result.success).toBe(false);
     expect(result.content).toContain('execution limit');
-    expect(elapsed).toBe(TIMEOUT_MS);
+    expect(elapsed).toBe(TOOL_EXEC_CLEANUP_BUDGET_MS);
   });
 
   it('uses options.timeoutMs over tool.defaultTimeoutMs', async () => {
-    const TIMEOUT_MS = 100;
-    registry.register(makeSlowTool(500));  // tool default 故意更长、验 options.timeoutMs 真 override
-    const executor = new ToolExecutorImpl(registry, 60_000);
+    registry.register(makeSlowTool(TOOL_EXEC_CLEANUP_BUDGET_MS));  // tool default 故意更长、验 options.timeoutMs 真 override
+    const executor = new ToolExecutorImpl(registry, DEFAULT_TOOL_TIMEOUT_MS);
 
-    const { result, elapsed } = await executeAtVirtualTimeout(executor, TIMEOUT_MS, {
+    const { result, elapsed } = await executeAtVirtualTimeout(executor, SUBAGENT_SHORT_TIMEOUT_MS, {
       toolName: 'slow',
       args: {},
       ctx: makeCtx(),
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS,
     });
 
     expect(result.success).toBe(false);
     expect(result.content).toContain('execution limit');
-    expect(elapsed).toBe(TIMEOUT_MS);
+    expect(elapsed).toBe(SUBAGENT_SHORT_TIMEOUT_MS);
   });
 
   it('falls back to executor.defaultTimeoutMs when neither tool nor options declare timeout', async () => {
-    const TIMEOUT_MS = 300;
     registry.register(makeSlowTool(undefined));
-    const executor = new ToolExecutorImpl(registry, TIMEOUT_MS);
+    const executor = new ToolExecutorImpl(registry, WAIT_FOR_DEFAULT_BUDGET_MS);
 
-    const { result, elapsed } = await executeAtVirtualTimeout(executor, TIMEOUT_MS, {
+    const { result, elapsed } = await executeAtVirtualTimeout(executor, WAIT_FOR_DEFAULT_BUDGET_MS, {
       toolName: 'slow', args: {}, ctx: makeCtx(),
     });
 
     expect(result.success).toBe(false);
     expect(result.content).toContain('execution limit');
-    expect(elapsed).toBe(TIMEOUT_MS);
+    expect(elapsed).toBe(WAIT_FOR_DEFAULT_BUDGET_MS);
   });
 });

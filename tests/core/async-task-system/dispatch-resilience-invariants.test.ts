@@ -12,7 +12,7 @@ import { AsyncTaskSystem } from '../../../src/core/async-task-system/system.js';
 import { withQueueProtocol } from '../../helpers/queue-protocol-fs.js';
 import { InMemoryShortIdIndex } from '../../../src/core/async-task-system/short-id-index.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
-import { SHUTDOWN_DRAIN_GRACE_MS } from '../../../src/core/async-task-system/constants.js';
+import { SHUTDOWN_DRAIN_GRACE_MS, DISPATCH_ERROR_RETRY_DELAY_MS } from '../../../src/core/async-task-system/constants.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { recoverTasks, type RecoverTasksDeps } from '../../../src/core/async-task-system/task-recovery.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
@@ -22,7 +22,6 @@ import type { WatcherFactory, WatchEvent } from '../../../src/foundation/file-wa
 import { WAIT_FOR_DEFAULT_BUDGET_MS, SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { makeTestPreparedSubagentInput } from '../../helpers/agent-access.js';
 
-const DISPATCH_RETRY_ADVANCE_MS = 1100; // 推进 1.1s，跨过 dispatch 的 1s 重试间隔。
 
 function makeMockWatcherFactory(): WatcherFactory {
   return vi.fn((_path: string, _callback: (event: WatchEvent) => void) => ({
@@ -384,7 +383,7 @@ describe('phase 884: startDispatch + dispatch loop resilience', () => {
       { timeout: WAIT_FOR_DEFAULT_BUDGET_MS },
     );
 
-    await vi.advanceTimersByTimeAsync(DISPATCH_RETRY_ADVANCE_MS);
+    await vi.advanceTimersByTimeAsync(DISPATCH_ERROR_RETRY_DELAY_MS + 100);
 
     await vi.waitFor(() => calls >= 2, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
     expect(calls).toBeGreaterThanOrEqual(2);

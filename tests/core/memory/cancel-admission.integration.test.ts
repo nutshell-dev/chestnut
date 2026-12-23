@@ -23,7 +23,7 @@ import {
   makeClawNotifyTargetResolver,
   MOTION_CLAW_ID,
 } from '../../../src/core/claw-topology/index.js';
-import { runRandomDream, type RandomDreamOptions } from '../../../src/core/memory/random-dream.js';
+import { runRandomDream, DEFAULT_RANDOM_DREAM_TIMEOUT_MS, type RandomDreamOptions } from '../../../src/core/memory/random-dream.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/index.js';
 import { createClawNotifier, createInboxReader } from '../../../src/foundation/messaging/index.js';
 import { makeMockAudit } from '../../helpers/audit.js';
@@ -38,7 +38,6 @@ import { prepareRandomDreamInputFixture } from './random-dream-prepare-fixture.j
 const CONTRACT_ID = 'contract-phase2262-memory';
 const DREAM_BODY = '真实 ATS 结果中的跨轮次洞见';
 const DREAM_RESULT = `[DREAM_OUTPUT contract_id="${CONTRACT_ID}"]${DREAM_BODY}[/DREAM_OUTPUT]`;
-const DEFAULT_DREAM_TIMEOUT_MS = 60 * 60 * 1000;
 
 interface DreamStateSnapshot {
   completedContractIds: string[];
@@ -201,7 +200,7 @@ async function admitThenCancelDuringScheduleReturn(fixture: Fixture) {
     const pendingTask = JSON.parse(await fixture.motionFs.read(
       `${TASKS_QUEUES_PENDING_DIR}/${fullTaskId}.json`,
     )) as { id: string; shortId: string; timeoutMs: number };
-    expect(pendingTask).toMatchObject({ id: fullTaskId, shortId: taskId, timeoutMs: DEFAULT_DREAM_TIMEOUT_MS });
+    expect(pendingTask).toMatchObject({ id: fullTaskId, shortId: taskId, timeoutMs: DEFAULT_RANDOM_DREAM_TIMEOUT_MS });
     expect(JSON.parse(await fixture.motionFs.read('tasks/queues/short-id-map.json'))).toEqual({
       [taskId]: fullTaskId,
     });
@@ -217,7 +216,7 @@ async function admitThenCancelDuringScheduleReturn(fixture: Fixture) {
   const pending = (await readState(fixture.root)).pendingLateSettle;
   expect(pending).toHaveLength(1);
   expect(pending![0]).toMatchObject({ taskId, fullTaskId, contractIds: [CONTRACT_ID] });
-  expect(pending![0].expectedTimeoutAt - pending![0].scheduledAt).toBe(DEFAULT_DREAM_TIMEOUT_MS);
+  expect(pending![0].expectedTimeoutAt - pending![0].scheduledAt).toBe(DEFAULT_RANDOM_DREAM_TIMEOUT_MS);
   expect(schedule).toHaveBeenCalledTimes(1);
   expect(cancel).not.toHaveBeenCalled();
   expect(cancelDetailed).not.toHaveBeenCalled();

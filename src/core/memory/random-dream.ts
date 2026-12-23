@@ -26,7 +26,7 @@ import { createInboxReader } from '../../foundation/messaging/index.js';
  * Derivation: 30_000ms = 30s / 平衡 watcher event 收敛延迟 vs progress audit 频率;
  * 配套外层 subagentTimeoutMs（最长 1h）= 30 / pulse 共 ~120 ticks 上限.
  */
-const DEFAULT_PULSE_INTERVAL_MS = 30_000;
+export const DEFAULT_PULSE_INTERVAL_MS = 30_000;
 import { auditRandomDreamCrossSource } from './dream-cross-source-audit.js';
 import { loadDreamStateRaw, quarantineDreamStateRaw } from './dream-state-load.js';
 import { dreamOutputsPersistedMessage } from '../../templates/messages/index.js';
@@ -40,7 +40,7 @@ import {
  * Default random-dream subagent execution timeout（ms）= 1 hour.
  * Derivation: 3600 * 1000 = 1hr / 给 dream subagent 足够时长完成探索性思考.
  */
-const DEFAULT_RANDOM_DREAM_TIMEOUT_MS = 3600 * 1000;
+export const DEFAULT_RANDOM_DREAM_TIMEOUT_MS = 3600 * 1000;
 
 /**
  * Default random-dream max step count（agent loop iteration cap）.

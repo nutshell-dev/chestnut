@@ -50,6 +50,7 @@ import {
 } from '../../src/daemon/daemon-loop.js';
 import { createDaemonCommand, _resetDaemonSignalHandlers } from '../../src/daemon/daemon.js';
 import {
+  LOOP_FATAL_BACKOFF_INITIAL_MS,
   DAEMON_CRASH_SHUTDOWN_DEADLINE_MS,
   DAEMON_SHUTDOWN_DEADLINE_MS,
 } from '../../src/daemon/constants.js';
@@ -66,10 +67,6 @@ import { buildTestGlobalConfig } from '../helpers/global-config.js';
 import { getClawConfigSchema } from '../../src/assembly/config/compose-config.js';
 import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 
-/** Controlled fake-timer deadline; the final owner completion remains separate. */
-const DEADLINE_MS = 50;
-/** Existing fatal retries total 1s + 2s; this test adds no recovery budget. */
-const FATAL_BACKOFF_MS = 3_000;
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -387,7 +384,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
       driver.fatalResults.push(result);
     });
 
-    await vi.advanceTimersByTimeAsync(FATAL_BACKOFF_MS);
+    await vi.advanceTimersByTimeAsync(LOOP_FATAL_BACKOFF_INITIAL_MS * 3);
     await driver.driver.promise;
     expect(driver.run).toHaveBeenCalledTimes(3);
     expect(driver.fatalResults).toHaveLength(1);
@@ -410,7 +407,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
       session: session.session, audit: audit.audit, driver: driver.driver, reportError: audit.reportError,
     });
 
-    const handle = coordinator.request('S13', { kind: 'deadline', timeoutMs: DEADLINE_MS });
+    const handle = coordinator.request('S13', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
     const initial = handle.snapshot();
     expect(initial.driver.work).toBe('active');
     expect(initial.session).toMatchObject({ work: 'unknown' });
@@ -418,7 +415,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
     expect(initial.resources).toContainEqual({ resource: 'llm', state: 'held' });
     await expectPending(handle.completion);
 
-    await vi.advanceTimersByTimeAsync(DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(DAEMON_CRASH_SHUTDOWN_DEADLINE_MS);
     const result = await handle.completion;
     expect(result.summary).toMatchObject({ state: 'deadline' });
     expect(result.summary.pending).toEqual(expect.arrayContaining([
@@ -480,8 +477,8 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
     const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
     process.on('unhandledRejection', onUnhandled);
     try {
-      const handle = coordinator.request('S15', { kind: 'deadline', timeoutMs: DEADLINE_MS });
-      await vi.advanceTimersByTimeAsync(DEADLINE_MS);
+      const handle = coordinator.request('S15', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
+      await vi.advanceTimersByTimeAsync(DAEMON_CRASH_SHUTDOWN_DEADLINE_MS);
       const deadline = await handle.completion;
       expect(deadline.summary.state).toBe('deadline');
       expect(deadline.summary.driver.work).toBe('active');
