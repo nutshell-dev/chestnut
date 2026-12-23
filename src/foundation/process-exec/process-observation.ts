@@ -7,7 +7,7 @@ import { PROCESS_EXEC_DEFAULT_MAX_BUFFER } from './constants.js';
 import { makeProcessStartTime, type ProcessStartTime } from './process-starttime.js';
 
 // Preserve the existing start-time query's one-second budget.
-const PROCESS_OBSERVATION_TIMEOUT_MS = 1000;
+export const PROCESS_OBSERVATION_TIMEOUT_MS = 1000;
 
 export type ObservationFact =
   | { operation: 'signal0'; outcome: 'ok' }

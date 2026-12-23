@@ -5,11 +5,11 @@ import type { FileSystem, StatInfo } from '../../src/foundation/fs/types.js';
 import type { WatchEvent } from '../../src/foundation/file-watcher/index.js';
 import { STREAM_AUDIT_EVENTS } from '../../src/foundation/stream/audit-events.js';
 
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 /**
  * Promise.race anti-hang deadline (2s): assertion 永不应到此 / hang detector.
  * Derivation: >>> typical reader stop budget (≤ 100ms) / ×20 safety / test runner < 5s 内退出.
  */
-const ANTI_HANG_DEADLINE_MS = 2000;
 
 // Capture watcher callback for manual trigger
 let capturedCallback: ((ev: WatchEvent) => void) | null = null;
@@ -184,7 +184,7 @@ describe('StreamReader readIncrement async race (phase 876 new.P1.4)', () => {
     // Both should resolve without hanging
     await expect(Promise.race([
       Promise.all([readPromise, stopPromise]),
-      new Promise((_resolve, reject) => setTimeout(() => reject(new Error('hang')), ANTI_HANG_DEADLINE_MS)),
+      new Promise((_resolve, reject) => setTimeout(() => reject(new Error('hang')), WAIT_FOR_DEFAULT_BUDGET_MS)),
     ])).resolves.toBeDefined();
   });
 

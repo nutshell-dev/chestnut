@@ -18,18 +18,20 @@ import {
   PROCESS_EXEC_TIMEOUT_MIN_MS,
   PROCESS_EXEC_TIMEOUT_MAX_MS,
   type ExecHandle,
+  PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
 } from '../../../src/foundation/process-exec/index.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import { isProcessGroupAlive } from '../../../src/foundation/process-exec/execution-group.js';
 import * as os from 'os';
 import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
 
+import { MAX_SINGLE_TIMER_DELAY_MS } from '../../../src/foundation/process-exec/exec.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 /**
  * Subprocess one-minute hang: keeps the child alive far beyond every test
  * budget so termination always comes from the test's own terminate/abort,
  * never from natural exit. Derivation: 60s ≫ it-level timeout 20s.
  */
-const SUBPROCESS_HANG_MS = 60_000;
 
 describe('execWithHandle', () => {
   it('publishes the execution identity synchronously before returning the handle', async () => {
@@ -81,7 +83,6 @@ describe('execWithHandle', () => {
   it('opt-in replay delivers early and subsequent output once without gaps or duplicates', async () => {
     const dir = await createTrackedTempDir('exec-replay-');
     const releasePath = path.join(dir, 'release');
-    const RELEASE_POLL_INTERVAL_MS = 10;
     const script = [
       "const fs = require('node:fs');",
       'const [releasePath] = process.argv.slice(1);',
@@ -90,7 +91,7 @@ describe('execWithHandle', () => {
       '  if (!fs.existsSync(releasePath)) return;',
       '  clearInterval(timer);',
       "  process.stderr.write('LATE');",
-      `}, ${RELEASE_POLL_INTERVAL_MS});`,
+      `}, ${WAIT_FOR_DEFAULT_POLL_MS});`,
     ].join('\n');
     const handle = execWithHandle(process.execPath, ['-e', script, releasePath], {
       cwd: dir,
@@ -242,7 +243,7 @@ describe('execWithHandle execution identity and terminate (phase 1269)', () => {
     const killSpy = vi.spyOn(process, 'kill');
     const handle = execWithHandle(
       'node',
-      ['-e', `process.on('SIGTERM', () => { console.log('TERM_CAUGHT'); }); console.log('READY'); setTimeout(() => {}, ${SUBPROCESS_HANG_MS})`],
+      ['-e', `process.on('SIGTERM', () => { console.log('TERM_CAUGHT'); }); console.log('READY'); setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2})`],
       { cwd: workDir, __testSigkillGraceMs: SIGKILL_GRACE_MS },
     );
     try {
@@ -379,7 +380,7 @@ describe('execWithHandle abort convergence (phase 1269 Step C)', () => {
     const SIGKILL_GRACE_MS = 100;
     const handle = execWithHandle(
       'node',
-      ['-e', `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${SUBPROCESS_HANG_MS})`],
+      ['-e', `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2})`],
       { cwd: workDir, __testSigkillGraceMs: SIGKILL_GRACE_MS },
     );
     await waitForMatch(handle, /READY/);
@@ -550,7 +551,6 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
 
   // Node platform fact: a single setTimeout delay is capped at the signed
   // 32-bit ms max; larger delays overflow and fire after ~1ms.
-  const NODE_TIMER_DELAY_CAP_MS = 2_147_483_647;
 
   function expectGoneTermination(error: ProcessExecError): void {
     expect(
@@ -617,10 +617,9 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
   });
 
   it('an already-passed deadline enters the shared termination path immediately', async () => {
-    const ALREADY_ELAPSED_MS = 1_000; // any positive past offset proves the ≤0 branch
     const handle = execWithHandle('sh', ['-c', 'sleep 10'], {
       cwd: workDir,
-      deadlineAtMs: Date.now() - ALREADY_ELAPSED_MS,
+      deadlineAtMs: Date.now() - PROCESS_EXEC_TIMEOUT_MIN_MS,
       __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS,
     });
     const err = await handle.promise.catch((e: unknown) => e);
@@ -664,8 +663,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
   it('relative timeout above the 600s ceiling still clamps (existing contract, fake timers)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
     // Any positive margin above the ceiling proves the clamp.
-    const ABOVE_CEILING_MARGIN_MS = 300_000;
-    const REQUESTED_TIMEOUT_MS = PROCESS_EXEC_TIMEOUT_MAX_MS + ABOVE_CEILING_MARGIN_MS;
+    const REQUESTED_TIMEOUT_MS = PROCESS_EXEC_TIMEOUT_MAX_MS + PROCESS_EXEC_TIMEOUT_MAX_MS / 2;
     const handle = execWithHandle('sh', ['-c', 'sleep 30'], {
       cwd: workDir,
       timeout: REQUESTED_TIMEOUT_MS,
@@ -694,8 +692,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
 
   it('absolute deadline beyond the 600s relative ceiling is NOT clamped (fake timers)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    const BEYOND_CEILING_MS = 100_000; // deadline lands 100s past the relative ceiling
-    const deadlineAtMs = Date.now() + PROCESS_EXEC_TIMEOUT_MAX_MS + BEYOND_CEILING_MS;
+    const deadlineAtMs = Date.now() + PROCESS_EXEC_TIMEOUT_MAX_MS + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
     const handle = execWithHandle('sh', ['-c', 'sleep 30'], {
       cwd: workDir,
       deadlineAtMs,
@@ -712,7 +709,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
       // Reach the deadline exactly: the timer fires and termination begins;
       // confirmation phase runs real-time (phase 1882) so the OS genuinely
       // reaps the group inside L1's confirmation window even under full load.
-      await vi.advanceTimersByTimeAsync(BEYOND_CEILING_MS - 1);
+      await vi.advanceTimersByTimeAsync(PROCESS_EXEC_DEFAULT_TIMEOUT_MS - 1);
       await advanceConfirmRealTime(() => settled);
       const err = await handle.promise.catch((e: unknown) => e);
       expect(err).toBeInstanceOf(ProcessExecError);
@@ -730,10 +727,8 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
 
   it('deadline beyond the Node single-timer cap is armed in segments — no 1ms overflow misfire', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
-    const TAIL_BEYOND_CAP_MS = 5_000; // deadline = cap + tail: forces ≥2 timer segments
     // Probe strictly before the cap to rule out an overflow misfire.
-    const PRE_CAP_PROBE_MS = 1_000;
-    const deadlineAtMs = Date.now() + NODE_TIMER_DELAY_CAP_MS + TAIL_BEYOND_CAP_MS;
+    const deadlineAtMs = Date.now() + MAX_SINGLE_TIMER_DELAY_MS + WAIT_FOR_DEFAULT_BUDGET_MS;
     const handle = execWithHandle('sh', ['-c', 'sleep 30'], {
       cwd: workDir,
       deadlineAtMs,
@@ -743,18 +738,18 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
     void handle.promise.then(() => { settled = true; }, () => { settled = true; });
     try {
       // An overflowed timer would have fired at ~1ms.
-      await vi.advanceTimersByTimeAsync(PRE_CAP_PROBE_MS);
+      await vi.advanceTimersByTimeAsync(PROCESS_EXEC_TIMEOUT_MIN_MS);
       expect(settled).toBe(false);
       expect(isAlivePid(handle.identity!.leaderPid)).toBe(true);
 
       // First segment expires at the cap: the deadline is still ahead, so the
       // implementation must re-arm for the remainder instead of firing.
-      await vi.advanceTimersByTimeAsync(NODE_TIMER_DELAY_CAP_MS - PRE_CAP_PROBE_MS);
+      await vi.advanceTimersByTimeAsync(MAX_SINGLE_TIMER_DELAY_MS - PROCESS_EXEC_TIMEOUT_MIN_MS);
       expect(settled).toBe(false);
       expect(isAlivePid(handle.identity!.leaderPid)).toBe(true);
 
       // The re-armed tail reaches the real deadline.
-      await vi.advanceTimersByTimeAsync(TAIL_BEYOND_CAP_MS);
+      await vi.advanceTimersByTimeAsync(WAIT_FOR_DEFAULT_BUDGET_MS);
       // phase 1965 Step G: 确认段真实时间化（对齐 :603 用例的 phase 1882 模式），
       // 满载下 OS 回收与 L1 确认窗 1:1 映射，still_alive 不再由调度抖动触发。
       await advanceConfirmRealTime(() => settled);

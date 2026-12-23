@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { DEFAULT_KILL_CONFIRM_MS, DEFAULT_TERMINATION_POLL_MS } from '../../../src/foundation/process-exec/process-target.js';
 import {
   encodeProcessEvidence,
   type ProcessEvidence,
@@ -13,8 +14,6 @@ import {
 
 const REF = 'fixture-process-ref' as unknown as ProcessRef;
 const START_AT_MS = 1_000_000;
-const CONFIRM_WINDOW_MS = 1000;
-const CONFIRM_POLL_MS = 100;
 const EVIDENCE: ProcessEvidence = { version: 1, atMs: START_AT_MS, facts: [] };
 
 function captured(): ProcessRefCapture {
@@ -49,8 +48,8 @@ function baseAdapters(
     signal: () => undefined,
     now: () => now,
     sleep: async (ms: number) => { now += ms; },
-    confirmWindowMs: CONFIRM_WINDOW_MS,
-    pollIntervalMs: CONFIRM_POLL_MS,
+    confirmWindowMs: DEFAULT_KILL_CONFIRM_MS,
+    pollIntervalMs: DEFAULT_TERMINATION_POLL_MS,
     ...overrides,
   };
 }

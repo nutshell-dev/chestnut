@@ -8,6 +8,7 @@ import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGI
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
   return {
@@ -48,14 +49,13 @@ describe('InboxReader.findByExtraMeta', () => {
    * 2s 是经验上限——正常 rm 在 ms 级完成、超时仅在极端并发场景触发。
    * Derivation: > AfterEach default timeout 10s / 5 safety margin.
    */
-  const CLEANUP_TIMEOUT_MS = 2000;
 
   afterEach(async () => {
     // phase 779 Step E: wrap rm in race with timeout — 高并发下 InboxReader/Writer
     // 可能持 watcher/fd 导致 macOS rm 阻塞（phase 233 观察）。超时兜底、不等。
     await Promise.race([
       fsAsync.rm(root, { recursive: true, force: true }),
-      new Promise(r => setTimeout(r, CLEANUP_TIMEOUT_MS)),
+      new Promise(r => setTimeout(r, WAIT_FOR_DEFAULT_BUDGET_MS)),
     ]).catch(() => { /* silent: cleanup timeout or fs error */ });
   });
 

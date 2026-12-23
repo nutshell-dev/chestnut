@@ -16,6 +16,7 @@ import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGI
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 function makeAudit() {
   const events: Array<[string, ...unknown[]]> = [];
   return {
@@ -58,11 +59,10 @@ describe('InboxReader.peekUnsettled (phase 1869 Step C)', () => {
     writer = createInboxWriter(fs, root, audit, MESSAGING_WRITER_LIMITS_DEFAULT);
   });
 
-  const CLEANUP_TIMEOUT_MS = 2000;
   afterEach(async () => {
     await Promise.race([
       fsAsync.rm(root, { recursive: true, force: true }),
-      new Promise(r => setTimeout(r, CLEANUP_TIMEOUT_MS)),
+      new Promise(r => setTimeout(r, WAIT_FOR_DEFAULT_BUDGET_MS)),
     ]).catch(() => { /* silent: cleanup timeout or fs error */ });
   });
 

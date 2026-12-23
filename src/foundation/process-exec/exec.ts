@@ -36,7 +36,7 @@ import { formatErr } from '../node-utils/index.js';
  * this size and the remaining time is re-derived from the epoch fact on
  * every fire (phase 1272 Step B).
  */
-const MAX_SINGLE_TIMER_DELAY_MS = 2_147_483_647;
+export const MAX_SINGLE_TIMER_DELAY_MS = 2_147_483_647;
 
 /**
  * Clamp caller-supplied timeout into the supported range.

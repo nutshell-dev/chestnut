@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { beginTermination } from '../../../src/foundation/process-exec/index.js';
 import type { ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import * as processObservation from '../../../src/foundation/process-exec/process-observation.js';
+import { DEFAULT_TERMINATION_GRACE_MS, DEFAULT_TERMINATION_POLL_MS } from '../../../src/foundation/process-exec/process-target.js';
 import {
   checkedTimeAdd,
   completeWith,
@@ -21,15 +22,13 @@ import {
 } from '../../../src/foundation/process-exec/termination-state.js';
 
 // Owner-supplied budgets for the checkpoint fixtures; mirrors the documented example.
-const STATE_GRACE_MS = 5000;
 const STATE_CONFIRM_MS = 500;
-const STATE_POLL_MS = 100;
 // Deliberately fractional to prove timing validation rejects non-integral budgets.
 const FRACTIONAL_CONFIRM_MS = 1.5;
 const TIMING: TerminationTiming = {
-  graceMs: STATE_GRACE_MS,
+  graceMs: DEFAULT_TERMINATION_GRACE_MS,
   confirmMs: STATE_CONFIRM_MS,
-  pollIntervalMs: STATE_POLL_MS,
+  pollIntervalMs: DEFAULT_TERMINATION_POLL_MS,
 };
 const START = 'Tue Nov 10 13:27:59 2026';
 
@@ -141,7 +140,7 @@ describe('termination checkpoint schema', () => {
     ['damaged reference', initial(), candidate => { candidate.ref = '{broken'; }],
     ['invalid timing', initial(), candidate => {
       candidate.timing = {
-        graceMs: STATE_GRACE_MS, confirmMs: STATE_CONFIRM_MS, pollIntervalMs: 0,
+        graceMs: DEFAULT_TERMINATION_GRACE_MS, confirmMs: STATE_CONFIRM_MS, pollIntervalMs: 0,
       };
     }],
     ['invalid phase', initial(), candidate => { candidate.phase = 'observing'; }],

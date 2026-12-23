@@ -9,8 +9,8 @@ import type { Connection } from '../../src/foundation/transport/types.js';
 import { NodeFileSystem } from '../../src/foundation/fs/index.js';
 import { waitFor as waitForCondition } from '../helpers/wait-for.js';
 
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 /** Test-level safety deadline (2s). 远大于 unix-domain socket I/O 实测 << 100ms / 防 hang */
-const TIMEOUT_MS = 2000;
 
 const createdSockets: string[] = [];
 
@@ -39,7 +39,7 @@ function makeTransport(socketPath = makeSocketPath()): UnixDomainSocketTransport
 function connectClient(path: string): Promise<Socket> {
   return new Promise((resolve, reject) => {
     const sock = netConnect(path);
-    const timer = setTimeout(() => reject(new Error('client connect timeout')), TIMEOUT_MS);
+    const timer = setTimeout(() => reject(new Error('client connect timeout')), WAIT_FOR_DEFAULT_BUDGET_MS);
     sock.once('connect', () => {
       clearTimeout(timer);
       sock.setEncoding('utf8');
@@ -54,7 +54,7 @@ function connectClient(path: string): Promise<Socket> {
 
 function waitFor<T>(p: Promise<T>, label: string): Promise<T> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), TIMEOUT_MS);
+    const timer = setTimeout(() => reject(new Error(`timeout: ${label}`)), WAIT_FOR_DEFAULT_BUDGET_MS);
     p.then(
       (v) => {
         clearTimeout(timer);

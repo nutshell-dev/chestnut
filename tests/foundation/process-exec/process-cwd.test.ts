@@ -11,8 +11,8 @@ import {
 import type { ExecResult } from '../../../src/foundation/process-exec/types.js';
 import { createTrackedTempDir } from '../../utils/temp.js';
 
+import { CWD_QUERY_TIMEOUT_MS } from '../../../src/foundation/process-exec/process-cwd.js';
 const PID = 12345;
-const EXPECTED_CWD_QUERY_TIMEOUT_MS = 2000;
 const evidence: ProcessEvidence = { version: 1, atMs: 0, facts: [] };
 const originalPlatformDescriptor = Object.getOwnPropertyDescriptor(process, 'platform');
 
@@ -42,7 +42,7 @@ describe('process cwd query', () => {
       expect(execute).toHaveBeenCalledExactlyOnceWith(
         '/usr/sbin/lsof',
         ['-a', '-p', String(PID), '-d', 'cwd', '-F0pfn'],
-        { cwd: '/', timeout: EXPECTED_CWD_QUERY_TIMEOUT_MS, maxBuffer: 64 * 1024 },
+        { cwd: '/', timeout: CWD_QUERY_TIMEOUT_MS, maxBuffer: 64 * 1024 },
       );
       expect(observation).toMatchObject({ kind: 'observed', cwd: '/work/space ' });
       expect(observation.evidence.facts).toHaveLength(1);

@@ -68,9 +68,9 @@ export interface ProcessTerminationAdapters extends ProcessObservationAdapters {
   observeTarget?: (target: ProcessTarget) => ProcessTargetObservation;
 }
 
-const DEFAULT_TERMINATION_GRACE_MS = 5000;
-const DEFAULT_KILL_CONFIRM_MS = 1000;
-const DEFAULT_TERMINATION_POLL_MS = 100;
+export const DEFAULT_TERMINATION_GRACE_MS = 5000;
+export const DEFAULT_KILL_CONFIRM_MS = 1000;
+export const DEFAULT_TERMINATION_POLL_MS = 100;
 
 function errorCode(error: unknown): unknown {
   return typeof error === 'object' && error !== null && 'code' in error

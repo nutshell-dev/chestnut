@@ -7,7 +7,7 @@ import { ProcessExecError } from './errors.js';
 import { encodeProcessEvidence, type ProcessEvidence } from './process-evidence.js';
 import type { ExecResult, ProcessUnavailableReason } from './types.js';
 
-const CWD_QUERY_TIMEOUT_MS = 2000;
+export const CWD_QUERY_TIMEOUT_MS = 2000;
 const CWD_QUERY_MAX_BUFFER = 64 * 1024;
 
 export type ProcessCwdObservation =
