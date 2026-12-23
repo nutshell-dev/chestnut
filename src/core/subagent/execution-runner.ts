@@ -199,6 +199,7 @@ export class SubagentExecutionRunner implements SubagentRunner {
         input: request.input,
         ...(this.options.boundAccess !== undefined ? { boundAccess: this.options.boundAccess } : {}),
         ...(this.options.createWatcher !== undefined ? { createWatcher: this.options.createWatcher } : {}),
+        ...(this.options.stopRequestRecheckMs !== undefined ? { recheckMs: this.options.stopRequestRecheckMs } : {}),
         ...(this.options.auditWriter !== undefined ? { auditWriter: this.options.auditWriter } : {}),
         onError: error => { this.settlementError(error, ref); },
       });

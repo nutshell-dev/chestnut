@@ -155,6 +155,7 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
     readonly input: SubagentJsonValue;
     readonly boundAccess?: SubagentExecutionOptions['boundAccess'];
     readonly createWatcher?: WatcherFactory;
+    readonly recheckMs?: number;
     readonly auditWriter?: SubagentExecutionOptions['auditWriter'];
     readonly onError?: (error: unknown) => void;
   }): SubagentStopRequestDriver {
@@ -166,6 +167,7 @@ export class SubagentExecutionReference implements SubagentExecutionRef, Subagen
       input: options.input,
       boundAccess: options.boundAccess,
       ...(options.createWatcher !== undefined ? { createWatcher: options.createWatcher } : {}),
+      ...(options.recheckMs !== undefined ? { recheckMs: options.recheckMs } : {}),
       ...(options.auditWriter !== undefined ? { auditWriter: options.auditWriter } : {}),
       ...(options.onError !== undefined ? { onError: options.onError } : {}),
       requestLocalStop: reason => this.requestStop(reason),

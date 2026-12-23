@@ -323,6 +323,8 @@ export interface SubagentExecutionOptions {
   readonly boundAccess?: AgentAccessBinding;
   /** Step C: fixed watcher capability for the per-attempt stop receiver. */
   readonly createWatcher?: WatcherFactory;
+  /** Optional recheck cadence override for the per-attempt stop receiver (defaults to STOP_REQUEST_RECHECK_MS). */
+  readonly stopRequestRecheckMs?: number;
   /** Test/embedding seams; production defaults are UUID and wall-clock time. */
   readonly newAttemptId?: () => string;
   readonly now?: () => number;
