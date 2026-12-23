@@ -21,7 +21,6 @@ import {
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 /** Immediate retry scheduling keeps recovery tests deterministic without changing persisted fixtures. */
-const TEST_RETRY_DELAY_MS = 1;
 const dirs: string[] = [];
 afterEach(async () => {
   for (const dir of dirs.splice(0)) await cleanupTempDir(dir);
@@ -47,7 +46,7 @@ async function fixture(primary: ProviderAdapter, fallbacks: ProviderAdapter[] = 
     primary: durableProviderCandidate(config(primary.name)),
     fallbacks: fallbacks.map(item => durableProviderCandidate(config(item.name))),
     maxAttempts: 1,
-    retryDelayMs: TEST_RETRY_DELAY_MS,
+    retryDelayMs: 0,
     events: sink,
     providerFactory: legacyProviderFactory(provider => adapters.get(provider.providerId ?? '')!),
   });
@@ -75,7 +74,7 @@ describe('Phase2055 Step C: single instance recovery authority', () => {
     const events: LLMEvent[] = [];
     const makeOwner = () => createLLMOrchestrator({
       lifecycle: { mode: 'durable', fs: f.fs },
-      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: TEST_RETRY_DELAY_MS,
+      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: 0,
       events: { emit: event => { events.push(event); } },
       providerFactory: legacyProviderFactory((_connection) => adapter('primary', async () => OK)),
     });
@@ -125,7 +124,7 @@ describe('Phase2055 Step C: single instance recovery authority', () => {
     fsNative.writeFileSync(retryPath, retryRaw);
     const owner = createLLMOrchestrator({
       lifecycle: { mode: 'durable', fs: f.fs },
-      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: TEST_RETRY_DELAY_MS,
+      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: 0,
       events: { emit: () => {} }, providerFactory: legacyProviderFactory((_connection) => adapter('primary', async () => OK)),
     });
     const migrated = f.readState();
@@ -166,7 +165,7 @@ describe('Phase2055 Step C: single instance recovery authority', () => {
     fsNative.writeFileSync(legacyPath, raw);
     expect(() => createLLMOrchestrator({
       lifecycle: { mode: 'durable', fs: f.fs },
-      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: TEST_RETRY_DELAY_MS,
+      primary: durableProviderCandidate(config('primary')), maxAttempts: 1, retryDelayMs: 0,
       events: { emit: () => {} }, providerFactory: legacyProviderFactory((_connection) => adapter('primary', async () => OK)),
     })).toThrow(/scope_mismatch/);
     expect(fsNative.readFileSync(legacyPath, 'utf8')).toBe(raw);

@@ -25,10 +25,9 @@ import {
   LLMRateLimitError,
   LLMQuotaError,
 } from '../../../src/foundation/llm-provider/errors.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 /** Inert provider config plus a 1ms retry fixture; no production-length wait. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
-const TEST_RETRY_DELAY_MS = 1;
 
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -36,7 +35,7 @@ const OK_RESPONSE: LLMResponse = {
 };
 
 function providerConfig(name: string): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 function makeAdapter(name: string): ProviderAdapter {
@@ -54,7 +53,7 @@ function makeOrchestrator() {
       lifecycle: { mode: 'ephemeral' },
     primary: providerConfig('primary'),
     maxAttempts: 1,
-    retryDelayMs: TEST_RETRY_DELAY_MS,
+    retryDelayMs: 0,
     events,
     providerFactory: legacyProviderFactory((config) => makeAdapter(config.providerId)),
   });

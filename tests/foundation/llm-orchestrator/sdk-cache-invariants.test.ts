@@ -18,9 +18,9 @@ import type { llmProviderCall } from '../../../src/foundation/llm-provider/index
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { internalsOf } from './test-internals.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 /** Cache-identity fixture only; no request waits on this positive provider timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 /**
  * Phase 1374 sub-3: SDK client cache (instance-lifetime)
@@ -253,7 +253,7 @@ function createExtendedProvider(config: ProviderConnection): ProviderAdapter {
 }
 
 describe('Phase 2027 extended provider identity cache', () => {
-  const base: ProviderConnection = { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'key', identity: 'key' }, model: 'model-a', apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  const base: ProviderConnection = { providerId: 'primary', authentication: { kind: 'api_key' as const, value: 'key', identity: 'key' }, model: 'model-a', apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 
   it.each([
     ['authentication.profile', { authentication: { kind: 'api_key' as const, value: 'key', identity: 'key', profile: 'oauth' as const } }],

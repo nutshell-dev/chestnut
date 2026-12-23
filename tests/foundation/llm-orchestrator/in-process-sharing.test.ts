@@ -33,9 +33,9 @@ import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrat
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 /** Positive provider fixture; probe timing is controlled separately by fake clocks. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -49,7 +49,7 @@ function createMockSink() {
 }
 
 function providerConfig(name: string): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 type Behavior = 'fail' | 'ok' | 'hang';

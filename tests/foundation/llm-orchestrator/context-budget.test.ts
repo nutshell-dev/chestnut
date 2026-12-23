@@ -39,10 +39,9 @@ const OK_RESPONSE: LLMResponse = {
 const SMALL_WINDOW_MODEL = 'openai/gpt-3.5-turbo-0613';
 const SMALL_WINDOW = 4_095;
 /** Short provider base; dynamic-timeout assertions derive from this fixture. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 function providerConfig(): ProviderConnection {
-  return { providerId: 'openrouter', authentication: { kind: 'api_key' as const, value: 'key', identity: 'key' }, model: SMALL_WINDOW_MODEL, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: 'openrouter', authentication: { kind: 'api_key' as const, value: 'key', identity: 'key' }, model: SMALL_WINDOW_MODEL, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 function createOwner(opts: { callError?: Error; streamError?: Error } = {}) {

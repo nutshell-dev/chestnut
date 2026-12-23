@@ -36,6 +36,7 @@ import {
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -47,7 +48,6 @@ const RESET_MS = 5_000;
 /** transient/rate-limit 无 header 的 recovery owner 初始下界。 */
 const RECOVERY_MS = LLM_RECOVERY_RETRY_INITIAL_DELAY_MS;
 /** Positive provider fixture; probe timing itself is driven by fake timers. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 function createMockSink() {
   const emitted: LLMEvent[] = [];
@@ -56,7 +56,7 @@ function createMockSink() {
 }
 
 function providerConfig(name: string): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 type Behavior = 'fail' | 'ok' | 'hang' | 'rate_limit' | 'rate_limit_bounded';

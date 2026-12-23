@@ -12,9 +12,9 @@ type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 import type { llmProviderModelMeasurement } from '../../../src/foundation/llm-provider/index.js';
 type ModelInputMeter = llmProviderModelMeasurement.ModelInputMeter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 /** Short base timeout; dynamic input budgeting must increase it without a real wait. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const TEST_FALLBACK_PROVIDER_TIMEOUT_MS = 2_000;
 
 const response = { content: [{ type: 'text' as const, text: 'ok' }], stop_reason: 'end_turn' as const };
@@ -36,7 +36,7 @@ function meter(model: string, tokens: number, contextWindow?: number): ModelInpu
 }
 
 function config(name: string): ProviderConnection {
-  return { providerId: name, model: name, authentication: { kind: 'api_key' as const, value: 'k', identity: 'k' }, apiFormat: 'anthropic', defaults: { timeoutMs: TEST_PROVIDER_TIMEOUT_MS, temperature: 0 } };
+  return { providerId: name, model: name, authentication: { kind: 'api_key' as const, value: 'k', identity: 'k' }, apiFormat: 'anthropic', defaults: { timeoutMs: DEFAULT_LLM_TIMEOUT_MS, temperature: 0 } };
 }
 
 describe('L2 timeout estimate ownership', () => {
@@ -62,8 +62,8 @@ describe('L2 timeout estimate ownership', () => {
     expect(legacyEstimate).toHaveBeenCalledTimes(1);
     expect(unavailable.measurement).toEqual({ kind: 'unavailable', reason: 'test_unavailable' });
     expect(timeoutInputTokens(unavailable)).toBe(0);
-    expect(computeDynamicCallTimeoutMs(TEST_PROVIDER_TIMEOUT_MS, timeoutInputTokens(unavailable)))
-      .toBe(TEST_PROVIDER_TIMEOUT_MS);
+    expect(computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, timeoutInputTokens(unavailable)))
+      .toBe(DEFAULT_LLM_TIMEOUT_MS);
   });
 
   it('keeps a meter failure explicitly unavailable instead of fabricating usage', async () => {
@@ -168,7 +168,7 @@ describe('sequential candidate timeout estimate fallback', () => {
         const missingMs = computeDynamicCallTimeoutMs(2_000, legacy);
         expect([2_000, 22_000, 101_000]).not.toContain(missingMs);
         expect(received).toStrictEqual([
-          { provider: 'primary', mode, timeoutMs: computeDynamicCallTimeoutMs(TEST_PROVIDER_TIMEOUT_MS, 50_000) },
+          { provider: 'primary', mode, timeoutMs: computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 50_000) },
           { provider: 'fallback', mode, timeoutMs: row.expectedMs ?? missingMs },
         ]);
         expect(primaryPrepare).toHaveBeenCalledTimes(1);
@@ -220,7 +220,7 @@ describe('configured candidate call defaults', () => {
     });
     const owner = createLLMOrchestrator({
       lifecycle: { mode: 'ephemeral' },
-      primary: candidate('primary', TEST_PROVIDER_TIMEOUT_MS, 0.1, 111),
+      primary: candidate('primary', DEFAULT_LLM_TIMEOUT_MS, 0.1, 111),
       fallbacks: [candidate('fallback', TEST_FALLBACK_PROVIDER_TIMEOUT_MS, 0, 222)],
       maxAttempts: 1, retryDelayMs: 0, events: { emit: () => {} },
       providerFactory: legacyProviderFactory(connection => make(connection.providerId)),
@@ -228,7 +228,7 @@ describe('configured candidate call defaults', () => {
     await expect(owner.call({ messages: [{ role: 'user', content: 'hello' }] })).resolves.toBe(response);
     expect(primaryPrepare).toHaveBeenCalledTimes(1);
     expect(primaryPrepare).toHaveBeenCalledWith({
-      callDefaults: { timeoutMs: TEST_PROVIDER_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 },
+      callDefaults: { timeoutMs: DEFAULT_LLM_TIMEOUT_MS, temperature: 0.1, maxTokens: 111 },
     });
     expect(fallbackPrepare).toHaveBeenCalledWith({
       callDefaults: { timeoutMs: TEST_FALLBACK_PROVIDER_TIMEOUT_MS, temperature: 0, maxTokens: 222 },
@@ -240,7 +240,7 @@ describe('configured candidate call defaults', () => {
       timeoutMs: TEST_FALLBACK_PROVIDER_TIMEOUT_MS,
     });
     expect(received[0]?.options.callDefaults).toMatchObject({
-      timeoutMs: TEST_PROVIDER_TIMEOUT_MS, temperature: 0.1, maxTokens: 111,
+      timeoutMs: DEFAULT_LLM_TIMEOUT_MS, temperature: 0.1, maxTokens: 111,
     });
     await owner.close();
   });
@@ -325,8 +325,8 @@ describe('provider-bound input budget', () => {
 
     await owner.call({ messages: [{ role: 'user', content: 'hello' }] });
     expect(received).toEqual([
-      { provider: 'primary', timeoutMs: computeDynamicCallTimeoutMs(TEST_PROVIDER_TIMEOUT_MS, 10) },
-      { provider: 'fallback', timeoutMs: computeDynamicCallTimeoutMs(TEST_PROVIDER_TIMEOUT_MS, 50_000) },
+      { provider: 'primary', timeoutMs: computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 10) },
+      { provider: 'fallback', timeoutMs: computeDynamicCallTimeoutMs(DEFAULT_LLM_TIMEOUT_MS, 50_000) },
     ]);
     await owner.close();
   });

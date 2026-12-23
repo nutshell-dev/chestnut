@@ -40,14 +40,13 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import type { AtomicWriteResult } from '../../../src/foundation/fs/types.js';
 import { internalsOf } from './test-internals.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 const T0 = Date.parse('2026-09-10T00:00:00.000Z');
 const CALL = { messages: [{ role: 'user' as const, content: 'hi' }] };
 const OK_RESPONSE: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 
 /** Local fixture timing stays short; jumps move fake time beyond every recovery curve. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
-const TEST_RETRY_DELAY_MS = 1;
 const RECOVERY_TIME_JUMP_MS = 1_000_000;
 const QUOTA_CURVE_BOUNDARY_MS = 121_000;
 const TRANSIENT_CURVE_BOUNDARY_MS = 31_000;
@@ -57,7 +56,7 @@ const STEP_L_OWNER_HARD_TIMEOUT_MS = 30_000;
 const RATE_LIMIT_BACKOFF_BASE_MS = LLM_RECOVERY_RATE_LIMIT_BACKOFF_MS[0]!;
 
 function providerConfig(name: string): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 function makeAdapter(name: string, call: ProviderAdapter['call'], onStream?: () => void): ProviderAdapter {
@@ -117,7 +116,7 @@ async function makeFixture(opts: FixtureOpts = {}) {
     primary: durableProviderCandidate(providerConfig('primary')),
     fallbacks: fallbackAdapters.map(fallback => durableProviderCandidate(providerConfig(fallback.name))),
     maxAttempts: opts.maxAttempts ?? 1,
-    retryDelayMs: TEST_RETRY_DELAY_MS,
+    retryDelayMs: 0,
     events: sink,
     providerFactory: legacyProviderFactory(provider => adapters.get(provider.providerId ?? '') ?? primary),
     ...(opts.circuitBreaker ? { circuitBreaker: opts.circuitBreaker } : {}),
@@ -1104,7 +1103,7 @@ describe('Phase 2245 entry-keyed scheduling', () => {
       lifecycle: { mode: 'durable', fs },
       primary: { entryId: entryA, input, callDefaults: { temperature: 0 }, displayName: 'primary-entry' },
       fallbacks: [{ entryId: entryB, input, callDefaults: { temperature: 1 }, displayName: 'fallback-entry' }],
-      maxAttempts: 1, retryDelayMs: TEST_RETRY_DELAY_MS,
+      maxAttempts: 1, retryDelayMs: 0,
       events: { emit: () => {} },
       providerFactory: legacyProviderFactory(() => sharedAdapter),
     };

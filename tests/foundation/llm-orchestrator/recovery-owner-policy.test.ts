@@ -43,6 +43,7 @@ import {
   LLMRateLimitError,
 } from '../../../src/foundation/llm-provider/errors.js';
 import { internalsOf } from './test-internals.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { llmProviderCall } from '../../../src/foundation/llm-provider/index.js';
 type ProviderAdapter = llmProviderCall.ProviderAdapter;
 import type { ProviderConnection } from './provider-test-fixtures.js';
@@ -58,7 +59,6 @@ const RESET_MS = 5_000;
 const TRANSIENT_RETRY_MS = LLM_RECOVERY_RETRY_INITIAL_DELAY_MS;
 const TRANSIENT_SECOND_RETRY_MS = TRANSIENT_RETRY_MS * 2;
 /** Positive inert provider fixture and shortened fake-timer probe window. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 const PROBE_TIMEOUT_MS = 50;
 /** rate_limit 用例的 typed Retry-After（秒）。 */
 const RETRY_AFTER_SEC = 60;
@@ -72,7 +72,7 @@ function createMockSink() {
 }
 
 function providerConfig(name: string, extra?: Partial<ProviderConnection>): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS }, ...extra };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS }, ...extra };
 }
 
 type Behavior = 'ok' | 'fail' | 'hang' | 'rate_limit' | 'auth' | 'context';

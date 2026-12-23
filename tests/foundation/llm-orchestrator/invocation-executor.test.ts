@@ -18,6 +18,7 @@ import {
   createConfigurationView,
   createEffectivePolicy,
 } from '../../../src/foundation/llm-orchestrator/configuration-view.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 type LLMProvider = llmProviderCall.LLMProvider;
 type LLMResponse = llmProviderCall.LLMResponse;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
@@ -424,7 +425,6 @@ describe('InvocationExecutor stream provider positions', () => {
 
 describe('InvocationExecutor stream cleanup', () => {
   it('closes the provider iterator and clears the current provider on consumer early return', async () => {
-    const STREAM_IDLE_TIMEOUT_MS = 60000;
     let providerFinally = 0;
     const primary = provider('primary', async () => RESPONSE);
     primary.stream = async function* () {
@@ -437,7 +437,7 @@ describe('InvocationExecutor stream cleanup', () => {
     };
     const f = fixture(primary);
     const stream = f.executor.stream({
-      options: { messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
+      options: { messages: [], streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS },
       bound: f.bound,
     });
 
@@ -482,7 +482,6 @@ function forcedHedgeHealth(now: number): LLMProviderRecoveryState[] {
 
 describe('InvocationExecutor merged abort reason (Phase 2275 Step B)', () => {
   it('delivers the parent reason to the sequential stream adapter through the idle-merge branch', async () => {
-    const STREAM_IDLE_TIMEOUT_MS = 60_000;
     const entered = deferredSignal();
     const parentReason = new Error('parent stream cancelled');
     let receivedSignal: AbortSignal | undefined;
@@ -498,13 +497,13 @@ describe('InvocationExecutor merged abort reason (Phase 2275 Step B)', () => {
       ...f.bound,
       effective: createEffectivePolicy(
         f.bound.view,
-        { messages: [], streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
+        { messages: [], streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS },
         false,
       ),
     });
     const parent = new AbortController();
     const iterator = f.executor.stream({
-      options: { messages: [], signal: parent.signal, streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS },
+      options: { messages: [], signal: parent.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS },
       bound,
     });
 

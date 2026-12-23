@@ -22,16 +22,16 @@ type LLMResponse = llmProviderCall.LLMResponse;
 import type { ProviderConnection } from './provider-test-fixtures.js';
 import { LLMNetworkError, LLMQuotaError, LLMRateLimitError } from '../../../src/foundation/llm-provider/errors.js';
 import { internalsOf } from './test-internals.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 const T0 = Date.parse('2026-09-10T00:00:00.000Z');
 const OK_RESPONSE: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 const OPTIONS = { messages: [{ role: 'user' as const, content: 'test' }] };
 const QUOTA_ERROR = () => new LLMQuotaError('p', 'weekly usage limit quota reached');
 /** Positive provider fixture; recovery timing uses fake clocks, not this timeout. */
-const TEST_PROVIDER_TIMEOUT_MS = 1_000;
 
 function providerConfig(name: string): ProviderConnection {
-  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: TEST_PROVIDER_TIMEOUT_MS } };
+  return { providerId: name, authentication: { kind: 'api_key' as const, value: `key-${name}`, identity: `key-${name}` }, model: `model-${name}`, apiFormat: 'anthropic', defaults: { temperature: 0, timeoutMs: DEFAULT_LLM_TIMEOUT_MS } };
 }
 
 const cleanupDirs: string[] = [];

@@ -24,6 +24,7 @@ import {
 } from './provider-test-fixtures.js';
 import { internalsOf } from './test-internals.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
+import { DEFAULT_LLM_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
 
 type LLMProvider = llmProviderCall.LLMProvider;
 type InputMeasurementObservation = llmProviderModelMeasurement.InputMeasurementObservation;
@@ -33,7 +34,6 @@ const HEADER = 'BOUND-LIFECYCLE-HEADER-SENTINEL';
 const REQUEST_BODY = 'BOUND-LIFECYCLE-REQUEST-BODY-SENTINEL';
 const INPUT_HASH = 'd'.repeat(64);
 /** Provider-default fixture used to verify delivery through the bound lifecycle. */
-const LIFECYCLE_PROVIDER_TIMEOUT_MS = 1_000;
 const dirs: string[] = [];
 const closers: Array<() => void> = [];
 
@@ -86,7 +86,7 @@ function candidate(providerId: string): ConfiguredProviderCandidate {
   });
   return {
     ...durableProviderCandidate(input, providerEntryId(providerId)),
-    callDefaults: { timeoutMs: LIFECYCLE_PROVIDER_TIMEOUT_MS, temperature: 0.2 },
+    callDefaults: { timeoutMs: DEFAULT_LLM_TIMEOUT_MS, temperature: 0.2 },
     displayName: providerId,
   };
 }

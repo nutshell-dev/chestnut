@@ -244,7 +244,6 @@ function lastInvocationId(rows: AuditRecord[]): string {
 }
 
 /** Minimal nonzero retry fixture; audit scenarios must not incur production waits. */
-const TEST_RETRY_DELAY_MS = 1;
 
 interface HarnessOpts {
   providers: Record<string, ProviderAdapter>;
@@ -282,7 +281,7 @@ function makeHarness(dir: string, opts: HarnessOpts): Harness {
     primary: providerConfig(opts.primaryName),
     fallbacks: (opts.fallbackNames ?? []).map(providerConfig),
     maxAttempts: opts.maxAttempts ?? 1,
-    retryDelayMs: TEST_RETRY_DELAY_MS,
+    retryDelayMs: 0,
     events: sink,
     ...(opts.circuitBreaker ? { circuitBreaker: opts.circuitBreaker } : {}),
     providerFactory: legacyProviderFactory(findAdapter),
@@ -795,7 +794,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
         callDefaults: {},
       },
       maxAttempts: 1,
-      retryDelayMs: TEST_RETRY_DELAY_MS,
+      retryDelayMs: 0,
       events: sink,
       providerFactory: legacyProviderFactory((_connection) => adapter),
     });
@@ -840,7 +839,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
       lifecycle: { mode: 'ephemeral' },
       primary: { providerId: 'kimi-year', authentication: { kind: 'api_key' as const, value: 'test-key', identity: 'test-key' }, model: 'model-x', apiFormat: 'anthropic' as const },
       maxAttempts: 1,
-      retryDelayMs: TEST_RETRY_DELAY_MS,
+      retryDelayMs: 0,
       events: sink,
       providerFactory: legacyProviderFactory((_connection) => adapter),
     });
