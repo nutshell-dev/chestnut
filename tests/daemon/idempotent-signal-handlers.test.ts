@@ -2,9 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { testClawDaemonDir, testMotionDaemonDir } from '../helpers/daemon-dir.js';
 import { createDaemonCommand, _resetDaemonSignalHandlers } from '../../src/daemon/daemon.js';
 import { PROCESS_GENERATION_ENV } from '../../src/foundation/process-manager/index.js';
-
-/** Existing normal daemon shutdown deadline asserted in the persisted summary. */
-const NORMAL_SHUTDOWN_BUDGET_MS = 30_000;
+import { DAEMON_SHUTDOWN_DEADLINE_MS } from '../../src/daemon/constants.js';
 
 let stopFn: (() => void) | null = null;
 
@@ -383,7 +381,7 @@ describe('phase 1952 Step B: shutdown 退出路径边界', () => {
       expect(finalCall).toEqual(expect.arrayContaining(['state=deadline']));
       const summaryColumn = finalCall?.find(call => typeof call === 'string' && call.startsWith('summary='));
       const summary = JSON.parse(String(summaryColumn).slice('summary='.length));
-      expect(summary.budget).toMatchObject({ kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
+      expect(summary.budget).toMatchObject({ kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS });
       expect(summary.pending).toContain('mock:session');
       expect(summary.resources).toContainEqual({ resource: 'llm', state: 'held' });
       expect(exitSpy).toHaveBeenCalledWith(0);

@@ -68,7 +68,7 @@ type NodeExecError = Error & Partial<GitExecError>;
 const DEFAULT_IGNORES = ['logs/', '*.tmp'];
 
 /** Minimum interval between git commits (ms). Commits within this window are skipped. */
-const COMMIT_THROTTLE_MS = 30_000;
+export const COMMIT_THROTTLE_MS = 30_000;
 
 type SnapshotState =
   | { kind: 'ok' }

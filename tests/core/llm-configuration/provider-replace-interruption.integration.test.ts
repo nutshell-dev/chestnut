@@ -8,6 +8,7 @@ import {
   type SharedLLMInput,
 } from '../../../src/core/llm-configuration/index.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
+import { CONFIG_LOCK_STALE_MS } from '../../../src/foundation/config-store/store.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
 
@@ -15,7 +16,6 @@ const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/fixtures/provider-replace
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 const READY_TIMEOUT_MS = 10_000; // 仅限制 ready 文件握手；提交位置由 fixture 钩子确定。
 const FIXTURE_BUILD_TIMEOUT_MS = 60_000; // 仅限制 beforeAll 的 esbuild 编译。
-const EXPIRED_LOCK_AGE_MS = 60_000; // 超过生产 30s stale 窗口，避免为回收等待真实 30s。
 const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
 
 type Mode = 'before-commit' | 'after-commit';
@@ -156,7 +156,7 @@ function makeLockStale(lockRaw: string): void {
   const payload = JSON.parse(lockRaw) as Record<string, unknown>;
   fs.writeFileSync(`${configPath}.lock`, JSON.stringify({
     ...payload,
-    createdAt: new Date(Date.now() - EXPIRED_LOCK_AGE_MS).toISOString(),
+    createdAt: new Date(Date.now() - CONFIG_LOCK_STALE_MS * 2).toISOString(),
   }));
 }
 

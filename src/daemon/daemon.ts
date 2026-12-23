@@ -33,7 +33,11 @@ import { createInboxReader } from '../foundation/messaging/index.js';
 import type { FileSystem } from '../foundation/fs/index.js';
 
 import { DAEMON_AUDIT_EVENTS } from './audit-events.js';
-import { EXPECTED_LLM_IDENTITY_ENV } from './constants.js';
+import {
+  DAEMON_CRASH_SHUTDOWN_DEADLINE_MS,
+  DAEMON_SHUTDOWN_DEADLINE_MS,
+  EXPECTED_LLM_IDENTITY_ENV,
+} from './constants.js';
 import { encodeMotionLLMReadyFact, createMotionLLMReadyFactPublisher } from './llm-ready-fact.js';
 import { createDaemonSpawnOptions } from './spawn-options.js';
 import { readDaemonHeartbeat } from './heartbeat-fact.js';
@@ -542,7 +546,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
       // phase 1873 Step I: fatal 恢复预算耗尽 → 走既有 teardown 语义（gracefulShutdown
       // 的 dispose→retire 链）后退出，交 Watchdog 重启接管。
       onFatalExhausted: async () => {
-        await shutdownAndExit('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: 5_000 }, 1);
+        await shutdownAndExit('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }, 1);
       },
     });
 
@@ -552,12 +556,12 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
     uncaughtHandler = (err) => {
       writeCrash(err);
       // phase 1124: crash 记录优先于 guard（独立 crash 均需留痕）
-      return shutdownAndExit('uncaughtException', { kind: 'deadline', timeoutMs: 5_000 }, 1);
+      return shutdownAndExit('uncaughtException', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }, 1);
     };
     unhandledRejectionHandler = (reason) => {
       writeCrash(reason);
       // phase 1124: crash 记录优先于 guard
-      return shutdownAndExit('unhandledRejection', { kind: 'deadline', timeoutMs: 5_000 }, 1);
+      return shutdownAndExit('unhandledRejection', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }, 1);
     };
     process.on('uncaughtException', uncaughtHandler);
     process.on('unhandledRejection', unhandledRejectionHandler);
@@ -567,7 +571,7 @@ export function createDaemonCommand(deps: DaemonCommandDeps) {
 
     // shutdown (SIGTERM/SIGINT) — host signal ownership belongs to ProcessExec.
     const shutdown = async (signal: string): Promise<void> => {
-      await shutdownAndExit(signal, { kind: 'deadline', timeoutMs: 30_000 }, 0);
+      await shutdownAndExit(signal, { kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS }, 0);
     };
     unsubscribeHostExit?.();
     try {

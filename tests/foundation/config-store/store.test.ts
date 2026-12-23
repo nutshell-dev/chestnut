@@ -23,7 +23,7 @@ import {
   ConfigStoreError,
   isConfigStoreError,
 } from '../../../src/foundation/config-store/index.js';
-import type { ConfigSchema } from '../../../src/foundation/config-store/store.js';
+import { CONFIG_LOCK_STALE_MS, type ConfigSchema } from '../../../src/foundation/config-store/store.js';
 import type { ConfigStoreErrorCode } from '../../../src/foundation/config-store/errors.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
@@ -363,11 +363,10 @@ describe('config-store: withYamlConfigLock (Phase 1910 Step D)', () => {
   });
 
   it('过期 lock（holder 崩溃残留）被回收，mutation 正常提交', async () => {
-    const EXPIRED_LOCK_AGE_MS = 60_000; // 60s lock 年龄超过 mutation 测试的 5s stale 窗口。
     writeYamlConfig({ fsFactory }, configPath, { name: 'base' });
     fs.writeFileSync(
       `${configPath}.lock`,
-      JSON.stringify({ pid: 99999, createdAt: new Date(Date.now() - EXPIRED_LOCK_AGE_MS).toISOString() }),
+      JSON.stringify({ pid: 99999, createdAt: new Date(Date.now() - CONFIG_LOCK_STALE_MS * 2).toISOString() }),
     );
 
     await withYamlConfigLock({ fsFactory }, configPath, () => {

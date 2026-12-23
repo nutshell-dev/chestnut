@@ -43,6 +43,18 @@ export const LOOP_FATAL_BACKOFF_MAX_MS = 30_000;
 export const STARTUP_CHECK_COOLDOWN_MS = 10 * 60 * 1000;
 
 /**
+ * Normal signal (SIGTERM/SIGINT) graceful shutdown deadline (ms).
+ * Derivation: 30_000ms = 30s 允许在途 turn / 审计 / 句柄有序落盘收尾，与 DAEMON_FALLBACK_TIMEOUT_MS 同档。
+ */
+export const DAEMON_SHUTDOWN_DEADLINE_MS = 30_000;
+
+/**
+ * Fatal/crash (uncaughtException / unhandledRejection / loop_fatal_exhausted) shutdown deadline (ms).
+ * Derivation: 5_000ms = 5s 有限崩溃收尾窗口，优先留痕并尽早交还 Watchdog 重启。
+ */
+export const DAEMON_CRASH_SHUTDOWN_DEADLINE_MS = 5_000;
+
+/**
  * Interrupt poller 连续错误时 warn 触发频次（每 N 次 emit 1 warn）.
  * Derivation: 5 = 经验值 / N=5 + INTERRUPT_POLL_INTERVAL_MS=200ms ≈ 1s 频次 warn /
  * 平衡 audit 噪声 vs 真问题信号 / 配 INTERRUPT_POLL_MAX_ERRORS=20 即每 4 次 warn 触发 disable.

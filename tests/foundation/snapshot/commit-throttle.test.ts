@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import * as path from 'path';
-import { Snapshot } from '../../../src/foundation/snapshot/snapshot.js';
+import { COMMIT_THROTTLE_MS, Snapshot } from '../../../src/foundation/snapshot/snapshot.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import { makeMockAudit } from '../../helpers/audit.js';
 
@@ -76,7 +76,7 @@ describe('Snapshot commit throttle', () => {
 
     // Simulate time passing beyond throttle window
     // We need to mutate _lastCommitMs. It's private, so we use a hack.
-    (snapshot as any)._lastCommitMs = Date.now() - 31_000;
+    (snapshot as any)._lastCommitMs = Date.now() - COMMIT_THROTTLE_MS * 2;
 
     vi.clearAllMocks();
     mockExec

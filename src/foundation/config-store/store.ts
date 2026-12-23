@@ -251,7 +251,7 @@ export function writeYamlConfigExclusive(
 }
 
 /** lock 内容可解析且超过该年龄 → 触发 holder 活性探测（时间只触发探测，不授予删除权）。 */
-const CONFIG_LOCK_STALE_MS = 30_000;
+export const CONFIG_LOCK_STALE_MS = 30_000;
 /** 获取锁的总预算；超时 typed 'lock_timeout' 交给 caller（不静默等待永远）。 */
 const CONFIG_LOCK_ACQUIRE_TIMEOUT_MS = 10_000;
 const CONFIG_LOCK_POLL_MS = 50;

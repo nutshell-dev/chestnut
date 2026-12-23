@@ -23,10 +23,10 @@ import {
 } from '../../src/daemon/shutdown.js';
 import { startDaemonLoop, type DriverStopObservation } from '../../src/daemon/daemon-loop.js';
 import { DAEMON_TURN_STATE_FILE, readDaemonTurnState } from '../../src/daemon/turn-state.js';
-
-/** Production signal/crash budgets used as coordinator fixtures. */
-const NORMAL_SHUTDOWN_BUDGET_MS = 30_000;
-const CRASH_SHUTDOWN_BUDGET_MS = 5_000;
+import {
+  DAEMON_CRASH_SHUTDOWN_DEADLINE_MS,
+  DAEMON_SHUTDOWN_DEADLINE_MS,
+} from '../../src/daemon/constants.js';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -188,13 +188,13 @@ function realSessionFixture(runtimeCompletion?: Promise<RuntimeStopObservation>)
 describe('Phase 2257 J: daemon shutdown composition', () => {
   it('J1: signal/crash/fatal reentry joins one fixed budget and one final dispose', async () => {
     const fixture = coordinatorFixture();
-    const first = fixture.coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
-    const second = fixture.coordinator.request('uncaughtException', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS });
-    const third = fixture.coordinator.request('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS });
+    const first = fixture.coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS });
+    const second = fixture.coordinator.request('uncaughtException', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
+    const third = fixture.coordinator.request('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
 
     expect(second).toBe(first);
     expect(third).toBe(first);
-    expect(first.snapshot().budget).toMatchObject({ kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
+    expect(first.snapshot().budget).toMatchObject({ kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS });
     expect(first.snapshot().causes).toEqual(['SIGTERM', 'uncaughtException', 'loop_fatal_exhausted']);
     expect(fixture.driver.requestStop).toHaveBeenCalledTimes(1);
     expect(fixture.audit.entries.filter(entry => entry[0] === 'daemon_shutdown_started')).toHaveLength(1);
@@ -222,7 +222,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
       reportError: () => { throw new Error('unexpected persistence error'); },
     });
 
-    const handle = coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
+    const handle = coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS });
     await flushMicrotasks();
     expect(real.runtime.requestStop).toHaveBeenCalledTimes(1);
     expect(real.runtime.stop).not.toHaveBeenCalled();
@@ -318,7 +318,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
   it('J4: disposeWithOutcome throw is reported and does not reject shutdown completion', async () => {
     const fixture = coordinatorFixture();
     fixture.audit.disposeWithOutcome.mockImplementation(() => { throw new Error('flush boom'); });
-    const handle = fixture.coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS });
+    const handle = fixture.coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
     fixture.driver.complete();
     const result = await handle.completion;
     expect(result.auditDispose).toMatchObject({ kind: 'threw' });
@@ -360,7 +360,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
         audit: audit.audit,
         createWatcher: (() => watcher) as WatcherFactory,
         onFatalExhausted: async () => {
-          fatalResult = await coordinator.request('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS }).completion;
+          fatalResult = await coordinator.request('loop_fatal_exhausted', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS }).completion;
         },
       });
       await vi.advanceTimersByTimeAsync(3_000);
@@ -401,7 +401,7 @@ describe('Phase 2257 J: daemon shutdown composition', () => {
       generation: 'generation-j6',
       exit: async () => undefined,
     });
-    const handle = coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: CRASH_SHUTDOWN_BUDGET_MS });
+    const handle = coordinator.request('SIGTERM', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS });
     driver.complete();
     const result = await handle.completion;
 

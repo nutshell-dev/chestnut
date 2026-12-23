@@ -49,6 +49,10 @@ import {
   type DriverHandle,
 } from '../../src/daemon/daemon-loop.js';
 import { createDaemonCommand, _resetDaemonSignalHandlers } from '../../src/daemon/daemon.js';
+import {
+  DAEMON_CRASH_SHUTDOWN_DEADLINE_MS,
+  DAEMON_SHUTDOWN_DEADLINE_MS,
+} from '../../src/daemon/constants.js';
 import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
 import {
   createDaemonTurnStateStore,
@@ -66,9 +70,6 @@ import { cleanupTempDir, createTrackedTempDir } from '../utils/temp.js';
 const DEADLINE_MS = 50;
 /** Existing fatal retries total 1s + 2s; this test adds no recovery budget. */
 const FATAL_BACKOFF_MS = 3_000;
-/** Production signal/crash budgets retained by the real daemonCommand contract. */
-const NORMAL_SHUTDOWN_BUDGET_MS = 30_000;
-const FATAL_SHUTDOWN_BUDGET_MS = 5_000;
 
 interface Deferred<T> {
   readonly promise: Promise<T>;
@@ -306,7 +307,6 @@ async function flushMicrotasks(count = 20): Promise<void> {
   for (let index = 0; index < count; index += 1) await Promise.resolve();
 }
 
-
 describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
   it('S11: EventLoop.run completion is insufficient; final session release waits for driver finally', async () => {
     const driver = await createRealDriver({ holdRun: true, holdClose: true });
@@ -318,7 +318,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
       session: session.session, audit: audit.audit, driver: driver.driver, reportError: audit.reportError,
     });
 
-    const handle = coordinator.request('S11', { kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS });
+    const handle = coordinator.request('S11', { kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS });
     expect(handle.snapshot().driver.work).toBe('active');
     expect(session.runtime.requestStop).toHaveBeenCalledTimes(1);
     expect(finalDispose).not.toHaveBeenCalled();
@@ -382,7 +382,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
     });
     driver.fatalRequests.push(async () => {
       const result = await coordinator.request(
-        'loop_fatal_exhausted', { kind: 'deadline', timeoutMs: FATAL_SHUTDOWN_BUDGET_MS },
+        'loop_fatal_exhausted', { kind: 'deadline', timeoutMs: DAEMON_CRASH_SHUTDOWN_DEADLINE_MS },
       ).completion;
       driver.fatalResults.push(result);
     });
@@ -778,7 +778,7 @@ describe('Phase 2257 Step L daemon shutdown acceptance (S11-S18)', () => {
       state: 'completed',
       firstCause: 'SIGTERM',
       causes: ['SIGTERM', 'SIGTERM', 'uncaughtException'],
-      budget: { kind: 'deadline', timeoutMs: NORMAL_SHUTDOWN_BUDGET_MS },
+      budget: { kind: 'deadline', timeoutMs: DAEMON_SHUTDOWN_DEADLINE_MS },
       driver: { work: 'quiesced', pending: [] },
     });
     expect(rawAudit).toContain(DAEMON_AUDIT_EVENTS.SHUTDOWN_REENTRY_SUPPRESSED);

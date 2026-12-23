@@ -17,6 +17,7 @@ function shouldEmitStartupCheck(fs: FileSystem, audit: unknown): boolean {
     && classifyStartupCheckCooldown(fs, audit as never).kind !== 'fresh';
 }
 import { DAEMON_AUDIT_EVENTS } from '../../src/daemon/audit-events.js';
+import { STARTUP_CHECK_COOLDOWN_MS } from '../../src/daemon/constants.js';
 import type { FileSystem } from '../../src/foundation/fs/index.js';
 
 function makeFs(opts: { inboxListError?: NodeJS.ErrnoException; inboxExists?: boolean }): FileSystem {
@@ -140,7 +141,7 @@ describe('shouldEmitStartupCheck 三条件 eligibility (phase 1838)', () => {
     const active = [{ name: 'c-live', isDirectory: true }];
     const fresh = makeEligibilityFs({ activeEntries: active, cooldownTs: String(Date.now()) });
     expect(shouldEmitStartupCheck(fresh, makeAudit() as any)).toBe(false);
-    const stale = makeEligibilityFs({ activeEntries: active, cooldownTs: String(Date.now() - 11 * 60 * 1000) });
+    const stale = makeEligibilityFs({ activeEntries: active, cooldownTs: String(Date.now() - STARTUP_CHECK_COOLDOWN_MS * 2) });
     expect(shouldEmitStartupCheck(stale, makeAudit() as any)).toBe(true);
   });
 
