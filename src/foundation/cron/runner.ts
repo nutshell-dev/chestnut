@@ -5,7 +5,7 @@
 
 import { formatErr } from "../../foundation/node-utils/index.js";
 import { CRON_AUDIT_EVENTS, type CronAuditEvent } from './audit-events.js';
-import { CRON_TICK_INTERVAL_MS } from './constants.js';
+import { CRON_TICK_INTERVAL_MS, CRON_STOP_DRAIN_TIMEOUT_MS } from './constants.js';
 
 /** 由 Cron 消费方实现的最小事件 sink：只接受 Cron 自有审计事件。 */
 export interface CronEventSink {
@@ -259,7 +259,7 @@ export class CronRunner {
   }
 
   /** 有界观察同一次 requestStop；到期只返回快照，不解除真实 handler 的持有。 */
-  async stop(drainTimeoutMs = 30_000): Promise<CronStopObservation> {
+  async stop(drainTimeoutMs = CRON_STOP_DRAIN_TIMEOUT_MS): Promise<CronStopObservation> {
     const handle = this.requestStop();
     const current = handle.snapshot();
     if (current.work !== 'active') return current;
