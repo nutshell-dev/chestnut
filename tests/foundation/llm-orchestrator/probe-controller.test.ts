@@ -8,7 +8,7 @@ import { LLMInstanceStateStore } from '../../../src/foundation/llm-orchestrator/
 import { LLMProbeController } from '../../../src/foundation/llm-orchestrator/probe-controller.js';
 import { LLMProviderRuntime } from '../../../src/foundation/llm-orchestrator/provider-runtime.js';
 import { LLMProviderAdmission } from '../../../src/foundation/llm-orchestrator/provider-admission.js';
-import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_RETRY_DELAY_MS, LLM_PROVIDER_SELECTION_TTL_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import { LLMRecoveryControllerImpl } from '../../../src/foundation/llm-orchestrator/recovery-ledger.js';
 import { LLM_INSTANCE_STATE_FILE } from '../../../src/foundation/llm-orchestrator/instance-state.js';
 import type { LLMCallOptions, LLMEvent, LLMInstanceLifecycle, LLMOrchestratorConfig } from '../../../src/foundation/llm-orchestrator/types.js';
@@ -117,7 +117,7 @@ describe('ProbeController request and success semantics', () => {
   it('consumes the ledger decision and only converts its timer representation', () => {
     const primary: LLMProvider = { name: 'primary', model: 'model-primary', call: vi.fn(async () => OK) };
     const f = fixture(primary);
-    const resumeAtMs = Date.now() + 30_000;
+    const resumeAtMs = Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS;
     const currentSchedule = vi.spyOn(f.ledger, 'currentSchedule')
       .mockReturnValueOnce({ kind: 'ready', revision: 1 })
       .mockReturnValueOnce({ kind: 'at', revision: 2, resumeAt: new Date(resumeAtMs).toISOString() })
@@ -135,7 +135,7 @@ describe('ProbeController request and success semantics', () => {
     const f = fixture(primary, [fallback]);
     f.ledger.noteFailure({ kind: 'management', view: f.ledger.currentView() }, [{
       providerId: f.runtime.providerIds()[0]!, errorClass: 'transient', message: 'primary offline',
-      occurredAtMs: Date.now() - 1_000_000,
+      occurredAtMs: Date.now() - LLM_RECOVERY_COOLDOWN_MS * 2,
     }]);
 
     expect(f.controller.getSharedRecoveryDecision()).toEqual({ kind: 'ready' });
@@ -186,7 +186,7 @@ describe('ProbeController request and success semantics', () => {
     const f = fixture(primary);
     const ready = vi.fn();
     f.controller.subscribeReady(ready);
-    f.controller.scheduleProbe(Date.now() + 1_000);
+    f.controller.scheduleProbe(Date.now() + DEFAULT_RETRY_DELAY_MS);
 
     await f.controller.close();
     await vi.advanceTimersByTimeAsync(2_000);
@@ -428,7 +428,7 @@ describe('ProbeController lifecycle-aware autonomous re-arm', () => {
     }]);
 
     const retryAt = f.ledger.snapshot().providers[0]?.retryAt;
-    expect(retryAt).toBe(Date.now() + 30_000);
+    expect(retryAt).toBe(Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     expect(vi.getTimerCount()).toBe(1);
     expect(f.ledger.snapshot().providers[0]).toMatchObject({ status: 'waiting' });
 

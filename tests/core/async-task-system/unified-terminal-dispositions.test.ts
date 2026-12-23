@@ -26,6 +26,7 @@ import {
   overflowResult,
 } from '../../../src/core/async-task-system/terminal-disposition.js';
 import type { SubAgentTask } from '../../../src/core/async-task-system/types.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 
 const TERMINAL_TIMEOUT_MS = 10_000;
 
@@ -116,7 +117,7 @@ describe('Phase 2296 Step H: ATS terminal dispositions', () => {
       orchestratorInstance: 'llm-1',
       nextProbeAt: Date.now(),
       recordedAt: Date.now(),
-      expiresAt: Date.now() + 60_000,
+      expiresAt: Date.now() + SUBAGENT_TIMEOUT_MS,
       reason: 'all providers failed',
     });
 

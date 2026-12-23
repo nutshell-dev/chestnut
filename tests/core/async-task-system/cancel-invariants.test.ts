@@ -6,6 +6,7 @@ import { readTaskCompletionRecord } from '../../../src/core/async-task-system/pr
 import { persistLLMWait } from '../../../src/core/async-task-system/llm-wait-state.js';
 import { readCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import type { TaskSourceOutcome, TaskExecutionRef } from '../../../src/core/async-task-system/types.js';
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 
 const fixtures: Awaited<ReturnType<typeof atsLifecycleFixture>>[] = [];
 afterEach(async () => {
@@ -112,7 +113,7 @@ describe('cancel preserves facts and serializes against dispatch', () => {
     const id = await f.schedule();
     await f.fs.move(`tasks/queues/pending/${id}.json`, `tasks/queues/running/${id}.json`);
     await persistLLMWait(f.fs, `tasks/queues/results/${id}`, { orchestratorInstance: 'fixture',
-      recordedAt: Date.now(), nextProbeAt: Date.now(), expiresAt: Date.now() + 60_000, reason: 'waiting' });
+      recordedAt: Date.now(), nextProbeAt: Date.now(), expiresAt: Date.now() + SUBAGENT_TIMEOUT_MS, reason: 'waiting' });
     const entered = barrier(); const release = barrier();
     const write = f.fs.writeAtomic.bind(f.fs); const move = f.fs.move.bind(f.fs);
     if (first === 'cancel') {

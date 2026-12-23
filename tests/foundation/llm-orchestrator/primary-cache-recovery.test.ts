@@ -15,6 +15,7 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { LLMEvent } from '../../../src/foundation/llm-orchestrator/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { lastSuccessProviderOf } from './test-internals.js';
+import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 
 const OK: LLMResponse = { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
 const CALL = { messages: [{ role: 'user' as const, content: 'hi' }] };
@@ -98,7 +99,7 @@ describe('Phase2055 Step E: TTL selection cache and primary recovery', () => {
     };
 
     primaryFails = false;
-    vi.setSystemTime(Date.now() + 30_000);
+    vi.setSystemTime(Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'primary' });
     expect(lastSuccessProviderOf(owner)).toMatchObject(before);
     expect(owner.getProviderInfo()).toMatchObject({ name: 'fallback', isFallback: true });
@@ -162,7 +163,7 @@ describe('Phase2055 Step E: TTL selection cache and primary recovery', () => {
 
     firstFails = true;
     primaryFails = false;
-    vi.setSystemTime(Date.now() + 30_000);
+    vi.setSystemTime(Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     await owner.probe(); // primary 健康事实恢复；有效 cache 仍先尝试 sticky fallback
     await owner.call(CALL);
     expect(primary.call).toHaveBeenCalledTimes(3); // initial failure + probe + sticky failure 后重选
@@ -258,7 +259,7 @@ describe('Phase2064 Step B: stream TTL selection cache and primary recovery', ()
     const before = lastSuccessProviderOf(owner);
 
     primaryFails = false;
-    vi.setSystemTime(Date.now() + 30_000);
+    vi.setSystemTime(Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     await expect(owner.probe()).resolves.toMatchObject({ ok: true, provider: 'primary' });
     expect(lastSuccessProviderOf(owner)).toMatchObject(before);
 
@@ -310,7 +311,7 @@ describe('Phase2064 Step B: stream TTL selection cache and primary recovery', ()
 
     firstFails = true;
     primaryFails = false;
-    vi.setSystemTime(Date.now() + 30_000);
+    vi.setSystemTime(Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     await owner.probe();
     await drain(owner.stream(CALL));
     expect(primary.stream).toHaveBeenCalledTimes(2);

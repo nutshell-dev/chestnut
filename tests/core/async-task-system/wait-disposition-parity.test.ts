@@ -44,6 +44,7 @@ import { makeAudit } from '../../helpers/audit.js';
 import { waitFor } from '../../helpers/wait-for.js';
 import { createTempDir, cleanupTempDir } from '../../utils/temp.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 
 const FULL_ID = '550e8400-e29b-41d4-a716-446655440000';
 
@@ -262,7 +263,7 @@ describe('同事实矩阵：startup recovery / ready wakeup 两入口一致', ()
 
   it.each(ENTRIES)('%s：gate ready + nextProbeAt 未到 → keep（reason=next_probe_at_not_reached）', async (entry) => {
     const task = makeValidTask();
-    const fact = makeFact({ nextProbeAt: Date.now() + 60_000 });
+    const fact = makeFact({ nextProbeAt: Date.now() + DEFAULT_LLM_IDLE_TIMEOUT_MS });
     const seed = runningTaskSeed(task, waitFileSeed(task, fact));
     const factBytes = seed[waitPath(task.id)];
     const { fs, fileMap } = makeMapFs(seed);

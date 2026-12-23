@@ -9,7 +9,7 @@ import { NoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { queryTaskCompletion } from '../../../src/core/async-task-system/task-query.js';
 import { persistCancelIntent } from '../../../src/core/async-task-system/cancel-intent.js';
 import { persistCancelTarget } from '../../../src/core/async-task-system/cancel-target.js';
-import { persistCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
+import { CANCELLATION_BACKOFF_BASE_MS, CANCELLATION_RECHECK_CAP_MS, persistCancellationObservation } from '../../../src/core/async-task-system/cancellation-recovery.js';
 import { readTaskCompletionRecord } from '../../../src/core/async-task-system/processed-result-store.js';
 import { makeFullTaskId, makeShortTaskId } from '../../../src/core/async-task-system/types.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
@@ -99,7 +99,7 @@ describe('Phase 2302 Step E cancellation projection', () => {
   it('P19: applied keeps the "not yet confirmed finished" state and exact identity', async () => {
     const f = await fixture('applied');
     await persistCancelIntent(f.fs, f.id, 'running');
-    const requestId = await targetAndObservation(f, { state: 'applied', nextAtMs: Date.now() + 60_000 });
+    const requestId = await targetAndObservation(f, { state: 'applied', nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS });
     const view = await queryTaskCompletion(f.fs, f.id);
     expect(view.cancellation).toMatchObject({
       state: 'applied', requestId, attemptId: f.identity.attemptId,
@@ -113,7 +113,7 @@ describe('Phase 2302 Step E cancellation projection', () => {
     await persistCancelIntent(f.fs, f.id, 'running');
     await targetAndObservation(f, {
       state: 'unknown', reason: 'stop_request_access_policy_mismatch',
-      evidence: { path: 'x', reason: 'policy_mismatch' }, nextAtMs: Date.now() + 60_000,
+      evidence: { path: 'x', reason: 'policy_mismatch' }, nextAtMs: Date.now() + CANCELLATION_RECHECK_CAP_MS,
     });
     const view = await queryTaskCompletion(f.fs, f.id);
     expect(view.cancellation).toMatchObject({
@@ -179,7 +179,7 @@ describe('Phase 2302 Step E cancellation projection', () => {
   it('P19: every query path performs zero writes', async () => {
     const f = await fixture('readonly');
     await persistCancelIntent(f.fs, f.id, 'running');
-    await targetAndObservation(f, { state: 'requested', nextAtMs: Date.now() + 1_000 });
+    await targetAndObservation(f, { state: 'requested', nextAtMs: Date.now() + CANCELLATION_BACKOFF_BASE_MS });
     const before = await snapshot(f.fs);
     const write = vi.spyOn(f.fs, 'writeAtomic');
     const sync = vi.spyOn(f.fs, 'syncSync');

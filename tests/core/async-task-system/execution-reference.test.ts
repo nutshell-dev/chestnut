@@ -25,6 +25,7 @@ import {
 import { createMockWatcherFactory } from '../../helpers/task-system.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { createTempDir } from '../../utils/temp.js';
+import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 
 const roots: string[] = [];
 afterEach(() => {
@@ -334,7 +335,7 @@ describe('Phase 2248 F shared recovery projection', () => {
     const final: TaskSourceOutcome = {
       identity, kind: 'failed', content: 'all providers unavailable', recovery: 'shared_dependency', cause: new Error('all providers unavailable'),
     };
-    const sharedRecovery = { getSharedRecoveryDecision: vi.fn(() => ({ kind: 'at' as const, nextProbeAt: Date.now() + 30_000 })) };
+    const sharedRecovery = { getSharedRecoveryDecision: vi.fn(() => ({ kind: 'at' as const, nextProbeAt: Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS })) };
     const result = await consumeTaskExecution(item, new AbortController().signal, {
       fs,
       execution: { start: async () => reference(identity, Promise.resolve(final)), open: vi.fn(), resume: vi.fn(), inspectRecoveryReadiness: vi.fn() },

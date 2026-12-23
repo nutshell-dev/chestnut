@@ -169,7 +169,7 @@ describe('Phase 1933 Step B：进程内共享状态与独立探针', () => {
 
     // Phase 2056：手动 probe 同样不能绕过故障下界。
     vi.useFakeTimers();
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + DEFAULT_RESET_TIMEOUT_MS);
     // 切到 hang：probe 的真实调用挂起，制造并发窗口。
     mock.setBehavior('hang');
     const p1 = owner.probe();
@@ -205,7 +205,7 @@ describe('Phase 1933 Step B：进程内共享状态与独立探针', () => {
 
     // mock 恢复成功：到恢复下界后 probe() 发起真实调用。
     vi.useFakeTimers();
-    vi.setSystemTime(Date.now() + 60_000);
+    vi.setSystemTime(Date.now() + DEFAULT_RESET_TIMEOUT_MS);
     mock.setBehavior('ok');
     const result = await owner.probe();
     expect(result.ok).toBe(true);

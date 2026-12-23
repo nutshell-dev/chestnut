@@ -583,7 +583,7 @@ describe('provider 调用路径审计（磁盘重建）', () => {
     replaceProviderStates(h.service, providerStatesOf(h.service).map((provider, index) => index === 1 ? {
       ...provider,
       status: 'waiting' as const,
-      retryAt: Date.now() + 60_000,
+      retryAt: Date.now() + DEFAULT_RESET_TIMEOUT_MS,
       consecutiveFailures: 1,
       lastError: { class: 'transient' as const, at: Date.now(), message: 'offline' },
     } : provider));

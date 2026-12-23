@@ -35,7 +35,7 @@ import type {
   LLMResponse,
   RecoveryFailureInput,
 } from '../../../src/foundation/llm-orchestrator/index.js';
-import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_RETRY_DELAY_MS, LLM_RECOVERY_COOLDOWN_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import {
   LLMAuthError,
   LLMContextExceededError,
@@ -387,7 +387,7 @@ describe('Phase 1934 Step C：共享恢复判据归 LLM owner', () => {
     expect(owner.getSharedRecoveryDecision().kind).toBe('at');
 
     // caller 传过去时间试图立即探测 → 被钳制到 Retry-After 下界
-    owner.scheduleProbe(Date.now() - 1_000);
+    owner.scheduleProbe(Date.now() - DEFAULT_RETRY_DELAY_MS);
     await vi.advanceTimersByTimeAsync(RETRY_AFTER_SEC * 1000 - 1);
     expect(p.calls()).toBe(1);  // 下界前不触发
 
@@ -474,7 +474,7 @@ describe('Phase 1934 Step C：共享恢复判据归 LLM owner', () => {
 
     // probe 在途（挂起于 primary）；期间业务调用再次真实失败（代次 N+1）
     p.pushBehavior('hang');
-    vi.setSystemTime(Date.now() + 300_000);
+    vi.setSystemTime(Date.now() + LLM_RECOVERY_COOLDOWN_MS);
     const probePromise = owner.probe();
     await flush();
     expect(p.calls()).toBe(2);

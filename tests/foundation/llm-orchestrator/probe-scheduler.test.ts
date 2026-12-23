@@ -22,7 +22,7 @@ import { createLLMOrchestrator } from '../../../src/foundation/llm-orchestrator/
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 import { LLM_PROVIDER_SELECTION_TTL_MS } from '../../../src/foundation/llm-orchestrator/index.js';
-import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
+import { DEFAULT_RETRY_DELAY_MS, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import type {
   LLMEvent,
   LLMEventSink,
@@ -166,7 +166,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
     const mock = createControllableAdapter('primary', 'ok');
     const { owner } = createOwner(mock.adapter);
 
-    owner.scheduleProbe(Date.now() + 1_000);
+    owner.scheduleProbe(Date.now() + DEFAULT_RETRY_DELAY_MS);
     await vi.advanceTimersByTimeAsync(999);
     expect(mock.calls()).toBe(0);
     await vi.advanceTimersByTimeAsync(1);
@@ -181,8 +181,8 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
     const mock = createControllableAdapter('primary', 'ok');
     const { owner } = createOwner(mock.adapter);
 
-    owner.scheduleProbe(Date.now() + 1_000);
-    owner.scheduleProbe(Date.now() + 2_000);
+    owner.scheduleProbe(Date.now() + DEFAULT_RETRY_DELAY_MS);
+    owner.scheduleProbe(Date.now() + DEFAULT_RETRY_DELAY_MS * 2);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(mock.calls()).toBe(0);  // t1 已被替换
     await vi.advanceTimersByTimeAsync(1_000);
@@ -356,7 +356,7 @@ describe('Phase 1933 Step F：进程内探针唤醒调度', () => {
     const listener = vi.fn();
     owner.subscribeReady(listener);
 
-    owner.scheduleProbe(Date.now() + 1_000);
+    owner.scheduleProbe(Date.now() + DEFAULT_RETRY_DELAY_MS);
     await owner.close();
     await vi.advanceTimersByTimeAsync(120_000);
     expect(mock.calls()).toBe(0);

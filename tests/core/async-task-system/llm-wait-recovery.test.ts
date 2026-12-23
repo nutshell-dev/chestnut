@@ -36,6 +36,7 @@ import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { testProviderConnection, testProviderFactory } from '../../helpers/llm-provider.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 
 const FULL_ID = '550e8400-e29b-41d4-a716-446655440000';
 
@@ -270,7 +271,7 @@ describe('Step E-2: 恢复 gate 未就绪/缺席 → 保持 waiting', () => {
 
   it('重启后新 orchestrator 空 sharedFailures 判 ready，持久未来 nextProbeAt 仍保持 waiting', async () => {
     const task = makeValidTask();
-    const fact = makeFact({ nextProbeAt: Date.now() + 60_000 });
+    const fact = makeFact({ nextProbeAt: Date.now() + DEFAULT_LLM_IDLE_TIMEOUT_MS });
     const { fs, fileMap } = makeMapFs(runningTaskSeed(task, waitFileSeed(task, fact)));
     const { audit, events } = makeMockAudit();
     const owner = createLLMOrchestrator({
