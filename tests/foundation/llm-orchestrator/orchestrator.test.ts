@@ -17,6 +17,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { LLMOrchestratorImpl } from '../../../src/foundation/llm-orchestrator/orchestrator.js';
 import { LLMAllProvidersFailedError, LLMRecoveryWaitRequiredError } from '../../../src/foundation/llm-orchestrator/errors.js';
 import { LLMAuthError, LLMNetworkError, LLMQuotaError } from '../../../src/foundation/llm-provider/errors.js';
+import { DEFAULT_LLM_IDLE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/defaults.js';
 import type {
   LLMEventSink,
   LLMEvent,
@@ -380,8 +381,6 @@ const MOCK_FALLBACK_CONFIG = { providerId: 'fallback', authentication: { kind: '
 
 describe('Phase 895 — orchestrator stream fixes', () => {
   it('throws AbortError with user reason when user aborts during idle probe', async () => {
-    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
-    const NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS = 10_000;
     vi.useFakeTimers();
     try {
       const { sink } = createMockSink();
@@ -429,8 +428,8 @@ describe('Phase 895 — orchestrator stream fixes', () => {
         const chunks: LLMStreamChunk[] = [];
         for await (const chunk of service.stream({
           messages: [],
-          streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS,
-          streamIdleProbeTimeoutMs: NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS,
+          streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+          streamIdleProbeTimeoutMs: DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
           signal: abortCtrl.signal,
         })) {
           chunks.push(chunk);
@@ -440,7 +439,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
 
       try {
         await firstYielded;
-        await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_IDLE_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_LLM_IDLE_TIMEOUT_MS);
         await probeEntered;
       } finally {
         releaseProbe();
@@ -457,7 +456,6 @@ describe('Phase 895 — orchestrator stream fixes', () => {
   });
 
   it('records provider failure when stream ends without done chunk', async () => {
-    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
     const { sink, emitted } = createMockSink();
 
     const primary = createMockStreamProvider(
@@ -490,7 +488,7 @@ describe('Phase 895 — orchestrator stream fixes', () => {
     const failuresBefore = providerState(service, 0)?.consecutiveFailures ?? 0;
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS })) {
+    for await (const chunk of service.stream({ messages: [], streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS })) {
       chunks.push(chunk);
     }
 

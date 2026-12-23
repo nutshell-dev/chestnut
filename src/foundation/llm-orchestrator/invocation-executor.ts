@@ -39,7 +39,7 @@ import type { ProviderAdmission } from './provider-admission.js';
 import type { ActiveViewReader } from './provider-runtime.js';
 import type { RecoveryLedger, RecoveryFailureInput } from './recovery-ledger.js';
 import type { BoundCandidate, BoundInvocation, ConfigurationView } from './configuration-view.js';
-import { LLM_PROBE_MAX_TOKENS } from './defaults.js';
+import { LLM_PROBE_MAX_TOKENS, DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS } from './defaults.js';
 import {
   classifyStreamDone,
   computeDynamicCallTimeoutMs,
@@ -97,13 +97,6 @@ export interface InvocationExecutor {
  * recovery 等 vs user-perceived hang 上限.
  */
 const MAX_BACKOFF_MS = 30_000;
-
-/**
- * Default stream-idle probe timeout (ms).
- * Derivation: 5_000ms = 5s / 短 enough 不显著拖延 failover decision / 长 enough
- * 覆盖 typical TCP RTT + first byte（即使 cross-region）.
- */
-const DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS = 5_000;
 
 /** 单次调用的局部限制（由 owner 的准入决定；不改变全局配置）。 */
 interface CallLimits {

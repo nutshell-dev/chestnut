@@ -10,34 +10,16 @@ type ProviderAdapter = llmProviderCall.ProviderAdapter;
 type ProviderStreamChunk = llmProviderCall.ProviderStreamChunk;
 import type { LLMStreamChunk } from '../../src/foundation/llm-orchestrator/index.js';
 import { DEFAULT_LLM_TIMEOUT_MS } from '../../src/foundation/llm-orchestrator/index.js';
-import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../src/foundation/llm-orchestrator/defaults.js';
+import {
+  LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+  DEFAULT_LLM_IDLE_TIMEOUT_MS,
+  DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
+  DEFAULT_RETRY_DELAY_MS,
+} from '../../src/foundation/llm-orchestrator/defaults.js';
 import { LLMAllProvidersFailedError } from '../../src/foundation/llm-orchestrator/errors.js';
 import { LLMError, LLMNetworkError, LLMTimeoutError } from '../../src/foundation/llm-provider/errors.js';
 import { pauseAutonomousProbe, providerStatesOf, replaceProviderStates } from './llm-orchestrator/test-internals.js';
 import { testProviderConnection } from '../helpers/llm-provider.js';
-
-/** Long enough to enter backoff; the abort still lands far before its deadline. */
-const ABORT_BACKOFF_BASE_MS = 10_000;
-const ABORT_TRIGGER_DELAY_MS = 50;
-
-/** The 20ms abort precedes the 200ms idle deadline but follows microtask flush. */
-const ABORT_RACE_IDLE_TIMEOUT_MS = 200;
-const ABORT_TRIGGER_QUICK_DELAY_MS = 20;
-
-/** Short idle/probe budgets exercise failover without real production waits. */
-const STREAM_IDLE_TIMEOUT_MS = 50;
-const STREAM_IDLE_PROBE_TIMEOUT_MS = 50;
-/** Two seconds covers the fake-timer recovery cases without changing their deadlines. */
-const RECOVERY_TEST_TIMEOUT_MS = 2_000;
-const RETRY_BOUNDARY_EPSILON_MS = 1;
-
-/**
- * Retry backoff base ± jitter range bounds (M4 jitter test).
- * Derivation: base × 2^0 × [0.75, 1.25] gives the asserted jitter interval.
- */
-const JITTER_RETRY_BASE_MS = 100;
-const BACKOFF_JITTER_LOWER_MS = JITTER_RETRY_BASE_MS * 0.75;
-const BACKOFF_JITTER_UPPER_MS = JITTER_RETRY_BASE_MS * 1.25;
 
 // Mock provider factory
 
@@ -591,7 +573,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
     });
     expect(primaryState.retryAt).toBe(primaryState.lastError.at + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
 
-    await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - RETRY_BOUNDARY_EPSILON_MS);
+    await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - 1);
     await service.call({ messages: [] });
     expect(primaryCallCount).toBe(1);
     expect(primaryState.status).toBe('waiting');
@@ -637,7 +619,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
       retryAt: undefined,
       consecutiveFailures: 0,
     });
-  }, RECOVERY_TEST_TIMEOUT_MS);
+  });
 
   it('should gate real attempts by retryAt and keep waiting after another failure', async () => {
     let primaryAttempts = 0;
@@ -664,7 +646,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
     await expect(service.call({ messages: [] })).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
     pauseAutonomousProbe(service);
 
-    await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - RETRY_BOUNDARY_EPSILON_MS);
+    await vi.advanceTimersByTimeAsync(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS - 1);
     await expect(service.call({ messages: [] })).rejects.toThrow();
     expect(primaryAttempts).toBe(1);
     expect(providerStatesOf(service)[0]).toMatchObject({
@@ -672,7 +654,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
       consecutiveFailures: 1,
     });
 
-    await vi.advanceTimersByTimeAsync(RETRY_BOUNDARY_EPSILON_MS);
+    await vi.advanceTimersByTimeAsync(1);
     await expect(service.call({ messages: [] })).rejects.toBeInstanceOf(LLMAllProvidersFailedError);
     expect(primaryAttempts).toBe(2);
     expect(providerStatesOf(service)[0]).toMatchObject({
@@ -680,7 +662,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
       lastError: { class: 'transient' },
       consecutiveFailures: 2,
     });
-  }, RECOVERY_TEST_TIMEOUT_MS);
+  });
 
   it('should mark primary available after a real probe succeeds at retryAt', async () => {
     let primaryAttempts = 0;
@@ -720,7 +702,7 @@ describe('LLMOrchestratorImpl - provider recovery', () => {
       retryAt: undefined,
       consecutiveFailures: 0,
     });
-  }, RECOVERY_TEST_TIMEOUT_MS);
+  });
 
   it('should throw LLMAllProvidersFailedError when all providers fail', async () => {
     const badPrimary: ProviderAdapter = {
@@ -805,55 +787,61 @@ describe('LLMOrchestratorImpl - external abort signal', () => {
 
 
   it('aborts immediately during call() backoff delay without waiting', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'test',
-      async call() { throw new Error('transient'); },
-      async *stream() { throw new Error('n/a'); },
-    };
+    vi.useFakeTimers();
+    try {
+      const primary: ProviderAdapter = {
+        name: 'primary',
+        model: 'test',
+        async call() { throw new Error('transient'); },
+        async *stream() { throw new Error('n/a'); },
+      };
 
-    const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-      primary: testProviderConnection({ name: 'primary', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
-      maxAttempts: 3,
-      retryDelayMs: ABORT_BACKOFF_BASE_MS,
-      events: noopSink,
-    
-  providerFactory: legacyTestProviderFactory((connection) => [primary].find(provider => provider.name === connection.providerId)!),});
+      const ac = new AbortController();
+      const service = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+        primary: testProviderConnection({ name: 'primary', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
+        maxAttempts: 3,
+        retryDelayMs: DEFAULT_RETRY_DELAY_MS,
+        events: { emit(event: LLMEvent) { if (event.type === 'retry_scheduled') ac.abort(); } },
+        providerFactory: legacyTestProviderFactory((connection) => [primary].find(provider => provider.name === connection.providerId)!),
+      });
 
-    const ac = new AbortController();
-
-    setTimeout(() => ac.abort(), ABORT_TRIGGER_DELAY_MS);
-
-    await expect(service.call({ messages: [], signal: ac.signal }))
-      .rejects.toThrow(/aborted/i);
+      await expect(service.call({ messages: [], signal: ac.signal }))
+        .rejects.toThrow(/aborted/i);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('aborts immediately during stream() backoff delay without waiting', async () => {
-    const primary: ProviderAdapter = {
-      name: 'primary',
-      model: 'test',
-      async call() { return { content: [], stop_reason: 'end_turn' }; },
-      async *stream() {
-        throw new Error('transient');
-      },
-    };
+    vi.useFakeTimers();
+    try {
+      const primary: ProviderAdapter = {
+        name: 'primary',
+        model: 'test',
+        async call() { return { content: [], stop_reason: 'end_turn' }; },
+        async *stream() {
+          throw new Error('transient');
+        },
+      };
 
-    const service = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-      primary: testProviderConnection({ name: 'primary', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
-      maxAttempts: 3,
-      retryDelayMs: ABORT_BACKOFF_BASE_MS,
-      events: noopSink,
-    
-  providerFactory: legacyTestProviderFactory((connection) => [primary].find(provider => provider.name === connection.providerId)!),});
+      const ac = new AbortController();
+      const service = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+        primary: testProviderConnection({ name: 'primary', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
+        maxAttempts: 3,
+        retryDelayMs: DEFAULT_RETRY_DELAY_MS,
+        events: { emit(event: LLMEvent) { if (event.type === 'retry_scheduled') ac.abort(); } },
+        providerFactory: legacyTestProviderFactory((connection) => [primary].find(provider => provider.name === connection.providerId)!),
+      });
 
-    const ac = new AbortController();
-    setTimeout(() => ac.abort(), ABORT_TRIGGER_DELAY_MS);
-
-    await expect(async () => {
-      for await (const _ of service.stream({ messages: [], signal: ac.signal })) {}
-    }).rejects.toThrow(/aborted/i);
+      const runP = (async () => {
+        for await (const _ of service.stream({ messages: [], signal: ac.signal })) {}
+      })();
+      await expect(runP).rejects.toThrow(/aborted/i);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -877,30 +865,37 @@ describe('LLMOrchestratorImpl - events (Phase 254)', () => {
   });
 
   it('emits retry_scheduled with correct backoffMs', async () => {
-    const { sink, emitted } = createMockSink();
-    let calls = 0;
-    const adapter = createMockProvider('p1');
-    (adapter as any).call = async () => {
-      if (calls++ < 1) throw new Error('transient');
-      return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
-    };
-    const svc = new LLMOrchestratorImpl({
-      lifecycle: { mode: 'ephemeral' },
-      primary: testProviderConnection({ name: 'p1', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
-      fallbacks: [],
-      maxAttempts: 2,
-      retryDelayMs: JITTER_RETRY_BASE_MS,
-      events: sink,
-    
-  providerFactory: legacyTestProviderFactory((connection) => [adapter].find(provider => provider.name === connection.providerId)!),});
+    vi.useFakeTimers();
+    try {
+      const { sink, emitted } = createMockSink();
+      let calls = 0;
+      const adapter = createMockProvider('p1');
+      (adapter as any).call = async () => {
+        if (calls++ < 1) throw new Error('transient');
+        return { content: [{ type: 'text', text: 'ok' }], stop_reason: 'end_turn' };
+      };
+      const svc = new LLMOrchestratorImpl({
+        lifecycle: { mode: 'ephemeral' },
+        primary: testProviderConnection({ name: 'p1', apiKey: 'test', model: 'test', apiFormat: 'anthropic' as const }),
+        fallbacks: [],
+        maxAttempts: 2,
+        retryDelayMs: DEFAULT_RETRY_DELAY_MS,
+        events: sink,
+        providerFactory: legacyTestProviderFactory((connection) => [adapter].find(provider => provider.name === connection.providerId)!),
+      });
 
-    await svc.call({ messages: [] });
-    const retryEvent = emitted.find(e => e.type === 'retry_scheduled');
-    expect(retryEvent).toBeDefined();
-    // M4 jitter: backoff = retryDelayMs * 2^attempt * [0.75, 1.25], capped at MAX_BACKOFF_MS
-    const backoffMs = (retryEvent as any).backoffMs;
-    expect(backoffMs).toBeGreaterThanOrEqual(BACKOFF_JITTER_LOWER_MS);
-    expect(backoffMs).toBeLessThanOrEqual(BACKOFF_JITTER_UPPER_MS);
+      const callP = svc.call({ messages: [] });
+      await vi.advanceTimersByTimeAsync(DEFAULT_RETRY_DELAY_MS * 2);
+      await callP;
+      const retryEvent = emitted.find(e => e.type === 'retry_scheduled');
+      expect(retryEvent).toBeDefined();
+      // M4 jitter: backoff = retryDelayMs * 2^attempt * [0.75, 1.25], capped at MAX_BACKOFF_MS
+      const backoffMs = (retryEvent as any).backoffMs;
+      expect(backoffMs).toBeGreaterThanOrEqual(DEFAULT_RETRY_DELAY_MS * 0.75);
+      expect(backoffMs).toBeLessThanOrEqual(DEFAULT_RETRY_DELAY_MS * 1.25);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('emits provider_exhausted + fallback_switched when primary exhausted', async () => {
@@ -992,6 +987,9 @@ function makeSlowAdapter(name: string): ProviderAdapter {
 }
 
 describe('LLMOrchestratorImpl - idle failover', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
   it('idle timeout on P1 → failover to P2 → success', async () => {
     const { sink, emitted } = createMockSink();
     const p1 = makeSlowAdapter('p1');
@@ -1011,19 +1009,24 @@ describe('LLMOrchestratorImpl - idle failover', () => {
   providerFactory: legacyTestProviderFactory((connection) => [p1, p2].find(provider => provider.name === connection.providerId)!),});
 
     const chunks: LLMStreamChunk[] = [];
-    for await (const chunk of svc.stream({
-      messages: [],
-      streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-      streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS,
-    })) {
-      chunks.push(chunk);
-    }
+    const runP = (async () => {
+      for await (const chunk of svc.stream({
+        messages: [],
+        streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+        streamIdleProbeTimeoutMs: DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
+      })) {
+        chunks.push(chunk);
+      }
+    })();
+    await vi.advanceTimersByTimeAsync(DEFAULT_LLM_IDLE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS);
+    await runP;
 
     expect(chunks.some(c => c.type === 'text_delta')).toBe(true);
     expect(emitted.filter(e => e.type === 'idle_failover_triggered').length).toBe(1);
     const ev = emitted.find(e => e.type === 'idle_failover_triggered') as any;
     expect(ev.provider).toBe('p1');
-    expect(ev.ms).toBe(STREAM_IDLE_TIMEOUT_MS);
+    expect(ev.ms).toBe(DEFAULT_LLM_IDLE_TIMEOUT_MS);
   });
 
   it('all providers idle timeout → LLMAllProvidersFailedError', async () => {
@@ -1041,20 +1044,32 @@ describe('LLMOrchestratorImpl - idle failover', () => {
     
   providerFactory: legacyTestProviderFactory((connection) => [p1, p2].find(provider => provider.name === connection.providerId)!),});
 
-    await expect(async () => {
+    const caughtP = (async () => {
       for await (const _ of svc.stream({
         messages: [],
-        streamIdleTimeoutMs: STREAM_IDLE_TIMEOUT_MS,
-        streamIdleProbeTimeoutMs: STREAM_IDLE_PROBE_TIMEOUT_MS,
+        streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+        streamIdleProbeTimeoutMs: DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
       })) {}
-    }).rejects.toThrow(LLMAllProvidersFailedError);
+    })().catch(e => e);
+    await vi.advanceTimersByTimeAsync(DEFAULT_LLM_IDLE_TIMEOUT_MS + DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(DEFAULT_LLM_IDLE_TIMEOUT_MS + DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS);
+    expect(await caughtP).toBeInstanceOf(LLMAllProvidersFailedError);
 
     expect(emitted.filter(e => e.type === 'idle_failover_triggered').length).toBe(2);
   });
 
   it('user abort during idle failover → immediate throw, P2 not tried', async () => {
     const { sink, emitted } = createMockSink();
-    const p1 = makeSlowAdapter('p1');
+    let enteredResolve!: () => void;
+    const entered = new Promise<void>(r => { enteredResolve = r; });
+    const baseP1 = makeSlowAdapter('p1');
+    const p1: ProviderAdapter = {
+      ...baseP1,
+      async *stream(opts) {
+        enteredResolve();
+        yield* baseP1.stream(opts);
+      },
+    };
     let p2Called = false;
     const p2: ProviderAdapter = {
       name: 'p2',
@@ -1070,15 +1085,18 @@ describe('LLMOrchestratorImpl - idle failover', () => {
       maxAttempts: 1,
       retryDelayMs: 0, // 禁用重试等待，保持测试即时推进。
       events: sink,
-    
-  providerFactory: legacyTestProviderFactory((connection) => [p1, p2].find(provider => provider.name === connection.providerId)!),});
+      providerFactory: legacyTestProviderFactory((connection) => [p1, p2].find(provider => provider.name === connection.providerId)!),
+    });
 
     const userCtrl = new AbortController();
-    setTimeout(() => userCtrl.abort(), ABORT_TRIGGER_QUICK_DELAY_MS);
+    const runP = (async () => {
+      for await (const _ of svc.stream({ messages: [], signal: userCtrl.signal, streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS })) {}
+    })();
+    const expectation = expect(runP).rejects.toThrow();
 
-    await expect(async () => {
-      for await (const _ of svc.stream({ messages: [], signal: userCtrl.signal, streamIdleTimeoutMs: ABORT_RACE_IDLE_TIMEOUT_MS })) {}
-    }).rejects.toThrow();
+    await entered;
+    userCtrl.abort();
+    await expectation;
 
     expect(p2Called).toBe(false);
     expect(emitted.filter(e => e.type === 'idle_failover_triggered').length).toBe(0);

@@ -11,6 +11,9 @@ import { llmProviderCall } from '../llm-provider/index.js';
  */
 export const DEFAULT_LLM_IDLE_TIMEOUT_MS = 60000;
 
+/** Default probe timeout (ms) fired after stream idle watchdog triggers. */
+export const DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS = 5_000;
+
 /**
  * Initial idle timeout written to user config by `init` command (ms)
  * - More lenient default for new users (vs schema 60s fallback)

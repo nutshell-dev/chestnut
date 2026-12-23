@@ -40,12 +40,13 @@ import type { ProviderConnection } from './provider-test-fixtures.js';
 import type { LLMStreamChunk } from '../../../src/foundation/llm-orchestrator/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { internalsOf, providerStatesOf, replaceProviderStates } from './test-internals.js';
-import { DEFAULT_RESET_TIMEOUT_MS } from '../../../src/foundation/llm-orchestrator/index.js';
-
-/** Local timing knob preserves each forced-wait scenario without production waits. */
-const FORCED_PROVIDER_WAIT_MS = 60_000;
-/** Invocation jitter is 75–100% of this configured base. */
-const INVOCATION_BACKOFF_BASE_MS = 30_000;
+import {
+  DEFAULT_RESET_TIMEOUT_MS,
+  DEFAULT_LLM_TIMEOUT_MS,
+  DEFAULT_LLM_IDLE_TIMEOUT_MS,
+  DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
+  LLM_RECOVERY_RETRY_INITIAL_DELAY_MS,
+} from '../../../src/foundation/llm-orchestrator/defaults.js';
 
 function providerState(service: LLMOrchestratorImpl, index: number) {
   const providerId = service.getProviderIdentities()[index];
@@ -61,7 +62,7 @@ function forceProviderWaiting(service: LLMOrchestratorImpl, index: number, cause
     ...previous,
     providerId,
     status: 'waiting',
-    retryAt: now + FORCED_PROVIDER_WAIT_MS,
+    retryAt: now + DEFAULT_RESET_TIMEOUT_MS,
     lastError: { class: cause, at: now, message: `forced ${cause} failure` },
     consecutiveFailures: (previous?.consecutiveFailures ?? 0) + 1,
   });
@@ -112,17 +113,10 @@ describe('breaker-open-transition-audit', () => {
    */
   const DEFAULT_FAILURE_THRESHOLD = 3;
 
-  /**
-   * Default reset timeout for half-open transition（CircuitBreaker constructor 第 2 param）.
-   * Derivation: 1000ms = 1s 给 test 简短 cool-down / 比 production default (~30s) 短 30× 加速 test /
-   * 配「already open then additional onFailure」验证 cool-down 内不 re-fire.
-   */
-  const TEST_BREAKER_RESET_TIMEOUT_MS = 1000;
-
   describe('phase 1013 E.1: breaker_opened transition fire', () => {
     it('N failures reaches threshold → onTransition fired with breaker_opened and failures count', () => {
       const onTransition = vi.fn();
-      const cb = new CircuitBreaker(DEFAULT_FAILURE_THRESHOLD, TEST_BREAKER_RESET_TIMEOUT_MS, onTransition);
+      const cb = new CircuitBreaker(DEFAULT_FAILURE_THRESHOLD, DEFAULT_RESET_TIMEOUT_MS, onTransition);
 
       cb.onFailure();
       cb.onFailure();
@@ -157,7 +151,7 @@ describe('breaker-open-transition-audit', () => {
       // Per-it lower threshold: terse repro path（2 failures 即 open）
       const LOW_FAILURE_THRESHOLD = 2;
       const onTransition = vi.fn();
-      const cb = new CircuitBreaker(LOW_FAILURE_THRESHOLD, TEST_BREAKER_RESET_TIMEOUT_MS, onTransition);
+      const cb = new CircuitBreaker(LOW_FAILURE_THRESHOLD, DEFAULT_RESET_TIMEOUT_MS, onTransition);
 
       cb.onFailure();
       cb.onFailure();
@@ -207,11 +201,6 @@ describe('timeout-distinction', () => {
 
 
   describe('LLMOrchestratorImpl timeout distinction (Phase 538)', () => {
-    const NOMINAL_HARD_TIMEOUT_MS = 10_000;
-    const NOMINAL_STREAM_IDLE_TIMEOUT_MS = 10_000;
-    const NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS = 10_000;
-    const CHUNK_RESET_STEP_MS = 7_000; // 70% of idle timeout; two steps = 140% > 100%
-
     beforeEach(() => {
       vi.clearAllMocks();
     });
@@ -235,9 +224,9 @@ describe('timeout-distinction', () => {
           providerFactory: legacyProviderFactory((_connection) => primary as any),
         });
 
-        const pending = service.call({ messages: [], hardTimeoutMs: NOMINAL_HARD_TIMEOUT_MS });
+        const pending = service.call({ messages: [], hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS });
         const rejection = expect(pending).rejects.toThrow();
-        await vi.advanceTimersByTimeAsync(NOMINAL_HARD_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_LLM_TIMEOUT_MS);
         await rejection;
 
         expect(primary.call).toHaveBeenCalledTimes(1);
@@ -280,8 +269,8 @@ describe('timeout-distinction', () => {
           try {
             for await (const chunk of service.stream({
               messages: [],
-              streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS,
-              streamIdleProbeTimeoutMs: NOMINAL_STREAM_IDLE_PROBE_TIMEOUT_MS,
+              streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS,
+              streamIdleProbeTimeoutMs: DEFAULT_STREAM_IDLE_PROBE_TIMEOUT_MS,
             })) {
               chunks.push(chunk);
             }
@@ -290,7 +279,7 @@ describe('timeout-distinction', () => {
           }
         })();
         await firstYielded.gate;
-        await vi.advanceTimersByTimeAsync(NOMINAL_STREAM_IDLE_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(DEFAULT_LLM_IDLE_TIMEOUT_MS);
         await run;
 
         expect(chunks.some((c) => c.type === 'text_delta' && c.delta === 'first')).toBe(true);
@@ -325,14 +314,14 @@ describe('timeout-distinction', () => {
           providerFactory: legacyProviderFactory((_connection) => primary as any),
         });
 
-        const iter = service.stream({ messages: [], streamIdleTimeoutMs: NOMINAL_STREAM_IDLE_TIMEOUT_MS });
+        const iter = service.stream({ messages: [], streamIdleTimeoutMs: DEFAULT_LLM_IDLE_TIMEOUT_MS });
         const c1 = await iter.next();
         expect(c1.value).toMatchObject({ type: 'text_delta', delta: 'a' });
-        await vi.advanceTimersByTimeAsync(CHUNK_RESET_STEP_MS);
+        await vi.advanceTimersByTimeAsync(Math.floor(DEFAULT_LLM_IDLE_TIMEOUT_MS * 0.7));
         gateB.release();
         const c2 = await iter.next();
         expect(c2.value).toMatchObject({ type: 'text_delta', delta: 'b' });
-        await vi.advanceTimersByTimeAsync(CHUNK_RESET_STEP_MS);
+        await vi.advanceTimersByTimeAsync(Math.floor(DEFAULT_LLM_IDLE_TIMEOUT_MS * 0.7));
         gateC.release();
         const rest: LLMStreamChunk[] = [];
         for await (const chunk of iter) rest.push(chunk);
@@ -568,10 +557,8 @@ describe('merge-signals-cleanup', () => {
 
       const signal = new TrackedAbortSignal() as unknown as AbortSignal;
 
-      /** Five seconds is only a guard; every mocked call resolves immediately. */
-      const CALL_HARD_TIMEOUT_MS = 5_000;
       for (let i = 0; i < 100; i++) {
-        await service.call({ messages: [], hardTimeoutMs: CALL_HARD_TIMEOUT_MS, signal });
+        await service.call({ messages: [], hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS, signal });
       }
 
       // 每次 call 都会 mergeSignals → add listener → cleanup 移除
@@ -581,7 +568,6 @@ describe('merge-signals-cleanup', () => {
 
     it('abort 后 listener 不累积', async () => {
       const primary = createMockProvider('primary');
-      const CALL_HARD_TIMEOUT_MS = 5_000;
       primary.call = vi.fn((opts: { signal?: AbortSignal }) => {
         return new Promise((_resolve, reject) => {
           opts.signal?.addEventListener('abort', () => reject(new Error('AbortError')), { once: true });
@@ -600,7 +586,7 @@ describe('merge-signals-cleanup', () => {
       const signal = new TrackedAbortSignal() as unknown as AbortSignal;
 
       // 发起 call 但立即 abort
-      const callPromise = service.call({ messages: [], hardTimeoutMs: CALL_HARD_TIMEOUT_MS, signal });
+      const callPromise = service.call({ messages: [], hardTimeoutMs: DEFAULT_LLM_TIMEOUT_MS, signal });
       signal.abort({ type: 'user' });
 
       await expect(callPromise).rejects.toThrow();
@@ -1761,9 +1747,9 @@ describe('phase1268-stepC-provider-retry-event-fidelity', () => {
     const orchestrator = makeOrchestrator(primary, sink, 2, fallback);
     await orchestrator.call({});
     expect(emitted.filter(e => e.type === 'retry_scheduled')).toHaveLength(0);
-    const backoffOrchestrator = makeOrchestrator(primary, sink, 2, fallback, INVOCATION_BACKOFF_BASE_MS);
-    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeGreaterThanOrEqual(INVOCATION_BACKOFF_BASE_MS * 0.75);
-    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeLessThanOrEqual(INVOCATION_BACKOFF_BASE_MS);
+    const backoffOrchestrator = makeOrchestrator(primary, sink, 2, fallback, LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
+    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeGreaterThanOrEqual(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS * 0.75);
+    expect(internalsOf(backoffOrchestrator).invocationExecutor.computeAttemptDelayMs(0)).toBeLessThanOrEqual(LLM_RECOVERY_RETRY_INITIAL_DELAY_MS);
     await backoffOrchestrator.close();
     await orchestrator.close();
   });
