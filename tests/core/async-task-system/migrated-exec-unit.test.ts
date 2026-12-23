@@ -16,26 +16,17 @@ import { createToolRegistry } from '../../../src/foundation/tools/index.js';
 import { makeExecContext } from '../../helpers/exec-context.js';
 import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR } from '../../../src/core/async-task-system/dirs.js';
-import { ProcessExecError, resolveHostCommand, type ExecHandle, type ExecResult, type ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import { ProcessExecError, PROCESS_EXEC_TIMEOUT_MAX_MS, resolveHostCommand, type ExecHandle, type ExecResult, type ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS, SUBAGENT_SHORT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { cleanupTempDirSync, createTrackedTempDirSync } from '../../utils/temp.js';
 
-const ASYNC_SETTLE_TIMEOUT_MS = 5_000;
-const WAIT_POLL_INTERVAL_MS = 10;
-const EXEC_CLEANUP_TIMEOUT_MS = 5_000;
-const ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS = 1000;
 const FAST_SOFT_TIMEOUT_MS = 100;
-const NO_MIGRATION_SOFT_TIMEOUT_MS = 10_000;
-const CONTROLLED_EXPLICIT_TIMEOUT_MS = 1000;
-const IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS = 10;
-const LONG_BLOCKING_TIMEOUT_MS = 10 * 60_000;
 const SHORT_EMPTY_WAIT_TIMEOUT_MS = 20;
-const SHORT_CLEANUP_TIMEOUT_MS = 10;
 const CONTROLLED_REREAD_CLEANUP_TIMEOUT_MS = 100;
 const CONTROLLED_REREAD_OBSERVATION_MS = 20;
 const SHORT_RUNNING_FILE_TIMEOUT_MS = 5;
-const ZERO_SOFT_TIMEOUT_MS = 0;
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
@@ -48,7 +39,7 @@ const taskDirReader: { readdir: TaskDirReader } = {
 
 async function waitForRunningTaskFile(
   dir: string,
-  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+  timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
   readdir: TaskDirReader = taskDirReader.readdir,
 ): Promise<string> {
   const start = Date.now();
@@ -56,7 +47,7 @@ async function waitForRunningTaskFile(
     const names = await readdir(dir);
     const found = names.find(name => name.endsWith('.json'));
     if (found !== undefined) return found;
-    await sleepMs(WAIT_POLL_INTERVAL_MS);
+    await sleepMs(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`Timed out waiting for a running task file in ${dir}`);
 }
@@ -175,7 +166,7 @@ interface RunInProgressCleanup {
 }
 
 async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> {
-  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  const timeoutMs = input.cleanupTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   if (!input.parent.signal.aborted) {
     try {
       input.parent.abort(new Error('R2 cleanup: abort test-owned execution'));
@@ -243,7 +234,7 @@ interface OwnedExecutionFallback {
 }
 
 async function cleanupOwnedExecutionFallback(input: OwnedExecutionFallback): Promise<void> {
-  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  const timeoutMs = input.cleanupTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   if (input.parent !== undefined && !input.parent.signal.aborted) {
     try {
       input.parent.abort(input.abortReason);
@@ -295,7 +286,7 @@ const ownedRunningTaskAccess = {
 
 async function waitForOwnedRunningTaskGone(
   file: string,
-  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+  timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
 ): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -305,7 +296,7 @@ async function waitForOwnedRunningTaskGone(
       if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
       throw error;
     }
-    await sleepMs(WAIT_POLL_INTERVAL_MS);
+    await sleepMs(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`Timed out waiting for ${file} to disappear`);
 }
@@ -333,7 +324,7 @@ describe('createAsyncExecWrapper', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     cleanupTempDirSync(tmpDir);
   });
 
@@ -436,7 +427,7 @@ describe('createAsyncExecWrapper', () => {
     const tool = system.createAsyncExecWrapper({ execWithHandle, softTimeoutMs: FAST_SOFT_TIMEOUT_MS });
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, auditWriter: audit });
 
-    const result = await tool.execute({ command: 'sleep 540', timeoutMs: LONG_BLOCKING_TIMEOUT_MS }, ctx);
+    const result = await tool.execute({ command: 'sleep 540', timeoutMs: PROCESS_EXEC_TIMEOUT_MAX_MS }, ctx);
 
     expect(result).toMatchObject({
       success: false,
@@ -597,7 +588,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => undefined,
           handleSettlement: () => undefined,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
 
@@ -616,7 +607,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => undefined,
           handleSettlement: () => undefined,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       })).rejects.toBe(shared);
 
@@ -630,7 +621,7 @@ describe('createAsyncExecWrapper', () => {
             handle: () => undefined,
             handleSettlement: () => undefined,
             failures,
-            cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+            cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
           });
         }).then(() => undefined, error => error);
         expect(caught).toBeInstanceOf(AggregateError);
@@ -648,7 +639,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => undefined,
           handleSettlement: () => undefined,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
       expect((caught as AggregateError).errors).toEqual([first, second]);
@@ -674,7 +665,7 @@ describe('createAsyncExecWrapper', () => {
         handle: () => handle,
         handleSettlement: () => handleSettlement,
         failures,
-        cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+        cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
 
       expect(handle.terminate).toHaveBeenCalledTimes(1);
@@ -716,7 +707,7 @@ describe('createAsyncExecWrapper', () => {
         handle: () => handle,
         handleSettlement: () => undefined,
         failures,
-        cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+        cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
 
       const unconfirmed = failures.find(error => error instanceof Error && error.cause === outcome);
@@ -782,7 +773,7 @@ describe('createAsyncExecWrapper', () => {
         handle: () => handle,
         handleSettlement: () => observeSettlement(handle.promise),
         failures,
-        cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+        cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
       expect(failures).toEqual([]);
       expect(handle.terminate).not.toHaveBeenCalled();
@@ -816,7 +807,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => handleSettlement,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
 
@@ -852,7 +843,7 @@ describe('createAsyncExecWrapper', () => {
         handle: () => handle,
         handleSettlement: () => undefined,
         failures,
-        cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+        cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
 
       expect(failures).toHaveLength(4);
@@ -881,7 +872,7 @@ describe('createAsyncExecWrapper', () => {
         handle: () => handle,
         handleSettlement: () => undefined,
         failures,
-        cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+        cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
 
       expect(failures).toHaveLength(1);
@@ -905,7 +896,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => undefined,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
 
         expect(failures.map(error => (error as Error).message)).toEqual([
@@ -934,7 +925,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => undefined,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
 
         expect(failures).toEqual([toolError]);
@@ -974,7 +965,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => handleSettlement,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       })).rejects.toBe(stopError);
       expect(handle.terminate).toHaveBeenCalledTimes(1);
@@ -1002,7 +993,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => handleSettlement,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
 
@@ -1029,7 +1020,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => observeSettlement(handle.promise),
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
 
@@ -1050,7 +1041,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => observeSettlement(handle.promise),
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       })).resolves.toBeUndefined();
       expect(handle.terminate).toHaveBeenCalledTimes(1);
@@ -1078,7 +1069,7 @@ describe('createAsyncExecWrapper', () => {
           handle: () => handle,
           handleSettlement: () => handleSettlement,
           failures,
-          cleanupTimeoutMs: SHORT_CLEANUP_TIMEOUT_MS,
+          cleanupTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
         });
       }).then(() => undefined, error => error);
 
@@ -1112,7 +1103,7 @@ describe('phase 1750: wrapper sync return path truncation', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     cleanupTempDirSync(tmpDir);
   });
 
@@ -1140,10 +1131,10 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     };
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
+    const result = await tool.execute({ command: 'unused', timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS }, makeWrapperCtx());
 
     expect(result.success).toBe(true);
     expect(result.content).toContain('Full output (2001 bytes) saved.');
@@ -1171,10 +1162,10 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
+    const result = await tool.execute({ command: 'unused', timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS }, makeWrapperCtx());
 
     expect(result.success).toBe(true);
     expect(result.content).toContain('Full output (2001 bytes) saved.');
@@ -1193,7 +1184,7 @@ describe('phase 1750: wrapper sync return path truncation', () => {
       subscribeOutput: () => () => {},
       detach: () => {},
       promise: Promise.reject(new ProcessExecError({
-        message: `Command timed out after ${CONTROLLED_EXPLICIT_TIMEOUT_MS}ms`,
+        message: `Command timed out after ${SUBAGENT_SHORT_TIMEOUT_MS}ms`,
         output,
         exitCode: null,
         killed: true,
@@ -1202,13 +1193,13 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     };
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
-    const result = await tool.execute({ command: 'unused', timeoutMs: CONTROLLED_EXPLICIT_TIMEOUT_MS }, makeWrapperCtx());
+    const result = await tool.execute({ command: 'unused', timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS }, makeWrapperCtx());
 
     expect(result.success).toBe(false);
-    expect(result.content).toContain(`Error: Command timed out after ${CONTROLLED_EXPLICIT_TIMEOUT_MS}ms`);
+    expect(result.content).toContain(`Error: Command timed out after ${SUBAGENT_SHORT_TIMEOUT_MS}ms`);
     expect(result.content).toContain('Full output (2004 bytes) saved.');
     expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(EXEC_MAX_OUTPUT);
     expect(() => assertWellFormedUnicode(result.content)).not.toThrow();
@@ -1338,7 +1329,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     for (const controlled of controlledHandles) await controlled.stop();
     vi.restoreAllMocks();
     cleanupTempDirSync(tmpDir);
@@ -1361,7 +1352,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
       }
       return write(file, bytes);
     });
-    const tool = system.createAsyncExecWrapper({ softTimeoutMs: ZERO_SOFT_TIMEOUT_MS,
+    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
       execWithHandle: async (args, ctx) => {
         proxySignal = ctx.signal;
         args.onExecutionIdentity?.(controlled.identity);
@@ -1390,7 +1381,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
       fullId = task.id;
       originalDetach();
     });
-    const tool = system.createAsyncExecWrapper({ softTimeoutMs: ZERO_SOFT_TIMEOUT_MS,
+    const tool = system.createAsyncExecWrapper({ softTimeoutMs: 0,
       execWithHandle: async args => { args.onExecutionIdentity?.(controlled.identity); return controlled.handle; } });
     const accepted = await tool.execute({ command: 'controlled' }, makeExecContext({ fs: nodeFs, workspaceDir: tmpDir }));
     expect(accepted.success).toBe(true);
@@ -1419,7 +1410,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
         checkpointObserved = true;
         return controlled.handle;
       },
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const execution = tool.execute(
@@ -1448,7 +1439,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const execution = tool.execute(
@@ -1489,7 +1480,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
     });
 
     const migrated = await tool.execute(
@@ -1542,7 +1533,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const execution = tool.execute(
@@ -1591,7 +1582,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: IMMEDIATE_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: WAIT_FOR_DEFAULT_POLL_MS,
     });
 
     const result = await tool.execute(
@@ -1634,7 +1625,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     });
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const result = await tool.execute(
@@ -1665,7 +1656,7 @@ describe('phase 2146 B5: migrated exec persistence owner', () => {
     const controller = new AbortController();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => controlled.handle,
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const execution = tool.execute(

@@ -28,6 +28,7 @@ import { makeTaskSystemDeps } from '../../helpers/task-system.js';
 import { TASKS_QUEUES_RESULTS_DIR, TASKS_QUEUES_RUNNING_DIR, TASKS_QUEUES_DONE_DIR, TASKS_QUEUES_FAILED_DIR } from '../../../src/core/async-task-system/dirs.js';
 import { TASK_AUDIT_EVENTS } from '../../../src/core/async-task-system/audit-events.js';
 import { ProcessExecError, PROCESS_EXEC_DEFAULT_TIMEOUT_MS, type ExecHandle, type ExecResult, type ExecutionIdentity } from '../../../src/foundation/process-exec/index.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS, SUBAGENT_SHORT_TIMEOUT_MS, SUBAGENT_WAIT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS, SUBAGENT_DEFAULT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import { isAlive } from '../../../src/foundation/process-exec/process-control.js';
 import { isProcessGroupAlive } from '../../../src/foundation/process-exec/execution-group.js';
@@ -35,19 +36,12 @@ import type { ToolTask, TaskId } from '../../../src/core/async-task-system/types
 import { makeFullTaskId } from '../../../src/core/async-task-system/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
-const ASYNC_SETTLE_TIMEOUT_MS = 5_000; // Allows background persistence and delivery on a loaded host.
-const WAIT_POLL_INTERVAL_MS = 10; // Polls often enough without busy-waiting on task files.
 const RETRY_BASE_DELAY_MS = 50; // Keeps the existing immediate test retry schedule.
-const ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS = 1000; // Matches the existing bounded teardown budget.
 const FAST_SOFT_TIMEOUT_MS = 100; // Migrates quickly while allowing process startup first.
-const NO_MIGRATION_SOFT_TIMEOUT_MS = 10_000; // Long enough for commands intended to finish synchronously.
-const SYNC_SUCCESS_TIMEOUT_MS = 5_000; // Explicit success paths need only a short command budget.
-const ASSEMBLY_SOFT_TIMEOUT_MS = 60_000; // Assembly budget must not preempt the migration-policy override.
 const POST_ABORT_SURVIVAL_OBSERVATION_MS = 150; // Gives a stray abort time to kill a surviving process.
 const INDETERMINATE_SOFT_TIMEOUT_MS = 50; // Migrates before injecting indeterminate cleanup.
 const INDETERMINATE_HARD_TIMEOUT_MS = 100; // Hard timeout follows immediately after migration.
 const GROUP_HARD_TIMEOUT_MS = 500; // Enough time for group output before forced termination.
-const DISTANT_HARD_TIMEOUT_MS = 5_000; // Stays beyond release-gated natural completion.
 
 function sleepMs(ms: number): Promise<void> {
   return new Promise(r => setTimeout(r, ms));
@@ -63,7 +57,7 @@ function sleepMs(ms: number): Promise<void> {
 async function waitForFakeTimersArmed(expected: number, label: string): Promise<void> {
   const startedAt = performance.now();
   while (vi.getTimerCount() < expected) {
-    if (performance.now() - startedAt > ASYNC_SETTLE_TIMEOUT_MS) {
+    if (performance.now() - startedAt > WAIT_FOR_DEFAULT_BUDGET_MS) {
       throw new Error(`Timed out waiting for ${label}`);
     }
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -83,7 +77,7 @@ const taskDirReader: { readdir: TaskDirReader } = {
 
 async function waitForRunningTaskFile(
   dir: string,
-  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+  timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
   readdir: TaskDirReader = taskDirReader.readdir,
 ): Promise<string> {
   const start = Date.now();
@@ -91,12 +85,11 @@ async function waitForRunningTaskFile(
     const names = await readdir(dir);
     const found = names.find(name => name.endsWith('.json'));
     if (found !== undefined) return found;
-    await sleepMs(WAIT_POLL_INTERVAL_MS);
+    await sleepMs(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`Timed out waiting for a running task file in ${dir}`);
 }
 
-const EXEC_CLEANUP_TIMEOUT_MS = 5_000; // Bounded cleanup wait; expiry triggers explicit termination.
 
 type Settlement<T> =
   | { kind: 'resolved'; value: T }
@@ -211,7 +204,7 @@ interface RunInProgressCleanup {
 }
 
 async function cleanupRunInProgress(input: RunInProgressCleanup): Promise<void> {
-  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  const timeoutMs = input.cleanupTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   if (!input.parent.signal.aborted) {
     try {
       input.parent.abort(new Error('R2 cleanup: abort test-owned execution'));
@@ -278,7 +271,7 @@ interface MigratedCleanup {
 }
 
 async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
-  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  const timeoutMs = input.cleanupTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   let mustTerminate = false;
   try {
     await fs.writeFile(input.releaseFile, 'go', 'utf-8');
@@ -289,7 +282,7 @@ async function cleanupMigratedExecution(input: MigratedCleanup): Promise<void> {
 
   if (!mustTerminate) {
     try {
-      await waitForOwnedRunningTaskGone(input.runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      await waitForOwnedRunningTaskGone(input.runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
     } catch (error) {
       retainFailure(input.failures, error);
       mustTerminate = true;
@@ -329,7 +322,7 @@ interface OwnedExecutionFallback {
 }
 
 async function cleanupOwnedExecutionFallback(input: OwnedExecutionFallback): Promise<void> {
-  const timeoutMs = input.cleanupTimeoutMs ?? EXEC_CLEANUP_TIMEOUT_MS;
+  const timeoutMs = input.cleanupTimeoutMs ?? WAIT_FOR_DEFAULT_BUDGET_MS;
   if (input.parent !== undefined && !input.parent.signal.aborted) {
     try {
       input.parent.abort(input.abortReason);
@@ -391,7 +384,7 @@ function makeBaseToolTask(id: TaskId): ToolTask {
   };
 }
 
-async function waitUntilGone(file: string, timeoutMs = ASYNC_SETTLE_TIMEOUT_MS): Promise<void> {
+async function waitUntilGone(file: string, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -399,7 +392,7 @@ async function waitUntilGone(file: string, timeoutMs = ASYNC_SETTLE_TIMEOUT_MS):
     } catch {
       return;
     }
-    await sleepMs(WAIT_POLL_INTERVAL_MS);
+    await sleepMs(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`Timed out waiting for ${file} to disappear`);
 }
@@ -410,7 +403,7 @@ const ownedRunningTaskAccess = {
 
 async function waitForOwnedRunningTaskGone(
   file: string,
-  timeoutMs = ASYNC_SETTLE_TIMEOUT_MS,
+  timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS,
 ): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
@@ -420,7 +413,7 @@ async function waitForOwnedRunningTaskGone(
       if (error !== null && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') return;
       throw error;
     }
-    await sleepMs(WAIT_POLL_INTERVAL_MS);
+    await sleepMs(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`Timed out waiting for ${file} to disappear`);
 }
@@ -570,7 +563,7 @@ describe('createAsyncExecWrapper', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -581,7 +574,7 @@ describe('createAsyncExecWrapper', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
@@ -629,7 +622,7 @@ describe('createAsyncExecWrapper', () => {
 
     // Wait for the background chain to finish and move the running file to done.
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     // The durable result file exists from identity checkpoint and is updated by the replaying subscription.
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
@@ -667,7 +660,7 @@ describe('createAsyncExecWrapper', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: ASSEMBLY_SOFT_TIMEOUT_MS,          // 装配级预算：足够长，不应生效
+      softTimeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS,          // 装配级预算：足够长，不应生效
       migrationPolicy: { migratable: false, softTimeoutMs: FAST_SOFT_TIMEOUT_MS },   // 声明覆盖：100ms 即终止
     });
 
@@ -701,7 +694,7 @@ describe('createAsyncExecWrapper', () => {
 
     // Wait for the background chain to finish and move the task to done.
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const output = await fs.readFile(resultFile, 'utf-8');
     for (let i = 1; i <= 20; i += 1) {
@@ -731,7 +724,7 @@ describe('createAsyncExecWrapper', () => {
     const exitMarkerFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json');
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const exitMarker = JSON.parse(await fs.readFile(exitMarkerFile, 'utf-8'));
     expect(exitMarker).toMatchObject({
@@ -761,7 +754,7 @@ describe('createAsyncExecWrapper', () => {
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const output = await fs.readFile(resultFile, 'utf-8');
     expect(output).toContain('before');
@@ -788,7 +781,7 @@ describe('createAsyncExecWrapper', () => {
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const output = await fs.readFile(resultFile, 'utf-8');
     expect(output).toContain('partial');
@@ -809,7 +802,7 @@ describe('createAsyncExecWrapper', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const controller = new AbortController();
@@ -841,7 +834,7 @@ describe('createAsyncExecWrapper', () => {
         entered.resolve();
         return handle;
       },
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
     const controller = new AbortController();
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
@@ -855,7 +848,7 @@ describe('createAsyncExecWrapper', () => {
       const first = await settleWithin(Promise.race([
         entered.promise.then(() => ({ kind: 'entered' as const })),
         execSettlement,
-      ]), EXEC_CLEANUP_TIMEOUT_MS, 'factory entry or early settlement');
+      ]), WAIT_FOR_DEFAULT_BUDGET_MS, 'factory entry or early settlement');
       if (first.kind !== 'entered') {
         if (first.kind === 'rejected') throw first.error;
         throw new Error('execution resolved before the factory entered');
@@ -933,7 +926,7 @@ describe('createAsyncExecWrapper', () => {
 
       // Wait for the process to finish naturally and the background chain to deliver output.
       await fs.writeFile(releaseFile, 'go', 'utf-8');
-      await waitForOwnedRunningTaskGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      await waitForOwnedRunningTaskGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
       const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
       const output = await fs.readFile(resultFile, 'utf-8');
@@ -967,7 +960,7 @@ describe('createAsyncExecWrapper', () => {
           entered.resolve();
           return handle;
         },
-        softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+        softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
       });
       const controller = new AbortController();
       const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
@@ -998,7 +991,7 @@ describe('createAsyncExecWrapper', () => {
         expect(proxySignal?.reason).toBeInstanceOf(Error);
         const settlement = await settleWithin(
           handleSettlement!,
-          EXEC_CLEANUP_TIMEOUT_MS,
+          WAIT_FOR_DEFAULT_BUDGET_MS,
           'handle settlement after wait failure',
         );
         expect(isExpectedAbortSettlement(settlement)).toBe(true);
@@ -1030,7 +1023,7 @@ describe('createAsyncExecWrapper', () => {
           entered.resolve();
           return handle;
         },
-        softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+        softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
       });
       const controller = new AbortController();
       const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir, signal: controller.signal });
@@ -1056,7 +1049,7 @@ describe('createAsyncExecWrapper', () => {
         expect(controller.signal.aborted).toBe(true);
         const settlement = await settleWithin(
           handleSettlement!,
-          EXEC_CLEANUP_TIMEOUT_MS,
+          WAIT_FOR_DEFAULT_BUDGET_MS,
           'pre-cancel failure handle settlement',
         );
         expect(isExpectedAbortSettlement(settlement)).toBe(true);
@@ -1116,7 +1109,7 @@ describe('createAsyncExecWrapper', () => {
         expect(caught).toBe(originalError);
         const settlement = await settleWithin(
           handleSettlement!,
-          EXEC_CLEANUP_TIMEOUT_MS,
+          WAIT_FOR_DEFAULT_BUDGET_MS,
           'natural completion handle settlement',
         );
         expect(settlement.kind).toBe('resolved');
@@ -1183,7 +1176,7 @@ describe('createAsyncExecWrapper', () => {
 
         const settlement = await settleWithin(
           handleSettlement!,
-          EXEC_CLEANUP_TIMEOUT_MS,
+          WAIT_FOR_DEFAULT_BUDGET_MS,
           'terminated migrated handle settlement',
         );
         expect(isTerminatedGoneSettlement(settlement)).toBe(true);
@@ -1307,7 +1300,7 @@ describe('createAsyncExecWrapper', () => {
         }, { replay: true });
         return handle;
       },
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const controller = new AbortController();
@@ -1367,7 +1360,7 @@ describe('createAsyncExecWrapper', () => {
           },
         };
       },
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const controller = new AbortController();
@@ -1420,7 +1413,7 @@ describe('createAsyncExecWrapper', () => {
     await vi.waitFor(async () => {
       const text = await fs.readFile(resultFile, 'utf8');
       expect(text).toContain('execution cleanup: still_alive');
-    }, { timeout: ASYNC_SETTLE_TIMEOUT_MS, interval: WAIT_POLL_INTERVAL_MS });
+    }, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS, interval: WAIT_FOR_DEFAULT_POLL_MS });
 
     const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
     expect(await fs.stat(runningFile).then(() => true).catch(() => false)).toBe(true);
@@ -1461,7 +1454,7 @@ describe('createAsyncExecWrapper', () => {
     }
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
   });
 
   it('identity checkpoint failure terminates the execution group and audits the outcome', async () => {
@@ -1554,7 +1547,7 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -1562,11 +1555,11 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
-    const result = await tool.execute({ command: 'echo hello', timeoutMs: SYNC_SUCCESS_TIMEOUT_MS }, ctx);
+    const result = await tool.execute({ command: 'echo hello', timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS }, ctx);
 
     expect(result.success).toBe(true);
     expect(result.content).toContain('hello');
@@ -1577,16 +1570,15 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
     // processExec clamps short timeouts to 1000ms, so expect a 1s hard timeout.
-    const HARD_TIMEOUT_MS = 1000;
-    const result = await tool.execute({ command: 'sleep 5', timeoutMs: HARD_TIMEOUT_MS }, ctx);
+    const result = await tool.execute({ command: 'sleep 5', timeoutMs: SUBAGENT_SHORT_TIMEOUT_MS }, ctx);
 
     expect(result.success).toBe(false);
-    expect(result.content).toContain(`Error: Command timed out after ${HARD_TIMEOUT_MS}ms`);
+    expect(result.content).toContain(`Error: Command timed out after ${SUBAGENT_SHORT_TIMEOUT_MS}ms`);
     expect(result.content).toContain('[command]: sleep 5');
   });
 
@@ -1611,14 +1603,14 @@ describe('timeoutMs dual-mode (Phase 776)', () => {
     const fullId = result.metadata?.fullTaskId as string;
     const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
   });
 
   it('should return sync result when timeoutMs is not set and command is fast', async () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
@@ -1659,7 +1651,7 @@ describe('phase 1750: wrapper sync return path truncation', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -1682,10 +1674,10 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
-    const result = await tool.execute({ command: bigCommand, timeoutMs: SYNC_SUCCESS_TIMEOUT_MS }, makeWrapperCtx());
+    const result = await tool.execute({ command: bigCommand, timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS }, makeWrapperCtx());
 
     expect(result.success).toBe(true);
     // head/tail 在最终 footer 预算内等比收缩，仍保留两端。
@@ -1714,10 +1706,10 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
-    const result = await tool.execute({ command: 'echo small-output', timeoutMs: SYNC_SUCCESS_TIMEOUT_MS }, makeWrapperCtx());
+    const result = await tool.execute({ command: 'echo small-output', timeoutMs: SUBAGENT_WAIT_TIMEOUT_MS }, makeWrapperCtx());
 
     expect(result.success).toBe(true);
     expect(result.content).toBe('small-output\n');
@@ -1728,7 +1720,7 @@ describe('phase 1750: wrapper sync return path truncation', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     // 不传 timeoutMs → sync→async 模式；命令 10s 内完成 → sync completion 分支
@@ -1821,7 +1813,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -1843,7 +1835,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     const fullId = result.metadata?.fullTaskId as string;
 
     const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
     const output = await fs.readFile(resultFile, 'utf-8');
@@ -1873,7 +1865,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
       softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-      migratedHardTimeoutMs: DISTANT_HARD_TIMEOUT_MS,
+      migratedHardTimeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
     });
 
     const releaseFile = path.join(tmpDir, 'release-before-hard-timeout');
@@ -1889,7 +1881,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const output = await fs.readFile(resultFile, 'utf-8');
     expect(output).toContain('done');
@@ -1902,7 +1894,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
       softTimeoutMs: FAST_SOFT_TIMEOUT_MS,
-      migratedHardTimeoutMs: DISTANT_HARD_TIMEOUT_MS,
+      migratedHardTimeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
@@ -1920,7 +1912,7 @@ describe('migrated process hard timeout (Phase 777)', () => {
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const output = await fs.readFile(resultFile, 'utf-8');
     expect(output).toContain('quick');
@@ -1966,7 +1958,7 @@ describe('Phase 833: migrated exec stream events', () => {
 
   afterEach(async () => {
     listeners.length = 0;
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -2011,7 +2003,7 @@ describe('Phase 833: migrated exec stream events', () => {
 
     const runningFile = path.join(tmpDir, TASKS_QUEUES_RUNNING_DIR, `${fullId}.json`);
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
   });
 
   it('emits task_completed after migrated process finishes', async () => {
@@ -2073,7 +2065,7 @@ describe('Phase 833: migrated exec stream events', () => {
       expect(runningTask.args.command).toBe(command);
     } finally {
       await fs.writeFile(releaseFile, 'go', 'utf-8');
-      if (runningFile) await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      if (runningFile) await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
     }
   });
 
@@ -2081,7 +2073,7 @@ describe('Phase 833: migrated exec stream events', () => {
     const execWithHandle = createExecWithHandle();
     const tool = system.createAsyncExecWrapper({
       execWithHandle: (args, ctx) => execWithHandle(args, ctx),
-      softTimeoutMs: NO_MIGRATION_SOFT_TIMEOUT_MS,
+      softTimeoutMs: SUBAGENT_LONG_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
@@ -2111,7 +2103,6 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
   let system: AsyncTaskSystem;
 
   const SOFT_TIMEOUT_MS = 100;
-  const HARD_TIMEOUT_MS = 5_000;
   const MIGRATION_TIMER_SLACK_MS = SOFT_TIMEOUT_MS / 2; // Half the soft budget advances past migration only.
   const DEADLINE_TEST_TIMEOUT_MS = 20_000; // Covers fake-timer orchestration plus real cleanup.
 
@@ -2134,7 +2125,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
 
   afterEach(async () => {
     vi.useRealTimers();
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -2198,7 +2189,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
         return base(args, ctx);
       },
       softTimeoutMs: SOFT_TIMEOUT_MS,
-      migratedHardTimeoutMs: HARD_TIMEOUT_MS,
+      migratedHardTimeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
     });
 
     // phase 1892: release-file 门控（同文件 355 先例）——命令阻塞至释放文件出现，
@@ -2220,7 +2211,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
     expect(task.migratedDeadlineMs).toBe(capturedArgs?.deadlineAtMs);
 
     await fs.writeFile(releaseFile, 'go', 'utf-8');
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
   });
 
   it('L1 winning the deadline race is still classified as migrated hard timeout', async () => {
@@ -2255,7 +2246,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
         return captured.handle;
       },
       softTimeoutMs: SOFT_TIMEOUT_MS,
-      migratedHardTimeoutMs: HARD_TIMEOUT_MS,
+      migratedHardTimeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
     });
 
     const ctx = makeExecContext({ fs: nodeFs, workspaceDir: tmpDir });
@@ -2272,15 +2263,15 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
 
     // Reach the deadline: the fake L1 timer (registered first) fires ahead of
     // the monitor's hard timer for the same instant.
-    await vi.advanceTimersByTimeAsync(HARD_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(SUBAGENT_WAIT_TIMEOUT_MS);
     vi.useRealTimers();
-    await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+    await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
     const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
     const output = await fs.readFile(resultFile, 'utf-8');
     // Canonical hard-timeout wording even though the L4 timer did not win —
     // no degradation to `exited with error`.
-    expect(output).toContain(`[Process timed out: Migrated process timed out after ${HARD_TIMEOUT_MS}ms]`);
+    expect(output).toContain(`[Process timed out: Migrated process timed out after ${SUBAGENT_WAIT_TIMEOUT_MS}ms]`);
     expect(output).not.toContain('exited with error');
     const exitRecord = JSON.parse(await fs.readFile(path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'exit.json'), 'utf-8'));
     expect(exitRecord).toMatchObject({
@@ -2323,7 +2314,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
     const tool = system.createAsyncExecWrapper({
       execWithHandle: async () => captured.handle,
       softTimeoutMs: SOFT_TIMEOUT_MS,
-      migratedHardTimeoutMs: HARD_TIMEOUT_MS,
+      migratedHardTimeoutMs: SUBAGENT_WAIT_TIMEOUT_MS,
     });
 
     try {
@@ -2341,7 +2332,7 @@ describe('phase 1272 Step C: single migrated deadline end to end', () => {
 
       await vi.advanceTimersByTimeAsync(REJECT_AFTER_MS); // pre-deadline rejection fires
       vi.useRealTimers();
-      await waitUntilGone(runningFile, ASYNC_SETTLE_TIMEOUT_MS);
+      await waitUntilGone(runningFile, WAIT_FOR_DEFAULT_BUDGET_MS);
 
       const resultFile = path.join(tmpDir, TASKS_QUEUES_RESULTS_DIR, fullId, 'result.txt');
       const output = await fs.readFile(resultFile, 'utf-8');
@@ -2408,7 +2399,7 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
   });
 
   afterEach(async () => {
-    await system.shutdown(ASYNC_SYSTEM_SHUTDOWN_TIMEOUT_MS).catch(() => { /* silent */ });
+    await system.shutdown(SUBAGENT_SHORT_TIMEOUT_MS).catch(() => { /* silent */ });
     await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => { /* silent cleanup */ });
   });
 
@@ -2416,11 +2407,9 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
   // 手动回归：VITEST_RUN_SLOW=1 npx vitest run tests/core/async-task-system/migrated-exec.test.ts
   it.skipIf(process.env.VITEST_RUN_SLOW !== '1')('migrated exec crosses the production 30s L1 default and completes naturally before the deadline', async () => {
     // Named budget derivation (no magic numbers):
-    const SURVIVE_BEYOND_L1_DEFAULT_MS = 1_000; // command provably outlives the production default
-    const COMMAND_SLEEP_MS = PROCESS_EXEC_DEFAULT_TIMEOUT_MS + SURVIVE_BEYOND_L1_DEFAULT_MS; // 31_000
+    const COMMAND_SLEEP_MS = PROCESS_EXEC_DEFAULT_TIMEOUT_MS + SUBAGENT_SHORT_TIMEOUT_MS; // 31_000
     const HARD_SLACK_AFTER_EXIT_MS = 4_000; // absolute deadline lands after the natural exit
     const SOFT_TIMEOUT_MS = 100;
-    const MONITOR_SLACK_MS = 5_000; // waitUntilGone budget beyond the deadline
     const SENTINEL = 'PHASE1272_SURVIVED_30S';
 
     const base = createExecWithHandle();
@@ -2450,7 +2439,7 @@ describe('phase 1272 Step C: production 30s-default survival regression (real OS
     // The same absolute deadline fact reached L1 and the disk verbatim.
     expect(runningTask.migratedDeadlineMs).toBe(capturedArgs?.deadlineAtMs);
 
-    await waitUntilGone(runningFile, COMMAND_SLEEP_MS + HARD_SLACK_AFTER_EXIT_MS + MONITOR_SLACK_MS);
+    await waitUntilGone(runningFile, COMMAND_SLEEP_MS + HARD_SLACK_AFTER_EXIT_MS + WAIT_FOR_DEFAULT_BUDGET_MS);
 
     // The command genuinely crossed the production 30s L1 default.
     expect(Date.now() - startedAt).toBeGreaterThanOrEqual(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
