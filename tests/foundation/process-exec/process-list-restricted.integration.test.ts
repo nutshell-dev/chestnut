@@ -6,8 +6,6 @@ import { ProcessListUnavailable } from '../../../src/foundation/process-exec/err
 import { createProcessListBackends } from '../../../src/foundation/process-exec/find-by-pattern.js';
 import { selectProcessListBackend } from '../../../src/foundation/process-exec/process-list-backend.js';
 
-// Three bounded listing commands (two probes + one query) plus cleanup margin.
-const HOST_AUDIT_RUNNER_TIMEOUT_MS = 20_000;
 // Bound each real pgrep/ps invocation so a restricted host cannot hang the audit.
 const HOST_COMMAND_TIMEOUT_MS = 5_000;
 // Outlives the runner budget; the finally cleanup, not this timer, owns termination.
@@ -70,5 +68,5 @@ describe('real restricted-host process-list capability audit', () => {
         await exited;
       }
     }
-  }, HOST_AUDIT_RUNNER_TIMEOUT_MS);
+  });
 });

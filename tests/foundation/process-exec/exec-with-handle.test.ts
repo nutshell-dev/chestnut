@@ -31,9 +31,6 @@ import { createTrackedTempDir, cleanupTempDir } from '../../utils/temp.js';
  */
 const SUBPROCESS_HANG_MS = 60_000;
 
-/** Vitest runner ceiling only; independent of exec, deadline, and hang-fixture budgets. */
-const EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS = 20_000;
-
 describe('execWithHandle', () => {
   it('publishes the execution identity synchronously before returning the handle', async () => {
     let observedPid: number | undefined;
@@ -225,7 +222,7 @@ describe('execWithHandle execution identity and terminate (phase 1269)', () => {
     expect(err).toBeInstanceOf(ProcessExecError);
     expect(isAlivePid(sleepPid)).toBe(false);
     expect(isProcessGroupAlive(identity.processGroupId)).toBe(false);
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('terminate() is idempotent: concurrent calls share one run and one trigger', async () => {
     const handle = execWithHandle('sh', ['-c', 'sleep 10'], { cwd: workDir });
@@ -274,7 +271,7 @@ describe('execWithHandle execution identity and terminate (phase 1269)', () => {
     } finally {
       killSpy.mockRestore();
     }
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 });
 
 function isAlivePid(pid: number): boolean {
@@ -341,7 +338,7 @@ describe('execWithHandle abort convergence (phase 1269 Step C)', () => {
     const outcome = await handle.terminate();
     expect(outcome.trigger).toBe('abort'); // first trigger wins, not caller_requested
     expect(outcome.status).toBe('gone');
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('spawn failure raced by terminate() settles via onRejected, never an unhandled rejection', async () => {
     // phase 1271 F4: when spawn fails (no pid → identity undefined) and
@@ -358,7 +355,7 @@ describe('execWithHandle abort convergence (phase 1269 Step C)', () => {
     await expect(handle.promise).rejects.toMatchObject({
       message: expect.stringContaining('Cannot terminate: process never started'),
     });
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('pre-aborted signal throws synchronously with not_started facts and never spawns', () => {
     const controller = new AbortController();
@@ -393,7 +390,7 @@ describe('execWithHandle abort convergence (phase 1269 Step C)', () => {
     expect(error.signal).toBe('SIGKILL');
     expect(error.termination!.status).toBe('gone');
     expect(error.termination!.killSent).toBe(true);
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 });
 
 /**
@@ -518,7 +515,7 @@ describe('persisted identity recovery probe (phase 1269 Step F, real OS)', () =>
     const outcome = await terminateExecutionGroup(identity, 'caller_requested');
     expect(outcome.status).toBe('gone');
     expect(isProcessGroupAlive(identity.processGroupId)).toBe(false);
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 });
 
 
@@ -617,7 +614,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
     expect(error.termination!.trigger).toBe('timeout');
     expectGoneTermination(error);
     expect(isAlivePid(handle.identity!.leaderPid)).toBe(false);
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('an already-passed deadline enters the shared termination path immediately', async () => {
     const ALREADY_ELAPSED_MS = 1_000; // any positive past offset proves the ≤0 branch
@@ -631,7 +628,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
     const error = err as ProcessExecError;
     expect(error.termination!.trigger).toBe('timeout');
     expectGoneTermination(error);
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('invalid deadlineAtMs values throw synchronously before any spawn', () => {
     const invalid = [Number.NaN, Number.POSITIVE_INFINITY, 1.5, 0, -5];
@@ -693,7 +690,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
         void handle.terminate().catch(() => { /* silent best-effort cleanup */ });
       }
     }
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('absolute deadline beyond the 600s relative ceiling is NOT clamped (fake timers)', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
@@ -729,7 +726,7 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
         void handle.terminate().catch(() => { /* silent best-effort cleanup */ });
       }
     }
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 
   it('deadline beyond the Node single-timer cap is armed in segments — no 1ms overflow misfire', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] });
@@ -770,5 +767,5 @@ describe('execWithHandle absolute deadline policy (phase 1272 Step B)', () => {
         void handle.terminate().catch(() => { /* silent best-effort cleanup */ });
       }
     }
-  }, EXEC_WITH_HANDLE_RUNNER_TIMEOUT_MS);
+  });
 });

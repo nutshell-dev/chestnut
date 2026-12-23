@@ -26,7 +26,6 @@ const WAVE_SIZE = 4;
 const READY_BARRIER_WAIT_BUDGET_MS = 15_000;
 /** barrier ready 轮询间隔（ms）：10ms << READY_BARRIER_WAIT_BUDGET_MS，仅防挂死、不参与 winner 排序 */
 const READY_POLL_INTERVAL_MS = 10;
-const COMMIT_RACE_RUNNER_TIMEOUT_MS = 30_000;
 const RECOVERY_RACE_RUNNER_TIMEOUT_MS = 60_000;
 
 let tmpDir: string;
@@ -161,7 +160,7 @@ describe('真实多进程 ownership race', () => {
       .readdirSync(candidatesDir)
       .filter((d) => fs.existsSync(path.join(candidatesDir, d, 'outcome.json')));
     expect(outcomes.length).toBe(WAVE_SIZE - 1);
-  }, COMMIT_RACE_RUNNER_TIMEOUT_MS);
+  });
 
   it('真实 20-child 同窗口竞争：预算为 4、唯一 winner、迟到 loser 与拒绝证据守恒', async () => {
     const size = 20;
@@ -188,7 +187,7 @@ describe('真实多进程 ownership race', () => {
     const rejections = fs.readdirSync(path.join(
       chestnutDir, 'watchdog', 'recovery', 'rejections', 'recovery-initial'));
     expect(rejections).toHaveLength(size - budget);
-  }, COMMIT_RACE_RUNNER_TIMEOUT_MS);
+  });
 
   it.each([
     { mode: 'admit-stale' as const, source: 'stale owner attempt' },
@@ -237,7 +236,7 @@ describe('真实多进程 ownership race', () => {
     expect(fs.readdirSync(path.join(successorDir, 'attempts'))
       .filter((entry) => !entry.startsWith('.'))).toHaveLength(4);
     expect(fs.readFileSync(path.join(parentDir, 'window.json'), 'utf8')).toBe(parentSeed);
-  }, COMMIT_RACE_RUNNER_TIMEOUT_MS);
+  });
 
   it('winner 退出后 recovery：恰好一个 reclaimer retire 旧 generation、恰好一个 gen2 winner', async () => {
     const wave1 = await runWave('commit', WAVE_SIZE);

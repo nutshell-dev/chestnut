@@ -48,8 +48,6 @@ const TEST_SIGKILL_GRACE_MS = 100;
 const SUBPROC_LONG_SLEEP_SECONDS = 30;
 // Bounded cleanup must finish well before the descendant's natural 30s exit.
 const CLEANUP_ELAPSED_BUDGET_MS = 15_000;
-// Case budget covers cleanup with margin while remaining below natural sleep exit.
-const CASE_TIMEOUT_MS = 20_000;
 
 describe('ProcessExec exec', () => {
   // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -361,7 +359,7 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
     // descendant's natural 30s lifetime.
     expect(elapsed).toBeLessThan(CLEANUP_ELAPSED_BUDGET_MS);
     expect(isAlive(sleepPid!)).toBe(false);
-  }, CASE_TIMEOUT_MS);
+  });
 
   it.concurrent('escalates to SIGKILL for the whole group when leader traps TERM (反向 2)', async () => {
     // Leader node traps SIGTERM and keeps running; its sleep child dies on
@@ -393,7 +391,7 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
     expect(isAlive(leaderPid)).toBe(false);
     expect(isAlive(childPid)).toBe(false);
     expect(isProcessGroupAlive(leaderPid)).toBe(false);
-  }, CASE_TIMEOUT_MS);
+  });
 });
 
 describe('kill', () => {
@@ -474,7 +472,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
     expect(elapsed).toBeLessThan(CLEANUP_ELAPSED_BUDGET_MS);
     expect(isAlive(leaderPid!)).toBe(false);
     expect(isAlive(sleepPid!)).toBe(false);
-  }, CASE_TIMEOUT_MS);
+  });
 
   it.concurrent('abort on SIGTERM-ignoring process must not settle before KILL/liveness conclusion (反向 1)', async () => {
     const controller = new AbortController();
@@ -502,7 +500,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
 
     // The termination facts prove the TERM→KILL escalation; wall-clock duration
     // also includes OS scheduling and is not part of this contract.
-  }, CASE_TIMEOUT_MS);
+  });
 
   it.concurrent('abort and timeout racing do not produce a second TERM sequence nor rewrite the first trigger (反向 2)', async () => {
     const killSpy = vi.spyOn(process, 'kill');
@@ -542,7 +540,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
     } finally {
       killSpy.mockRestore();
     }
-  }, CASE_TIMEOUT_MS);
+  });
 });
 
 /**
