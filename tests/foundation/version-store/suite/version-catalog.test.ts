@@ -25,7 +25,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VERSION-CATALOG', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('separates fixed path revisions from the advancing published catalog, including ABA bytes', async () => {
     await withRepository(async fixture => {
       const prefix = 'skills/a';

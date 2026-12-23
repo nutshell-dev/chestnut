@@ -54,7 +54,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('Phase2333 A4 STATE-INTEGRITY', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('Phase2333 A4 STATE-INTEGRITY', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
   it('uses production saveRecordStage derivation for claimed/captured/candidate/completed', () => {
     const base: SaveRecord = {
       schema: 1, kind: 'save', operationId: 'stage-fixture', workspaceId: 'ws-stage-fixture',

@@ -98,7 +98,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('Phase2333 A4 OPERATION-JOURNAL', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('Phase2333 A4 OPERATION-JOURNAL', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
   it('persists the exact publish input, real attempts and selected result with public traceability', async () => {
     await withRepository('phase2333-journal-facts-', async fixture => {
       const { store, repositoryDir } = fixture;

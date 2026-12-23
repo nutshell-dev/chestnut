@@ -75,7 +75,7 @@ function residueDir(address: LibraryAddress): string {
   return path.join(address.ownerRoot, 'version-store', '.deleting', address.libraryId);
 }
 
-describe.concurrent('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('Phase2345 C LIBRARY-DELETE', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
   it('deletes a ready library and makes it absent', async () => {
     await withLayout('phase2345-delete-ready-', 'library', async lib => {
       await open(lib);

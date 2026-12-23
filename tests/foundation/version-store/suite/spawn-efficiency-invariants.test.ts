@@ -23,7 +23,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('VS-SPAWN-EFFICIENCY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-SPAWN-EFFICIENCY', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('keeps core operation git spawn counts within their optimized upper bounds', async () => {
     await withRepository('spawn-efficiency-', async f => {
       const trace = traceGit();

@@ -164,7 +164,7 @@ async function withLayout(
   }
 }
 
-describe.concurrent('suite FORMAT: real legacy history, migration interruption and in-flight recovery', () => {
+describe('suite FORMAT: real legacy history, migration interruption and in-flight recovery', () => {
   it('the retained format-1 history fixture crosses the upgrade with immutable history and bytes', async () => {
     await withLayout(async layout => {
       const legacy = seedLegacyHistoryRepository(layout.repositoryDir, undefined);

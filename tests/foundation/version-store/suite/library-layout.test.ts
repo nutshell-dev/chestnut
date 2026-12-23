@@ -42,7 +42,7 @@ function inspect(address: LibraryAddress) {
   });
 }
 
-describe.concurrent('Phase2345 C LIBRARY-LAYOUT', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
+describe('Phase2345 C LIBRARY-LAYOUT', { timeout: VERSION_SUITE_LONG_RUNNER_TIMEOUT_MS }, () => {
   it('places a library under <owner>/version-store/<id>/repository with a sibling workspaces directory', async () => {
     await withLayout('phase2345-layout-', async lib => {
       const store = await open(lib);

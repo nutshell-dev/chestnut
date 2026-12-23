@@ -17,7 +17,7 @@ import { createTrackedTempDir } from '../utils/temp.js';
 
 const TIMEOUT_MS = 60_000;
 
-describe.concurrent('Phase 2340 integration: skill pool edit with real VersionStore', () => {
+describe('Phase 2340 integration: skill pool edit with real VersionStore', () => {
   function subject(root: string): { pool: SkillPool; editor: SkillPoolEdit } {
     const { audit } = makeAudit();
     const options = {

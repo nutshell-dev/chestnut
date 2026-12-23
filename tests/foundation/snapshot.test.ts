@@ -23,10 +23,10 @@ try { execSync('which git', { stdio: 'ignore' }); gitAvailable = true; } catch {
 describe.skipIf(!gitAvailable)('Snapshot', () => {
 
   // ========================================================================
-  // 18 concurrent tests (per-test tempDir 独立 / 无 shared module spy)
+  // 18 serial tests (per-test tempDir 独立 / 无 shared module spy)
   // ========================================================================
 
-  describe.concurrent('pure tests', () => {
+  describe('pure tests', () => {
 
     describe('init creates .git with .gitignore and initial commit', () => {
       let tmpDir: string;
@@ -569,10 +569,10 @@ describe.skipIf(!gitAvailable)('Snapshot', () => {
     });
   });
 
-  // Moved out of describe.concurrent: vi.fn() mocks on Object.create(baseFs)
-  // interfere with concurrent sibling tests, causing "path.relative received undefined".
-  // Moved out of describe.concurrent: degraded counter tests rely on consecutive
-  // failure state across multiple commits; concurrent siblings make DEGRADED counts drift.
+  // Kept serial: vi.fn() mocks on Object.create(baseFs) would interfere with
+  // sibling tests, causing "path.relative received undefined".
+  // Kept serial: degraded counter tests rely on consecutive failure state
+  // across multiple commits, which overlapping siblings would make drift.
   describe('commit writes snapshot_degraded audit at exactly 3 consecutive failures', () => {
     let tmpDir: string;
 

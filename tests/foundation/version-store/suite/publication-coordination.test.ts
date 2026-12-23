@@ -62,7 +62,7 @@ function operationUpdate(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref.startsWith(OPERATIONS));
 }
 
-describe.concurrent('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-PUBLICATION-COORDINATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('uses real old-value publication and terminal guards without a self-lock', async () => {
     await withRepository('coordination-old-value-', async f => {
       const base = f.published;

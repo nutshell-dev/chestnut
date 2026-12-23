@@ -75,7 +75,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === 'refs/version/published');
 }
 
-describe.concurrent('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('publishes the real tree with the old published parent and operation id', async () => {
     await withRepository('publication-success-', async f => {
       const base = f.published;

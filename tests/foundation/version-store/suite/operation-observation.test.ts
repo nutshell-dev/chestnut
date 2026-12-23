@@ -26,7 +26,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('A4 OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('A4 OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('exposes only the original begin/save/publish facts, including verbatim metadata', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

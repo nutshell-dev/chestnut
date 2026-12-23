@@ -58,7 +58,7 @@ function isPublishedCas(args: readonly string[], stdin?: string): boolean {
     command.kind === 'update' && command.ref === PUBLISHED);
 }
 
-describe.concurrent('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-ROOT-PUBLICATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('publishes a root commit whose parent is expected and whose tree equals the candidate tree', async () => {
     await withRepository('root-publication-success-', async f => {
       const base = f.published;

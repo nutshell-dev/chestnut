@@ -30,7 +30,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('A4 COMMIT-FACT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('A4 COMMIT-FACT', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('reports not_applied when publish fails before creating its commit', async () => {
     await withRepository(async fixture => {
       const base = fixture.published;

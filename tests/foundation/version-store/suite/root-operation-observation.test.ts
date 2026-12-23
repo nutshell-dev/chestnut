@@ -40,7 +40,7 @@ async function withRepository(
   }
 }
 
-describe.concurrent('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('VS-ROOT-OPERATION-OBSERVATION', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('persists and exposes the root kind, exact input, attempt and verbatim metadata', async () => {
     await withRepository('version-suite-root-observation-', async fixture => {
       const base = fixture.published;

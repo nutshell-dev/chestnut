@@ -71,7 +71,7 @@ async function withRepository(
 }
 
 /** WORKSPACE-SCOPE: exact target reads, no journal scan, fresh observations, loud failures. */
-describe.concurrent('Phase2333 A2 WORKSPACE-SCOPE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
+describe('Phase2333 A2 WORKSPACE-SCOPE', { timeout: VERSION_SUITE_RUNNER_TIMEOUT_MS }, () => {
   it('touches only the target while unrelated history grows and contains corruption', async () => {
     await withRepository('phase2333-workspace-scope-', async fixture => {
       const operationId = 'scoped-target';

@@ -595,7 +595,9 @@ export default defineConfig({
           isolate: false,
           testTimeout: 15000,
           hookTimeout: 10000,
-          maxConcurrency: 20, // phase 300: lift default 5 → 20 for describe.concurrent blocks
+          // phase 2382: cap per-file concurrency to 4 (was 20) so 4 workers on
+          // 4-vCPU CI runners never fan out into an 80-way subprocess storm.
+          maxConcurrency: 4,
         },
       },
       {
