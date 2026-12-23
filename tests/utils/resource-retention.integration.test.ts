@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { RunManifest } from '../../.config/vitest-global-setup.js';
+import { STALE_AGE_MS, type RunManifest } from '../../.config/vitest-global-setup.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 import {
   beginRetentionScope,
   inspectRetention,
@@ -22,7 +23,6 @@ import {
   untrackTempDir,
 } from './temp.js';
 
-const POLL_MS = 20;
 const PROCESS_EXIT_TIMEOUT_MS = 5_000;
 const EXTERNAL_PROCESS_TIMEOUT_MS = 10_000;
 const hosts: string[] = [];
@@ -37,7 +37,7 @@ async function waitFor(check: () => boolean, message: string, timeoutMs = PROCES
   const deadline = Date.now() + timeoutMs;
   while (!check()) {
     if (Date.now() >= deadline) throw new Error(message);
-    await delay(POLL_MS);
+    await delay(WAIT_FOR_DEFAULT_POLL_MS);
   }
 }
 
@@ -73,7 +73,7 @@ function manifest(runRoot: string, invocationId: string): RunManifest {
 }
 
 function makeStale(runRoot: string): void {
-  const stale = new Date(Date.now() - 11 * 60 * 1000);
+  const stale = new Date(Date.now() - STALE_AGE_MS * 2);
   fs.utimesSync(runRoot, stale, stale);
 }
 

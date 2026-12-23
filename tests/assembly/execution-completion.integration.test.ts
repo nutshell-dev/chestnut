@@ -16,6 +16,7 @@ import {
 } from '../../src/foundation/tools/index.js';
 import { ToolExecutorImpl } from '../../src/foundation/tools/executor.js';
 import { TOOL_EXEC_CLEANUP_BUDGET_MS } from '../../src/foundation/tools/constants.js';
+import { LLM_RECOVERY_RETRY_INITIAL_DELAY_MS } from '../../src/foundation/llm-orchestrator/defaults.js';
 import { ToolRegistryImpl } from '../../src/foundation/tools/registry.js';
 import {
   createDefaultSubagentExecutionRunner,
@@ -434,7 +435,7 @@ describe('Phase 2248 K execution delivery composition', () => {
       budget: { timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS, maxSteps: 1 },
     });
     const item = task({ schema_version: 1, input });
-    const nextProbeAt = Date.now() + 30_000;
+    const nextProbeAt = Date.now() + LLM_RECOVERY_RETRY_INITIAL_DELAY_MS;
     const getSharedRecoveryDecision = vi.fn(() => ({ kind: 'at' as const, nextProbeAt }));
     const deliver = vi.fn();
     const system = new AsyncTaskSystem(root, fs, {

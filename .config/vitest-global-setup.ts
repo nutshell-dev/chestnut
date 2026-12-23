@@ -82,7 +82,7 @@ function runBuild(cwd: string, reason: string): void {
 }
 
 const RUN_ROOT_PREFIX = 'chestnut-run-';
-const STALE_AGE_MS = 10 * 60 * 1000; // 10 minutes
+export const STALE_AGE_MS = 10 * 60 * 1000; // 10 minutes
 export interface RunManifest {
   invocationId: string;
   pid: number;

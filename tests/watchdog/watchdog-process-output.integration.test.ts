@@ -11,10 +11,10 @@ import { NodeFileSystem } from '../../src/foundation/fs/node-fs.js';
 import { spawnDetached } from '../../src/foundation/process-exec/index.js';
 import { _resetWatchdogContextForTest } from '../../src/watchdog/watchdog-context.js';
 import { prepareWatchdogProcessOutput } from '../../src/watchdog/watchdog-log.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 
 const fsFactory = (baseDir: string): NodeFileSystem => new NodeFileSystem({ baseDir });
 const RAW_OUTPUT_WAIT_BUDGET_MS = 10_000;
-const RAW_OUTPUT_POLL_INTERVAL_MS = 20;
 const originalRoot = process.env.CHESTNUT_ROOT;
 let tmpDir: string;
 
@@ -31,7 +31,7 @@ async function waitForRawOutput(outputPath: string): Promise<string> {
         return content;
       }
     }
-    await delay(RAW_OUTPUT_POLL_INTERVAL_MS);
+    await delay(WAIT_FOR_DEFAULT_POLL_MS);
   }
   throw new Error(`timed out waiting for raw watchdog output at ${outputPath}`);
 }

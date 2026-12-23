@@ -25,6 +25,7 @@ import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 import {
   newProcessGeneration,
   prepareGeneration,
@@ -183,7 +184,6 @@ let sleeperPid: number | undefined;
 
 function waitForFileContent(filePath: string, needle: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
-  const POLL_MS = 10; // 远小于 join 轮询间隔，保证及时释放 winner ready
   return new Promise((resolve, reject) => {
     const check = () => {
       try {
@@ -196,7 +196,7 @@ function waitForFileContent(filePath: string, needle: string, timeoutMs: number)
         reject(new Error(`timeout waiting for ${needle} in ${filePath}`));
         return;
       }
-      setTimeout(check, POLL_MS);
+      setTimeout(check, WAIT_FOR_DEFAULT_POLL_MS);
     };
     check();
   });

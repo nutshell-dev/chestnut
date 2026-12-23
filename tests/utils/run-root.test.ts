@@ -5,6 +5,7 @@ import * as path from 'node:path';
 import {
   createRunRootTeardown,
   reclaimStaleRunRoots,
+  STALE_AGE_MS,
 } from '../../.config/vitest-global-setup.js';
 import type { RunManifest } from '../../.config/vitest-global-setup.js';
 import { getRunRoot, getRunSubDir, getHostTmpDir } from './run-root.js';
@@ -12,7 +13,6 @@ import { createTrackedTempDir, cleanupTempDir } from './temp.js';
 import { beginRetentionScope } from './resource-retention.js';
 
 const RESOURCE_FAILURE_MARKER = 'test-resource-failures.jsonl';
-const RECLAIM_STALE_FIXTURE_AGE_MS = 11 * 60 * 1000;
 const CURRENT_INVOCATION_ID = 'current-unit-test-invocation';
 const FIXTURE_BYTES = Buffer.from([0, 1, 2, 3, 127, 128, 254, 255]);
 
@@ -60,7 +60,7 @@ function createReclaimFixture(
 }
 
 function makeRunRootStale(runRoot: string): void {
-  const stale = new Date(Date.now() - RECLAIM_STALE_FIXTURE_AGE_MS);
+  const stale = new Date(Date.now() - STALE_AGE_MS * 2);
   fs.utimesSync(runRoot, stale, stale);
 }
 

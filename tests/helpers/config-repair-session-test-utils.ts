@@ -5,6 +5,7 @@ import * as net from 'node:net';
 import * as path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { STALE_AGE_MS } from '../../.config/vitest-global-setup.js';
 import {
   ConfigRepairSessionError,
   createConfigRepairWorkspace,
@@ -30,7 +31,7 @@ const HTTP_REQUEST_WAIT_TIMEOUT_MS = 5_000;
 const HTTP_REQUEST_POLL_MS = 10;
 const HTTP_PORT_REFUSED_TIMEOUT_MS = 1_000;
 export const EXTERNAL_CONSUMER_TIMEOUT_MS = 10_000;
-export const RECLAIM_STALE_AGE_MS = 11 * 60 * 1000;
+export const RECLAIM_STALE_AGE_MS = STALE_AGE_MS * 2;
 // Finite lifetime for detached startup-error fixtures; independent cleanup must finish first.
 export const DETACHED_CHILD_LIFETIME_MS = 30_000;
 const LATE_PROMPT_GUARD_TIMEOUT_MS = 5_000;

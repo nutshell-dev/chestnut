@@ -1,5 +1,4 @@
 const RUN_ROOT_TEARDOWN_PROCESS_TIMEOUT_MS = 120_000;
-const RECLAIM_STALE_FIXTURE_AGE_MS = 11 * 60 * 1000;
 const FOLLOWUP_VITEST_RUN_COUNT = 2;
 
 import { describe, it, expect } from 'vitest';
@@ -9,6 +8,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { getHostTmpDir } from './run-root.js';
 import { beginRetentionScope } from './resource-retention.js';
+import { STALE_AGE_MS } from '../../.config/vitest-global-setup.js';
 
 function createSandbox(): string {
   // 优先放在当前 invocation 的 run root 下，使异常中断时能被 teardown/reclaim 回收
@@ -37,7 +37,7 @@ function createHistoricalRunRoot(
     startedAt: new Date().toISOString(),
     runRoot: root,
   }, null, 2));
-  const stale = new Date(Date.now() - RECLAIM_STALE_FIXTURE_AGE_MS);
+  const stale = new Date(Date.now() - STALE_AGE_MS * 2);
   fs.utimesSync(root, stale, stale);
   return { root, markerPath, fixturePath };
 }
@@ -93,7 +93,7 @@ describe('run-root teardown integration', () => {
       protectedPaths: [completed.fixturePath],
       label: 'completed integration history',
     }).complete();
-    const staleCompleted = new Date(Date.now() - RECLAIM_STALE_FIXTURE_AGE_MS);
+    const staleCompleted = new Date(Date.now() - STALE_AGE_MS * 2);
     fs.utimesSync(completed.root, staleCompleted, staleCompleted);
     const markerBytes = fs.readFileSync(marked.markerPath);
     const fixtureBytes = fs.readFileSync(marked.fixturePath);

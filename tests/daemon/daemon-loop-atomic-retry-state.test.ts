@@ -20,6 +20,7 @@ import {
   saveLLMInstanceState,
 } from '../../src/foundation/llm-orchestrator/instance-state.js';
 import { LLMInstanceStateStore } from '../../src/foundation/llm-orchestrator/instance-state-store.js';
+import { DEFAULT_RESET_TIMEOUT_MS } from '../../src/foundation/llm-orchestrator/defaults.js';
 
 const STATUS_SUBDIR = 'status';
 
@@ -63,7 +64,7 @@ describe('LLM instance recovery state atomic persistence (phase 2055)', () => {
   it('replacement write swaps recovery facts in whole, never partially', () => {
     const first = { ...createEmptyLLMInstanceState('instance-a'), revision: 1, updatedAt: new Date().toISOString() };
     saveLLMInstanceState(fs, first);
-    const retryAt = new Date(Date.now() + 60_000).toISOString();
+    const retryAt = new Date(Date.now() + DEFAULT_RESET_TIMEOUT_MS).toISOString();
     const second = {
       ...first,
       revision: 9,

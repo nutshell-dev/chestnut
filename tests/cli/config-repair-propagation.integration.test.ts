@@ -12,6 +12,7 @@ import {
   type ConfigRepairWorkspace,
 } from '../helpers/config-repair-session.js';
 import { withCleanupPreservingError } from '../utils/child-process.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 import {
   getActiveDir,
   makeDaemonDir,
@@ -30,7 +31,6 @@ const PROPAGATION_TEST_TIMEOUT_MS = 90_000;
 const APPLICATION_WAIT_TIMEOUT_MS = 20_000;
 const PROCESS_WAIT_TIMEOUT_MS = 5_000;
 const CLEANUP_STOP_TIMEOUT_MS = 30_000;
-const POLL_MS = 25;
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
 
 function storeDeps(root: string) {
@@ -76,7 +76,7 @@ async function waitForPidGone(pid: number): Promise<void> {
       throw error;
     }
     if (Date.now() >= deadline) throw new Error(`daemon PID did not exit: ${pid}`);
-    await new Promise<void>(resolve => setTimeout(resolve, POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 
@@ -94,7 +94,7 @@ async function waitForApplication(root: string, revision: string): Promise<{
       if (!fact.publish_pending) return { fact, publishStates };
     }
     if (Date.now() >= deadline) throw new Error(`rev${revision} application not settled: ${JSON.stringify(fact)}`);
-    await new Promise<void>(resolve => setTimeout(resolve, POLL_MS));
+    await new Promise<void>(resolve => setTimeout(resolve, WAIT_FOR_DEFAULT_POLL_MS));
   }
 }
 

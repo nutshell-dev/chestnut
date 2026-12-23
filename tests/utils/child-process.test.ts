@@ -12,6 +12,7 @@ import {
   withCleanupPreservingError,
 } from './child-process.js';
 import { getRunRoot } from './run-root.js';
+import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 import { createTrackedTempDir, cleanupTempDir, untrackTempDir } from './temp.js';
 import { inspectRetention } from './resource-retention.js';
 
@@ -21,7 +22,6 @@ const NOMINAL_EXIT_CONFIRM_MS = 1_500;
 const KEEP_ALIVE_INTERVAL_MS = 1_000;
 const HANDSHAKE_TIMEOUT_MS = 6_000;
 const OWNED_PROCESS_REAP_TIMEOUT_MS = 5_000;
-const PROCESS_POLL_INTERVAL_MS = 20;
 
 interface ScheduledTimer {
   id: number;
@@ -138,7 +138,7 @@ async function waitForOwnedProcessExit(pid: number, timeoutMs = OWNED_PROCESS_RE
   const deadline = Date.now() + timeoutMs;
   while (isOwnedProcessAlive(pid)) {
     if (Date.now() >= deadline) throw new Error(`Owned process ${pid} did not exit within ${timeoutMs}ms`);
-    await delay(PROCESS_POLL_INTERVAL_MS);
+    await delay(WAIT_FOR_DEFAULT_POLL_MS);
   }
 }
 
@@ -146,7 +146,7 @@ async function waitForFile(filePath: string, timeoutMs: number): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!fs.existsSync(filePath)) {
     if (Date.now() >= deadline) throw new Error(`File ${filePath} was not ready within ${timeoutMs}ms`);
-    await delay(PROCESS_POLL_INTERVAL_MS);
+    await delay(WAIT_FOR_DEFAULT_POLL_MS);
   }
 }
 
@@ -422,7 +422,7 @@ describe('test child process lifecycle', () => {
         clearInterval(releasePoll);
         fs.writeFileSync(exitedPath, 'exited');
         process.exit(0);
-      }, ${PROCESS_POLL_INTERVAL_MS});
+      }, ${WAIT_FOR_DEFAULT_POLL_MS});
     `;
     const parentSource = `
       const { spawn } = require('node:child_process');

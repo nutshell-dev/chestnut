@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { externalGlobalSetupModuleUrl } from './external-global-setup.js';
+import { STALE_AGE_MS } from '../../.config/vitest-global-setup.js';
 import { cleanupTempDirSync, createScopedTempDirSync } from './temp.js';
 import {
   beginRetentionScope,
@@ -170,7 +171,7 @@ describe('external global setup dependency snapshot', () => {
       pid: 2_147_483_647,
       worktree: path.join(current.host, 'missing-owner'),
     }));
-    const stale = new Date(Date.now() - 11 * 60 * 1000);
+    const stale = new Date(Date.now() - STALE_AGE_MS * 2);
     fs.utimesSync(current.runRoot, stale, stale);
     const reclaim = spawnSync(process.execPath, ['--input-type=module', '-e', `
       import { reclaimStaleRunRoots } from ${JSON.stringify(current.moduleUrl)};
