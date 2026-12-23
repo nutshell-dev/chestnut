@@ -20,8 +20,7 @@ import { makeFullTaskId, type FullTaskId, type TaskExecutionIdentity, type TaskE
 
 const TASK_ID = '901ac804-e29b-41d4-a716-446655440004';
 const TASK_TIMEOUT_MS = 60_000; // Fixture task budget; deadline recovery assertions are call-count based.
-const R1_WAIT_BUDGET_MS = 6_000; // Covers the injected cancellation retry cadence plus fs flush.
-const TEST_CANCELLATION_BACKOFF_BASE_MS = 200; // Injected fast retry base replacing the production 1s default while keeping an observable 1-call window.
+const LEGACY_V1_DEADLINE_OFFSET_MS = 500; // time-fixture: persisted v1 nextAt offset
 const FIXTURE_RETRY_DELAY_1_MS = 1_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
 const FIXTURE_RETRY_DELAY_2_MS = 2_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
 const FIXTURE_RETRY_DELAY_4_MS = 4_000; // time-fixture: persisted retryDelay round-trip, not a wait budget
@@ -68,6 +67,28 @@ async function withTempRoot<T>(prefix: string, run: (root: string) => Promise<T>
   }
 }
 
+const FAKE_TIMER_TARGETS: NonNullable<Parameters<typeof vi.useFakeTimers>[0]>['toFake'] = [
+  'setTimeout',
+  'clearTimeout',
+  'setInterval',
+  'clearInterval',
+  'Date',
+  'performance',
+];
+
+async function drainCancelDriver(owner: AsyncTaskSystem): Promise<void> {
+  const driver = (owner as unknown as {
+    cancellationDriver: { whenIdle(): Promise<void> };
+  }).cancellationDriver;
+  await driver.whenIdle();
+}
+
+async function advanceAndDrain(owner: AsyncTaskSystem, ms: number): Promise<void> {
+  await drainCancelDriver(owner);
+  await vi.advanceTimersByTimeAsync(ms);
+  await drainCancelDriver(owner);
+}
+
 async function withFixture<T>(tag: string, run: (f: {
   root: string;
   fs: NoFsyncFileSystem;
@@ -76,6 +97,7 @@ async function withFixture<T>(tag: string, run: (f: {
 }) => Promise<T>): Promise<T> {
   const root = await createTrackedTempDir(`cancellation-deadline-${tag}-`);
   const owners: AsyncTaskSystem[] = [];
+  vi.useFakeTimers({ toFake: FAKE_TIMER_TARGETS });
   try {
     const fs = new NoFsyncFileSystem({ baseDir: root });
     const audit = makeMockAudit();
@@ -84,7 +106,6 @@ async function withFixture<T>(tag: string, run: (f: {
       const owner = new AsyncTaskSystem(root, fs, {
         auditWriter: audit, shortIdIndex: index, registry: new ToolRegistryImpl(),
         fsFactory: () => fs, execution: port,
-        cancellationBackoffBaseMs: TEST_CANCELLATION_BACKOFF_BASE_MS,
         createWatcher: createMockWatcherFactory(fs).factory,
         writeInboxAsync: vi.fn(async () => undefined),
       });
@@ -94,6 +115,7 @@ async function withFixture<T>(tag: string, run: (f: {
     return await run({ root, fs, audit, makeOwner });
   } finally {
     await Promise.all(owners.map(o => o.requestShutdown().completion.catch(() => { /* silent: test cleanup */ })));
+    vi.useRealTimers();
     await cleanupTempDir(root);
   }
 }
@@ -112,11 +134,7 @@ async function seedTask(owner: AsyncTaskSystem, fs: NoFsyncFileSystem, identity:
   return id;
 }
 
-async function tick(): Promise<void> {
-  await new Promise<void>(resolve => setImmediate(resolve));
-}
-
-describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
+describe('Phase 2302 Step R1 cancellation deadline recovery', () => {
   it('keeps the production default cancellation backoff base at 1s', () => {
     expect(CANCELLATION_BACKOFF_BASE_MS).toBe(1_000);
   });
@@ -130,12 +148,14 @@ describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
       await owner.initialize();
       const id = await seedTask(owner, f.fs, identity);
       await owner.cancelDetailed(id);
-      await vi.waitFor(() => expect(state.stopCalls).toHaveLength(1), { timeout: R1_WAIT_BUDGET_MS, interval: 10 });
-      await owner.cancelDetailed(id);
-      await owner.cancelDetailed(id);
-      await tick();
+      await advanceAndDrain(owner, 0);
       expect(state.stopCalls).toHaveLength(1);
-      await vi.waitFor(() => expect(state.stopCalls).toHaveLength(2), { timeout: R1_WAIT_BUDGET_MS });
+      await owner.cancelDetailed(id);
+      await owner.cancelDetailed(id);
+      await advanceAndDrain(owner, CANCELLATION_BACKOFF_BASE_MS - 1);
+      expect(state.stopCalls).toHaveLength(1);
+      await advanceAndDrain(owner, 1);
+      expect(state.stopCalls).toHaveLength(2);
       await owner.requestShutdown().completion;
     });
   });
@@ -148,14 +168,16 @@ describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
       await first.initialize();
       const id = await seedTask(first, f.fs, identity);
       await first.cancelDetailed(id);
-      await vi.waitFor(() => expect(state.stopCalls).toHaveLength(1), { timeout: R1_WAIT_BUDGET_MS, interval: 10 });
+      await advanceAndDrain(first, 0);
+      expect(state.stopCalls).toHaveLength(1);
       await first.requestShutdown().completion;
 
       const restarted = f.makeOwner(portFor(state));
       await restarted.initialize();
-      await tick();
+      await advanceAndDrain(restarted, CANCELLATION_BACKOFF_BASE_MS - 1);
       expect(state.stopCalls).toHaveLength(1);
-      await vi.waitFor(() => expect(state.stopCalls).toHaveLength(2), { timeout: R1_WAIT_BUDGET_MS });
+      await advanceAndDrain(restarted, 1);
+      expect(state.stopCalls).toHaveLength(2);
       await restarted.requestShutdown().completion;
     });
   });
@@ -180,26 +202,26 @@ describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
 
       const restarted = f.makeOwner(portFor(state));
       await restarted.initialize();
-      await tick();
+      await advanceAndDrain(restarted, 0);
       expect(state.stopCalls).toHaveLength(0);
       await restarted.requestShutdown().completion;
+    });
 
-      await withFixture('f01-malformed', async other => {
-        const otherIdentity: TaskExecutionIdentity = { runId: TASK_ID, resultDir: `tasks/queues/results/${TASK_ID}`, attemptId: 'attempt-f01b' };
-        const otherState: PortState = { identity: otherIdentity, stopCalls: [], queryCalls: [] };
-        const otherOwner = other.makeOwner(portFor(otherState));
-        await otherOwner.initialize();
-        const otherId = await seedTask(otherOwner, other.fs, otherIdentity);
-        await otherOwner.requestShutdown().completion;
-        otherState.stopCalls.length = 0;
-        await other.fs.writeAtomic(`${cancellationAttemptsDir(otherId)}/bad.json`, '{not-json');
-        expect(await readLatestCancellationObservation(other.fs, otherId)).toMatchObject({ kind: 'unknown' });
-        const otherRestarted = other.makeOwner(portFor(otherState));
-        await otherRestarted.initialize();
-        await tick();
-        expect(otherState.stopCalls).toHaveLength(0);
-        await otherRestarted.requestShutdown().completion;
-      });
+    await withFixture('f01-malformed', async other => {
+      const otherIdentity: TaskExecutionIdentity = { runId: TASK_ID, resultDir: `tasks/queues/results/${TASK_ID}`, attemptId: 'attempt-f01b' };
+      const otherState: PortState = { identity: otherIdentity, stopCalls: [], queryCalls: [] };
+      const otherOwner = other.makeOwner(portFor(otherState));
+      await otherOwner.initialize();
+      const otherId = await seedTask(otherOwner, other.fs, otherIdentity);
+      await otherOwner.requestShutdown().completion;
+      otherState.stopCalls.length = 0;
+      await other.fs.writeAtomic(`${cancellationAttemptsDir(otherId)}/bad.json`, '{not-json');
+      expect(await readLatestCancellationObservation(other.fs, otherId)).toMatchObject({ kind: 'unknown' });
+      const otherRestarted = other.makeOwner(portFor(otherState));
+      await otherRestarted.initialize();
+      await advanceAndDrain(otherRestarted, 0);
+      expect(otherState.stopCalls).toHaveLength(0);
+      await otherRestarted.requestShutdown().completion;
     });
   });
 
@@ -406,7 +428,7 @@ describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
       const legacy = JSON.stringify({
         schema_version: 1, kind: 'ats_cancellation_observation', taskId: id,
         requestId, attemptId: identity.attemptId, state: 'requested',
-        observedAtMs: Date.now() - 1_000, nextAtMs: Date.now() + 500,
+        observedAtMs: Date.now() - 1_000, nextAtMs: Date.now() + LEGACY_V1_DEADLINE_OFFSET_MS,
       }, null, 2);
       await f.fs.writeAtomic(legacyPath, legacy);
       const before = await f.fs.read(legacyPath);
@@ -414,9 +436,10 @@ describe.concurrent('Phase 2302 Step R1 cancellation deadline recovery', () => {
 
       const restarted = f.makeOwner(portFor(state));
       await restarted.initialize();
-      await tick();
+      await advanceAndDrain(restarted, LEGACY_V1_DEADLINE_OFFSET_MS - 1);
       expect(state.stopCalls).toHaveLength(0);
-      await vi.waitFor(() => expect(state.stopCalls).toHaveLength(1), { timeout: R1_WAIT_BUDGET_MS });
+      await advanceAndDrain(restarted, 1);
+      expect(state.stopCalls).toHaveLength(1);
       expect(await f.fs.read(legacyPath)).toBe(before);
       await restarted.requestShutdown().completion;
     });
