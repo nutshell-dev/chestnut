@@ -20,6 +20,7 @@ import { readTaskExecutionLinkForQuery } from './execution-consumer.js';
 import type { PostProcessor } from './post-processors/types.js';
 import type { DeliverySink, ExecutionContextNoticeInbox, FullTaskId, SubAgentTask, TaskExecutionPort, TaskExecutionOutcome, TaskExecutionIdentity, TaskSourceOutcome, TaskStopObservation } from './types.js';
 import {
+  CANCELLATION_BACKOFF_BASE_MS,
   CANCELLATION_ERROR_RECHECK_MS,
   CANCELLATION_RECHECK_CAP_MS,
   nextBackoffMs,
@@ -61,6 +62,7 @@ export interface CancellationDriverDeps {
   readonly hold?: (taskId: string, operation: () => Promise<void>) => Promise<void>;
   readonly now?: () => number;
   readonly monotonicNow?: () => number;
+  readonly backoffBaseMs?: number;
 }
 
 export interface CancellationDriverObservation {
@@ -137,6 +139,7 @@ export class CancellationDriver {
   private scanTimer?: ReturnType<typeof setInterval>;
   private readonly now: () => number;
   private readonly monotonicNow: () => number;
+  private readonly backoffBaseMs: number;
   private readonly observationSequence = new Map<string, number>();
   private readonly pendingObservation = new Map<string, { readonly path: string; readonly record: CancellationObservationRecord; readonly phase: 'requesting' | 'result'; readonly captureId: string }>();
   private initializePromise?: Promise<void>;
@@ -148,6 +151,7 @@ export class CancellationDriver {
   constructor(private readonly deps: CancellationDriverDeps) {
     this.now = deps.now ?? Date.now;
     this.monotonicNow = deps.monotonicNow ?? (() => performance.now());
+    this.backoffBaseMs = deps.backoffBaseMs ?? CANCELLATION_BACKOFF_BASE_MS;
     this.failureStore = createCancellationFailureStore({
       fs: deps.fs, auditWriter: deps.auditWriter, now: this.now,
     });
@@ -977,7 +981,7 @@ export class CancellationDriver {
     }
 
     const state = effective.kind === 'applied' ? 'applied' : 'requested';
-    await this.persistObservation(schedule, this.record(taskId, state, this.now() + nextBackoffMs(schedule.attempt), {
+    await this.persistObservation(schedule, this.record(taskId, state, this.now() + nextBackoffMs(schedule.attempt, this.backoffBaseMs), {
       requestId, attemptId, evidence,
     }));
     return 'retry';

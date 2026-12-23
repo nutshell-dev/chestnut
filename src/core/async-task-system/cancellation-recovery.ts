@@ -18,6 +18,7 @@ import { requireConfirmedQueueProtocol } from './queue-protocol.js';
 
 
 export const CANCELLATION_ATTEMPTS_DIR = 'cancellation-attempts' as const;
+export const CANCELLATION_BACKOFF_BASE_MS = 1_000;
 export const CANCELLATION_RECHECK_CAP_MS = 60_000;
 export const CANCELLATION_ERROR_RECHECK_MS = 60_000;
 
@@ -389,9 +390,12 @@ export async function readLatestCancellationObservation(
   };
 }
 
-export function nextBackoffMs(previousAttempts: number): number {
+export function nextBackoffMs(
+  previousAttempts: number,
+  baseMs: number = CANCELLATION_BACKOFF_BASE_MS,
+): number {
   const exponent = Math.min(Math.max(previousAttempts, 0), 6);
-  return Math.min(1000 * 2 ** exponent, CANCELLATION_RECHECK_CAP_MS);
+  return Math.min(baseMs * 2 ** exponent, CANCELLATION_RECHECK_CAP_MS);
 }
 
 export function targetIdentity(target: CancelTarget): TaskExecutionIdentity {
