@@ -14,6 +14,7 @@ import * as path from 'path';
 import { tmpdir } from 'os';
 import { randomUUID } from 'crypto';
 import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/index.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { InboxInitResult } from '../../../src/foundation/messaging/index.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
@@ -68,7 +69,7 @@ describe('InboxReader.init() InboxInitResult (phase 1781)', () => {
   async function stageStaleInflight(leaseName: string, content = 'body'): Promise<string> {
     const p = path.join(inflightDir, leaseName);
     await fsAsync.writeFile(p, content);
-    const old = new Date(Date.now() - 10 * 60 * 1000);
+    const old = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     await fsAsync.utimes(p, old, old);
     return p;
   }

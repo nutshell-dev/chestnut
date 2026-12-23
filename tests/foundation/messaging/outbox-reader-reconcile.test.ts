@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createOutboxReader } from '../../../src/foundation/messaging/index.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
@@ -165,7 +166,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   it('reclaims via mtime lease when startTime is unavailable (startTimeHex=0)', async () => {
     inspectProcessRef.mockReturnValue(aliveObservation());
 
-    const staleMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const staleMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
         if (dir.includes('/processing')) return Promise.resolve([{ name: `cli_${process.pid}_0_abc123_msg.md` }]);
@@ -192,7 +193,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   it('keeps processing file when startTime is unavailable but mtime lease has not expired', async () => {
     inspectProcessRef.mockReturnValue(aliveObservation());
 
-    const recentMtime = new Date(Date.now() - 1 * 60 * 1000);
+    const recentMtime = new Date(Date.now() - Math.floor(CLAIM_STALE_THRESHOLD_MS / 5));
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
         if (dir.includes('/processing')) return Promise.resolve([{ name: `cli_${process.pid}_0_abc123_msg.md` }]);
@@ -212,7 +213,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
   it('reclaims old-token processing file via mtime lease even when PID is alive', async () => {
     inspectProcessRef.mockReturnValue(aliveObservation());
 
-    const staleMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const staleMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
         if (dir.includes('/processing')) return Promise.resolve([{ name: `cli_${process.pid}_abc123_msg.md` }]);
@@ -241,7 +242,7 @@ describe('OutboxReader._reconcileProcessing lease + I/O safety', () => {
 
     const oldStartTime = 'Mon Jan 01 00:00:00 2020';
     const oldHex = Buffer.from(oldStartTime).toString('hex');
-    const staleMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const staleMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     const fs = makeMockFs({
       list: vi.fn().mockImplementation((dir: string) => {
         if (dir.includes('/processing')) return Promise.resolve([{ name: `cli_${process.pid}_${oldHex}_abc123_msg.md` }]);

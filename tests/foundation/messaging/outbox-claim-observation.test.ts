@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createOutboxReader } from '../../../src/foundation/messaging/index.js';
-import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
+import { CLAIM_STALE_THRESHOLD_MS, ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import {
   decodeProcessRef,
@@ -10,7 +10,6 @@ import {
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 
 const NOW = 1_700_000_000_000;
-const THRESHOLD_MS = 300_000;
 const PROCESSING_DIR = '/claw/outbox/processing';
 const PENDING_TARGET = '/claw/outbox/pending/msg.md';
 const DEFAULT_RAW_NAME = 'cli_42_0_abc123_msg.md';
@@ -204,7 +203,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
       rawName: DEFAULT_RAW_NAME,
       originalName: 'msg.md',
       event: 'decision',
-      lease: { thresholdMs: THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - 1_000 },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - 1_000 },
       decision: { kind: 'retain', reason: 'lease_active' },
     });
     expect(records[1].process).toEqual(processFacts);
@@ -237,7 +236,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     const rawName = `cli_42_${Buffer.from(startTime).toString('hex')}_abc123_msg.md`;
     const observed = queryFailureObservation(42);
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
@@ -246,9 +245,9 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     expect(fs.writeExclusiveSync).not.toHaveBeenCalled();
     const records = capturedRecords(writes);
     expect(records[1].lease).toEqual({
-      thresholdMs: THRESHOLD_MS,
+      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
-      valueMs: NOW - THRESHOLD_MS,
+      valueMs: NOW - CLAIM_STALE_THRESHOLD_MS,
     });
     expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
   });
@@ -259,7 +258,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     { label: 'alive but identity-unverifiable', observed: unknownObservation(42, 'identity_unverifiable') },
   ])('retains an over-age v0 startTime=0 claim after $label with complete evidence', async ({ observed }) => {
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
@@ -272,9 +271,9 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     expect(records[1].process).toEqual(processFacts);
     expect(records[1].process?.observed?.evidence).toEqual(observed.evidence);
     expect(records[1].lease).toEqual({
-      thresholdMs: THRESHOLD_MS,
+      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
-      valueMs: NOW - THRESHOLD_MS,
+      valueMs: NOW - CLAIM_STALE_THRESHOLD_MS,
     });
     expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
   });
@@ -285,7 +284,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
   ])('still reclaims an over-age $label claim by lease when its owner is alive', async ({ rawName }) => {
     const observed = { kind: 'alive', evidence: { version: 1, atMs: NOW - 2, facts: [] } } as const;
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();
@@ -300,7 +299,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
   it('keeps a no-PID legacy name on the mtime-only lease path', async () => {
     const { fs, writes } = makeMockFs({
       rawName: 'cli_legacy_msg.md',
-      mtimeMs: NOW - THRESHOLD_MS,
+      mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS,
     });
     const { audit } = makeAudit();
 
@@ -312,7 +311,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
       event: 'decision',
-      lease: { thresholdMs: THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - THRESHOLD_MS },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - CLAIM_STALE_THRESHOLD_MS },
       decision: { kind: 'reclaim', reason: 'lease_elapsed' },
     });
     expect(records[0].process).toBeUndefined();
@@ -320,7 +319,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
 
   it.each([
     { label: 'non-finite', mtimeMs: Number.NaN, leaseValue: { valueMsText: 'NaN' } },
-    { label: 'future', mtimeMs: NOW + THRESHOLD_MS, leaseValue: { valueMs: NOW + THRESHOLD_MS } },
+    { label: 'future', mtimeMs: NOW + CLAIM_STALE_THRESHOLD_MS, leaseValue: { valueMs: NOW + CLAIM_STALE_THRESHOLD_MS } },
   ])('does not expire a $label mtime', async ({ mtimeMs, leaseValue }) => {
     inspectProcessRef.mockReturnValue(queryFailureObservation(42));
     const { fs, writes } = makeMockFs({ mtimeMs });
@@ -331,7 +330,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
     expect(fs.move).not.toHaveBeenCalled();
     const records = capturedRecords(writes);
     expect(records[1].lease).toEqual({
-      thresholdMs: THRESHOLD_MS,
+      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
       ...leaseValue,
     });
@@ -439,7 +438,7 @@ describe('OutboxReader claim observation and recovery decisions', () => {
 
   it('retains an invalid legacy reference even when its mtime lease is over age', async () => {
     const rawName = 'cli_9007199254740992_0_abc123_msg.md';
-    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ rawName, mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await createOutboxReader({ clawRoot: '/claw', fs, audit, processObserver: { inspectProcessRef } }).init();

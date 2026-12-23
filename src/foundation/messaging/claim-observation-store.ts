@@ -13,6 +13,13 @@ export type ClaimDecision =
   | { kind: 'retain'; reason: 'unknown' | 'alive' | 'invalid_reference' | 'lease_active' }
   | { kind: 'skip'; reason: 'source_absent' | 'stat_failed' };
 
+/**
+ * Messaging inflight/processing 租约过期回收阈值（5 分钟）。
+ * Derivation: 单源归 Messaging claim-observation-store，供 inbox-reader / outbox-reader 共用，
+ * 避免两读侧与测试各自硬编码 5 * 60 * 1000。
+ */
+export const CLAIM_STALE_THRESHOLD_MS = 5 * 60 * 1000;
+
 export type ClaimLease = {
   thresholdMs: number;
   observedAtMs: number;

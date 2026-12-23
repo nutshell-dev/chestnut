@@ -50,6 +50,7 @@ import {
 import { newShortUuid } from '../node-utils/index.js';
 import { observeLegacyClaim, type ClaimProcessObserver } from './claim-process-observation.js';
 import {
+  CLAIM_STALE_THRESHOLD_MS,
   ClaimObservationPersistenceError,
   ClaimObservationStore,
   type ClaimDecision,
@@ -233,7 +234,6 @@ export class OutboxReader {
 
     const CLAIM_TOKEN_RE = /^cli_(\d+)_([0-9a-f]+)_[0-9a-z]+_(.+\.md)$/i;
     const OLD_TOKEN_RE = /^cli_(\d+)_[0-9a-z]+_(.+\.md)$/i;
-    const STALE_THRESHOLD_MS = 5 * 60 * 1000;
 
     for (const entry of entries) {
       if (!entry.name.endsWith('.md')) continue;
@@ -313,11 +313,11 @@ export class OutboxReader {
 
       const observedAtMs = Date.now();
       const lease: ClaimLease = {
-        thresholdMs: STALE_THRESHOLD_MS,
+        thresholdMs: CLAIM_STALE_THRESHOLD_MS,
         observedAtMs,
         ...(Number.isFinite(mtime) ? { valueMs: mtime } : { valueMsText: String(mtime) }),
       };
-      const leaseElapsed = Number.isFinite(mtime) && observedAtMs - mtime >= STALE_THRESHOLD_MS;
+      const leaseElapsed = Number.isFinite(mtime) && observedAtMs - mtime >= CLAIM_STALE_THRESHOLD_MS;
       let decision: ClaimDecision;
 
       if (loaded !== undefined && claim !== undefined) {

@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createInboxReader, writeInboxAsync, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
@@ -304,7 +305,7 @@ describe('phase 1869 Step G: 消费适用性判定', () => {
     // by an unverifiable live-v0 identity plus an expired lease.
     const stalePath = path.join(inflightDir, `999999_0_${originalName}`);
     fs.renameSync(path.join(inflightDir, inflightFiles[0]), stalePath);
-    const oldMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     fs.utimesSync(stalePath, oldMtime, oldMtime);
 
     // 重启：init reconcile 把过期 inflight 残留回 pending → 重新判定并处置

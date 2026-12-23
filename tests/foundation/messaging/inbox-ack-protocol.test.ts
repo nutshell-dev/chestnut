@@ -13,6 +13,7 @@ import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGI
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 
 
 describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
@@ -159,7 +160,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
       const inflightPath = path.join(dst, `99999_0_${f}`);
       await fs.rename(path.join(src, f), inflightPath);
       // Phase 932: startTime=0 uses mtime lease; backdate to exceed STALE_THRESHOLD_MS.
-      const oldMtime = new Date(Date.now() - 6 * 60 * 1000);
+      const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
       await fs.utimes(inflightPath, oldMtime, oldMtime);
     }
 
@@ -207,7 +208,7 @@ describe('InboxReader ack/nack/reconcile protocol (phase 1285)', () => {
     async function plantStaleInflight(name: string, content: string): Promise<void> {
       const inflightPath = path.join(inflightDir(), `99999_0_${name}`);
       await fs.writeFile(inflightPath, content);
-      const oldMtime = new Date(Date.now() - 6 * 60 * 1000);
+      const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
       await fs.utimes(inflightPath, oldMtime, oldMtime);
     }
 

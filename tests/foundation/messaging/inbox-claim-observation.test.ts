@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createInboxReader, InboxReader } from '../../../src/foundation/messaging/index.js';
-import { ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
+import { CLAIM_STALE_THRESHOLD_MS, ClaimObservationPersistenceError, type ClaimRecord } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
 import {
   decodeProcessRef,
@@ -10,7 +10,6 @@ import {
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 
 const NOW = 1_700_000_000_000;
-const THRESHOLD_MS = 300_000;
 const PENDING_DIR = '/claw/inbox/pending';
 const INFLIGHT_DIR = '/claw/inbox/inflight';
 const PENDING_TARGET = `${PENDING_DIR}/msg.md`;
@@ -212,7 +211,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
       rawName: DEFAULT_RAW_NAME,
       originalName: 'msg.md',
       event: 'decision',
-      lease: { thresholdMs: THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - 1_000 },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - 1_000 },
       decision: { kind: 'retain', reason: 'lease_active' },
     });
     expect(records[1].process).toEqual(processFacts);
@@ -224,7 +223,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     const rawName = `42_${Buffer.from(startTime).toString('hex')}_msg.md`;
     const observed = queryFailureObservation(42);
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ rawNames: [rawName], mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ rawNames: [rawName], mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await makeReader(fs, audit).init();
@@ -272,7 +271,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     { label: 'alive but identity-unverifiable', observed: unknownObservation(42, 'identity_unverifiable') },
   ])('retains an over-age v0 startTime=0 claim after $label with complete evidence', async ({ observed }) => {
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     const result = await makeReader(fs, audit).init();
@@ -286,9 +285,9 @@ describe('InboxReader claim observation and recovery decisions', () => {
     expect(records[1].process).toEqual(processFacts);
     expect(records[1].process?.observed?.evidence).toEqual(observed.evidence);
     expect(records[1].lease).toEqual({
-      thresholdMs: THRESHOLD_MS,
+      thresholdMs: CLAIM_STALE_THRESHOLD_MS,
       observedAtMs: NOW,
-      valueMs: NOW - THRESHOLD_MS,
+      valueMs: NOW - CLAIM_STALE_THRESHOLD_MS,
     });
     expect(records[1].decision).toEqual({ kind: 'retain', reason: 'unknown' });
   });
@@ -296,7 +295,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
   it('still reclaims an over-age startTime=0 claim by lease when its owner is alive', async () => {
     const observed = { kind: 'alive', evidence: { version: 1, atMs: NOW - 2, facts: [] } } as const;
     inspectProcessRef.mockReturnValue(observed);
-    const { fs, writes } = makeMockFs({ mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await makeReader(fs, audit).init();
@@ -311,7 +310,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
   it('keeps a no-PID legacy name on the mtime-only lease path', async () => {
     const { fs, writes } = makeMockFs({
       rawNames: ['legacy-no-pid.md'],
-      mtimeMs: NOW - THRESHOLD_MS,
+      mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS,
     });
     const { audit } = makeAudit();
 
@@ -326,7 +325,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
     expect(records).toHaveLength(1);
     expect(records[0]).toMatchObject({
       event: 'decision',
-      lease: { thresholdMs: THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - THRESHOLD_MS },
+      lease: { thresholdMs: CLAIM_STALE_THRESHOLD_MS, observedAtMs: NOW, valueMs: NOW - CLAIM_STALE_THRESHOLD_MS },
       decision: { kind: 'reclaim', reason: 'lease_elapsed' },
     });
     expect(records[0].process).toBeUndefined();
@@ -368,7 +367,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
       expect(records[0].process).toEqual(processFacts);
       expect(records[1].process).toEqual(processFacts);
       expect(records[1].lease).toEqual({
-        thresholdMs: THRESHOLD_MS,
+        thresholdMs: CLAIM_STALE_THRESHOLD_MS,
         observedAtMs: NOW,
         valueMsText: String(mtimeMs),
       });
@@ -378,7 +377,7 @@ describe('InboxReader claim observation and recovery decisions', () => {
 
   it('retains an invalid legacy reference without stat or lease fallback', async () => {
     const rawName = '9007199254740992_0_msg.md';
-    const { fs, writes } = makeMockFs({ rawNames: [rawName], mtimeMs: NOW - THRESHOLD_MS });
+    const { fs, writes } = makeMockFs({ rawNames: [rawName], mtimeMs: NOW - CLAIM_STALE_THRESHOLD_MS });
     const { audit } = makeAudit();
 
     await makeReader(fs, audit).init();

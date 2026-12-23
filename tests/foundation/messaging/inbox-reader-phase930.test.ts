@@ -12,6 +12,7 @@ import { createInboxWriter, createInboxReader, InboxReader, InboxWriter, MESSAGI
 
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { MESSAGING_AUDIT_EVENTS } from '../../../src/foundation/messaging/audit-events.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 import { getProcessStartTime } from '../../../src/foundation/process-exec/process-starttime.js';
 import type { InboxHandle } from '../../../src/foundation/messaging/types.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
@@ -116,7 +117,7 @@ describe('InboxReader phase 930', () => {
     await fs.rename(path.join(pendingDir, originalName), inflightPath);
 
     // Backdate mtime beyond STALE_THRESHOLD_MS (5 minutes)
-    const oldMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     await fs.utimes(inflightPath, oldMtime, oldMtime);
 
     const freshReader = createInboxReader(nfs, audit, testDir);

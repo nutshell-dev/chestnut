@@ -19,6 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { Runtime } from '../../../src/core/runtime/runtime.js';
 import { createInboxReader, writeInboxAsync, decodeInbox, createInboxMessageTypeRegistry } from '../../../src/foundation/messaging/index.js';
+import { CLAIM_STALE_THRESHOLD_MS } from '../../../src/foundation/messaging/claim-observation-store.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { RUNTIME_AUDIT_EVENTS } from '../../../src/core/runtime/runtime-audit-events.js';
@@ -343,7 +344,7 @@ describe('phase 2094 Step C: 排队工作指令终态过滤', () => {
     // by an unverifiable live-v0 identity plus an expired lease.
     const stalePath = path.join(inflightDir, `999999_0_${originalName}`);
     fs.renameSync(path.join(inflightDir, inflightName), stalePath);
-    const oldMtime = new Date(Date.now() - 6 * 60 * 1000);
+    const oldMtime = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
     fs.utimesSync(stalePath, oldMtime, oldMtime);
 
     // 重启：init reconcile 把过期 inflight 残留回 pending → 重新领取 → 再次真实判定 → ack 到 done

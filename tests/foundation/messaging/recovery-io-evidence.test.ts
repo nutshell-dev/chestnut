@@ -6,6 +6,7 @@ import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { encodeProcessEvidence } from '../../../src/foundation/process-exec/process-evidence.js';
 import {
+  CLAIM_STALE_THRESHOLD_MS,
   ClaimObservationPersistenceError,
   type ClaimRecord,
 } from '../../../src/foundation/messaging/claim-observation-store.js';
@@ -87,7 +88,7 @@ async function seedClaim(channel: Channel): Promise<string> {
   await fsAsync.mkdir(layout.sourceDir, { recursive: true });
   const sourcePath = path.join(layout.sourceDir, layout.rawName);
   await fsAsync.writeFile(sourcePath, 'message content', 'utf8');
-  const old = new Date(Date.now() - 600_000);
+  const old = new Date(Date.now() - CLAIM_STALE_THRESHOLD_MS * 2);
   await fsAsync.utimes(sourcePath, old, old);
   return sourcePath;
 }

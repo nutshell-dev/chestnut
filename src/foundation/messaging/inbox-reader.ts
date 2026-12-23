@@ -47,6 +47,7 @@ import { InboxListFailed, InboxMoveFailed } from './errors.js';
 import { makeInboxTarget } from './dirs.js';
 import { observeLegacyClaim, type ClaimProcessObserver } from './claim-process-observation.js';
 import {
+  CLAIM_STALE_THRESHOLD_MS,
   ClaimObservationPersistenceError,
   ClaimObservationStore,
   type ClaimDecision,
@@ -364,7 +365,6 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
     }
 
     const CLAIM_RE = /^(\d+)_([0-9a-f]+)_(.+\.md)$/i;
-    const STALE_THRESHOLD_MS = 5 * 60 * 1000;
     let revertedCount = 0;
     // 首个失败证据（entry identity + 原始 error）；其余 entry 继续处置
     let firstFailure: { stage: 'read' | 'move'; entry: string; error: unknown } | null = null;
@@ -539,11 +539,11 @@ export class InboxReader implements InboxDeliverySession, InboxMaintenance {
 
         const observedAtMs = Date.now();
         lease = {
-          thresholdMs: STALE_THRESHOLD_MS,
+          thresholdMs: CLAIM_STALE_THRESHOLD_MS,
           observedAtMs,
           ...(Number.isFinite(mtime) ? { valueMs: mtime } : { valueMsText: String(mtime) }),
         };
-        const leaseElapsed = Number.isFinite(mtime) && observedAtMs - mtime >= STALE_THRESHOLD_MS;
+        const leaseElapsed = Number.isFinite(mtime) && observedAtMs - mtime >= CLAIM_STALE_THRESHOLD_MS;
         decision = legacyIdentityUnknown
           ? { kind: 'retain', reason: leaseElapsed ? 'unknown' : 'lease_active' }
           : leaseElapsed
