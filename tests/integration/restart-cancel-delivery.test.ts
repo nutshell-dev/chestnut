@@ -7,7 +7,7 @@
  * B = fresh ATS that recovers, binds O's exact attempt, drives the stop port and
  *     consumes the real outcome through the production completion/delivery path.
  */
-import { afterEach, describe, expect, it } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import * as fsSync from 'node:fs';
@@ -40,15 +40,6 @@ interface ChildHandle {
 
 type ScopedDir = ReturnType<typeof createScopedTempDirSync>;
 
-const cleanup: Array<{ root: string; dispose: () => Promise<void> }> = [];
-const dirs: ScopedDir[] = [];
-
-function scopedDir(prefix: string): string {
-  const scope = createScopedTempDirSync(prefix);
-  dirs.push(scope);
-  return scope.dir;
-}
-
 async function bounded<T>(pending: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -61,7 +52,50 @@ async function bounded<T>(pending: Promise<T>, ms: number, label: string): Promi
   }
 }
 
-afterEach(async context => {
+interface CaseScope {
+  fixture(tag: string): {
+    root: string;
+    claw: string;
+    markerDir: string;
+    fs: NodeFileSystem;
+  };
+  spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle;
+}
+
+async function withCaseScope<T>(run: (scope: CaseScope) => Promise<T>): Promise<T> {
+  const cleanup: Array<{ root: string; dispose: () => Promise<void> }> = [];
+  const dirs: ScopedDir[] = [];
+
+  const scopedDir = (prefix: string): string => {
+    const scope = createScopedTempDirSync(prefix);
+    dirs.push(scope);
+    return scope.dir;
+  };
+
+  const caseScope: CaseScope = {
+    fixture(tag: string) {
+      const root = scopedDir(`phase2302-f-${tag}-`);
+      const claw = path.join(root, '.chestnut', 'claws', 'alice');
+      const markerDir = path.join(root, 'markers');
+      fsSync.mkdirSync(markerDir, { recursive: true });
+      fsSync.mkdirSync(claw, { recursive: true });
+      return { root, claw, markerDir, fs: new NodeFileSystem({ baseDir: claw }) };
+    },
+    spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle {
+      return spawnWorker(cleanup, script, root, job, name);
+    },
+  };
+
+  let bodyFailed = false;
+  let bodyError: unknown;
+  let value!: T;
+  try {
+    value = await run(caseScope);
+  } catch (error) {
+    bodyFailed = true;
+    bodyError = error;
+  }
+
   const processErrors: Array<{ root: string; error: unknown }> = [];
   for (const item of cleanup.splice(0)) {
     try {
@@ -71,8 +105,7 @@ afterEach(async context => {
     }
   }
 
-  const bodyErrors = context.task.result?.errors ?? [];
-  const bodyFailed = context.task.result?.state !== 'pass';
+  const bodyErrors = bodyFailed ? [bodyError] : [];
   const newErrors: unknown[] = processErrors.map(item => item.error);
   for (const scope of dirs.splice(0)) {
     const scopedErrors = processErrors.filter(item => item.root === scope.dir).map(item => item.error);
@@ -107,13 +140,15 @@ afterEach(async context => {
     if (bodyErrors.length > 0) {
       throw new AggregateError(
         [...bodyErrors, ...newErrors],
-        'Test body and afterEach cleanup both failed',
+        'Test body and case cleanup both failed',
         { cause: bodyErrors[0] },
       );
     }
-    throw new AggregateError(newErrors, 'afterEach cleanup failed');
+    throw new AggregateError(newErrors, 'Case cleanup failed');
   }
-});
+  if (bodyFailed) throw bodyError;
+  return value;
+}
 
 function workerEnv(root: string): NodeJS.ProcessEnv {
   return {
@@ -127,7 +162,13 @@ function workerEnv(root: string): NodeJS.ProcessEnv {
   };
 }
 
-function spawnWorker(script: string, root: string, job: Record<string, unknown>, name: string): ChildHandle {
+function spawnWorker(
+  cleanup: Array<{ root: string; dispose: () => Promise<void> }>,
+  script: string,
+  root: string,
+  job: Record<string, unknown>,
+  name: string,
+): ChildHandle {
   const jobPath = path.join(root, `${name}-job.json`);
   fsSync.writeFileSync(jobPath, JSON.stringify(job));
   const restartArgs: string[] = ['--import', LOADER, script, jobPath];
@@ -166,14 +207,7 @@ function prepared(access: ReturnType<typeof makeTestAgentAccess>) {
   });
 }
 
-function fixture(tag: string) {
-  const root = scopedDir(`phase2302-f-${tag}-`);
-  const claw = path.join(root, '.chestnut', 'claws', 'alice');
-  const markerDir = path.join(root, 'markers');
-  fsSync.mkdirSync(markerDir, { recursive: true });
-  fsSync.mkdirSync(claw, { recursive: true });
-  return { root, claw, markerDir, fs: new NodeFileSystem({ baseDir: claw }) };
-}
+type CaseFixture = ReturnType<CaseScope['fixture']>;
 
 /** Match only published JSON records, ignoring hidden atomic `.staging.json` files (aligned with cancellation-recovery.ts:344). */
 function isPublishedJson(name: string): boolean {
@@ -181,12 +215,13 @@ function isPublishedJson(name: string): boolean {
 }
 
 async function verifyDeadOwnerDelivery(
-  f: ReturnType<typeof fixture>,
+  scope: CaseScope,
+  f: CaseFixture,
   taskId: string,
   resultDir: string,
   access: ReturnType<typeof makeTestAgentAccess>,
 ): Promise<void> {
-  const consumer = spawnWorker(CONSUMER, f.root, {
+  const consumer = scope.spawnWorker(CONSUMER, f.root, {
     clawDir: f.claw, markerDir: f.markerDir, taskId,
     access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
   }, 'dead-consumer');
@@ -209,9 +244,10 @@ async function verifyDeadOwnerDelivery(
   await consumer.exit;
 }
 
-describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
+describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition', () => {
   it('P20: O executes once, A persists cancel, B recovers through the real port and delivers the original body once', async () => {
-    const f = fixture('main');
+    await withCaseScope(async scope => {
+    const f = scope.fixture('main');
     const access = makeTestAgentAccess();
     const input = prepared(access);
     const taskId = randomUUID();
@@ -232,7 +268,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       const { identity } = owner;
       expect(identity).toMatchObject({ runId: taskId, resultDir });
 
-      const requester = spawnWorker(REQUESTER, f.root, {
+      const requester = scope.spawnWorker(REQUESTER, f.root, {
         clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
         access: JSON.parse(JSON.stringify(access)), input,
         postProcessor: 'phase2302-f-processor',
@@ -246,7 +282,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       expect(fsSync.existsSync(path.join(f.claw, resultDir, 'result-envelope.json'))).toBe(false);
       expect(fsSync.existsSync(path.join(f.claw, 'inbox/pending'))).toBe(false);
 
-      const consumer = spawnWorker(CONSUMER, f.root, {
+      const consumer = scope.spawnWorker(CONSUMER, f.root, {
         clawDir: f.claw, markerDir: f.markerDir, taskId,
         access: JSON.parse(JSON.stringify(access)), postProcessor: 'phase2302-f-processor',
       }, 'consumer');
@@ -317,10 +353,12 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       const requests = fsSync.readdirSync(path.join(f.claw, resultDir, 'execution/attempts/1/stop-requests'));
       expect(requests.filter(isPublishedJson)).toEqual([`${requestId}.json`]);
     });
+    });
   }, F_TEST_TIMEOUT_MS);
 
   it('P11: an owner that exits without an outcome leaves B unconfirmed with no re-execution or fake completion', async () => {
-    const f = fixture('dead');
+    await withCaseScope(async scope => {
+    const f = scope.fixture('dead');
     const access = makeTestAgentAccess();
     const input = prepared(access);
     const taskId = randomUUID();
@@ -339,7 +377,7 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
     }, async owner => {
       const { identity } = owner;
       expect(identity).toMatchObject({ runId: taskId, resultDir });
-      const requester = spawnWorker(REQUESTER, f.root, {
+      const requester = scope.spawnWorker(REQUESTER, f.root, {
         clawDir: f.claw, markerDir: f.markerDir, taskId, identity,
         access: JSON.parse(JSON.stringify(access)), input,
       }, 'dead-requester');
@@ -348,7 +386,8 @@ describe('Phase 2302 Step F real restart-cancel delivery composition', () => {
       expect(owner.child.kill('SIGKILL')).toBe(true);
       await owner.finish({ code: null, signal: 'SIGKILL' });
       expect(fsSync.existsSync(path.join(f.claw, resultDir, 'execution/attempts/1/outcome.json'))).toBe(false);
-      await verifyDeadOwnerDelivery(f, taskId, resultDir, access);
+      await verifyDeadOwnerDelivery(scope, f, taskId, resultDir, access);
+    });
     });
   }, F_TEST_TIMEOUT_MS);
 });

@@ -213,7 +213,7 @@ function writeCancellation(
   return { requestId };
 }
 
-describe('Phase 2296 Step K: task status/deliveries CLI', () => {
+describe.concurrent('Phase 2296 Step K: task status/deliveries CLI', () => {
   it('real help exposes the task family and both required --claw options', context => taskCase(context, async ({ runCli }) => {
     const top = await runCli(['--help']);
     expect(top.status).toBe(0);
