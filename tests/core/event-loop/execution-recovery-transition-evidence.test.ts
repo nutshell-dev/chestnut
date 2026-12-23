@@ -24,12 +24,11 @@ import {
   type ExecutionActivitySnapshot,
   type ExecutionRecoveryRecord,
 } from '../../../src/core/event-loop/execution-recovery.js';
-import { EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import { EXECUTION_RECOVERY_DIR, EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 
-const TIMEOUT_MS = 1000;
 const BASE_NOW = 1_700_000_000_000;
 const CONTRACT_ID = '1700000000000-abcd';
 
@@ -87,7 +86,7 @@ describe('phase 1869 Step F: 变迁证据链（write-ahead）', () => {
       deliverResume: async (request) => { resumeCalls.push(request); return nextOutcome; },
       findPendingResume: async () => ({ kind: 'absent' }),
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
   }
@@ -114,7 +113,7 @@ describe('phase 1869 Step F: 变迁证据链（write-ahead）', () => {
   function stalledSnapshot(overrides?: Partial<ExecutionActivitySnapshot>): ExecutionActivitySnapshot {
     return {
       activeContractId: CONTRACT_ID,
-      lastActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+      lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
       // Phase 1989：reset 语义的用例显式覆盖 lastToolCallAt（行动信号唯一重置源）。
       lastToolCallAt: 0,
       turnInFlight: false,
@@ -190,7 +189,7 @@ describe('phase 1869 Step F: 变迁证据链（write-ahead）', () => {
 
     // 再前进一次（此时无 pending delivery）→ 不再发 superseded 行
     const countBefore = rows(EVENTLOOP_AUDIT_EVENTS.EXECUTION_RECOVERY_DELIVERY_SUPERSEDED).length;
-    await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW + TIMEOUT_MS, lastToolCallAt: BASE_NOW + TIMEOUT_MS }));
+    await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW + EXECUTION_INACTIVITY_TIMEOUT_MS, lastToolCallAt: BASE_NOW + EXECUTION_INACTIVITY_TIMEOUT_MS }));
     expect(rows(EVENTLOOP_AUDIT_EVENTS.EXECUTION_RECOVERY_DELIVERY_SUPERSEDED)).toHaveLength(countBefore);
   });
 

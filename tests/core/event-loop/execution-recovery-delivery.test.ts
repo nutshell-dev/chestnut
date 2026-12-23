@@ -26,7 +26,11 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { createExecutionRecoveryStore, createExecutionRecoveryController, type ExecutionRecoveryController, type ExecutionRecoveryDelivery, type ExecutionRecoveryDeliveryOutcome, type ExecutionRecoveryDeliveryRequest, type ExecutionRecoveryStore, type ExecutionActivitySnapshot, type ExecutionRecoveryRecord, type PendingExecutionResume } from '../../../src/core/event-loop/execution-recovery.js';
 import { EventLoop } from '../../../src/core/event-loop/event-loop.js';
-import { EXECUTION_RECOVERY_DIR, EXECUTION_RECOVERY_DELIVERY_META_KEY } from '../../../src/core/event-loop/constants.js';
+import {
+  EXECUTION_RECOVERY_DIR,
+  EXECUTION_RECOVERY_DELIVERY_META_KEY,
+  EXECUTION_INACTIVITY_TIMEOUT_MS,
+} from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
@@ -35,7 +39,6 @@ import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 
-const TIMEOUT_MS = 1000;
 const BASE_NOW = 1_700_000_000_000;
 const CONTRACT_ID = '1700000000000-abcd';
 const CLAW_ID = 'claw-1';
@@ -118,7 +121,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       findPendingResume: (contractId) => loop.findPendingExecutionResume(contractId),
       // Phase 1844: 本文件不注入 LLM recovery owner——显式 undefined（未注入语义）。
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
     return { rootDir, agentDir, pendingDir, agentFs, audit, requests, loop, store, controller };
@@ -136,7 +139,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       },
       findPendingResume: (contractId) => h.loop.findPendingExecutionResume(contractId),
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
   }
@@ -242,7 +245,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       },
       findPendingResume: (contractId) => h.loop.findPendingExecutionResume(contractId),
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
     return () => reopen(h);
@@ -262,7 +265,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       return realWrite(p, content);
     });
 
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
 
     expect(h.requests).toHaveLength(1);
     const delivery = h.requests[0].delivery;
@@ -301,7 +304,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('写前 EIO：record pending/attempt1、0 消息；恢复写入并重建 controller，原窗口内补投成功（同 id/body/attempt1）', async () => {
     const h = makeHarness('delivery-write-eio-');
     const restore = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.delivery).toMatchObject({ kind: 'pending', attempt: 1 });
     expect(readRecord(h, CONTRACT_ID)?.attempts).toBe(1);
     expect(pendingFiles(h)).toHaveLength(0);
@@ -312,7 +315,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     // 恢复写入 + 重建 controller（重启），同窗口：补投同一义务
     restore();
     reopen(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.id).toBe(failedId);
     expect(h.requests[1].delivery.body).toBe(failedBody);
@@ -330,7 +333,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     const h = makeHarness('delivery-commit-throw-');
     const restore = failInboxWrites(h, 'after_commit');
     const writeSpy = h.agentFs.writeAtomic as ReturnType<typeof vi.spyOn>;
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     // 写实际已提交但回调抛错 → 义务仍 pending（不当成功也不立刻重写）
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     expect(pendingFiles(h)).toHaveLength(1);
@@ -344,7 +347,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     reopen(h);
     // Phase 1843：spy 必须在 observe 之前挂上——此前在 observe 之后建立的空断言无效。
     const writeSpy2 = vi.spyOn(h.agentFs, 'writeAtomic');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.id).toBe(firstId);
     expect(writeSpy2).not.toHaveBeenCalled();
@@ -363,7 +366,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     // 义务（0 消息），恢复写入并重建 controller，再注入 list EIO；这样走已持久
     // 义务的投递链（绕过登记前新增查询），仍测 query_before。
     const restoreWrite = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     expect(pendingFiles(h)).toHaveLength(0);
     expect(deliveryFatal(h, 'write')).toBe(true);
@@ -373,7 +376,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     const restoreList = failPendingListEIO(h);
     const writeSpy = vi.spyOn(h.agentFs, 'writeAtomic');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     expect(writeSpy).not.toHaveBeenCalled();
     expect(pendingFiles(h)).toHaveLength(0);
@@ -383,7 +386,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     restoreList();
 
     reopen(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(3);
     expect(h.requests[2].delivery.id).toBe(firstId);
     expect(pendingFiles(h)).toHaveLength(1);
@@ -412,7 +415,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       }
       return realList(p, opts);
     });
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     expect(pendingFiles(h)).toHaveLength(1);
     expect(deliveryFatal(h, 'query_after')).toBe(true);
@@ -422,7 +425,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     listMock.mockRestore();
 
     reopen(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests[1].delivery.id).toBe(firstId);
     expect(pendingFiles(h)).toHaveLength(1); // 不补第二份
     expect(readRecord(h, CONTRACT_ID)?.delivery).toMatchObject({ kind: 'confirmed', id: firstId });
@@ -445,7 +448,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       return result;
     });
 
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     // 写后查询无证据：不能 false confirmed
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     expect(deliveryFatal(h, 'query_after')).toBe(true);
@@ -455,7 +458,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     // 证据恢复（文件移回 pending）→ 同 ID 确认，不补第二份
     movedBack!();
     reopen(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.id).toBe(firstId);
     expect(pendingFiles(h)).toHaveLength(1);
@@ -469,7 +472,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('confirmation save 在 rename 前失败：inbox 1 份、磁盘 pending；重建再查询确认，物理写总数 1', async () => {
     const h = makeHarness('delivery-confirm-save-fail-');
     const restore = failConfirmSave(h);
-    await expect(h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1)))
+    await expect(h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1)))
       .rejects.toThrow('EIO confirm save');
     // 消息已写入，但确认未落盘 → 磁盘仍是 pending
     expect(pendingFiles(h)).toHaveLength(1);
@@ -479,7 +482,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     // 重建：预查询命中原消息 → 确认保存成功；全程物理写总数 1
     const writeSpy = vi.spyOn(h.agentFs, 'writeAtomic');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.id).toBe(firstId);
     expect(writeSpy).not.toHaveBeenCalled();
@@ -497,7 +500,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     const setupPendingWithMessage = async (prefix: string): Promise<Harness> => {
       const h = makeHarness(prefix);
       const restore = failInboxWrites(h, 'after_commit');
-      await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+      await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
       restore();
       expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
       expect(pendingFiles(h)).toHaveLength(1);
@@ -507,7 +510,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     // 1) pending 位置
     const hp = await setupPendingWithMessage('delivery-loc-pending-');
     reopen(hp);
-    await hp.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await hp.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(hp, CONTRACT_ID)?.delivery?.kind).toBe('confirmed');
     expect(pendingFiles(hp)).toHaveLength(1);
 
@@ -519,7 +522,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     if (batch.kind !== 'complete') throw new Error('unexpected batch kind');
     expect(batch.entries).toHaveLength(1);
     reopen(hi);
-    await hi.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await hi.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(hi, CONTRACT_ID)?.delivery?.kind).toBe('confirmed');
     expect(hi.requests).toHaveLength(2);
     expect(hi.requests[1].delivery.id).toBe(hi.requests[0].delivery.id);
@@ -531,10 +534,10 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     expect(doneBatch.kind).toBe('complete');
     if (doneBatch.kind !== 'complete') throw new Error('unexpected batch kind');
     await doneReader.ack(doneBatch.handles[0]);
-    currentNow += 10 * TIMEOUT_MS; // done 已远旧于窗口
+    currentNow += 10 * EXECUTION_INACTIVITY_TIMEOUT_MS; // done 已远旧于窗口
     reopen(hd);
     const writeSpy = vi.spyOn(hd.agentFs, 'writeAtomic');
-    await hd.controller.observe(stalled(CONTRACT_ID, BASE_NOW - 11 * TIMEOUT_MS));
+    await hd.controller.observe(stalled(CONTRACT_ID, BASE_NOW - 11 * EXECUTION_INACTIVITY_TIMEOUT_MS));
     expect(readRecord(hd, CONTRACT_ID)?.delivery).toMatchObject({
       kind: 'confirmed',
       id: hd.requests[0].delivery.id,
@@ -551,15 +554,15 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('delayed confirm：跨多个原窗口才确认仍 attempt1（当次不生成 attempt2）；未消费时边界仍不新增；drain+ack 原消息后 confirmedAt+timeout 才 attempt2', async () => {
     const h = makeHarness('delivery-delayed-');
     const restore = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.delivery?.kind).toBe('pending');
     const firstId = h.requests[0].delivery.id;
     restore();
 
     // 跨过 5 个原窗口才恢复：仍补投同一 attempt1 义务，不产生 attempt2
-    currentNow += 5 * TIMEOUT_MS;
+    currentNow += 5 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     reopen(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.id).toBe(firstId);
     expect(h.requests[1].delivery.attempt).toBe(1);
@@ -569,13 +572,13 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     // 下一逻辑提醒窗口自 confirmedAt 起算
     const confirmedAt = currentNow;
-    currentNow = confirmedAt + TIMEOUT_MS - 1;
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    currentNow = confirmedAt + EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     // Phase 1843：原消息仍 pending 未消费——边界也不新增（pending 提醒本身是
     // 待消费唤醒机会），不是冷却失效
-    currentNow = confirmedAt + TIMEOUT_MS;
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    currentNow = confirmedAt + EXECUTION_INACTIVITY_TIMEOUT_MS;
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(2);
     expect(readRecord(h, CONTRACT_ID)?.attempts).toBe(1);
     const suppressedAudit = h.audit.entries.find(e =>
@@ -596,7 +599,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     expect(pendingFiles(h)).toHaveLength(0);
 
     // 消费后同一边界窗口：查询 absent → 登记下一逻辑提醒 attempt2（新身份）
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(3);
     expect(h.requests[2].delivery.attempt).toBe(2);
     expect(h.requests[2].delivery.id).not.toBe(firstId);
@@ -610,7 +613,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('新活动使旧 pending 转 superseded：落盘保留同 identity/body 证据、不再交付旧义务；reset 写失败不能发；新 epoch 仍可到期正常登记', async () => {
     const h = makeHarness('delivery-supersede-');
     const restore = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     restore();
     const oldId = h.requests[0].delivery.id;
     const oldBody = h.requests[0].delivery.body;
@@ -644,7 +647,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     expect(String(resetAudit!.find(col => String(col).startsWith('previous_record=')))).toContain(oldId);
 
     // 新 epoch 到期：登记全新 pending（新身份），正常投递确认
-    currentNow += TIMEOUT_MS;
+    currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
     await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW));
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].delivery.attempt).toBe(1);
@@ -659,7 +662,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('无 active/在途/切换：未选中 pending 字节不变、不投递；选回来无新 activity 时恢复原义务', async () => {
     const h = makeHarness('delivery-selection-');
     const restore = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     const pendingId = h.requests[0].delivery.id;
     const bytesBefore = fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8');
 
@@ -667,7 +670,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     for (const inflight of [
       { turnInFlight: true }, { retryInFlight: true }, { asyncTaskInFlight: true },
     ]) {
-      await h.controller.observe({ ...stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1), ...inflight });
+      await h.controller.observe({ ...stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1), ...inflight });
     }
     // 无 active → 不动作
     await h.controller.observe({
@@ -682,7 +685,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     expect(fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8')).toBe(bytesBefore);
 
     // 切到其他 contract：原 pending 字节不变；新 contract 建立自己的义务
-    await h.controller.observe(stalled('other-contract', BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled('other-contract', BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8')).toBe(bytesBefore);
     expect(h.requests).toHaveLength(2);
     expect(h.requests[1].contractId).toBe('other-contract');
@@ -690,7 +693,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     // 选回来且无新 activity：恢复原义务（同一 id），写恢复后确认
     restore();
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(h.requests).toHaveLength(3);
     expect(h.requests[2].delivery.id).toBe(pendingId);
     expect(readRecord(h, CONTRACT_ID)?.delivery).toMatchObject({ kind: 'confirmed', id: pendingId });
@@ -702,7 +705,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
   it('未消费跨 4 个窗口（含 controller 重建）：仍 1 消息、record 字节/attempt 不变，每窗口审计留证', async () => {
     const h = makeHarness('delivery-suppress-window-');
-    const lastActivityAt = BASE_NOW - TIMEOUT_MS - 1;
+    const lastActivityAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
     await h.controller.observe(stalled(CONTRACT_ID, lastActivityAt));
     const record1 = readRecord(h, CONTRACT_ID)!;
     expect(record1.attempts).toBe(1);
@@ -713,7 +716,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     expect(messageBytes).toHaveLength(1);
 
     for (let w = 2; w <= 4; w++) {
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       if (w === 3) reopen(h); // 跨重启行为相同
       await h.controller.observe(stalled(CONTRACT_ID, lastActivityAt));
       // 不生成新 ID/正文、不增加 attempt、不写新义务、不改消息文件
@@ -733,7 +736,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
   it('每窗口真实 drain+ack 后再进入下一窗口：四个不同 ID、累计 attempt4、done 四条（消费不等于契约完成）', async () => {
     const h = makeHarness('delivery-consume-window-');
-    const lastActivityAt = BASE_NOW - TIMEOUT_MS - 1;
+    const lastActivityAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
     const ids: string[] = [];
     for (let w = 1; w <= 4; w++) {
       await h.controller.observe(stalled(CONTRACT_ID, lastActivityAt));
@@ -756,7 +759,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       expect(msg.metadata?.[EXECUTION_RECOVERY_DELIVERY_META_KEY]).toBe(record.delivery!.id);
       await reader.ack(batch.handles[0]);
       expect(pendingFiles(h)).toHaveLength(0);
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
     }
     expect(new Set(ids).size).toBe(4);
     expect(readRecord(h, CONTRACT_ID)?.attempts).toBe(4);
@@ -770,7 +773,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   it('登记前 pending 查询 list EIO：不建 record、0 消息、FATAL 审计携带原错误；恢复后可登记', async () => {
     const h = makeHarness('delivery-precheck-list-eio-');
     const restore = failPendingListEIO(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)).toBeNull();
     expect(pendingFiles(h)).toHaveLength(0);
     expect(h.requests).toHaveLength(0);
@@ -782,7 +785,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     // 恢复后重试检查：同窗口可正常登记
     restore();
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.attempts).toBe(1);
     expect(pendingFiles(h)).toHaveLength(1);
   });
@@ -792,9 +795,9 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     const existing: ExecutionRecoveryRecord = {
       schema_version: 1,
       contractId: CONTRACT_ID,
-      observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+      observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
       attempts: 2,
-      lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+      lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     };
     h.store.save(existing);
     const bytesBefore = fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8');
@@ -809,7 +812,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       timestamp: new Date(BASE_NOW).toISOString(),
     }, h.audit);
     const restore = failPendingReadEIO(h);
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8')).toBe(bytesBefore);
     expect(pendingFiles(h)).toHaveLength(1); // 只有预置坏消息，无新增
     expect(h.requests).toHaveLength(0);
@@ -823,7 +826,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     // 坏消息恢复可读后：无关消息不匹配三要素，正常登记 attempt3
     restore();
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(readRecord(h, CONTRACT_ID)?.attempts).toBe(3);
     expect(pendingFiles(h)).toHaveLength(2);
   });
@@ -836,7 +839,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     const h = makeHarness('delivery-preexisting-');
     // 先建立 pending 义务但写失败（0 消息）
     const restore = failInboxWrites(h, 'before_commit');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     restore();
     const delivery = h.requests[0].delivery;
 
@@ -857,7 +860,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
 
     reopen(h);
     const writeSpy = vi.spyOn(h.agentFs, 'writeAtomic');
-    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - TIMEOUT_MS - 1));
+    await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1));
     expect(writeSpy).not.toHaveBeenCalled();
     expect(readRecord(h, CONTRACT_ID)?.delivery).toMatchObject({ kind: 'confirmed', id: delivery.id });
   });
@@ -867,7 +870,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
   // -------------------------------------------------------------------------
 
   describe('pending 精确匹配矩阵（Phase 1843）', () => {
-    const LAST_ACTIVITY_AT = BASE_NOW - TIMEOUT_MS - 1;
+    const LAST_ACTIVITY_AT = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
 
     /** 真实 owner API 预置消息（旧格式可缺 1842 delivery 关联字段）。 */
     async function writeReminder(h: Harness, opts: {
@@ -885,7 +888,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
         priority: 'high',
         content: `old reminder ${opts.id}`,
         // 旧消息年龄不影响匹配
-        timestamp: new Date(BASE_NOW - 100 * TIMEOUT_MS).toISOString(),
+        timestamp: new Date(BASE_NOW - 100 * EXECUTION_INACTIVITY_TIMEOUT_MS).toISOString(),
         metadata: {
           contract_id: opts.contractId,
           ...(opts.withDeliveryMeta ? { [EXECUTION_RECOVERY_DELIVERY_META_KEY]: opts.id } : {}),
@@ -928,14 +931,14 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
         contractId: CONTRACT_ID,
         observedActivityAt: LAST_ACTIVITY_AT,
         attempts: 1,
-        lastAttemptAt: BASE_NOW - 20 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 20 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         delivery: {
           kind: 'confirmed',
           id: 'execution_recovery-old',
           attempt: 1,
-          scheduledAt: BASE_NOW - 20 * TIMEOUT_MS,
+          scheduledAt: BASE_NOW - 20 * EXECUTION_INACTIVITY_TIMEOUT_MS,
           body: 'old body',
-          confirmedAt: BASE_NOW - 19 * TIMEOUT_MS,
+          confirmedAt: BASE_NOW - 19 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         },
       });
       await writeReminder(h, { id: 'old-reminder', contractId: CONTRACT_ID });
@@ -954,7 +957,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
         contractId: CONTRACT_ID,
         observedActivityAt: LAST_ACTIVITY_AT,
         attempts: 2,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       });
       await writeReminder(h, { id: 'old-reminder', contractId: CONTRACT_ID });
       const recordBytes = fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8');
@@ -1025,16 +1028,16 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       h.store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - 10 * TIMEOUT_MS,
+        observedActivityAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         attempts: 1,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         delivery: {
           kind: 'confirmed',
           id: 'execution_recovery-old',
           attempt: 1,
-          scheduledAt: BASE_NOW - 10 * TIMEOUT_MS,
+          scheduledAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
           body: 'old body',
-          confirmedAt: BASE_NOW - 10 * TIMEOUT_MS,
+          confirmedAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         },
       });
       await writeReminder(h, { id: 'old-reminder', contractId: CONTRACT_ID });
@@ -1049,7 +1052,7 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
       const resetBytes = fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8');
 
       // 新 epoch 到期：旧提醒仍 pending → 抑制新增，reset 记录字节不变
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       await h.controller.observe(stalled(CONTRACT_ID, BASE_NOW));
       expectSuppressed(h, 'old-reminder');
       expect(fs.readFileSync(recordPath(h, CONTRACT_ID), 'utf8')).toBe(resetBytes);
@@ -1066,8 +1069,8 @@ describe('execution-recovery delivery obligation (phase 1842)', () => {
     // 合法 pending 义务，不 mock 模板制造旧 body。
     const LEGACY_BODY =
       `Execution stalled with no persisted activity; resume work on active contract ${CONTRACT_ID} (recovery attempt 1).`;
-    const observedActivityAt = BASE_NOW - 2 * TIMEOUT_MS;
-    const scheduledAt = BASE_NOW - TIMEOUT_MS - 1;
+    const observedActivityAt = BASE_NOW - 2 * EXECUTION_INACTIVITY_TIMEOUT_MS;
+    const scheduledAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
     h.store.save({
       schema_version: 1,
       contractId: CONTRACT_ID,

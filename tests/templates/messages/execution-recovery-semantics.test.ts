@@ -30,7 +30,11 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { createInboxReader, createInboxMessageTypeRegistry, registerInboxMessageTypes } from '../../../src/foundation/messaging/index.js';
 import type { InboxMessage } from '../../../src/foundation/messaging/index.js';
 import { EventLoop, createExecutionRecoveryController, createExecutionRecoveryStore, EVENTLOOP_INBOX_MESSAGE_TYPES } from '../../../src/core/event-loop/index.js';
-import { EXECUTION_RECOVERY_DELIVERY_META_KEY, EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import {
+  EXECUTION_RECOVERY_DELIVERY_META_KEY,
+  EXECUTION_RECOVERY_DIR,
+  EXECUTION_INACTIVITY_TIMEOUT_MS,
+} from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import type {
   ExecutionRecoveryDeliveryOutcome,
@@ -69,7 +73,6 @@ const LEGACY_BODY =
 const CONTRACT_ID = '1700000000000-abcd';
 const CLAW_ID = 'claw-1';
 /** Short recovery-observation window. */
-const TIMEOUT_MS = 1000;
 const FIXED_NOW = 1_700_500_000_000;
 
 /** 类型化测试子类：只公开真实 protected 适配器，不复制控制逻辑。 */
@@ -185,14 +188,14 @@ describe('phase 1845: execution_recovery 执行提醒新语义真实生产链', 
       findPendingResume: (contractId) => loop.findPendingExecutionResume(contractId),
       // 本链不注入 LLM recovery owner——显式 undefined（未注入语义）
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => FIXED_NOW,
     });
 
     // 活动已过期（lastActivityAt 远旧于窗口）、三个 inFlight=false → 登记并投递
     await controller.observe({
       activeContractId: CONTRACT_ID,
-      lastActivityAt: FIXED_NOW - 10 * TIMEOUT_MS,
+      lastActivityAt: FIXED_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       lastToolCallAt: 0,
       turnInFlight: false,
       retryInFlight: false,
@@ -272,7 +275,7 @@ describe('phase 1845: execution_recovery 执行提醒新语义真实生产链', 
       deliverResume: (request) => loop.deliverExecutionResume(request),
       findPendingResume: (contractId) => loop.findPendingExecutionResume(contractId),
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
 
@@ -280,10 +283,10 @@ describe('phase 1845: execution_recovery 执行提醒新语义真实生产链', 
     const expectedBodies = [NEW_BODY, REPEAT_BODY_2, REPEAT_BODY_3];
     const recordPath = `${agentDir}/${EXECUTION_RECOVERY_DIR}/${CONTRACT_ID}.json`;
     for (let w = 0; w < 3; w++) {
-      if (w > 0) currentNow += TIMEOUT_MS;
+      if (w > 0) currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       await controller.observe({
         activeContractId: CONTRACT_ID,
-        lastActivityAt: FIXED_NOW - 10 * TIMEOUT_MS,
+        lastActivityAt: FIXED_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: 0,
         turnInFlight: false,
         retryInFlight: false,

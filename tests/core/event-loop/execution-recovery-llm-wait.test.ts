@@ -21,7 +21,7 @@ import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import { EventLoop } from '../../../src/core/event-loop/index.js';
 import { createExecutionRecoveryStore } from '../../../src/core/event-loop/execution-recovery.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
-import { EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import { EXECUTION_RECOVERY_DIR, EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../../src/core/event-loop/constants.js';
 import { createInboxReader, writeInboxAsync } from '../../../src/foundation/messaging/index.js';
 import type { InboxHandle, InboxMessage } from '../../../src/foundation/messaging/index.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
@@ -40,7 +40,6 @@ import { testProviderConnection } from '../../helpers/llm-provider.js';
 
 const CLAW_ID = 'worker';
 const CONTRACT_ID = 'contract-1844';
-const RECOVERY_TIMEOUT_MS = 1000;
 const BASE_NOW = 1_800_000_000_000;
 const OK_RESPONSE: LLMResponse = {
   content: [{ type: 'text', text: 'ok' }],
@@ -154,7 +153,7 @@ async function makeFixture(failure: 'quota' | 'auth'): Promise<Fixture> {
     pendingDir,
     doneDir,
     fs,
-    activityAt: sharedNow - 10 * RECOVERY_TIMEOUT_MS,
+    activityAt: sharedNow - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     get owner() { return owner; },
     reopen: async () => {
       await owner.close();
@@ -273,7 +272,7 @@ async function runLoop(f: Fixture): Promise<RunOutcome> {
         // Phase 1989：本族用例不演行动信号——probe 显式 null（无 tool_call 事实）。
         lastToolCallAt: null,
       }),
-      timeoutMs: RECOVERY_TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
     },
   });
   await loop.initialize();
@@ -430,7 +429,7 @@ describe('execution-recovery LLM 等待期抑制组合（Phase 1844）', () => {
       agentFs: f.fs,
       audit: { write: () => {} },
     });
-    const scheduledAt = sharedNow - RECOVERY_TIMEOUT_MS;
+    const scheduledAt = sharedNow - EXECUTION_INACTIVITY_TIMEOUT_MS;
     store.save({
       schema_version: 1,
       contractId: CONTRACT_ID,

@@ -15,7 +15,11 @@ import { fileURLToPath } from 'node:url';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { decodeInbox } from '../../../src/foundation/messaging/codec-inbox.js';
 import { EventLoop, createExecutionRecoveryController, createExecutionRecoveryStore } from '../../../src/core/event-loop/index.js';
-import { EXECUTION_RECOVERY_DELIVERY_META_KEY, EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import {
+  EXECUTION_RECOVERY_DELIVERY_META_KEY,
+  EXECUTION_RECOVERY_DIR,
+  EXECUTION_INACTIVITY_TIMEOUT_MS,
+} from '../../../src/core/event-loop/constants.js';
 import type {
   ExecutionRecoveryDeliveryOutcome,
   ExecutionRecoveryDeliveryRequest,
@@ -210,15 +214,14 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
     });
     const CONTRACT_ID = '1700000000000-abcd';
     const FIXED_NOW = 1_700_500_000_000;
-    const TIMEOUT_MS = 1000; // 缩短 recovery 观察窗；只用固定时钟，不做真实等待。
-    const lastActivityAt = FIXED_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = FIXED_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     const store = createExecutionRecoveryStore({ agentFs, audit });
     store.save({
       schema_version: 1,
       contractId: CONTRACT_ID,
       observedActivityAt: lastActivityAt,
       attempts: 1,
-      lastAttemptAt: FIXED_NOW - 10 * TIMEOUT_MS,
+      lastAttemptAt: FIXED_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     });
     const controller = createExecutionRecoveryController({
       store,
@@ -228,7 +231,7 @@ describe('phase 1828 inbox 文案等价（迁移后入口 vs 迁移前 golden）
       findPendingResume: (contractId) => loop.findPendingExecutionResume(contractId),
       // Phase 1844: 本 EventLoop 未注入 LLM recovery owner——显式 undefined（未注入语义）。
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => FIXED_NOW,
     });
     await controller.observe({

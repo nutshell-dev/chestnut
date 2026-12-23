@@ -12,6 +12,7 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 type ReceiptMode = 'durable' | 'limited' | 'unknown' | 'undefined' | 'throw' | 'sync';
 
 class ReceiptFileSystem extends NodeFileSystem {
@@ -62,7 +63,6 @@ async function setup(tag: string, mode: ReceiptMode = 'durable') {
   return { root, fs, resultDir: 'results/run', runId: `run-${tag}` };
 }
 
-const STOP_REQUEST_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; assertions do not depend on elapsed wait time.
 
 function prepared(access: AgentAccessBinding) {
   return prepareSubagentInput({
@@ -70,7 +70,7 @@ function prepared(access: AgentAccessBinding) {
     parentActorId: 'test-parent',
     prompt: 'stop request fixture',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: STOP_REQUEST_TASK_TIMEOUT_MS },
+    budget: { timeoutMs: SUBAGENT_TIMEOUT_MS },
   });
 }
 
@@ -300,7 +300,7 @@ describe('Phase 2302 Step B persistent stop request', () => {
     const legacy = prepareLegacySubagentInput({
       prompt: 'legacy',
       tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-      budget: { timeoutMs: STOP_REQUEST_TASK_TIMEOUT_MS },
+      budget: { timeoutMs: SUBAGENT_TIMEOUT_MS },
     });
     const runner = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
     const ref = await runner.start({ runId, resultDir, input: legacy });

@@ -16,8 +16,8 @@ import type { StreamEvent } from '../../../src/foundation/stream/types.js';
 import { createSubAgentLifecycleSink } from '../../../src/core/subagent/lifecycle-sink.js';
 import { SUBAGENT_SHORT_TIMEOUT_MS } from '../../helpers/test-timeouts.js';
 
-const NOMINAL_RACE_TURN_TIMEOUT_MS = 10_000; // 标称 turn 超时预算，由局部虚拟时钟确定性推进。
 
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
 /**
  * Promise barrier release for mock runReact ghost-callback delay.
  * Released after agent.run() rejects with timeout, removing wall-clock dependency.
@@ -116,7 +116,7 @@ describe('SubAgent race ghost callback (Phase 538)', () => {
   it('timeout 只发 signal：真实收敛前不关闭流，晚到 callback 完整落盘后再结算', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const { agent, sw, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      const { agent, sw, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: SUBAGENT_TIMEOUT_MS });
       let runReactEnteredResolve!: () => void;
       const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
       let abortObservedResolve!: () => void;
@@ -142,7 +142,7 @@ describe('SubAgent race ghost callback (Phase 538)', () => {
       const running = agent.run().catch(error => { settled = true; return error; });
       try {
         await runReactEntered;
-        await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(SUBAGENT_TIMEOUT_MS);
         await abortObserved;
         expect(settled).toBe(false);
         expect(sw.events.filter(event => event.type === 'turn_interrupted')).toHaveLength(0);
@@ -199,7 +199,7 @@ describe('Phase 2248 Step D: timeout 与真实 convergence 分离', () => {
   it('合作执行在 abort 后收敛，保留 timeout 原因且不产生 still-running 伪证据', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: SUBAGENT_TIMEOUT_MS });
       let runReactEnteredResolve!: () => void;
       const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
       runReact.mockImplementation(async (opts: { ctx: { signal: AbortSignal } }) => {
@@ -215,7 +215,7 @@ describe('Phase 2248 Step D: timeout 与真实 convergence 分离', () => {
 
       const errP = agent.run().catch(error => error);
       await runReactEntered;
-      await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+      await vi.advanceTimersByTimeAsync(SUBAGENT_TIMEOUT_MS);
       const err = await errP;
       expect(err).toBeInstanceOf(Error);
       expect(err).not.toHaveProperty('subagentStillRunning');
@@ -230,7 +230,7 @@ describe('Phase 2248 Step D: timeout 与真实 convergence 分离', () => {
   it('非合作执行收到 abort 后仍不提前 reject；release 后才保存并交付原 timeout', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     try {
-      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: NOMINAL_RACE_TURN_TIMEOUT_MS });
+      const { agent, mockAuditWriter, runReact } = makeSubAgent({ timeoutMs: SUBAGENT_TIMEOUT_MS });
       let runReactEnteredResolve!: () => void;
       const runReactEntered = new Promise<void>(resolve => { runReactEnteredResolve = resolve; });
       let abortObservedResolve!: () => void;
@@ -247,7 +247,7 @@ describe('Phase 2248 Step D: timeout 与真实 convergence 分离', () => {
       const running = agent.run().catch(error => { settled = true; return error; });
       try {
         await runReactEntered;
-        await vi.advanceTimersByTimeAsync(NOMINAL_RACE_TURN_TIMEOUT_MS);
+        await vi.advanceTimersByTimeAsync(SUBAGENT_TIMEOUT_MS);
         await abortObserved;
         await new Promise<void>(resolve => { setImmediate(resolve); });
         expect(settled).toBe(false);

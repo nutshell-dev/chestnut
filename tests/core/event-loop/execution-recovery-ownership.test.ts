@@ -24,13 +24,12 @@ import {
   type ExecutionActivitySnapshot,
   type ExecutionRecoveryRecord,
 } from '../../../src/core/event-loop/execution-recovery.js';
-import { EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import { EXECUTION_RECOVERY_DIR, EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import { createTrackedTempDirSync } from '../../utils/temp.js';
 
-const TIMEOUT_MS = 1000;
 const BASE_NOW = 1_700_000_000_000;
 
 function createMockAudit(): AuditLog & { entries: [string, ...(string | number)[]][] } {
@@ -90,7 +89,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
       findPendingResume: async () => ({ kind: 'absent' as const }),
       // Phase 1844: 本文件不注入 LLM recovery owner——显式 undefined（未注入语义）。
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
     return { clawId, agentDir, agentFs, audit, resumeCalls, store, controller };
@@ -105,7 +104,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
       deliverResume: async (request) => { inst.resumeCalls.push(request); return { kind: 'confirmed' as const }; },
       findPendingResume: async () => ({ kind: 'absent' as const }),
       inspectLlmRecoverySchedule: async () => undefined,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
   }
@@ -137,7 +136,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
   it('不同 claw 不同 ID：A→B→A 各 enqueue 一次、互不改写；B 无 active 仍保留全部记录；下一窗口各变 2', async () => {
     const a = makeInstance('claw-a', path.join(rootDir, 'claws', 'claw-a'));
     const b = makeInstance('claw-b', path.join(rootDir, 'claws', 'claw-b'));
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
 
     await a.controller.observe(stalled('contract-a', lastActivityAt));
     expect(a.resumeCalls).toHaveLength(1);
@@ -167,7 +166,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
     expect(fs.readFileSync(localRecordPath(a.agentDir, 'contract-a'), 'utf8')).toBe(aBytesAfterFirst);
 
     // 下一窗口：各自 2
-    currentNow += TIMEOUT_MS;
+    currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
     await a.controller.observe(stalled('contract-a', lastActivityAt));
     await b.controller.observe(stalled('contract-b', lastActivityAt));
     expect(a.resumeCalls).toHaveLength(2);
@@ -184,7 +183,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
     const motion = makeInstance('motion', path.join(rootDir, 'motion'));
     const worker = makeInstance('worker-1', path.join(rootDir, 'claws', 'worker-1'));
     const contractId = 'shared-contract';
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
 
     await motion.controller.observe(stalled(contractId, lastActivityAt));
     await worker.controller.observe(stalled(contractId, lastActivityAt));
@@ -208,7 +207,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
     expect(fs.readFileSync(localRecordPath(motion.agentDir, contractId), 'utf8')).toBe(motionBytes);
 
     // motion 下一窗口继续自己的计数；worker 不受影响
-    currentNow += TIMEOUT_MS;
+    currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
     await motion.controller.observe(stalled(contractId, lastActivityAt));
     expect(motion.resumeCalls).toHaveLength(2);
     expect(readLocal(motion.agentDir, contractId)?.attempts).toBe(2);
@@ -222,7 +221,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
 
   it('单 claw C1→C2→C1：同窗口不重复 C1；终态记录保留；重建 controller/store 保持窗口', async () => {
     const c = makeInstance('claw-c', path.join(rootDir, 'claws', 'claw-c'));
-    const t1 = BASE_NOW - 10 * TIMEOUT_MS;
+    const t1 = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
 
     await c.controller.observe(stalled('c1', t1));
     expect(c.resumeCalls).toHaveLength(1);
@@ -253,7 +252,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
     await c.controller.observe(stalled('c1', t1));
     expect(c.resumeCalls).toHaveLength(2);
     // 窗口到期后继续各自计数
-    currentNow += TIMEOUT_MS;
+    currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
     await c.controller.observe(stalled('c1', t1));
     expect(c.resumeCalls).toHaveLength(3);
     expect(readLocal(c.agentDir, 'c1')?.attempts).toBe(2);
@@ -294,7 +293,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
 
   it('local 无效 JSON / 无效 schema / ID 错配：抛出、不覆盖、无 enqueue', async () => {
     const c = makeInstance('claw-c', path.join(rootDir, 'claws', 'claw-c'));
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     const cases: Array<{ id: string; content: string; reason: string }> = [
       { id: 'bad-json', content: 'not-json{{{', reason: 'parse_failed' },
       { id: 'bad-schema', content: JSON.stringify({ schema_version: 2, contractId: 'bad-schema' }), reason: 'schema_invalid' },
@@ -346,7 +345,7 @@ describe('execution-recovery ownership (phase 1841)', () => {
     expect(fs.existsSync(localRecordPath(c.agentDir, contractId))).toBe(false);
     expect(c.resumeCalls).toHaveLength(0);
     // 到期：首次实际 save 才建本地文件；root 无新共享记录
-    await c.controller.observe(stalled(contractId, BASE_NOW - 10 * TIMEOUT_MS));
+    await c.controller.observe(stalled(contractId, BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS));
     expect(readLocal(c.agentDir, contractId)?.attempts).toBe(1);
     expect(fs.existsSync(path.join(rootDir, EXECUTION_RECOVERY_DIR))).toBe(false);
     expect(c.resumeCalls).toHaveLength(1);
@@ -359,10 +358,10 @@ describe('execution-recovery ownership (phase 1841)', () => {
   it('普通 save rename 前失败：不 enqueue、已有本地原字节不变；恢复后正确递增一次', async () => {
     const c = makeInstance('claw-c', path.join(rootDir, 'claws', 'claw-c'));
     const contractId = 'save-fail';
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     c.store.save({
       schema_version: 1, contractId, observedActivityAt: lastActivityAt, attempts: 2,
-      lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+      lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     });
     const bytesBefore = fs.readFileSync(localRecordPath(c.agentDir, contractId), 'utf8');
     const realWrite = c.agentFs.writeAtomicSync.bind(c.agentFs);
@@ -385,10 +384,10 @@ describe('execution-recovery ownership (phase 1841)', () => {
   it('activity 重置写失败：旧 record 原字节不变，无新 epoch 提醒', async () => {
     const c = makeInstance('claw-c', path.join(rootDir, 'claws', 'claw-c'));
     const contractId = 'reset-fail';
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     c.store.save({
       schema_version: 1, contractId, observedActivityAt: lastActivityAt, attempts: 2,
-      lastAttemptAt: BASE_NOW - 5 * TIMEOUT_MS,
+      lastAttemptAt: BASE_NOW - 5 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     });
     const bytesBefore = fs.readFileSync(localRecordPath(c.agentDir, contractId), 'utf8');
     vi.spyOn(c.agentFs, 'writeAtomicSync').mockImplementation(() => {
@@ -404,10 +403,10 @@ describe('execution-recovery ownership (phase 1841)', () => {
   it('普通 save 返回 committed_durability_unknown：真实落盘、pending/confirmed 各一次业务转换、审计精确类别，不重写不加 attempt（Phase 1842）', async () => {
     const c = makeInstance('claw-c', path.join(rootDir, 'claws', 'claw-c'));
     const contractId = 'save-unknown';
-    const lastActivityAt = BASE_NOW - 10 * TIMEOUT_MS;
+    const lastActivityAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     c.store.save({
       schema_version: 1, contractId, observedActivityAt: lastActivityAt, attempts: 2,
-      lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+      lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
     });
     const unknownError = Object.assign(new Error('dir fsync failed'), { code: 'EIO' });
     const realWrite = c.agentFs.writeAtomicSync.bind(c.agentFs);

@@ -16,13 +16,13 @@ import { makeTestAgentAccess } from '../../helpers/agent-access.js';
 import { testProcessCapability } from '../../helpers/test-process-capability.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 
-const RECEIVER_TASK_TIMEOUT_MS = 30_000; // Fixture task budget; request handling is barrier-driven.
-const RECEIVER_WAIT_BUDGET_MS = 5_000; // Covers retry scan cadence plus observer/ack flush.
+import { SUBAGENT_TIMEOUT_MS } from '../../../src/core/subagent/constants.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 /** Accelerated recheck cadence for deterministic stop-request retry/fallback tests; production default is asserted separately. */
 const TEST_STOP_REQUEST_RECHECK_MS = 20;
 
 function waitForReceiver<T>(callback: () => T | Promise<T>): Promise<T> {
-  return vi.waitFor(callback, { timeout: RECEIVER_WAIT_BUDGET_MS });
+  return vi.waitFor(callback, { timeout: WAIT_FOR_DEFAULT_BUDGET_MS });
 }
 
 function deferred<T>() {
@@ -43,7 +43,7 @@ function prepared(access = makeTestAgentAccess()) {
     parentActorId: 'test-parent',
     prompt: 'receiver fixture',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: RECEIVER_TASK_TIMEOUT_MS },
+    budget: { timeoutMs: SUBAGENT_TIMEOUT_MS },
   });
 }
 

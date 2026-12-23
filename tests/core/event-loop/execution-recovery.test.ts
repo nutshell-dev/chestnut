@@ -34,14 +34,13 @@ import {
   type ExecutionRecoveryRecord,
   type PendingExecutionResume,
 } from '../../../src/core/event-loop/execution-recovery.js';
-import { EXECUTION_RECOVERY_DIR } from '../../../src/core/event-loop/constants.js';
+import { EXECUTION_RECOVERY_DIR, EXECUTION_INACTIVITY_TIMEOUT_MS } from '../../../src/core/event-loop/constants.js';
 import { EVENTLOOP_AUDIT_EVENTS } from '../../../src/core/event-loop/audit-events.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { AuditLog } from '../../../src/foundation/audit/index.js';
 import type { LLMRecoverySchedule } from '../../../src/foundation/llm-orchestrator/index.js';
 
-const TIMEOUT_MS = 1000;
 const BASE_NOW = 1_700_000_000_000;
 const CONTRACT_ID = '1700000000000-abcd';
 
@@ -137,7 +136,7 @@ describe('execution-recovery controller', () => {
       deliverResume: async (request) => { resumeCalls.push(request); return nextOutcome; },
       findPendingResume,
       inspectLlmRecoverySchedule,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
     return { store, controller };
@@ -151,7 +150,7 @@ describe('execution-recovery controller', () => {
       deliverResume: async (request) => { resumeCalls.push(request); return nextOutcome; },
       findPendingResume,
       inspectLlmRecoverySchedule,
-      timeoutMs: TIMEOUT_MS,
+      timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       now: () => currentNow,
     });
   }
@@ -161,7 +160,7 @@ describe('execution-recovery controller', () => {
   function stalledSnapshot(overrides?: Partial<ExecutionActivitySnapshot>): ExecutionActivitySnapshot {
     return {
       activeContractId: CONTRACT_ID,
-      lastActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+      lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
       lastToolCallAt: 0,
       turnInFlight: false,
       retryInFlight: false,
@@ -201,9 +200,9 @@ describe('execution-recovery controller', () => {
       const existing: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 3,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(existing);
       await controller.observe(stalledSnapshot({ turnInFlight: true }));
@@ -216,9 +215,9 @@ describe('execution-recovery controller', () => {
       const existing: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 3,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(existing);
       await controller.observe(stalledSnapshot({ retryInFlight: true }));
@@ -231,9 +230,9 @@ describe('execution-recovery controller', () => {
       const existing: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 3,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(existing);
       await controller.observe(stalledSnapshot({ asyncTaskInFlight: true }));
@@ -254,9 +253,9 @@ describe('execution-recovery controller', () => {
       const existing: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - 10 * TIMEOUT_MS,
+        observedActivityAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         attempts: 2,
-        lastAttemptAt: BASE_NOW - 5 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 5 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(existing);
       const bytesBefore = fs.readFileSync(recordFilePath(CONTRACT_ID), 'utf8');
@@ -270,7 +269,7 @@ describe('execution-recovery controller', () => {
 
     it('未超时：不建 record、不 resume', async () => {
       const { controller } = makeController();
-      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - TIMEOUT_MS + 1 }));
+      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS + 1 }));
       expect(resumeCalls).toHaveLength(0);
       expect(fs.existsSync(recordFilePath(CONTRACT_ID))).toBe(false);
     });
@@ -334,7 +333,7 @@ describe('execution-recovery controller', () => {
     it('exec health check 也算行动（方案 B 显式覆盖）：tool_call 前进清零计数，后续到期从第 1 次重新开始', async () => {
       const { controller } = makeController();
       await controller.observe(stalledSnapshot());
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       await controller.observe(stalledSnapshot());
       expect(readRecordFile(CONTRACT_ID)?.attempts).toBe(2);
 
@@ -344,20 +343,20 @@ describe('execution-recovery controller', () => {
       expect(readRecordFile(CONTRACT_ID)?.attempts).toBe(0);
 
       // 再次停滞到期 → 从第 1 次重新开始
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       await controller.observe(stalledSnapshot({ lastActivityAt: toolCallAt, lastToolCallAt: toolCallAt }));
       expect(readRecordFile(CONTRACT_ID)?.attempts).toBe(1);
     });
 
     it('旧 record（无 observedToolCallAt、attempts=3）兼容：无 tool_call 时继续计数；tool_call 前进时清零（Phase 1989）', async () => {
       const { store } = makeController();
-      const lastActivityAt = BASE_NOW - TIMEOUT_MS - 1;
+      const lastActivityAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
         observedActivityAt: lastActivityAt,
         attempts: 3,
-        lastAttemptAt: BASE_NOW - TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS,
       });
       const controller = reopenController(makeStore());
       // 旧记录缺省视为 0：无 tool_call（lastToolCallAt=0 不前进）→ 到期继续计数 attempt=4
@@ -387,7 +386,7 @@ describe('execution-recovery controller', () => {
     it('每满一个新超时窗口才允许下一次 attempt', async () => {
       const { controller } = makeController();
       await controller.observe(stalledSnapshot());
-      currentNow += TIMEOUT_MS - 1;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       await controller.observe(stalledSnapshot());
       expect(resumeCalls).toHaveLength(1);
       currentNow += 1;
@@ -401,9 +400,9 @@ describe('execution-recovery controller', () => {
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 2,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       });
       const controller = reopenController(makeStore());
       await controller.observe(stalledSnapshot());
@@ -417,9 +416,9 @@ describe('execution-recovery controller', () => {
       const oldRecord: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: 'old-contract',
-        observedActivityAt: BASE_NOW - 10 * TIMEOUT_MS,
+        observedActivityAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         attempts: 1,
-        lastAttemptAt: BASE_NOW - 5 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 5 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(oldRecord);
       const oldBytesBefore = fs.readFileSync(recordFilePath('old-contract'), 'utf8');
@@ -459,7 +458,7 @@ describe('execution-recovery controller', () => {
       });
       const resumeAudit = audit.entries.find(e => e[0] === EVENTLOOP_AUDIT_EVENTS.EXECUTION_RECOVERY_RESUME);
       expect(resumeAudit).toBeDefined();
-      expect(resumeAudit!.some(col => String(col) === `interval_ms=${TIMEOUT_MS}`)).toBe(true);
+      expect(resumeAudit!.some(col => String(col) === `interval_ms=${EXECUTION_INACTIVITY_TIMEOUT_MS}`)).toBe(true);
       expect(resumeAudit!.some(col => String(col) === `delivery_id=${resumeCalls[0].delivery.id}`)).toBe(true);
       expect(resumeAudit!.some(col => String(col) === 'delivery_state=pending')).toBe(true);
       const confirmedAudit = audit.entries.find(e =>
@@ -481,7 +480,7 @@ describe('execution-recovery controller', () => {
         await controller.observe(stalledSnapshot());
         expect(resumeCalls).toHaveLength(i);
         expect(readRecordFile(CONTRACT_ID)?.attempts).toBe(i);
-        currentNow += TIMEOUT_MS;
+        currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       }
       // 每次确认各有不同的冻结 id（同 attempt 序号递增），不复用上一义务身份
       const ids = resumeCalls.map(r => r.delivery.id);
@@ -492,13 +491,13 @@ describe('execution-recovery controller', () => {
 
     it('旧 attempts=3 schema1 record（升级后重建 controller）：到期前无动作，到期后 attempt=4 继续提醒', async () => {
       const { store } = makeController();
-      const lastActivityAt = BASE_NOW - TIMEOUT_MS - 1;
+      const lastActivityAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
         observedActivityAt: lastActivityAt,
         attempts: 3,
-        lastAttemptAt: BASE_NOW - TIMEOUT_MS / 2,
+        lastAttemptAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS / 2,
       });
       const controller = reopenController(makeStore());
       // 窗口未到期：不动作（不删 record、不重置）
@@ -506,7 +505,7 @@ describe('execution-recovery controller', () => {
       expect(resumeCalls).toHaveLength(0);
       expect(readRecordFile(CONTRACT_ID)?.attempts).toBe(3);
       // 到期：attempt+1，observedActivityAt 保持（不伪造新 epoch）
-      currentNow += TIMEOUT_MS / 2;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS / 2;
       await controller.observe(stalledSnapshot({ lastActivityAt }));
       expect(resumeCalls).toHaveLength(1);
       expect(resumeCalls[0].delivery.attempt).toBe(4);
@@ -518,13 +517,13 @@ describe('execution-recovery controller', () => {
 
     it('旧 attempts=7（高于旧阈值）record：到期后 attempt=8 继续提醒', async () => {
       const { store } = makeController();
-      const lastActivityAt = BASE_NOW - TIMEOUT_MS - 1;
+      const lastActivityAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
         observedActivityAt: lastActivityAt,
         attempts: 7,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       });
       const controller = reopenController(makeStore());
       await controller.observe(stalledSnapshot({ lastActivityAt }));
@@ -572,7 +571,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       // 第一次：pending 义务落盘（attempt1），FATAL 审计携带 stage，不抛给智能体
@@ -598,7 +597,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await controller2.observe(stalledSnapshot());
@@ -613,7 +612,7 @@ describe('execution-recovery controller', () => {
       // 当次 observe 不立即登记下一提醒；confirmedAt 之前不产生 attempt2
       await controller2.observe(stalledSnapshot());
       expect(resumeCalls).toHaveLength(2);
-      currentNow += TIMEOUT_MS - 1;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       await controller2.observe(stalledSnapshot());
       expect(resumeCalls).toHaveLength(2);
       // confirmedAt + timeout：下一逻辑提醒 attempt2（新身份）
@@ -641,7 +640,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await expect(controller.observe(stalledSnapshot())).rejects.toThrow('kaboom');
@@ -690,11 +689,11 @@ describe('execution-recovery controller', () => {
 
     it('既有 confirmed 义务 + pending 未消费：审计 record_delivery_id 携带当前 obligation id（证明抑制的是同一条上一条，Phase 1989 Step D）', async () => {
       const { store, controller } = makeController();
-      const scheduledAt = BASE_NOW - 2 * TIMEOUT_MS;
+      const scheduledAt = BASE_NOW - 2 * EXECUTION_INACTIVITY_TIMEOUT_MS;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 1,
         lastAttemptAt: scheduledAt,
         delivery: {
@@ -718,7 +717,7 @@ describe('execution-recovery controller', () => {
 
       // 上一条进入 done（查询变 absent）→ 下一到期窗口允许新 attempt
       nextPendingResume = { kind: 'absent' };
-      currentNow += TIMEOUT_MS;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS;
       await controller.observe(stalledSnapshot());
       expect(resumeCalls).toHaveLength(1);
       expect(resumeCalls[0].delivery.attempt).toBe(2);
@@ -730,9 +729,9 @@ describe('execution-recovery controller', () => {
       const existing: ExecutionRecoveryRecord = {
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 2,
-        lastAttemptAt: BASE_NOW - 10 * TIMEOUT_MS,
+        lastAttemptAt: BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
       };
       store.save(existing);
       const bytesBefore = fs.readFileSync(recordFilePath(CONTRACT_ID), 'utf8');
@@ -771,13 +770,13 @@ describe('execution-recovery controller', () => {
       const { controller } = makeController();
       await controller.observe(stalledSnapshot({ turnInFlight: true }));
       await controller.observe(stalledSnapshot({ activeContractId: undefined }));
-      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - TIMEOUT_MS + 1 }));
+      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS + 1 }));
       expect(pendingResumeCalls).toHaveLength(0);
       // 登记一次并确认后，confirmedAt 冷却内不再查询
       await controller.observe(stalledSnapshot());
       expect(pendingResumeCalls).toEqual([CONTRACT_ID]);
       expect(readRecordFile(CONTRACT_ID)?.delivery?.kind).toBe('confirmed');
-      currentNow += TIMEOUT_MS - 1;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       await controller.observe(stalledSnapshot());
       expect(pendingResumeCalls).toHaveLength(1);
       expect(resumeCalls).toHaveLength(1);
@@ -798,7 +797,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await controller.observe(stalledSnapshot());
@@ -814,7 +813,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume: async () => { throw new Error('must not query for persisted pending obligation'); },
         inspectLlmRecoverySchedule: async () => { throw new Error('must not inspect for persisted pending obligation'); },
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await controller2.observe(stalledSnapshot());
@@ -913,11 +912,11 @@ describe('execution-recovery controller', () => {
 
     it('未来 at + 既有 confirmed record：record 原字节/次数/确认时间不变，不执行 pending 查询', async () => {
       const { store, controller } = makeController();
-      const scheduledAt = BASE_NOW - 10 * TIMEOUT_MS;
+      const scheduledAt = BASE_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - TIMEOUT_MS - 1,
+        observedActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1,
         attempts: 1,
         lastAttemptAt: scheduledAt,
         delivery: {
@@ -945,14 +944,14 @@ describe('execution-recovery controller', () => {
       await controller.observe(stalledSnapshot({ retryInFlight: true }));
       await controller.observe(stalledSnapshot({ asyncTaskInFlight: true }));
       await controller.observe(stalledSnapshot({ activeContractId: undefined }));
-      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - TIMEOUT_MS + 1 }));
+      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS + 1 }));
       expect(scheduleInspectCalls).toBe(0);
       // 登记一次并确认后，confirmedAt 冷却内不做安排检查
       nextSchedule = undefined;
       await controller.observe(stalledSnapshot());
       expect(scheduleInspectCalls).toBe(1);
       expect(readRecordFile(CONTRACT_ID)?.delivery?.kind).toBe('confirmed');
-      currentNow += TIMEOUT_MS - 1;
+      currentNow += EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       await controller.observe(stalledSnapshot());
       expect(scheduleInspectCalls).toBe(1);
       expect(resumeCalls).toHaveLength(1);
@@ -960,11 +959,11 @@ describe('execution-recovery controller', () => {
 
     it('tool_call 推进 reset 写保持：旧 pending 转 superseded 后新 epoch 到期仍被未来 at 抑制（Phase 1989：reset 唯一触发 = 行动信号）', async () => {
       const { store, controller } = makeController();
-      const oldScheduledAt = BASE_NOW - 20 * TIMEOUT_MS;
+      const oldScheduledAt = BASE_NOW - 20 * EXECUTION_INACTIVITY_TIMEOUT_MS;
       store.save({
         schema_version: 1,
         contractId: CONTRACT_ID,
-        observedActivityAt: BASE_NOW - 20 * TIMEOUT_MS,
+        observedActivityAt: BASE_NOW - 20 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         attempts: 1,
         lastAttemptAt: oldScheduledAt,
         delivery: {
@@ -976,7 +975,7 @@ describe('execution-recovery controller', () => {
         },
       });
       // tool_call 前进（> observedToolCallAt 缺省 0）但新 activity 本身仍超时
-      const progressedAt = BASE_NOW - TIMEOUT_MS - 1;
+      const progressedAt = BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1;
       nextSchedule = futureAt();
       await controller.observe(stalledSnapshot({ lastActivityAt: progressedAt, lastToolCallAt: progressedAt }));
       // reset 必要写保持：attempts 归零、旧义务转 superseded（不吞既有证据）
@@ -1007,7 +1006,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule,
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await controller.observe(stalledSnapshot());
@@ -1023,7 +1022,7 @@ describe('execution-recovery controller', () => {
         },
         findPendingResume,
         inspectLlmRecoverySchedule: async () => { throw new Error('must not inspect for persisted pending obligation'); },
-        timeoutMs: TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
         now: () => currentNow,
       });
       await controller2.observe(stalledSnapshot());
@@ -1042,7 +1041,7 @@ describe('execution-recovery controller', () => {
       // 推进到 deadline（resumeAt === now 已到期）：同一观察路径登记并交付
       currentNow = BASE_NOW + 60_000;
       nextSchedule = { kind: 'at', revision: 7, resumeAt: FUTURE_RESUME_AT };
-      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - TIMEOUT_MS - 1 }));
+      await controller.observe(stalledSnapshot({ lastActivityAt: BASE_NOW - EXECUTION_INACTIVITY_TIMEOUT_MS - 1 }));
       expect(scheduleInspectCalls).toBe(2);
       expect(pendingResumeCalls).toEqual([CONTRACT_ID]);
       expect(resumeCalls).toHaveLength(1);

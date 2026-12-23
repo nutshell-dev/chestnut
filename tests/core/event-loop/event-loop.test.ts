@@ -19,6 +19,7 @@ import {
   EXECUTION_RECOVERY_DELIVERY_META_KEY,
   INTERRUPT_RECOVERY_DELAY_MS,
   UNKNOWN_ERROR_RECOVERY_DELAY_MS,
+  EXECUTION_INACTIVITY_TIMEOUT_MS,
 } from '../../../src/core/event-loop/constants.js';
 import { createNoFsyncFileSystem } from '../../utils/no-fsync-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/types.js';
@@ -1506,7 +1507,6 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
   const fsFactory = (dir: string) => createNoFsyncFileSystem(dir);
 
   const CONTRACT_ID = '1700000000000-stall';
-  const RECOVERY_TIMEOUT_MS = 1000;
 
   beforeEach(() => {
     // eslint-disable-next-line chestnut-custom/no-bare-tempdir-in-tests
@@ -1560,7 +1560,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       clawId: 'test-claw',
       audit,
       inbox: { clawRoot: agentDir, fallbackTimeoutMs: 50 },
-      executionRecovery: { ...recovery, timeoutMs: RECOVERY_TIMEOUT_MS },
+      executionRecovery: { ...recovery, timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS },
     });
   }
 
@@ -1586,7 +1586,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const loop = makeRecoveryEventLoop(makeIdleRuntime(), audit, {
       probeActivity: async () => ({
         activeContractId: CONTRACT_ID,
-        lastActivityAt: Date.now() - 10 * RECOVERY_TIMEOUT_MS,
+        lastActivityAt: Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: null,
       }),
     });
@@ -1614,7 +1614,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const loop = makeRecoveryEventLoop(makeIdleRuntime(), audit, {
       probeActivity: async () => ({
         activeContractId: CONTRACT_ID,
-        lastActivityAt: Date.now() - 10 * RECOVERY_TIMEOUT_MS,
+        lastActivityAt: Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: null,
       }),
       isAsyncTaskInFlight: async () => true,
@@ -1649,7 +1649,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     // 避免每次 probe 人为推进活动。
     const FIXED_NOW = 1_700_000_000_000;
     vi.spyOn(Date, 'now').mockReturnValue(FIXED_NOW);
-    const lastActivityAt = FIXED_NOW - 10 * RECOVERY_TIMEOUT_MS;
+    const lastActivityAt = FIXED_NOW - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
 
     const motionDir = path.join(baseDir, 'motion');
     const workerDir = path.join(baseDir, 'claws', 'worker-1');
@@ -1671,7 +1671,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       clawId,
       audit,
       inbox: { clawRoot: dir, fallbackTimeoutMs: 50 },
-      executionRecovery: { probeActivity, timeoutMs: RECOVERY_TIMEOUT_MS },
+      executionRecovery: { probeActivity, timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS },
     });
     const readPending = (pendingDir: string): InboxMessage[] =>
       (require('fs').readdirSync(pendingDir) as string[]).map((f: string) =>
@@ -1731,7 +1731,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const factory = (dir: string): FileSystem =>
       dir === agentDir ? sharedAgentFs : createNoFsyncFileSystem(dir);
     const runtime = makeIdleRuntime();
-    const fixedActivity = Date.now() - 10 * RECOVERY_TIMEOUT_MS;
+    const fixedActivity = Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS;
     const makeLoop = () => new EventLoop({
       recoveryDelays: TEST_EVENT_LOOP_RECOVERY_DELAYS,
       runtime,
@@ -1742,7 +1742,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       inbox: { clawRoot: agentDir, fallbackTimeoutMs: 50 },
       executionRecovery: {
         probeActivity: async () => ({ activeContractId: CONTRACT_ID, lastActivityAt: fixedActivity, lastToolCallAt: null }),
-        timeoutMs: RECOVERY_TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       },
     });
 
@@ -1785,7 +1785,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
     const loop = makeRecoveryEventLoop(runtime, audit, {
       probeActivity: async () => ({
         activeContractId: CONTRACT_ID,
-        lastActivityAt: Date.now() - 10 * RECOVERY_TIMEOUT_MS,
+        lastActivityAt: Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: null,
       }),
     });
@@ -1816,7 +1816,7 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       to: '',
       priority: 'high',
       content: 'old reminder body',
-      timestamp: new Date(Date.now() - 100 * RECOVERY_TIMEOUT_MS).toISOString(),
+      timestamp: new Date(Date.now() - 100 * EXECUTION_INACTIVITY_TIMEOUT_MS).toISOString(),
       metadata: { contract_id: CONTRACT_ID },
     }, audit);
     const loop = new EventLoop({
@@ -1830,10 +1830,10 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       executionRecovery: {
         probeActivity: async () => ({
           activeContractId: CONTRACT_ID,
-          lastActivityAt: Date.now() - 10 * RECOVERY_TIMEOUT_MS,
+          lastActivityAt: Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: null,
         }),
-        timeoutMs: RECOVERY_TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       },
     });
 
@@ -1877,10 +1877,10 @@ describe('EventLoop execution recovery (phase 1396 Step E)', () => {
       executionRecovery: {
         probeActivity: async () => ({
           activeContractId: CONTRACT_ID,
-          lastActivityAt: Date.now() - 10 * RECOVERY_TIMEOUT_MS,
+          lastActivityAt: Date.now() - 10 * EXECUTION_INACTIVITY_TIMEOUT_MS,
         lastToolCallAt: null,
         }),
-        timeoutMs: RECOVERY_TIMEOUT_MS,
+        timeoutMs: EXECUTION_INACTIVITY_TIMEOUT_MS,
       },
     });
 
