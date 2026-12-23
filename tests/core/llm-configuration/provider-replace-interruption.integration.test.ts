@@ -10,12 +10,11 @@ import {
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { CONFIG_LOCK_STALE_MS } from '../../../src/foundation/config-store/store.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
+import { TEST_CLI_PROCESS_TIMEOUT_MS, WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 
 const FIXTURE_SRC = path.resolve(process.cwd(), 'tests/fixtures/provider-replace-interruption.ts');
 const supported = process.platform === 'darwin' || process.platform === 'linux';
-const READY_TIMEOUT_MS = 10_000; // 仅限制 ready 文件握手；提交位置由 fixture 钩子确定。
-const FIXTURE_BUILD_TIMEOUT_MS = 60_000; // 仅限制 beforeAll 的 esbuild 编译。
 const deps = { fsFactory: (baseDir: string) => new NodeFileSystem({ baseDir }) };
 
 type Mode = 'before-commit' | 'after-commit';
@@ -78,7 +77,7 @@ beforeAll(async () => {
     '--target=node20',
     `--outfile=${fixtureBundle}`,
   ], { stdio: 'pipe' });
-}, FIXTURE_BUILD_TIMEOUT_MS);
+}, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 
 beforeEach(async () => {
   projectDir = await createTrackedTempDir('provider-replace-interruption-');
@@ -139,7 +138,7 @@ function startFixture(mode: Mode): ChildHandle {
 
 async function waitForReady(handle: ChildHandle, mode: Mode): Promise<ReadyFact> {
   const readyPath = path.join(projectDir, `barrier-${mode}`, 'ready.json');
-  const deadline = Date.now() + READY_TIMEOUT_MS;
+  const deadline = Date.now() + TEST_CLI_PROCESS_TIMEOUT_MS;
   for (;;) {
     if (fs.existsSync(readyPath)) {
       return JSON.parse(fs.readFileSync(readyPath, 'utf8')) as ReadyFact;

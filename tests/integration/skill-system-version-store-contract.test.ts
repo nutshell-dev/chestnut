@@ -14,8 +14,8 @@ import {
 import { createVersionStoreWorld, type VersionStoreWorld } from '../core/evolution-system/doubles/version-store-world.js';
 import { makeAudit } from '../helpers/audit.js';
 import { createTrackedTempDir } from '../utils/temp.js';
+import { VERSION_SUITE_RUNNER_TIMEOUT_MS } from '../foundation/version-store/suite/helpers/time-budgets.js';
 
-const TIMEOUT_MS = 30_000;
 interface Subject {
   root: string;
   access: VersionStoreAccess;
@@ -84,7 +84,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
     expect(first.kind).toBe('ready');
     await s.openStore(undefined, 'existing');
     expect(await inspect()).toEqual(first);
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('runs begin/save/root publish and exposes the published content and attribution', async () => {
     const s = await make();
@@ -101,7 +101,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
     const destination = path.join(s.root, 'export');
     await store.exportVersion(published.result.version, 'content', destination);
     expect(await fs.readFile(path.join(destination, 'SKILL.md'), 'utf8')).toBe('# alpha\n');
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('returns the base for a no-change save and root publish without adding history', async () => {
     const s = await make();
@@ -112,7 +112,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
       workspaceId: workspace.id, operationId: 'no-change-save', message: 'no change',
     })).resolves.toBe(base);
     await expect(store.history('content')).resolves.toEqual([]);
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('returns a conflict with the current head and retained candidate', async () => {
     const s = await make();
@@ -126,7 +126,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
     await expect(store.publishRoot(publishInput('second', second.candidate, base))).resolves.toEqual({
       kind: 'conflict', current: won.version, retainedCandidate: second.candidate,
     });
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('replays root publish exactly and rejects metadata drift or cross-kind operation reuse', async () => {
     const s = await make();
@@ -142,7 +142,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
       ...published.input, operationId: 'idempotent-begin',
     }).catch((error: unknown) => error));
     expect(crossKind.kind).toBe('invalid_argument');
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('reports workspace, save, root publish and unknown operation facts', async () => {
     const s = await make();
@@ -163,7 +163,7 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
     await expect(store.inspectOperation('never-seen')).resolves.toEqual({
       kind: 'unknown', operationId: 'never-seen',
     });
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 
   it('exposes an applied commit when the publish receipt fails, then replays without another version', async () => {
     const s = await make();
@@ -207,5 +207,5 @@ describe.each(subjects)('VersionStore contract used by EvolutionSystem: $name', 
       kind: 'published', version: error.context.commit.version,
     });
     await expect(observer.history('content')).resolves.toEqual(history);
-  }, TIMEOUT_MS);
+  }, VERSION_SUITE_RUNNER_TIMEOUT_MS);
 });

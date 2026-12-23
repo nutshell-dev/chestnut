@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { withYamlConfigLockAsync } from '../../../../src/foundation/config-store/index.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../../src/foundation/process-exec/constants.js';
 import { NodeFileSystem } from '../../../../src/foundation/fs/node-fs.js';
 
 interface Scenario {
@@ -11,7 +12,6 @@ interface Scenario {
 }
 
 // Only a hang bound; readiness and release are file barriers, not timing races.
-const HANG_LIMIT_MS = 30_000;
 const BARRIER_POLL_MS = 5;
 
 const scenarioPath = process.argv[2];
@@ -21,7 +21,7 @@ const readyPath = path.join(scenario.barrierDir, 'ready.json');
 const releasePath = path.join(scenario.barrierDir, 'release');
 
 async function waitForRelease(barrierPath = releasePath): Promise<void> {
-  const deadline = Date.now() + HANG_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   while (!fs.existsSync(barrierPath)) {
     if (Date.now() >= deadline) throw new Error(`release barrier timeout: ${barrierPath}`);
     await new Promise<void>(resolve => setTimeout(resolve, BARRIER_POLL_MS));
@@ -45,7 +45,7 @@ try {
     if (scenario.mode === 'exit-with-lock') process.exit(0);
     await waitForRelease();
     fs.writeFileSync(path.join(scenario.barrierDir, 'completed'), 'completed');
-  }, { acquireTimeoutMs: HANG_LIMIT_MS, staleMs: 0, pollMs: BARRIER_POLL_MS });
+  }, { acquireTimeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS, staleMs: 0, pollMs: BARRIER_POLL_MS });
   process.stdout.write('LOCK_HOLDER|ok\n');
 } catch (error) {
   console.error(error);

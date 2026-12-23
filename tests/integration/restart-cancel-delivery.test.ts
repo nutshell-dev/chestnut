@@ -21,14 +21,13 @@ import { cleanupTempDir, createScopedTempDirSync, getTrackedDirs } from '../util
 import { DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS, runChildProcess } from '../utils/child-process.js';
 import { withStopOwner } from './fixtures/stop-owner.js';
 import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../src/foundation/process-exec/constants.js';
 
 const OWNER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const REQUESTER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-requester.ts');
 const CONSUMER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-consumer.ts');
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
-const WORKER_TIMEOUT_MS = 30_000; // Covers worker startup and in-process assertion flushes.
-const F_TEST_TIMEOUT_MS = 60_000; // Two/three workers plus owner release and delivery.
 
 interface ChildHandle {
   readonly child: ChildProcess;
@@ -61,7 +60,7 @@ async function runConfirmedCliStatus(
     const res = await runChildProcess(process.execPath, [CLI_ENTRY, ...args], {
       env,
       cwd,
-      timeoutMs: WORKER_TIMEOUT_MS,
+      timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
     });
     latest = res;
     // Consumer B persists a brief `unknown` (`stop_request_inflight`) observation
@@ -217,7 +216,7 @@ function spawnWorker(
 }
 
 async function expectExit(handle: ChildHandle, expected: number): Promise<void> {
-  const result = await bounded(handle.exit, WORKER_TIMEOUT_MS, 'worker did not exit');
+  const result = await bounded(handle.exit, PROCESS_EXEC_DEFAULT_TIMEOUT_MS, 'worker did not exit');
   expect(result, `${handle.stdout()}\n${handle.stderr()}`).toEqual({ code: expected, signal: null });
 }
 
@@ -376,7 +375,7 @@ describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition'
       expect(requests.filter(isPublishedJson)).toEqual([`${requestId}.json`]);
     });
     });
-  }, F_TEST_TIMEOUT_MS);
+  }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 
   it('P11: an owner that exits without an outcome leaves B unconfirmed with no re-execution or fake completion', async () => {
     await withCaseScope(async scope => {
@@ -411,5 +410,5 @@ describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition'
       await verifyDeadOwnerDelivery(scope, f, taskId, resultDir, access);
     });
     });
-  }, F_TEST_TIMEOUT_MS);
+  }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 });

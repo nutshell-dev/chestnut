@@ -13,6 +13,7 @@ import {
 } from '../helpers/config-repair-session.js';
 import { withCleanupPreservingError } from '../utils/child-process.js';
 import { WAIT_FOR_DEFAULT_POLL_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { DAEMON_SHUTDOWN_DEADLINE_MS } from '../../src/daemon/constants.js';
 import {
   getActiveDir,
   makeDaemonDir,
@@ -29,7 +30,6 @@ import {
 
 const PROPAGATION_TEST_TIMEOUT_MS = 90_000;
 const APPLICATION_WAIT_TIMEOUT_MS = 20_000;
-const CLEANUP_STOP_TIMEOUT_MS = 30_000;
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
 
 function storeDeps(root: string) {
@@ -120,7 +120,7 @@ async function repair(
 async function stopOwnedMotion(workspace: ConfigRepairWorkspace): Promise<void> {
   // Work cancellation and cleanup cancellation are independent: a cancelled
   // caller must not prevent the owned daemon from being stopped.
-  const cleanupSignal = AbortSignal.timeout(CLEANUP_STOP_TIMEOUT_MS);
+  const cleanupSignal = AbortSignal.timeout(DAEMON_SHUTDOWN_DEADLINE_MS);
   const stopped = await runConfigRepairCli(workspace, ['motion', 'stop'], cleanupSignal);
   expect(stopped.status, `${stopped.stdout}\n${stopped.stderr}`).toBe(0);
 }

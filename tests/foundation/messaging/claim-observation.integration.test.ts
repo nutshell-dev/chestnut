@@ -9,9 +9,9 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { decodeProcessRef, inspectProcessRef, type ProcessRef } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
-const CLAIM_OBSERVATION_RUNNER_TIMEOUT_MS = 60_000;
 
 type Kind = 'inbox' | 'outbox';
 type ReadyFile = {
@@ -28,7 +28,6 @@ type Holder = {
 
 const START_TIME = 'Mon Jan 01 00:00:00 2020';
 const START_HEX = Buffer.from(START_TIME).toString('hex');
-const WAIT_LIMIT_MS = 30_000;
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 const noopAudit = { write: () => { /* silent: integration does not require audit */ } };
 const HOLDER_SCRIPT = String.raw`
@@ -145,7 +144,7 @@ function holderDetail(holder: Holder): string {
 }
 
 async function waitForReady(holder: Holder): Promise<ReadyFile> {
-  const deadline = Date.now() + WAIT_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   for (;;) {
     if (fs.existsSync(holder.readyPath)) {
       return JSON.parse(fs.readFileSync(holder.readyPath, 'utf8')) as ReadyFile;
@@ -321,9 +320,9 @@ async function exerciseRealHolder(kind: Kind): Promise<void> {
 describe.skipIf(!supported)('Messaging legacy claim real process observations', () => {
   it('retains a live inbox holder, reclaims both legacy formats after close, and preserves content/evidence', async () => {
     await exerciseRealHolder('inbox');
-  }, CLAIM_OBSERVATION_RUNNER_TIMEOUT_MS);
+  }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 
   it('retains a live outbox holder, reclaims both legacy formats after close, and preserves content/evidence', async () => {
     await exerciseRealHolder('outbox');
-  }, CLAIM_OBSERVATION_RUNNER_TIMEOUT_MS);
+  }, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 });

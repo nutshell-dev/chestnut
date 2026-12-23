@@ -13,13 +13,12 @@ import {
 } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 
 const FIXTURE_SRC = path.resolve(
   process.cwd(), 'tests/foundation/config-store/fixtures/lock-holder.ts',
 );
 const supported = process.platform === 'darwin' || process.platform === 'linux';
-const WAIT_LIMIT_MS = 30_000; // 子进程 ready barrier 与退出后夺锁共用的真实等待上限。
-const FIXTURE_BUILD_RUNNER_TIMEOUT_MS = 60_000; // 仅限制 Vitest beforeAll 的 fixture 编译，不是锁业务预算。
 // Self capture and holder inspection each have their own bounded OS query.
 // 配合 WAIT_FOR_DEFAULT_POLL_MS = 10 至少容纳多轮真实 inspectProcessRef 存活查询，
 // 确认 alive 证据落盘并触发 lock_timeout，无需硬等 5 秒。
@@ -64,7 +63,7 @@ beforeAll(async () => {
     '--target=node20',
     `--outfile=${fixtureBundle}`,
   ], { stdio: 'pipe' });
-}, FIXTURE_BUILD_RUNNER_TIMEOUT_MS);
+}, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 
 beforeEach(async () => {
   tempDir = await createTrackedTempDir('config-lock-process-');
@@ -121,7 +120,7 @@ function childDetail(handle: ChildHandle): string {
 async function waitForReady(handle: ChildHandle): Promise<{ pid: number; lockRaw: string }> {
   const readyPath = path.join(tempDir, 'barrier-hold', 'ready.json');
   const alternatePath = path.join(tempDir, 'barrier-exit-with-lock', 'ready.json');
-  const deadline = Date.now() + WAIT_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   for (;;) {
     const candidate = fs.existsSync(readyPath) ? readyPath : alternatePath;
     if (fs.existsSync(candidate)) {
@@ -137,7 +136,7 @@ async function waitForReady(handle: ChildHandle): Promise<{ pid: number; lockRaw
 
 async function waitForReadyStaged(handle: ChildHandle): Promise<void> {
   const staged = path.join(tempDir, 'barrier-hold', 'ready-staged');
-  const deadline = Date.now() + WAIT_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   while (!fs.existsSync(staged)) {
     if (handle.result.code !== null || handle.result.signal !== null) {
       throw new Error(`holder exited before staged readiness\n${childDetail(handle)}`);
@@ -350,7 +349,7 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
       expect(newToken).not.toBe(oldPayload.token);
       expect(newAttemptId).not.toBe(oldPayload.observationAttemptId);
     }, {
-      acquireTimeoutMs: WAIT_LIMIT_MS,
+      acquireTimeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
       staleMs: 0,
       pollMs: WAIT_FOR_DEFAULT_POLL_MS,
     });

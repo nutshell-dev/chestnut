@@ -12,9 +12,9 @@ import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import { decodeProcessRef, inspectProcessRef, type ProcessRefCapture } from '../../../src/foundation/process-exec/index.js';
 import { cleanupTempDir, createTrackedTempDir } from '../../utils/temp.js';
 import { WAIT_FOR_DEFAULT_POLL_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
-const CLAIM_REFERENCE_SETUP_RUNNER_TIMEOUT_MS = 60_000;
 
 const CHANNELS = ['inbox', 'outbox'] as const;
 type Channel = typeof CHANNELS[number];
@@ -41,7 +41,6 @@ type ChildHandle = {
 const ORIGINAL_NAME = 'phase2096-消息-🌰.md';
 const MESSAGE_ID = 'phase2096-real-claim';
 const MESSAGE_BODY = 'first line\n中文与 🌰\n\nlast line with trailing newline\n';
-const WAIT_LIMIT_MS = 30_000;
 const noopAudit = { write: () => { /* audit is outside this process integration */ } };
 
 let bundleDir: string;
@@ -229,7 +228,7 @@ function startHolder(channel: Channel, messageRaw: string): ChildHandle {
 
 async function waitForReady(holder: ChildHandle): Promise<ReadyFile> {
   const readyPath = path.join(holder.barrierDir, 'ready.json');
-  const deadline = Date.now() + WAIT_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   for (;;) {
     if (fs.existsSync(readyPath)) {
       return JSON.parse(fs.readFileSync(readyPath, 'utf8')) as ReadyFile;
@@ -297,7 +296,7 @@ beforeAll(async () => {
     '--target=node20',
     `--outfile=${fixtureBundle}`,
   ], { stdio: 'pipe' });
-}, CLAIM_REFERENCE_SETUP_RUNNER_TIMEOUT_MS);
+}, PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2);
 
 beforeEach(async () => {
   tempDir = await createTrackedTempDir('messaging-claim-reference-process-');

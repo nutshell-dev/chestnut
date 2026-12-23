@@ -8,6 +8,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { importCommand } from '../../../src/cli/commands/claw-import.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 import type { ClawCommandDeps } from '../../../src/cli/commands/claw-command-deps.js';
 import { NodeFileSystem } from '../../../src/foundation/fs/node-fs.js';
 import type { FileSystem } from '../../../src/foundation/fs/index.js';
@@ -28,7 +29,6 @@ const scenario = JSON.parse(fs.readFileSync(scenarioPath, 'utf8')) as Scenario;
 process.env.CHESTNUT_ROOT = scenario.rootDir;
 
 // These waits are only hang bounds; ready/release files determine all ordering.
-const HANG_LIMIT_MS = 30_000;
 const BARRIER_POLL_MS = 5;
 const waitCell = new Int32Array(new SharedArrayBuffer(4));
 const readyPath = path.join(scenario.barrierDir, 'ready.json');
@@ -42,7 +42,7 @@ function publishReady(): void {
 }
 
 function waitForReleaseAndExit(): void {
-  const deadline = Date.now() + HANG_LIMIT_MS;
+  const deadline = Date.now() + PROCESS_EXEC_DEFAULT_TIMEOUT_MS;
   while (!fs.existsSync(releasePath)) {
     if (Date.now() >= deadline) throw new Error(`release barrier timeout: ${releasePath}`);
     Atomics.wait(waitCell, 0, 0, BARRIER_POLL_MS);

@@ -7,12 +7,10 @@ const fsFactory = (dir: string) => new NodeFileSystem({ baseDir: dir });
 import { ProcessManager } from '../../src/foundation/process-manager/index.js';
 import { PROCESS_GENERATION_ENV } from '../../src/foundation/process-manager/generation.js';
 import { EXPECTED_LLM_IDENTITY_ENV } from '../../src/daemon/index.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 import { once } from 'events';
 import { EventEmitter } from 'events';
 
-/** Independent bounded waits for mocked process registration and audit observation. */
-const PROCESS_HANDLER_WAIT_BUDGET_MS = 10_000;
-const AUDIT_CALL_WAIT_BUDGET_MS = 15_000;
 
 // ============================================================================
 // Hoisted mock state（供 vi.mock factory 引用，必须 hoisted）
@@ -281,7 +279,7 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-async function waitForProcessOn(event: string, timeoutMs = PROCESS_HANDLER_WAIT_BUDGET_MS): Promise<Function> {
+async function waitForProcessOn(event: string, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS * 2): Promise<Function> {
   const existing = mockState.processHandlers[event]?.[0];
   if (existing) return existing;
   return new Promise<Function>((resolve, reject) => {
@@ -300,7 +298,7 @@ async function waitForProcessOn(event: string, timeoutMs = PROCESS_HANDLER_WAIT_
   });
 }
 
-async function waitForAuditCall(eventName: string, timeoutMs = AUDIT_CALL_WAIT_BUDGET_MS): Promise<readonly unknown[]> {
+async function waitForAuditCall(eventName: string, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS * 3): Promise<readonly unknown[]> {
   const existing = mockState.mockAuditWrite.mock.calls.find((c: unknown[]) => c[0] === eventName);
   if (existing) return existing;
   return new Promise<readonly unknown[]>((resolve, reject) => {

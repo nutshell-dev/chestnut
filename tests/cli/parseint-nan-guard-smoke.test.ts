@@ -15,10 +15,10 @@ import {
   type ChildProcessResult,
 } from '../utils/child-process.js';
 import { withBuiltCliCase } from './fixtures/built-cli-case.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../src/foundation/process-exec/constants.js';
 
 /** Vitest protection budget only; the tested I/O has its own owner. */
 const PARSEINT_SMOKE_RUNNER_TIMEOUT_MS = 120_000;
-const AUDIT_QUERY_MS = 30_000;
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 
 // phase 1311 α-1: precondition fail-fast (mirror feedback_flaky_test_zero_tolerance / sister B.r1257 closed by phase 1257)
@@ -92,8 +92,8 @@ describe('CLI smoke - parseInt NaN guard Layer B canary', () => {
   it('audit query --limit 10 → exit 0, no NaN error (Layer B integration canary)',
     context => withBuiltCliCase(context, {
       prefix: 'phase915-smoke-',
-      workMs: AUDIT_QUERY_MS,
-      commandMs: AUDIT_QUERY_MS,
+      workMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
+      commandMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
     }, async (root, run) => {
       prepareRoot(root);
       const args = ['audit', 'query', '-c', 'test-claw', '--limit', '10'];

@@ -17,15 +17,13 @@ import { makeContractYaml } from '../../helpers/contract-yaml.js';
 import { readLifecycleIntentsForContract } from '../../../src/core/contract/lifecycle-intent.js';
 import { archiveAndEmit } from '../../../src/core/contract/verification-lifecycle.js';
 import { createManagerVerificationContext } from '../../helpers/contract-subtask.js';
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
 import type { ArchiveState } from '../../../src/core/contract/types.js';
 import type { TerminalTransitionOutcome } from '../../../src/core/contract/lifecycle.js';
 
 // Poll cadence for the filesystem barrier: short enough to keep race tests
 // fast, long enough to avoid busy-looping the shared tmpdir under CI load.
 const BARRIER_POLL_INTERVAL_MS = 5;
-// Peer-wait ceiling: barrier partners are released on the same tick, so any
-// wait beyond this means a hung racer, not slow I/O.
-const BARRIER_PEER_TIMEOUT_MS = 5_000;
 
 async function makeBarrier(baseDir: string, name: string) {
   const readyA = path.join(baseDir, `.barrier-${name}-a-ready`);
@@ -36,7 +34,7 @@ async function makeBarrier(baseDir: string, name: string) {
       const readyFile = role === 'a' ? readyA : readyB;
       const peerReady = role === 'a' ? readyB : readyA;
       await fs.writeFile(readyFile, role, 'utf-8');
-      const deadline = Date.now() + BARRIER_PEER_TIMEOUT_MS;
+      const deadline = Date.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
       while (!(await fileExists(peerReady))) {
         if (Date.now() > deadline) throw new Error('barrier peer timeout');
         await new Promise(r => setTimeout(r, BARRIER_POLL_INTERVAL_MS));
