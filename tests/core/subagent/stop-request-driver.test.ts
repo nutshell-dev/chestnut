@@ -21,6 +21,10 @@ const RECEIVER_WAIT_BUDGET_MS = 5_000; // Covers retry scan cadence plus observe
 /** Accelerated recheck cadence for deterministic stop-request retry/fallback tests; production default is asserted separately. */
 const TEST_STOP_REQUEST_RECHECK_MS = 20;
 
+function waitForReceiver<T>(callback: () => T | Promise<T>): Promise<T> {
+  return vi.waitFor(callback, { timeout: RECEIVER_WAIT_BUDGET_MS });
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -195,7 +199,12 @@ async function withFixture<T>(tag: string, options: {
     const runId = `run-${tag}`;
     const resultDir = `results/${tag}`;
     const ref = await runner.start({ runId, resultDir, input: prepared(inputAccess) });
-    return run({ fs, access, runner, requester, runId, resultDir, ref, completion, signals, startAttempt });
+    try {
+      return await run({ fs, access, runner, requester, runId, resultDir, ref, completion, signals, startAttempt });
+    } finally {
+      completion.resolve({ content: 'test cleanup' });
+      await ref.completion.catch(() => { /* silent: test cleanup before temp dir removal */ });
+    }
   });
 }
 
@@ -210,13 +219,13 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
 
   it('P08: applies the request and aborts, but never settles without a real outcome', async () => {
     await withFixture('p08', {}, async f => {
-      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
       const requestId = randomUUID();
       const requested = await f.requester.requestStop(requestFor(f.ref, requestId));
       expect(requested.kind).toBe('requested');
-      await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true));
+      await waitForReceiver(() => expect(f.signals[0]?.aborted).toBe(true));
       const ackPath = path.join(f.resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
-      await vi.waitFor(async () => expect(await f.fs.exists(ackPath)).toBe(true));
+      await waitForReceiver(async () => expect(await f.fs.exists(ackPath)).toBe(true));
       const ack = JSON.parse(await f.fs.read(ackPath));
       expect(ack).toMatchObject({ requestId, receipt: { accepted: true, state: 'stopping' } });
       expect((await f.ref.read()).outcome).toBeUndefined();
@@ -224,7 +233,7 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
       f.completion.resolve({ content: 'actual-owner-result' });
       const outcome = await f.ref.completion;
       expect(outcome).toMatchObject({ kind: 'interrupted', content: 'actual-owner-result' });
-      await vi.waitFor(async () => {
+      await waitForReceiver(async () => {
         expect((await f.requester.queryStop({ identity: f.ref.identity, requestId })).kind).toBe('settled');
       });
     });
@@ -262,29 +271,35 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
       });
       const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
       const ref = await runner.start({ runId: 'run-p09', resultDir: 'results/p09', input: prepared(access) });
-      // Hold the initial scan before it lists the request directory.
-      await listEntered.promise;
-      const requestId = randomUUID();
-      expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
-      releaseList.resolve();
-      await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
-      await vi.waitFor(async () => {
-        expect(await fs.exists(path.join('results/p09', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`))).toBe(true);
-      });
-      completion.resolve({ content: 'settled later' });
-      await ref.completion;
+      try {
+        // Hold the initial scan before it lists the request directory.
+        await listEntered.promise;
+        const requestId = randomUUID();
+        expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
+        releaseList.resolve();
+        await waitForReceiver(() => expect(signals[0]?.aborted).toBe(true));
+        await waitForReceiver(async () => {
+          expect(await fs.exists(path.join('results/p09', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`))).toBe(true);
+        });
+        completion.resolve({ content: 'settled later' });
+        await ref.completion;
+      } finally {
+        releaseList.resolve();
+        completion.resolve({ content: 'test cleanup' });
+        await ref.completion.catch(() => { /* silent: test cleanup */ });
+      }
     });
   });
 
   it('P09: a bad request file is retained while a good request is acknowledged', async () => {
     await withFixture('p09-bad', {}, async f => {
-      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
       const badPath = path.join(f.resultDir, 'execution/attempts/1/stop-requests/bad-name.json');
       await f.fs.ensureDir(path.dirname(badPath));
       await f.fs.writeAtomic(badPath, '{not-json');
       const requestId = randomUUID();
       await f.requester.requestStop(requestFor(f.ref, requestId));
-      await vi.waitFor(async () => {
+      await waitForReceiver(async () => {
         expect(await f.fs.exists(path.join(f.resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`))).toBe(true);
       });
       expect(await f.fs.read(badPath)).toBe('{not-json');
@@ -318,25 +333,30 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
       });
       const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
       const ref = await runner.start({ runId: 'run-p10', resultDir: 'results/p10', input: prepared(access) });
-      const requestId = randomUUID();
-      expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
-      const ackPath = path.join('results/p10', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
-      await vi.waitFor(async () => expect(await fs.exists(ackPath)).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
-      const stops = await fs.list(path.join('results/p10', 'execution/attempts/1/stops'));
-      expect(stops.filter(entry => entry.isFile)).toHaveLength(1);
-      const request = JSON.parse(await fs.read(path.join('results/p10', 'execution/attempts/1/stop-requests', `${requestId}.json`)));
-      expect(request.requestId).toBe(requestId);
-      completion.resolve({ content: 'settled after ack retry' });
-      const outcome = await ref.completion;
-      expect(outcome.kind).toBe('interrupted');
+      try {
+        const requestId = randomUUID();
+        expect((await requester.requestStop(requestFor(ref, requestId))).kind).toBe('requested');
+        const ackPath = path.join('results/p10', 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
+        await waitForReceiver(async () => expect(await fs.exists(ackPath)).toBe(true));
+        const stops = await fs.list(path.join('results/p10', 'execution/attempts/1/stops'));
+        expect(stops.filter(entry => entry.isFile)).toHaveLength(1);
+        const request = JSON.parse(await fs.read(path.join('results/p10', 'execution/attempts/1/stop-requests', `${requestId}.json`)));
+        expect(request.requestId).toBe(requestId);
+        completion.resolve({ content: 'settled after ack retry' });
+        const outcome = await ref.completion;
+        expect(outcome.kind).toBe('interrupted');
+      } finally {
+        completion.resolve({ content: 'test cleanup' });
+        await ref.completion.catch(() => { /* silent: test cleanup */ });
+      }
     });
   });
 
   it('P18: a receiver close failure is degraded evidence and never replaces the real outcome', async () => {
     await withFixture('p18', { createWatcher: failingCloseWatcher() }, async f => {
-      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
       await f.requester.requestStop(requestFor(f.ref));
-      await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true));
+      await waitForReceiver(() => expect(f.signals[0]?.aborted).toBe(true));
       f.completion.resolve({ content: 'original body survives close failure' });
       const outcome = await f.ref.completion;
       expect(outcome).toMatchObject({ kind: 'interrupted', content: 'original body survives close failure' });
@@ -396,14 +416,19 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
       });
       const requester = createSubagentRunner({ fs, boundAccess: access, process: testProcessCapability() });
       const ref = await runner.start({ runId: 'run-p09-watch', resultDir: 'results/p09-watch', input: prepared(access) });
-      triggerWatcherError?.();
-      const requestId = randomUUID();
-      await requester.requestStop(requestFor(ref, requestId));
-      // The watcher add event is deliberately absent: the named test recheck cadence
-      // must still scan and consume the request.
-      await vi.waitFor(() => expect(signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
-      completion.resolve({ content: 'retry scan consumed the request' });
-      expect((await ref.completion).kind).toBe('interrupted');
+      try {
+        triggerWatcherError?.();
+        const requestId = randomUUID();
+        await requester.requestStop(requestFor(ref, requestId));
+        // The watcher add event is deliberately absent: the named test recheck cadence
+        // must still scan and consume the request.
+        await waitForReceiver(() => expect(signals[0]?.aborted).toBe(true));
+        completion.resolve({ content: 'retry scan consumed the request' });
+        expect((await ref.completion).kind).toBe('interrupted');
+      } finally {
+        completion.resolve({ content: 'test cleanup' });
+        await ref.completion.catch(() => { /* silent: test cleanup */ });
+      }
     });
   });
 
@@ -417,19 +442,19 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
           return fs;
         },
       }, async f => {
-        await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+        await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
         const ownerFs = f.fs as ReceiverFaultFs;
         const requestId = randomUUID();
         const requested = await f.requester.requestStop(requestFor(f.ref, requestId));
         expect(requested.kind, target).toBe('requested');
-        await vi.waitFor(() => expect(target === 'file' ? ownerFs.requestFileSyncs : ownerFs.requestParentSyncs)
+        await waitForReceiver(() => expect(target === 'file' ? ownerFs.requestFileSyncs : ownerFs.requestParentSyncs)
           .toBeGreaterThan(0));
         // 故障门仍关着：确认失败期间信号必须保持清除（确定性观察点）。
         expect(f.signals[0]?.aborted, target).toBe(false);
         // 显式放行，接收方按既有重试节奏完成确认并 abort。
         if (target === 'file') ownerFs.holdRequestFileSync = false;
         else ownerFs.holdRequestParentSync = false;
-        await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+        await waitForReceiver(() => expect(f.signals[0]?.aborted).toBe(true));
         f.completion.resolve({ content: `${target} confirmed once` });
         await f.ref.completion;
       });
@@ -444,11 +469,11 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
         return fs;
       },
     }, async f => {
-      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
       const requestId = randomUUID();
       const requested = await f.requester.requestStop(requestFor(f.ref, requestId));
       expect(requested.kind).toBe('unknown');
-      await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+      await waitForReceiver(() => expect(f.signals[0]?.aborted).toBe(true));
       expect(f.signals[0]?.aborted).toBe(true);
       f.completion.resolve({ content: 'receiver confirmed' });
       await f.ref.completion;
@@ -465,16 +490,16 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
           return fs;
         },
       }, async f => {
-        await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+        await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
         const stopSpy = vi.spyOn(f.ref, 'requestStop');
         const requestId = randomUUID();
         await f.requester.requestStop(requestFor(f.ref, requestId));
         const ackPath = path.join(f.resultDir, 'execution/attempts/1/stop-acknowledgements', `${requestId}.json`);
-        await vi.waitFor(async () => expect(await f.fs.exists(ackPath)).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+        await waitForReceiver(async () => expect(await f.fs.exists(ackPath)).toBe(true));
         const original = await f.fs.read(ackPath);
         const ownerFs = f.fs as ReceiverFaultFs;
-        await vi.waitFor(() => expect(fault === 'parent' ? ownerFs.ackParentSyncs : ownerFs.ackFileSyncs)
-          .toBeGreaterThanOrEqual(1), { timeout: RECEIVER_WAIT_BUDGET_MS });
+        await waitForReceiver(() => expect(fault === 'parent' ? ownerFs.ackParentSyncs : ownerFs.ackFileSyncs)
+          .toBeGreaterThanOrEqual(1));
         f.completion.resolve({ content: 'ack replay done' });
         await f.ref.completion;
         expect(stopSpy, fault).toHaveBeenCalledTimes(1);
@@ -485,13 +510,13 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
 
   it('R3-05/R3-06: bad request is retained, and a silent watcher still falls back to scanning', async () => {
     await withFixture('r3-05', { createWatcher: silentWatcher() }, async f => {
-      await vi.waitFor(() => expect(f.startAttempt).toHaveBeenCalled());
+      await waitForReceiver(() => expect(f.startAttempt).toHaveBeenCalled());
       const badPath = path.join(f.resultDir, 'execution/attempts/1/stop-requests/bad-name.json');
       await f.fs.ensureDir(path.dirname(badPath));
       await f.fs.writeAtomic(badPath, '{not-json');
       const requestId = randomUUID();
       await f.requester.requestStop(requestFor(f.ref, requestId));
-      await vi.waitFor(() => expect(f.signals[0]?.aborted).toBe(true), { timeout: RECEIVER_WAIT_BUDGET_MS });
+      await waitForReceiver(() => expect(f.signals[0]?.aborted).toBe(true));
       expect(await f.fs.read(badPath)).toBe('{not-json');
       f.completion.resolve({ content: 'fallback scan consumed valid request' });
       await f.ref.completion;
@@ -520,14 +545,18 @@ describe.concurrent('Phase 2302 Step C original-owner stop receiver', () => {
         return { close: async () => {}, isActive: () => true, getPath: () => absolutePath };
       },
     }, async f => {
-      await entered.promise;
-      f.completion.resolve({ content: 'closed at ensureDir barrier' });
-      await new Promise<void>(resolve => setImmediate(resolve));
-      release.resolve();
-      const outcome = await f.ref.completion;
-      expect(outcome.content).toBe('closed at ensureDir barrier');
-      expect(watcherCreated).toBe(0);
-      expect(f.signals[0]?.aborted).toBe(false);
+      try {
+        await entered.promise;
+        f.completion.resolve({ content: 'closed at ensureDir barrier' });
+        await new Promise<void>(resolve => setImmediate(resolve));
+        release.resolve();
+        const outcome = await f.ref.completion;
+        expect(outcome.content).toBe('closed at ensureDir barrier');
+        expect(watcherCreated).toBe(0);
+        expect(f.signals[0]?.aborted).toBe(false);
+      } finally {
+        release.resolve();
+      }
     });
   });
 });
