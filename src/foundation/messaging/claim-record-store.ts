@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import type { FileSystem } from '../fs/index.js';
 import { newUuid } from '../node-utils/index.js';
 import { captureCurrentProcessRef } from '../process-exec/index.js';
@@ -10,6 +11,20 @@ import {
 import { DirectoryDurabilityError, syncCreatedDirectoryChain } from './directory-durability.js';
 
 type AtomicWriteResult = Awaited<ReturnType<FileSystem['writeAtomic']>>;
+
+interface BatchClaimCaptureScope {
+  capture?: ClaimRecordCapture;
+}
+
+const batchClaimCapture = new AsyncLocalStorage<BatchClaimCaptureScope>();
+
+/**
+ * Reuse one live-process capture across sequential claim records within a single
+ * batch call while preserving per-record directory creation order and concurrency isolation.
+ */
+export function runWithBatchClaimCapture<T>(fn: () => Promise<T>): Promise<T> {
+  return batchClaimCapture.run({}, fn);
+}
 
 export type ClaimPreparationStage =
   | 'capture'
@@ -120,7 +135,13 @@ export async function prepareClaimRecord(
 
   let capture: ClaimRecordCapture;
   try {
-    capture = captureCurrentProcessRef();
+    const scope = batchClaimCapture.getStore();
+    if (scope?.capture !== undefined) {
+      capture = scope.capture;
+    } else {
+      capture = captureCurrentProcessRef();
+      if (scope !== undefined) scope.capture = capture;
+    }
   } catch (cause) {
     throw new ClaimPreparationError(originalName, 'capture', {
       targetPath: recordPath,

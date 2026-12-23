@@ -149,6 +149,38 @@ describe('InboxReader claim references', () => {
     })).resolves.toEqual([{ id: message.id, location: 'inflight' }]);
   });
 
+  it('captures the process reference once per batch and recaptures on the next batch', async () => {
+    await writeOriginal('01-first.md', 'first', '2026-01-01T00:00:01.000Z');
+    await writeOriginal('02-second.md', 'second', '2026-01-01T00:00:02.000Z');
+    await writeOriginal('03-third.md', 'third', '2026-01-01T00:00:03.000Z');
+    const capture = vi.mocked(processExec.captureCurrentProcessRef);
+
+    const firstBatch = await reader.drainAndDeliver();
+
+    expect(firstBatch.kind).toBe('complete');
+    if (firstBatch.kind !== 'complete') throw new Error('expected complete drain');
+    expect(firstBatch.entries).toHaveLength(3);
+    expect(firstBatch.handles).toHaveLength(3);
+    expect(capture).toHaveBeenCalledTimes(1);
+    const descriptors = await Promise.all(firstBatch.handles.map(async handle => {
+      const { descriptor } = await readRecord(path.basename(handle.filePath));
+      return descriptor;
+    }));
+    expect(descriptors.map(descriptor => descriptor.capture)).toEqual([CAPTURE, CAPTURE, CAPTURE]);
+
+    await writeOriginal('04-fourth.md', 'fourth', '2026-01-01T00:00:04.000Z');
+    const secondBatch = await reader.drainAndDeliver();
+
+    expect(secondBatch.kind).toBe('complete');
+    if (secondBatch.kind !== 'complete') throw new Error('expected complete drain');
+    expect(capture).toHaveBeenCalledTimes(2);
+    const fourthHandle = secondBatch.handles.find(handle => handle.originalFileName === '04-fourth.md');
+    expect(fourthHandle).toBeDefined();
+    if (fourthHandle === undefined) throw new Error('expected fourth message handle');
+    const { descriptor } = await readRecord(path.basename(fourthHandle.filePath));
+    expect(descriptor.capture).toEqual(CAPTURE);
+  });
+
   it.each(['ack', 'nack', 'defer', 'misroute'] as const)(
     '%s settles by original name and retains the claim record',
     async operation => {
