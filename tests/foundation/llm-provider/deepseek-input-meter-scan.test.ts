@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Tokenizer } from '@huggingface/tokenizers';
 import tokenizerSpec from '../../../src/foundation/llm-provider/tokenizers/deepseek-v41.tokenizer.json' with { type: 'json' };
 import { createDeepseekV41Meter } from '../../../src/foundation/llm-provider/deepseek-v41-meter.js';
+import { MAX_CACHE_BYTES, type InputTextCacheOptions } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import type {
   CompleteInput,
   InputMeasurement,
@@ -12,6 +13,7 @@ import type {
 const controls = new Set(tokenizerSpec.added_tokens.map(token => token.content));
 const controlList = [...controls];
 const TEXT_CHUNK_CODE_POINTS = 25_000;
+const TEST_CACHE_MAX_BYTES = 128 * 1024;
 type TokenizerInstance = InstanceType<typeof Tokenizer>;
 
 function countCodePoints(text: string): number {
@@ -54,10 +56,13 @@ function makeDescriptor(revision = 'phase2222-scan'): InputMeterDescriptor {
   };
 }
 
-function makeFixture(encodeImplementation: (text: string) => { ids: number[] } = text => ({ ids: [text.length] })) {
+function makeFixture(
+  encodeImplementation: (text: string) => { ids: number[] } = text => ({ ids: [text.length] }),
+  cache?: InputTextCacheOptions,
+) {
   const encode = vi.fn(encodeImplementation);
   const factory = vi.fn(() => ({ encode }) as unknown as TokenizerInstance);
-  const meter = createDeepseekV41Meter(makeDescriptor(), factory);
+  const meter = createDeepseekV41Meter(makeDescriptor(), factory, { cache });
   return { encode, factory, meter };
 }
 
@@ -92,6 +97,10 @@ function measureTextWithScanCount(meter: ModelInputMeter, text: string) {
 }
 
 describe('DeepSeek successful text cache scan lifecycle', () => {
+  it('retains the production cache byte default', () => {
+    expect(MAX_CACHE_BYTES).toBe(16 * 1024 * 1024);
+  });
+
   it('uses only non-empty real added tokens as control conflicts', () => {
     expect(controlList).toHaveLength(tokenizerSpec.added_tokens.length);
     expect(controlList.every(token => token.length > 0)).toBe(true);
@@ -248,9 +257,9 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
   });
 
   it('rescans and re-encodes unique chunks evicted by the byte bound', () => {
-    const { encode, meter } = makeFixture();
-    const first = makeUniqueChunkText(9_000_000, 'a');
-    const second = makeUniqueChunkText(9_000_000, 'b');
+    const { encode, meter } = makeFixture(undefined, { maxCacheBytes: TEST_CACHE_MAX_BYTES });
+    const first = makeUniqueChunkText(80_000, 'a');
+    const second = makeUniqueChunkText(80_000, 'b');
     const chunkCount = Math.ceil(first.length / TEXT_CHUNK_CODE_POINTS);
     const cold = measureTextWithScanCount(meter, first);
     const eviction = measureTextWithScanCount(meter, second);
@@ -266,8 +275,8 @@ describe('DeepSeek successful text cache scan lifecycle', () => {
   });
 
   it('rescans and re-encodes unique chunks when text exceeds the cache byte capacity', () => {
-    const { encode, meter } = makeFixture();
-    const text = makeUniqueChunkText(16 * 1024 * 1024 + 1, 'x');
+    const { encode, meter } = makeFixture(undefined, { maxCacheBytes: TEST_CACHE_MAX_BYTES });
+    const text = makeUniqueChunkText(TEST_CACHE_MAX_BYTES + 1, 'x');
     const chunkCount = Math.ceil(text.length / TEXT_CHUNK_CODE_POINTS);
     const first = measureTextWithScanCount(meter, text);
     const second = measureTextWithScanCount(meter, text);

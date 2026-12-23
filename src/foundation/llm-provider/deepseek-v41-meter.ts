@@ -10,7 +10,7 @@ import type {
 } from './input-meter-types.js';
 import { COMMON_INPUT_PROJECTION_REVISION, commonInputTextSources, CommonInputProjectionUnsupported } from './common-input-projection.js';
 import { countTextSource, TEXT_COUNTER_REVISION, TextSourceCounterUnsupported } from './text-source-counter.js';
-import { acquireInputMeterAsset } from './input-meter-asset.js';
+import { acquireInputMeterAsset, type InputTextCacheOptions } from './input-meter-asset.js';
 
 export const DEEPSEEK_V41_TEXT_METHOD = 'deepseek-v41-text' as const;
 export const DEEPSEEK_V41_ASSET_REVISION = [
@@ -45,12 +45,14 @@ function stableReason(error: unknown): string {
 export function createDeepseekV41Meter(
   descriptor: Readonly<InputMeterDescriptor>,
   tokenizerFactory: () => InstanceType<typeof Tokenizer> = makePlainTokenizer,
+  options?: { readonly cache?: InputTextCacheOptions },
 ): ModelInputMeter {
   const asset = acquireInputMeterAsset(
     descriptor.profile,
     DEEPSEEK_V41_ASSET_REVISION,
     `${COMMON_INPUT_PROJECTION_REVISION}+${TEXT_COUNTER_REVISION}`,
     tokenizerFactory,
+    options?.cache,
   );
   let assetError: unknown;
   let plainTextConflicts: readonly string[] | undefined;

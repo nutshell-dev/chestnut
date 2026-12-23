@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import { getEncoding } from 'js-tiktoken';
 import { createDeepseekV41Meter } from '../../../src/foundation/llm-provider/deepseek-v41-meter.js';
+import type { InputTextCacheOptions } from '../../../src/foundation/llm-provider/input-meter-asset.js';
 import type {
   CompleteInput,
   InputMeterDescriptor,
@@ -30,9 +31,11 @@ const legacyConfig: ProviderConfig = {
 };
 
 let nextProfile = 1;
+const TEST_CACHE_MAX_BYTES = 128 * 1024;
 
 function fakeDeepseek(
   encode: (text: string) => number,
+  cache?: InputTextCacheOptions,
 ): { meter: ModelInputMeter } {
   const descriptor: InputMeterDescriptor = {
     revision: 'fake-source-counter-test', provider: 'fixture', model: 'deepseek-fixture',
@@ -43,7 +46,7 @@ function fakeDeepseek(
       return { ids: { length: encode(text) } as number[] };
     },
   });
-  return { meter: createDeepseekV41Meter(descriptor, factory as never) };
+  return { meter: createDeepseekV41Meter(descriptor, factory as never, { cache }) };
 }
 
 function estimated(input: CompleteInput, meter: ModelInputMeter): number {
@@ -194,12 +197,12 @@ describe('input meter resource continuity', () => {
   });
 
   it('R10 continues after oversized-cache misses and independent factories', () => {
-    const text = 'z'.repeat(16 * 1024 * 1024 + 1);
+    const text = 'z'.repeat(TEST_CACHE_MAX_BYTES + 1);
     let calls = 0;
     const { meter } = fakeDeepseek(chunk => {
       calls += 1;
       return countCodePoints(chunk);
-    });
+    }, { maxCacheBytes: TEST_CACHE_MAX_BYTES });
     const input = { messages: [{ role: 'user' as const, content: text }] };
     expect(estimated(input, meter)).toBe(text.length);
     expect(estimated(input, meter)).toBe(text.length);
