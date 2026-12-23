@@ -21,10 +21,9 @@ const supported = process.platform === 'darwin' || process.platform === 'linux';
 const WAIT_LIMIT_MS = 30_000; // 子进程 ready barrier 与退出后夺锁共用的真实等待上限。
 const FIXTURE_BUILD_RUNNER_TIMEOUT_MS = 60_000; // 仅限制 Vitest beforeAll 的 fixture 编译，不是锁业务预算。
 // Self capture and holder inspection each have their own bounded OS query.
-// 配合 CONTENTION_POLL_MS = 10 至少容纳多轮真实 inspectProcessRef 存活查询，
+// 配合 WAIT_FOR_DEFAULT_POLL_MS = 10 至少容纳多轮真实 inspectProcessRef 存活查询，
 // 确认 alive 证据落盘并触发 lock_timeout，无需硬等 5 秒。
 const CONTENTION_TIMEOUT_MS = 300;
-const CONTENTION_POLL_MS = 10;
 
 function resolveEsbuildBin(): string {
   const pnpmDir = path.resolve(process.cwd(), 'node_modules/.pnpm');
@@ -294,7 +293,7 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
       await withYamlConfigLock(deps, configPath, () => { competingCalls += 1; }, {
         acquireTimeoutMs: CONTENTION_TIMEOUT_MS,
         staleMs: 0,
-        pollMs: CONTENTION_POLL_MS,
+        pollMs: WAIT_FOR_DEFAULT_POLL_MS,
       });
     } catch (error) {
       contentionError = error;
@@ -353,7 +352,7 @@ describe.skipIf(!supported)('ConfigStore real child process observations', () =>
     }, {
       acquireTimeoutMs: WAIT_LIMIT_MS,
       staleMs: 0,
-      pollMs: CONTENTION_POLL_MS,
+      pollMs: WAIT_FOR_DEFAULT_POLL_MS,
     });
 
     expect(calls).toBe(1);

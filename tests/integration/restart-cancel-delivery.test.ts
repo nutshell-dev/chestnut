@@ -20,6 +20,7 @@ import { waitFor } from '../helpers/wait-for.js';
 import { cleanupTempDir, createScopedTempDirSync, getTrackedDirs } from '../utils/temp.js';
 import { DEFAULT_TEST_CHILD_EXIT_CONFIRM_MS, runChildProcess } from '../utils/child-process.js';
 import { withStopOwner } from './fixtures/stop-owner.js';
+import { SUBAGENT_DEFAULT_TIMEOUT_MS, SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
 
 const OWNER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-owner.ts');
 const REQUESTER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-request-requester.ts');
@@ -27,9 +28,7 @@ const CONSUMER = path.resolve(process.cwd(), 'tests/integration/fixtures/stop-re
 const LOADER = path.resolve(process.cwd(), 'tests/integration/fixtures/ats-source-loader.mjs');
 const CLI_ENTRY = path.resolve(process.cwd(), 'dist/cli.js');
 const WORKER_TIMEOUT_MS = 30_000; // Covers worker startup and in-process assertion flushes.
-const F_TASK_TIMEOUT_MS = 60_000; // Task budget must outlive the controlled non-cooperative tool.
 const F_TEST_TIMEOUT_MS = 60_000; // Two/three workers plus owner release and delivery.
-const F_WAIT_BUDGET_MS = 10_000; // Covers receiver start + request write + ack flush.
 
 interface ChildHandle {
   readonly child: ChildProcess;
@@ -72,7 +71,7 @@ async function runConfirmedCliStatus(
       return false;
     }
     return true;
-  }, F_WAIT_BUDGET_MS);
+  }, SUBAGENT_LONG_TIMEOUT_MS);
   if (latest === undefined) throw new Error(`CLI status did not run: ${args.join(' ')}`);
   return latest;
 }
@@ -228,7 +227,7 @@ function prepared(access: ReturnType<typeof makeTestAgentAccess>) {
     parentActorId: 'test-parent',
     prompt: 'Phase 2302 F real composition',
     tools: { manifest: createCanonicalToolManifestFromDefinitions([]) },
-    budget: { timeoutMs: F_TASK_TIMEOUT_MS },
+    budget: { timeoutMs: SUBAGENT_DEFAULT_TIMEOUT_MS },
   });
 }
 
@@ -252,7 +251,7 @@ async function verifyDeadOwnerDelivery(
   }, 'dead-consumer');
   const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
   await waitFor(() => fsSync.existsSync(attemptsDir) && fsSync.readdirSync(attemptsDir).some(isPublishedJson),
-    F_WAIT_BUDGET_MS);
+    SUBAGENT_LONG_TIMEOUT_MS);
   const observations = fsSync.readdirSync(attemptsDir)
     .filter(isPublishedJson)
     .map(name => JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')));
@@ -313,7 +312,7 @@ describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition'
       }, 'consumer');
       const ackDir = path.join(f.claw, resultDir, 'execution/attempts/1/stop-acknowledgements');
       await waitFor(() => fsSync.existsSync(ackDir) && fsSync.readdirSync(ackDir).some(isPublishedJson),
-        F_WAIT_BUDGET_MS);
+        SUBAGENT_LONG_TIMEOUT_MS);
       const attemptsDir = path.join(f.claw, resultDir, 'cancellation-attempts');
       await waitFor(() => {
         if (!fsSync.existsSync(attemptsDir)) return false;
@@ -322,7 +321,7 @@ describe.concurrent('Phase 2302 Step F real restart-cancel delivery composition'
           const record = JSON.parse(fsSync.readFileSync(path.join(attemptsDir, name), 'utf8')) as { state?: string };
           return record.state === 'applied';
         });
-      }, F_WAIT_BUDGET_MS);
+      }, SUBAGENT_LONG_TIMEOUT_MS);
       // R4-01: the real owner/ATS/CLI chain shows applied while the owner is still blocked.
       const cliEnvelope = {
         ...process.env,

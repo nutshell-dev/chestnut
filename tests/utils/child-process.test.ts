@@ -12,16 +12,14 @@ import {
   withCleanupPreservingError,
 } from './child-process.js';
 import { getRunRoot } from './run-root.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
+import { WAIT_FOR_DEFAULT_POLL_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS, PROCESS_EXEC_TIMEOUT_MIN_MS } from '../../src/foundation/process-exec/constants.js';
 import { createTrackedTempDir, cleanupTempDir, untrackTempDir } from './temp.js';
 import { inspectRetention } from './resource-retention.js';
 
-const NOMINAL_TIMEOUT_MS = 30_000;
 const NOMINAL_KILL_GRACE_MS = 2_000;
 const NOMINAL_EXIT_CONFIRM_MS = 1_500;
-const KEEP_ALIVE_INTERVAL_MS = 1_000;
 const HANDSHAKE_TIMEOUT_MS = 6_000;
-const OWNED_PROCESS_REAP_TIMEOUT_MS = 5_000;
 
 interface ScheduledTimer {
   id: number;
@@ -112,7 +110,7 @@ function injectedLifecycleFailure(
     outputTruncated: directChild === 'exited',
     outputTruncatedAt: null,
     reason: options.reason ?? 'timeout',
-    timeoutMs: NOMINAL_TIMEOUT_MS,
+    timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
     killGraceMs: NOMINAL_KILL_GRACE_MS,
     exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
     killSignals: [],
@@ -134,7 +132,7 @@ function isOwnedProcessAlive(pid: number): boolean {
   }
 }
 
-async function waitForOwnedProcessExit(pid: number, timeoutMs = OWNED_PROCESS_REAP_TIMEOUT_MS): Promise<void> {
+async function waitForOwnedProcessExit(pid: number, timeoutMs = WAIT_FOR_DEFAULT_BUDGET_MS): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (isOwnedProcessAlive(pid)) {
     if (Date.now() >= deadline) throw new Error(`Owned process ${pid} did not exit within ${timeoutMs}ms`);
@@ -159,7 +157,7 @@ describe('test child process lifecycle', () => {
     const result = await runChildProcess(
       process.execPath,
       ['-e', 'process.stdout.write("out"); process.stderr.write("err"); process.exitCode = 7;'],
-      { timeoutMs: NOMINAL_TIMEOUT_MS },
+      { timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS },
     );
 
     expect(result).toMatchObject({
@@ -184,18 +182,18 @@ describe('test child process lifecycle', () => {
         process.execPath,
         [
           '-e',
-          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS})`,
           readyPath,
         ],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           timers: controlled.timers,
         },
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       const failure = await runPromise;
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
@@ -203,7 +201,7 @@ describe('test child process lifecycle', () => {
       expect(failure.cause).toMatchObject({ code: 'ETIMEDOUT', syscall: 'spawn' });
       expect(failure.details).toMatchObject({
         reason: 'timeout',
-        timeoutMs: NOMINAL_TIMEOUT_MS,
+        timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
         status: null,
         signal: 'SIGTERM',
         directChild: { state: 'exited', status: null, signal: 'SIGTERM' },
@@ -215,7 +213,7 @@ describe('test child process lifecycle', () => {
       expect(failure.details.pid).toEqual(expect.any(Number));
       expect(failure.details.killSignals).toContain('SIGTERM');
       expect(failure.message).toContain(`pid=${failure.details.pid}`);
-      expect(failure.message).toContain(`timeoutMs=${NOMINAL_TIMEOUT_MS}`);
+      expect(failure.message).toContain(`timeoutMs=${PROCESS_EXEC_DEFAULT_TIMEOUT_MS}`);
     } finally {
       await cleanupTempDir(fixtureDir);
     }
@@ -228,7 +226,7 @@ describe('test child process lifecycle', () => {
     const missingCommand = path.join(getRunRoot()!, `not-spawned-${randomUUID()}`);
 
     const failure = await captureFailure(runChildProcess(missingCommand, [], {
-      timeoutMs: NOMINAL_TIMEOUT_MS,
+      timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
       signal: controller.signal,
     }));
 
@@ -253,11 +251,11 @@ describe('test child process lifecycle', () => {
         process.execPath,
         [
           '-e',
-          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS})`,
           readyPath,
         ],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           signal: controller.signal,
@@ -291,21 +289,21 @@ describe('test child process lifecycle', () => {
       const fs = require('node:fs');
       process.on('SIGTERM', () => { fs.writeFileSync(process.argv[2], 'ignored'); });
       fs.writeFileSync(process.argv[1], 'ready');
-      setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS});
+      setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS});
     `;
     try {
       const runPromise = captureFailure(runChildProcess(
         process.execPath,
         ['-e', childSource, readyPath, sigtermPath],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           timers: controlled.timers,
         },
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       await waitForFile(sigtermPath, HANDSHAKE_TIMEOUT_MS);
       await controlled.waitForScheduled(NOMINAL_KILL_GRACE_MS);
       controlled.fireByDelay(NOMINAL_KILL_GRACE_MS);
@@ -338,18 +336,18 @@ describe('test child process lifecycle', () => {
         process.execPath,
         [
           '-e',
-          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS})`,
           readyPath,
         ],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           timers: controlled.timers,
         },
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       const failure = await runPromise;
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
@@ -381,18 +379,18 @@ describe('test child process lifecycle', () => {
         process.execPath,
         [
           '-e',
-          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+          `require('node:fs').writeFileSync(process.argv[1], 'ready'); setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS})`,
           readyPath,
         ],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           timers: controlled.timers,
         },
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       const failure = await runPromise;
 
       expect(failure).toBeInstanceOf(ChildProcessTimeoutError);
@@ -455,7 +453,7 @@ describe('test child process lifecycle', () => {
           });
         }
       });
-      setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS});
+      setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS});
     `;
     let descendantPid: number | undefined;
     const readOwnedPid = (): number => {
@@ -471,7 +469,7 @@ describe('test child process lifecycle', () => {
         process.execPath,
         ['-e', parentSource, readyPath, pidPath, releasePath, exitedPath],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
           exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
           timers: controlled.timers,
@@ -482,7 +480,7 @@ describe('test child process lifecycle', () => {
         try { return { ok: true, raw: fs.readFileSync(readyPath, 'utf8') } as const; }
         catch (error) { return { ok: false, error } as const; }
       })();
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       await controlled.waitForScheduled(NOMINAL_EXIT_CONFIRM_MS);
       await new Promise<void>(resolve => setImmediate(resolve));
       controlled.fireByDelay(NOMINAL_EXIT_CONFIRM_MS);
@@ -518,7 +516,7 @@ describe('test child process lifecycle', () => {
   it('reports spawn failure as a structured first reason', async () => {
     const missingCommand = path.join(getRunRoot()!, `missing-executable-${randomUUID()}`);
     const failure = await captureFailure(runChildProcess(missingCommand, [], {
-      timeoutMs: NOMINAL_TIMEOUT_MS,
+      timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
       exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
     }));
 
@@ -545,9 +543,9 @@ describe('test child process lifecycle', () => {
         process.execPath,
         ['-e', `require('node:fs').writeFileSync(${JSON.stringify(handshake)}, 'started')`],
         {
-          timeoutMs: NOMINAL_TIMEOUT_MS,
+          timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
           killGraceMs: NOMINAL_KILL_GRACE_MS,
-          exitConfirmMs: NOMINAL_TIMEOUT_MS,
+          exitConfirmMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
         },
       ));
 
@@ -623,11 +621,11 @@ describe('test child process lifecycle', () => {
           process.execPath,
           [
             '-e',
-            `require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, ${KEEP_ALIVE_INTERVAL_MS})`,
+            `require('node:fs').writeFileSync(process.argv[1], String(process.pid)); setInterval(() => {}, ${PROCESS_EXEC_TIMEOUT_MIN_MS})`,
             readyPath,
           ],
           {
-            timeoutMs: NOMINAL_TIMEOUT_MS,
+            timeoutMs: PROCESS_EXEC_DEFAULT_TIMEOUT_MS,
             killGraceMs: NOMINAL_KILL_GRACE_MS,
             exitConfirmMs: NOMINAL_EXIT_CONFIRM_MS,
             timers: controlled.timers,
@@ -636,7 +634,7 @@ describe('test child process lifecycle', () => {
         () => cleanupTempDir(fixtureDir),
       ));
       await waitForFile(readyPath, HANDSHAKE_TIMEOUT_MS);
-      controlled.fireByDelay(NOMINAL_TIMEOUT_MS);
+      controlled.fireByDelay(PROCESS_EXEC_DEFAULT_TIMEOUT_MS);
       await controlled.waitForScheduled(NOMINAL_KILL_GRACE_MS);
       controlled.fireByDelay(NOMINAL_KILL_GRACE_MS);
       await controlled.waitForScheduled(NOMINAL_EXIT_CONFIRM_MS);

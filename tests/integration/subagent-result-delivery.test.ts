@@ -48,12 +48,10 @@ import { TASKS_QUEUES_RESULTS_DIR } from '../../src/core/async-task-system/dirs.
 import type { ProcessedTaskResult } from '../../src/core/async-task-system/result-delivery-types.js';
 import { makeFullTaskId, type SubAgentTask } from '../../src/core/async-task-system/types.js';
 import { makeAudit } from '../helpers/audit.js';
-import { SUBAGENT_LONG_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { SUBAGENT_LONG_TIMEOUT_MS, WAIT_FOR_DEFAULT_BUDGET_MS, WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
 
 const D_RUNNER_TIMEOUT_MS = 60_000;
 const D_INBOX_TIMEOUT_MS = 20_000;
-const D_POLL_INTERVAL_MS = 20;
-const D_SHUTDOWN_TIMEOUT_MS = 5_000;
 const recoveredSystems: AsyncTaskSystem[] = [];
 
 let suiteFixture: InheritedAccessFixture;
@@ -69,7 +67,7 @@ afterAll(async () => {
 }, D_RUNNER_TIMEOUT_MS);
 
 afterEach(async () => {
-  await Promise.all(recoveredSystems.splice(0).map(system => system.shutdown(D_SHUTDOWN_TIMEOUT_MS)));
+  await Promise.all(recoveredSystems.splice(0).map(system => system.shutdown(WAIT_FOR_DEFAULT_BUDGET_MS)));
   vi.restoreAllMocks();
 }, D_RUNNER_TIMEOUT_MS);
 
@@ -102,7 +100,7 @@ async function waitForTaskResultAt(
       }
     }
     throw new Error(`waiting for task_result ${fullTaskId}`);
-  }, { timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS });
+  }, { timeout: D_INBOX_TIMEOUT_MS, interval: WAIT_FOR_DEFAULT_POLL_MS });
   return found as { message: Record<string, any>; parsed: Record<string, any> };
 }
 
@@ -144,7 +142,7 @@ describe('Phase 2289 Step D: real SubAgent -> Summon -> ATS -> inbox delivery', 
 
     const delivered = await waitForTaskResult(motion, fullTaskId);
     await vi.waitFor(() => expect(existsSync(failedPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
+      timeout: D_INBOX_TIMEOUT_MS, interval: WAIT_FOR_DEFAULT_POLL_MS,
     });
 
     const postInput = readJson(postInputPath);
@@ -252,7 +250,7 @@ async function runRefusalChain(
   await waitForTaskResult(motion, summoned.actorId);
   const failedPath = path.join(motion.clawDir, 'tasks', 'queues', 'failed', `${summoned.actorId}.json`);
   await vi.waitFor(() => expect(existsSync(failedPath)).toBe(true), {
-    timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
+    timeout: D_INBOX_TIMEOUT_MS, interval: WAIT_FOR_DEFAULT_POLL_MS,
   });
   if (summoned.outcomePath === undefined) throw new Error('refusal chain has no outcome');
   return { actorId: summoned.actorId, resultPath: summoned.resultPath, outcomePath: summoned.outcomePath };
@@ -318,7 +316,7 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const spawnResultTextPath = path.join(spawnResultDir, 'result.txt');
     const emptyDelivery = await waitForTaskResult(motion, emptySpawn.actorId);
     await vi.waitFor(() => expect(existsSync(spawnResultTextPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
+      timeout: D_INBOX_TIMEOUT_MS, interval: WAIT_FOR_DEFAULT_POLL_MS,
     });
 
     expect(readJson(spawnPostInputPath)).toEqual({
@@ -344,7 +342,7 @@ describe('Phase 2289 Step D: empty result and disk-state recovery slices', () =>
     const summonedDelivery = await waitForTaskResult(motion, summoned.actorId);
     const summonResultTextPath = path.join(summoned.resultPath, 'result.txt');
     await vi.waitFor(() => expect(existsSync(summonResultTextPath)).toBe(true), {
-      timeout: D_INBOX_TIMEOUT_MS, interval: D_POLL_INTERVAL_MS,
+      timeout: D_INBOX_TIMEOUT_MS, interval: WAIT_FOR_DEFAULT_POLL_MS,
     });
     expect(readJson(path.join(summoned.resultPath, 'post-process-input.json'))).toEqual({
       schema_version: 1, content: '', source_is_error: false,
@@ -455,7 +453,7 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     expect(existsSync(path.join(root, 'tasks', 'queues', 'failed', `${source.actorId}.json`))).toBe(true);
 
     // A fresh ATS consumes packet submission evidence without repeating execution.
-    await system.shutdown(D_SHUTDOWN_TIMEOUT_MS);
+    await system.shutdown(WAIT_FOR_DEFAULT_BUDGET_MS);
     const secondFs = new NodeFileSystem({ baseDir: root });
     const secondAudit = makeAudit();
     const second = recoveryProcessor(secondFs);
@@ -464,7 +462,7 @@ describe('Phase 2289/2292 shared real refusal-chain recovery slices', () => {
     for (const [name, handler] of second.postProcessors) restarted.addPostProcessor(name, handler);
     recoveredSystems.push(restarted);
     await restarted.initialize();
-    await restarted.shutdown(D_SHUTDOWN_TIMEOUT_MS);
+    await restarted.shutdown(WAIT_FOR_DEFAULT_BUDGET_MS);
     expect(second.processor).not.toHaveBeenCalled();
     expect(sha256(envelopePath)).toBe(before);
     expect(await secondFs.list('inbox/pending', { includeDirs: false })).toHaveLength(0);

@@ -12,7 +12,7 @@ import {
   type ConfigRepairWorkspace,
 } from '../helpers/config-repair-session.js';
 import { withCleanupPreservingError } from '../utils/child-process.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
+import { WAIT_FOR_DEFAULT_POLL_MS, WAIT_FOR_DEFAULT_BUDGET_MS } from '../helpers/test-timeouts.js';
 import {
   getActiveDir,
   makeDaemonDir,
@@ -29,7 +29,6 @@ import {
 
 const PROPAGATION_TEST_TIMEOUT_MS = 90_000;
 const APPLICATION_WAIT_TIMEOUT_MS = 20_000;
-const PROCESS_WAIT_TIMEOUT_MS = 5_000;
 const CLEANUP_STOP_TIMEOUT_MS = 30_000;
 const fsFactory = (baseDir: string) => new NodeFileSystem({ baseDir });
 
@@ -67,7 +66,7 @@ function daemonPid(stdout: string): number {
 }
 
 async function waitForPidGone(pid: number): Promise<void> {
-  const deadline = Date.now() + PROCESS_WAIT_TIMEOUT_MS;
+  const deadline = Date.now() + WAIT_FOR_DEFAULT_BUDGET_MS;
   for (;;) {
     try {
       process.kill(pid, 0);

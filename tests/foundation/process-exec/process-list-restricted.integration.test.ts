@@ -1,3 +1,5 @@
+import { WAIT_FOR_DEFAULT_BUDGET_MS } from '../../helpers/test-timeouts.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS } from '../../../src/foundation/process-exec/constants.js';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { describe, expect, it } from 'vitest';
@@ -7,9 +9,7 @@ import { createProcessListBackends } from '../../../src/foundation/process-exec/
 import { selectProcessListBackend } from '../../../src/foundation/process-exec/process-list-backend.js';
 
 // Bound each real pgrep/ps invocation so a restricted host cannot hang the audit.
-const HOST_COMMAND_TIMEOUT_MS = 5_000;
 // Outlives the runner budget; the finally cleanup, not this timer, owns termination.
-const CHILD_KEEPALIVE_MS = 30_000;
 
 function evidenceOf(error: ProcessListUnavailable): Record<string, unknown> {
   return {
@@ -27,7 +27,7 @@ describe('real restricted-host process-list capability audit', () => {
     let selected;
     try {
       selected = await selectProcessListBackend(backends, 'phase2177-probe', {
-        timeoutMs: HOST_COMMAND_TIMEOUT_MS,
+        timeoutMs: WAIT_FOR_DEFAULT_BUDGET_MS,
       });
     } catch (cause) {
       expect(cause).toBeInstanceOf(ProcessListUnavailable);
@@ -52,13 +52,13 @@ describe('real restricted-host process-list capability audit', () => {
     const token = `chestnut_phase2177_${process.pid}_${Date.now()}`;
     const child = spawn(
       process.execPath,
-      ['-e', `setTimeout(() => {}, ${CHILD_KEEPALIVE_MS})`, token],
+      ['-e', `setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS})`, token],
       { stdio: 'ignore' },
     );
     try {
       await once(child, 'spawn');
       const matches = await selected.backend.findByPattern(token, {
-        timeoutMs: HOST_COMMAND_TIMEOUT_MS,
+        timeoutMs: WAIT_FOR_DEFAULT_BUDGET_MS,
       });
       expect(matches).toContainEqual(expect.objectContaining({ pid: child.pid }));
     } finally {

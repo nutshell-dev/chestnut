@@ -25,7 +25,8 @@ import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 
 import { createNoFsyncFileSystem } from '../utils/no-fsync-fs.js';
-import { WAIT_FOR_DEFAULT_POLL_MS } from '../helpers/test-timeouts.js';
+import { WAIT_FOR_DEFAULT_POLL_MS, TEST_CLI_PROCESS_TIMEOUT_MS } from '../helpers/test-timeouts.js';
+import { PROCESS_EXEC_TIMEOUT_MIN_MS } from '../../src/foundation/process-exec/constants.js';
 import {
   newProcessGeneration,
   prepareGeneration,
@@ -44,7 +45,6 @@ import type { ProcessManagerContext } from '../../src/foundation/process-manager
 import { createUserMotionAccess } from '../../src/core/claw-topology/index.js';
 import { WatchdogStartupCrashError } from '../../src/watchdog/spawn.js';
 
-const COMMIT_LOST_AUDIT_WAIT_BUDGET_MS = 10_000;
 
 const h = vi.hoisted(() => ({
   counts: { contractCreate: 0, notify: 0, chat: 0, motionInit: 0 },
@@ -242,8 +242,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     prepareGeneration(winnerCtx, record);
     expect(commitSpawning(winnerCtx, record).kind).toBe('committed');
 
-    const SLEEPER_INTERVAL_MS = 1000; // sleeper 保活心跳：仅防进程退出，数值不参与断言
-    const sleeper = spawn(process.execPath, ['-e', `setInterval(()=>{},${SLEEPER_INTERVAL_MS})`], {
+    const sleeper = spawn(process.execPath, ['-e', `setInterval(()=>{},${PROCESS_EXEC_TIMEOUT_MIN_MS})`], {
       detached: true,
       stdio: 'ignore',
     });
@@ -267,7 +266,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
 
     // CLI PM system audit 同步落盘；commit_lost 出现 = CLI 已 conflict 并进入 join 轮询
     const auditFile = path.join(tmpDir, '.chestnut', 'audit.tsv');
-    await waitForFileContent(auditFile, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, COMMIT_LOST_AUDIT_WAIT_BUDGET_MS);
+    await waitForFileContent(auditFile, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, TEST_CLI_PROCESS_TIMEOUT_MS);
 
     // winner child：写 LLM 身份业务事实（Phase 1927 Step C：先于 ready，随目录迁 active）
     // + ready 事实并 activate（spawning → active）
@@ -330,8 +329,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     prepareGeneration(winnerCtx, record);
     expect(commitSpawning(winnerCtx, record).kind).toBe('committed');
 
-    const SLEEPER_INTERVAL_MS = 1000; // sleeper 保活心跳：仅防进程退出，数值不参与断言
-    const sleeper = spawn(process.execPath, ['-e', `setInterval(()=>{},${SLEEPER_INTERVAL_MS})`], {
+    const sleeper = spawn(process.execPath, ['-e', `setInterval(()=>{},${PROCESS_EXEC_TIMEOUT_MIN_MS})`], {
       detached: true,
       stdio: 'ignore',
     });
@@ -353,7 +351,7 @@ describe('start watchdog winner spawn race (phase 1282)', () => {
     const startPromise = startCommand(startDeps(), { ensureSupervision });
 
     const auditFile = path.join(tmpDir, '.chestnut', 'audit.tsv');
-    await waitForFileContent(auditFile, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, COMMIT_LOST_AUDIT_WAIT_BUDGET_MS);
+    await waitForFileContent(auditFile, PROCESS_MANAGER_AUDIT_EVENTS.GENERATION_COMMIT_LOST, TEST_CLI_PROCESS_TIMEOUT_MS);
 
     // winner 只写 ready（无业务事实）并 activate
     expect((await writeReadyFact(

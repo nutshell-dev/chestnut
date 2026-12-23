@@ -23,6 +23,7 @@ import {
   PROCESS_EXEC_TIMEOUT_MIN_MS,
   type ExecHandle,
 } from '../../src/foundation/process-exec/index.js';
+import { PROCESS_EXEC_DEFAULT_TIMEOUT_MS, PROCESS_EXEC_TIMEOUT_MIN_MS } from '../../src/foundation/process-exec/constants.js';
 import { isProcessGroupAlive } from '../../src/foundation/process-exec/execution-group.js';
 import { isAlive } from '../../src/foundation/process-exec/process-control.js';
 import { DEAD_PID } from '../helpers/dead-pid.js';
@@ -32,7 +33,6 @@ import { requireProcessListCapability } from '../helpers/process-list-capability
  * Subprocess hang duration: 1 minute, >>> any test timeout, force kill expected.
  * Derivation: self-describing (60_000 = 60 sec); large enough that test timeout always fires first.
  */
-const SUBPROC_HANG_MS = 60_000;
 
 /**
  * Subprocess short sleep: below MIN timeout clamp (1000ms), so the test exec returns success.
@@ -143,7 +143,7 @@ describe('ProcessExec exec', () => {
     // phase 1394: __testMinTimeoutMs/__testSigkillGraceMs 绕过 1000ms 硬常量 / 把单 test
     // wall 从 ~2s 降到 ~0.3s。行为契约 (throws ProcessExecError + killed=true) 不变。
     try {
-      await exec('node', ['-e', `setTimeout(() => {}, ${SUBPROC_HANG_MS})`], {
+      await exec('node', ['-e', `setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2})`], {
         cwd: workDir,
         timeout: PROCESS_EXEC_TIMEOUT_MIN_MS / 10,
         __testMinTimeoutMs: TEST_MIN_TIMEOUT_MS,
@@ -219,7 +219,7 @@ describe('ProcessExec exec', () => {
       "const fs = require('node:fs');",
       "process.on('SIGTERM', () => { fs.writeSync(1, 'CAUGHT_SIGTERM\\n'); process.exit(0); });",
       "console.log('READY');",
-      `setTimeout(() => {}, ${SUBPROC_HANG_MS});`,
+      `setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2});`,
     ].join(' ');
     const handle = execWithHandle('node', ['-e', script], {
       cwd: workDir,
@@ -243,7 +243,6 @@ describe('ProcessExec exec', () => {
 
   it.concurrent('truncates output that exceeds maxBuffer', async () => {
     // Guard budget only; maxBuffer truncation should settle first.
-    const MAX_BUFFER_GUARD_TIMEOUT_MS = 1_000;
     const maxBuffer = 100;
     // Output a large first chunk (> stream highWaterMark) so it backpressures,
     // then one more byte in a second chunk. maxBuffer is the allowed maximum;
@@ -254,7 +253,7 @@ describe('ProcessExec exec', () => {
       await exec('node', ['-e', script], {
         cwd: workDir,
         maxBuffer,
-        timeout: MAX_BUFFER_GUARD_TIMEOUT_MS,
+        timeout: PROCESS_EXEC_TIMEOUT_MIN_MS,
       });
       expect.fail('should have thrown');
     } catch (err) {
@@ -273,7 +272,7 @@ describe('ProcessExec exec', () => {
       'node',
       [
         '-e',
-        `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${SUBPROC_HANG_MS});`,
+        `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2});`,
       ],
       { cwd: workDir, __testSigkillGraceMs: TEST_SIGKILL_GRACE_MS },
     );
@@ -369,7 +368,7 @@ describe('phase 1269 Step B: exec group descendant cleanup', () => {
       const c = require('child_process').spawn('sleep', ['30']);
       console.log('LEADER:' + process.pid);
       console.log('CHILD:' + c.pid);
-      setTimeout(() => {}, ${SUBPROC_HANG_MS});
+      setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2});
     `;
     const handle = execWithHandle('node', ['-e', script], {
       cwd: workDir,
@@ -481,7 +480,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
       'node',
       [
         '-e',
-        `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${SUBPROC_HANG_MS})`,
+        `process.on('SIGTERM', () => {}); console.log('READY'); setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2})`,
       ],
       { cwd: workDir, signal: controller.signal, __testSigkillGraceMs: GRACE_MS },
     );
@@ -509,7 +508,7 @@ describe('phase 1269 Step C: exec abort convergence', () => {
         const controller = new AbortController();
         const handle = execWithHandle(
           'node',
-          ['-e', `console.log('READY'); setTimeout(() => {}, ${SUBPROC_HANG_MS})`],
+          ['-e', `console.log('READY'); setTimeout(() => {}, ${PROCESS_EXEC_DEFAULT_TIMEOUT_MS * 2})`],
           {
             cwd: workDir,
             signal: controller.signal,
